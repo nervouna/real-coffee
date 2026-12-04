@@ -480,7 +480,7 @@ mod tests {
         let strong = assess_password(&SecretString::new("K9#mP2!vQx7$Lw4&Zr8@"));
         assert!(!strong.is_weak());
         assert!(strong.strength >= PasswordStrength::Strong);
-        assert!(strong.reasons.is_empty());
+        assert_eq!(strong.reasons, Vec::new());
     }
 
     #[test]
