@@ -1,0 +1,47 @@
+# Real Coffee
+
+Cross-platform Vaultwarden client (shared Rust core + native macOS, Chrome MV3, iOS, Android shells).
+
+Developed with the `orchestrate` skill (`/Users/damao/.gemini/config/skills/orchestrate/SKILL.md`).
+
+## Standing Grants (Private Repo Only)
+
+While `nervouna/real-coffee` is private, the orchestrator has standing permission to:
+- create and edit milestones, issues, labels, and comments
+- push branches
+- dispatch implementers without pre-approving individual specs
+- squash-merge accepted PRs (`orch.py merge --method squash`)
+- tag and publish pre-releases
+
+Making the repository public requires explicit user approval.
+
+## Repository Layout
+
+- `crates/`: shared Rust workspace (`rc-core`, bindings, native messaging host, CLI smoke tools)
+- `apple/`: native macOS and iOS apps + AutoFill extensions (SwiftUI / AppKit)
+- `extension/`: Chrome MV3 extension (TypeScript + WASM / Native Messaging)
+- `android/`: native Android app + AutoFill service (Kotlin / Jetpack Compose)
+- `scripts/`: repo lint/check entrypoint (`./scripts/check`) and local Vaultwarden container harness
+
+Load subtree `AGENTS.md` files only when modifying that subtree.
+
+## Non-Negotiable Rules
+
+1. **Zero comments in hand-written source code**: enforced by `./scripts/check` across `.rs`, `.swift`, `.ts`, `.tsx`, `.js`, `.mjs`, `.kt`, `.kts`, `.py`, `.sh`, `.css`. Only line-1 shebangs (`#!/...`) in executable scripts and tool-generated binding directories are exempt. Configure linters in config files, never inline suppression comments.
+2. **Executable checks over prose**: enforce invariants with types, linters, and tests. Do not add human-facing docs or READMEs duplicating what code and checks express.
+3. **Vaultwarden protocol fidelity**: preserve unknown Vaultwarden JSON fields losslessly on round-trip; never mutate server contracts; never weaken crypto or skip tests.
+4. **No secret leaks**: never log plaintext passwords, keys, tokens, or vault entries; never commit credentials.
+5. **Git conventions**: branch from `origin/main` as `<N>-<slug>`, Conventional Commits in English, no attribution or co-author lines, never rebase or force-push.
+
+## Entrypoints
+
+- Full local gate (format, lint, zero-comment, tests): `./scripts/check`
+- Local Vaultwarden E2E harness (Apple `container` CLI): `./scripts/vw-test.sh` (added in M0)
+
+## Host Environment
+
+- macOS arm64 (`Xcode 27.1`, `iOS 27.0` simulator), `rustc 1.98.1` (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`), `node v24.23.0`
+- Apple `container` CLI v1.7.1 (`container-apiserver` running)
+- `gh` authenticated as `nervouna` (SSH)
+- Paid Apple Developer account with Developer ID cert and notarization credentials on host
+- Android JDK and NDK not yet installed (deferred until M5)
