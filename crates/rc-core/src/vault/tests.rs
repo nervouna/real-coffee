@@ -1,0 +1,1141 @@
+use super::*;
+use crate::api::{DeviceType, ServerUrl, VaultwardenClient};
+use crate::crypto::{
+    EncString, KdfConfig, UserKey, derive_master_key, derive_master_password_hash,
+    stretch_master_key,
+};
+use crate::error::CoreError;
+use crate::model::{
+    CipherType, Fido2Credential, Field, Login, LoginUri, NewVaultItem, PasswordHistory, VaultCard,
+    VaultField, VaultIdentity, VaultLogin, VaultLoginUri,
+};
+use crate::secret::{SecretBytes, SecretString};
+use crate::storage::VaultStorage;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use wiremock::matchers::{body_string_contains, header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+static VAULT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempVaultDir {
+    dir: PathBuf,
+    db_path: PathBuf,
+}
+
+impl TempVaultDir {
+    fn new(label: &str) -> Self {
+        let id = VAULT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rc-core-vault-test-{}-{}-{id}",
+            std::process::id(),
+            label
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.sqlite");
+        Self { dir, db_path }
+    }
+
+    fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+}
+
+impl Drop for TempVaultDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn enc(key: &UserKey, plaintext: &str) -> String {
+    EncString::encrypt(plaintext.as_bytes(), key.as_symmetric_key())
+        .unwrap()
+        .to_string()
+}
+
+fn enc_sym(key: &crate::crypto::SymmetricKey, plaintext: &str) -> String {
+    EncString::encrypt(plaintext.as_bytes(), key)
+        .unwrap()
+        .to_string()
+}
+
+fn test_client(server: &MockServer) -> VaultwardenClient {
+    let url = ServerUrl::parse_loopback_http(&server.uri()).unwrap();
+    VaultwardenClient::new(url).unwrap()
+}
+
+fn offline_client() -> VaultwardenClient {
+    let url = ServerUrl::parse("https://vault.invalid").unwrap();
+    VaultwardenClient::new(url).unwrap()
+}
+
+fn test_device() -> DeviceInfo {
+    DeviceInfo::new(
+        DeviceType::MAC_OS_DESKTOP,
+        "device-uuid-test",
+        "real-coffee-test",
+    )
+}
+
+fn setup_user_crypto(
+    email: &str,
+    password: &str,
+    kdf: KdfConfig,
+) -> (SecretString, String, UserKey) {
+    let pw = SecretString::new(password);
+    let mk = derive_master_key(&pw, email, kdf).unwrap();
+    let hash = derive_master_password_hash(&mk, &pw);
+    let stretched = stretch_master_key(&mk).unwrap();
+    let user_key = UserKey::generate().unwrap();
+    let wrapped_user_key = user_key.encrypt(&stretched).unwrap().to_string();
+    (hash, wrapped_user_key, user_key)
+}
+
+fn sample_login_cipher_json(user_key: &UserKey) -> Value {
+    let fido2_json = json!({
+        "credentialId": enc(user_key, "cred-abc-123"),
+        "keyType": enc(user_key, "public-key"),
+        "keyAlgorithm": enc(user_key, "ECDSA"),
+        "keyCurve": enc(user_key, "P-256"),
+        "keyValue": enc(user_key, "PLAINTEXT_PASSKEY_PRIVATE_KEY"),
+        "rpId": enc(user_key, "example.com"),
+        "userHandle": enc(user_key, "PLAINTEXT_USER_HANDLE"),
+        "userName": enc(user_key, "alice"),
+        "counter": enc(user_key, "5"),
+        "rpName": enc(user_key, "Example"),
+        "userDisplayName": enc(user_key, "Alice Example"),
+        "discoverable": enc(user_key, "true"),
+        "creationDate": "2026-01-25T00:00:00Z",
+        "futurePasskeyMeta": { "transports": ["internal"] }
+    });
+    json!({
+        "object": "cipher",
+        "id": "cipher-login-1",
+        "folderId": "folder-work",
+        "type": 1,
+        "name": enc(user_key, "Example Login"),
+        "notes": enc(user_key, "PLAINTEXT_LOGIN_NOTE"),
+        "favorite": true,
+        "reprompt": 0,
+        "revisionDate": "2026-02-01T12:00:00Z",
+        "creationDate": "2026-01-01T00:00:00Z",
+        "deletedDate": null,
+        "fields": [
+            {
+                "name": enc(user_key, "API Key"),
+                "value": enc(user_key, "PLAINTEXT_HIDDEN_API_KEY"),
+                "type": 1,
+                "linkedId": null,
+                "futureFieldProp": "field-kept"
+            },
+            {
+                "name": enc(user_key, "Env"),
+                "value": enc(user_key, "production"),
+                "type": 0,
+                "linkedId": null
+            }
+        ],
+        "login": {
+            "username": enc(user_key, "alice@example.com"),
+            "password": enc(user_key, "PLAINTEXT_PRIMARY_PASSWORD"),
+            "totp": enc(user_key, "PLAINTEXT_JBSWY3DPEHPK3PXP"),
+            "passwordRevisionDate": "2026-01-20T00:00:00Z",
+            "uris": [
+                {
+                    "uri": enc(user_key, "https://example.com/login"),
+                    "match": 0,
+                    "uriChecksum": enc(user_key, "checksum-1"),
+                    "futureUriProp": "uri-kept"
+                }
+            ],
+            "fido2Credentials": [fido2_json],
+            "futureLoginProp": { "autofill": "strict" }
+        },
+        "passwordHistory": [
+            {
+                "password": enc(user_key, "PLAINTEXT_HISTORY_OLD_PW"),
+                "lastUsedDate": "2026-01-10T00:00:00Z",
+                "futureHistoryMeta": "manual-rotate"
+            }
+        ],
+        "sshKey": {
+            "privateKey": enc(user_key, "PLAINTEXT_SSH_PRIVATE_KEY"),
+            "publicKey": enc(user_key, "ssh-ed25519 AAAA")
+        },
+        "futureCipherProp": "cipher-kept"
+    })
+}
+
+fn sample_server_sync_json(email: &str, wrapped_user_key: &str, user_key: &UserKey) -> Value {
+    let login_cipher_json = sample_login_cipher_json(user_key);
+    let card_cipher_json = json!({
+        "object": "cipher",
+        "id": "cipher-card-1",
+        "type": 3,
+        "name": enc(user_key, "Corporate Card"),
+        "favorite": false,
+        "revisionDate": "2026-02-01T12:00:00Z",
+        "card": {
+            "cardholderName": enc(user_key, "Alice Example"),
+            "brand": enc(user_key, "Visa"),
+            "number": enc(user_key, "PLAINTEXT_CARD_4111111111111111"),
+            "expMonth": enc(user_key, "12"),
+            "expYear": enc(user_key, "2030"),
+            "code": enc(user_key, "PLAINTEXT_CVV_842")
+        }
+    });
+    let identity_cipher_json = json!({
+        "object": "cipher",
+        "id": "cipher-identity-1",
+        "type": 4,
+        "name": enc(user_key, "My Identity"),
+        "favorite": false,
+        "revisionDate": "2026-02-01T12:00:00Z",
+        "identity": {
+            "firstName": enc(user_key, "Alice"),
+            "lastName": enc(user_key, "Example"),
+            "ssn": enc(user_key, "PLAINTEXT_SSN_999_00_1234"),
+            "passportNumber": enc(user_key, "PLAINTEXT_PASSPORT_A123"),
+            "licenseNumber": enc(user_key, "PLAINTEXT_LICENSE_B456")
+        }
+    });
+    json!({
+        "object": "sync",
+        "futureTopLevel": "kept-top",
+        "profile": {
+            "object": "profile",
+            "id": "user-42",
+            "name": "Alice",
+            "email": email,
+            "emailVerified": true,
+            "premium": true,
+            "kdf": 0,
+            "kdfIterations": 1000,
+            "key": wrapped_user_key,
+            "futureProfileProp": 123
+        },
+        "folders": [
+            {
+                "object": "folder",
+                "id": "folder-work",
+                "name": enc(user_key, "Work"),
+                "creationDate": "2026-01-01T00:00:00Z",
+                "revisionDate": "2026-01-01T00:00:00Z",
+                "futureFolderProp": "work-extra"
+            }
+        ],
+        "collections": [],
+        "ciphers": [login_cipher_json, card_cipher_json, identity_cipher_json],
+        "domains": null,
+        "sends": [],
+        "policies": []
+    })
+}
+
+async fn sign_in_with_mock(
+    engine: &VaultEngine,
+    server: &MockServer,
+    email: &str,
+    password: &str,
+    pw_hash: &SecretString,
+    wrapped_user_key: &str,
+) {
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": 1000
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    let expected_hash = pw_hash.expose_secret().to_owned();
+    let wrapped_key_resp = wrapped_user_key.to_owned();
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("grant_type=password"))
+        .respond_with(move |req: &wiremock::Request| {
+            let has_hash = url::form_urlencoded::parse(&req.body)
+                .any(|(k, v)| k == "password" && v == expected_hash);
+            assert!(
+                has_hash,
+                "login request missing expected master password hash"
+            );
+            ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "token-access-1",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "token-refresh-1",
+                "Key": wrapped_key_resp,
+                "Kdf": 0,
+                "KdfIterations": 1000
+            }))
+        })
+        .expect(1)
+        .mount(server)
+        .await;
+
+    let outcome = engine
+        .sign_in(email, &SecretString::new(password), &test_device(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome, SignInOutcome::Unlocked);
+}
+
+fn assert_no_plaintext_secrets_in_file(db_path: &Path, user_key: &UserKey) {
+    let mut disk_bytes = std::fs::read(db_path).unwrap();
+    let wal_path = db_path.with_extension("sqlite-wal");
+    if wal_path.exists() {
+        disk_bytes.extend(std::fs::read(wal_path).unwrap());
+    }
+    for secret in [
+        b"correct horse battery staple".as_slice(),
+        b"PLAINTEXT_LOGIN_NOTE".as_slice(),
+        b"PLAINTEXT_HIDDEN_API_KEY".as_slice(),
+        b"PLAINTEXT_PRIMARY_PASSWORD".as_slice(),
+        b"PLAINTEXT_JBSWY3DPEHPK3PXP".as_slice(),
+        b"PLAINTEXT_PASSKEY_PRIVATE_KEY".as_slice(),
+        b"PLAINTEXT_USER_HANDLE".as_slice(),
+        b"PLAINTEXT_HISTORY_OLD_PW".as_slice(),
+        b"PLAINTEXT_SSH_PRIVATE_KEY".as_slice(),
+        b"PLAINTEXT_CARD_4111111111111111".as_slice(),
+        b"PLAINTEXT_CVV_842".as_slice(),
+        b"PLAINTEXT_SSN_999_00_1234".as_slice(),
+        b"PLAINTEXT_PASSPORT_A123".as_slice(),
+        b"PLAINTEXT_LICENSE_B456".as_slice(),
+        b"jwt-1".as_slice(),
+        b"ref-1".as_slice(),
+        user_key.as_bytes().as_slice(),
+    ] {
+        assert!(
+            !disk_bytes.windows(secret.len()).any(|w| w == secret),
+            "plaintext secret leaked to SQLite file on disk"
+        );
+    }
+}
+
+fn assert_decrypted_offline_vault(offline_engine: &VaultEngine) {
+    let folders = offline_engine.list_folders().unwrap();
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0].name, "Work");
+
+    let items = offline_engine.list_items().unwrap();
+    assert_eq!(items.len(), 3);
+
+    let login_item = offline_engine.get_item("cipher-login-1").unwrap();
+    assert_eq!(login_item.name, "Example Login");
+    assert_eq!(
+        login_item.notes.as_ref().map(SecretString::expose_secret),
+        Some("PLAINTEXT_LOGIN_NOTE")
+    );
+    let login = login_item.login.as_ref().unwrap();
+    assert_eq!(login.username.as_deref(), Some("alice@example.com"));
+    assert_eq!(
+        login.password.as_ref().map(SecretString::expose_secret),
+        Some("PLAINTEXT_PRIMARY_PASSWORD")
+    );
+    assert_eq!(
+        login.totp.as_ref().map(SecretString::expose_secret),
+        Some("PLAINTEXT_JBSWY3DPEHPK3PXP")
+    );
+    assert_eq!(login.fido2_credentials.len(), 1);
+    assert_eq!(
+        login.fido2_credentials[0].rp_id.as_deref(),
+        Some("example.com")
+    );
+    assert_eq!(
+        login.fido2_credentials[0]
+            .key_value
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("PLAINTEXT_PASSKEY_PRIVATE_KEY")
+    );
+    assert!(login_item.fields[0].is_hidden());
+
+    let card_item = offline_engine.get_item("cipher-card-1").unwrap();
+    let card = card_item.card.as_ref().unwrap();
+    assert_eq!(
+        card.number.as_ref().map(SecretString::expose_secret),
+        Some("PLAINTEXT_CARD_4111111111111111")
+    );
+    assert_eq!(
+        card.code.as_ref().map(SecretString::expose_secret),
+        Some("PLAINTEXT_CVV_842")
+    );
+
+    let identity_item = offline_engine.get_item("cipher-identity-1").unwrap();
+    let identity = identity_item.identity.as_ref().unwrap();
+    assert_eq!(
+        identity.ssn.as_ref().map(SecretString::expose_secret),
+        Some("PLAINTEXT_SSN_999_00_1234")
+    );
+}
+
+async fn sign_in_with_2fa_flow(
+    engine: &VaultEngine,
+    server: &MockServer,
+    email: &str,
+    password: &str,
+    pw_hash: &SecretString,
+    wrapped_user_key: &str,
+) {
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": 1000
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "TwoFactorProviders": [0]
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    let first = engine
+        .sign_in(email, &SecretString::new(password), &test_device(), None)
+        .await
+        .unwrap();
+    assert!(matches!(first, SignInOutcome::TwoFactorRequired(_)));
+    assert_eq!(engine.status(), VaultStatus::SignedOut);
+
+    server.reset().await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": 1000
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    let expected_hash = pw_hash.expose_secret().to_owned();
+    let wrapped_key_resp = wrapped_user_key.to_owned();
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("twoFactorToken=654321"))
+        .respond_with(move |req: &wiremock::Request| {
+            let has_hash = url::form_urlencoded::parse(&req.body)
+                .any(|(k, v)| k == "password" && v == expected_hash);
+            assert!(
+                has_hash,
+                "2FA login request missing expected master password hash"
+            );
+            ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "jwt-1",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "ref-1",
+                "Key": wrapped_key_resp
+            }))
+        })
+        .expect(1)
+        .mount(server)
+        .await;
+
+    let second = engine
+        .sign_in(
+            email,
+            &SecretString::new(password),
+            &test_device(),
+            Some(crate::api::TwoFactorAuth::totp(
+                SecretString::new("654321"),
+                false,
+            )),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second, SignInOutcome::Unlocked);
+    assert_eq!(engine.status(), VaultStatus::Unlocked);
+}
+
+#[tokio::test]
+async fn sign_in_2fa_sync_offline_restart_and_no_plaintext_on_disk() {
+    let temp = TempVaultDir::new("offline-read");
+    let server = MockServer::start().await;
+    let email = "alice@example.com";
+    let password = "correct horse battery staple";
+    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let (pw_hash, wrapped_user_key, user_key) = setup_user_crypto(email, password, kdf);
+
+    let storage = VaultStorage::open(temp.db_path()).unwrap();
+    let engine = VaultEngine::new(storage, test_client(&server)).unwrap();
+    assert_eq!(engine.status(), VaultStatus::SignedOut);
+    assert!(matches!(engine.list_items(), Err(CoreError::SignedOut)));
+
+    sign_in_with_2fa_flow(
+        &engine,
+        &server,
+        email,
+        password,
+        &pw_hash,
+        &wrapped_user_key,
+    )
+    .await;
+
+    let exported_key = engine.export_user_key_for_keystore().unwrap();
+    assert_eq!(exported_key.expose_secret(), user_key.as_bytes());
+
+    let sync_json = sample_server_sync_json(email, &wrapped_user_key, &user_key);
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("authorization", "Bearer jwt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_json))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let summary = engine.sync().await.unwrap();
+    assert_eq!(summary.ciphers, 3);
+    assert_eq!(summary.folders, 1);
+
+    drop(engine);
+    drop(server);
+
+    assert_no_plaintext_secrets_in_file(temp.db_path(), &user_key);
+
+    let reopened_storage = VaultStorage::open(temp.db_path()).unwrap();
+    let offline_engine = VaultEngine::new(reopened_storage, offline_client()).unwrap();
+    assert_eq!(offline_engine.status(), VaultStatus::Locked);
+    assert!(matches!(
+        offline_engine.list_items(),
+        Err(CoreError::VaultLocked)
+    ));
+    assert!(matches!(
+        offline_engine.export_user_key_for_keystore(),
+        Err(CoreError::VaultLocked)
+    ));
+
+    offline_engine.unlock_with_user_key(exported_key).unwrap();
+    assert_eq!(offline_engine.status(), VaultStatus::Unlocked);
+    assert_decrypted_offline_vault(&offline_engine);
+}
+
+#[tokio::test]
+async fn lock_zeroizes_and_biometric_rejects_wrong_or_tampered_keys() {
+    let server = MockServer::start().await;
+    let email = "bob@example.com";
+    let password = "strong-password-123";
+    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let (pw_hash, wrapped_user_key, _user_key) = setup_user_crypto(email, password, kdf);
+
+    let storage = VaultStorage::open_in_memory().unwrap();
+    let engine = VaultEngine::new(storage, test_client(&server)).unwrap();
+
+    sign_in_with_mock(
+        &engine,
+        &server,
+        email,
+        password,
+        &pw_hash,
+        &wrapped_user_key,
+    )
+    .await;
+    let valid_key = engine.export_user_key_for_keystore().unwrap();
+
+    engine.lock().unwrap();
+    assert_eq!(engine.status(), VaultStatus::Locked);
+    assert!(matches!(engine.list_items(), Err(CoreError::VaultLocked)));
+    assert!(matches!(
+        engine.export_user_key_for_keystore(),
+        Err(CoreError::VaultLocked)
+    ));
+
+    let wrong_key = UserKey::generate().unwrap().to_secret_bytes();
+    assert!(matches!(
+        engine.unlock_with_user_key(wrong_key),
+        Err(CoreError::Auth(_))
+    ));
+    assert_eq!(engine.status(), VaultStatus::Locked);
+
+    let short_key = SecretBytes::new(vec![1_u8; 32]);
+    assert!(matches!(
+        engine.unlock_with_user_key(short_key),
+        Err(CoreError::InvalidInput(_))
+    ));
+    assert_eq!(engine.status(), VaultStatus::Locked);
+
+    assert!(matches!(
+        engine.unlock_with_password(&SecretString::new("wrong-password")),
+        Err(CoreError::Auth(_))
+    ));
+    assert_eq!(engine.status(), VaultStatus::Locked);
+
+    engine.unlock_with_user_key(valid_key.clone()).unwrap();
+    assert_eq!(engine.status(), VaultStatus::Unlocked);
+
+    engine.lock().unwrap();
+    engine
+        .unlock_with_password(&SecretString::new(password))
+        .unwrap();
+    assert_eq!(engine.status(), VaultStatus::Unlocked);
+
+    engine.lock().unwrap();
+    engine.sign_out().unwrap();
+    assert_eq!(engine.status(), VaultStatus::SignedOut);
+    assert!(matches!(
+        engine.unlock_with_user_key(valid_key),
+        Err(CoreError::SignedOut)
+    ));
+    assert!(matches!(engine.lock(), Err(CoreError::SignedOut)));
+}
+
+#[tokio::test]
+async fn unlock_with_user_key_rejects_tampered_sqlite_verifier() {
+    let storage = VaultStorage::open_in_memory().unwrap();
+    let server = MockServer::start().await;
+    let email = "tamper@example.com";
+    let password = "tamper-test-password";
+    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let (pw_hash, wrapped_user_key, _) = setup_user_crypto(email, password, kdf);
+
+    let storage_handle = storage;
+    let engine = VaultEngine::new(storage_handle, test_client(&server)).unwrap();
+    sign_in_with_mock(
+        &engine,
+        &server,
+        email,
+        password,
+        &pw_hash,
+        &wrapped_user_key,
+    )
+    .await;
+    let valid_key = engine.export_user_key_for_keystore().unwrap();
+    engine.lock().unwrap();
+
+    let wrong_key = UserKey::generate().unwrap();
+    let forged_verifier = EncString::encrypt(
+        b"real-coffee:user-key-verifier:v1",
+        wrong_key.as_symmetric_key(),
+    )
+    .unwrap()
+    .to_string();
+    engine
+        .storage()
+        .set_user_key_verifier(&forged_verifier)
+        .unwrap();
+
+    assert!(matches!(
+        engine.unlock_with_user_key(valid_key),
+        Err(CoreError::Auth(_))
+    ));
+    assert_eq!(engine.status(), VaultStatus::Locked);
+}
+
+async fn setup_synced_engine(
+    server: &MockServer,
+    email: &str,
+    password: &str,
+) -> (VaultEngine, UserKey) {
+    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let (pw_hash, wrapped_user_key, user_key) = setup_user_crypto(email, password, kdf);
+    let storage = VaultStorage::open_in_memory().unwrap();
+    let engine = VaultEngine::new(storage, test_client(server)).unwrap();
+    sign_in_with_mock(
+        &engine,
+        server,
+        email,
+        password,
+        &pw_hash,
+        &wrapped_user_key,
+    )
+    .await;
+
+    server.reset().await;
+
+    let sync_json = sample_server_sync_json(email, &wrapped_user_key, &user_key);
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_json))
+        .expect(1)
+        .mount(server)
+        .await;
+    engine.sync().await.unwrap();
+    server.reset().await;
+    (engine, user_key)
+}
+
+#[tokio::test]
+async fn create_folder_and_create_soft_delete_and_restore_item() {
+    let server = MockServer::start().await;
+    let (engine, user_key) = setup_synced_engine(&server, "crud1@example.com", "pw-123").await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/folders"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "object": "folder",
+                "id": "folder-personal",
+                "name": body["name"],
+                "revisionDate": "2026-03-01T00:00:00Z"
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let created_folder = engine.create_folder("Personal").await.unwrap();
+    assert_eq!(created_folder.id, "folder-personal");
+    assert_eq!(created_folder.name, "Personal");
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "object": "cipher",
+                "id": "cipher-created-1",
+                "folderId": body["folderId"],
+                "type": body["type"],
+                "name": body["name"],
+                "notes": body["notes"],
+                "favorite": body["favorite"],
+                "login": body["login"],
+                "revisionDate": "2026-03-01T00:01:00Z"
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut new_item = NewVaultItem::login(
+        "New Site",
+        VaultLogin {
+            username: Some("crud-user".to_owned()),
+            password: Some(SecretString::new("initial-secret")),
+            uris: vec![VaultLoginUri {
+                uri: Some("https://new.example.com".to_owned()),
+                match_type: Some(0),
+            }],
+            ..VaultLogin::default()
+        },
+    );
+    new_item.folder_id = Some("folder-personal".to_owned());
+    let created_item = engine.create_item(&new_item).await.unwrap();
+    assert_eq!(created_item.id, "cipher-created-1");
+    assert_eq!(created_item.name, "New Site");
+
+    server.reset().await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-created-1/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    engine.soft_delete_item("cipher-created-1").await.unwrap();
+    assert!(
+        engine
+            .list_items()
+            .unwrap()
+            .iter()
+            .all(|i| i.id != "cipher-created-1")
+    );
+    let deleted = engine.list_deleted_items().unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0].id, "cipher-created-1");
+    assert!(deleted[0].deleted_date.is_some());
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-created-1/restore"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "cipher",
+            "id": "cipher-created-1",
+            "type": 1,
+            "name": enc(&user_key, "New Site"),
+            "favorite": false,
+            "deletedDate": null,
+            "revisionDate": "2026-03-01T00:05:00Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let restored = engine.restore_item("cipher-created-1").await.unwrap();
+    assert_eq!(restored.deleted_date, None);
+    assert_eq!(engine.list_deleted_items().unwrap(), Vec::new());
+}
+
+#[tokio::test]
+async fn update_item_preserves_unknown_fields_and_fido2_and_detects_revision_conflicts() {
+    let server = MockServer::start().await;
+    let (engine, _user_key) = setup_synced_engine(&server, "crud2@example.com", "pw-456").await;
+
+    let mut existing = engine.get_item("cipher-login-1").unwrap();
+    let stale_copy = existing.clone();
+    existing.login.as_mut().unwrap().password = Some(SecretString::new("ROTATED_PASSWORD"));
+    existing.notes = Some(SecretString::new("UPDATED_NOTES"));
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-login-1"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["lastKnownRevisionDate"], json!("2026-02-01T12:00:00Z"));
+            assert_eq!(body["futureCipherProp"], json!("cipher-kept"));
+            assert_eq!(
+                body["login"]["futureLoginProp"],
+                json!({ "autofill": "strict" })
+            );
+            assert_eq!(body["login"]["uris"][0]["futureUriProp"], json!("uri-kept"));
+            assert_eq!(
+                body["login"]["fido2Credentials"][0]["futurePasskeyMeta"],
+                json!({ "transports": ["internal"] })
+            );
+            assert_eq!(body["fields"][0]["futureFieldProp"], json!("field-kept"));
+            assert_eq!(
+                body["passwordHistory"][0]["futureHistoryMeta"],
+                json!("manual-rotate")
+            );
+            assert!(body["sshKey"]["publicKey"].is_string());
+
+            let mut resp = body;
+            resp["id"] = json!("cipher-login-1");
+            resp["object"] = json!("cipher");
+            resp["revisionDate"] = json!("2026-03-01T00:02:00Z");
+            ResponseTemplate::new(200).set_body_json(resp)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let updated = engine.update_item(&existing).await.unwrap();
+    assert_eq!(
+        updated.revision_date.as_deref(),
+        Some("2026-03-01T00:02:00Z")
+    );
+    assert_eq!(
+        updated
+            .login
+            .as_ref()
+            .unwrap()
+            .password
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("ROTATED_PASSWORD")
+    );
+
+    let cached_wire = engine
+        .storage()
+        .get_cipher("cipher-login-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cached_wire.extra.get("futureCipherProp"),
+        Some(&json!("cipher-kept"))
+    );
+    assert_eq!(
+        cached_wire
+            .login
+            .as_ref()
+            .unwrap()
+            .fido2_credentials
+            .as_ref()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let local_conflict = engine.update_item(&stale_copy).await.unwrap_err();
+    assert!(matches!(local_conflict, CoreError::Conflict(_)));
+
+    server.reset().await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-login-1"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "Message": "The cipher you are updating is out of date. Please save your work, sync your vault, and try again."
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let server_conflict = engine.update_item(&updated).await.unwrap_err();
+    assert!(matches!(server_conflict, CoreError::Conflict(_)));
+}
+
+#[test]
+fn decrypt_cipher_supports_per_cipher_wrapped_key() {
+    let user_key = UserKey::generate().unwrap();
+    let per_cipher_key = crate::crypto::SymmetricKey::generate().unwrap();
+    let wrapped_cipher_key =
+        EncString::encrypt(per_cipher_key.as_bytes(), user_key.as_symmetric_key())
+            .unwrap()
+            .to_string();
+
+    let cipher = crate::model::Cipher {
+        object: Some("cipher".to_owned()),
+        id: "per-key-1".to_owned(),
+        organization_id: None,
+        folder_id: None,
+        cipher_type: CipherType::LOGIN,
+        name: enc_sym(&per_cipher_key, "Per-Key Item"),
+        notes: Some(enc_sym(&per_cipher_key, "per-key-notes")),
+        favorite: false,
+        reprompt: None,
+        fields: Some(vec![Field {
+            name: Some(enc_sym(&per_cipher_key, "pin")),
+            value: Some(enc_sym(&per_cipher_key, "1234")),
+            field_type: 1,
+            linked_id: None,
+            extra: std::collections::BTreeMap::new(),
+        }]),
+        login: Some(Login {
+            username: Some(enc_sym(&per_cipher_key, "per-key-user")),
+            password: Some(enc_sym(&per_cipher_key, "per-key-pass")),
+            totp: None,
+            uri: None,
+            uris: Some(vec![LoginUri {
+                uri: Some(enc_sym(&per_cipher_key, "https://perkey.example")),
+                match_type: Some(0),
+                uri_checksum: None,
+                extra: std::collections::BTreeMap::new(),
+            }]),
+            password_revision_date: None,
+            fido2_credentials: Some(vec![Fido2Credential {
+                credential_id: Some(enc_sym(&per_cipher_key, "per-key-cred")),
+                ..Fido2Credential::default()
+            }]),
+            extra: std::collections::BTreeMap::new(),
+        }),
+        secure_note: None,
+        card: None,
+        identity: None,
+        key: Some(wrapped_cipher_key),
+        attachments: None,
+        collection_ids: None,
+        organization_use_totp: None,
+        edit: None,
+        view_password: None,
+        revision_date: Some("2026-01-01T00:00:00Z".to_owned()),
+        creation_date: None,
+        deleted_date: None,
+        password_history: Some(vec![PasswordHistory {
+            password: Some(enc_sym(&per_cipher_key, "old-per-key-pass")),
+            last_used_date: Some("2025-12-01T00:00:00Z".to_owned()),
+            extra: std::collections::BTreeMap::new(),
+        }]),
+        extra: std::collections::BTreeMap::new(),
+    };
+
+    let decrypted = super::codec::decrypt_cipher(&cipher, &user_key).unwrap();
+    assert_eq!(decrypted.name, "Per-Key Item");
+    assert_eq!(
+        decrypted.login.as_ref().unwrap().username.as_deref(),
+        Some("per-key-user")
+    );
+    assert_eq!(
+        decrypted
+            .login
+            .as_ref()
+            .unwrap()
+            .password
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("per-key-pass")
+    );
+    assert_eq!(
+        decrypted.login.as_ref().unwrap().fido2_credentials[0]
+            .credential_id
+            .as_deref(),
+        Some("per-key-cred")
+    );
+    assert_eq!(
+        decrypted.password_history[0]
+            .password
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("old-per-key-pass")
+    );
+}
+
+#[tokio::test]
+async fn sign_in_falls_back_to_sync_profile_key_and_supports_sync_while_locked() {
+    let server = MockServer::start().await;
+    let email = "fallback@example.com";
+    let password = "fallback-password-123";
+    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let (_pw_hash, wrapped_user_key, user_key) = setup_user_crypto(email, password, kdf);
+
+    let storage = VaultStorage::open_in_memory().unwrap();
+    let engine = VaultEngine::new(storage, test_client(&server)).unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": 1000
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "jwt-fallback",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let initial_sync = sample_server_sync_json(email, &wrapped_user_key, &user_key);
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(initial_sync))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let outcome = engine
+        .sign_in(email, &SecretString::new(password), &test_device(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome, SignInOutcome::Unlocked);
+    assert_eq!(engine.profile().unwrap().unwrap().email, email);
+    assert!(engine.last_sync_at_ms().unwrap().is_some());
+
+    let exported = engine.export_user_key_for_keystore().unwrap();
+    engine.lock().unwrap();
+    server.reset().await;
+
+    let mut locked_sync = sample_server_sync_json(email, &wrapped_user_key, &user_key);
+    locked_sync["ciphers"].as_array_mut().unwrap().push(json!({
+        "object": "cipher",
+        "id": "cipher-while-locked",
+        "type": 2,
+        "name": enc(&user_key, "Synced While Locked"),
+        "notes": enc(&user_key, "locked-sync-note"),
+        "secureNote": { "type": 0 }
+    }));
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(locked_sync))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let sync_summary = engine.sync().await.unwrap();
+    assert_eq!(sync_summary.ciphers, 4);
+    assert_eq!(engine.status(), VaultStatus::Locked);
+
+    engine.unlock_with_user_key(exported).unwrap();
+    let added = engine.get_item("cipher-while-locked").unwrap();
+    assert_eq!(added.name, "Synced While Locked");
+    assert_eq!(
+        added.notes.as_ref().map(SecretString::expose_secret),
+        Some("locked-sync-note")
+    );
+}
+
+#[tokio::test]
+async fn create_card_identity_note_and_empty_restore_roundtrip() {
+    let server = MockServer::start().await;
+    let (engine, _user_key) = setup_synced_engine(&server, "types@example.com", "pw-789").await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(|req: &wiremock::Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            let id = match body["type"].as_u64() {
+                Some(2) => "note-new",
+                Some(3) => "card-new",
+                _ => "id-new",
+            };
+            body["id"] = json!(id);
+            body["object"] = json!("cipher");
+            body["revisionDate"] = json!("2026-04-01T00:00:00Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let mut note = NewVaultItem::secure_note("Recovery Keys", Some(SecretString::new("note-body")));
+    note.fields = vec![
+        VaultField::hidden("Master PIN", SecretString::new("9876")),
+        VaultField::boolean("Verified", "true"),
+        VaultField::linked("LinkedField", 100, Some("val".to_owned())),
+    ];
+    let created_note = engine.create_item(&note).await.unwrap();
+    assert_eq!(created_note.id, "note-new");
+    assert!(created_note.fields[0].is_hidden());
+    assert!(!created_note.fields[1].is_hidden());
+
+    let card = NewVaultItem::card(
+        "Travel Card",
+        VaultCard {
+            cardholder_name: Some("Alice".to_owned()),
+            brand: Some("Mastercard".to_owned()),
+            number: Some(SecretString::new("5500111122223333")),
+            exp_month: Some("08".to_owned()),
+            exp_year: Some("2029".to_owned()),
+            code: Some(SecretString::new("321")),
+        },
+    );
+    let created_card = engine.create_item(&card).await.unwrap();
+    assert_eq!(
+        created_card
+            .card
+            .as_ref()
+            .unwrap()
+            .number
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("5500111122223333")
+    );
+
+    let identity = NewVaultItem::identity(
+        "Passport",
+        VaultIdentity {
+            first_name: Some("Alice".to_owned()),
+            ssn: Some(SecretString::new("123-45-6789")),
+            passport_number: Some(SecretString::new("P998877")),
+            license_number: Some(SecretString::new("DL1122")),
+            ..VaultIdentity::default()
+        },
+    );
+    let created_id = engine.create_item(&identity).await.unwrap();
+    assert_eq!(
+        created_id
+            .identity
+            .as_ref()
+            .unwrap()
+            .passport_number
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("P998877")
+    );
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/note-new/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/note-new/restore"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    engine.soft_delete_item("note-new").await.unwrap();
+    let restored = engine.restore_item("note-new").await.unwrap();
+    assert_eq!(restored.deleted_date, None);
+}

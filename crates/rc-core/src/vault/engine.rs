@@ -1,0 +1,821 @@
+use crate::api::{
+    AuthSession, DeviceType, LoginOutcome, LoginRequest, TwoFactorAuth, TwoFactorChallenge,
+    VaultwardenClient,
+};
+use crate::crypto::{
+    EncString, KdfConfig, MasterKey, UserKey, derive_master_key, derive_master_password_hash,
+    normalize_email, stretch_master_key,
+};
+use crate::error::CoreError;
+use crate::model::{
+    CipherRequest, FolderRequest, NewVaultItem, VaultFolder, VaultItem, VaultProfile,
+};
+use crate::secret::{SecretBytes, SecretString};
+use crate::storage::{AccountRecord, VaultStorage};
+use crate::vault::codec::{
+    decrypt_cipher, decrypt_folder, encrypt_folder_request, encrypt_new_item, encrypt_update_item,
+    profile_to_domain,
+};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+
+const USER_KEY_VERIFIER_PLAINTEXT: &[u8] = b"real-coffee:user-key-verifier:v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultStatus {
+    SignedOut,
+    Locked,
+    Unlocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub device_type: DeviceType,
+    pub device_identifier: String,
+    pub device_name: String,
+}
+
+impl DeviceInfo {
+    #[must_use]
+    pub fn new(
+        device_type: DeviceType,
+        device_identifier: impl Into<String>,
+        device_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            device_type,
+            device_identifier: device_identifier.into(),
+            device_name: device_name.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInOutcome {
+    Unlocked,
+    TwoFactorRequired(TwoFactorChallenge),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncSummary {
+    pub ciphers: usize,
+    pub folders: usize,
+    pub collections: usize,
+    pub synced_at_ms: i64,
+}
+
+#[derive(Clone)]
+struct AuthTokens {
+    access_token: SecretString,
+    refresh_token: Option<SecretString>,
+}
+
+impl AuthTokens {
+    fn from_session(session: &AuthSession) -> Self {
+        Self {
+            access_token: session.access_token.clone(),
+            refresh_token: session.refresh_token.clone(),
+        }
+    }
+}
+
+enum SessionState {
+    SignedOut,
+    Locked {
+        account: AccountRecord,
+        auth: Option<AuthTokens>,
+    },
+    Unlocked {
+        account: AccountRecord,
+        auth: Option<AuthTokens>,
+        user_key: UserKey,
+    },
+}
+
+struct InnerState {
+    epoch: u64,
+    session: SessionState,
+}
+
+pub struct VaultEngine {
+    storage: VaultStorage,
+    client: VaultwardenClient,
+    state: RwLock<InnerState>,
+}
+
+impl std::fmt::Debug for VaultEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultEngine")
+            .field("status", &self.status())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VaultEngine {
+    pub fn new(storage: VaultStorage, client: VaultwardenClient) -> Result<Self, CoreError> {
+        let initial_session = match storage.load_account()? {
+            Some(account) => SessionState::Locked {
+                account,
+                auth: None,
+            },
+            None => SessionState::SignedOut,
+        };
+        Ok(Self {
+            storage,
+            client,
+            state: RwLock::new(InnerState {
+                epoch: 0,
+                session: initial_session,
+            }),
+        })
+    }
+
+    #[must_use]
+    pub fn storage(&self) -> &VaultStorage {
+        &self.storage
+    }
+
+    #[must_use]
+    pub fn status(&self) -> VaultStatus {
+        let Ok(guard) = self.state.read() else {
+            return VaultStatus::SignedOut;
+        };
+        match guard.session {
+            SessionState::SignedOut => VaultStatus::SignedOut,
+            SessionState::Locked { .. } => VaultStatus::Locked,
+            SessionState::Unlocked { .. } => VaultStatus::Unlocked,
+        }
+    }
+
+    fn read_state(&self) -> Result<RwLockReadGuard<'_, InnerState>, CoreError> {
+        self.state
+            .read()
+            .map_err(|_| CoreError::Storage("vault session lock poisoned".to_owned()))
+    }
+
+    fn write_state(&self) -> Result<RwLockWriteGuard<'_, InnerState>, CoreError> {
+        self.state
+            .write()
+            .map_err(|_| CoreError::Storage("vault session lock poisoned".to_owned()))
+    }
+
+    pub async fn sign_in(
+        &self,
+        email: &str,
+        master_password: &SecretString,
+        device: &DeviceInfo,
+        two_factor: Option<TwoFactorAuth>,
+    ) -> Result<SignInOutcome, CoreError> {
+        let normalized_email = normalize_email(email);
+        if normalized_email.is_empty() {
+            return Err(CoreError::InvalidInput("email cannot be empty".to_owned()));
+        }
+        if master_password.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "master password cannot be empty".to_owned(),
+            ));
+        }
+
+        let kdf = self.client.prelogin(&normalized_email).await?;
+        let master_key = derive_master_key(master_password, &normalized_email, kdf)?;
+        let password_hash = derive_master_password_hash(&master_key, master_password);
+
+        let mut login_req = LoginRequest::new(
+            &normalized_email,
+            password_hash,
+            device.device_type,
+            &device.device_identifier,
+            &device.device_name,
+        );
+        if let Some(tf) = two_factor {
+            login_req = login_req.with_two_factor(tf);
+        }
+
+        let session = match self.client.login(&login_req).await? {
+            LoginOutcome::TwoFactorRequired(challenge) => {
+                return Ok(SignInOutcome::TwoFactorRequired(challenge));
+            }
+            LoginOutcome::Authenticated(session) => session,
+        };
+
+        let resolved_kdf = session.kdf.unwrap_or(kdf);
+        let effective_master_key = if resolved_kdf == kdf {
+            master_key
+        } else {
+            derive_master_key(master_password, &normalized_email, resolved_kdf)?
+        };
+
+        if session.encrypted_user_key.is_some() {
+            self.finish_sign_in_with_master_key(
+                normalized_email,
+                resolved_kdf,
+                &session,
+                None,
+                &effective_master_key,
+            )?;
+            return Ok(SignInOutcome::Unlocked);
+        }
+
+        let sync_response = self.client.sync(&session.access_token).await?;
+        let profile = sync_response.profile.as_ref().ok_or_else(|| {
+            CoreError::Auth("server response missing encrypted user key and profile".to_owned())
+        })?;
+        let mut merged_session = session;
+        merged_session.encrypted_user_key.clone_from(&profile.key);
+        merged_session.private_key.clone_from(&profile.private_key);
+        let user_id = Some(profile.id.clone());
+
+        self.finish_sign_in_with_master_key(
+            normalized_email,
+            resolved_kdf,
+            &merged_session,
+            user_id,
+            &effective_master_key,
+        )?;
+        self.storage.apply_sync(&sync_response, now_epoch_ms())?;
+        Ok(SignInOutcome::Unlocked)
+    }
+
+    pub fn establish_session(
+        &self,
+        email: &str,
+        kdf: KdfConfig,
+        session: &AuthSession,
+        master_password: &SecretString,
+    ) -> Result<(), CoreError> {
+        let normalized_email = normalize_email(email);
+        if normalized_email.is_empty() {
+            return Err(CoreError::InvalidInput("email cannot be empty".to_owned()));
+        }
+        if master_password.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "master password cannot be empty".to_owned(),
+            ));
+        }
+        let master_key = derive_master_key(master_password, &normalized_email, kdf)?;
+        self.finish_sign_in_with_master_key(normalized_email, kdf, session, None, &master_key)
+    }
+
+    fn finish_sign_in_with_master_key(
+        &self,
+        email: String,
+        kdf: KdfConfig,
+        session: &AuthSession,
+        user_id: Option<String>,
+        master_key: &MasterKey,
+    ) -> Result<(), CoreError> {
+        let encrypted_user_key = session
+            .encrypted_user_key
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::Auth("missing encrypted user key".to_owned()))?
+            .clone();
+
+        let stretched = stretch_master_key(master_key)?;
+        let parsed_key = EncString::parse(&encrypted_user_key)
+            .map_err(|err| CoreError::Auth(format!("invalid encrypted user key: {err}")))?;
+        let user_key = UserKey::decrypt(&parsed_key, &stretched)
+            .map_err(|_| CoreError::Auth("invalid master password".to_owned()))?;
+
+        let verifier = build_user_key_verifier(&user_key)?;
+        let account = AccountRecord {
+            user_id,
+            email,
+            kdf,
+            encrypted_user_key,
+            encrypted_private_key: session.private_key.clone(),
+            user_key_verifier: Some(verifier),
+        };
+        let auth = AuthTokens::from_session(session);
+
+        let mut guard = self.write_state()?;
+        self.storage.save_account(&account)?;
+        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.session = SessionState::Unlocked {
+            account,
+            auth: Some(auth),
+            user_key,
+        };
+        Ok(())
+    }
+
+    pub fn attach_session(&self, session: &AuthSession) -> Result<(), CoreError> {
+        let mut guard = self.write_state()?;
+        let new_auth = AuthTokens::from_session(session);
+        match &mut guard.session {
+            SessionState::SignedOut => Err(CoreError::SignedOut),
+            SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
+                *auth = Some(new_auth);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn unlock_with_password(&self, master_password: &SecretString) -> Result<(), CoreError> {
+        if master_password.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "master password cannot be empty".to_owned(),
+            ));
+        }
+
+        let mut guard = self.write_state()?;
+        let (account, auth) = match &guard.session {
+            SessionState::SignedOut => return Err(CoreError::SignedOut),
+            SessionState::Locked { account, auth }
+            | SessionState::Unlocked { account, auth, .. } => (account.clone(), auth.clone()),
+        };
+
+        let master_key = derive_master_key(master_password, &account.email, account.kdf)?;
+        let stretched = stretch_master_key(&master_key)?;
+        let parsed_key = EncString::parse(&account.encrypted_user_key)?;
+        let user_key = UserKey::decrypt(&parsed_key, &stretched)
+            .map_err(|_| CoreError::Auth("invalid master password".to_owned()))?;
+
+        let mut updated_account = account;
+        if let Some(verifier) = self.storage.load_user_key_verifier()? {
+            verify_user_key_against_verifier(&user_key, &verifier)?;
+            updated_account.user_key_verifier = Some(verifier);
+        } else {
+            let verifier = build_user_key_verifier(&user_key)?;
+            self.storage.set_user_key_verifier(&verifier)?;
+            updated_account.user_key_verifier = Some(verifier);
+        }
+
+        guard.session = SessionState::Unlocked {
+            account: updated_account,
+            auth,
+            user_key,
+        };
+        Ok(())
+    }
+
+    pub fn export_user_key_for_keystore(&self) -> Result<SecretBytes, CoreError> {
+        let guard = self.read_state()?;
+        match &guard.session {
+            SessionState::SignedOut => Err(CoreError::SignedOut),
+            SessionState::Locked { .. } => Err(CoreError::VaultLocked),
+            SessionState::Unlocked { user_key, .. } => Ok(user_key.to_secret_bytes()),
+        }
+    }
+
+    pub fn unlock_with_user_key(&self, user_key_bytes: SecretBytes) -> Result<(), CoreError> {
+        let candidate_key = UserKey::from_secret_bytes(&user_key_bytes)?;
+        drop(user_key_bytes);
+        let mut guard = self.write_state()?;
+        let (account, auth) = match &guard.session {
+            SessionState::SignedOut => return Err(CoreError::SignedOut),
+            SessionState::Locked { account, auth }
+            | SessionState::Unlocked { account, auth, .. } => (account.clone(), auth.clone()),
+        };
+
+        let verifier = self
+            .storage
+            .load_user_key_verifier()?
+            .ok_or_else(|| CoreError::Auth("no user key verifier stored".to_owned()))?;
+        verify_user_key_against_verifier(&candidate_key, &verifier)?;
+
+        let mut updated_account = account;
+        updated_account.user_key_verifier = Some(verifier);
+        guard.session = SessionState::Unlocked {
+            account: updated_account,
+            auth,
+            user_key: candidate_key,
+        };
+        Ok(())
+    }
+
+    pub fn lock(&self) -> Result<(), CoreError> {
+        let mut guard = self.write_state()?;
+        let prev = std::mem::replace(&mut guard.session, SessionState::SignedOut);
+        match prev {
+            SessionState::Unlocked {
+                account,
+                auth,
+                user_key,
+            } => {
+                drop(user_key);
+                guard.session = SessionState::Locked { account, auth };
+                Ok(())
+            }
+            SessionState::Locked { account, auth } => {
+                guard.session = SessionState::Locked { account, auth };
+                Ok(())
+            }
+            SessionState::SignedOut => Err(CoreError::SignedOut),
+        }
+    }
+
+    pub fn sign_out(&self) -> Result<(), CoreError> {
+        let mut guard = self.write_state()?;
+        guard.epoch = guard.epoch.wrapping_add(1);
+        let prev = std::mem::replace(&mut guard.session, SessionState::SignedOut);
+        drop(prev);
+        self.storage.clear_all()?;
+        Ok(())
+    }
+
+    pub async fn sync(&self) -> Result<SyncSummary, CoreError> {
+        let (epoch, access_token, refresh_token) = self.signed_in_tokens()?;
+        let sync_response = match self.client.sync(&access_token).await {
+            Ok(resp) => resp,
+            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
+                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
+                self.client.sync(&refreshed).await?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let synced_at_ms = now_epoch_ms();
+        let guard = self.read_state()?;
+        if guard.epoch != epoch || matches!(guard.session, SessionState::SignedOut) {
+            return Err(CoreError::SignedOut);
+        }
+        self.storage.apply_sync(&sync_response, synced_at_ms)?;
+        Ok(SyncSummary {
+            ciphers: sync_response.ciphers.len(),
+            folders: sync_response.folders.len(),
+            collections: sync_response.collections.len(),
+            synced_at_ms,
+        })
+    }
+
+    pub fn last_sync_at_ms(&self) -> Result<Option<i64>, CoreError> {
+        let guard = self.read_state()?;
+        if matches!(guard.session, SessionState::SignedOut) {
+            return Err(CoreError::SignedOut);
+        }
+        self.storage.last_sync_at_ms()
+    }
+
+    pub fn profile(&self) -> Result<Option<VaultProfile>, CoreError> {
+        let guard = self.read_state()?;
+        if matches!(guard.session, SessionState::SignedOut) {
+            return Err(CoreError::SignedOut);
+        }
+        self.storage
+            .load_profile()?
+            .as_ref()
+            .map(profile_to_domain)
+            .transpose()
+    }
+
+    pub fn list_items(&self) -> Result<Vec<VaultItem>, CoreError> {
+        self.list_filtered_items(|item| item.deleted_date.is_none())
+    }
+
+    pub fn list_deleted_items(&self) -> Result<Vec<VaultItem>, CoreError> {
+        self.list_filtered_items(|item| item.deleted_date.is_some())
+    }
+
+    pub fn list_all_items(&self) -> Result<Vec<VaultItem>, CoreError> {
+        self.list_filtered_items(|_| true)
+    }
+
+    fn list_filtered_items(
+        &self,
+        predicate: impl Fn(&VaultItem) -> bool,
+    ) -> Result<Vec<VaultItem>, CoreError> {
+        let guard = self.read_state()?;
+        let user_key = unlocked_key(&guard)?;
+        let ciphers = self.storage.list_ciphers()?;
+        let mut items = Vec::with_capacity(ciphers.len());
+        for cipher in &ciphers {
+            let item = decrypt_cipher(cipher, user_key)?;
+            if predicate(&item) {
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn get_item(&self, item_id: &str) -> Result<VaultItem, CoreError> {
+        let guard = self.read_state()?;
+        let user_key = unlocked_key(&guard)?;
+        let cipher = self
+            .storage
+            .get_cipher(item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("cipher {item_id} not found")))?;
+        decrypt_cipher(&cipher, user_key)
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<VaultFolder>, CoreError> {
+        let guard = self.read_state()?;
+        let user_key = unlocked_key(&guard)?;
+        let folders = self.storage.list_folders()?;
+        let mut out = Vec::with_capacity(folders.len());
+        for folder in &folders {
+            out.push(decrypt_folder(folder, user_key)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_folder(&self, folder_id: &str) -> Result<VaultFolder, CoreError> {
+        let guard = self.read_state()?;
+        let user_key = unlocked_key(&guard)?;
+        let folder = self
+            .storage
+            .get_folder(folder_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("folder {folder_id} not found")))?;
+        decrypt_folder(&folder, user_key)
+    }
+
+    pub async fn create_item(&self, item: &NewVaultItem) -> Result<VaultItem, CoreError> {
+        let (epoch, access_token, refresh_token, request) = {
+            let guard = self.read_state()?;
+            let user_key = unlocked_key(&guard)?;
+            let (access_token, refresh_token) = unlocked_tokens(&guard)?;
+            let req = encrypt_new_item(item, user_key)?;
+            (guard.epoch, access_token, refresh_token, req)
+        };
+
+        let created = match self.client.create_cipher(&access_token, &request).await {
+            Ok(cipher) => cipher,
+            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
+                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
+                self.client.create_cipher(&refreshed, &request).await?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let guard = self.read_state()?;
+        if guard.epoch != epoch {
+            return Err(CoreError::SignedOut);
+        }
+        self.storage.upsert_cipher(&created)?;
+        let user_key = unlocked_key(&guard)?;
+        decrypt_cipher(&created, user_key)
+    }
+
+    pub async fn update_item(&self, item: &VaultItem) -> Result<VaultItem, CoreError> {
+        let (epoch, access_token, refresh_token, request) = {
+            let guard = self.read_state()?;
+            let user_key = unlocked_key(&guard)?;
+            let (access_token, refresh_token) = unlocked_tokens(&guard)?;
+            let existing = self
+                .storage
+                .get_cipher(&item.id)?
+                .ok_or_else(|| CoreError::NotFound(format!("cipher {} not found", item.id)))?;
+
+            if existing.revision_date != item.revision_date {
+                return Err(CoreError::Conflict(
+                    "cipher revision date does not match cached state; sync and retry".to_owned(),
+                ));
+            }
+
+            let req: CipherRequest = encrypt_update_item(&existing, item, user_key)?;
+            (guard.epoch, access_token, refresh_token, req)
+        };
+
+        let updated = match self
+            .client
+            .update_cipher(&access_token, &item.id, &request)
+            .await
+        {
+            Ok(cipher) => cipher,
+            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
+                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
+                self.client
+                    .update_cipher(&refreshed, &item.id, &request)
+                    .await
+                    .map_err(map_conflict_error)?
+            }
+            Err(err) => return Err(map_conflict_error(err)),
+        };
+
+        let guard = self.read_state()?;
+        if guard.epoch != epoch {
+            return Err(CoreError::SignedOut);
+        }
+        self.storage.upsert_cipher(&updated)?;
+        let user_key = unlocked_key(&guard)?;
+        decrypt_cipher(&updated, user_key)
+    }
+
+    pub async fn soft_delete_item(&self, item_id: &str) -> Result<(), CoreError> {
+        let (epoch, access_token, refresh_token) = {
+            let guard = self.read_state()?;
+            let _ = unlocked_key(&guard)?;
+            let (access_token, refresh_token) = unlocked_tokens(&guard)?;
+            if self.storage.get_cipher(item_id)?.is_none() {
+                return Err(CoreError::NotFound(format!("cipher {item_id} not found")));
+            }
+            (guard.epoch, access_token, refresh_token)
+        };
+
+        match self.client.soft_delete_cipher(&access_token, item_id).await {
+            Ok(()) => {}
+            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
+                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
+                self.client.soft_delete_cipher(&refreshed, item_id).await?;
+            }
+            Err(err) => return Err(err),
+        }
+
+        let guard = self.read_state()?;
+        if guard.epoch != epoch {
+            return Err(CoreError::SignedOut);
+        }
+        self.storage
+            .mark_cipher_deleted(item_id, &now_utc_iso8601())?;
+        Ok(())
+    }
+
+    pub async fn restore_item(&self, item_id: &str) -> Result<VaultItem, CoreError> {
+        let (epoch, access_token, refresh_token) = {
+            let guard = self.read_state()?;
+            let _ = unlocked_key(&guard)?;
+            let (access_token, refresh_token) = unlocked_tokens(&guard)?;
+            if self.storage.get_cipher(item_id)?.is_none() {
+                return Err(CoreError::NotFound(format!("cipher {item_id} not found")));
+            }
+            (guard.epoch, access_token, refresh_token)
+        };
+
+        let restored = match self.client.restore_cipher(&access_token, item_id).await {
+            Ok(cipher) => cipher,
+            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
+                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
+                self.client.restore_cipher(&refreshed, item_id).await?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let guard = self.read_state()?;
+        if guard.epoch != epoch {
+            return Err(CoreError::SignedOut);
+        }
+
+        let cipher = if let Some(cipher) = restored {
+            self.storage.upsert_cipher(&cipher)?;
+            cipher
+        } else {
+            self.storage.clear_cipher_deleted(item_id)?;
+            self.storage
+                .get_cipher(item_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("cipher {item_id} not found")))?
+        };
+
+        let user_key = unlocked_key(&guard)?;
+        decrypt_cipher(&cipher, user_key)
+    }
+
+    pub async fn create_folder(&self, name: &str) -> Result<VaultFolder, CoreError> {
+        let (epoch, access_token, refresh_token, request) = {
+            let guard = self.read_state()?;
+            let user_key = unlocked_key(&guard)?;
+            let (access_token, refresh_token) = unlocked_tokens(&guard)?;
+            let req: FolderRequest = encrypt_folder_request(name, user_key)?;
+            (guard.epoch, access_token, refresh_token, req)
+        };
+
+        let created = match self.client.create_folder(&access_token, &request).await {
+            Ok(folder) => folder,
+            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
+                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
+                self.client.create_folder(&refreshed, &request).await?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let guard = self.read_state()?;
+        if guard.epoch != epoch {
+            return Err(CoreError::SignedOut);
+        }
+        self.storage.upsert_folder(&created)?;
+        let user_key = unlocked_key(&guard)?;
+        decrypt_folder(&created, user_key)
+    }
+
+    fn signed_in_tokens(&self) -> Result<(u64, SecretString, Option<SecretString>), CoreError> {
+        let guard = self.read_state()?;
+        let auth = match &guard.session {
+            SessionState::SignedOut => return Err(CoreError::SignedOut),
+            SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
+                auth.as_ref().ok_or_else(|| {
+                    CoreError::Auth("missing access token; sign in required".to_owned())
+                })?
+            }
+        };
+        Ok((
+            guard.epoch,
+            auth.access_token.clone(),
+            auth.refresh_token.clone(),
+        ))
+    }
+
+    async fn refresh_access_token(
+        &self,
+        epoch: u64,
+        refresh_token: Option<SecretString>,
+    ) -> Result<SecretString, CoreError> {
+        let refresh = refresh_token
+            .ok_or_else(|| CoreError::Auth("missing refresh token; sign in required".to_owned()))?;
+        let new_session = self.client.refresh_token(&refresh).await?;
+        let new_access = new_session.access_token.clone();
+        let new_auth = AuthTokens::from_session(&new_session);
+
+        let mut guard = self.write_state()?;
+        if guard.epoch != epoch {
+            return Err(CoreError::SignedOut);
+        }
+        match &mut guard.session {
+            SessionState::SignedOut => return Err(CoreError::SignedOut),
+            SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
+                *auth = Some(new_auth);
+            }
+        }
+        Ok(new_access)
+    }
+}
+
+fn unlocked_key(guard: &InnerState) -> Result<&UserKey, CoreError> {
+    match &guard.session {
+        SessionState::SignedOut => Err(CoreError::SignedOut),
+        SessionState::Locked { .. } => Err(CoreError::VaultLocked),
+        SessionState::Unlocked { user_key, .. } => Ok(user_key),
+    }
+}
+
+fn unlocked_tokens(guard: &InnerState) -> Result<(SecretString, Option<SecretString>), CoreError> {
+    match &guard.session {
+        SessionState::SignedOut => Err(CoreError::SignedOut),
+        SessionState::Locked { .. } => Err(CoreError::VaultLocked),
+        SessionState::Unlocked { auth, .. } => {
+            let tokens = auth.as_ref().ok_or_else(|| {
+                CoreError::Auth("missing access token; sign in required".to_owned())
+            })?;
+            Ok((tokens.access_token.clone(), tokens.refresh_token.clone()))
+        }
+    }
+}
+
+fn build_user_key_verifier(user_key: &UserKey) -> Result<String, CoreError> {
+    EncString::encrypt(USER_KEY_VERIFIER_PLAINTEXT, user_key.as_symmetric_key())
+        .map(|enc| enc.to_string())
+}
+
+fn verify_user_key_against_verifier(user_key: &UserKey, verifier: &str) -> Result<(), CoreError> {
+    let parsed = EncString::parse(verifier)
+        .map_err(|_| CoreError::Auth("invalid stored user key verifier".to_owned()))?;
+    let decrypted = parsed
+        .decrypt(user_key.as_symmetric_key())
+        .map_err(|_| CoreError::Auth("invalid user key".to_owned()))?;
+    if !bool::from(decrypted.expose_secret().ct_eq(USER_KEY_VERIFIER_PLAINTEXT)) {
+        return Err(CoreError::Auth("invalid user key".to_owned()));
+    }
+    Ok(())
+}
+
+fn map_conflict_error(err: CoreError) -> CoreError {
+    match err {
+        CoreError::Api { status, message }
+            if status == 409 || (status == 400 && is_conflict_text(&message)) =>
+        {
+            CoreError::Conflict(message)
+        }
+        other => other,
+    }
+}
+
+fn is_conflict_text(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("out of date") || lower.contains("revision") || lower.contains("conflict")
+}
+
+fn now_epoch_ms() -> i64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+fn now_utc_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_utc_iso8601(secs)
+}
+
+fn format_utc_iso8601(epoch_secs: u64) -> String {
+    let days = i64::try_from(epoch_secs / 86_400).unwrap_or(0);
+    let secs_of_day = epoch_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year_base = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_base + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
