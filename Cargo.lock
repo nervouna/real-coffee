@@ -1148,7 +1148,12 @@ dependencies = [
 name = "rc-cli"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "rc-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wiremock",
 ]
 
 [[package]]

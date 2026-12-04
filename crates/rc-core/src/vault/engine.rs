@@ -8,7 +8,7 @@ use crate::crypto::{
 };
 use crate::error::CoreError;
 use crate::model::{
-    CipherRequest, FolderRequest, NewVaultItem, VaultFolder, VaultItem, VaultProfile,
+    CipherRequest, FolderRequest, NewVaultItem, Profile, VaultFolder, VaultItem, VaultProfile,
 };
 use crate::secret::{SecretBytes, SecretString};
 use crate::storage::{AccountRecord, VaultStorage};
@@ -16,6 +16,10 @@ use crate::vault::codec::{
     decrypt_cipher, decrypt_folder, encrypt_folder_request, encrypt_new_item, encrypt_update_item,
     profile_to_domain,
 };
+use crate::vault::now_utc_iso8601;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::Value;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -134,6 +138,11 @@ impl VaultEngine {
     #[must_use]
     pub fn storage(&self) -> &VaultStorage {
         &self.storage
+    }
+
+    #[must_use]
+    pub fn client(&self) -> &VaultwardenClient {
+        &self.client
     }
 
     #[must_use]
@@ -278,9 +287,11 @@ impl VaultEngine {
         let user_key = UserKey::decrypt(&parsed_key, &stretched)
             .map_err(|_| CoreError::Auth("invalid master password".to_owned()))?;
 
+        let resolved_user_id =
+            user_id.or_else(|| extract_jwt_subject(session.access_token.expose_secret()));
         let verifier = build_user_key_verifier(&user_key)?;
         let account = AccountRecord {
-            user_id,
+            user_id: resolved_user_id,
             email,
             kdf,
             encrypted_user_key,
@@ -427,11 +438,19 @@ impl VaultEngine {
         };
 
         let synced_at_ms = now_epoch_ms();
-        let guard = self.read_state()?;
+        let mut guard = self.write_state()?;
         if guard.epoch != epoch || matches!(guard.session, SessionState::SignedOut) {
             return Err(CoreError::SignedOut);
         }
         self.storage.apply_sync(&sync_response, synced_at_ms)?;
+        if let Some(profile) = &sync_response.profile {
+            match &mut guard.session {
+                SessionState::Locked { account, .. } | SessionState::Unlocked { account, .. } => {
+                    sync_account_with_profile(account, profile)?;
+                }
+                SessionState::SignedOut => {}
+            }
+        }
         Ok(SyncSummary {
             ciphers: sync_response.ciphers.len(),
             folders: sync_response.folders.len(),
@@ -525,7 +544,10 @@ impl VaultEngine {
             let guard = self.read_state()?;
             let user_key = unlocked_key(&guard)?;
             let (access_token, refresh_token) = unlocked_tokens(&guard)?;
-            let req = encrypt_new_item(item, user_key)?;
+            let mut req = encrypt_new_item(item, user_key)?;
+            if req.encrypted_for.is_none() {
+                req.encrypted_for = unlocked_user_id(&guard);
+            }
             (guard.epoch, access_token, refresh_token, req)
         };
 
@@ -563,7 +585,10 @@ impl VaultEngine {
                 ));
             }
 
-            let req: CipherRequest = encrypt_update_item(&existing, item, user_key)?;
+            let mut req: CipherRequest = encrypt_update_item(&existing, item, user_key)?;
+            if req.encrypted_for.is_none() {
+                req.encrypted_for = unlocked_user_id(&guard);
+            }
             (guard.epoch, access_token, refresh_token, req)
         };
 
@@ -660,6 +685,34 @@ impl VaultEngine {
         decrypt_cipher(&cipher, user_key)
     }
 
+    pub async fn delete_item(&self, item_id: &str) -> Result<(), CoreError> {
+        let (epoch, access_token, refresh_token) = {
+            let guard = self.read_state()?;
+            let _ = unlocked_key(&guard)?;
+            let (access_token, refresh_token) = unlocked_tokens(&guard)?;
+            if self.storage.get_cipher(item_id)?.is_none() {
+                return Err(CoreError::NotFound(format!("cipher {item_id} not found")));
+            }
+            (guard.epoch, access_token, refresh_token)
+        };
+
+        match self.client.delete_cipher(&access_token, item_id).await {
+            Ok(()) => {}
+            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
+                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
+                self.client.delete_cipher(&refreshed, item_id).await?;
+            }
+            Err(err) => return Err(err),
+        }
+
+        let guard = self.read_state()?;
+        if guard.epoch != epoch {
+            return Err(CoreError::SignedOut);
+        }
+        self.storage.delete_cipher(item_id)?;
+        Ok(())
+    }
+
     pub async fn create_folder(&self, name: &str) -> Result<VaultFolder, CoreError> {
         let (epoch, access_token, refresh_token, request) = {
             let guard = self.read_state()?;
@@ -750,6 +803,50 @@ fn unlocked_tokens(guard: &InnerState) -> Result<(SecretString, Option<SecretStr
     }
 }
 
+fn unlocked_user_id(guard: &InnerState) -> Option<String> {
+    match &guard.session {
+        SessionState::Unlocked { account, .. } => account.user_id.clone(),
+        SessionState::SignedOut | SessionState::Locked { .. } => None,
+    }
+}
+
+fn sync_account_with_profile(
+    account: &mut AccountRecord,
+    profile: &Profile,
+) -> Result<(), CoreError> {
+    account.user_id = Some(profile.id.clone());
+    account.email.clone_from(&profile.email);
+    if let Some(kdf) = profile.kdf_config()? {
+        account.kdf = kdf;
+    }
+    if let Some(key) = &profile.key {
+        account.encrypted_user_key.clone_from(key);
+    }
+    if profile.private_key.is_some() {
+        account
+            .encrypted_private_key
+            .clone_from(&profile.private_key);
+    }
+    Ok(())
+}
+
+fn extract_jwt_subject(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let json: Value = serde_json::from_slice(&decoded).ok()?;
+    json.get("sub")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn build_user_key_verifier(user_key: &UserKey) -> Result<String, CoreError> {
     EncString::encrypt(USER_KEY_VERIFIER_PLAINTEXT, user_key.as_symmetric_key())
         .map(|enc| enc.to_string())
@@ -789,33 +886,4 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or_default()
         .as_millis();
     i64::try_from(millis).unwrap_or(i64::MAX)
-}
-
-fn now_utc_iso8601() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format_utc_iso8601(secs)
-}
-
-fn format_utc_iso8601(epoch_secs: u64) -> String {
-    let days = i64::try_from(epoch_secs / 86_400).unwrap_or(0);
-    let secs_of_day = epoch_secs % 86_400;
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year_base = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = year_base + i64::from(month <= 2);
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }

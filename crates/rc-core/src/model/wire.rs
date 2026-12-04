@@ -234,6 +234,8 @@ pub struct CipherRequest {
     pub password_history: Option<Vec<PasswordHistory>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_known_revision_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_for: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -257,6 +259,7 @@ impl CipherRequest {
             key: None,
             password_history: None,
             last_known_revision_date: None,
+            encrypted_for: None,
             extra: BTreeMap::new(),
         }
     }

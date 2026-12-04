@@ -7,6 +7,7 @@ use crate::model::{
     VaultItem, VaultLogin, VaultLoginUri, VaultPasswordHistory, VaultProfile, VaultSecureNote,
 };
 use crate::secret::SecretString;
+use crate::vault::now_utc_iso8601;
 use std::collections::BTreeMap;
 
 enum CipherKey<'a> {
@@ -333,9 +334,12 @@ fn build_cipher_request(
     req.favorite = body.favorite;
     req.reprompt = body.reprompt.or_else(|| existing.and_then(|c| c.reprompt));
     req.fields = encrypt_fields(body.fields, existing.and_then(|c| c.fields.as_deref()), key)?;
+    let existing_login = existing.and_then(|c| c.login.as_ref());
+    let password_changed = login_password_changed(existing_login, body.login, key)?;
+
     req.login = body
         .login
-        .map(|l| encrypt_login(l, existing.and_then(|c| c.login.as_ref()), key))
+        .map(|l| encrypt_login(l, existing_login, password_changed, key))
         .transpose()?;
     req.secure_note = body.secure_note.map(|n| SecureNote {
         note_type: n.note_type,
@@ -353,11 +357,54 @@ fn build_cipher_request(
         .transpose()?;
     if let Some(prev) = existing {
         req.key.clone_from(&prev.key);
-        req.password_history.clone_from(&prev.password_history);
+        req.password_history =
+            build_updated_password_history(prev, existing_login, password_changed);
         req.last_known_revision_date = revision_override.or_else(|| prev.revision_date.clone());
         req.extra.clone_from(&prev.extra);
     }
     Ok(req)
+}
+
+fn login_password_changed(
+    existing_login: Option<&Login>,
+    next_login: Option<&VaultLogin>,
+    key: &SymmetricKey,
+) -> Result<bool, CoreError> {
+    let Some(prev_enc) = existing_login.and_then(|l| l.password.as_ref()) else {
+        return Ok(false);
+    };
+    let Some(prev_plain) = decrypt_optional_secret(Some(prev_enc), key)? else {
+        return Ok(false);
+    };
+    let next_plain = next_login.and_then(|l| l.password.as_ref());
+    Ok(next_plain != Some(&prev_plain))
+}
+
+fn build_updated_password_history(
+    prev: &Cipher,
+    existing_login: Option<&Login>,
+    password_changed: bool,
+) -> Option<Vec<PasswordHistory>> {
+    if !password_changed {
+        return prev.password_history.clone();
+    }
+    let Some(prev_enc_pw) = existing_login
+        .and_then(|l| l.password.as_ref())
+        .filter(|s| !s.is_empty())
+    else {
+        return prev.password_history.clone();
+    };
+    let mut history = prev.password_history.clone().unwrap_or_default();
+    let last_used_date = existing_login
+        .and_then(|l| l.password_revision_date.clone())
+        .or_else(|| prev.revision_date.clone())
+        .or_else(|| prev.creation_date.clone());
+    history.push(PasswordHistory {
+        password: Some(prev_enc_pw.clone()),
+        last_used_date,
+        extra: BTreeMap::new(),
+    });
+    Some(history)
 }
 
 pub fn encrypt_new_item(
@@ -445,6 +492,7 @@ fn encrypt_fields(
 fn encrypt_login(
     login: &VaultLogin,
     existing: Option<&Login>,
+    password_changed: bool,
     key: &SymmetricKey,
 ) -> Result<Login, CoreError> {
     let existing_uris = existing.and_then(|l| l.uris.as_deref());
@@ -498,16 +546,26 @@ fn encrypt_login(
         _ => None,
     };
 
+    let existing_pw_rev = existing.and_then(|l| l.password_revision_date.as_ref());
+    let password_revision_date = if password_changed
+        && login.password.is_some()
+        && login.password_revision_date.as_ref() == existing_pw_rev
+    {
+        Some(now_utc_iso8601())
+    } else {
+        login
+            .password_revision_date
+            .clone()
+            .or_else(|| existing_pw_rev.cloned())
+    };
+
     Ok(Login {
         username: encrypt_optional_str(login.username.as_ref(), key)?,
         password: encrypt_optional_secret(login.password.as_ref(), key)?,
         totp: encrypt_optional_secret(login.totp.as_ref(), key)?,
         uri: legacy_uri,
         uris,
-        password_revision_date: login
-            .password_revision_date
-            .clone()
-            .or_else(|| existing.and_then(|l| l.password_revision_date.clone())),
+        password_revision_date,
         fido2_credentials,
         extra: existing.map_or_default(|l| l.extra.clone()),
     })
