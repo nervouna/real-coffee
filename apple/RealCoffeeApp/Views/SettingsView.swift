@@ -1,8 +1,11 @@
+import AppKit
+import Carbon
 import RealCoffeeKit
 import SwiftUI
 
 struct SettingsView: View {
     @Bindable var store: VaultStore
+    @Bindable var hotkeyManager: GlobalHotkeyManager
     @State private var isConfirmingSignOut = false
 
     var body: some View {
@@ -56,9 +59,21 @@ struct SettingsView: View {
                 }
                 Toggle("Auto-copy TOTP code on fill", isOn: $store.autoCopyTotp)
             }
+
+            Section("Quick Access") {
+                HotkeyRecorderRow(hotkeyManager: hotkeyManager)
+                if let errorMessage = hotkeyManager.registrationError {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                Text("Press the global shortcut from any app to toggle Quick Access without Accessibility permissions.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 420)
+        .frame(width: 480, height: 500)
         .confirmationDialog(
             "Sign out of this account?",
             isPresented: $isConfirmingSignOut,
@@ -90,5 +105,70 @@ struct SettingsView: View {
         case .argon2id(let iterations, let memoryMb, let parallelism):
             return "Argon2id (\(iterations) iter, \(memoryMb) MB, \(parallelism) threads)"
         }
+    }
+}
+
+private struct HotkeyRecorderRow: View {
+    @Bindable var hotkeyManager: GlobalHotkeyManager
+    @State private var isRecording = false
+    @State private var keyMonitor: Any?
+
+    var body: some View {
+        LabeledContent("Global shortcut") {
+            HStack(spacing: 8) {
+                Button {
+                    if isRecording {
+                        stopRecording()
+                    } else {
+                        startRecording()
+                    }
+                } label: {
+                    Text(isRecording ? "Type shortcut..." : hotkeyManager.configuration.displayString)
+                        .font(.system(.body, design: .monospaced).weight(.medium))
+                        .frame(minWidth: 110)
+                }
+                .buttonStyle(.bordered)
+
+                if hotkeyManager.configuration != .default {
+                    Button("Reset") {
+                        stopRecording()
+                        hotkeyManager.resetToDefault()
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+        .onDisappear {
+            stopRecording()
+        }
+    }
+
+    private func startRecording() {
+        stopRecording()
+        isRecording = true
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == UInt16(kVK_Escape) {
+                stopRecording()
+                return nil
+            }
+            guard let config = GlobalHotkeyConfiguration(
+                keyCode: event.keyCode,
+                modifierFlags: event.modifierFlags
+            ) else {
+                NSSound.beep()
+                return nil
+            }
+            hotkeyManager.updateConfiguration(config)
+            stopRecording()
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        isRecording = false
     }
 }

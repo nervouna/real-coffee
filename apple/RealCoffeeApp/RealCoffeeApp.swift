@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import RealCoffeeKit
 import SwiftUI
@@ -5,9 +6,13 @@ import SwiftUI
 @main
 struct RealCoffeeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @State private var store: VaultStore
     @State private var authViewModel = AuthViewModel()
     @State private var splitViewModel = VaultSplitViewModel()
+    @State private var hotkeyManager: GlobalHotkeyManager
+    @State private var quickAccessViewModel = QuickAccessViewModel()
+    @State private var quickAccessController: QuickAccessPanelController?
     private let isRunningUnitTests: Bool
 
     init() {
@@ -15,6 +20,7 @@ struct RealCoffeeApp: App {
         self.isRunningUnitTests = runningTests
 
         let resolvedStore: VaultStore
+        let resolvedDefaults: UserDefaults
         if runningTests {
             let tempRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("realcoffee-testhost-\(UUID().uuidString)", isDirectory: true)
@@ -26,8 +32,10 @@ struct RealCoffeeApp: App {
                 environment: environment,
                 keychainStore: KeychainStore(environment: environment)
             )
+            resolvedDefaults = UserDefaults(suiteName: "com.nervouna.realcoffee.testhost") ?? .standard
         } else if let liveStore = try? VaultStore.live() {
             resolvedStore = liveStore
+            resolvedDefaults = liveStore.environment.sharedUserDefaults()
         } else {
             let fallbackDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
                 .first?
@@ -40,9 +48,11 @@ struct RealCoffeeApp: App {
                 environment: environment,
                 keychainStore: KeychainStore(environment: environment)
             )
+            resolvedDefaults = environment.sharedUserDefaults()
         }
 
         _store = State(initialValue: resolvedStore)
+        _hotkeyManager = State(initialValue: GlobalHotkeyManager(userDefaults: resolvedDefaults))
     }
 
     var body: some Scene {
@@ -59,6 +69,25 @@ struct RealCoffeeApp: App {
                 }
                 guard !isRunningUnitTests else {
                     return
+                }
+                if quickAccessController == nil {
+                    quickAccessViewModel.onOpenMainWindow = {
+                        openWindow(id: "main")
+                        NSApp.activate()
+                    }
+                    quickAccessViewModel.onOpenInMainWindow = { itemId in
+                        splitViewModel.openItemFromQuickAccess(id: itemId, in: store)
+                        openWindow(id: "main")
+                        NSApp.activate()
+                    }
+                    let controller = QuickAccessPanelController(
+                        store: store,
+                        viewModel: quickAccessViewModel
+                    )
+                    quickAccessController = controller
+                    hotkeyManager.start { [weak controller] in
+                        controller?.toggle()
+                    }
                 }
                 try? await store.bootstrap()
                 authViewModel.syncFromStore(store)
@@ -116,7 +145,7 @@ struct RealCoffeeApp: App {
         }
 
         Settings {
-            SettingsView(store: store)
+            SettingsView(store: store, hotkeyManager: hotkeyManager)
         }
     }
 }
