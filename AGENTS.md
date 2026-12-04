@@ -36,7 +36,8 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 ## Entrypoints
 
 - Full local gate (format, lint, zero-comment, tests): `./scripts/check`
-- Local Vaultwarden E2E harness (Apple `container` CLI): `./scripts/vw-test.sh` (added in M0)
+- Local Vaultwarden E2E harness (Apple `container` CLI): `./scripts/vw-test.sh`
+- Orchestrate gate check (no Codex Cloud on this repo): `orch.py gates --pr <N> --no-codex`
 
 ## Host Environment
 
