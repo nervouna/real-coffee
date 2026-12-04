@@ -10,6 +10,8 @@ pub enum CoreError {
     Network(String),
     #[error("authentication error: {0}")]
     Auth(String),
+    #[error("api error ({status}): {message}")]
+    Api { status: u16, message: String },
     #[error("storage error: {0}")]
     Storage(String),
     #[error("serialization error: {0}")]
@@ -28,6 +30,10 @@ mod tests {
             CoreError::Crypto("invalid padding".to_owned()),
             CoreError::Network("timeout".to_owned()),
             CoreError::Auth("invalid token".to_owned()),
+            CoreError::Api {
+                status: 404,
+                message: "not found".to_owned(),
+            },
             CoreError::Storage("corrupt record".to_owned()),
             CoreError::Serialization("unexpected field".to_owned()),
         ];
