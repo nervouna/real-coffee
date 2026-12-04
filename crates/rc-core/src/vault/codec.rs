@@ -341,8 +341,7 @@ fn build_cipher_request(
         note_type: n.note_type,
         extra: existing
             .and_then(|c| c.secure_note.as_ref())
-            .map(|e| e.extra.clone())
-            .unwrap_or_default(),
+            .map_or_default(|e| e.extra.clone()),
     });
     req.card = body
         .card
@@ -422,8 +421,7 @@ fn encrypt_fields(
     for (idx, field) in fields.iter().enumerate() {
         let extra = existing
             .and_then(|list| list.get(idx))
-            .map(|f| f.extra.clone())
-            .unwrap_or_default();
+            .map_or_default(|f| f.extra.clone());
         let name = encrypt_optional_str(field.name.as_ref(), key)?;
         let value = match &field.value {
             VaultFieldValue::Text(v) | VaultFieldValue::Boolean(v) | VaultFieldValue::Linked(v) => {
@@ -456,7 +454,7 @@ fn encrypt_login(
         let mut out = Vec::with_capacity(login.uris.len());
         for (idx, uri) in login.uris.iter().enumerate() {
             let prev = existing_uris.and_then(|list| list.get(idx));
-            let extra = prev.map(|u| u.extra.clone()).unwrap_or_default();
+            let extra = prev.map_or_default(|u| u.extra.clone());
             let uri_checksum = match prev {
                 Some(prev_uri)
                     if decrypt_optional_string(prev_uri.uri.as_ref(), key)? == uri.uri =>
@@ -511,7 +509,7 @@ fn encrypt_login(
             .clone()
             .or_else(|| existing.and_then(|l| l.password_revision_date.clone())),
         fido2_credentials,
-        extra: existing.map(|l| l.extra.clone()).unwrap_or_default(),
+        extra: existing.map_or_default(|l| l.extra.clone()),
     })
 }
 
@@ -549,7 +547,7 @@ fn encrypt_card(
         exp_month: encrypt_optional_str(card.exp_month.as_ref(), key)?,
         exp_year: encrypt_optional_str(card.exp_year.as_ref(), key)?,
         code: encrypt_optional_secret(card.code.as_ref(), key)?,
-        extra: existing.map(|c| c.extra.clone()).unwrap_or_default(),
+        extra: existing.map_or_default(|c| c.extra.clone()),
     })
 }
 
@@ -577,7 +575,7 @@ fn encrypt_identity(
         username: encrypt_optional_str(identity.username.as_ref(), key)?,
         passport_number: encrypt_optional_secret(identity.passport_number.as_ref(), key)?,
         license_number: encrypt_optional_secret(identity.license_number.as_ref(), key)?,
-        extra: existing.map(|i| i.extra.clone()).unwrap_or_default(),
+        extra: existing.map_or_default(|i| i.extra.clone()),
     })
 }
 
