@@ -1,0 +1,146 @@
+import Foundation
+import RealCoffeeKit
+import Testing
+@testable import RealCoffee
+
+@Suite
+struct ApiKeyAndEditorTests {
+    @Test
+    @MainActor
+    func apiKeyFormCreatesStandardVaultwardenSecureNote() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let form = ApiKeyNoteFormViewModel()
+        form.name = "Anthropic Production"
+        form.credentialFieldName = "API Key"
+        form.credential = "sk-ant-1234567890abcdef"
+        form.extraFields = [
+            EditableApiKeyExtraField(name: "org_id", value: "org-42", secret: false),
+            EditableApiKeyExtraField(name: "webhook_secret", value: "whsec_abcdef1234", secret: true),
+        ]
+        form.notes = "Production cluster"
+        form.favorite = true
+
+        let created = try #require(await form.save(store: harness.store))
+        #expect(created.cipherType == .secureNote)
+        #expect(harness.store.isApiKeyNote(created))
+
+        let extracted = try #require(harness.store.extractApiKeyNote(created))
+        #expect(extracted.fields.count == 3)
+        #expect(extracted.fields[0].name == "API Key")
+        #expect(extracted.fields[0].isSecret)
+        #expect(extracted.fields[0].maskedValue == "sk-a••••cdef")
+        #expect(extracted.fields[1].name == "org_id")
+        #expect(!extracted.fields[1].isSecret)
+        #expect(extracted.fields[2].name == "webhook_secret")
+        #expect(extracted.fields[2].isSecret)
+    }
+
+    @Test
+    @MainActor
+    func itemEditorPreservesUntouchedMetadataAndCustomFields() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        let existing = FfiVaultItem(
+            id: "existing-1",
+            organizationId: "org-99",
+            folderId: nil,
+            cipherType: .login,
+            name: "GitHub",
+            notes: "Initial note",
+            favorite: false,
+            reprompt: 1,
+            fields: [
+                FfiVaultField(name: "recovery", fieldType: .hidden, value: "code-999", linkedId: nil),
+            ],
+            login: FfiVaultLogin(
+                username: "octocat",
+                password: "OldPassword!1",
+                totp: "GEZDGNBVGY3TQOJQ",
+                uris: [FfiVaultLoginUri(uri: "https://github.com", matchType: nil)],
+                passwordRevisionDate: "2026-01-01T00:00:00Z",
+                fido2Credentials: []
+            ),
+            secureNote: nil,
+            card: nil,
+            identity: nil,
+            passwordHistory: [
+                FfiVaultPasswordHistory(password: "OlderPassword", lastUsedDate: "2025-01-01T00:00:00Z"),
+            ],
+            collectionIds: ["col-1"],
+            revisionDate: "2026-10-01T00:00:00Z",
+            creationDate: "2025-01-01T00:00:00Z",
+            deletedDate: nil
+        )
+        harness.engine.storedItems = [existing]
+
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let editor = ItemEditorViewModel(editing: existing)
+        editor.name = "GitHub Enterprise"
+        editor.loginPassword = "NewPassword!2026"
+
+        let updated = try #require(await editor.save(store: harness.store))
+        #expect(updated.name == "GitHub Enterprise")
+        #expect(updated.organizationId == "org-99")
+        #expect(updated.reprompt == 1)
+        #expect(updated.collectionIds == ["col-1"])
+        #expect(updated.passwordHistory.count == 1)
+        #expect(updated.login?.password == "NewPassword!2026")
+        #expect(updated.login?.passwordRevisionDate == "2026-01-01T00:00:00Z")
+        #expect(updated.fields.count == 1)
+        #expect(updated.fields.first?.fieldType == .hidden)
+    }
+
+    @Test
+    @MainActor
+    func nonDestructiveApiKeyEditPreservesFieldsAndMetadata() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        let apiItem = TestFixtures.secureNote(
+            id: "api-existing",
+            name: "Stripe API",
+            notes: "STRIPE_ENV=production\nEndpoint: https://api.stripe.com",
+            fields: [
+                FfiVaultField(name: "type", fieldType: .text, value: "api_credential", linkedId: nil),
+                FfiVaultField(name: "API Key", fieldType: .hidden, value: "sk_live_secret_9999", linkedId: nil),
+                FfiVaultField(name: "custom_other", fieldType: .other(code: 9), value: "preserved", linkedId: nil),
+            ],
+            favorite: false
+        )
+        harness.engine.storedItems = [apiItem]
+
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let editor = ItemEditorViewModel(editing: apiItem)
+        editor.name = "Stripe API Prod"
+        editor.favorite = true
+
+        let updated = try #require(await editor.save(store: harness.store))
+        #expect(updated.name == "Stripe API Prod")
+        #expect(updated.favorite)
+        #expect(updated.cipherType == .secureNote)
+        #expect(updated.fields.count == 3)
+        #expect(updated.fields[2].fieldType == .other(code: 9))
+        #expect(harness.store.isApiKeyNote(updated))
+        let extracted = try #require(harness.store.extractApiKeyNote(updated))
+        #expect(extracted.fields.contains(where: { $0.name == "API Key" && $0.value == "sk_live_secret_9999" }))
+    }
+}

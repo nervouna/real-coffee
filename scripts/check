@@ -19,4 +19,8 @@ fi
 if [[ "$(uname -s)" == "Darwin" && -f apple/Packages/RealCoffeeKit/Package.swift ]]; then
     ./scripts/build-apple-rust.sh --macos
     swift test --package-path apple/Packages/RealCoffeeKit
+    if [[ -f apple/project.yml ]]; then
+        xcodegen generate --spec apple/project.yml
+        xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO
+    fi
 fi

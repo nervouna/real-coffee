@@ -1,0 +1,61 @@
+name: RealCoffee
+options:
+  bundleIdPrefix: com.nervouna
+  deploymentTarget:
+    macOS: "14.0"
+packages:
+  RealCoffeeKit:
+    path: Packages/RealCoffeeKit
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+targets:
+  RealCoffee:
+    type: application
+    platform: macOS
+    sources:
+      - path: RealCoffeeApp
+    dependencies:
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee
+        PRODUCT_NAME: RealCoffee
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "Real Coffee"
+        INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.utilities"
+        CODE_SIGN_ENTITLEMENTS: RealCoffeeApp/RealCoffee.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(PROJECT_DIR)/.rust-artifacts/macos
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -lrc_ffi
+  RealCoffeeAppTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: RealCoffeeAppTests
+    dependencies:
+      - target: RealCoffee
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+schemes:
+  RealCoffee:
+    build:
+      targets:
+        RealCoffee: all
+        RealCoffeeAppTests: [test]
+    test:
+      targets:
+        - RealCoffeeAppTests

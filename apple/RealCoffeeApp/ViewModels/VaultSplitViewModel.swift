@@ -1,0 +1,215 @@
+import Foundation
+import Observation
+import RealCoffeeKit
+
+enum VaultSidebarSection: Hashable, Sendable, Identifiable {
+    case allItems
+    case favorites
+    case logins
+    case apiKeys
+    case cards
+    case identities
+    case secureNotes
+    case watchtower
+    case folder(id: String)
+    case trash
+
+    var id: Self { self }
+}
+
+enum ItemEditorMode: Identifiable {
+    case create(FfiCipherType)
+    case edit(FfiVaultItem)
+
+    var id: String {
+        switch self {
+        case .create(let cipherType):
+            return "create-\(String(describing: cipherType))"
+        case .edit(let item):
+            return "edit-\(item.id)"
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class VaultSplitViewModel {
+    var selectedSection: VaultSidebarSection = .allItems
+    var selectedItemId: String?
+    var searchQuery: String = ""
+    var searchFocusRequestToken: Int = 0
+    var isNewFolderSheetPresented: Bool = false
+    var newFolderName: String = ""
+    var isGeneratorPresented: Bool = false
+    var isNewApiKeySheetPresented: Bool = false
+    var presentedEditorMode: ItemEditorMode?
+    var errorMessage: String?
+
+    func requestSearchFocus() {
+        searchFocusRequestToken &+= 1
+    }
+
+    func filteredItems(in store: VaultStore) -> [FfiVaultItem] {
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedQuery.isEmpty {
+            let source = selectedSection == .trash ? store.deletedItems : store.items
+            return source.filter { matchesSection($0, section: selectedSection, store: store) }
+        }
+        let hits = store.search(
+            query: trimmedQuery,
+            includeDeleted: selectedSection == .trash
+        )
+        return hits.map(\.item).filter {
+            matchesSection($0, section: selectedSection, store: store)
+        }
+    }
+
+    func matchesSection(
+        _ item: FfiVaultItem,
+        section: VaultSidebarSection,
+        store: VaultStore
+    ) -> Bool {
+        switch section {
+        case .allItems:
+            return item.deletedDate == nil
+        case .favorites:
+            return item.deletedDate == nil && item.favorite
+        case .logins:
+            return item.deletedDate == nil && item.cipherType == .login
+        case .apiKeys:
+            return item.deletedDate == nil && store.isApiKeyNote(item)
+        case .cards:
+            return item.deletedDate == nil && item.cipherType == .card
+        case .identities:
+            return item.deletedDate == nil && item.cipherType == .identity
+        case .secureNotes:
+            return item.deletedDate == nil && item.cipherType == .secureNote
+        case .watchtower:
+            return item.deletedDate == nil
+        case .folder(let folderId):
+            return item.deletedDate == nil && item.folderId == folderId
+        case .trash:
+            return item.deletedDate != nil
+        }
+    }
+
+    func count(for section: VaultSidebarSection, in store: VaultStore) -> Int {
+        switch section {
+        case .watchtower:
+            return watchtowerIssueCount(in: store)
+        case .trash:
+            return store.deletedItems.count
+        default:
+            return store.items.filter { matchesSection($0, section: section, store: store) }.count
+        }
+    }
+
+    func watchtowerIssueCount(in store: VaultStore) -> Int {
+        guard let report = store.watchtowerReport else {
+            return 0
+        }
+        var affectedIds = Set<String>()
+        for finding in report.weakPasswords {
+            affectedIds.insert(finding.itemId)
+        }
+        for group in report.reusedPasswordGroups {
+            for ref in group.items {
+                affectedIds.insert(ref.itemId)
+            }
+        }
+        for missing in report.missingTwoFactor {
+            affectedIds.insert(missing.itemId)
+        }
+        return affectedIds.count
+    }
+
+    func selectedItem(in store: VaultStore) -> FfiVaultItem? {
+        guard let selectedItemId else {
+            return nil
+        }
+        if let active = store.items.first(where: { $0.id == selectedItemId }) {
+            return active
+        }
+        return store.deletedItems.first(where: { $0.id == selectedItemId })
+    }
+
+    func navigateToWatchtowerItem(id: String, in store: VaultStore) {
+        selectedSection = .allItems
+        searchQuery = ""
+        selectedItemId = id
+        store.recordUserActivity()
+    }
+
+    func sync(store: VaultStore) async {
+        errorMessage = nil
+        do {
+            _ = try await store.sync()
+        } catch VaultStoreError.syncAlreadyInProgress {
+            return
+        } catch {
+            errorMessage = AuthViewModel.describeError(error)
+        }
+    }
+
+    func createFolder(store: VaultStore) async {
+        let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Folder name cannot be empty."
+            return
+        }
+        errorMessage = nil
+        do {
+            let folder = try await store.createFolder(name: trimmed)
+            newFolderName = ""
+            isNewFolderSheetPresented = false
+            selectedSection = .folder(id: folder.id)
+        } catch {
+            errorMessage = AuthViewModel.describeError(error)
+        }
+    }
+
+    func softDelete(id: String, store: VaultStore) async {
+        errorMessage = nil
+        do {
+            try await store.softDeleteItem(id: id)
+            if selectedItemId == id {
+                selectedItemId = nil
+            }
+        } catch {
+            errorMessage = AuthViewModel.describeError(error)
+        }
+    }
+
+    func restore(id: String, store: VaultStore) async {
+        errorMessage = nil
+        do {
+            let restored = try await store.restoreItem(id: id)
+            selectedItemId = restored.id
+        } catch {
+            errorMessage = AuthViewModel.describeError(error)
+        }
+    }
+
+    func deletePermanently(id: String, store: VaultStore) async {
+        errorMessage = nil
+        do {
+            try await store.deleteItem(id: id)
+            if selectedItemId == id {
+                selectedItemId = nil
+            }
+        } catch {
+            errorMessage = AuthViewModel.describeError(error)
+        }
+    }
+
+    func toggleFavorite(_ item: FfiVaultItem, store: VaultStore) async {
+        errorMessage = nil
+        var updated = item
+        updated.favorite.toggle()
+        do {
+            _ = try await store.updateItem(updated)
+        } catch {
+            errorMessage = AuthViewModel.describeError(error)
+        }
+    }
+}

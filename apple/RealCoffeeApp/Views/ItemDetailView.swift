@@ -1,0 +1,604 @@
+import RealCoffeeKit
+import SwiftUI
+
+struct ItemDetailView: View {
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let item: FfiVaultItem
+    @State private var isConfirmingPermanentDelete = false
+
+    private var isInTrash: Bool {
+        item.deletedDate != nil
+    }
+
+    private var folderName: String? {
+        guard let folderId = item.folderId else {
+            return nil
+        }
+        return store.folders.first(where: { $0.id == folderId })?.name
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                header
+
+                if let apiKeyNote = store.extractApiKeyNote(item) {
+                    ApiKeyDetailSection(
+                        store: store,
+                        item: item,
+                        apiKeyNote: apiKeyNote
+                    )
+                }
+
+                switch item.cipherType {
+                case .login:
+                    if let login = item.login {
+                        LoginDetailSection(store: store, item: item, login: login)
+                    }
+                case .card:
+                    if let card = item.card {
+                        CardDetailSection(store: store, item: item, card: card)
+                    }
+                case .identity:
+                    if let identity = item.identity {
+                        IdentityDetailSection(store: store, item: item, identity: identity)
+                    }
+                case .secureNote, .sshKey, .other:
+                    EmptyView()
+                }
+
+                if !item.fields.isEmpty && !store.isApiKeyNote(item) {
+                    customFieldsSection
+                }
+
+                if let notes = item.notes, !notes.isEmpty {
+                    GroupBox("Notes") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(notes)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            HStack {
+                                Spacer()
+                                CopyButton {
+                                    _ = store.copySensitive(notes, forItemId: item.id)
+                                }
+                            }
+                        }
+                        .padding(6)
+                    }
+                }
+
+                if !item.passwordHistory.isEmpty {
+                    passwordHistorySection
+                }
+
+                metadataSection
+            }
+            .padding(24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .confirmationDialog(
+            "Permanently delete \"\(item.name)\"?",
+            isPresented: $isConfirmingPermanentDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete Permanently", role: .destructive) {
+                Task {
+                    await splitViewModel.deletePermanently(id: item.id, store: store)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This item will be permanently removed and cannot be recovered.")
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.name)
+                    .font(.title.weight(.semibold))
+                    .textSelection(.enabled)
+
+                HStack(spacing: 8) {
+                    Text(typeBadgeTitle)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.tint)
+
+                    if let folderName {
+                        Label(folderName, systemImage: "folder")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if isInTrash {
+                        Text("In Trash")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+
+            Spacer()
+
+            HStack(spacing: 8) {
+                if !isInTrash {
+                    Button {
+                        Task {
+                            await splitViewModel.toggleFavorite(item, store: store)
+                        }
+                    } label: {
+                        Image(systemName: item.favorite ? "star.fill" : "star")
+                            .foregroundStyle(item.favorite ? .yellow : .secondary)
+                    }
+                    .help(item.favorite ? "Remove from Favorites" : "Add to Favorites")
+
+                    Button("Edit") {
+                        splitViewModel.presentedEditorMode = .edit(item)
+                    }
+
+                    Button(role: .destructive) {
+                        Task {
+                            await splitViewModel.softDelete(id: item.id, store: store)
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .help("Move to Trash")
+                } else {
+                    Button("Restore") {
+                        Task {
+                            await splitViewModel.restore(id: item.id, store: store)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button("Delete Permanently", role: .destructive) {
+                        isConfirmingPermanentDelete = true
+                    }
+                }
+            }
+        }
+    }
+
+    private var typeBadgeTitle: String {
+        if store.isApiKeyNote(item) {
+            return "API Key"
+        }
+        switch item.cipherType {
+        case .login: return "Login"
+        case .secureNote: return "Secure Note"
+        case .card: return "Card"
+        case .identity: return "Identity"
+        case .sshKey: return "SSH Key"
+        case .other(let code): return "Type \(code)"
+        }
+    }
+
+    private var customFieldsSection: some View {
+        GroupBox("Custom Fields") {
+            VStack(spacing: 10) {
+                ForEach(Array(item.fields.enumerated()), id: \.offset) { _, field in
+                    DetailFieldRow(
+                        label: field.name ?? "Field",
+                        value: field.value ?? "",
+                        isSecret: field.fieldType == .hidden,
+                        onCopy: { value in
+                            _ = store.copySensitive(value, forItemId: item.id)
+                        }
+                    )
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    private var passwordHistorySection: some View {
+        GroupBox("Password History (\(item.passwordHistory.count))") {
+            VStack(spacing: 8) {
+                ForEach(Array(item.passwordHistory.enumerated()), id: \.offset) { _, entry in
+                    DetailFieldRow(
+                        label: entry.lastUsedDate ?? "Previous password",
+                        value: entry.password ?? "",
+                        isSecret: true,
+                        onCopy: { value in
+                            _ = store.copySensitive(value, forItemId: item.id)
+                        }
+                    )
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    private var metadataSection: some View {
+        GroupBox("Details") {
+            VStack(alignment: .leading, spacing: 6) {
+                if let revisionDate = item.revisionDate {
+                    LabeledContent("Updated", value: revisionDate)
+                }
+                if let creationDate = item.creationDate {
+                    LabeledContent("Created", value: creationDate)
+                }
+                if let deletedDate = item.deletedDate {
+                    LabeledContent("Deleted", value: deletedDate)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+        }
+    }
+}
+
+private struct LoginDetailSection: View {
+    @Bindable var store: VaultStore
+    let item: FfiVaultItem
+    let login: FfiVaultLogin
+
+    var body: some View {
+        GroupBox("Credentials") {
+            VStack(spacing: 10) {
+                if let username = login.username, !username.isEmpty {
+                    DetailFieldRow(
+                        label: "Username",
+                        value: username,
+                        isSecret: false,
+                        onCopy: { value in
+                            _ = store.copySensitive(value, forItemId: item.id)
+                        }
+                    )
+                }
+
+                if let password = login.password, !password.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        DetailFieldRow(
+                            label: "Password",
+                            value: password,
+                            isSecret: true,
+                            monospace: true,
+                            onCopy: { value in
+                                _ = store.copySensitive(value, forItemId: item.id)
+                            }
+                        )
+                        HStack {
+                            Spacer()
+                            StrengthBadge(strength: RealCoffeeCore.assessPassword(password).strength)
+                        }
+                    }
+                }
+
+                if let totp = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines), !totp.isEmpty {
+                    Divider()
+                    TotpCodeView(store: store, item: item)
+                }
+            }
+            .padding(6)
+        }
+
+        if !login.uris.isEmpty {
+            GroupBox("Websites") {
+                VStack(spacing: 8) {
+                    ForEach(Array(login.uris.enumerated()), id: \.offset) { _, entry in
+                        if let uri = entry.uri, !uri.isEmpty {
+                            HStack {
+                                Text(uri)
+                                    .textSelection(.enabled)
+                                    .lineLimit(1)
+                                Spacer()
+                                if let parsed = URL(string: uri), parsed.scheme != nil {
+                                    Link(destination: parsed) {
+                                        Image(systemName: "arrow.up.right.square")
+                                    }
+                                    .help("Open URL")
+                                }
+                                CopyButton {
+                                    _ = store.copySensitive(uri, forItemId: item.id)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(6)
+            }
+        }
+    }
+}
+
+private struct ApiKeyDetailSection: View {
+    @Bindable var store: VaultStore
+    let item: FfiVaultItem
+    let apiKeyNote: FfiApiKeyNote
+
+    var body: some View {
+        GroupBox("API Key & Credentials") {
+            VStack(spacing: 12) {
+                ForEach(Array(apiKeyNote.fields.enumerated()), id: \.offset) { _, field in
+                    ApiKeyFieldRow(
+                        field: field,
+                        onCopy: {
+                            _ = store.copySensitive(field.value, forItemId: item.id)
+                        }
+                    )
+                }
+            }
+            .padding(6)
+        }
+    }
+}
+
+private struct ApiKeyFieldRow: View {
+    let field: FfiExtractedApiKeyField
+    let onCopy: () -> Void
+    @State private var isRevealed = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(field.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(sourceLabel)
+                        .font(.caption2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.secondary)
+                }
+                Text(displayValue)
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+
+            Spacer()
+
+            if field.isSecret {
+                Button {
+                    isRevealed.toggle()
+                } label: {
+                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+                }
+                .buttonStyle(.borderless)
+                .help(isRevealed ? "Hide" : "Reveal")
+            }
+
+            CopyButton(action: onCopy)
+        }
+    }
+
+    private var displayValue: String {
+        if !field.isSecret || isRevealed {
+            return field.value
+        }
+        return field.maskedValue
+    }
+
+    private var sourceLabel: String {
+        switch field.source {
+        case .customFieldHidden: return "Hidden Field"
+        case .customFieldText: return "Custom Field"
+        case .notesPattern: return "Notes"
+        }
+    }
+}
+
+private struct CardDetailSection: View {
+    @Bindable var store: VaultStore
+    let item: FfiVaultItem
+    let card: FfiVaultCard
+
+    var body: some View {
+        GroupBox("Card") {
+            VStack(spacing: 10) {
+                if let name = card.cardholderName, !name.isEmpty {
+                    DetailFieldRow(label: "Cardholder", value: name, isSecret: false) {
+                        _ = store.copySensitive($0, forItemId: item.id)
+                    }
+                }
+                if let brand = card.brand, !brand.isEmpty {
+                    DetailFieldRow(label: "Brand", value: brand, isSecret: false) {
+                        _ = store.copySensitive($0, forItemId: item.id)
+                    }
+                }
+                if let number = card.number, !number.isEmpty {
+                    DetailFieldRow(label: "Number", value: number, isSecret: true, monospace: true) {
+                        _ = store.copySensitive($0, forItemId: item.id)
+                    }
+                }
+                let expiration = [card.expMonth, card.expYear].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
+                if !expiration.isEmpty {
+                    DetailFieldRow(label: "Expiration", value: expiration, isSecret: false) {
+                        _ = store.copySensitive($0, forItemId: item.id)
+                    }
+                }
+                if let code = card.code, !code.isEmpty {
+                    DetailFieldRow(label: "Security Code", value: code, isSecret: true, monospace: true) {
+                        _ = store.copySensitive($0, forItemId: item.id)
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+}
+
+private struct IdentityDetailSection: View {
+    @Bindable var store: VaultStore
+    let item: FfiVaultItem
+    let identity: FfiVaultIdentity
+
+    var body: some View {
+        GroupBox("Identity") {
+            VStack(spacing: 10) {
+                let rows: [(String, String?, Bool)] = [
+                    ("Title", identity.title, false),
+                    ("First Name", identity.firstName, false),
+                    ("Middle Name", identity.middleName, false),
+                    ("Last Name", identity.lastName, false),
+                    ("Username", identity.username, false),
+                    ("Company", identity.company, false),
+                    ("Email", identity.email, false),
+                    ("Phone", identity.phone, false),
+                    ("Address 1", identity.address1, false),
+                    ("Address 2", identity.address2, false),
+                    ("Address 3", identity.address3, false),
+                    ("City", identity.city, false),
+                    ("State", identity.state, false),
+                    ("Postal Code", identity.postalCode, false),
+                    ("Country", identity.country, false),
+                    ("SSN", identity.ssn, true),
+                    ("Passport Number", identity.passportNumber, true),
+                    ("License Number", identity.licenseNumber, true),
+                ]
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    if let value = row.1, !value.isEmpty {
+                        DetailFieldRow(
+                            label: row.0,
+                            value: value,
+                            isSecret: row.2,
+                            monospace: row.2
+                        ) { copied in
+                            _ = store.copySensitive(copied, forItemId: item.id)
+                        }
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+}
+
+private struct TotpCodeView: View {
+    @Bindable var store: VaultStore
+    let item: FfiVaultItem
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let timestamp = UInt64(max(0, context.date.timeIntervalSince1970))
+            if let totp = try? store.totpCode(for: item, timestampSecs: timestamp) {
+                let progress = totp.periodSeconds > 0
+                    ? Double(totp.remainingSeconds) / Double(totp.periodSeconds)
+                    : 0
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Verification Code (TOTP)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(formatTotp(totp.code))
+                            .font(.system(.title2, design: .monospaced).weight(.semibold))
+                            .textSelection(.enabled)
+                    }
+
+                    Spacer()
+
+                    ZStack {
+                        Circle()
+                            .stroke(Color.secondary.opacity(0.2), lineWidth: 3)
+                        Circle()
+                            .trim(from: 0, to: progress)
+                            .stroke(
+                                totp.remainingSeconds <= 5 ? Color.red : Color.accentColor,
+                                style: StrokeStyle(lineWidth: 3, lineCap: .round)
+                            )
+                            .rotationEffect(.degrees(-90))
+                        Text("\(totp.remainingSeconds)")
+                            .font(.caption2.monospacedDigit())
+                    }
+                    .frame(width: 28, height: 28)
+
+                    CopyButton {
+                        _ = try? store.copyTotp(for: item, timestampSecs: timestamp)
+                    }
+                }
+            } else {
+                Text("Invalid TOTP secret")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func formatTotp(_ code: String) -> String {
+        if code.count == 6 {
+            let split = code.index(code.startIndex, offsetBy: 3)
+            return "\(code[..<split]) \(code[split...])"
+        }
+        if code.count == 8 {
+            let split = code.index(code.startIndex, offsetBy: 4)
+            return "\(code[..<split]) \(code[split...])"
+        }
+        return code
+    }
+}
+
+private struct DetailFieldRow: View {
+    let label: String
+    let value: String
+    let isSecret: Bool
+    var monospace: Bool = false
+    let onCopy: (String) -> Void
+    @State private var isRevealed = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(displayValue)
+                    .font(monospace ? .system(.body, design: .monospaced) : .body)
+                    .textSelection(.enabled)
+            }
+
+            Spacer()
+
+            if isSecret {
+                Button {
+                    isRevealed.toggle()
+                } label: {
+                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+                }
+                .buttonStyle(.borderless)
+                .help(isRevealed ? "Hide" : "Reveal")
+            }
+
+            CopyButton {
+                onCopy(value)
+            }
+        }
+    }
+
+    private var displayValue: String {
+        if !isSecret || isRevealed {
+            return value
+        }
+        return "••••••••••••"
+    }
+}
+
+private struct CopyButton: View {
+    let action: () -> Void
+    @State private var didCopy = false
+
+    var body: some View {
+        Button {
+            action()
+            didCopy = true
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.5))
+                didCopy = false
+            }
+        } label: {
+            Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                .foregroundStyle(didCopy ? .green : .secondary)
+        }
+        .buttonStyle(.borderless)
+        .help("Copy (Concealed)")
+    }
+}

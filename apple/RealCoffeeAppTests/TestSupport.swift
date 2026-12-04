@@ -1,0 +1,607 @@
+import AppKit
+import Foundation
+import RealCoffeeKit
+
+final class TestKeychainBackend: KeychainBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [KeychainLookupQuery: KeychainWriteRequest] = [:]
+
+    func save(_ request: KeychainWriteRequest) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = KeychainLookupQuery(
+            service: request.service,
+            account: request.account,
+            accessGroup: request.accessGroup
+        )
+        storage[key] = request
+    }
+
+    func load(_ query: KeychainLookupQuery) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[query]?.data
+    }
+
+    func delete(_ query: KeychainLookupQuery) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeValue(forKey: query)
+    }
+
+    var itemCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage.count
+    }
+}
+
+final class TestBiometricAuthenticator: BiometricAuthenticator, @unchecked Sendable {
+    private let lock = NSLock()
+    var available: Bool
+    var nextResult: Result<Void, BiometricAuthError>
+    private(set) var callCount = 0
+
+    init(
+        available: Bool = true,
+        nextResult: Result<Void, BiometricAuthError> = .success(())
+    ) {
+        self.available = available
+        self.nextResult = nextResult
+    }
+
+    func isBiometricAvailable(allowDevicePasscodeFallback: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return available
+    }
+
+    func authenticate(reason: String, allowDevicePasscodeFallback: Bool) async throws {
+        let result = lock.withLock {
+            callCount += 1
+            return nextResult
+        }
+        try result.get()
+    }
+}
+
+final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
+    private let lockState = NSLock()
+
+    var currentStatus: FfiVaultStatus = .signedOut
+    var storedProfile: FfiVaultProfile?
+    var storedLastSyncAtMs: Int64?
+    var storedItems: [FfiVaultItem] = []
+    var storedFolders: [FfiVaultFolder] = []
+    var storedUserKey = Data(repeating: 0x3b, count: 64)
+    var storedSessionTokens: FfiSessionTokens?
+    var expectedMasterPassword = "MasterPassword!2026"
+    var requireTwoFactorOnFirstSignIn = false
+    var nextItemNumber = 100
+    var nextFolderNumber = 100
+
+    private(set) var lastRememberFlag: Bool?
+    private(set) var lastTwoFactorCode: String?
+    private(set) var lockCallCount = 0
+    private(set) var syncCallCount = 0
+    private(set) var unlockWithUserKeyCallCount = 0
+
+    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lockState.lock()
+        defer { lockState.unlock() }
+        return try body()
+    }
+
+    func status() -> FfiVaultStatus {
+        withLock { currentStatus }
+    }
+
+    func signIn(
+        email: String,
+        masterPassword: String,
+        twoFactorCodeOpt: String?,
+        twoFactorProviderOpt: FfiTwoFactorProvider?,
+        remember: Bool
+    ) throws -> FfiSignInOutcome {
+        try withLock {
+            if email.isEmpty || masterPassword.isEmpty {
+                throw FfiError.InvalidInput(message: "missing credentials")
+            }
+            lastRememberFlag = remember
+            lastTwoFactorCode = twoFactorCodeOpt
+            if requireTwoFactorOnFirstSignIn && twoFactorCodeOpt == nil {
+                return .twoFactorRequired(
+                    challenge: FfiTwoFactorChallenge(
+                        providers: [.authenticator, .email],
+                        providerDataJson: "{}",
+                        error: "invalid_grant",
+                        errorDescription: "Two factor required."
+                    )
+                )
+            }
+            if let code = twoFactorCodeOpt, code != "123456" {
+                throw FfiError.Auth(message: "invalid 2FA code")
+            }
+            currentStatus = .unlocked
+            expectedMasterPassword = masterPassword
+            storedProfile = FfiVaultProfile(
+                id: "user-1",
+                name: "Alice",
+                email: email,
+                emailVerified: true,
+                premium: true,
+                masterPasswordHint: nil,
+                culture: "en-US",
+                twoFactorEnabled: requireTwoFactorOnFirstSignIn,
+                securityStamp: nil,
+                kdf: .pbkdf2(iterations: 600_000)
+            )
+            storedSessionTokens = FfiSessionTokens(
+                accessToken: "access-token-1",
+                tokenType: "Bearer",
+                refreshToken: "refresh-token-1",
+                twoFactorToken: remember ? "remember-token-1" : nil
+            )
+            return .unlocked
+        }
+    }
+
+    func unlockWithPassword(masterPassword: String) throws {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            guard masterPassword == expectedMasterPassword else {
+                throw FfiError.Auth(message: "invalid master password")
+            }
+            currentStatus = .unlocked
+        }
+    }
+
+    func unlockWithUserKey(bytes: Data) throws {
+        try withLock {
+            unlockWithUserKeyCallCount += 1
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            guard bytes == storedUserKey else {
+                throw FfiError.Auth(message: "invalid user key")
+            }
+            currentStatus = .unlocked
+        }
+    }
+
+    func exportUserKeyForKeystore() throws -> Data {
+        try withLock {
+            switch currentStatus {
+            case .signedOut: throw FfiError.SignedOut
+            case .locked: throw FfiError.VaultLocked
+            case .unlocked: return storedUserKey
+            }
+        }
+    }
+
+    func attachSession(tokens: FfiSessionTokens) throws {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            storedSessionTokens = tokens
+        }
+    }
+
+    func exportSessionForKeystore() throws -> FfiSessionTokens? {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            return storedSessionTokens
+        }
+    }
+
+    func lock() throws {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            lockCallCount += 1
+            currentStatus = .locked
+        }
+    }
+
+    func signOut() throws {
+        withLock {
+            currentStatus = .signedOut
+            storedProfile = nil
+            storedLastSyncAtMs = nil
+            storedItems = []
+            storedFolders = []
+            storedSessionTokens = nil
+        }
+    }
+
+    func sync() throws -> FfiSyncSummary {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            syncCallCount += 1
+            let nowMs: Int64 = 1_765_000_000_000
+            storedLastSyncAtMs = nowMs
+            return FfiSyncSummary(
+                ciphers: UInt64(storedItems.count),
+                folders: UInt64(storedFolders.count),
+                collections: 0,
+                syncedAtMs: nowMs
+            )
+        }
+    }
+
+    func lastSyncAtMs() throws -> Int64? {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            return storedLastSyncAtMs
+        }
+    }
+
+    func profile() throws -> FfiVaultProfile? {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            return storedProfile
+        }
+    }
+
+    func listItems() throws -> [FfiVaultItem] {
+        try withLock {
+            try requireUnlocked()
+            return storedItems.filter { $0.deletedDate == nil }
+        }
+    }
+
+    func listDeletedItems() throws -> [FfiVaultItem] {
+        try withLock {
+            try requireUnlocked()
+            return storedItems.filter { $0.deletedDate != nil }
+        }
+    }
+
+    func listAllItems() throws -> [FfiVaultItem] {
+        try withLock {
+            try requireUnlocked()
+            return storedItems
+        }
+    }
+
+    func getItem(id: String) throws -> FfiVaultItem {
+        try withLock {
+            try requireUnlocked()
+            guard let found = storedItems.first(where: { $0.id == id }) else {
+                throw FfiError.NotFound(message: "missing item \(id)")
+            }
+            return found
+        }
+    }
+
+    func listFolders() throws -> [FfiVaultFolder] {
+        try withLock {
+            try requireUnlocked()
+            return storedFolders
+        }
+    }
+
+    func getFolder(id: String) throws -> FfiVaultFolder {
+        try withLock {
+            try requireUnlocked()
+            guard let found = storedFolders.first(where: { $0.id == id }) else {
+                throw FfiError.NotFound(message: "missing folder \(id)")
+            }
+            return found
+        }
+    }
+
+    func createItem(item: NewFfiVaultItem) throws -> FfiVaultItem {
+        try withLock {
+            try requireUnlocked()
+            nextItemNumber += 1
+            let created = FfiVaultItem(
+                id: "item-\(nextItemNumber)",
+                organizationId: item.organizationId,
+                folderId: item.folderId,
+                cipherType: item.cipherType,
+                name: item.name,
+                notes: item.notes,
+                favorite: item.favorite,
+                reprompt: item.reprompt,
+                fields: item.fields,
+                login: item.login,
+                secureNote: item.secureNote,
+                card: item.card,
+                identity: item.identity,
+                passwordHistory: [],
+                collectionIds: [],
+                revisionDate: "2026-12-05T00:00:00Z",
+                creationDate: "2026-12-05T00:00:00Z",
+                deletedDate: nil
+            )
+            storedItems.append(created)
+            return created
+        }
+    }
+
+    func updateItem(item: FfiVaultItem) throws -> FfiVaultItem {
+        try withLock {
+            try requireUnlocked()
+            guard let index = storedItems.firstIndex(where: { $0.id == item.id }) else {
+                throw FfiError.NotFound(message: "missing item \(item.id)")
+            }
+            storedItems[index] = item
+            return item
+        }
+    }
+
+    func softDeleteItem(id: String) throws {
+        try withLock {
+            try requireUnlocked()
+            guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
+                throw FfiError.NotFound(message: "missing item \(id)")
+            }
+            storedItems[index].deletedDate = "2026-12-05T01:00:00Z"
+        }
+    }
+
+    func restoreItem(id: String) throws -> FfiVaultItem {
+        try withLock {
+            try requireUnlocked()
+            guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
+                throw FfiError.NotFound(message: "missing item \(id)")
+            }
+            storedItems[index].deletedDate = nil
+            return storedItems[index]
+        }
+    }
+
+    func deleteItem(id: String) throws {
+        try withLock {
+            try requireUnlocked()
+            storedItems.removeAll { $0.id == id }
+        }
+    }
+
+    func createFolder(name: String) throws -> FfiVaultFolder {
+        try withLock {
+            try requireUnlocked()
+            nextFolderNumber += 1
+            let folder = FfiVaultFolder(
+                id: "folder-\(nextFolderNumber)",
+                name: name,
+                creationDate: "2026-12-05T00:00:00Z",
+                revisionDate: "2026-12-05T00:00:00Z"
+            )
+            storedFolders.append(folder)
+            return folder
+        }
+    }
+
+    private func requireUnlocked() throws {
+        switch currentStatus {
+        case .signedOut: throw FfiError.SignedOut
+        case .locked: throw FfiError.VaultLocked
+        case .unlocked: break
+        }
+    }
+}
+
+struct TestStoreHarness {
+    let store: VaultStore
+    let engine: TestVaultEngine
+    let keychainBackend: TestKeychainBackend
+    let biometrics: TestBiometricAuthenticator
+    let pasteboard: NSPasteboard
+    let tempDir: URL
+
+    @MainActor
+    static func make(
+        engine: TestVaultEngine = TestVaultEngine(),
+        keychainBackend: TestKeychainBackend = TestKeychainBackend(),
+        biometrics: TestBiometricAuthenticator = TestBiometricAuthenticator()
+    ) -> TestStoreHarness {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-apptests-\(UUID().uuidString)", isDirectory: true)
+        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.apptest.\(UUID().uuidString)"))
+        let storagePaths = StoragePaths(baseDirectory: tempDir, source: .custom)
+        let environment = AppEnvironment(
+            appGroupIdentifier: AppEnvironment.defaultAppGroupIdentifier,
+            keychainService: "com.nervouna.realcoffee.apptest",
+            keychainAccessGroup: nil,
+            storagePaths: storagePaths
+        )
+        let keychain = KeychainStore(
+            service: environment.keychainService,
+            accessGroup: environment.keychainAccessGroup,
+            backend: keychainBackend
+        )
+        let clipboard = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0)
+        let store = VaultStore(
+            environment: environment,
+            keychainStore: keychain,
+            biometricAuthenticator: biometrics,
+            clipboardService: clipboard,
+            engine: engine,
+            engineFactory: { _, _, _, _ in engine }
+        )
+        return TestStoreHarness(
+            store: store,
+            engine: engine,
+            keychainBackend: keychainBackend,
+            biometrics: biometrics,
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+    }
+
+    func cleanup() {
+        pasteboard.releaseGlobally()
+        try? FileManager.default.removeItem(at: tempDir)
+    }
+}
+
+enum TestFixtures {
+    static func login(
+        id: String,
+        name: String,
+        username: String? = "alice",
+        password: String? = "Str0ng!Pass#99",
+        totp: String? = nil,
+        uri: String? = nil,
+        folderId: String? = nil,
+        favorite: Bool = false,
+        deletedDate: String? = nil
+    ) -> FfiVaultItem {
+        let uris = uri.map { [FfiVaultLoginUri(uri: $0, matchType: nil)] } ?? []
+        return FfiVaultItem(
+            id: id,
+            organizationId: nil,
+            folderId: folderId,
+            cipherType: .login,
+            name: name,
+            notes: nil,
+            favorite: favorite,
+            reprompt: nil,
+            fields: [],
+            login: FfiVaultLogin(
+                username: username,
+                password: password,
+                totp: totp,
+                uris: uris,
+                passwordRevisionDate: nil,
+                fido2Credentials: []
+            ),
+            secureNote: nil,
+            card: nil,
+            identity: nil,
+            passwordHistory: [],
+            collectionIds: [],
+            revisionDate: nil,
+            creationDate: nil,
+            deletedDate: deletedDate
+        )
+    }
+
+    static func secureNote(
+        id: String,
+        name: String,
+        notes: String?,
+        fields: [FfiVaultField] = [],
+        folderId: String? = nil,
+        favorite: Bool = false
+    ) -> FfiVaultItem {
+        FfiVaultItem(
+            id: id,
+            organizationId: nil,
+            folderId: folderId,
+            cipherType: .secureNote,
+            name: name,
+            notes: notes,
+            favorite: favorite,
+            reprompt: nil,
+            fields: fields,
+            login: nil,
+            secureNote: FfiVaultSecureNote(noteType: 0),
+            card: nil,
+            identity: nil,
+            passwordHistory: [],
+            collectionIds: [],
+            revisionDate: nil,
+            creationDate: nil,
+            deletedDate: nil
+        )
+    }
+
+    static func card(
+        id: String,
+        name: String,
+        brand: String = "Visa",
+        last4: String = "4242",
+        folderId: String? = nil,
+        favorite: Bool = false
+    ) -> FfiVaultItem {
+        FfiVaultItem(
+            id: id,
+            organizationId: nil,
+            folderId: folderId,
+            cipherType: .card,
+            name: name,
+            notes: nil,
+            favorite: favorite,
+            reprompt: nil,
+            fields: [],
+            login: nil,
+            secureNote: nil,
+            card: FfiVaultCard(
+                cardholderName: "Alice Example",
+                brand: brand,
+                number: "411111111111\(last4)",
+                expMonth: "12",
+                expYear: "2029",
+                code: "123"
+            ),
+            identity: nil,
+            passwordHistory: [],
+            collectionIds: [],
+            revisionDate: nil,
+            creationDate: nil,
+            deletedDate: nil
+        )
+    }
+
+    static func identity(
+        id: String,
+        name: String,
+        firstName: String = "Alice",
+        lastName: String = "Example"
+    ) -> FfiVaultItem {
+        FfiVaultItem(
+            id: id,
+            organizationId: nil,
+            folderId: nil,
+            cipherType: .identity,
+            name: name,
+            notes: nil,
+            favorite: false,
+            reprompt: nil,
+            fields: [],
+            login: nil,
+            secureNote: nil,
+            card: nil,
+            identity: FfiVaultIdentity(
+                title: "Ms",
+                firstName: firstName,
+                middleName: nil,
+                lastName: lastName,
+                address1: "1 Infinite Loop",
+                address2: nil,
+                address3: nil,
+                city: "Cupertino",
+                state: "CA",
+                postalCode: "95014",
+                country: "US",
+                company: "Real Coffee",
+                email: "alice@example.com",
+                phone: "+1-555-0100",
+                ssn: "123-45-6789",
+                username: "alice",
+                passportNumber: "P1234567",
+                licenseNumber: "D9876543"
+            ),
+            passwordHistory: [],
+            collectionIds: [],
+            revisionDate: nil,
+            creationDate: nil,
+            deletedDate: nil
+        )
+    }
+}
