@@ -38,10 +38,11 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 - Full local gate (format, lint, zero-comment, tests): `./scripts/check`
 - Local Vaultwarden E2E harness (Apple `container` CLI): `./scripts/vw-test.sh`
 - Orchestrate gate check (no Codex Cloud on this repo): `orch.py gates --pr <N> --no-codex`
+- Human Verification & Action Queue (pinned): `#24`
 
 ## Host Environment
 
-- macOS arm64 (`Xcode 27.1`, `iOS 27.0` simulator), `rustc 1.98.1` (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`), `node v24.23.0`
+- macOS arm64 (`Xcode 27.1`, `iOS 27.0` simulator), `rustc 1.98.1` (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`), `node v24.23.0` (CI runs `ubuntu-latest` with newer stable Rust e.g. `1.100.0`, including `clippy::assert_is_empty`)
 - Apple `container` CLI v1.7.1 (`container-apiserver` running)
 - `gh` authenticated as `nervouna` (SSH)
 - Paid Apple Developer account with Developer ID cert and notarization credentials on host
