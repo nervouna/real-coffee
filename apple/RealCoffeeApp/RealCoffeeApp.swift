@@ -1,0 +1,122 @@
+import Foundation
+import RealCoffeeKit
+import SwiftUI
+
+@main
+struct RealCoffeeApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var store: VaultStore
+    @State private var authViewModel = AuthViewModel()
+    @State private var splitViewModel = VaultSplitViewModel()
+    private let isRunningUnitTests: Bool
+
+    init() {
+        let runningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.isRunningUnitTests = runningTests
+
+        let resolvedStore: VaultStore
+        if runningTests {
+            let tempRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("realcoffee-testhost-\(UUID().uuidString)", isDirectory: true)
+            let environment = AppEnvironment(
+                keychainService: "com.nervouna.realcoffee.testhost",
+                storagePaths: StoragePaths(baseDirectory: tempRoot, source: .custom)
+            )
+            resolvedStore = VaultStore(
+                environment: environment,
+                keychainStore: KeychainStore(environment: environment)
+            )
+        } else if let liveStore = try? VaultStore.live() {
+            resolvedStore = liveStore
+        } else {
+            let fallbackDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+                .first?
+                .appendingPathComponent("RealCoffee", isDirectory: true)
+                ?? FileManager.default.temporaryDirectory.appendingPathComponent("RealCoffee", isDirectory: true)
+            let environment = AppEnvironment(
+                storagePaths: StoragePaths(baseDirectory: fallbackDir, source: .applicationSupport)
+            )
+            resolvedStore = VaultStore(
+                environment: environment,
+                keychainStore: KeychainStore(environment: environment)
+            )
+        }
+
+        _store = State(initialValue: resolvedStore)
+    }
+
+    var body: some Scene {
+        Window("Real Coffee", id: "main") {
+            RootView(
+                store: store,
+                authViewModel: authViewModel,
+                splitViewModel: splitViewModel
+            )
+            .frame(minWidth: 780, minHeight: 520)
+            .task {
+                if appDelegate.lifecycleCoordinator == nil {
+                    appDelegate.lifecycleCoordinator = AppLifecycleCoordinator(store: store)
+                }
+                guard !isRunningUnitTests else {
+                    return
+                }
+                try? await store.bootstrap()
+                authViewModel.syncFromStore(store)
+            }
+        }
+        .defaultSize(width: 980, height: 640)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Login") {
+                    splitViewModel.presentedEditorMode = .create(.login)
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(store.status != .unlocked)
+
+                Button("New API Key") {
+                    splitViewModel.isNewApiKeySheetPresented = true
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(store.status != .unlocked)
+            }
+
+            CommandGroup(after: .textEditing) {
+                Button("Find in Vault") {
+                    splitViewModel.requestSearchFocus()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(store.status != .unlocked)
+            }
+
+            CommandMenu("Vault") {
+                Button("Sync Vault") {
+                    Task {
+                        await splitViewModel.sync(store: store)
+                    }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(store.status != .unlocked || store.syncInProgress)
+
+                Button("Password Generator") {
+                    splitViewModel.isGeneratorPresented = true
+                }
+                .keyboardShortcut("g", modifiers: .command)
+                .disabled(store.status != .unlocked)
+
+                Divider()
+
+                Button("Lock Vault") {
+                    Task {
+                        try? await store.lock()
+                    }
+                }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(store.status != .unlocked)
+            }
+        }
+
+        Settings {
+            SettingsView(store: store)
+        }
+    }
+}
