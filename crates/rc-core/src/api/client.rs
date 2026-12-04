@@ -1,10 +1,10 @@
 use crate::api::models::{
-    AuthSession, Cipher, CipherRequest, Folder, FolderRequest, LoginOutcome, LoginRequest,
-    SyncResponse, TwoFactorChallenge, TwoFactorProvider,
+    AuthSession, LoginOutcome, LoginRequest, TwoFactorChallenge, TwoFactorProvider,
 };
 use crate::api::url::ServerUrl;
 use crate::crypto::{KdfConfig, normalize_email};
 use crate::error::CoreError;
+use crate::model::{Cipher, CipherRequest, Folder, FolderRequest, SyncResponse};
 use crate::secret::SecretString;
 use reqwest::StatusCode;
 use reqwest::redirect::Policy;

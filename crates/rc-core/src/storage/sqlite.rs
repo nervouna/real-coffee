@@ -1,0 +1,733 @@
+use crate::crypto::KdfConfig;
+use crate::error::CoreError;
+use crate::model::{Cipher, Collection, Folder, Profile, SyncResponse};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+const SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS account_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    user_id TEXT,
+    email TEXT NOT NULL,
+    kdf_type INTEGER NOT NULL,
+    kdf_iterations INTEGER NOT NULL,
+    kdf_memory INTEGER,
+    kdf_parallelism INTEGER,
+    encrypted_user_key TEXT NOT NULL,
+    encrypted_private_key TEXT,
+    user_key_verifier TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sync_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_sync_at_ms INTEGER NOT NULL,
+    object_name TEXT,
+    profile_json TEXT,
+    domains_json TEXT,
+    sends_json TEXT NOT NULL,
+    policies_json TEXT NOT NULL,
+    extra_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ciphers (
+    id TEXT PRIMARY KEY CHECK (length(id) > 0),
+    folder_id TEXT,
+    organization_id TEXT,
+    cipher_type INTEGER NOT NULL,
+    revision_date TEXT,
+    deleted_date TEXT,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS folders (
+    id TEXT PRIMARY KEY CHECK (length(id) > 0),
+    revision_date TEXT,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS collections (
+    id TEXT PRIMARY KEY CHECK (length(id) > 0),
+    organization_id TEXT,
+    payload_json TEXT NOT NULL
+);
+";
+
+trait SqliteResultExt<T> {
+    fn map_sqlite(self) -> Result<T, CoreError>;
+}
+
+impl<T> SqliteResultExt<T> for Result<T, rusqlite::Error> {
+    fn map_sqlite(self) -> Result<T, CoreError> {
+        self.map_err(|err| CoreError::Storage(format!("sqlite error: {err}")))
+    }
+}
+
+trait JsonResultExt<T> {
+    fn map_json(self) -> Result<T, CoreError>;
+}
+
+impl<T> JsonResultExt<T> for Result<T, serde_json::Error> {
+    fn map_json(self) -> Result<T, CoreError> {
+        self.map_err(|err| CoreError::Serialization(format!("cached JSON error: {err}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRecord {
+    pub user_id: Option<String>,
+    pub email: String,
+    pub kdf: KdfConfig,
+    pub encrypted_user_key: String,
+    pub encrypted_private_key: Option<String>,
+    pub user_key_verifier: Option<String>,
+}
+
+pub struct VaultStorage {
+    conn: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for VaultStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultStorage").finish_non_exhaustive()
+    }
+}
+
+impl VaultStorage {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let conn = Connection::open(path).map_sqlite()?;
+        configure_connection(&conn, true)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, CoreError> {
+        let conn = Connection::open_in_memory().map_sqlite()?;
+        configure_connection(&conn, false)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, CoreError> {
+        self.conn
+            .lock()
+            .map_err(|_| CoreError::Storage("sqlite connection lock poisoned".to_owned()))
+    }
+
+    pub fn save_account(&self, account: &AccountRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let (kdf_type, kdf_iterations, kdf_memory, kdf_parallelism) = encode_kdf(account.kdf);
+        conn.execute(
+            "INSERT INTO account_state (
+                id,
+                user_id,
+                email,
+                kdf_type,
+                kdf_iterations,
+                kdf_memory,
+                kdf_parallelism,
+                encrypted_user_key,
+                encrypted_private_key,
+                user_key_verifier
+            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(id) DO UPDATE SET
+                user_id = excluded.user_id,
+                email = excluded.email,
+                kdf_type = excluded.kdf_type,
+                kdf_iterations = excluded.kdf_iterations,
+                kdf_memory = excluded.kdf_memory,
+                kdf_parallelism = excluded.kdf_parallelism,
+                encrypted_user_key = excluded.encrypted_user_key,
+                encrypted_private_key = excluded.encrypted_private_key,
+                user_key_verifier = COALESCE(excluded.user_key_verifier, account_state.user_key_verifier)",
+            params![
+                account.user_id,
+                account.email,
+                kdf_type,
+                kdf_iterations,
+                kdf_memory,
+                kdf_parallelism,
+                account.encrypted_user_key,
+                account.encrypted_private_key,
+                account.user_key_verifier,
+            ],
+        )
+        .map_sqlite()?;
+        Ok(())
+    }
+
+    pub fn load_account(&self) -> Result<Option<AccountRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT
+                user_id,
+                email,
+                kdf_type,
+                kdf_iterations,
+                kdf_memory,
+                kdf_parallelism,
+                encrypted_user_key,
+                encrypted_private_key,
+                user_key_verifier
+            FROM account_state
+            WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_sqlite()?
+        .map(
+            |(
+                user_id,
+                email,
+                kdf_type,
+                kdf_iterations,
+                kdf_memory,
+                kdf_parallelism,
+                encrypted_user_key,
+                encrypted_private_key,
+                user_key_verifier,
+            )| {
+                let kdf = decode_kdf(kdf_type, kdf_iterations, kdf_memory, kdf_parallelism)?;
+                Ok(AccountRecord {
+                    user_id,
+                    email,
+                    kdf,
+                    encrypted_user_key,
+                    encrypted_private_key,
+                    user_key_verifier,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    pub fn load_user_key_verifier(&self) -> Result<Option<String>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT user_key_verifier FROM account_state WHERE id = 1",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_sqlite()?;
+        Ok(row.flatten())
+    }
+
+    pub fn set_user_key_verifier(&self, verifier: &str) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE account_state SET user_key_verifier = ?1 WHERE id = 1",
+                params![verifier],
+            )
+            .map_sqlite()?;
+        if updated == 0 {
+            return Err(CoreError::SignedOut);
+        }
+        Ok(())
+    }
+
+    pub fn apply_sync(&self, sync: &SyncResponse, synced_at_ms: i64) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_sqlite()?;
+
+        save_sync_meta(&tx, sync, synced_at_ms)?;
+        if let Some(profile) = &sync.profile {
+            update_account_from_profile(&tx, profile)?;
+        }
+        replace_ciphers(&tx, &sync.ciphers)?;
+        replace_folders(&tx, &sync.folders)?;
+        replace_collections(&tx, &sync.collections)?;
+
+        tx.commit().map_sqlite()?;
+        Ok(())
+    }
+
+    pub fn last_sync_at_ms(&self) -> Result<Option<i64>, CoreError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT last_sync_at_ms FROM sync_meta WHERE id = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_sqlite()
+    }
+
+    pub fn load_profile(&self) -> Result<Option<Profile>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row("SELECT profile_json FROM sync_meta WHERE id = 1", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()
+            .map_sqlite()?;
+        row.flatten()
+            .map(|json| serde_json::from_str(&json).map_json())
+            .transpose()
+    }
+
+    pub fn load_sync_response(&self) -> Result<Option<SyncResponse>, CoreError> {
+        let conn = self.lock_conn()?;
+        let meta = conn
+            .query_row(
+                "SELECT object_name, profile_json, domains_json, sends_json, policies_json, extra_json
+                FROM sync_meta
+                WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_sqlite()?;
+
+        let Some((object, profile_json, domains_json, sends_json, policies_json, extra_json)) =
+            meta
+        else {
+            return Ok(None);
+        };
+
+        let profile: Option<Profile> = profile_json
+            .map(|raw| serde_json::from_str(&raw).map_json())
+            .transpose()?;
+        let domains: Option<Value> = domains_json
+            .map(|raw| serde_json::from_str(&raw).map_json())
+            .transpose()?;
+        let sends: Vec<Value> = serde_json::from_str(&sends_json).map_json()?;
+        let policies: Vec<Value> = serde_json::from_str(&policies_json).map_json()?;
+        let extra: BTreeMap<String, Value> = serde_json::from_str(&extra_json).map_json()?;
+
+        let folders =
+            load_json_rows::<Folder>(&conn, "SELECT payload_json FROM folders ORDER BY rowid ASC")?;
+        let collections = load_json_rows::<Collection>(
+            &conn,
+            "SELECT payload_json FROM collections ORDER BY rowid ASC",
+        )?;
+        let ciphers =
+            load_json_rows::<Cipher>(&conn, "SELECT payload_json FROM ciphers ORDER BY rowid ASC")?;
+
+        Ok(Some(SyncResponse {
+            object,
+            profile,
+            folders,
+            collections,
+            ciphers,
+            domains,
+            sends,
+            policies,
+            extra,
+        }))
+    }
+
+    pub fn list_ciphers(&self) -> Result<Vec<Cipher>, CoreError> {
+        let conn = self.lock_conn()?;
+        load_json_rows(&conn, "SELECT payload_json FROM ciphers ORDER BY rowid ASC")
+    }
+
+    pub fn get_cipher(&self, id: &str) -> Result<Option<Cipher>, CoreError> {
+        let conn = self.lock_conn()?;
+        let raw = conn
+            .query_row(
+                "SELECT payload_json FROM ciphers WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_sqlite()?;
+        raw.map(|json| serde_json::from_str(&json).map_json())
+            .transpose()
+    }
+
+    pub fn upsert_cipher(&self, cipher: &Cipher) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let payload_json = serde_json::to_string(cipher).map_json()?;
+        conn.execute(
+            "INSERT INTO ciphers (
+                id,
+                folder_id,
+                organization_id,
+                cipher_type,
+                revision_date,
+                deleted_date,
+                payload_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(id) DO UPDATE SET
+                folder_id = excluded.folder_id,
+                organization_id = excluded.organization_id,
+                cipher_type = excluded.cipher_type,
+                revision_date = excluded.revision_date,
+                deleted_date = excluded.deleted_date,
+                payload_json = excluded.payload_json",
+            params![
+                cipher.id,
+                cipher.folder_id,
+                cipher.organization_id,
+                i64::from(cipher.cipher_type.0),
+                cipher.revision_date,
+                cipher.deleted_date,
+                payload_json,
+            ],
+        )
+        .map_sqlite()?;
+        Ok(())
+    }
+
+    pub fn mark_cipher_deleted(&self, id: &str, deleted_date: &str) -> Result<(), CoreError> {
+        self.set_cipher_deleted_date(id, Some(deleted_date.to_owned()))
+    }
+
+    pub fn clear_cipher_deleted(&self, id: &str) -> Result<(), CoreError> {
+        self.set_cipher_deleted_date(id, None)
+    }
+
+    fn set_cipher_deleted_date(
+        &self,
+        id: &str,
+        deleted_date: Option<String>,
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_sqlite()?;
+        let raw = tx
+            .query_row(
+                "SELECT payload_json FROM ciphers WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_sqlite()?
+            .ok_or_else(|| CoreError::NotFound(format!("cipher {id} not found")))?;
+
+        let mut cipher: Cipher = serde_json::from_str(&raw).map_json()?;
+        cipher.deleted_date = deleted_date;
+        let updated_json = serde_json::to_string(&cipher).map_json()?;
+        tx.execute(
+            "UPDATE ciphers SET deleted_date = ?1, payload_json = ?2 WHERE id = ?3",
+            params![cipher.deleted_date, updated_json, id],
+        )
+        .map_sqlite()?;
+        tx.commit().map_sqlite()?;
+        Ok(())
+    }
+
+    pub fn delete_cipher(&self, id: &str) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM ciphers WHERE id = ?1", params![id])
+            .map_sqlite()?;
+        Ok(())
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<Folder>, CoreError> {
+        let conn = self.lock_conn()?;
+        load_json_rows(&conn, "SELECT payload_json FROM folders ORDER BY rowid ASC")
+    }
+
+    pub fn get_folder(&self, id: &str) -> Result<Option<Folder>, CoreError> {
+        let conn = self.lock_conn()?;
+        let raw = conn
+            .query_row(
+                "SELECT payload_json FROM folders WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_sqlite()?;
+        raw.map(|json| serde_json::from_str(&json).map_json())
+            .transpose()
+    }
+
+    pub fn upsert_folder(&self, folder: &Folder) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let payload_json = serde_json::to_string(folder).map_json()?;
+        conn.execute(
+            "INSERT INTO folders (id, revision_date, payload_json)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(id) DO UPDATE SET
+                revision_date = excluded.revision_date,
+                payload_json = excluded.payload_json",
+            params![folder.id, folder.revision_date, payload_json],
+        )
+        .map_sqlite()?;
+        Ok(())
+    }
+
+    pub fn clear_all(&self) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_sqlite()?;
+        tx.execute_batch(
+            "DELETE FROM ciphers;
+             DELETE FROM folders;
+             DELETE FROM collections;
+             DELETE FROM sync_meta;
+             DELETE FROM account_state;",
+        )
+        .map_sqlite()?;
+        tx.commit().map_sqlite()?;
+        Ok(())
+    }
+}
+
+fn save_sync_meta(
+    tx: &Transaction<'_>,
+    sync: &SyncResponse,
+    synced_at_ms: i64,
+) -> Result<(), CoreError> {
+    let profile_json = sync
+        .profile
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_json()?;
+    let domains_json = sync
+        .domains
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_json()?;
+    let sends_json = serde_json::to_string(&sync.sends).map_json()?;
+    let policies_json = serde_json::to_string(&sync.policies).map_json()?;
+    let extra_json = serde_json::to_string(&sync.extra).map_json()?;
+
+    tx.execute(
+        "INSERT INTO sync_meta (
+            id,
+            last_sync_at_ms,
+            object_name,
+            profile_json,
+            domains_json,
+            sends_json,
+            policies_json,
+            extra_json
+        ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(id) DO UPDATE SET
+            last_sync_at_ms = excluded.last_sync_at_ms,
+            object_name = excluded.object_name,
+            profile_json = excluded.profile_json,
+            domains_json = excluded.domains_json,
+            sends_json = excluded.sends_json,
+            policies_json = excluded.policies_json,
+            extra_json = excluded.extra_json",
+        params![
+            synced_at_ms,
+            sync.object,
+            profile_json,
+            domains_json,
+            sends_json,
+            policies_json,
+            extra_json,
+        ],
+    )
+    .map_sqlite()?;
+    Ok(())
+}
+
+fn replace_ciphers(tx: &Transaction<'_>, ciphers: &[Cipher]) -> Result<(), CoreError> {
+    tx.execute("DELETE FROM ciphers", []).map_sqlite()?;
+    let mut stmt = tx
+        .prepare(
+            "INSERT INTO ciphers (
+                id,
+                folder_id,
+                organization_id,
+                cipher_type,
+                revision_date,
+                deleted_date,
+                payload_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .map_sqlite()?;
+    for cipher in ciphers {
+        let payload_json = serde_json::to_string(cipher).map_json()?;
+        stmt.execute(params![
+            cipher.id,
+            cipher.folder_id,
+            cipher.organization_id,
+            i64::from(cipher.cipher_type.0),
+            cipher.revision_date,
+            cipher.deleted_date,
+            payload_json,
+        ])
+        .map_sqlite()?;
+    }
+    Ok(())
+}
+
+fn replace_folders(tx: &Transaction<'_>, folders: &[Folder]) -> Result<(), CoreError> {
+    tx.execute("DELETE FROM folders", []).map_sqlite()?;
+    let mut stmt = tx
+        .prepare("INSERT INTO folders (id, revision_date, payload_json) VALUES (?1, ?2, ?3)")
+        .map_sqlite()?;
+    for folder in folders {
+        let payload_json = serde_json::to_string(folder).map_json()?;
+        stmt.execute(params![folder.id, folder.revision_date, payload_json])
+            .map_sqlite()?;
+    }
+    Ok(())
+}
+
+fn replace_collections(tx: &Transaction<'_>, collections: &[Collection]) -> Result<(), CoreError> {
+    tx.execute("DELETE FROM collections", []).map_sqlite()?;
+    let mut stmt = tx
+        .prepare("INSERT INTO collections (id, organization_id, payload_json) VALUES (?1, ?2, ?3)")
+        .map_sqlite()?;
+    for collection in collections {
+        let payload_json = serde_json::to_string(collection).map_json()?;
+        stmt.execute(params![
+            collection.id,
+            collection.organization_id,
+            payload_json
+        ])
+        .map_sqlite()?;
+    }
+    Ok(())
+}
+
+fn configure_connection(conn: &Connection, file_backed: bool) -> Result<(), CoreError> {
+    conn.busy_timeout(Duration::from_secs(5)).map_sqlite()?;
+    conn.pragma_update(None, "secure_delete", "ON")
+        .map_sqlite()?;
+    if file_backed {
+        let _ = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_sqlite()?;
+    }
+    conn.execute_batch(SCHEMA_SQL).map_sqlite()?;
+    Ok(())
+}
+
+fn update_account_from_profile(tx: &Transaction<'_>, profile: &Profile) -> Result<(), CoreError> {
+    let kdf = profile.kdf_config()?;
+    if let Some(kdf_config) = kdf {
+        let (kdf_type, kdf_iterations, kdf_memory, kdf_parallelism) = encode_kdf(kdf_config);
+        tx.execute(
+            "UPDATE account_state
+            SET
+                user_id = ?1,
+                email = ?2,
+                kdf_type = ?3,
+                kdf_iterations = ?4,
+                kdf_memory = ?5,
+                kdf_parallelism = ?6,
+                encrypted_user_key = COALESCE(?7, encrypted_user_key),
+                encrypted_private_key = COALESCE(?8, encrypted_private_key)
+            WHERE id = 1",
+            params![
+                profile.id,
+                profile.email,
+                kdf_type,
+                kdf_iterations,
+                kdf_memory,
+                kdf_parallelism,
+                profile.key,
+                profile.private_key,
+            ],
+        )
+        .map_sqlite()?;
+    } else {
+        tx.execute(
+            "UPDATE account_state
+            SET
+                user_id = ?1,
+                email = ?2,
+                encrypted_user_key = COALESCE(?3, encrypted_user_key),
+                encrypted_private_key = COALESCE(?4, encrypted_private_key)
+            WHERE id = 1",
+            params![profile.id, profile.email, profile.key, profile.private_key],
+        )
+        .map_sqlite()?;
+    }
+    Ok(())
+}
+
+fn load_json_rows<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    sql: &str,
+) -> Result<Vec<T>, CoreError> {
+    let mut stmt = conn.prepare(sql).map_sqlite()?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_sqlite()?;
+    let mut items = Vec::new();
+    for row in rows {
+        let json = row.map_sqlite()?;
+        let item: T = serde_json::from_str(&json).map_json()?;
+        items.push(item);
+    }
+    Ok(items)
+}
+
+fn encode_kdf(kdf: KdfConfig) -> (i64, i64, Option<i64>, Option<i64>) {
+    match kdf {
+        KdfConfig::Pbkdf2 { iterations } => (
+            i64::from(KdfConfig::PBKDF2_TYPE),
+            i64::from(iterations),
+            None,
+            None,
+        ),
+        KdfConfig::Argon2id {
+            iterations,
+            memory_mb,
+            parallelism,
+        } => (
+            i64::from(KdfConfig::ARGON2ID_TYPE),
+            i64::from(iterations),
+            Some(i64::from(memory_mb)),
+            Some(i64::from(parallelism)),
+        ),
+    }
+}
+
+fn decode_kdf(
+    kdf_type: i64,
+    kdf_iterations: i64,
+    kdf_memory: Option<i64>,
+    kdf_parallelism: Option<i64>,
+) -> Result<KdfConfig, CoreError> {
+    let kdf_type_u8 = u8::try_from(kdf_type)
+        .map_err(|_| CoreError::Storage("invalid stored KDF type".to_owned()))?;
+    let iterations = u32::try_from(kdf_iterations)
+        .map_err(|_| CoreError::Storage("invalid stored KDF iterations".to_owned()))?;
+    let memory = kdf_memory
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| CoreError::Storage("invalid stored KDF memory".to_owned()))?;
+    let parallelism = kdf_parallelism
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| CoreError::Storage("invalid stored KDF parallelism".to_owned()))?;
+    KdfConfig::from_prelogin(kdf_type_u8, iterations, memory, parallelism)
+}

@@ -16,6 +16,14 @@ pub enum CoreError {
     Storage(String),
     #[error("serialization error: {0}")]
     Serialization(String),
+    #[error("vault is locked")]
+    VaultLocked,
+    #[error("vault is signed out")]
+    SignedOut,
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("not found: {0}")]
+    NotFound(String),
 }
 
 #[cfg(test)]
@@ -36,6 +44,10 @@ mod tests {
             },
             CoreError::Storage("corrupt record".to_owned()),
             CoreError::Serialization("unexpected field".to_owned()),
+            CoreError::VaultLocked,
+            CoreError::SignedOut,
+            CoreError::Conflict("stale revision".to_owned()),
+            CoreError::NotFound("missing item".to_owned()),
         ];
 
         for err in cases {
