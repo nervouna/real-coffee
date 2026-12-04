@@ -34,7 +34,7 @@ mod tests {
 
         for err in cases {
             let msg = err.to_string();
-            assert!(!msg.is_empty());
+            assert_ne!(msg, "");
             let _: &dyn Error = &err;
         }
     }
