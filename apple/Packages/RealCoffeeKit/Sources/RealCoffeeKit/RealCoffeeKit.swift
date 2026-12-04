@@ -64,8 +64,39 @@ public enum RealCoffeeCore {
         )
     }
 
+    public static func searchItemsWithOptions(
+        _ items: [FfiVaultItem],
+        options: FfiSearchOptions
+    ) -> [FfiSearchHit] {
+        RealCoffeeKit.searchItemsWithOptions(items: items, options: options)
+    }
+
     public static func matchingItems(_ items: [FfiVaultItem], targetUri: String) -> [FfiVaultItem] {
         RealCoffeeKit.matchingItems(items: items, targetUri: targetUri)
+    }
+
+    public static func matchingItemsWithMode(
+        _ items: [FfiVaultItem],
+        targetUri: String,
+        defaultMode: FfiUriMatchMode = .baseDomain
+    ) -> [FfiVaultItem] {
+        RealCoffeeKit.matchingItemsWithMode(
+            items: items,
+            targetUri: targetUri,
+            defaultMode: defaultMode
+        )
+    }
+
+    public static func urisMatch(
+        storedUri: String,
+        targetUri: String,
+        mode: FfiUriMatchMode = .baseDomain
+    ) -> Bool {
+        RealCoffeeKit.urisMatch(storedUri: storedUri, targetUri: targetUri, mode: mode)
+    }
+
+    public static func assessPassword(_ password: String) -> FfiPasswordAssessment {
+        RealCoffeeKit.assessPassword(password: password)
     }
 
     public static func isApiKeyNote(_ item: FfiVaultItem) -> Bool {
