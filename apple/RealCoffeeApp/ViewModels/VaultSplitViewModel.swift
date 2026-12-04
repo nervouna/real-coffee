@@ -134,6 +134,14 @@ final class VaultSplitViewModel {
     }
 
     func navigateToWatchtowerItem(id: String, in store: VaultStore) {
+        selectItemInAllItems(id: id, in: store)
+    }
+
+    func openItemFromQuickAccess(id: String, in store: VaultStore) {
+        selectItemInAllItems(id: id, in: store)
+    }
+
+    private func selectItemInAllItems(id: String, in store: VaultStore) {
         selectedSection = .allItems
         searchQuery = ""
         selectedItemId = id
