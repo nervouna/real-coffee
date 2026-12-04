@@ -19,6 +19,8 @@ targets:
       - path: RealCoffeeApp
     dependencies:
       - package: RealCoffeeKit
+      - target: RealCoffeeAutoFill
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee
@@ -30,6 +32,39 @@ targets:
         ENABLE_HARDENED_RUNTIME: YES
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(PROJECT_DIR)/.rust-artifacts/macos
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -lrc_ffi
+  RealCoffeeAutoFill:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: RealCoffeeAutoFill
+        excludes:
+          - Info.plist
+          - RealCoffeeAutoFill.entitlements
+    dependencies:
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.autofill
+        PRODUCT_NAME: RealCoffeeAutoFill
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: RealCoffeeAutoFill/Info.plist
+        CODE_SIGN_ENTITLEMENTS: RealCoffeeAutoFill/RealCoffeeAutoFill.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_APP_SANDBOX: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/../Frameworks"
+          - "@executable_path/../../../../Frameworks"
         LIBRARY_SEARCH_PATHS:
           - $(inherited)
           - $(PROJECT_DIR)/.rust-artifacts/macos
@@ -50,12 +85,33 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
         MACOSX_DEPLOYMENT_TARGET: "14.0"
+  RealCoffeeAutoFillTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: RealCoffeeAutoFillTests
+      - path: RealCoffeeAutoFill
+        excludes:
+          - Info.plist
+          - RealCoffeeAutoFill.entitlements
+    dependencies:
+      - target: RealCoffee
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.autofill.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
 schemes:
   RealCoffee:
     build:
       targets:
         RealCoffee: all
+        RealCoffeeAutoFill: all
         RealCoffeeAppTests: [test]
+        RealCoffeeAutoFillTests: [test]
     test:
       targets:
         - RealCoffeeAppTests
+        - RealCoffeeAutoFillTests

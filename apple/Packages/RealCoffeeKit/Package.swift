@@ -33,6 +33,7 @@ let package = Package(
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("AuthenticationServices"),
             ]
         ),
         .testTarget(
