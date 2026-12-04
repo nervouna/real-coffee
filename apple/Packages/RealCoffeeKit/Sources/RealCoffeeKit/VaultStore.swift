@@ -100,6 +100,7 @@ public final class VaultStore {
     public let keychainStore: KeychainStore
     public let biometricAuthenticator: any BiometricAuthenticator
     public let clipboardService: ClipboardService
+    public let credentialIdentitySyncService: CredentialIdentitySyncService
 
     private let userDefaults: UserDefaults?
     private let engineFactory: EngineFactory
@@ -122,7 +123,8 @@ public final class VaultStore {
                 deviceId: deviceId,
                 deviceName: deviceName
             )
-        }
+        },
+        credentialIdentitySyncService: CredentialIdentitySyncService = CredentialIdentitySyncService()
     ) {
         self.environment = environment
         self.keychainStore = keychainStore
@@ -130,6 +132,7 @@ public final class VaultStore {
         self.userDefaults = userDefaults
         self.engine = engine
         self.engineFactory = engineFactory
+        self.credentialIdentitySyncService = credentialIdentitySyncService
 
         let storedBiometricEnabled = userDefaults?.object(forKey: DefaultsKey.biometricUnlockEnabled) as? Bool
         let storedPasscodeFallback = userDefaults?.object(forKey: DefaultsKey.allowDevicePasscodeFallback) as? Bool
@@ -240,6 +243,7 @@ public final class VaultStore {
 
         if let snapshot = result.snapshot {
             applyUnlockedSnapshot(snapshot)
+            await syncCredentialIdentitiesIfUnlocked()
             scheduleIdleAutoLockTimer()
         } else {
             clearDecryptedCollections()
@@ -333,6 +337,7 @@ public final class VaultStore {
             if let snapshot = result.snapshot {
                 applyUnlockedSnapshot(snapshot)
             }
+            await syncCredentialIdentitiesIfUnlocked()
             scheduleIdleAutoLockTimer()
             if syncAfterSignIn {
                 _ = try await sync()
@@ -369,6 +374,7 @@ public final class VaultStore {
         hasBiometricKeyStored = result.savedUserKey || ((try? keychainStore.hasUserKey()) ?? false)
         status = .unlocked
         applyUnlockedSnapshot(result.snapshot)
+        await syncCredentialIdentitiesIfUnlocked()
         scheduleIdleAutoLockTimer()
     }
 
@@ -416,6 +422,7 @@ public final class VaultStore {
         hasBiometricKeyStored = true
         status = .unlocked
         applyUnlockedSnapshot(snapshot)
+        await syncCredentialIdentitiesIfUnlocked()
         scheduleIdleAutoLockTimer()
     }
 
@@ -460,6 +467,7 @@ public final class VaultStore {
             }
             try keychain.clearAll()
         }
+        await clearCredentialIdentities()
     }
 
     @discardableResult
@@ -505,6 +513,7 @@ public final class VaultStore {
         lastSyncAt = result.lastSyncAt
         if let snapshot = result.snapshot, status == .unlocked {
             applyUnlockedSnapshot(snapshot)
+            await syncCredentialIdentitiesIfUnlocked()
             recordUserActivity()
         }
         return result.summary
@@ -557,6 +566,7 @@ public final class VaultStore {
 
         if epoch == sessionEpoch && status == .unlocked {
             applyUnlockedSnapshot(result.snapshot)
+            await syncCredentialIdentitiesIfUnlocked()
             recordUserActivity()
         }
         return result.value
@@ -653,6 +663,17 @@ public final class VaultStore {
             return
         }
         scheduleIdleAutoLockTimer()
+    }
+
+    private func syncCredentialIdentitiesIfUnlocked() async {
+        guard status == .unlocked else {
+            return
+        }
+        try? await credentialIdentitySyncService.sync(items: items, frecency: frecency)
+    }
+
+    private func clearCredentialIdentities() async {
+        try? await credentialIdentitySyncService.clearAll()
     }
 
     private func scheduleIdleAutoLockTimer() {
