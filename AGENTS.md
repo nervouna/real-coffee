@@ -27,7 +27,7 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 
 ## Non-Negotiable Rules
 
-1. **Zero comments in hand-written source code**: enforced by `./scripts/check` across `.rs`, `.swift`, `.ts`, `.tsx`, `.js`, `.mjs`, `.kt`, `.kts`, `.py`, `.sh`, `.css`. Only line-1 shebangs (`#!/...`) in executable scripts and tool-generated binding directories are exempt. Configure linters in config files, never inline suppression comments.
+1. **Zero comments in hand-written source code**: enforced by `./scripts/check` across `.rs`, `.swift`, `.ts`, `.tsx`, `.js`, `.mjs`, `.kt`, `.kts`, `.py`, `.sh`, `.css`. Only line-1 shebangs (`#!/...`) in executable scripts, line-1 `// swift-tools-version:` toolchain directives in `Package.swift`, and tool-generated binding directories are exempt. Configure linters in config files, never inline suppression comments.
 2. **Executable checks over prose**: enforce invariants with types, linters, and tests. Do not add human-facing docs or READMEs duplicating what code and checks express.
 3. **Vaultwarden protocol fidelity**: preserve unknown Vaultwarden JSON fields losslessly on round-trip; never mutate server contracts; never weaken crypto or skip tests.
 4. **No secret leaks**: never log plaintext passwords, keys, tokens, or vault entries; never commit credentials.

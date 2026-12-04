@@ -1,0 +1,309 @@
+use crate::error::FfiError;
+use crate::types::{
+    FfiSessionTokens, FfiSignInOutcome, FfiSyncSummary, FfiTwoFactorProvider, FfiVaultFolder,
+    FfiVaultItem, FfiVaultProfile, FfiVaultStatus, NewFfiVaultItem,
+};
+use rc_core::api::{
+    AuthSession, DeviceType, ServerUrl, TwoFactorAuth, TwoFactorProvider, VaultwardenClient,
+};
+use rc_core::error::CoreError;
+use rc_core::model::{NewVaultItem, VaultItem};
+use rc_core::secret::{SecretBytes, SecretString};
+use rc_core::storage::VaultStorage;
+use rc_core::vault::{DeviceInfo, VaultEngine};
+use serde_json::Map;
+use std::future::Future;
+use std::sync::Arc;
+
+#[derive(uniffi::Object)]
+pub struct FfiVaultEngine {
+    runtime: tokio::runtime::Runtime,
+    engine: VaultEngine,
+    device: DeviceInfo,
+}
+
+impl std::fmt::Debug for FfiVaultEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiVaultEngine")
+            .field("status", &self.engine.status())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FfiVaultEngine {
+    fn block_on<F, T>(&self, future: F) -> Result<T, FfiError>
+    where
+        F: Future<Output = Result<T, CoreError>> + Send,
+        T: Send,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| self.runtime.block_on(future))
+                    .join()
+                    .map_err(|_| FfiError::Storage {
+                        message: "async worker thread panicked".to_owned(),
+                    })?
+                    .map_err(FfiError::from)
+            })
+        } else {
+            self.runtime.block_on(future).map_err(FfiError::from)
+        }
+    }
+}
+
+const fn default_device_type() -> DeviceType {
+    if cfg!(target_os = "ios") {
+        DeviceType::IOS
+    } else {
+        DeviceType::MAC_OS_DESKTOP
+    }
+}
+
+fn build_engine(
+    db_path: String,
+    base_url: String,
+    device_type: DeviceType,
+    device_id: String,
+    device_name: String,
+) -> Result<Arc<FfiVaultEngine>, FfiError> {
+    if db_path.trim().is_empty() {
+        return Err(FfiError::InvalidInput {
+            message: "database path cannot be empty".to_owned(),
+        });
+    }
+    if device_id.trim().is_empty() {
+        return Err(FfiError::InvalidInput {
+            message: "device_id cannot be empty".to_owned(),
+        });
+    }
+    if device_name.trim().is_empty() {
+        return Err(FfiError::InvalidInput {
+            message: "device_name cannot be empty".to_owned(),
+        });
+    }
+
+    let server_url = ServerUrl::parse_loopback_http(&base_url)?;
+    let storage = if db_path == ":memory:" {
+        VaultStorage::open_in_memory()?
+    } else {
+        VaultStorage::open(&db_path)?
+    };
+    let client = VaultwardenClient::new(server_url)?;
+    let engine = VaultEngine::new(storage, client)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| FfiError::Storage {
+            message: format!("failed to initialize async runtime: {err}"),
+        })?;
+
+    Ok(Arc::new(FfiVaultEngine {
+        runtime,
+        engine,
+        device: DeviceInfo::new(device_type, device_id, device_name),
+    }))
+}
+
+#[uniffi::export]
+pub fn new_engine(
+    db_path: String,
+    base_url: String,
+    device_id: String,
+    device_name: String,
+) -> Result<Arc<FfiVaultEngine>, FfiError> {
+    build_engine(
+        db_path,
+        base_url,
+        default_device_type(),
+        device_id,
+        device_name,
+    )
+}
+
+#[uniffi::export]
+pub fn new_engine_with_device_type(
+    db_path: String,
+    base_url: String,
+    device_type: u8,
+    device_id: String,
+    device_name: String,
+) -> Result<Arc<FfiVaultEngine>, FfiError> {
+    build_engine(
+        db_path,
+        base_url,
+        DeviceType(device_type),
+        device_id,
+        device_name,
+    )
+}
+
+#[uniffi::export]
+impl FfiVaultEngine {
+    #[must_use]
+    pub fn status(&self) -> FfiVaultStatus {
+        FfiVaultStatus::from(self.engine.status())
+    }
+
+    pub fn sign_in(
+        &self,
+        email: String,
+        master_password: String,
+        two_factor_code_opt: Option<String>,
+        two_factor_provider_opt: Option<FfiTwoFactorProvider>,
+        remember: bool,
+    ) -> Result<FfiSignInOutcome, FfiError> {
+        let password = SecretString::from(master_password);
+        let two_factor = match (two_factor_code_opt, two_factor_provider_opt) {
+            (Some(code), provider_opt) => Some(TwoFactorAuth::new(
+                provider_opt.map_or(TwoFactorProvider::Authenticator, TwoFactorProvider::from),
+                SecretString::from(code),
+                remember,
+            )),
+            (None, Some(_)) => {
+                return Err(FfiError::InvalidInput {
+                    message: "two_factor_code is required when two_factor_provider is specified"
+                        .to_owned(),
+                });
+            }
+            (None, None) => None,
+        };
+        let outcome =
+            self.block_on(
+                self.engine
+                    .sign_in(&email, &password, &self.device, two_factor),
+            )?;
+        FfiSignInOutcome::try_from(outcome)
+    }
+
+    pub fn unlock_with_password(&self, master_password: String) -> Result<(), FfiError> {
+        let password = SecretString::from(master_password);
+        self.engine
+            .unlock_with_password(&password)
+            .map_err(FfiError::from)
+    }
+
+    pub fn export_user_key_for_keystore(&self) -> Result<Vec<u8>, FfiError> {
+        let key = self.engine.export_user_key_for_keystore()?;
+        Ok(key.expose_secret().to_vec())
+    }
+
+    pub fn unlock_with_user_key(&self, bytes: Vec<u8>) -> Result<(), FfiError> {
+        let secret = SecretBytes::from(bytes);
+        self.engine
+            .unlock_with_user_key(secret)
+            .map_err(FfiError::from)
+    }
+
+    pub fn lock(&self) -> Result<(), FfiError> {
+        self.engine.lock().map_err(FfiError::from)
+    }
+
+    pub fn sign_out(&self) -> Result<(), FfiError> {
+        self.engine.sign_out().map_err(FfiError::from)
+    }
+
+    pub fn sync(&self) -> Result<FfiSyncSummary, FfiError> {
+        let summary = self.block_on(self.engine.sync())?;
+        Ok(FfiSyncSummary::from(summary))
+    }
+
+    pub fn last_sync_at_ms(&self) -> Result<Option<i64>, FfiError> {
+        self.engine.last_sync_at_ms().map_err(FfiError::from)
+    }
+
+    pub fn profile(&self) -> Result<Option<FfiVaultProfile>, FfiError> {
+        let profile = self.engine.profile()?;
+        Ok(profile.as_ref().map(FfiVaultProfile::from))
+    }
+
+    pub fn list_items(&self) -> Result<Vec<FfiVaultItem>, FfiError> {
+        let items = self.engine.list_items()?;
+        Ok(items.iter().map(FfiVaultItem::from).collect())
+    }
+
+    pub fn list_deleted_items(&self) -> Result<Vec<FfiVaultItem>, FfiError> {
+        let items = self.engine.list_deleted_items()?;
+        Ok(items.iter().map(FfiVaultItem::from).collect())
+    }
+
+    pub fn list_all_items(&self) -> Result<Vec<FfiVaultItem>, FfiError> {
+        let items = self.engine.list_all_items()?;
+        Ok(items.iter().map(FfiVaultItem::from).collect())
+    }
+
+    pub fn get_item(&self, id: String) -> Result<FfiVaultItem, FfiError> {
+        let item = self.engine.get_item(&id)?;
+        Ok(FfiVaultItem::from(&item))
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<FfiVaultFolder>, FfiError> {
+        let folders = self.engine.list_folders()?;
+        Ok(folders.iter().map(FfiVaultFolder::from).collect())
+    }
+
+    pub fn get_folder(&self, id: String) -> Result<FfiVaultFolder, FfiError> {
+        let folder = self.engine.get_folder(&id)?;
+        Ok(FfiVaultFolder::from(&folder))
+    }
+
+    pub fn create_item(&self, item: NewFfiVaultItem) -> Result<FfiVaultItem, FfiError> {
+        let core_item = NewVaultItem::from(item);
+        let created = self.block_on(self.engine.create_item(&core_item))?;
+        Ok(FfiVaultItem::from(&created))
+    }
+
+    pub fn update_item(&self, item: FfiVaultItem) -> Result<FfiVaultItem, FfiError> {
+        let core_item = VaultItem::from(item);
+        let updated = self.block_on(self.engine.update_item(&core_item))?;
+        Ok(FfiVaultItem::from(&updated))
+    }
+
+    pub fn soft_delete_item(&self, id: String) -> Result<(), FfiError> {
+        self.block_on(self.engine.soft_delete_item(&id))
+    }
+
+    pub fn restore_item(&self, id: String) -> Result<FfiVaultItem, FfiError> {
+        let restored = self.block_on(self.engine.restore_item(&id))?;
+        Ok(FfiVaultItem::from(&restored))
+    }
+
+    pub fn delete_item(&self, id: String) -> Result<(), FfiError> {
+        self.block_on(self.engine.delete_item(&id))
+    }
+
+    pub fn create_folder(&self, name: String) -> Result<FfiVaultFolder, FfiError> {
+        let created = self.block_on(self.engine.create_folder(&name))?;
+        Ok(FfiVaultFolder::from(&created))
+    }
+
+    pub fn attach_session(&self, tokens: FfiSessionTokens) -> Result<(), FfiError> {
+        if tokens.access_token.trim().is_empty() {
+            return Err(FfiError::InvalidInput {
+                message: "access token cannot be empty".to_owned(),
+            });
+        }
+        let token_type = if tokens.token_type.trim().is_empty() {
+            "Bearer".to_owned()
+        } else {
+            tokens.token_type
+        };
+        let session = AuthSession {
+            access_token: SecretString::from(tokens.access_token),
+            token_type,
+            expires_in: 0,
+            refresh_token: tokens.refresh_token.map(SecretString::from),
+            encrypted_user_key: None,
+            private_key: None,
+            two_factor_token: tokens.two_factor_token.map(SecretString::from),
+            kdf: None,
+            extra: Map::new(),
+        };
+        self.engine.attach_session(&session).map_err(FfiError::from)
+    }
+
+    pub fn export_session_for_keystore(&self) -> Result<Option<FfiSessionTokens>, FfiError> {
+        let tokens = self.engine.export_session_for_keystore()?;
+        Ok(tokens.map(FfiSessionTokens::from))
+    }
+}

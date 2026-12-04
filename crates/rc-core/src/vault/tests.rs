@@ -1203,3 +1203,40 @@ async fn delete_item_refreshes_expired_token_and_removes_cached_cipher() {
             .all(|item| item.id != "cipher-login-1")
     );
 }
+
+#[tokio::test]
+async fn export_and_attach_session_tokens_for_keystore() {
+    let dir = TempVaultDir::new("session-export");
+    let storage = VaultStorage::open(dir.db_path()).unwrap();
+    let client =
+        VaultwardenClient::new(ServerUrl::parse("https://vault.example").unwrap()).unwrap();
+    let offline = VaultEngine::new(storage, client).unwrap();
+    assert!(matches!(
+        offline.export_session_for_keystore(),
+        Err(CoreError::SignedOut)
+    ));
+
+    let server = MockServer::start().await;
+    let (engine, _user_key) = setup_synced_engine(&server, "sess@example.com", "pw-sess").await;
+    let exported = engine.export_session_for_keystore().unwrap().unwrap();
+    assert_eq!(exported.access_token.expose_secret(), "token-access-1");
+    assert_eq!(
+        exported
+            .refresh_token
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("token-refresh-1")
+    );
+    let debug = format!("{exported:?}");
+    assert!(!debug.contains("token-access-1"));
+    assert!(!debug.contains("token-refresh-1"));
+
+    engine.lock().unwrap();
+    assert!(engine.export_session_for_keystore().unwrap().is_some());
+
+    engine.sign_out().unwrap();
+    assert!(matches!(
+        engine.export_session_for_keystore(),
+        Err(CoreError::SignedOut)
+    ));
+}

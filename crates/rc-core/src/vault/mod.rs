@@ -4,7 +4,7 @@ mod engine;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{DeviceInfo, SignInOutcome, SyncSummary, VaultEngine, VaultStatus};
+pub use engine::{DeviceInfo, SessionTokens, SignInOutcome, SyncSummary, VaultEngine, VaultStatus};
 
 pub(crate) fn now_utc_iso8601() -> String {
     let secs = std::time::SystemTime::now()

@@ -69,17 +69,49 @@ pub struct SyncSummary {
     pub synced_at_ms: i64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionTokens {
+    pub access_token: SecretString,
+    pub token_type: String,
+    pub refresh_token: Option<SecretString>,
+    pub two_factor_token: Option<SecretString>,
+}
+
+impl std::fmt::Debug for SessionTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionTokens")
+            .field("access_token", &self.access_token)
+            .field("token_type", &self.token_type)
+            .field("refresh_token", &self.refresh_token)
+            .field("two_factor_token", &self.two_factor_token)
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 struct AuthTokens {
     access_token: SecretString,
+    token_type: String,
     refresh_token: Option<SecretString>,
+    two_factor_token: Option<SecretString>,
 }
 
 impl AuthTokens {
     fn from_session(session: &AuthSession) -> Self {
         Self {
             access_token: session.access_token.clone(),
+            token_type: session.token_type.clone(),
             refresh_token: session.refresh_token.clone(),
+            two_factor_token: session.two_factor_token.clone(),
+        }
+    }
+
+    fn to_session_tokens(&self) -> SessionTokens {
+        SessionTokens {
+            access_token: self.access_token.clone(),
+            token_type: self.token_type.clone(),
+            refresh_token: self.refresh_token.clone(),
+            two_factor_token: self.two_factor_token.clone(),
         }
     }
 }
@@ -319,6 +351,16 @@ impl VaultEngine {
             SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
                 *auth = Some(new_auth);
                 Ok(())
+            }
+        }
+    }
+
+    pub fn export_session_for_keystore(&self) -> Result<Option<SessionTokens>, CoreError> {
+        let guard = self.read_state()?;
+        match &guard.session {
+            SessionState::SignedOut => Err(CoreError::SignedOut),
+            SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
+                Ok(auth.as_ref().map(AuthTokens::to_session_tokens))
             }
         }
     }
@@ -766,7 +808,7 @@ impl VaultEngine {
             .ok_or_else(|| CoreError::Auth("missing refresh token; sign in required".to_owned()))?;
         let new_session = self.client.refresh_token(&refresh).await?;
         let new_access = new_session.access_token.clone();
-        let new_auth = AuthTokens::from_session(&new_session);
+        let mut new_auth = AuthTokens::from_session(&new_session);
 
         let mut guard = self.write_state()?;
         if guard.epoch != epoch {
@@ -775,6 +817,10 @@ impl VaultEngine {
         match &mut guard.session {
             SessionState::SignedOut => return Err(CoreError::SignedOut),
             SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
+                if new_auth.two_factor_token.is_none() {
+                    new_auth.two_factor_token =
+                        auth.as_ref().and_then(|prev| prev.two_factor_token.clone());
+                }
                 *auth = Some(new_auth);
             }
         }
