@@ -1,0 +1,895 @@
+import AppKit
+import Foundation
+import Testing
+@testable import RealCoffeeKit
+
+final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
+    private let lockState = NSLock()
+
+    var currentStatus: FfiVaultStatus = .signedOut
+    var storedProfile: FfiVaultProfile?
+    var storedLastSyncAtMs: Int64?
+    var storedItems: [FfiVaultItem] = []
+    var storedFolders: [FfiVaultFolder] = []
+    var storedUserKey = Data(repeating: 0x2a, count: 64)
+    var storedSessionTokens: FfiSessionTokens?
+    var expectedMasterPassword = "MasterPassword!2026"
+    var requireTwoFactorOnFirstSignIn = false
+    var nextItemNumber = 100
+    var nextFolderNumber = 100
+
+    private(set) var unlockWithUserKeyCalls: [Data] = []
+    private(set) var attachSessionCalls: [FfiSessionTokens] = []
+    private(set) var lockCallCount = 0
+    private(set) var signOutCallCount = 0
+    private(set) var syncCallCount = 0
+
+    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lockState.lock()
+        defer { lockState.unlock() }
+        return try body()
+    }
+
+    func status() -> FfiVaultStatus {
+        withLock { currentStatus }
+    }
+
+    func signIn(
+        email: String,
+        masterPassword: String,
+        twoFactorCodeOpt: String?,
+        twoFactorProviderOpt: FfiTwoFactorProvider?,
+        remember: Bool
+    ) throws -> FfiSignInOutcome {
+        try withLock {
+            if email.isEmpty || masterPassword.isEmpty {
+                throw FfiError.InvalidInput(message: "missing credentials")
+            }
+            if requireTwoFactorOnFirstSignIn && twoFactorCodeOpt == nil {
+                return .twoFactorRequired(
+                    challenge: FfiTwoFactorChallenge(
+                        providers: [.authenticator],
+                        providerDataJson: "{}",
+                        error: "invalid_grant",
+                        errorDescription: "Two factor required."
+                    )
+                )
+            }
+            if let code = twoFactorCodeOpt, code != "123456" {
+                throw FfiError.Auth(message: "invalid 2FA code")
+            }
+            currentStatus = .unlocked
+            expectedMasterPassword = masterPassword
+            storedProfile = FfiVaultProfile(
+                id: "user-1",
+                name: "Alice",
+                email: email,
+                emailVerified: true,
+                premium: true,
+                masterPasswordHint: nil,
+                culture: "en-US",
+                twoFactorEnabled: requireTwoFactorOnFirstSignIn,
+                securityStamp: nil,
+                kdf: .pbkdf2(iterations: 600_000)
+            )
+            storedSessionTokens = FfiSessionTokens(
+                accessToken: "access-token-1",
+                tokenType: "Bearer",
+                refreshToken: "refresh-token-1",
+                twoFactorToken: remember ? "remember-2fa-token-1" : nil
+            )
+            return .unlocked
+        }
+    }
+
+    func unlockWithPassword(masterPassword: String) throws {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            guard masterPassword == expectedMasterPassword else {
+                throw FfiError.Auth(message: "invalid master password")
+            }
+            currentStatus = .unlocked
+        }
+    }
+
+    func unlockWithUserKey(bytes: Data) throws {
+        try withLock {
+            unlockWithUserKeyCalls.append(bytes)
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            guard bytes == storedUserKey else {
+                throw FfiError.Auth(message: "invalid user key")
+            }
+            currentStatus = .unlocked
+        }
+    }
+
+    func exportUserKeyForKeystore() throws -> Data {
+        try withLock {
+            switch currentStatus {
+            case .signedOut: throw FfiError.SignedOut
+            case .locked: throw FfiError.VaultLocked
+            case .unlocked: return storedUserKey
+            }
+        }
+    }
+
+    func attachSession(tokens: FfiSessionTokens) throws {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            attachSessionCalls.append(tokens)
+            storedSessionTokens = tokens
+        }
+    }
+
+    func exportSessionForKeystore() throws -> FfiSessionTokens? {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            return storedSessionTokens
+        }
+    }
+
+    func lock() throws {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            lockCallCount += 1
+            currentStatus = .locked
+        }
+    }
+
+    func signOut() throws {
+        withLock {
+            signOutCallCount += 1
+            currentStatus = .signedOut
+            storedProfile = nil
+            storedLastSyncAtMs = nil
+            storedItems = []
+            storedFolders = []
+            storedSessionTokens = nil
+        }
+    }
+
+    func sync() throws -> FfiSyncSummary {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            guard storedSessionTokens != nil else {
+                throw FfiError.Auth(message: "missing session")
+            }
+            syncCallCount += 1
+            let nowMs: Int64 = 1_765_000_000_000
+            storedLastSyncAtMs = nowMs
+            return FfiSyncSummary(
+                ciphers: UInt64(storedItems.count),
+                folders: UInt64(storedFolders.count),
+                collections: 0,
+                syncedAtMs: nowMs
+            )
+        }
+    }
+
+    func lastSyncAtMs() throws -> Int64? {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            return storedLastSyncAtMs
+        }
+    }
+
+    func profile() throws -> FfiVaultProfile? {
+        try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            return storedProfile
+        }
+    }
+
+    func listItems() throws -> [FfiVaultItem] {
+        try withLock {
+            try requireUnlocked()
+            return storedItems.filter { $0.deletedDate == nil }
+        }
+    }
+
+    func listDeletedItems() throws -> [FfiVaultItem] {
+        try withLock {
+            try requireUnlocked()
+            return storedItems.filter { $0.deletedDate != nil }
+        }
+    }
+
+    func listAllItems() throws -> [FfiVaultItem] {
+        try withLock {
+            try requireUnlocked()
+            return storedItems
+        }
+    }
+
+    func getItem(id: String) throws -> FfiVaultItem {
+        try withLock {
+            try requireUnlocked()
+            guard let found = storedItems.first(where: { $0.id == id }) else {
+                throw FfiError.NotFound(message: "missing item \(id)")
+            }
+            return found
+        }
+    }
+
+    func listFolders() throws -> [FfiVaultFolder] {
+        try withLock {
+            try requireUnlocked()
+            return storedFolders
+        }
+    }
+
+    func getFolder(id: String) throws -> FfiVaultFolder {
+        try withLock {
+            try requireUnlocked()
+            guard let found = storedFolders.first(where: { $0.id == id }) else {
+                throw FfiError.NotFound(message: "missing folder \(id)")
+            }
+            return found
+        }
+    }
+
+    func createItem(item: NewFfiVaultItem) throws -> FfiVaultItem {
+        try withLock {
+            try requireUnlocked()
+            nextItemNumber += 1
+            let created = FfiVaultItem(
+                id: "item-\(nextItemNumber)",
+                organizationId: item.organizationId,
+                folderId: item.folderId,
+                cipherType: item.cipherType,
+                name: item.name,
+                notes: item.notes,
+                favorite: item.favorite,
+                reprompt: item.reprompt,
+                fields: item.fields,
+                login: item.login,
+                secureNote: item.secureNote,
+                card: item.card,
+                identity: item.identity,
+                passwordHistory: [],
+                collectionIds: [],
+                revisionDate: "2026-12-05T00:00:00Z",
+                creationDate: "2026-12-05T00:00:00Z",
+                deletedDate: nil
+            )
+            storedItems.append(created)
+            return created
+        }
+    }
+
+    func updateItem(item: FfiVaultItem) throws -> FfiVaultItem {
+        try withLock {
+            try requireUnlocked()
+            guard let index = storedItems.firstIndex(where: { $0.id == item.id }) else {
+                throw FfiError.NotFound(message: "missing item \(item.id)")
+            }
+            storedItems[index] = item
+            return item
+        }
+    }
+
+    func softDeleteItem(id: String) throws {
+        try withLock {
+            try requireUnlocked()
+            guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
+                throw FfiError.NotFound(message: "missing item \(id)")
+            }
+            storedItems[index].deletedDate = "2026-12-05T01:00:00Z"
+        }
+    }
+
+    func restoreItem(id: String) throws -> FfiVaultItem {
+        try withLock {
+            try requireUnlocked()
+            guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
+                throw FfiError.NotFound(message: "missing item \(id)")
+            }
+            storedItems[index].deletedDate = nil
+            return storedItems[index]
+        }
+    }
+
+    func deleteItem(id: String) throws {
+        try withLock {
+            try requireUnlocked()
+            storedItems.removeAll { $0.id == id }
+        }
+    }
+
+    func createFolder(name: String) throws -> FfiVaultFolder {
+        try withLock {
+            try requireUnlocked()
+            nextFolderNumber += 1
+            let folder = FfiVaultFolder(
+                id: "folder-\(nextFolderNumber)",
+                name: name,
+                creationDate: "2026-12-05T00:00:00Z",
+                revisionDate: "2026-12-05T00:00:00Z"
+            )
+            storedFolders.append(folder)
+            return folder
+        }
+    }
+
+    private func requireUnlocked() throws {
+        switch currentStatus {
+        case .signedOut: throw FfiError.SignedOut
+        case .locked: throw FfiError.VaultLocked
+        case .unlocked: break
+        }
+    }
+}
+
+@Suite
+struct VaultStoreTests {
+    private func makeLoginItem(
+        id: String,
+        name: String,
+        username: String?,
+        password: String?,
+        totp: String? = nil,
+        uri: String? = nil
+    ) -> FfiVaultItem {
+        let uris = uri.map { [FfiVaultLoginUri(uri: $0, matchType: nil)] } ?? []
+        return FfiVaultItem(
+            id: id,
+            organizationId: nil,
+            folderId: nil,
+            cipherType: .login,
+            name: name,
+            notes: nil,
+            favorite: false,
+            reprompt: nil,
+            fields: [],
+            login: FfiVaultLogin(
+                username: username,
+                password: password,
+                totp: totp,
+                uris: uris,
+                passwordRevisionDate: nil,
+                fido2Credentials: []
+            ),
+            secureNote: nil,
+            card: nil,
+            identity: nil,
+            passwordHistory: [],
+            collectionIds: [],
+            revisionDate: nil,
+            creationDate: nil,
+            deletedDate: nil
+        )
+    }
+
+    @MainActor
+    private func makeStore(
+        engine: MockVaultEngine = MockVaultEngine(),
+        keychainBackend: MockKeychainBackend = MockKeychainBackend(),
+        biometrics: MockBiometricAuthenticator = MockBiometricAuthenticator(),
+        pasteboard: NSPasteboard,
+        tempDir: URL
+    ) -> VaultStore {
+        let storagePaths = StoragePaths(baseDirectory: tempDir, source: .custom)
+        let environment = AppEnvironment(
+            appGroupIdentifier: AppEnvironment.defaultAppGroupIdentifier,
+            keychainService: "com.nervouna.realcoffee.test",
+            keychainAccessGroup: nil,
+            storagePaths: storagePaths
+        )
+        let keychain = KeychainStore(
+            service: environment.keychainService,
+            accessGroup: environment.keychainAccessGroup,
+            backend: keychainBackend
+        )
+        let clipboard = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 30)
+        return VaultStore(
+            environment: environment,
+            keychainStore: keychain,
+            biometricAuthenticator: biometrics,
+            clipboardService: clipboard,
+            engineFactory: { _, _, _, _ in engine }
+        )
+    }
+
+    @Test
+    @MainActor
+    func signInTwoFactorLockAndBiometricUnlockFlow() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let engine = MockVaultEngine()
+        engine.requireTwoFactorOnFirstSignIn = true
+        engine.storedItems = [
+            makeLoginItem(
+                id: "login-1",
+                name: "GitHub",
+                username: "octocat",
+                password: "password123",
+                uri: "https://github.com"
+            ),
+        ]
+        let keychainBackend = MockKeychainBackend()
+        let biometrics = MockBiometricAuthenticator()
+        let store = makeStore(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            biometrics: biometrics,
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+
+        #expect(store.status == .signedOut)
+
+        let firstOutcome = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        if case .twoFactorRequired = firstOutcome {
+        } else {
+            Issue.record("expected twoFactorRequired on first sign-in attempt")
+        }
+        #expect(store.status == .signedOut)
+        #expect(keychainBackend.itemCount == 0)
+
+        let secondOutcome = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026",
+            twoFactorCode: "123456",
+            twoFactorProvider: .authenticator,
+            rememberDevice: true
+        )
+        #expect(secondOutcome == .unlocked)
+        #expect(store.status == .unlocked)
+        #expect(store.items.count == 1)
+        #expect(store.watchtowerReport?.totalLogins == 1)
+        #expect(store.hasBiometricKeyStored)
+        #expect(keychainBackend.itemCount == 3)
+
+        try await store.lock()
+        #expect(store.status == .locked)
+        #expect(store.items.isEmpty)
+        #expect(store.deletedItems.isEmpty)
+        #expect(store.folders.isEmpty)
+        #expect(store.watchtowerReport == nil)
+        #expect(engine.lockCallCount == 1)
+
+        engine.storedSessionTokens = nil
+        try await store.unlockWithBiometrics()
+        #expect(biometrics.callCount == 1)
+        #expect(engine.unlockWithUserKeyCalls == [engine.storedUserKey])
+        #expect(engine.attachSessionCalls.count == 1)
+        #expect(store.status == .unlocked)
+        #expect(store.items.count == 1)
+        #expect(store.watchtowerReport?.totalLogins == 1)
+    }
+
+    @Test
+    @MainActor
+    func cancelledBiometricsPreservesLockedState() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let engine = MockVaultEngine()
+        engine.storedItems = [
+            makeLoginItem(id: "1", name: "Example", username: "a", password: "pw"),
+        ]
+        let biometrics = MockBiometricAuthenticator()
+        let store = makeStore(
+            engine: engine,
+            biometrics: biometrics,
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await store.lock()
+
+        biometrics.nextResult = .failure(.cancelled)
+        await #expect(throws: BiometricAuthError.cancelled) {
+            try await store.unlockWithBiometrics()
+        }
+        #expect(store.status == .locked)
+        #expect(store.items.isEmpty)
+        #expect(engine.unlockWithUserKeyCalls.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func unlockWithPasswordAndSignOutClearEverything() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let engine = MockVaultEngine()
+        engine.storedItems = [
+            makeLoginItem(id: "1", name: "Example", username: "a", password: "pw"),
+        ]
+        let keychainBackend = MockKeychainBackend()
+        let store = makeStore(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        store.recordUsage(for: "1", at: Date(timeIntervalSince1970: 1_765_000_000))
+        try await store.lock()
+
+        try await store.unlockWithPassword("MasterPassword!2026")
+        #expect(store.status == .unlocked)
+        #expect(store.items.count == 1)
+
+        try await store.signOut()
+        #expect(store.status == .signedOut)
+        #expect(store.items.isEmpty)
+        #expect(store.folders.isEmpty)
+        #expect(store.profile == nil)
+        #expect(store.lastSyncAt == nil)
+        #expect(store.watchtowerReport == nil)
+        #expect(store.frecency.isEmpty)
+        #expect(!store.hasBiometricKeyStored)
+        #expect(keychainBackend.itemCount == 0)
+        #expect(engine.signOutCallCount == 1)
+    }
+
+    @Test
+    @MainActor
+    func idleAutoLockTimerLocksVaultAndClearsDecryptedItems() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let engine = MockVaultEngine()
+        engine.storedItems = [
+            makeLoginItem(id: "1", name: "Example", username: "a", password: "pw"),
+        ]
+        let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir)
+        store.idleAutoLockTimeoutSeconds = 0.05
+
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        #expect(store.status == .unlocked)
+        #expect(store.items.count == 1)
+
+        try await Task.sleep(for: .milliseconds(160))
+
+        #expect(store.status == .locked)
+        #expect(store.items.isEmpty)
+        #expect(store.watchtowerReport == nil)
+    }
+
+    @Test
+    @MainActor
+    func searchFrecencyBoostTotpAndAutoCopyPreference() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let engine = MockVaultEngine()
+        let alpha = makeLoginItem(
+            id: "alpha",
+            name: "Service Alpha",
+            username: "user",
+            password: "pw-1",
+            totp: "otpauth://totp/Example:alice@google.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1&digits=8&period=30",
+            uri: "https://alpha.example"
+        )
+        let beta = makeLoginItem(
+            id: "beta",
+            name: "Service Beta",
+            username: "user",
+            password: "pw-2",
+            totp: nil,
+            uri: "https://beta.example"
+        )
+        engine.storedItems = [alpha, beta]
+
+        let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir)
+        store.clipboardClearTimeoutSeconds = 0
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let domainHits = store.search(query: "service", contextUri: "https://beta.example/login")
+        #expect(domainHits.first?.item.id == "beta")
+        #expect(domainHits.first?.domainMatched == true)
+
+        let now = Date()
+        store.recordUsage(for: "beta", at: now)
+        store.recordUsage(for: "beta", at: now)
+        store.recordUsage(for: "beta", at: now)
+
+        let frecencyHits = store.search(query: "service", contextUri: nil)
+        #expect(frecencyHits.first?.item.id == "beta")
+
+        let totp = try #require(try store.totpCode(for: alpha, timestampSecs: 59))
+        #expect(totp.code == "94287082")
+        #expect(try store.totpCode(for: beta, timestampSecs: 59) == nil)
+
+        store.autoCopyTotp = false
+        _ = try store.copyTotpIfEnabled(for: alpha, timestampSecs: 59)
+        #expect(pasteboard.string(forType: .string) == nil)
+
+        store.autoCopyTotp = true
+        _ = try store.copyTotpIfEnabled(for: alpha, timestampSecs: 59)
+        #expect(pasteboard.string(forType: .string) == "94287082")
+        #expect(Set(pasteboard.types ?? []).contains(.concealed))
+    }
+
+    @Test
+    @MainActor
+    func apiKeyNoteCreationExtractionAndCrudLifecycle() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let engine = MockVaultEngine()
+        let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let folder = try await store.createFolder(name: "Cloud")
+        #expect(store.folders.map(\.name) == ["Cloud"])
+
+        let createdApiItem = try await store.createApiKeyNote(
+            NewFfiApiKeyNote(
+                name: "OpenAI",
+                credential: "sk-proj-1234567890abcdef",
+                credentialFieldName: nil,
+                extraFields: [
+                    NewFfiApiKeyField(name: "org", value: "org-123", secret: false),
+                ],
+                notes: "Production API token",
+                folderId: folder.id,
+                favorite: true
+            )
+        )
+        #expect(createdApiItem.cipherType == .secureNote)
+        #expect(store.items.count == 1)
+
+        let extracted = try #require(store.extractApiKeyNote(createdApiItem))
+        #expect(extracted.itemId == createdApiItem.id)
+        #expect(extracted.fields.first?.maskedValue == "sk-p••••cdef")
+
+        var updatedItem = createdApiItem
+        updatedItem.name = "OpenAI Prod"
+        _ = try await store.updateItem(updatedItem)
+        #expect(store.items.first?.name == "OpenAI Prod")
+
+        try await store.softDeleteItem(id: createdApiItem.id)
+        #expect(store.items.isEmpty)
+        #expect(store.deletedItems.count == 1)
+
+        _ = try await store.restoreItem(id: createdApiItem.id)
+        #expect(store.items.count == 1)
+        #expect(store.deletedItems.isEmpty)
+
+        try await store.deleteItem(id: createdApiItem.id)
+        #expect(store.items.isEmpty)
+        #expect(store.deletedItems.isEmpty)
+
+        let summary = try await store.sync()
+        #expect(summary.folders == 1)
+        #expect(store.lastSyncAt != nil)
+        #expect(!store.syncInProgress)
+    }
+
+    @Test
+    @MainActor
+    func bootstrapReopensLockedVaultAndUnlocksWithBiometrics() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let keychainBackend = MockKeychainBackend()
+        let keychain = KeychainStore(service: "com.nervouna.realcoffee.test", backend: keychainBackend)
+        let engine = MockVaultEngine()
+        engine.currentStatus = .locked
+        engine.storedLastSyncAtMs = 1_765_000_000_000
+        engine.storedProfile = FfiVaultProfile(
+            id: "user-1",
+            name: "Alice",
+            email: "alice@example.com",
+            emailVerified: true,
+            premium: false,
+            masterPasswordHint: nil,
+            culture: nil,
+            twoFactorEnabled: false,
+            securityStamp: nil,
+            kdf: nil
+        )
+        engine.storedItems = [
+            makeLoginItem(id: "1", name: "GitHub", username: "octocat", password: "pw"),
+        ]
+
+        try keychain.saveAccountMetadata(
+            KeychainAccountMetadata(
+                baseUrl: "https://vault.example",
+                email: "alice@example.com",
+                deviceId: "device-1"
+            )
+        )
+        try keychain.saveUserKey(engine.storedUserKey)
+        try keychain.saveSessionTokens(
+            FfiSessionTokens(
+                accessToken: "token-1",
+                tokenType: "Bearer",
+                refreshToken: "refresh-1",
+                twoFactorToken: nil
+            )
+        )
+
+        let biometrics = MockBiometricAuthenticator(available: true, nextResult: .success(()))
+        let environment = AppEnvironment(
+            keychainService: "com.nervouna.realcoffee.test",
+            storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
+        )
+        let store = VaultStore(
+            environment: environment,
+            keychainStore: keychain,
+            biometricAuthenticator: biometrics,
+            clipboardService: ClipboardService(pasteboard: pasteboard),
+            engineFactory: { _, _, _, _ in engine }
+        )
+
+        try await store.bootstrap()
+        #expect(store.status == .locked)
+        #expect(store.email == "alice@example.com")
+        #expect(store.baseUrl == "https://vault.example")
+        #expect(store.profile?.email == "alice@example.com")
+        #expect(store.lastSyncAt != nil)
+        #expect(store.items.isEmpty)
+        #expect(store.canUnlockWithBiometrics)
+        #expect(engine.attachSessionCalls.count == 1)
+
+        try await store.unlockWithBiometrics()
+        #expect(store.status == .unlocked)
+        #expect(store.items.count == 1)
+    }
+
+    @Test
+    @MainActor
+    func preferencesAndFrecencyPersistAcrossInstances() {
+        let suiteName = "com.nervouna.realcoffee.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let environment = AppEnvironment(
+            keychainService: "com.nervouna.realcoffee.test",
+            storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
+        )
+        let keychain = KeychainStore(service: "com.nervouna.realcoffee.test", backend: MockKeychainBackend())
+
+        let store1 = VaultStore(
+            environment: environment,
+            keychainStore: keychain,
+            biometricAuthenticator: MockBiometricAuthenticator(),
+            clipboardService: ClipboardService(pasteboard: pasteboard),
+            userDefaults: defaults
+        )
+        store1.autoCopyTotp = false
+        store1.idleAutoLockTimeoutSeconds = 120
+        store1.clipboardClearTimeoutSeconds = 45
+        store1.isBiometricUnlockEnabled = false
+        store1.allowDevicePasscodeFallback = false
+        store1.recordUsage(for: "item-1", at: Date(timeIntervalSince1970: 1_765_000_000))
+
+        let store2 = VaultStore(
+            environment: environment,
+            keychainStore: keychain,
+            biometricAuthenticator: MockBiometricAuthenticator(),
+            clipboardService: ClipboardService(pasteboard: pasteboard),
+            userDefaults: defaults
+        )
+        #expect(!store2.autoCopyTotp)
+        #expect(store2.idleAutoLockTimeoutSeconds == 120)
+        #expect(store2.clipboardClearTimeoutSeconds == 45)
+        #expect(store2.clipboardService.clearTimeoutSeconds == 45)
+        #expect(!store2.isBiometricUnlockEnabled)
+        #expect(!store2.allowDevicePasscodeFallback)
+        #expect(store2.frecency["item-1"]?.useCount == 1)
+    }
+
+    @Test
+    @MainActor
+    func realFfiEngineSignedOutBoundary() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-ffi-store-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let environment = AppEnvironment(
+            keychainService: "com.nervouna.realcoffee.test",
+            storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
+        )
+        let keychain = KeychainStore(service: "com.nervouna.realcoffee.test", backend: MockKeychainBackend())
+        try keychain.saveAccountMetadata(
+            KeychainAccountMetadata(
+                baseUrl: "https://vault.example",
+                email: "alice@example.com",
+                deviceId: "device-1"
+            )
+        )
+
+        let store = VaultStore(
+            environment: environment,
+            keychainStore: keychain,
+            biometricAuthenticator: MockBiometricAuthenticator(),
+            clipboardService: ClipboardService(pasteboard: pasteboard)
+        )
+
+        try await store.bootstrap()
+        #expect(store.status == .signedOut)
+        #expect(FileManager.default.fileExists(atPath: environment.storagePaths.databaseURL.path))
+        await #expect(throws: FfiError.SignedOut) {
+            try await store.unlockWithBiometrics()
+        }
+    }
+}

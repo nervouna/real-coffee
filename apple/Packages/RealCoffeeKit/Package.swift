@@ -31,6 +31,8 @@ let package = Package(
                 .unsafeFlags([rustLibraryPath]),
                 .linkedFramework("Security"),
                 .linkedFramework("CoreFoundation"),
+                .linkedFramework("LocalAuthentication"),
+                .linkedFramework("AppKit"),
             ]
         ),
         .testTarget(
