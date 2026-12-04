@@ -179,6 +179,54 @@ class LintNoCommentsUnitTest(unittest.TestCase):
         )
         self.assertEqual(self.scan(".swift", bad), [1, 2, 5, 6])
 
+    def test_package_swift_tools_version_exemption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            pkg = root / "Package.swift"
+
+            pkg.write_text(
+                "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Demo\")\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(lint_no_comments.scan_file(pkg), [])
+
+            pkg.write_text(
+                "// swift-tools-version:6.2.1   \nimport PackageDescription\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(lint_no_comments.scan_file(pkg), [])
+
+            pkg.write_text(
+                "// not a tools version\nimport PackageDescription\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(lint_no_comments.scan_file(pkg), [1])
+
+            pkg.write_text(
+                "// swift-tools-version: 6.0 // extra\nimport PackageDescription\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(lint_no_comments.scan_file(pkg), [1])
+
+            pkg.write_text(
+                "// swift-tools-version: 6.0\n// line 2 comment\nimport PackageDescription\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(lint_no_comments.scan_file(pkg), [2])
+
+            pkg.write_text(
+                "\n// swift-tools-version: 6.0\nimport PackageDescription\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(lint_no_comments.scan_file(pkg), [2])
+
+            other = root / "Other.swift"
+            other.write_text(
+                "// swift-tools-version: 6.0\nimport Foundation\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(lint_no_comments.scan_file(other), [1])
+
     def test_ts_js_detection_and_exemptions(self) -> None:
         clean = "\n".join(
             [

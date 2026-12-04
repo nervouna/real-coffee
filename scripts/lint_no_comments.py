@@ -2,6 +2,7 @@
 import io
 import os
 import pathlib
+import re
 import sys
 import tokenize
 
@@ -49,6 +50,8 @@ REGEX_PREFIX_KEYWORDS = {
     "void",
     "yield",
 }
+
+SWIFT_TOOLS_VERSION_RE = re.compile(r"^// swift-tools-version:\s*\d+\.\d+(?:\.\d+)?$")
 
 
 def scan_python(text: str) -> list[int]:
@@ -354,12 +357,19 @@ def scan_rust(text: str) -> list[int]:
     return violations
 
 
-def scan_swift(text: str) -> list[int]:
+def scan_swift(
+    text: str, *, allow_package_tools_version: bool = False
+) -> list[int]:
     violations: list[int] = []
     n = len(text)
     i = 0
     line = 1
     stack: list[tuple[str, int, bool, int]] = [("code", 0, False, 0)]
+
+    if allow_package_tools_version:
+        first_line, _, _ = text.partition("\n")
+        if SWIFT_TOOLS_VERSION_RE.match(first_line.rstrip(" \t")):
+            i = len(first_line)
 
     while i < n:
         kind, hashes, multiline, depth = stack[-1]
@@ -807,7 +817,9 @@ def scan_css(text: str) -> list[int]:
     return violations
 
 
-def scan_text(text: str, kind: str) -> list[int]:
+def scan_text(
+    text: str, kind: str, *, allow_package_tools_version: bool = False
+) -> list[int]:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     if kind == "python":
         return scan_python(normalized)
@@ -816,7 +828,9 @@ def scan_text(text: str, kind: str) -> list[int]:
     if kind == "rust":
         return scan_rust(normalized)
     if kind == "swift":
-        return scan_swift(normalized)
+        return scan_swift(
+            normalized, allow_package_tools_version=allow_package_tools_version
+        )
     if kind == "js_ts":
         return scan_ts_js_or_kotlin(normalized, is_kotlin=False)
     if kind == "kotlin":
@@ -849,7 +863,11 @@ def scan_file(path: pathlib.Path) -> list[int]:
     if kind is None:
         return []
     text = path.read_text(encoding="utf-8")
-    return scan_text(text, kind)
+    return scan_text(
+        text,
+        kind,
+        allow_package_tools_version=(path.name == "Package.swift"),
+    )
 
 
 def is_skipped_path(path: pathlib.Path, root: pathlib.Path | None) -> bool:

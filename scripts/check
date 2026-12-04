@@ -15,3 +15,8 @@ fi
 if [[ -f extension/package.json ]]; then
     npm --prefix extension run check
 fi
+
+if [[ "$(uname -s)" == "Darwin" && -f apple/Packages/RealCoffeeKit/Package.swift ]]; then
+    ./scripts/build-apple-rust.sh --macos
+    swift test --package-path apple/Packages/RealCoffeeKit
+fi

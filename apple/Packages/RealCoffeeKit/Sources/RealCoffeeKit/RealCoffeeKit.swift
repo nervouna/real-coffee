@@ -1,0 +1,100 @@
+import Foundation
+
+public extension FfiCharClassRule {
+    static let optional = FfiCharClassRule(enabled: true, minCount: 0)
+    static let disabled = FfiCharClassRule(enabled: false, minCount: 0)
+
+    static func atLeast(_ count: UInt32) -> FfiCharClassRule {
+        FfiCharClassRule(enabled: true, minCount: count)
+    }
+}
+
+public extension FfiPasswordOptions {
+    static let standard = FfiPasswordOptions(
+        length: 20,
+        uppercase: .optional,
+        lowercase: .optional,
+        digits: .optional,
+        symbols: .optional,
+        excludeAmbiguous: false
+    )
+}
+
+public extension FfiPassphraseOptions {
+    static let standard = FfiPassphraseOptions(
+        wordCount: 6,
+        separator: "-",
+        capitalize: false,
+        includeNumber: false
+    )
+}
+
+public enum RealCoffeeCore {
+    public static func coreVersion() -> String {
+        RealCoffeeKit.coreVersion()
+    }
+
+    public static func generatePassword(_ options: FfiPasswordOptions = .standard) throws -> String {
+        try RealCoffeeKit.generatePassword(options: options)
+    }
+
+    public static func generatePassphrase(_ options: FfiPassphraseOptions = .standard) throws -> String {
+        try RealCoffeeKit.generatePassphrase(options: options)
+    }
+
+    public static func generateTotp(secret: String, timestampSecs: UInt64) throws -> FfiTotpCode {
+        try RealCoffeeKit.generateTotp(rawSecret: secret, timestampSecs: timestampSecs)
+    }
+
+    public static func generateTotpNow(secret: String) throws -> FfiTotpCode {
+        try RealCoffeeKit.generateTotpNow(rawSecret: secret)
+    }
+
+    public static func searchItems(
+        _ items: [FfiVaultItem],
+        query: String,
+        contextUri: String? = nil,
+        frecency: [String: FfiFrecencyEntry] = [:]
+    ) -> [FfiSearchHit] {
+        RealCoffeeKit.searchItems(
+            items: items,
+            query: query,
+            contextUri: contextUri,
+            frecency: frecency
+        )
+    }
+
+    public static func matchingItems(_ items: [FfiVaultItem], targetUri: String) -> [FfiVaultItem] {
+        RealCoffeeKit.matchingItems(items: items, targetUri: targetUri)
+    }
+
+    public static func isApiKeyNote(_ item: FfiVaultItem) -> Bool {
+        RealCoffeeKit.isApiKeyNote(item: item)
+    }
+
+    public static func extractApiKeyNote(_ item: FfiVaultItem) -> FfiApiKeyNote? {
+        RealCoffeeKit.extractApiKeyNote(item: item)
+    }
+
+    public static func buildApiKeyItem(_ spec: NewFfiApiKeyNote) throws -> NewFfiVaultItem {
+        try RealCoffeeKit.buildApiKeyItem(spec: spec)
+    }
+
+    public static func analyzeVault(_ items: [FfiVaultItem]) -> FfiWatchtowerReport {
+        RealCoffeeKit.analyzeVault(items: items)
+    }
+
+    public static func openEngine(
+        dbPath: String,
+        baseUrl: String,
+        deviceId: String,
+        deviceName: String
+    ) throws -> FfiVaultEngine {
+        try newEngine(
+            dbPath: dbPath,
+            baseUrl: baseUrl,
+            deviceId: deviceId,
+            deviceName: deviceName
+        )
+    }
+}

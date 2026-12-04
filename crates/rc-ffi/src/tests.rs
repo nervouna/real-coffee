@@ -1,0 +1,1022 @@
+use super::*;
+use rc_core::api::{AuthSession, TwoFactorChallenge, TwoFactorProvider};
+use rc_core::crypto::{
+    EncString, KdfConfig, UserKey, derive_master_key, derive_master_password_hash,
+    stretch_master_key,
+};
+use rc_core::error::CoreError;
+use rc_core::model::{
+    CipherType, NewVaultItem, VaultCard, VaultFido2Credential, VaultField, VaultFieldValue,
+    VaultFolder, VaultIdentity, VaultItem, VaultLogin, VaultLoginUri, VaultPasswordHistory,
+    VaultProfile, VaultSecureNote,
+};
+use rc_core::secret::SecretString;
+use rc_core::vault::{SignInOutcome, SyncSummary, VaultStatus};
+use serde_json::{Map, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use wiremock::matchers::{body_string_contains, header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard {
+    dir: PathBuf,
+    db_path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rc-ffi-test-{}-{}-{id}", std::process::id(), label));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.sqlite");
+        Self { dir, db_path }
+    }
+
+    fn db_path_str(&self) -> String {
+        self.db_path.to_string_lossy().into_owned()
+    }
+
+    fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn enc(key: &UserKey, plaintext: &str) -> String {
+    EncString::encrypt(plaintext.as_bytes(), key.as_symmetric_key())
+        .unwrap()
+        .to_string()
+}
+
+fn make_login_ffi_item(id: &str, name: &str, uri: &str, pw: &str) -> FfiVaultItem {
+    FfiVaultItem {
+        id: id.to_owned(),
+        organization_id: None,
+        folder_id: None,
+        cipher_type: FfiCipherType::Login,
+        name: name.to_owned(),
+        notes: None,
+        favorite: false,
+        reprompt: None,
+        fields: Vec::new(),
+        login: Some(FfiVaultLogin {
+            username: Some("alice@example.com".to_owned()),
+            password: Some(pw.to_owned()),
+            totp: Some("GEZDGNBVGY3TQOJQ".to_owned()),
+            uris: vec![FfiVaultLoginUri {
+                uri: Some(uri.to_owned()),
+                match_type: None,
+            }],
+            password_revision_date: None,
+            fido2_credentials: Vec::new(),
+        }),
+        secure_note: None,
+        card: None,
+        identity: None,
+        password_history: Vec::new(),
+        collection_ids: Vec::new(),
+        revision_date: None,
+        creation_date: None,
+        deleted_date: None,
+    }
+}
+
+fn sample_full_core_item() -> VaultItem {
+    VaultItem {
+        id: "item-1".to_owned(),
+        organization_id: Some("org-1".to_owned()),
+        folder_id: Some("folder-1".to_owned()),
+        cipher_type: CipherType::LOGIN,
+        name: "GitHub".to_owned(),
+        notes: Some(SecretString::new("SUPER_SECRET_NOTE_VAL")),
+        favorite: true,
+        reprompt: Some(1),
+        fields: vec![
+            VaultField::text("region", "us-east"),
+            VaultField::hidden("token", SecretString::new("SUPER_SECRET_FIELD_VAL")),
+            VaultField::boolean("mfa", "true"),
+            VaultField::linked("linked", 100, Some("val".to_owned())),
+            VaultField {
+                name: Some("ext".to_owned()),
+                value: VaultFieldValue::Other {
+                    field_type: 9,
+                    value: Some(SecretString::new("SUPER_SECRET_OTHER_VAL")),
+                },
+                linked_id: None,
+            },
+        ],
+        login: Some(VaultLogin {
+            username: Some("octocat".to_owned()),
+            password: Some(SecretString::new("SUPER_SECRET_LOGIN_PW")),
+            totp: Some(SecretString::new("SUPER_SECRET_TOTP_SEED")),
+            uris: vec![VaultLoginUri {
+                uri: Some("https://github.com/login".to_owned()),
+                match_type: Some(1),
+            }],
+            password_revision_date: Some("2026-01-01T00:00:00Z".to_owned()),
+            fido2_credentials: vec![VaultFido2Credential {
+                credential_id: Some("cred-1".to_owned()),
+                key_type: Some("public-key".to_owned()),
+                key_algorithm: Some("ECDSA".to_owned()),
+                key_curve: Some("P-256".to_owned()),
+                key_value: Some(SecretString::new("SUPER_SECRET_PASSKEY_PRIV")),
+                rp_id: Some("github.com".to_owned()),
+                user_handle: Some(SecretString::new("SUPER_SECRET_USER_HANDLE")),
+                user_name: Some("octocat".to_owned()),
+                counter: Some("1".to_owned()),
+                rp_name: Some("GitHub".to_owned()),
+                user_display_name: Some("Octocat".to_owned()),
+                discoverable: Some("true".to_owned()),
+                creation_date: Some("2026-01-01T00:00:00Z".to_owned()),
+            }],
+        }),
+        secure_note: Some(VaultSecureNote { note_type: 0 }),
+        card: Some(VaultCard {
+            cardholder_name: Some("Alice".to_owned()),
+            brand: Some("Visa".to_owned()),
+            number: Some(SecretString::new("4111111111119999")),
+            exp_month: Some("12".to_owned()),
+            exp_year: Some("2030".to_owned()),
+            code: Some(SecretString::new("842")),
+        }),
+        identity: Some(VaultIdentity {
+            title: Some("Ms".to_owned()),
+            first_name: Some("Alice".to_owned()),
+            middle_name: Some("M".to_owned()),
+            last_name: Some("Example".to_owned()),
+            address1: Some("1 Main".to_owned()),
+            address2: None,
+            address3: None,
+            city: Some("SF".to_owned()),
+            state: Some("CA".to_owned()),
+            postal_code: Some("94105".to_owned()),
+            country: Some("US".to_owned()),
+            company: Some("Acme".to_owned()),
+            email: Some("alice@example.com".to_owned()),
+            phone: Some("555-0100".to_owned()),
+            ssn: Some(SecretString::new("999-00-1234")),
+            username: Some("alice".to_owned()),
+            passport_number: Some(SecretString::new("P-987654")),
+            license_number: Some(SecretString::new("L-555444")),
+        }),
+        password_history: vec![VaultPasswordHistory {
+            password: Some(SecretString::new("SUPER_SECRET_OLD_PW")),
+            last_used_date: Some("2025-12-01T00:00:00Z".to_owned()),
+        }],
+        collection_ids: vec!["col-1".to_owned()],
+        revision_date: Some("2026-02-01T00:00:00Z".to_owned()),
+        creation_date: Some("2026-01-01T00:00:00Z".to_owned()),
+        deleted_date: None,
+    }
+}
+
+#[test]
+fn core_error_maps_to_structured_ffi_error_variants() {
+    let cases = [
+        (
+            CoreError::InvalidInput("bad field".to_owned()),
+            FfiError::InvalidInput {
+                message: "bad field".to_owned(),
+            },
+        ),
+        (
+            CoreError::Crypto("invalid padding".to_owned()),
+            FfiError::Crypto {
+                message: "invalid padding".to_owned(),
+            },
+        ),
+        (
+            CoreError::Network("timeout".to_owned()),
+            FfiError::Network {
+                message: "timeout".to_owned(),
+            },
+        ),
+        (
+            CoreError::Auth("invalid token".to_owned()),
+            FfiError::Auth {
+                message: "invalid token".to_owned(),
+            },
+        ),
+        (
+            CoreError::Api {
+                status: 429,
+                message: "rate limited".to_owned(),
+            },
+            FfiError::Api {
+                status: 429,
+                message: "rate limited".to_owned(),
+            },
+        ),
+        (
+            CoreError::Storage("corrupt db".to_owned()),
+            FfiError::Storage {
+                message: "corrupt db".to_owned(),
+            },
+        ),
+        (
+            CoreError::Serialization("bad json".to_owned()),
+            FfiError::Serialization {
+                message: "bad json".to_owned(),
+            },
+        ),
+        (CoreError::VaultLocked, FfiError::VaultLocked),
+        (CoreError::SignedOut, FfiError::SignedOut),
+        (
+            CoreError::Conflict("stale revision".to_owned()),
+            FfiError::Conflict {
+                message: "stale revision".to_owned(),
+            },
+        ),
+        (
+            CoreError::NotFound("cipher missing".to_owned()),
+            FfiError::NotFound {
+                message: "cipher missing".to_owned(),
+            },
+        ),
+    ];
+
+    for (core_err, expected_ffi) in cases {
+        let converted = FfiError::from(core_err);
+        assert_eq!(converted, expected_ffi);
+        assert_ne!(converted.to_string(), "");
+        assert_ne!(format!("{converted:?}"), "");
+    }
+}
+
+#[test]
+fn ffi_error_display_and_debug_never_leak_secrets() {
+    let secret_pw = "SentinelMasterPassword#991";
+    let secret_totp = "JBSWY3DPEHPK3PXP";
+    let secret_api = "sk-live-secret-token-777";
+    let secret_bytes = vec![0xab_u8; 64];
+
+    let temp = TempDirGuard::new("error-redaction");
+    let engine = new_engine(
+        temp.db_path_str(),
+        "https://vault.example".to_owned(),
+        "dev-1".to_owned(),
+        "macOS".to_owned(),
+    )
+    .unwrap();
+
+    let errors = vec![
+        engine
+            .unlock_with_password(secret_pw.to_owned())
+            .unwrap_err(),
+        engine.unlock_with_user_key(secret_bytes).unwrap_err(),
+        engine
+            .sign_in(
+                String::new(),
+                secret_pw.to_owned(),
+                Some(secret_totp.to_owned()),
+                None,
+                false,
+            )
+            .unwrap_err(),
+        engine
+            .attach_session(FfiSessionTokens {
+                access_token: String::new(),
+                token_type: "Bearer".to_owned(),
+                refresh_token: Some(secret_api.to_owned()),
+                two_factor_token: Some(secret_totp.to_owned()),
+            })
+            .unwrap_err(),
+        generate_totp(format!("{secret_totp}-invalid-chars!"), 59).unwrap_err(),
+        build_api_key_item(NewFfiApiKeyNote {
+            name: "   ".to_owned(),
+            credential: secret_api.to_owned(),
+            credential_field_name: None,
+            extra_fields: Vec::new(),
+            notes: None,
+            folder_id: None,
+            favorite: false,
+        })
+        .unwrap_err(),
+    ];
+
+    for err in errors {
+        let disp = format!("{err}");
+        let dbg = format!("{err:?}");
+        for secret in [secret_pw, secret_totp, secret_api] {
+            assert!(!disp.contains(secret), "Display leaked secret: {disp}");
+            assert!(!dbg.contains(secret), "Debug leaked secret: {dbg}");
+        }
+    }
+}
+
+#[test]
+fn ffi_vault_item_roundtrip_and_debug_redaction() {
+    let original = sample_full_core_item();
+    let ffi_item = FfiVaultItem::from(&original);
+    let item_debug = format!("{ffi_item:?}");
+    for secret in [
+        "SUPER_SECRET_NOTE_VAL",
+        "SUPER_SECRET_FIELD_VAL",
+        "SUPER_SECRET_OTHER_VAL",
+        "SUPER_SECRET_LOGIN_PW",
+        "SUPER_SECRET_TOTP_SEED",
+        "SUPER_SECRET_PASSKEY_PRIV",
+        "SUPER_SECRET_USER_HANDLE",
+        "4111111111119999",
+        "842",
+        "999-00-1234",
+        "P-987654",
+        "L-555444",
+        "SUPER_SECRET_OLD_PW",
+    ] {
+        assert!(!item_debug.contains(secret));
+    }
+
+    let round_tripped = VaultItem::from(ffi_item);
+    assert_eq!(round_tripped, original);
+
+    let new_core = NewVaultItem::login("New Login", original.login.clone().unwrap());
+    let new_ffi = NewFfiVaultItem::from(&new_core);
+    assert_eq!(NewVaultItem::from(new_ffi), new_core);
+}
+
+#[test]
+fn ffi_auxiliary_models_roundtrip_and_redact() {
+    let folder_core = VaultFolder {
+        id: "f-1".to_owned(),
+        name: "Work".to_owned(),
+        creation_date: Some("2026-01-01T00:00:00Z".to_owned()),
+        revision_date: None,
+    };
+    assert_eq!(
+        VaultFolder::from(FfiVaultFolder::from(&folder_core)),
+        folder_core
+    );
+
+    let profile = VaultProfile {
+        id: "u-1".to_owned(),
+        name: Some("Alice".to_owned()),
+        email: "alice@example.com".to_owned(),
+        email_verified: Some(true),
+        premium: Some(false),
+        master_password_hint: None,
+        culture: Some("en-US".to_owned()),
+        two_factor_enabled: Some(true),
+        security_stamp: Some("stamp".to_owned()),
+        kdf: Some(KdfConfig::Argon2id {
+            iterations: 3,
+            memory_mb: 64,
+            parallelism: 4,
+        }),
+    };
+    let ffi_profile = FfiVaultProfile::from(&profile);
+    assert_eq!(
+        ffi_profile.kdf,
+        Some(FfiKdfConfig::Argon2id {
+            iterations: 3,
+            memory_mb: 64,
+            parallelism: 4,
+        })
+    );
+
+    assert_eq!(
+        CipherType::from(FfiCipherType::from(CipherType(99))),
+        CipherType(99)
+    );
+    assert_eq!(
+        TwoFactorProvider::from(FfiTwoFactorProvider::Other { code: 42 }),
+        TwoFactorProvider::Other(42)
+    );
+}
+
+#[test]
+fn ffi_sign_in_and_session_models_roundtrip_and_redact() {
+    let mut provider_data = BTreeMap::new();
+    provider_data.insert("Email".to_owned(), json!("a***@example.com"));
+    let challenge = TwoFactorChallenge {
+        providers: vec![TwoFactorProvider::Authenticator, TwoFactorProvider::Email],
+        provider_data,
+        error: Some("invalid_grant".to_owned()),
+        error_description: Some("Two factor required.".to_owned()),
+        extra: Map::new(),
+    };
+    let outcome = FfiSignInOutcome::try_from(SignInOutcome::TwoFactorRequired(challenge)).unwrap();
+    match outcome {
+        FfiSignInOutcome::TwoFactorRequired { challenge } => {
+            assert_eq!(
+                challenge.providers,
+                vec![
+                    FfiTwoFactorProvider::Authenticator,
+                    FfiTwoFactorProvider::Email
+                ]
+            );
+            assert!(challenge.provider_data_json.contains("a***@example.com"));
+        }
+        FfiSignInOutcome::Unlocked => panic!("expected TwoFactorRequired"),
+    }
+
+    let summary = FfiSyncSummary::from(SyncSummary {
+        ciphers: 3,
+        folders: 1,
+        collections: 2,
+        synced_at_ms: 1_700_000_000_000,
+    });
+    assert_eq!(
+        (summary.ciphers, summary.folders, summary.collections),
+        (3, 1, 2)
+    );
+
+    let session_tokens = FfiSessionTokens {
+        access_token: "secret-access".to_owned(),
+        token_type: "Bearer".to_owned(),
+        refresh_token: Some("secret-refresh".to_owned()),
+        two_factor_token: Some("secret-2fa".to_owned()),
+    };
+    let session_debug = format!("{session_tokens:?}");
+    assert!(!session_debug.contains("secret-access"));
+    assert!(!session_debug.contains("secret-refresh"));
+    assert!(!session_debug.contains("secret-2fa"));
+
+    let session = AuthSession {
+        access_token: SecretString::new("a"),
+        token_type: "Bearer".to_owned(),
+        expires_in: 3600,
+        refresh_token: None,
+        encrypted_user_key: None,
+        private_key: None,
+        two_factor_token: None,
+        kdf: None,
+        extra: Map::new(),
+    };
+    assert_eq!(session.token_type, "Bearer");
+    assert_eq!(
+        FfiVaultStatus::from(VaultStatus::Locked),
+        FfiVaultStatus::Locked
+    );
+}
+
+#[test]
+fn pure_generator_and_totp_functions_work() {
+    assert_eq!(core_version(), rc_core::version());
+
+    let pw = generate_password(FfiPasswordOptions {
+        length: 20,
+        uppercase: FfiCharClassRule {
+            enabled: true,
+            min_count: 2,
+        },
+        lowercase: FfiCharClassRule {
+            enabled: true,
+            min_count: 2,
+        },
+        digits: FfiCharClassRule {
+            enabled: true,
+            min_count: 2,
+        },
+        symbols: FfiCharClassRule {
+            enabled: true,
+            min_count: 2,
+        },
+        exclude_ambiguous: true,
+    })
+    .unwrap();
+    assert_eq!(pw.chars().count(), 20);
+
+    let phrase = generate_passphrase(FfiPassphraseOptions {
+        word_count: 4,
+        separator: "-".to_owned(),
+        capitalize: true,
+        include_number: true,
+    })
+    .unwrap();
+    assert_eq!(phrase.split('-').count(), 4);
+
+    let totp = generate_totp(
+        "otpauth://totp/Example:alice@google.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1&digits=8&period=30".to_owned(),
+        59,
+    )
+    .unwrap();
+    assert_eq!(totp.code, "94287082");
+    assert_eq!(totp.period_seconds, 30);
+    assert_eq!(totp.remaining_seconds, 1);
+    assert!(!format!("{totp:?}").contains("94287082"));
+
+    let totp_now = generate_totp_now("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".to_owned()).unwrap();
+    assert_eq!(totp_now.code.len(), 6);
+}
+
+#[test]
+fn pure_api_key_uri_search_and_watchtower_functions_work() {
+    let new_api_note = build_api_key_item(NewFfiApiKeyNote {
+        name: "OpenAI".to_owned(),
+        credential: "sk-proj-1234567890abcdef".to_owned(),
+        credential_field_name: None,
+        extra_fields: vec![NewFfiApiKeyField {
+            name: "org".to_owned(),
+            value: "org-abc".to_owned(),
+            secret: false,
+        }],
+        notes: Some("API key note".to_owned()),
+        folder_id: None,
+        favorite: true,
+    })
+    .unwrap();
+    assert_eq!(new_api_note.cipher_type, FfiCipherType::SecureNote);
+
+    let materialized = FfiVaultItem {
+        id: "api-1".to_owned(),
+        organization_id: new_api_note.organization_id,
+        folder_id: new_api_note.folder_id,
+        cipher_type: new_api_note.cipher_type,
+        name: new_api_note.name,
+        notes: new_api_note.notes,
+        favorite: new_api_note.favorite,
+        reprompt: new_api_note.reprompt,
+        fields: new_api_note.fields,
+        login: new_api_note.login,
+        secure_note: new_api_note.secure_note,
+        card: new_api_note.card,
+        identity: new_api_note.identity,
+        password_history: Vec::new(),
+        collection_ids: Vec::new(),
+        revision_date: None,
+        creation_date: None,
+        deleted_date: None,
+    };
+    assert!(is_api_key_note(materialized.clone()));
+    let extracted = extract_api_key_note(materialized).unwrap();
+    assert_eq!(extracted.item_id, "api-1");
+    assert_eq!(extracted.fields[0].masked_value, "sk-p••••cdef");
+
+    let gh = make_login_ffi_item("1", "GitHub", "https://github.com/login", "123456");
+    let gl = make_login_ffi_item("2", "GitLab", "https://gitlab.com/login", "123456");
+    let items = vec![gh, gl];
+
+    assert!(uris_match(
+        "https://github.com/login".to_owned(),
+        "https://gist.github.com/foo".to_owned(),
+        FfiUriMatchMode::BaseDomain,
+    ));
+    let matched = matching_items(items.clone(), "https://gist.github.com".to_owned());
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].id, "1");
+
+    let mut frecency = HashMap::new();
+    frecency.insert(
+        "2".to_owned(),
+        FfiFrecencyEntry {
+            use_count: 5,
+            last_used_unix_secs: 1_700_000_000,
+        },
+    );
+    let hits = search_items(
+        items.clone(),
+        "git".to_owned(),
+        Some("https://github.com".to_owned()),
+        frecency,
+    );
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].item.id, "1");
+    assert!(hits[0].domain_matched);
+
+    let report = analyze_vault(items);
+    assert_eq!(report.total_logins, 2);
+    assert_eq!(report.weak_passwords.len(), 2);
+    assert_eq!(report.reused_password_groups.len(), 1);
+    assert_eq!(report.reused_item_count, 2);
+    assert_eq!(
+        report.missing_two_factor,
+        [] as [types::FfiWatchtowerItemRef; 0]
+    );
+    assert!(assess_password("123456".to_owned()).is_weak);
+}
+
+async fn mount_mock_vault_endpoints(
+    server: &MockServer,
+    email: &str,
+    pw_hash: &SecretString,
+    wrapped_user_key: &str,
+    user_key: &UserKey,
+) {
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": 1000
+        })))
+        .expect(2)
+        .mount(server)
+        .await;
+
+    let expected_hash = pw_hash.expose_secret().to_owned();
+    let wrapped = wrapped_user_key.to_owned();
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("grant_type=password"))
+        .respond_with(move |req: &wiremock::Request| {
+            let params: Vec<(String, String)> = url::form_urlencoded::parse(&req.body)
+                .into_owned()
+                .collect();
+            assert!(
+                params
+                    .iter()
+                    .any(|(k, v)| k == "password" && v == &expected_hash)
+            );
+            let tf_token = params
+                .iter()
+                .find(|(k, _)| k == "twoFactorToken")
+                .map(|(_, v)| v.as_str());
+            match tf_token {
+                None => ResponseTemplate::new(400).set_body_json(json!({
+                    "error": "invalid_grant",
+                    "error_description": "Two factor required.",
+                    "TwoFactorProviders": ["0"],
+                    "TwoFactorProviders2": { "0": null }
+                })),
+                Some("123456") => ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "jwt-access-1",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "refresh-1",
+                    "TwoFactorToken": "remember-2fa-1",
+                    "Key": wrapped,
+                    "Kdf": 0,
+                    "KdfIterations": 1000
+                })),
+                Some(_) => ResponseTemplate::new(400).set_body_json(json!({
+                    "error": "invalid_grant",
+                    "error_description": "Invalid TOTP"
+                })),
+            }
+        })
+        .expect(2)
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("authorization", "Bearer jwt-access-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "sync",
+            "profile": {
+                "object": "profile",
+                "id": "user-1",
+                "name": "Alice",
+                "email": email,
+                "kdf": 0,
+                "kdfIterations": 1000,
+                "key": wrapped_user_key
+            },
+            "folders": [{
+                "object": "folder",
+                "id": "folder-1",
+                "name": enc(user_key, "Work")
+            }],
+            "collections": [],
+            "ciphers": [{
+                "object": "cipher",
+                "id": "cipher-1",
+                "folderId": "folder-1",
+                "type": 1,
+                "name": enc(user_key, "GitHub"),
+                "favorite": true,
+                "revisionDate": "2026-01-01T00:00:00Z",
+                "login": {
+                    "username": enc(user_key, "octocat"),
+                    "password": enc(user_key, "gh-secret-pw"),
+                    "uris": [{ "uri": enc(user_key, "https://github.com"), "match": null }]
+                }
+            }],
+            "domains": null,
+            "sends": [],
+            "policies": []
+        })))
+        .expect(2)
+        .mount(server)
+        .await;
+
+    mount_mock_mutation_endpoints(server, user_key).await;
+}
+
+async fn mount_mock_mutation_endpoints(server: &MockServer, user_key: &UserKey) {
+    Mock::given(method("POST"))
+        .and(path("/api/folders"))
+        .and(header("authorization", "Bearer jwt-access-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "folder",
+            "id": "folder-2",
+            "name": enc(user_key, "Personal")
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .and(header("authorization", "Bearer jwt-access-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "cipher",
+            "id": "cipher-2",
+            "type": 1,
+            "name": enc(user_key, "Created Item"),
+            "favorite": false,
+            "revisionDate": "2026-01-02T00:00:00Z",
+            "login": {
+                "username": enc(user_key, "bob"),
+                "password": enc(user_key, "created-pw")
+            }
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-2"))
+        .and(header("authorization", "Bearer jwt-access-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "cipher",
+            "id": "cipher-2",
+            "type": 1,
+            "name": enc(user_key, "Updated Item"),
+            "favorite": true,
+            "revisionDate": "2026-01-03T00:00:00Z",
+            "login": {
+                "username": enc(user_key, "bob"),
+                "password": enc(user_key, "created-pw")
+            }
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-2/delete"))
+        .and(header("authorization", "Bearer jwt-access-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-2/restore"))
+        .and(header("authorization", "Bearer jwt-access-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "cipher",
+            "id": "cipher-2",
+            "type": 1,
+            "name": enc(user_key, "Updated Item"),
+            "favorite": true,
+            "revisionDate": "2026-01-04T00:00:00Z",
+            "deletedDate": null,
+            "login": {
+                "username": enc(user_key, "bob"),
+                "password": enc(user_key, "created-pw")
+            }
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/ciphers/cipher-2"))
+        .and(header("authorization", "Bearer jwt-access-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+fn verify_crud_lifecycle(engine: &Arc<FfiVaultEngine>) {
+    let items = engine.list_items().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        engine.get_item("cipher-1".to_owned()).unwrap().name,
+        "GitHub"
+    );
+    assert_eq!(engine.list_folders().unwrap().len(), 1);
+    assert_eq!(
+        engine.get_folder("folder-1".to_owned()).unwrap().name,
+        "Work"
+    );
+
+    let created_folder = engine.create_folder("Personal".to_owned()).unwrap();
+    assert_eq!(created_folder.id, "folder-2");
+
+    let created = engine
+        .create_item(NewFfiVaultItem {
+            organization_id: None,
+            folder_id: None,
+            cipher_type: FfiCipherType::Login,
+            name: "Created Item".to_owned(),
+            notes: None,
+            favorite: false,
+            reprompt: None,
+            fields: Vec::new(),
+            login: Some(FfiVaultLogin {
+                username: Some("bob".to_owned()),
+                password: Some("created-pw".to_owned()),
+                totp: None,
+                uris: Vec::new(),
+                password_revision_date: None,
+                fido2_credentials: Vec::new(),
+            }),
+            secure_note: None,
+            card: None,
+            identity: None,
+        })
+        .unwrap();
+    assert_eq!(created.id, "cipher-2");
+
+    let mut to_update = created;
+    to_update.name = "Updated Item".to_owned();
+    to_update.favorite = true;
+    let updated = engine.update_item(to_update).unwrap();
+    assert_eq!(updated.name, "Updated Item");
+
+    engine.soft_delete_item("cipher-2".to_owned()).unwrap();
+    assert_eq!(engine.list_items().unwrap().len(), 1);
+    assert_eq!(engine.list_deleted_items().unwrap().len(), 1);
+    assert_eq!(engine.list_all_items().unwrap().len(), 2);
+
+    let restored = engine.restore_item("cipher-2".to_owned()).unwrap();
+    assert!(restored.deleted_date.is_none());
+    assert_eq!(
+        engine.list_deleted_items().unwrap(),
+        [] as [types::FfiVaultItem; 0]
+    );
+
+    engine.delete_item("cipher-2".to_owned()).unwrap();
+    assert_eq!(engine.list_all_items().unwrap().len(), 1);
+}
+
+#[test]
+fn engine_creation_validates_inputs() {
+    let temp = TempDirGuard::new("validate-inputs");
+    assert!(matches!(
+        new_engine(
+            String::new(),
+            "https://vault.example".to_owned(),
+            "dev-1".to_owned(),
+            "macOS".to_owned()
+        ),
+        Err(FfiError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        new_engine(
+            temp.db_path_str(),
+            "http://remote.example".to_owned(),
+            "dev-1".to_owned(),
+            "macOS".to_owned()
+        ),
+        Err(FfiError::InvalidInput { .. })
+    ));
+}
+
+fn verify_reopen_and_unlock_flows(
+    db_path: String,
+    server_uri: String,
+    exported_key: Vec<u8>,
+    exported_tokens: FfiSessionTokens,
+    password: &str,
+) {
+    let reopened = new_engine(
+        db_path,
+        server_uri,
+        "device-1".to_owned(),
+        "RealCoffee Test".to_owned(),
+    )
+    .unwrap();
+    assert_eq!(reopened.status(), FfiVaultStatus::Locked);
+    assert!(reopened.export_session_for_keystore().unwrap().is_none());
+
+    let key_err = reopened
+        .unlock_with_user_key(vec![0xff_u8; 64])
+        .unwrap_err();
+    assert!(matches!(key_err, FfiError::Auth { .. }));
+
+    reopened.unlock_with_user_key(exported_key).unwrap();
+    assert_eq!(reopened.status(), FfiVaultStatus::Unlocked);
+    assert_eq!(reopened.list_items().unwrap().len(), 1);
+
+    reopened.attach_session(exported_tokens).unwrap();
+    assert_eq!(reopened.sync().unwrap().ciphers, 1);
+
+    reopened.lock().unwrap();
+    let wrong_pw = "WrongPassword!999";
+    let pw_err = reopened
+        .unlock_with_password(wrong_pw.to_owned())
+        .unwrap_err();
+    assert!(matches!(pw_err, FfiError::Auth { .. }));
+    assert!(!pw_err.to_string().contains(wrong_pw));
+
+    reopened.unlock_with_password(password.to_owned()).unwrap();
+    assert_eq!(reopened.status(), FfiVaultStatus::Unlocked);
+
+    reopened.sign_out().unwrap();
+    assert_eq!(reopened.status(), FfiVaultStatus::SignedOut);
+    assert!(matches!(reopened.list_items(), Err(FfiError::SignedOut)));
+}
+
+#[test]
+fn engine_lifecycle_sign_in_sync_crud_lock_and_restore() {
+    let temp = TempDirGuard::new("lifecycle");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockServer::start());
+
+    let email = "ffi@example.com";
+    let password = "MasterPassword!2026#FFI";
+    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let master_key = derive_master_key(&SecretString::new(password), email, kdf).unwrap();
+    let pw_hash = derive_master_password_hash(&master_key, &SecretString::new(password));
+    let stretched = stretch_master_key(&master_key).unwrap();
+    let user_key = UserKey::generate().unwrap();
+    let wrapped_user_key =
+        EncString::encrypt(user_key.to_secret_bytes().expose_secret(), &stretched)
+            .unwrap()
+            .to_string();
+
+    rt.block_on(mount_mock_vault_endpoints(
+        &server,
+        email,
+        &pw_hash,
+        &wrapped_user_key,
+        &user_key,
+    ));
+
+    let engine = new_engine(
+        temp.db_path_str(),
+        server.uri(),
+        "device-1".to_owned(),
+        "RealCoffee Test".to_owned(),
+    )
+    .unwrap();
+    assert_eq!(engine.status(), FfiVaultStatus::SignedOut);
+    assert!(matches!(engine.lock(), Err(FfiError::SignedOut)));
+    assert!(matches!(engine.list_items(), Err(FfiError::SignedOut)));
+    assert!(matches!(
+        engine.export_session_for_keystore(),
+        Err(FfiError::SignedOut)
+    ));
+
+    let first_sign_in = engine
+        .sign_in(email.to_owned(), password.to_owned(), None, None, false)
+        .unwrap();
+    assert!(matches!(
+        first_sign_in,
+        FfiSignInOutcome::TwoFactorRequired { .. }
+    ));
+
+    let second_sign_in = engine
+        .sign_in(
+            email.to_owned(),
+            password.to_owned(),
+            Some("123456".to_owned()),
+            Some(FfiTwoFactorProvider::Authenticator),
+            true,
+        )
+        .unwrap();
+    assert_eq!(second_sign_in, FfiSignInOutcome::Unlocked);
+    assert_eq!(engine.status(), FfiVaultStatus::Unlocked);
+    assert!(temp.db_path().exists());
+
+    let exported_tokens = engine.export_session_for_keystore().unwrap().unwrap();
+    assert_eq!(exported_tokens.access_token, "jwt-access-1");
+    assert_eq!(exported_tokens.refresh_token.as_deref(), Some("refresh-1"));
+    assert_eq!(
+        exported_tokens.two_factor_token.as_deref(),
+        Some("remember-2fa-1")
+    );
+
+    let exported_key = engine.export_user_key_for_keystore().unwrap();
+    assert_eq!(exported_key.len(), 64);
+
+    let summary = engine.sync().unwrap();
+    assert_eq!(summary.ciphers, 1);
+    assert_eq!(summary.folders, 1);
+    assert!(engine.last_sync_at_ms().unwrap().is_some());
+    assert_eq!(engine.profile().unwrap().unwrap().email, email);
+
+    verify_crud_lifecycle(&engine);
+
+    engine.lock().unwrap();
+    assert_eq!(engine.status(), FfiVaultStatus::Locked);
+    assert!(matches!(engine.list_items(), Err(FfiError::VaultLocked)));
+    assert!(matches!(
+        engine.export_user_key_for_keystore(),
+        Err(FfiError::VaultLocked)
+    ));
+    drop(engine);
+
+    verify_reopen_and_unlock_flows(
+        temp.db_path_str(),
+        server.uri(),
+        exported_key,
+        exported_tokens,
+        password,
+    );
+}
