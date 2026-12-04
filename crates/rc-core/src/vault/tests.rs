@@ -783,6 +783,7 @@ async fn update_item_preserves_unknown_fields_and_fido2_and_detects_revision_con
         .and(path("/api/ciphers/cipher-login-1"))
         .respond_with(|req: &wiremock::Request| {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["encryptedFor"], json!("user-42"));
             assert_eq!(body["lastKnownRevisionDate"], json!("2026-02-01T12:00:00Z"));
             assert_eq!(body["futureCipherProp"], json!("cipher-kept"));
             assert_eq!(
@@ -825,6 +826,14 @@ async fn update_item_preserves_unknown_fields_and_fido2_and_detects_revision_con
             .as_ref()
             .map(SecretString::expose_secret),
         Some("ROTATED_PASSWORD")
+    );
+    assert_eq!(updated.password_history.len(), 2);
+    assert_eq!(
+        updated.password_history[1]
+            .password
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("PLAINTEXT_PRIMARY_PASSWORD")
     );
 
     let cached_wire = engine
@@ -1138,4 +1147,59 @@ async fn create_card_identity_note_and_empty_restore_roundtrip() {
     engine.soft_delete_item("note-new").await.unwrap();
     let restored = engine.restore_item("note-new").await.unwrap();
     assert_eq!(restored.deleted_date, None);
+}
+
+#[tokio::test]
+async fn delete_item_refreshes_expired_token_and_removes_cached_cipher() {
+    let server = MockServer::start().await;
+    let (engine, _user_key) = setup_synced_engine(&server, "del@example.com", "pw-del").await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/ciphers/cipher-login-1"))
+        .and(header("authorization", "Bearer token-access-1"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "Message": "Unauthorized"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains("refresh_token=token-refresh-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "token-access-2",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "token-refresh-2"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/ciphers/cipher-login-1"))
+        .and(header("authorization", "Bearer token-access-2"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    engine.delete_item("cipher-login-1").await.unwrap();
+    assert!(matches!(
+        engine.get_item("cipher-login-1"),
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        engine.delete_item("cipher-login-1").await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(
+        engine
+            .list_all_items()
+            .unwrap()
+            .iter()
+            .all(|item| item.id != "cipher-login-1")
+    );
 }
