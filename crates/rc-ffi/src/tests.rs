@@ -248,8 +248,8 @@ fn core_error_maps_to_structured_ffi_error_variants() {
     for (core_err, expected_ffi) in cases {
         let converted = FfiError::from(core_err);
         assert_eq!(converted, expected_ffi);
-        assert!(!converted.to_string().is_empty());
-        assert!(!format!("{converted:?}").is_empty());
+        assert_ne!(converted.to_string(), "");
+        assert_ne!(format!("{converted:?}"), "");
     }
 }
 
@@ -589,7 +589,10 @@ fn pure_api_key_uri_search_and_watchtower_functions_work() {
     assert_eq!(report.weak_passwords.len(), 2);
     assert_eq!(report.reused_password_groups.len(), 1);
     assert_eq!(report.reused_item_count, 2);
-    assert!(report.missing_two_factor.is_empty());
+    assert_eq!(
+        report.missing_two_factor,
+        [] as [types::FfiWatchtowerItemRef; 0]
+    );
     assert!(assess_password("123456".to_owned()).is_weak);
 }
 
@@ -842,7 +845,10 @@ fn verify_crud_lifecycle(engine: &Arc<FfiVaultEngine>) {
 
     let restored = engine.restore_item("cipher-2".to_owned()).unwrap();
     assert!(restored.deleted_date.is_none());
-    assert!(engine.list_deleted_items().unwrap().is_empty());
+    assert_eq!(
+        engine.list_deleted_items().unwrap(),
+        [] as [types::FfiVaultItem; 0]
+    );
 
     engine.delete_item("cipher-2".to_owned()).unwrap();
     assert_eq!(engine.list_all_items().unwrap().len(), 1);
