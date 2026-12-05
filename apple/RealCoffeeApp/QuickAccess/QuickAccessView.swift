@@ -46,31 +46,42 @@ struct QuickAccessView: View {
         )
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+
+            TextField("Search vault items...", text: searchTextBinding)
+                .textFieldStyle(.plain)
+                .font(.title3)
+                .focused($isSearchFocused)
+                .onAppear {
+                    isSearchFocused = true
+                }
+
+            if !viewModel.searchQuery.isEmpty {
+                Button {
+                    viewModel.updateSearchQuery("", in: store)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+    }
+
     private var unlockedContent: some View {
         let items = viewModel.searchResults(in: store)
         return VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-
-                TextField("Search vault items...", text: searchTextBinding)
-                    .textFieldStyle(.plain)
-                    .font(.title3)
-                    .focused($isSearchFocused)
-
-                if !viewModel.searchQuery.isEmpty {
-                    Button {
-                        viewModel.updateSearchQuery("", in: store)
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.borderless)
-                }
+            if let reprompt = viewModel.pendingReprompt {
+                repromptBar(reprompt)
+            } else {
+                searchBar
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
 
             Divider()
 
@@ -139,6 +150,50 @@ struct QuickAccessView: View {
 
             shortcutFooter(selectedItem: viewModel.selectedItem(in: store))
         }
+    }
+
+    private func repromptBar(_ reprompt: QuickAccessRepromptRequest) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.fill")
+                    .foregroundStyle(.tint)
+                Text(reprompt.itemName)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                SecureField("Master password", text: $viewModel.repromptPassword)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isPasswordFocused)
+                    .onAppear {
+                        isPasswordFocused = true
+                    }
+                    .onSubmit {
+                        Task {
+                            _ = await viewModel.submitRepromptPassword(store: store)
+                        }
+                    }
+                Button {
+                    Task {
+                        _ = await viewModel.submitRepromptPassword(store: store)
+                    }
+                } label: {
+                    if viewModel.isVerifyingReprompt {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("Copy")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(viewModel.isVerifyingReprompt)
+            }
+            if let errorMessage = viewModel.errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private func shortcutFooter(selectedItem: FfiVaultItem?) -> some View {

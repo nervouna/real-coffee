@@ -44,6 +44,10 @@ public final class ClipboardService {
     }
     #endif
 
+    public var changeCount: Int {
+        pasteboard.changeCount
+    }
+
     @discardableResult
     public func copySensitive(_ value: String, timeoutSeconds: TimeInterval? = nil) -> Int {
         cancelScheduledClear()

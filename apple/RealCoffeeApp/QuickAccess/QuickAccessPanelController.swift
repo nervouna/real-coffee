@@ -230,6 +230,18 @@ final class QuickAccessPanelController {
             return nil
         }
 
+        if viewModel.pendingReprompt != nil && store.status == .unlocked {
+            let isSubmit = event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter)
+            guard isSubmit && mods.isEmpty else {
+                return event
+            }
+            let activeStore = store
+            Task { @MainActor [viewModel] in
+                _ = await viewModel.submitRepromptPassword(store: activeStore)
+            }
+            return nil
+        }
+
         if mods == [.command] {
             let key = event.charactersIgnoringModifiers?.lowercased()
             if key == "o" {

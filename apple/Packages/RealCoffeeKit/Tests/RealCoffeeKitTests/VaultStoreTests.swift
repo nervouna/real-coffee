@@ -51,6 +51,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var signInGate: OneShotGate?
     var unlockGate: OneShotGate?
     var userKeyGate: OneShotGate?
+    var verifyGate: OneShotGate?
     var nextItemNumber = 100
     var nextFolderNumber = 100
 
@@ -59,6 +60,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private(set) var lockCallCount = 0
     private(set) var signOutCallCount = 0
     private(set) var syncCallCount = 0
+    private(set) var verifyMasterPasswordCallCount = 0
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lockState.lock()
@@ -129,6 +131,23 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 throw FfiError.Auth(message: "invalid master password")
             }
             currentStatus = .unlocked
+        }
+    }
+
+    func verifyMasterPassword(masterPassword: String) throws {
+        verifyGate?.pass()
+        try withLock {
+            verifyMasterPasswordCallCount += 1
+            switch currentStatus {
+            case .signedOut:
+                throw FfiError.SignedOut
+            case .locked:
+                throw FfiError.VaultLocked
+            case .unlocked:
+                guard masterPassword == expectedMasterPassword else {
+                    throw FfiError.Auth(message: "invalid master password")
+                }
+            }
         }
     }
 
@@ -738,6 +757,95 @@ struct VaultStoreTests {
         #expect(!store.hasBiometricKeyStored)
         #expect(keychainBackend.itemCount == 0)
         #expect(engine.signOutCallCount == 1)
+    }
+
+    @Test
+    @MainActor
+    func verifyMasterPasswordChecksTheUnlockedSessionWithoutChangingIt() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let engine = MockVaultEngine()
+        engine.storedItems = [
+            makeLoginItem(id: "1", name: "Example", username: "a", password: "pw"),
+        ]
+        let keychainBackend = MockKeychainBackend()
+        let store = makeStore(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        await store.settleBiometricKeyOperations()
+        let epoch = store.sessionEpoch
+        let keychainItems = keychainBackend.itemCount
+        let tokens = try engine.exportSessionForKeystore()
+
+        await #expect(throws: FfiError.Auth(message: "invalid master password")) {
+            try await store.verifyMasterPassword("WrongPassword")
+        }
+        #expect(store.status == .unlocked)
+        #expect(store.items.count == 1)
+        #expect(store.sessionEpoch == epoch)
+        #expect(engine.lockCallCount == 0)
+
+        try await store.verifyMasterPassword("MasterPassword!2026")
+        #expect(store.status == .unlocked)
+        #expect(store.sessionEpoch == epoch)
+        #expect(engine.lockCallCount == 0)
+        #expect(engine.verifyMasterPasswordCallCount == 2)
+        #expect(keychainBackend.itemCount == keychainItems)
+        #expect(try engine.exportSessionForKeystore() == tokens)
+
+        try await store.lock()
+        await #expect(throws: FfiError.VaultLocked) {
+            try await store.verifyMasterPassword("MasterPassword!2026")
+        }
+        #expect(store.status == .locked)
+        #expect(engine.verifyMasterPasswordCallCount == 2)
+    }
+
+    @Test
+    @MainActor
+    func verifyMasterPasswordFailsWhenTheSessionEndsWhileVerifying() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let engine = MockVaultEngine()
+        let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let gate = OneShotGate()
+        engine.verifyGate = gate
+        let verification = Task { @MainActor in
+            try await store.verifyMasterPassword("MasterPassword!2026")
+        }
+        try await gate.waitUntilEntered()
+        try await store.lock()
+        gate.open()
+
+        await #expect(throws: FfiError.VaultLocked) {
+            try await verification.value
+        }
+        #expect(store.status == .locked)
     }
 
     @Test

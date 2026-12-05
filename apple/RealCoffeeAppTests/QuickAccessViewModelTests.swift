@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RealCoffeeKit
+import SwiftUI
 import Testing
 @testable import RealCoffee
 
@@ -231,15 +232,300 @@ struct QuickAccessViewModelTests {
 
         let vm = QuickAccessViewModel()
         vm.totpAutoCopyDelaySeconds = 0.05
+        vm.onDismiss = { [weak vm] in vm?.handleDidDismiss() }
         await vm.prepareForPresentation(store: harness.store)
 
         #expect(vm.performPrimaryAction(store: harness.store))
         #expect(harness.pasteboard.string(forType: .string) == "gh-password-123")
+        vm.handleDidDismiss()
 
         try await Task.sleep(for: .milliseconds(150))
         let copiedAfterDelay = harness.pasteboard.string(forType: .string)
         #expect(copiedAfterDelay != nil)
         #expect(copiedAfterDelay != "gh-password-123")
         #expect(copiedAfterDelay?.count == 6)
+    }
+
+    @Test
+    @MainActor
+    func repromptItemNeedsTheMasterPasswordBeforeEveryCopy() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        var bank = TestFixtures.login(
+            id: "bank",
+            name: "Bank",
+            username: "bank-user",
+            password: "bank-password-123",
+            totp: "GEZDGNBVGY3TQOJQ"
+        )
+        bank.reprompt = 1
+        harness.engine.storedItems = [bank]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        harness.store.autoCopyTotp = false
+
+        let vm = QuickAccessViewModel()
+        var dismissCount = 0
+        vm.onDismiss = { dismissCount += 1 }
+        await vm.prepareForPresentation(store: harness.store)
+        #expect(vm.selectedItemId == "bank")
+        let focusToken = vm.passwordFocusRequestToken
+
+        #expect(!vm.performPrimaryAction(store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(vm.pendingReprompt == QuickAccessRepromptRequest(itemId: "bank", itemName: "Bank", action: .primary))
+        #expect(vm.passwordFocusRequestToken == focusToken + 1)
+        #expect(dismissCount == 0)
+
+        vm.repromptPassword = "wrong-password"
+        let wrongAccepted = await vm.submitRepromptPassword(store: harness.store)
+        #expect(!wrongAccepted)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(vm.errorMessage != nil)
+        #expect(vm.pendingReprompt?.action == .primary)
+        #expect(harness.store.status == .unlocked)
+
+        vm.repromptPassword = "MasterPassword!2026"
+        let primaryCopied = await vm.submitRepromptPassword(store: harness.store)
+        #expect(primaryCopied)
+        #expect(harness.pasteboard.string(forType: .string) == "bank-password-123")
+        #expect(vm.pendingReprompt == nil)
+        #expect(vm.repromptPassword.isEmpty)
+        #expect(dismissCount == 1)
+
+        harness.pasteboard.clearContents()
+        await vm.prepareForPresentation(store: harness.store)
+        #expect(!vm.copyPrimarySecret(store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(vm.pendingReprompt?.action == .secret)
+        vm.repromptPassword = "MasterPassword!2026"
+        let secretCopied = await vm.submitRepromptPassword(store: harness.store)
+        #expect(secretCopied)
+        #expect(harness.pasteboard.string(forType: .string) == "bank-password-123")
+
+        harness.pasteboard.clearContents()
+        await vm.prepareForPresentation(store: harness.store)
+        #expect(!vm.copyTotp(store: harness.store, timestampSecs: 59))
+        #expect(vm.pendingReprompt?.action == .totp(timestampSecs: 59))
+        vm.dismiss()
+        #expect(vm.pendingReprompt == nil)
+        vm.repromptPassword = "MasterPassword!2026"
+        let copiedAfterDismissal = await vm.submitRepromptPassword(store: harness.store)
+        #expect(!copiedAfterDismissal)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+
+        await vm.prepareForPresentation(store: harness.store)
+        #expect(!vm.copyTotp(store: harness.store, timestampSecs: 59))
+        vm.repromptPassword = "MasterPassword!2026"
+        let totpCopied = await vm.submitRepromptPassword(store: harness.store)
+        #expect(totpCopied)
+        #expect(harness.pasteboard.string(forType: .string) == "263420")
+
+        await vm.prepareForPresentation(store: harness.store)
+        #expect(vm.copyUsernameOrLabel(store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == "bank-user")
+        #expect(harness.engine.verifyMasterPasswordCallCount == 4)
+    }
+
+    @MainActor
+    private static func presentRepromptLogin() async throws -> (TestStoreHarness, QuickAccessViewModel) {
+        let harness = TestStoreHarness.make()
+        var bank = TestFixtures.login(id: "bank", name: "Bank", username: "bank-user", password: "bank-password-123")
+        bank.reprompt = 1
+        harness.engine.storedItems = [
+            bank,
+            TestFixtures.login(id: "github", name: "GitHub", username: "octocat", password: "gh-password-123"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let vm = QuickAccessViewModel()
+        await vm.prepareForPresentation(store: harness.store)
+        return (harness, vm)
+    }
+
+    @Test
+    @MainActor
+    func theSearchQueryRejectsEditsWhileARepromptIsPending() async throws {
+        let (harness, vm) = try await Self.presentRepromptLogin()
+        defer { harness.cleanup() }
+
+        vm.updateSearchQuery("bank", in: harness.store)
+        #expect(!vm.performPrimaryAction(store: harness.store))
+        #expect(vm.pendingReprompt?.itemId == "bank")
+        vm.updateSearchQuery("MasterPassword!2026", in: harness.store)
+        #expect(vm.searchQuery == "bank")
+        #expect(vm.selectedItemId == "bank")
+
+        vm.repromptPassword = "MasterPassword!2026"
+        #expect(await vm.submitRepromptPassword(store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == "bank-password-123")
+        vm.updateSearchQuery("git", in: harness.store)
+        #expect(vm.searchQuery == "git")
+        #expect(vm.selectedItemId == "github")
+
+        vm.updateSearchQuery("bank", in: harness.store)
+        #expect(!vm.copyPrimarySecret(store: harness.store))
+        vm.updateSearchQuery("MasterPassword!2026", in: harness.store)
+        #expect(vm.searchQuery == "bank")
+        vm.dismiss()
+        vm.updateSearchQuery("git", in: harness.store)
+        #expect(vm.searchQuery == "git")
+
+        await vm.prepareForPresentation(store: harness.store)
+        vm.updateSearchQuery("bank", in: harness.store)
+        #expect(!vm.copyPrimarySecret(store: harness.store))
+        await vm.prepareForPresentation(store: harness.store)
+        vm.updateSearchQuery("git", in: harness.store)
+        #expect(vm.searchQuery == "git")
+        #expect(vm.pendingReprompt == nil)
+    }
+
+    @Test
+    @MainActor
+    func aPendingRepromptLeavesNoPlainTextFieldInThePanel() async throws {
+        let (harness, vm) = try await Self.presentRepromptLogin()
+        defer { harness.cleanup() }
+        let hostingView = NSHostingView(rootView: QuickAccessView(store: harness.store, viewModel: vm))
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: QuickAccessPanelController.defaultPanelSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = hostingView
+
+        let beforePrompt = try await Self.renderedTextFields(in: hostingView)
+        #expect(beforePrompt.count == 1)
+        #expect(beforePrompt.allSatisfy { !($0 is NSSecureTextField) })
+        #expect(Self.focusedTextField(in: window) === beforePrompt.first)
+
+        vm.updateSearchQuery("bank", in: harness.store)
+        #expect(!vm.performPrimaryAction(store: harness.store))
+        let whilePending = try await Self.renderedTextFields(in: hostingView)
+        #expect(whilePending.count == 1)
+        #expect(whilePending.allSatisfy { $0 is NSSecureTextField })
+        #expect(Self.focusedTextField(in: window) === whilePending.first)
+
+        vm.dismiss()
+        let afterDismissal = try await Self.renderedTextFields(in: hostingView)
+        #expect(afterDismissal.count == 1)
+        #expect(afterDismissal.allSatisfy { !($0 is NSSecureTextField) })
+        #expect(Self.focusedTextField(in: window) === afterDismissal.first)
+        withExtendedLifetime(window) {}
+    }
+
+    @MainActor
+    private static func focusedTextField(in window: NSWindow) -> NSTextField? {
+        if let editor = window.firstResponder as? NSText {
+            return editor.delegate as? NSTextField
+        }
+        return window.firstResponder as? NSTextField
+    }
+
+    @MainActor
+    private static func renderedTextFields(in hostingView: NSView) async throws -> [NSTextField] {
+        try await Task.sleep(for: .milliseconds(100))
+        hostingView.layoutSubtreeIfNeeded()
+        var found: [NSTextField] = []
+        var pending: [NSView] = [hostingView]
+        while let view = pending.popLast() {
+            if let field = view as? NSTextField, field.isEditable {
+                found.append(field)
+            }
+            pending.append(contentsOf: view.subviews)
+        }
+        return found
+    }
+
+    @MainActor
+    private static func presentTotpLogin() async throws -> (TestStoreHarness, QuickAccessViewModel) {
+        let harness = TestStoreHarness.make()
+        harness.engine.storedItems = [
+            TestFixtures.login(
+                id: "totp-login",
+                name: "GitHub",
+                username: "octocat",
+                password: "gh-password-123",
+                totp: "JBSWY3DPEHPK3PXP"
+            ),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        harness.store.autoCopyTotp = true
+
+        let vm = QuickAccessViewModel()
+        vm.totpAutoCopyDelaySeconds = 0.3
+        vm.onDismiss = { [weak vm] in vm?.handleDidDismiss() }
+        await vm.prepareForPresentation(store: harness.store)
+        #expect(vm.performPrimaryAction(store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == "gh-password-123")
+        vm.handleDidDismiss()
+        return (harness, vm)
+    }
+
+    @Test
+    @MainActor
+    func delayedTotpCopyNeverRunsAfterALockEvenWhenTheVaultIsUnlockedAgain() async throws {
+        let (harness, vm) = try await Self.presentTotpLogin()
+        defer { harness.cleanup() }
+
+        try await harness.store.lock()
+        try await harness.store.unlockWithPassword("MasterPassword!2026")
+        #expect(harness.store.status == .unlocked)
+
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(harness.pasteboard.string(forType: .string) == "gh-password-123")
+        withExtendedLifetime(vm) {}
+    }
+
+    @Test
+    @MainActor
+    func delayedTotpCopyNeverRunsAfterSignOut() async throws {
+        let (harness, vm) = try await Self.presentTotpLogin()
+        defer { harness.cleanup() }
+
+        try await harness.store.signOut()
+        let afterSignOut = harness.pasteboard.string(forType: .string)
+
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(harness.pasteboard.string(forType: .string) == afterSignOut)
+        withExtendedLifetime(vm) {}
+    }
+
+    @Test
+    @MainActor
+    func delayedTotpCopyNeverRunsAfterThePanelIsDismissed() async throws {
+        let (harness, vm) = try await Self.presentTotpLogin()
+        defer { harness.cleanup() }
+
+        await vm.prepareForPresentation(store: harness.store)
+        vm.dismiss()
+
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(harness.pasteboard.string(forType: .string) == "gh-password-123")
+    }
+
+    @Test
+    @MainActor
+    func delayedTotpCopyNeverClobbersANewerPasteboardValue() async throws {
+        let (harness, vm) = try await Self.presentTotpLogin()
+        defer { harness.cleanup() }
+
+        harness.pasteboard.clearContents()
+        harness.pasteboard.setString("copied-by-the-user", forType: .string)
+
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(harness.pasteboard.string(forType: .string) == "copied-by-the-user")
+        withExtendedLifetime(vm) {}
     }
 }

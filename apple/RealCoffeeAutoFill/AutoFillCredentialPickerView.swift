@@ -12,6 +12,7 @@ struct AutoFillCredentialPickerView: View {
     @Bindable var viewModel: AutoFillViewModel
     let responder: any CredentialProviderExtensionResponding
     @FocusState private var isSearchFocused: Bool
+    @FocusState private var isMasterPasswordFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -68,7 +69,9 @@ struct AutoFillCredentialPickerView: View {
             case .locked:
                 lockedView
             case .unlocked:
-                if viewModel.isPasskeyRegistrationMode {
+                if let prompt = viewModel.masterPasswordPrompt {
+                    masterPasswordPromptView(prompt)
+                } else if viewModel.isPasskeyRegistrationMode {
                     passkeyRegistrationView
                 } else if viewModel.isPasskeyAssertionPromptMode {
                     passkeyAssertionPromptView
@@ -185,6 +188,76 @@ struct AutoFillCredentialPickerView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func masterPasswordPromptView(_ prompt: AutoFillMasterPasswordPrompt) -> some View {
+        VStack(spacing: 18) {
+            VStack(spacing: 6) {
+                Image(systemName: "lock.rectangle.fill")
+                    .font(.system(size: 36))
+                    .foregroundStyle(.tint)
+                Text("Verify Master Password")
+                    .font(.title3.weight(.semibold))
+                Text(prompt.itemName)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                SecureField("Master password", text: $viewModel.masterPassword)
+                    .textFieldStyle(.roundedBorder)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+                    .focused($isMasterPasswordFocused)
+                    .onSubmit {
+                        Task {
+                            await viewModel.verifyMasterPassword(responder: responder)
+                        }
+                    }
+
+                if let errorMessage = viewModel.errorMessage {
+                    Text(errorMessage)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack {
+                    Spacer()
+                    Button {
+                        Task {
+                            await viewModel.verifyMasterPassword(responder: responder)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if viewModel.isLoading {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Text("Verify")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.isLoading)
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            #if os(macOS)
+            .frame(width: 320)
+            #else
+            .frame(maxWidth: 380)
+            #endif
+            .padding(20)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            isMasterPasswordFocused = true
+        }
     }
 
     private var passkeyAssertionPromptView: some View {

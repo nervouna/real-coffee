@@ -243,6 +243,12 @@ fn core_error_maps_to_structured_ffi_error_variants() {
                 message: "cipher missing".to_owned(),
             },
         ),
+        (
+            CoreError::InvalidMasterPassword,
+            FfiError::Auth {
+                message: "invalid master password".to_owned(),
+            },
+        ),
     ];
 
     for (core_err, expected_ffi) in cases {
@@ -272,6 +278,9 @@ fn ffi_error_display_and_debug_never_leak_secrets() {
     let errors = vec![
         engine
             .unlock_with_password(secret_pw.to_owned())
+            .unwrap_err(),
+        engine
+            .verify_master_password(secret_pw.to_owned())
             .unwrap_err(),
         engine.unlock_with_user_key(secret_bytes).unwrap_err(),
         engine
@@ -916,6 +925,35 @@ fn verify_reopen_and_unlock_flows(
 
     reopened.unlock_with_password(password.to_owned()).unwrap();
     assert_eq!(reopened.status(), FfiVaultStatus::Unlocked);
+
+    let tokens_before = reopened.export_session_for_keystore().unwrap();
+    let verify_err = reopened
+        .verify_master_password(wrong_pw.to_owned())
+        .unwrap_err();
+    assert_eq!(
+        verify_err,
+        FfiError::Auth {
+            message: "invalid master password".to_owned(),
+        }
+    );
+    assert!(!verify_err.to_string().contains(wrong_pw));
+    assert_eq!(reopened.status(), FfiVaultStatus::Unlocked);
+    reopened
+        .verify_master_password(password.to_owned())
+        .unwrap();
+    assert_eq!(reopened.status(), FfiVaultStatus::Unlocked);
+    assert_eq!(
+        reopened.export_session_for_keystore().unwrap(),
+        tokens_before
+    );
+
+    reopened.lock().unwrap();
+    assert_eq!(
+        reopened.verify_master_password(password.to_owned()),
+        Err(FfiError::VaultLocked)
+    );
+    assert_eq!(reopened.status(), FfiVaultStatus::Locked);
+    reopened.unlock_with_password(password.to_owned()).unwrap();
 
     reopened.sign_out().unwrap();
     assert_eq!(reopened.status(), FfiVaultStatus::SignedOut);
