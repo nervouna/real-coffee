@@ -1,0 +1,432 @@
+import type { ContentScriptPushMessage } from "../shared/messages.ts";
+import {
+  DEFAULT_SETTINGS,
+  type ExtensionSettings,
+  type VaultItemSummary,
+  type VaultStatus,
+} from "../shared/types.ts";
+import {
+  copyTotpAndToast,
+  fillCredentials,
+  fillVaultItem,
+  type RuntimeSender,
+} from "./filler.ts";
+import {
+  detectForms,
+  findFormForInput,
+  observeForms,
+  type DetectedForm,
+  type FormObserverHandle,
+} from "./formDetector.ts";
+import { InlineDropdown } from "./inlineDropdown.ts";
+import { SaveCaptureController } from "./saveCapture.ts";
+import { ShadowToast, isOwnUiElement } from "./shadowUi.ts";
+
+export interface ContentControllerOptions {
+  doc: Document;
+  sendRuntimeMessage: RuntimeSender;
+  win?: Window | null;
+  mutationDebounceMs?: number;
+}
+
+export class ContentController {
+  private readonly doc: Document;
+  private readonly win: Window | null;
+  private readonly sendRuntimeMessage: RuntimeSender;
+  private readonly toast: ShadowToast;
+  private readonly dropdown: InlineDropdown;
+  private readonly saveCapture: SaveCaptureController;
+  private readonly mutationDebounceMs: number;
+  private settings: ExtensionSettings = DEFAULT_SETTINGS;
+  private forms: DetectedForm[] = [];
+  private activeInput: HTMLInputElement | null = null;
+  private formObserver: FormObserverHandle | null = null;
+  private autofilledOnLoad = false;
+  private started = false;
+
+  private readonly onFocusInBound: (event: Event) => void;
+  private readonly onKeyDownBound: (event: Event) => void;
+  private readonly onRepositionBound: () => void;
+
+  constructor(options: ContentControllerOptions) {
+    this.doc = options.doc;
+    this.win = options.win ?? null;
+    this.sendRuntimeMessage = options.sendRuntimeMessage;
+    this.mutationDebounceMs = options.mutationDebounceMs ?? 150;
+    this.toast = new ShadowToast(this.doc);
+    this.dropdown = new InlineDropdown(this.doc, {
+      onSelectItem: (item) => {
+        void this.selectAndFillItem(item);
+      },
+      onUnlockBiometrics: () => {
+        void this.unlockWithBiometricsAndRefresh();
+      },
+      onLockedAction: (mode) => {
+        this.toast.show(
+          mode === "signedOut"
+            ? "Sign in from the Real Coffee toolbar icon"
+            : "Unlock from the Real Coffee toolbar icon",
+        );
+      },
+    });
+    this.saveCapture = new SaveCaptureController(this.doc, {
+      sendRuntimeMessage: this.sendRuntimeMessage,
+      toast: this.toast,
+      isEnabled: () => this.settings.askToSaveLogins,
+    });
+
+    this.onFocusInBound = (event: Event) => {
+      const target = event.target;
+      if (!target || isOwnUiElement(target as Node) || !(target instanceof HTMLInputElement)) {
+        return;
+      }
+      this.handleInputFocus(target);
+    };
+
+    this.onKeyDownBound = (event: Event) => {
+      if (!this.dropdown.isOpen()) {
+        return;
+      }
+      this.dropdown.handleKeyDown(event as KeyboardEvent);
+    };
+
+    this.onRepositionBound = () => {
+      this.dropdown.reposition();
+    };
+  }
+
+  async start(): Promise<void> {
+    if (this.started) {
+      return;
+    }
+    this.started = true;
+    await this.loadSettings();
+    this.forms = detectForms(this.doc);
+    this.doc.addEventListener("focusin", this.onFocusInBound, true);
+    this.doc.addEventListener("keydown", this.onKeyDownBound, true);
+    this.win?.addEventListener("scroll", this.onRepositionBound, true);
+    this.win?.addEventListener("resize", this.onRepositionBound);
+    this.saveCapture.attach();
+
+    const root = this.doc.body ?? this.doc.documentElement;
+    if (root) {
+      this.formObserver = observeForms(
+        root,
+        () => {
+          this.forms = detectForms(this.doc);
+          void this.maybeAutofillOnPageLoad();
+        },
+        this.mutationDebounceMs,
+      );
+    }
+
+    await this.maybeAutofillOnPageLoad();
+  }
+
+  destroy(): void {
+    if (this.started) {
+      this.doc.removeEventListener("focusin", this.onFocusInBound, true);
+      this.doc.removeEventListener("keydown", this.onKeyDownBound, true);
+      this.win?.removeEventListener("scroll", this.onRepositionBound, true);
+      this.win?.removeEventListener("resize", this.onRepositionBound);
+      this.started = false;
+    }
+    this.formObserver?.disconnect();
+    this.formObserver = null;
+    this.saveCapture.destroy();
+    this.dropdown.destroy();
+    this.toast.destroy();
+  }
+
+  isDropdownOpen(): boolean {
+    return this.dropdown.isOpen();
+  }
+
+  getToastMessage(): string | null {
+    return this.toast.getMessage();
+  }
+
+  async handlePushMessage(
+    message: Extract<
+      ContentScriptPushMessage,
+      { type: "content:quickFill" | "content:fillCredentials" }
+    >,
+  ): Promise<void> {
+    this.forms = detectForms(this.doc);
+
+    if (message.type === "content:quickFill") {
+      await this.handleQuickFill();
+      return;
+    }
+
+    await this.handleFillCredentialsMessage(message);
+  }
+
+  private async loadSettings(): Promise<void> {
+    try {
+      const res = await this.sendRuntimeMessage({ type: "vault:getSettings" });
+      if (res.ok) {
+        this.settings = res.result;
+      }
+    } catch {
+    }
+  }
+
+  private currentUri(): string {
+    const href = this.doc.location?.href;
+    if (href) {
+      return href;
+    }
+    return this.doc.location?.origin ?? "";
+  }
+
+  private resolveTargetFormAndInput(): {
+    form: DetectedForm | null;
+    anchor: HTMLInputElement | null;
+  } {
+    const activeEl = this.doc.activeElement;
+    if (activeEl instanceof HTMLInputElement) {
+      const form = findFormForInput(activeEl, this.forms);
+      if (form) {
+        return { form, anchor: activeEl };
+      }
+    }
+    if (this.activeInput) {
+      const form = findFormForInput(this.activeInput, this.forms);
+      if (form) {
+        return { form, anchor: this.activeInput };
+      }
+    }
+    const firstForm = this.forms.find((f) => f.kind !== "totpStep") ?? this.forms[0] ?? null;
+    const anchor =
+      firstForm?.usernameField ?? firstForm?.passwordField ?? firstForm?.totpField ?? null;
+    return { form: firstForm, anchor };
+  }
+
+  private handleInputFocus(input: HTMLInputElement): void {
+    this.forms = detectForms(this.doc);
+    const form = findFormForInput(input, this.forms);
+    if (!form) {
+      return;
+    }
+    this.activeInput = input;
+    if (!this.settings.showInlineMenu) {
+      return;
+    }
+    if (input !== form.usernameField && input !== form.passwordField) {
+      return;
+    }
+    void this.openDropdownForAnchor(input);
+  }
+
+  private async openDropdownForAnchor(
+    anchor: HTMLInputElement,
+    ignoreActiveCheck = false,
+  ): Promise<void> {
+    const statusRes = await this.sendRuntimeMessage({ type: "vault:getStatus" });
+    if (!statusRes.ok) {
+      return;
+    }
+    const status = statusRes.result;
+    if (
+      !ignoreActiveCheck &&
+      this.doc.activeElement &&
+      this.doc.activeElement !== anchor &&
+      this.started
+    ) {
+      return;
+    }
+    if (status.status === "locked") {
+      this.dropdown.openLocked(
+        anchor,
+        status.canUnlockWithBiometrics || status.transport === "native" ? "biometrics" : "wasm",
+      );
+      return;
+    }
+    if (status.status === "signedOut") {
+      this.dropdown.openLocked(anchor, "signedOut");
+      return;
+    }
+
+    const listRes = await this.sendRuntimeMessage({
+      type: "vault:listItemsForUri",
+      uri: this.currentUri(),
+    });
+    if (!listRes.ok) {
+      return;
+    }
+    const loginItems = listRes.result.items.filter((item) => item.cipherType === "login");
+    if (loginItems.length > 0) {
+      this.dropdown.openForItems(anchor, loginItems);
+    } else {
+      this.dropdown.close();
+    }
+  }
+
+  private async unlockWithBiometricsAndRefresh(): Promise<void> {
+    const unlockRes = await this.sendRuntimeMessage({
+      type: "vault:unlockWithBiometrics",
+      reason: "Unlock Real Coffee to autofill credentials",
+    });
+    if (!unlockRes.ok || unlockRes.result.status !== "unlocked") {
+      this.toast.show("Biometric unlock failed");
+      return;
+    }
+    const { anchor } = this.resolveTargetFormAndInput();
+    if (anchor) {
+      await this.openDropdownForAnchor(anchor, true);
+    }
+  }
+
+  private async handleQuickFill(): Promise<void> {
+    await this.loadSettings();
+    let statusRes = await this.sendRuntimeMessage({ type: "vault:getStatus" });
+    if (!statusRes.ok) {
+      return;
+    }
+
+    let status: VaultStatus = statusRes.result;
+    const { form, anchor } = this.resolveTargetFormAndInput();
+
+    if (status.status === "locked") {
+      if (status.canUnlockWithBiometrics || status.transport === "native") {
+        const unlockRes = await this.sendRuntimeMessage({
+          type: "vault:unlockWithBiometrics",
+          reason: "Unlock Real Coffee to autofill credentials",
+        });
+        if (!unlockRes.ok || unlockRes.result.status !== "unlocked") {
+          if (anchor) {
+            this.dropdown.openLocked(anchor, "biometrics");
+          } else {
+            this.toast.show("Biometric unlock cancelled");
+          }
+          return;
+        }
+        status = unlockRes.result;
+      } else {
+        if (anchor) {
+          this.dropdown.openLocked(anchor, "wasm");
+        } else {
+          this.toast.show("Unlock from the Real Coffee toolbar icon");
+        }
+        return;
+      }
+    }
+
+    if (status.status === "signedOut") {
+      if (anchor) {
+        this.dropdown.openLocked(anchor, "signedOut");
+      } else {
+        this.toast.show("Sign in from the Real Coffee toolbar icon");
+      }
+      return;
+    }
+
+    const listRes = await this.sendRuntimeMessage({
+      type: "vault:listItemsForUri",
+      uri: this.currentUri(),
+    });
+    if (!listRes.ok) {
+      return;
+    }
+
+    const loginItems = listRes.result.items.filter((item) => item.cipherType === "login");
+    if (loginItems.length === 0) {
+      this.toast.show("No matching logins for this site");
+      return;
+    }
+
+    if (loginItems.length === 1 && loginItems[0]) {
+      await this.fillByItemId(loginItems[0].id, form, anchor);
+      return;
+    }
+
+    if (anchor) {
+      this.dropdown.openForItems(anchor, loginItems);
+      return;
+    }
+
+    if (loginItems[0]) {
+      await this.fillByItemId(loginItems[0].id, form, null);
+    }
+  }
+
+  private async handleFillCredentialsMessage(
+    message: Extract<ContentScriptPushMessage, { type: "content:fillCredentials" }>,
+  ): Promise<void> {
+    const { form, anchor } = this.resolveTargetFormAndInput();
+    if (message.username === undefined && message.password === undefined) {
+      await this.fillByItemId(message.itemId, form, anchor, message.totp ?? null);
+      return;
+    }
+
+    fillCredentials({
+      form,
+      focusedInput: anchor,
+      username: message.username,
+      password: message.password,
+      totp: message.totp,
+    });
+
+    if (typeof message.totp === "string" && message.totp.length > 0) {
+      await copyTotpAndToast(
+        { sendRuntimeMessage: this.sendRuntimeMessage, toast: this.toast },
+        message.totp,
+      );
+    }
+  }
+
+  private async selectAndFillItem(summary: VaultItemSummary): Promise<void> {
+    const anchor = this.dropdown.getAnchor() ?? this.activeInput;
+    const form = anchor ? findFormForInput(anchor, this.forms) : this.resolveTargetFormAndInput().form;
+    await this.fillByItemId(summary.id, form, anchor);
+  }
+
+  private async fillByItemId(
+    itemId: string,
+    form: DetectedForm | null,
+    anchor: HTMLInputElement | null,
+    providedTotp: string | null = null,
+  ): Promise<void> {
+    const itemRes = await this.sendRuntimeMessage({
+      type: "vault:getItem",
+      id: itemId,
+      recordUsage: true,
+    });
+    if (!itemRes.ok) {
+      return;
+    }
+    await fillVaultItem(
+      { sendRuntimeMessage: this.sendRuntimeMessage, toast: this.toast },
+      form,
+      itemRes.result.item,
+      { focusedInput: anchor, providedTotp },
+    );
+  }
+
+  private async maybeAutofillOnPageLoad(): Promise<void> {
+    if (this.autofilledOnLoad || !this.settings.autofillOnPageLoad || this.forms.length === 0) {
+      return;
+    }
+    const targetForm = this.forms.find((f) => f.passwordField !== null);
+    if (!targetForm) {
+      return;
+    }
+    const statusRes = await this.sendRuntimeMessage({ type: "vault:getStatus" });
+    if (!statusRes.ok || statusRes.result.status !== "unlocked") {
+      return;
+    }
+    const listRes = await this.sendRuntimeMessage({
+      type: "vault:listItemsForUri",
+      uri: this.currentUri(),
+    });
+    if (!listRes.ok) {
+      return;
+    }
+    const loginItems = listRes.result.items.filter((item) => item.cipherType === "login");
+    if (loginItems.length === 1 && loginItems[0]) {
+      this.autofilledOnLoad = true;
+      await this.fillByItemId(loginItems[0].id, targetForm, targetForm.usernameField);
+    }
+  }
+}

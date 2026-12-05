@@ -3,6 +3,7 @@ import type {
   RuntimeRequest,
   RuntimeResponseFor,
 } from "../shared/messages.ts";
+import { ContentController } from "./controller.ts";
 
 export async function sendRuntimeMessage<K extends RuntimeRequest["type"]>(
   request: Extract<RuntimeRequest, { type: K }>,
@@ -20,6 +21,19 @@ async function copyTextInPage(text: string): Promise<boolean> {
     }
   }
   return false;
+}
+
+const controller =
+  typeof document !== "undefined"
+    ? new ContentController({
+        doc: document,
+        win: typeof window !== "undefined" ? window : null,
+        sendRuntimeMessage,
+      })
+    : null;
+
+if (controller) {
+  void controller.start();
 }
 
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
@@ -41,8 +55,19 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       return true;
     }
     if (push.type === "content:quickFill" || push.type === "content:fillCredentials") {
-      sendResponse({ ok: true });
-      return false;
+      if (!controller) {
+        sendResponse({ ok: false });
+        return false;
+      }
+      void controller
+        .handlePushMessage(push)
+        .then(() => {
+          sendResponse({ ok: true });
+        })
+        .catch(() => {
+          sendResponse({ ok: false });
+        });
+      return true;
     }
     return false;
   });
