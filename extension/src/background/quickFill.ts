@@ -7,22 +7,36 @@ export interface QuickFillDeps {
   send(tabId: number, message: ContentScriptPushMessage, frameId: number): Promise<unknown>;
 }
 
+export async function selectQuickFillFrames(
+  tabId: number,
+  deps: Pick<QuickFillDeps, "getFrames" | "hasMatch">,
+): Promise<number[]> {
+  return selectMatchingFrameIds(await deps.getFrames(tabId), deps.hasMatch);
+}
+
+export async function pushQuickFill(
+  tabId: number,
+  frameIds: number[],
+  send: QuickFillDeps["send"],
+): Promise<void> {
+  const push: ContentScriptPushMessage = { type: "content:quickFill" };
+  for (const frameId of frameIds) {
+    try {
+      await send(tabId, push, frameId);
+    } catch {
+    }
+  }
+}
+
 export async function dispatchQuickFill(
   tabId: number,
   deps: QuickFillDeps,
   options: { fallbackToTopFrame?: boolean } = {},
 ): Promise<number[]> {
-  const frames = await deps.getFrames(tabId);
-  let frameIds = await selectMatchingFrameIds(frames, deps.hasMatch);
+  let frameIds = await selectQuickFillFrames(tabId, deps);
   if (frameIds.length === 0 && options.fallbackToTopFrame !== false) {
     frameIds = [0];
   }
-  const push: ContentScriptPushMessage = { type: "content:quickFill" };
-  for (const frameId of frameIds) {
-    try {
-      await deps.send(tabId, push, frameId);
-    } catch {
-    }
-  }
+  await pushQuickFill(tabId, frameIds, deps.send);
   return frameIds;
 }

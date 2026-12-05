@@ -34,7 +34,7 @@ import { StandaloneVault } from "../vault/standaloneVault.ts";
 import { SettingsStore } from "../vault/storage.ts";
 import { WasmClient, fromWasmVaultItem } from "../wasm/client.ts";
 import { validatedRpIdForOrigin } from "../shared/webauthn.ts";
-import { dispatchQuickFill } from "./quickFill.ts";
+import { dispatchQuickFill, pushQuickFill, selectQuickFillFrames } from "./quickFill.ts";
 import { getTabFrames, selectMatchingFrameIds, type TabFrame } from "../shared/frames.ts";
 import {
   CLIPBOARD_CLEAR_ALARM,
@@ -434,21 +434,17 @@ export class VaultRouter {
   }
 
   async startQuickFill(tabId: number): Promise<number[]> {
-    let matched = false;
-    const frameIds = await dispatchQuickFill(tabId, {
+    const matched = await selectQuickFillFrames(tabId, {
       getFrames: this.getFrames,
-      hasMatch: async (url) => {
-        const hit = await this.hasMatchingLogin(url);
-        matched = matched || hit;
-        return hit;
-      },
-      send: this.sendToFrame,
+      hasMatch: (url) => this.hasMatchingLogin(url),
     });
-    if (matched) {
+    if (matched.length > 0) {
       this.pendingQuickFill.delete(tabId);
     } else {
       this.pendingQuickFill.set(tabId, this.now() + QUICK_FILL_TOKEN_TTL_MS);
     }
+    const frameIds = matched.length > 0 ? matched : [0];
+    await pushQuickFill(tabId, frameIds, this.sendToFrame);
     return frameIds;
   }
 

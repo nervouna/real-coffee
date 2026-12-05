@@ -892,6 +892,41 @@ test("vault:requestQuickFill after a locked fallback pushes to the matching ifra
   assert.deepEqual(pushes, []);
 });
 
+test("vault:requestQuickFill sent before the top frame answers the fallback push is accepted", async () => {
+  const pushes: Array<{ tabId: number; frameId: number }> = [];
+  let unlocked = false;
+  let continuation: Awaited<ReturnType<VaultRouter["handleRuntimeMessage"]>> | undefined;
+  const frames = [
+    { frameId: 0, parentFrameId: -1, url: "https://top.example/page" },
+    { frameId: 2, parentFrameId: 0, url: "https://github.com/embed" },
+  ];
+  const top = contentSender("https://top.example/page", 0, 5);
+  const ctx = await makeAuthzRouter("wasm", {
+    frames,
+    sendToFrame: async (tabId, _message, frameId) => {
+      pushes.push({ tabId, frameId });
+      if (frameId === 0 && continuation === undefined) {
+        unlocked = true;
+        continuation = await ctx.router.handleRuntimeMessage({ type: "vault:requestQuickFill" }, top);
+      }
+    },
+  });
+  const original = ctx.router.hasMatchingLogin.bind(ctx.router);
+  ctx.router.hasMatchingLogin = async (url) => {
+    if (!unlocked) {
+      throw new VaultError("locked", "locked");
+    }
+    return original(url);
+  };
+
+  assert.deepEqual(await ctx.router.startQuickFill(5), [0]);
+  assert.equal(continuation?.ok, true);
+  assert.deepEqual(pushes, [
+    { tabId: 5, frameId: 0 },
+    { tabId: 5, frameId: 2 },
+  ]);
+});
+
 test("vault:requestQuickFill is refused from child frames and extension pages", async () => {
   const pushes: unknown[] = [];
   const ctx = await makeAuthzRouter("wasm", {
