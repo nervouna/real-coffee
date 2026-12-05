@@ -1,3 +1,4 @@
+import type { TabFrame } from "../shared/frames.ts";
 import type {
   ContentScriptPushMessage,
   RuntimeRequest,
@@ -143,7 +144,12 @@ export interface PopupEnvironment {
     request: Extract<RuntimeRequest, { type: K }>,
   ): Promise<RuntimeResponseFor<K>>;
   getActiveTab(): Promise<ActiveTabInfo>;
-  sendTabMessage(tabId: number, message: ContentScriptPushMessage): Promise<void>;
+  getTabFrames(tabId: number): Promise<TabFrame[]>;
+  sendTabMessage(
+    tabId: number,
+    message: ContentScriptPushMessage,
+    frameId: number,
+  ): Promise<void>;
   loadPreferences(): Promise<PopupPreferences>;
   savePreferences(prefs: PopupPreferences): Promise<void>;
   getExtensionId(): string;

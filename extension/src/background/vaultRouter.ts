@@ -32,7 +32,27 @@ import {
 import { StandaloneVault } from "../vault/standaloneVault.ts";
 import { SettingsStore } from "../vault/storage.ts";
 import { WasmClient, fromWasmVaultItem } from "../wasm/client.ts";
-import { CLIPBOARD_CLEAR_ALARM, ClipboardService, type AlarmsLike } from "./clipboard.ts";
+import { getTabFrames, selectMatchingFrameIds, type TabFrame } from "../shared/frames.ts";
+import {
+  CLIPBOARD_CLEAR_ALARM,
+  ClipboardService,
+  type AlarmsLike,
+  type ClipboardFrameTarget,
+} from "./clipboard.ts";
+import {
+  CONTENT_ALLOWED_TYPES,
+  assertSameOrigin,
+  classifySender,
+  defaultRuntimeIdentity,
+  rpIdMatchesHost,
+  sanitizeSettings,
+  sanitizeStatus,
+  toFillItem,
+  type Caller,
+  type ContentCaller,
+  type RuntimeIdentity,
+  type SenderLike,
+} from "./senderPolicy.ts";
 
 export const IDLE_LOCK_ALARM = "rc.idle-lock";
 
@@ -43,6 +63,9 @@ export interface VaultRouterOptions {
   settingsStore?: SettingsStore;
   alarms?: AlarmsLike;
   clipboard?: ClipboardService;
+  runtimeIdentity?: RuntimeIdentity;
+  getFrames?: (tabId: number) => Promise<TabFrame[]>;
+  getActiveTabId?: () => Promise<number | undefined>;
 }
 
 interface ResolvedRoute {
@@ -58,6 +81,18 @@ function defaultAlarms(): AlarmsLike | undefined {
   return undefined;
 }
 
+async function defaultActiveTabId(): Promise<number | undefined> {
+  if (typeof chrome === "undefined" || !chrome.tabs?.query) {
+    return undefined;
+  }
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    return tabs[0]?.id;
+  } catch {
+    return undefined;
+  }
+}
+
 export class VaultRouter {
   private readonly nativeClient: NativeClient;
   private readonly standaloneVault: StandaloneVault;
@@ -65,6 +100,9 @@ export class VaultRouter {
   private readonly settingsStore: SettingsStore;
   private readonly alarms: AlarmsLike | undefined;
   private readonly clipboard: ClipboardService;
+  private readonly runtimeIdentity: RuntimeIdentity | undefined;
+  private readonly getFrames: (tabId: number) => Promise<TabFrame[]>;
+  private readonly getActiveTabId: () => Promise<number | undefined>;
 
   constructor(options: VaultRouterOptions) {
     this.nativeClient = options.nativeClient;
@@ -78,6 +116,9 @@ export class VaultRouter {
         alarms: this.alarms,
         settingsStore: this.settingsStore,
       });
+    this.runtimeIdentity = options.runtimeIdentity ?? defaultRuntimeIdentity();
+    this.getFrames = options.getFrames ?? getTabFrames;
+    this.getActiveTabId = options.getActiveTabId ?? defaultActiveTabId;
   }
 
   private async resolveRoute(): Promise<ResolvedRoute> {
@@ -365,11 +406,174 @@ export class VaultRouter {
     }
   }
 
+  async hasMatchingLogin(url: string): Promise<boolean> {
+    const items = await this.listItemsForUri(url);
+    return items.some((item) => item.cipherType === "login" && item.domainMatched !== false);
+  }
+
+  private async matchingFrameTarget(itemId: string): Promise<ClipboardFrameTarget | undefined> {
+    const tabId = await this.getActiveTabId();
+    if (tabId === undefined) {
+      return undefined;
+    }
+    const frames = await this.getFrames(tabId);
+    const frameIds = await selectMatchingFrameIds(frames, async (url) => {
+      const items = await this.listItemsForUri(url);
+      return items.some((item) => item.id === itemId && item.domainMatched !== false);
+    });
+    return frameIds.length > 0 ? { tabId, frameIds } : undefined;
+  }
+
+  private async requireMatchingItem(caller: ContentCaller, id: unknown): Promise<string> {
+    if (typeof id !== "string" || !id) {
+      throw new VaultError("invalidRequest", "id is required");
+    }
+    const items = await this.listItemsForUri(caller.url);
+    const hit = items.find(
+      (item) => item.id === id && item.cipherType === "login" && item.domainMatched !== false,
+    );
+    if (!hit) {
+      throw new VaultError("forbidden", "Item does not match the requesting frame");
+    }
+    return id;
+  }
+
+  private async buildFillItem(item: VaultItem): Promise<VaultItem> {
+    const filled = { ...item };
+    if (item.login?.totp && !item.totpCode) {
+      try {
+        filled.totpCode = await this.generateTotp({ itemId: item.id });
+      } catch {
+        filled.totpCode = null;
+      }
+    }
+    return toFillItem(filled);
+  }
+
+  private assertRpId(caller: ContentCaller, rpId: unknown): void {
+    if (typeof rpId !== "string" || !rpIdMatchesHost(rpId, new URL(caller.url).hostname)) {
+      throw new VaultError("forbidden", "rpId does not match the requesting frame");
+    }
+  }
+
+  private assertPasskeyOrigin(caller: ContentCaller, origin: unknown): void {
+    if (origin !== undefined && origin !== null && origin !== caller.origin) {
+      throw new VaultError("forbidden", "origin does not match the requesting frame");
+    }
+  }
+
+  private async dispatchContentMessage(
+    message: RuntimeRequest,
+    caller: ContentCaller,
+  ): Promise<unknown> {
+    switch (message.type) {
+      case "vault:getStatus":
+        return sanitizeStatus(await this.getStatus());
+      case "vault:getSettings":
+        return sanitizeSettings(await this.getSettings());
+      case "vault:unlockWithBiometrics":
+        return sanitizeStatus(
+          await this.unlockWithBiometrics(
+            typeof message.reason === "string" ? message.reason : undefined,
+          ),
+        );
+      case "vault:listItemsForUri":
+        assertSameOrigin(caller, message.uri, "uri");
+        return { items: await this.listItemsForUri(caller.url) };
+      case "vault:getItem": {
+        const id = await this.requireMatchingItem(caller, message.id);
+        const item = await this.getItem(id, { recordUsage: message.recordUsage === true });
+        return { item: await this.buildFillItem(item) };
+      }
+      case "vault:generateTotp": {
+        if (message.secret !== undefined) {
+          throw new VaultError("forbidden", "TOTP secrets cannot be supplied by page frames");
+        }
+        const id = await this.requireMatchingItem(caller, message.itemId);
+        return this.generateTotp({ itemId: id });
+      }
+      case "vault:createItem": {
+        const login = message.item?.login;
+        if (
+          !message.item ||
+          typeof message.item.name !== "string" ||
+          (message.item.cipherType ?? "login") !== "login" ||
+          !login ||
+          !Array.isArray(login.uris) ||
+          login.uris.length === 0
+        ) {
+          throw new VaultError("invalidRequest", "login capture payload is required");
+        }
+        for (const entry of login.uris) {
+          assertSameOrigin(caller, entry?.uri, "login uri");
+        }
+        const created = await this.createItem({
+          cipherType: "login",
+          name: message.item.name,
+          login: {
+            username: login.username ?? null,
+            password: login.password ?? null,
+            uris: login.uris.map((entry) => ({ uri: entry.uri ?? null, matchType: null })),
+          },
+        });
+        return { item: toFillItem({ ...created, totpCode: null }) };
+      }
+      case "vault:updateItem": {
+        const patch = message.item;
+        if (!patch || typeof patch.id !== "string") {
+          throw new VaultError("invalidRequest", "item id is required");
+        }
+        const id = await this.requireMatchingItem(caller, patch.id);
+        const updated = await this.updateItem({
+          id,
+          login: {
+            username: patch.login?.username,
+            password: patch.login?.password,
+          },
+        });
+        return { item: toFillItem({ ...updated, totpCode: null }) };
+      }
+      case "vault:listPasskeysForRp":
+        this.assertRpId(caller, message.rpId);
+        return {
+          passkeys: await this.listPasskeysForRp({
+            rpId: message.rpId,
+            allowCredentialIds: message.allowCredentialIds,
+          }),
+        };
+      case "vault:createPasskey":
+        if (!message.request) {
+          throw new VaultError("invalidRequest", "passkey creation request is required");
+        }
+        this.assertRpId(caller, message.request.rpId);
+        this.assertPasskeyOrigin(caller, message.request.origin);
+        return this.createPasskey({ ...message.request, origin: caller.origin });
+      case "vault:assertPasskey":
+        if (!message.request) {
+          throw new VaultError("invalidRequest", "passkey assertion request is required");
+        }
+        this.assertRpId(caller, message.request.rpId);
+        this.assertPasskeyOrigin(caller, message.request.origin);
+        return this.assertPasskey({ ...message.request, origin: caller.origin });
+      case "clipboard:copy":
+        if (typeof message.text !== "string") {
+          throw new VaultError("invalidRequest", "clipboard text is required");
+        }
+        return this.clipboard.copy(message.text, {
+          isSensitive: true,
+          target: { tabId: caller.tabId, frameIds: [caller.frameId] },
+        });
+      default:
+        throw new VaultError("forbidden", "Message is not available to page frames");
+    }
+  }
+
   async handleRuntimeMessage<K extends RuntimeRequest["type"]>(
     rawMessage: Extract<RuntimeRequest, { type: K }>,
+    sender?: SenderLike,
   ): Promise<RuntimeResponseFor<K>>;
-  async handleRuntimeMessage(rawMessage: unknown): Promise<RuntimeResponse>;
-  async handleRuntimeMessage(rawMessage: unknown): Promise<RuntimeResponse> {
+  async handleRuntimeMessage(rawMessage: unknown, sender?: SenderLike): Promise<RuntimeResponse>;
+  async handleRuntimeMessage(rawMessage: unknown, sender?: SenderLike): Promise<RuntimeResponse> {
     if (!rawMessage || typeof rawMessage !== "object" || !("type" in rawMessage)) {
       return {
         ok: false,
@@ -378,6 +582,19 @@ export class VaultRouter {
     }
 
     const message = rawMessage as RuntimeRequest;
+    const caller: Caller | null = classifySender(sender, this.runtimeIdentity);
+    if (!caller) {
+      return {
+        ok: false,
+        error: { code: "forbidden", message: "Sender is not authorized" },
+      };
+    }
+    if (caller.kind === "content" && !CONTENT_ALLOWED_TYPES.has(String(message.type))) {
+      return {
+        ok: false,
+        error: { code: "forbidden", message: "Message is not available to page frames" },
+      };
+    }
     const extraSecrets: string[] = [];
     if (message.type === "vault:signIn") {
       if (typeof message.masterPassword === "string") {
@@ -403,7 +620,10 @@ export class VaultRouter {
     }
 
     try {
-      const result = await this.dispatchMessage(message);
+      const result =
+        caller.kind === "content"
+          ? await this.dispatchContentMessage(message, caller)
+          : await this.dispatchMessage(message);
       return { ok: true, result };
     } catch (error) {
       if (error instanceof VaultError) {
@@ -582,6 +802,10 @@ export class VaultRouter {
         return this.clipboard.copy(message.text, {
           clearAfterSeconds: message.clearAfterSeconds,
           isSensitive: message.isSensitive,
+          target:
+            typeof message.itemId === "string"
+              ? await this.matchingFrameTarget(message.itemId)
+              : undefined,
         });
       case "clipboard:clear":
         return this.clipboard.clear();

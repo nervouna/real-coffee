@@ -68,6 +68,7 @@ export type RuntimeRequest =
       text: string;
       clearAfterSeconds?: number;
       isSensitive?: boolean;
+      itemId?: string;
     }
   | { type: "clipboard:clear" };
 

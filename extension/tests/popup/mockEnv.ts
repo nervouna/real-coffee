@@ -15,6 +15,7 @@ import {
   type VaultStatus,
   type WatchtowerReport,
 } from "../../src/shared/types.ts";
+import type { TabFrame } from "../../src/shared/frames.ts";
 import type { PopupEnvironment, PopupPreferences } from "../../src/popup/types.ts";
 
 export interface MockEnvConfig {
@@ -24,6 +25,7 @@ export interface MockEnvConfig {
   extensionId?: string;
   activeTab?: { id: number | null; url: string | null; title: string | null };
   matches?: VaultItemSummary[];
+  frames?: TabFrame[];
   items?: VaultItem[];
   folders?: VaultFolder[];
   foldersUnsupported?: boolean;
@@ -38,7 +40,7 @@ export interface MockEnvConfig {
 
 export interface RecordedCalls {
   runtimeRequests: RuntimeRequest[];
-  tabMessages: Array<{ tabId: number; message: ContentScriptPushMessage }>;
+  tabMessages: Array<{ tabId: number; frameId: number; message: ContentScriptPushMessage }>;
   savedPreferences: PopupPreferences[];
 }
 
@@ -398,8 +400,15 @@ export function createMockPopupEnv(config: MockEnvConfig): {
     async getActiveTab() {
       return config.activeTab ?? { id: 42, url: "https://github.com/login", title: "GitHub" };
     },
-    async sendTabMessage(tabId, message) {
-      calls.tabMessages.push({ tabId, message });
+    async getTabFrames() {
+      if (config.frames) {
+        return structuredClone(config.frames);
+      }
+      const tab = config.activeTab ?? { id: 42, url: "https://github.com/login", title: "GitHub" };
+      return tab.url ? [{ frameId: 0, parentFrameId: -1, url: tab.url }] : [];
+    },
+    async sendTabMessage(tabId, message, frameId) {
+      calls.tabMessages.push({ tabId, frameId, message });
     },
     async loadPreferences() {
       return structuredClone(preferences);

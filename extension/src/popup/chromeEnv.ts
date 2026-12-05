@@ -3,6 +3,7 @@ import type {
   RuntimeRequest,
   RuntimeResponseFor,
 } from "../shared/messages.ts";
+import { getTabFrames } from "../shared/frames.ts";
 import type { ActiveTabInfo, PopupEnvironment, PopupPreferences } from "./types.ts";
 
 const PREFERENCES_KEY = "rc.popup.preferences";
@@ -32,8 +33,14 @@ export function createChromePopupEnvironment(): PopupEnvironment {
       }
     },
 
-    async sendTabMessage(tabId: number, message: ContentScriptPushMessage): Promise<void> {
-      await chrome.tabs.sendMessage(tabId, message);
+    getTabFrames,
+
+    async sendTabMessage(
+      tabId: number,
+      message: ContentScriptPushMessage,
+      frameId: number,
+    ): Promise<void> {
+      await chrome.tabs.sendMessage(tabId, message, { frameId });
     },
 
     async loadPreferences(): Promise<PopupPreferences> {

@@ -1,0 +1,63 @@
+export interface TabFrame {
+  frameId: number;
+  parentFrameId: number;
+  url: string;
+}
+
+export function isFillableFrameUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+export function orderFillableFrames(frames: readonly TabFrame[]): TabFrame[] {
+  return frames
+    .filter((frame) => isFillableFrameUrl(frame.url))
+    .sort((a, b) => {
+      if (a.frameId === 0 && b.frameId !== 0) {
+        return -1;
+      }
+      if (b.frameId === 0 && a.frameId !== 0) {
+        return 1;
+      }
+      return a.frameId - b.frameId;
+    });
+}
+
+export async function selectMatchingFrameIds(
+  frames: readonly TabFrame[],
+  matches: (url: string) => Promise<boolean>,
+): Promise<number[]> {
+  const selected: number[] = [];
+  for (const frame of orderFillableFrames(frames)) {
+    let ok = false;
+    try {
+      ok = await matches(frame.url);
+    } catch {
+      ok = false;
+    }
+    if (ok) {
+      selected.push(frame.frameId);
+    }
+  }
+  return selected;
+}
+
+export async function getTabFrames(tabId: number): Promise<TabFrame[]> {
+  if (typeof chrome === "undefined" || !chrome.webNavigation?.getAllFrames) {
+    return [];
+  }
+  try {
+    const frames = await chrome.webNavigation.getAllFrames({ tabId });
+    return (frames ?? []).map((frame) => ({
+      frameId: frame.frameId,
+      parentFrameId: frame.parentFrameId,
+      url: frame.url,
+    }));
+  } catch {
+    return [];
+  }
+}

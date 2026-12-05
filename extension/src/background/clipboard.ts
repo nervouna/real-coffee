@@ -10,10 +10,15 @@ export interface AlarmsLike {
   clear(name: string): Promise<boolean> | boolean;
 }
 
+export interface ClipboardFrameTarget {
+  tabId: number;
+  frameIds: number[];
+}
+
 export interface ClipboardServiceOptions {
   alarms?: AlarmsLike;
   settingsStore?: SettingsStore;
-  writeClipboard?: (text: string) => Promise<void>;
+  writeClipboard?: (text: string, target?: ClipboardFrameTarget) => Promise<void>;
   clearClipboard?: () => Promise<void>;
 }
 
@@ -45,24 +50,34 @@ async function ensureOffscreenDocument(): Promise<boolean> {
   }
 }
 
-async function sendToActiveTab(message: object): Promise<boolean> {
-  if (typeof chrome === "undefined" || !chrome.tabs?.query || !chrome.tabs?.sendMessage) {
+async function sendToFrames(message: object, target: ClipboardFrameTarget | undefined): Promise<boolean> {
+  if (!target || typeof chrome === "undefined" || !chrome.tabs?.sendMessage) {
     return false;
+  }
+  for (const frameId of target.frameIds) {
+    try {
+      await chrome.tabs.sendMessage(target.tabId, message, { frameId });
+      return true;
+    } catch {
+    }
+  }
+  return false;
+}
+
+async function activeTopFrameTarget(): Promise<ClipboardFrameTarget | undefined> {
+  if (typeof chrome === "undefined" || !chrome.tabs?.query) {
+    return undefined;
   }
   try {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     const tabId = tabs[0]?.id;
-    if (tabId === undefined) {
-      return false;
-    }
-    await chrome.tabs.sendMessage(tabId, message);
-    return true;
+    return tabId === undefined ? undefined : { tabId, frameIds: [0] };
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-async function defaultWriteClipboard(text: string): Promise<void> {
+async function defaultWriteClipboard(text: string, target?: ClipboardFrameTarget): Promise<void> {
   const hasOffscreen = await ensureOffscreenDocument();
   if (hasOffscreen && typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
     const msg: OffscreenMessage = { type: "offscreen:copyToClipboard", text };
@@ -74,7 +89,7 @@ async function defaultWriteClipboard(text: string): Promise<void> {
     } catch {
     }
   }
-  const tabSent = await sendToActiveTab({ type: "content:copyToClipboard", text });
+  const tabSent = await sendToFrames({ type: "content:copyToClipboard", text }, target);
   if (tabSent) {
     return;
   }
@@ -97,7 +112,10 @@ async function defaultClearClipboard(): Promise<void> {
     } catch {
     }
   }
-  const tabSent = await sendToActiveTab({ type: "content:clearClipboard" });
+  const tabSent = await sendToFrames(
+    { type: "content:clearClipboard" },
+    await activeTopFrameTarget(),
+  );
   if (tabSent) {
     return;
   }
@@ -116,7 +134,7 @@ function defaultAlarms(): AlarmsLike | undefined {
 export class ClipboardService {
   private readonly alarms: AlarmsLike | undefined;
   private readonly settingsStore: SettingsStore;
-  private readonly writeFn: (text: string) => Promise<void>;
+  private readonly writeFn: (text: string, target?: ClipboardFrameTarget) => Promise<void>;
   private readonly clearFn: () => Promise<void>;
 
   constructor(options: ClipboardServiceOptions = {}) {
@@ -128,10 +146,14 @@ export class ClipboardService {
 
   async copy(
     text: string,
-    options: { clearAfterSeconds?: number; isSensitive?: boolean } = {},
+    options: {
+      clearAfterSeconds?: number;
+      isSensitive?: boolean;
+      target?: ClipboardFrameTarget;
+    } = {},
   ): Promise<{ copied: true; clearScheduled: boolean }> {
     try {
-      await this.writeFn(text);
+      await this.writeFn(text, options.target);
     } catch (error) {
       if (error instanceof VaultError) {
         throw error;
