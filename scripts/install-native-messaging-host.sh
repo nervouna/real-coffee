@@ -93,13 +93,18 @@ fi
 
 resolve_host_in_app() {
     local candidate_app="$1"
+    local helper_app_bin="${candidate_app}/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
     local helpers_bin="${candidate_app}/Contents/Helpers/RealCoffeeNativeMessagingHost"
     local macos_bin="${candidate_app}/Contents/MacOS/RealCoffeeNativeMessagingHost"
-    if [[ -x "${helpers_bin}" ]]; then
+    if [[ -f "${helper_app_bin}" && -x "${helper_app_bin}" ]]; then
+        printf '%s\n' "${helper_app_bin}"
+        return 0
+    fi
+    if [[ -f "${helpers_bin}" && -x "${helpers_bin}" ]]; then
         printf '%s\n' "${helpers_bin}"
         return 0
     fi
-    if [[ -x "${macos_bin}" ]]; then
+    if [[ -f "${macos_bin}" && -x "${macos_bin}" ]]; then
         printf '%s\n' "${macos_bin}"
         return 0
     fi
@@ -122,7 +127,7 @@ if [[ -z "${host_path}" ]]; then
     fi
 fi
 
-if [[ -z "${host_path}" || ! -x "${host_path}" ]]; then
+if [[ -z "${host_path}" || ! -f "${host_path}" || ! -x "${host_path}" ]]; then
     printf 'error: RealCoffeeNativeMessagingHost executable not found; pass --host-path or --app-path\n' >&2
     exit 1
 fi
