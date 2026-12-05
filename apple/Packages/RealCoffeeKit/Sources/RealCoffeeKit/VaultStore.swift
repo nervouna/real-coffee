@@ -43,7 +43,6 @@ public final class VaultStore {
         static let autoCopyTotp = "realcoffee.autoCopyTotp"
         static let frecencyMap = "realcoffee.frecencyMap"
         static let biometricKeyPolicySignature = "realcoffee.biometricKeyPolicySignature"
-        static let lockSignalOrigin = "realcoffee.lockSignalOrigin"
     }
 
     public static let defaultIdleAutoLockTimeoutSeconds: TimeInterval = 300
@@ -77,7 +76,7 @@ public final class VaultStore {
             } else {
                 discardStoredBiometricKey()
             }
-            crossProcessNotifier?.post(.policyChanged)
+            crossProcessNotifier?.post(.policyChanged, origin: signalOrigin)
         }
     }
 
@@ -94,7 +93,7 @@ public final class VaultStore {
                 advanceBiometricKeyGeneration()
                 reconcileBiometricKeyWithPolicy()
             }
-            crossProcessNotifier?.post(.policyChanged)
+            crossProcessNotifier?.post(.policyChanged, origin: signalOrigin)
         }
     }
 
@@ -146,7 +145,8 @@ public final class VaultStore {
     private let biometricKeyExecutor = BiometricKeyExecutor()
     @ObservationIgnored private var crossProcessObservations: [any CrossProcessObservation] = []
     @ObservationIgnored private var crossProcessSignalTail: Task<Void, Never>?
-    @ObservationIgnored private let signalOriginIdentifier = UUID().uuidString
+    @ObservationIgnored private let signalOrigin = UInt64.random(in: 1...UInt64.max)
+    @ObservationIgnored private var unlockAttemptCounter: UInt64 = 0
     @ObservationIgnored private var isApplyingSharedPolicy = false
 
     private var userKeyLock: UserKeyMutationLock {
@@ -208,11 +208,11 @@ public final class VaultStore {
 
         if let crossProcessNotifier {
             crossProcessObservations = [
-                crossProcessNotifier.observe(.lock) { [weak self] in
-                    MainActor.assumeIsolated { self?.enqueueCrossProcessSignal(.lock) }
+                crossProcessNotifier.observe(.lock) { [weak self] origin in
+                    MainActor.assumeIsolated { self?.enqueueCrossProcessSignal(.lock, origin: origin) }
                 },
-                crossProcessNotifier.observe(.policyChanged) { [weak self] in
-                    MainActor.assumeIsolated { self?.enqueueCrossProcessSignal(.policyChanged) }
+                crossProcessNotifier.observe(.policyChanged) { [weak self] origin in
+                    MainActor.assumeIsolated { self?.enqueueCrossProcessSignal(.policyChanged, origin: origin) }
                 },
             ]
         }
@@ -444,7 +444,20 @@ public final class VaultStore {
         return result.outcome
     }
 
+    private func beginUnlockAttempt() -> UInt64 {
+        unlockAttemptCounter &+= 1
+        return unlockAttemptCounter
+    }
+
+    private func discardStaleUnlock(engine: any FfiVaultEngineProtocol, attempt: UInt64) {
+        guard attempt == unlockAttemptCounter, status != .unlocked else {
+            return
+        }
+        try? engine.lock()
+    }
+
     public func unlockWithPassword(_ masterPassword: String) async throws {
+        let attempt = beginUnlockAttempt()
         let epoch = sessionEpoch
         let activeEngine = try await resolveEngineForSession()
         guard epoch == sessionEpoch else {
@@ -459,13 +472,13 @@ public final class VaultStore {
         }
 
         guard epoch == sessionEpoch else {
-            try? activeEngine.lock()
+            discardStaleUnlock(engine: activeEngine, attempt: attempt)
             return
         }
 
         await reconcileBiometricKeyAfterUnlock(engine: activeEngine)
         guard epoch == sessionEpoch else {
-            try? activeEngine.lock()
+            discardStaleUnlock(engine: activeEngine, attempt: attempt)
             return
         }
 
@@ -479,6 +492,7 @@ public final class VaultStore {
         reason: String = "Unlock Real Coffee",
         allowDevicePasscodeFallback: Bool? = nil
     ) async throws {
+        let attempt = beginUnlockAttempt()
         let epoch = sessionEpoch
         let activeEngine = try await resolveEngineForSession()
         guard epoch == sessionEpoch else {
@@ -523,7 +537,7 @@ public final class VaultStore {
         }
 
         guard epoch == sessionEpoch else {
-            try? activeEngine.lock()
+            discardStaleUnlock(engine: activeEngine, attempt: attempt)
             return
         }
 
@@ -695,7 +709,7 @@ public final class VaultStore {
         trackBiometricKeyCompletion(enqueueBiometricKeyPolicyReconcile(engine: unlockedEngine))
     }
 
-    private func enqueueCrossProcessSignal(_ signal: CrossProcessSignal) {
+    private func enqueueCrossProcessSignal(_ signal: CrossProcessSignal, origin: UInt64?) {
         let previous = crossProcessSignalTail
         crossProcessSignalTail = Task { @MainActor [weak self] in
             await previous?.value
@@ -704,7 +718,7 @@ public final class VaultStore {
             }
             switch signal {
             case .lock:
-                await self.handleLockSignal()
+                await self.handleLockSignal(origin: origin)
             case .policyChanged:
                 await self.handlePolicySignal()
             }
@@ -724,12 +738,11 @@ public final class VaultStore {
         guard let crossProcessNotifier else {
             return
         }
-        userDefaults?.set(signalOriginIdentifier, forKey: DefaultsKey.lockSignalOrigin)
-        crossProcessNotifier.post(.lock)
+        crossProcessNotifier.post(.lock, origin: signalOrigin)
     }
 
-    private func handleLockSignal() async {
-        if userDefaults?.string(forKey: DefaultsKey.lockSignalOrigin) == signalOriginIdentifier {
+    private func handleLockSignal(origin: UInt64?) async {
+        if origin == signalOrigin {
             return
         }
         let keychain = keychainStore

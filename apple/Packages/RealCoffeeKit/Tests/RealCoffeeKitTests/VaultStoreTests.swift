@@ -50,6 +50,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var requireTwoFactorOnFirstSignIn = false
     var signInGate: OneShotGate?
     var unlockGate: OneShotGate?
+    var userKeyGate: OneShotGate?
     var nextItemNumber = 100
     var nextFolderNumber = 100
 
@@ -132,7 +133,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func unlockWithUserKey(bytes: Data) throws {
-        unlockGate?.pass()
+        userKeyGate?.pass()
         try withLock {
             unlockWithUserKeyCalls.append(bytes)
             guard currentStatus != .signedOut else {

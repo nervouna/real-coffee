@@ -305,21 +305,22 @@ struct CrossProcessSignalTests {
         let notifier = DarwinCrossProcessNotifier(namespace: namespace)
         let received = ReceivedCounter()
         let observation = await MainActor.run {
-            notifier.observe(.lock) { received.increment() }
+            notifier.observe(.lock) { received.increment(origin: $0) }
         }
         let unrelated = await MainActor.run {
-            notifier.observe(.policyChanged) { received.incrementUnrelated() }
+            notifier.observe(.policyChanged) { _ in received.incrementUnrelated() }
         }
 
-        notifier.post(.lock)
+        notifier.post(.lock, origin: 0xABCDEF)
         for _ in 0..<400 where received.count == 0 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(received.count == 1)
+        #expect(received.lastOrigin == 0xABCDEF)
         #expect(received.unrelatedCount == 0)
 
         observation.cancel()
-        notifier.post(.lock)
+        notifier.post(.lock, origin: 1)
         try await Task.sleep(nanoseconds: 200_000_000)
         #expect(received.count == 1)
         unrelated.cancel()
@@ -340,8 +341,15 @@ private final class ReceivedCounter: @unchecked Sendable {
     var count: Int { lock.withLock { received } }
     var unrelatedCount: Int { lock.withLock { unrelated } }
 
-    func increment() {
-        lock.withLock { received += 1 }
+    private var origin: UInt64?
+
+    var lastOrigin: UInt64? { lock.withLock { origin } }
+
+    func increment(origin delivered: UInt64?) {
+        lock.withLock {
+            received += 1
+            origin = delivered
+        }
     }
 
     func incrementUnrelated() {

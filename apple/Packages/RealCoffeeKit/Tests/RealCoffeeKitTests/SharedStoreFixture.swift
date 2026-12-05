@@ -42,13 +42,13 @@ final class OneShotGate: @unchecked Sendable {
 final class InProcessCrossProcessNotifier: CrossProcessNotifying, @unchecked Sendable {
     private final class Observation: CrossProcessObservation, @unchecked Sendable {
         let signal: CrossProcessSignal
-        let handler: @Sendable () -> Void
+        let handler: @Sendable (UInt64?) -> Void
         private let owner: InProcessCrossProcessNotifier
         private let identifier = UUID()
 
         init(
             signal: CrossProcessSignal,
-            handler: @escaping @Sendable () -> Void,
+            handler: @escaping @Sendable (UInt64?) -> Void,
             owner: InProcessCrossProcessNotifier
         ) {
             self.signal = signal
@@ -66,20 +66,26 @@ final class InProcessCrossProcessNotifier: CrossProcessNotifying, @unchecked Sen
     private let lock = NSLock()
     private var observations: [Observation] = []
     private(set) var postedSignals: [CrossProcessSignal] = []
+    var deliversUnknownOrigin = false
 
     func post(_ signal: CrossProcessSignal) {
+        post(signal, origin: 0)
+    }
+
+    func post(_ signal: CrossProcessSignal, origin: UInt64) {
         let targets = lock.withLock { () -> [Observation] in
             postedSignals.append(signal)
             return observations.filter { $0.signal == signal }
         }
+        let delivered: UInt64? = (deliversUnknownOrigin || origin == 0) ? nil : origin
         for target in targets {
-            target.handler()
+            target.handler(delivered)
         }
     }
 
     func observe(
         _ signal: CrossProcessSignal,
-        handler: @escaping @Sendable () -> Void
+        handler: @escaping @Sendable (UInt64?) -> Void
     ) -> any CrossProcessObservation {
         let observation = Observation(signal: signal, handler: handler, owner: self)
         lock.withLock { observations.append(observation) }

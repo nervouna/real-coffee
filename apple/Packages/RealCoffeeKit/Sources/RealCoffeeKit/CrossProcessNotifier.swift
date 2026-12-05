@@ -1,5 +1,5 @@
-import CoreFoundation
 import Foundation
+import notify
 
 public enum CrossProcessSignal: String, Sendable, CaseIterable {
     case lock
@@ -17,47 +17,30 @@ public protocol CrossProcessObservation: AnyObject, Sendable {
 }
 
 public protocol CrossProcessNotifying: Sendable {
-    func post(_ signal: CrossProcessSignal)
+    func post(_ signal: CrossProcessSignal, origin: UInt64)
     func observe(
         _ signal: CrossProcessSignal,
-        handler: @escaping @Sendable () -> Void
+        handler: @escaping @Sendable (UInt64?) -> Void
     ) -> any CrossProcessObservation
-}
-
-private final class DarwinObservationBox: @unchecked Sendable {
-    let handler: @Sendable () -> Void
-
-    init(handler: @escaping @Sendable () -> Void) {
-        self.handler = handler
-    }
 }
 
 private final class DarwinObservation: CrossProcessObservation, @unchecked Sendable {
     private let lock = NSLock()
-    private var box: Unmanaged<DarwinObservationBox>?
-    private let name: String
+    private var token: Int32?
 
-    init(name: String, box: Unmanaged<DarwinObservationBox>) {
-        self.name = name
-        self.box = box
+    init(token: Int32) {
+        self.token = token
     }
 
     func cancel() {
-        let released = lock.withLock { () -> Unmanaged<DarwinObservationBox>? in
-            let current = box
-            box = nil
+        let released = lock.withLock { () -> Int32? in
+            let current = token
+            token = nil
             return current
         }
-        guard let released else {
-            return
+        if let released {
+            notify_cancel(released)
         }
-        CFNotificationCenterRemoveObserver(
-            CFNotificationCenterGetDarwinNotifyCenter(),
-            released.toOpaque(),
-            CFNotificationName(name as CFString),
-            nil
-        )
-        released.release()
     }
 
     deinit {
@@ -65,48 +48,54 @@ private final class DarwinObservation: CrossProcessObservation, @unchecked Senda
     }
 }
 
-public struct DarwinCrossProcessNotifier: CrossProcessNotifying {
+public final class DarwinCrossProcessNotifier: CrossProcessNotifying, @unchecked Sendable {
     public let namespace: String
+    private let lock = NSLock()
+    private var postTokens: [String: Int32] = [:]
 
     public init(namespace: String = CrossProcessSignal.defaultNamespace) {
         self.namespace = namespace
     }
 
-    public func post(_ signal: CrossProcessSignal) {
-        CFNotificationCenterPostNotification(
-            CFNotificationCenterGetDarwinNotifyCenter(),
-            CFNotificationName(signal.notificationName(namespace: namespace) as CFString),
-            nil,
-            nil,
-            true
-        )
+    deinit {
+        for token in postTokens.values {
+            notify_cancel(token)
+        }
+    }
+
+    public func post(_ signal: CrossProcessSignal, origin: UInt64) {
+        let name = signal.notificationName(namespace: namespace)
+        if let token = postToken(for: name) {
+            _ = notify_set_state(token, origin)
+        }
+        _ = notify_post(name)
     }
 
     public func observe(
         _ signal: CrossProcessSignal,
-        handler: @escaping @Sendable () -> Void
+        handler: @escaping @Sendable (UInt64?) -> Void
     ) -> any CrossProcessObservation {
-        let box = Unmanaged.passRetained(DarwinObservationBox(handler: handler))
-        CFNotificationCenterAddObserver(
-            CFNotificationCenterGetDarwinNotifyCenter(),
-            box.toOpaque(),
-            { _, observer, _, _, _ in
-                guard let observer else {
-                    return
-                }
-                let handler = Unmanaged<DarwinObservationBox>.fromOpaque(observer)
-                    .takeUnretainedValue()
-                    .handler
-                if Thread.isMainThread {
-                    handler()
-                } else {
-                    DispatchQueue.main.async(execute: handler)
-                }
-            },
-            signal.notificationName(namespace: namespace) as CFString,
-            nil,
-            .deliverImmediately
-        )
-        return DarwinObservation(name: signal.notificationName(namespace: namespace), box: box)
+        let name = signal.notificationName(namespace: namespace)
+        var token: Int32 = 0
+        let status = notify_register_dispatch(name, &token, DispatchQueue.main) { delivered in
+            var state: UInt64 = 0
+            let result = notify_get_state(delivered, &state)
+            handler(result == NOTIFY_STATUS_OK && state != 0 ? state : nil)
+        }
+        return DarwinObservation(token: status == NOTIFY_STATUS_OK ? token : -1)
+    }
+
+    private func postToken(for name: String) -> Int32? {
+        lock.withLock {
+            if let existing = postTokens[name] {
+                return existing
+            }
+            var token: Int32 = 0
+            guard notify_register_check(name, &token) == NOTIFY_STATUS_OK else {
+                return nil
+            }
+            postTokens[name] = token
+            return token
+        }
     }
 }
