@@ -35,8 +35,8 @@ struct QuickAccessView: View {
             requestFocus(.password)
         }
         .onChange(of: focusedField) { _, newField in
-            if newField == nil, viewModel.pendingReprompt != nil {
-                requestFocus(.password)
+            if newField == nil {
+                requestFocus(viewModel.pendingReprompt == nil ? .search : .password)
             }
         }
         .onChange(of: store.status) { _, newStatus in
