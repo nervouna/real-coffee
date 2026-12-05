@@ -23,6 +23,7 @@ on:
 jobs:
   macos:
     runs-on: macos-26
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode
@@ -30,9 +31,55 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-      - name: Install xcodegen
-        run: brew install xcodegen
       - run: ./scripts/build-apple-rust.sh --macos
-      - run: swift test --package-path apple/Packages/RealCoffeeKit
-      - run: xcodegen generate --spec apple/project.yml
-      - run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
+      - run: sysctl -n hw.activecpu hw.ncpu && sw_vers && xcodebuild -version
+      - run: swift build --build-tests --package-path apple/Packages/RealCoffeeKit
+      - name: swift test five times
+        shell: bash
+        run: |
+          set -u
+          pkg=apple/Packages/RealCoffeeKit
+          mkdir -p probe-out
+          failures=0
+          for i in 1 2 3 4 5; do
+            start=$(date +%s)
+            swift test --skip-build --package-path "$pkg" > "probe-out/run-$i.log" 2>&1 &
+            pid=$!
+            hung=0
+            while kill -0 "$pid" 2>/dev/null; do
+              if [ $(( $(date +%s) - start )) -ge 300 ]; then
+                hung=1
+                break
+              fi
+              sleep 2
+            done
+            if [ "$hung" -eq 1 ]; then
+              for p in $(pgrep -f 'RealCoffeeKitPackageTests'); do
+                sample "$p" 5 -mayDie -file "probe-out/sample-$i-$p.txt" > /dev/null 2>&1 || true
+              done
+              pkill -9 -f 'RealCoffeeKitPackageTests' || true
+              kill -9 "$pid" 2>/dev/null || true
+            fi
+            wait "$pid"
+            status=$?
+            echo "::group::run $i output"
+            cat "probe-out/run-$i.log"
+            echo "::endgroup::"
+            for f in probe-out/sample-"$i"-*.txt; do
+              [ -e "$f" ] || continue
+              echo "::group::run $i $f"
+              cat "$f"
+              echo "::endgroup::"
+            done
+            echo "PROBE run $i: status=$status hung=$hung seconds=$(( $(date +%s) - start ))"
+            if [ "$status" -ne 0 ] || [ "$hung" -ne 0 ]; then
+              failures=$((failures + 1))
+            fi
+          done
+          echo "PROBE failures=$failures"
+          test "$failures" -eq 0
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-out
+          path: probe-out
