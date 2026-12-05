@@ -284,6 +284,7 @@ struct CredentialIdentitySyncTests {
         let biometrics = MockBiometricAuthenticator()
         let mockCredentialStore = MockCredentialIdentityStore(isEnabled: true)
         let syncService = CredentialIdentitySyncService(store: mockCredentialStore)
+        biometrics.attach(to: keychainBackend)
 
         let environment = AppEnvironment(
             keychainService: "io.damao.realcoffee.test",
@@ -502,6 +503,7 @@ struct CredentialIdentitySyncTests {
         let biometrics = MockBiometricAuthenticator()
         let mockCredentialStore = MockCredentialIdentityStore(isEnabled: true)
         let syncService = CredentialIdentitySyncService(store: mockCredentialStore)
+        biometrics.attach(to: keychainBackend)
 
         let environment = AppEnvironment(
             keychainService: "io.damao.realcoffee.test",

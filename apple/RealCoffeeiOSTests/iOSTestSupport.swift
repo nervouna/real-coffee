@@ -1,5 +1,6 @@
 import AuthenticationServices
 import Foundation
+import Security
 import RealCoffeeKit
 import UIKit
 
@@ -45,6 +46,13 @@ final class iOSTestKeychainBackend: KeychainBackend, @unchecked Sendable {
         defer { lock.unlock() }
         return storage.count
     }
+
+    var authenticationGate: (@Sendable () throws -> Void)?
+
+    func loadAuthenticated(_ query: KeychainLookupQuery, reason: String) throws -> Data? {
+        try authenticationGate?()
+        return try load(query)
+    }
 }
 
 final class iOSTestBiometricAuthenticator: BiometricAuthenticator, @unchecked Sendable {
@@ -69,10 +77,33 @@ final class iOSTestBiometricAuthenticator: BiometricAuthenticator, @unchecked Se
 
     func authenticate(reason: String, allowDevicePasscodeFallback: Bool) async throws {
         let result = lock.withLock {
-            callCount += 1
             return nextResult
         }
         try result.get()
+    }
+
+    func gateKeychainRead() throws {
+        let (result, delay) = lock.withLock {
+            callCount += 1
+            return (nextResult, UInt64(0))
+        }
+        if delay > 0 {
+            Thread.sleep(forTimeInterval: Double(min(delay, 200_000_000)) / 1_000_000_000)
+        }
+        switch result {
+        case .success:
+            return
+        case .failure(.cancelled), .failure(.userFallback):
+            throw KeychainStoreError.osStatus(errSecUserCanceled)
+        case .failure(.failed):
+            throw KeychainStoreError.osStatus(errSecAuthFailed)
+        case .failure(.unavailable):
+            throw KeychainStoreError.osStatus(errSecNotAvailable)
+        }
+    }
+
+    func attach(to backend: iOSTestKeychainBackend) {
+        backend.authenticationGate = { [self] in try gateKeychainRead() }
     }
 }
 
@@ -455,6 +486,7 @@ struct iOSTestStoreHarness {
             backend: keychainBackend
         )
         let clipboard = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 30)
+        biometrics.attach(to: keychainBackend)
         let store = VaultStore(
             environment: environment,
             keychainStore: keychain,

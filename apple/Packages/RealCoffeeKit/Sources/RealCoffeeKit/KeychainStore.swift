@@ -1,11 +1,32 @@
 import Foundation
+import LocalAuthentication
 import Security
+
+public enum KeychainAccessControl: Sendable, Equatable {
+    case biometryCurrentSet
+    case biometryCurrentSetOrDevicePasscode
+
+    var flags: SecAccessControlCreateFlags {
+        switch self {
+        case .biometryCurrentSet:
+            return [.biometryCurrentSet]
+        case .biometryCurrentSetOrDevicePasscode:
+            return [.biometryCurrentSet, .or, .devicePasscode]
+        }
+    }
+}
+
+public enum KeychainItemProtection: Sendable, Equatable {
+    case unprotected
+    case authenticationRequired
+}
 
 public struct KeychainWriteRequest: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
     public let service: String
     public let account: String
     public let accessGroup: String?
     public let accessible: String
+    public let accessControl: KeychainAccessControl?
     public let data: Data
 
     public init(
@@ -13,17 +34,19 @@ public struct KeychainWriteRequest: Sendable, Equatable, CustomStringConvertible
         account: String,
         accessGroup: String?,
         accessible: String,
+        accessControl: KeychainAccessControl? = nil,
         data: Data
     ) {
         self.service = service
         self.account = account
         self.accessGroup = accessGroup
         self.accessible = accessible
+        self.accessControl = accessControl
         self.data = data
     }
 
     public var description: String {
-        "KeychainWriteRequest(service: \(service), account: \(account), accessGroup: \(accessGroup ?? "nil"), accessible: \(accessible), dataBytes: \(data.count))"
+        "KeychainWriteRequest(service: \(service), account: \(account), accessGroup: \(accessGroup ?? "nil"), accessible: \(accessible), accessControl: \(accessControl.map { String(describing: $0) } ?? "nil"), dataBytes: \(data.count))"
     }
 
     public var debugDescription: String {
@@ -47,6 +70,19 @@ public protocol KeychainBackend: Sendable {
     func save(_ request: KeychainWriteRequest) throws
     func load(_ query: KeychainLookupQuery) throws -> Data?
     func delete(_ query: KeychainLookupQuery) throws
+    func loadAuthenticated(_ query: KeychainLookupQuery, reason: String) throws -> Data?
+    func exists(_ query: KeychainLookupQuery) throws -> Bool
+    func protection(of query: KeychainLookupQuery) throws -> KeychainItemProtection?
+}
+
+public extension KeychainBackend {
+    func exists(_ query: KeychainLookupQuery) throws -> Bool {
+        try load(query) != nil
+    }
+
+    func protection(of query: KeychainLookupQuery) throws -> KeychainItemProtection? {
+        try load(query) == nil ? nil : .authenticationRequired
+    }
 }
 
 public enum KeychainStoreError: Error, Sendable, Equatable {
@@ -85,11 +121,12 @@ public struct SecurityKeychainBackend: KeychainBackend {
 
     public func save(_ request: KeychainWriteRequest) throws {
         let shouldUseDataProtection = useDataProtectionKeychain ?? true
-        let status = addItem(request, includeDataProtection: shouldUseDataProtection)
+        let status = try addItem(request, includeDataProtection: shouldUseDataProtection)
         if status == errSecMissingEntitlement,
            useDataProtectionKeychain == nil,
-           request.accessGroup == nil {
-            let legacyStatus = addItem(request, includeDataProtection: false)
+           request.accessGroup == nil,
+           request.accessControl == nil {
+            let legacyStatus = try addItem(request, includeDataProtection: false)
             guard legacyStatus == errSecSuccess else {
                 throw KeychainStoreError.osStatus(legacyStatus)
             }
@@ -128,17 +165,74 @@ public struct SecurityKeychainBackend: KeychainBackend {
         }
     }
 
+    public func loadAuthenticated(_ query: KeychainLookupQuery, reason: String) throws -> Data? {
+        let attributes = makeAuthenticatedLoadQuery(
+            for: query,
+            reason: reason,
+            includeDataProtection: useDataProtectionKeychain ?? true
+        )
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &result)
+        return try interpretCopyMatching((status, result))
+    }
+
+    public func exists(_ query: KeychainLookupQuery) throws -> Bool {
+        let attributes = makeExistenceQuery(
+            for: query,
+            includeDataProtection: useDataProtectionKeychain ?? true
+        )
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &result)
+        switch status {
+        case errSecSuccess, errSecInteractionNotAllowed:
+            return true
+        case errSecItemNotFound:
+            return false
+        default:
+            throw KeychainStoreError.osStatus(status)
+        }
+    }
+
+    public func protection(of query: KeychainLookupQuery) throws -> KeychainItemProtection? {
+        let attributes = makeProtectionProbeQuery(
+            for: query,
+            includeDataProtection: useDataProtectionKeychain ?? true
+        )
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &result)
+        switch status {
+        case errSecSuccess:
+            return .unprotected
+        case errSecItemNotFound:
+            return nil
+        default:
+            return .authenticationRequired
+        }
+    }
+
     func makeAddAttributes(
         for request: KeychainWriteRequest,
         includeDataProtection: Bool
-    ) -> [String: Any] {
+    ) throws -> [String: Any] {
         var attributes = makeBaseAttributes(
             service: request.service,
             account: request.account,
             accessGroup: request.accessGroup,
             includeDataProtection: includeDataProtection
         )
-        if includeDataProtection {
+        if let accessControl = request.accessControl {
+            var error: Unmanaged<CFError>?
+            guard let object = SecAccessControlCreateWithFlags(
+                nil,
+                request.accessible as CFString,
+                accessControl.flags,
+                &error
+            ) else {
+                error?.release()
+                throw KeychainStoreError.osStatus(errSecParam)
+            }
+            attributes[kSecAttrAccessControl as String] = object
+        } else if includeDataProtection {
             attributes[kSecAttrAccessible as String] = request.accessible as CFString
         }
         attributes[kSecValueData as String] = request.data
@@ -160,6 +254,53 @@ public struct SecurityKeychainBackend: KeychainBackend {
         return attributes
     }
 
+    func makeAuthenticatedLoadQuery(
+        for query: KeychainLookupQuery,
+        reason: String,
+        includeDataProtection: Bool
+    ) -> [String: Any] {
+        let context = LAContext()
+        context.localizedReason = reason
+        var attributes = makeBaseAttributes(
+            service: query.service,
+            account: query.account,
+            accessGroup: query.accessGroup,
+            includeDataProtection: includeDataProtection
+        )
+        attributes[kSecReturnData as String] = kCFBooleanTrue
+        attributes[kSecMatchLimit as String] = kSecMatchLimitOne
+        attributes[kSecUseAuthenticationContext as String] = context
+        return attributes
+    }
+
+    func makeExistenceQuery(
+        for query: KeychainLookupQuery,
+        includeDataProtection: Bool
+    ) -> [String: Any] {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        var attributes = makeBaseAttributes(
+            service: query.service,
+            account: query.account,
+            accessGroup: query.accessGroup,
+            includeDataProtection: includeDataProtection
+        )
+        attributes[kSecReturnAttributes as String] = kCFBooleanTrue
+        attributes[kSecMatchLimit as String] = kSecMatchLimitOne
+        attributes[kSecUseAuthenticationContext as String] = context
+        return attributes
+    }
+
+    func makeProtectionProbeQuery(
+        for query: KeychainLookupQuery,
+        includeDataProtection: Bool
+    ) -> [String: Any] {
+        var attributes = makeExistenceQuery(for: query, includeDataProtection: includeDataProtection)
+        attributes[kSecReturnAttributes as String] = nil
+        attributes[kSecReturnData as String] = kCFBooleanTrue
+        return attributes
+    }
+
     func makeDeleteQuery(
         for query: KeychainLookupQuery,
         includeDataProtection: Bool
@@ -172,8 +313,8 @@ public struct SecurityKeychainBackend: KeychainBackend {
         )
     }
 
-    private func addItem(_ request: KeychainWriteRequest, includeDataProtection: Bool) -> OSStatus {
-        let attributes = makeAddAttributes(for: request, includeDataProtection: includeDataProtection)
+    private func addItem(_ request: KeychainWriteRequest, includeDataProtection: Bool) throws -> OSStatus {
+        let attributes = try makeAddAttributes(for: request, includeDataProtection: includeDataProtection)
         var status = SecItemAdd(attributes as CFDictionary, nil)
         if status == errSecDuplicateItem {
             let lookup = KeychainLookupQuery(
@@ -247,6 +388,7 @@ public final class KeychainStore: Sendable {
     public static let userKeyAccount = "user_key_bytes"
     public static let sessionTokensAccount = "auth_session_tokens"
     public static let accountMetadataAccount = "account_metadata"
+    public static let userKeyUnlockReason = "Unlock Real Coffee"
 
     private static let requiredAccessibility = kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String
 
@@ -277,22 +419,52 @@ public final class KeychainStore: Sendable {
         )
     }
 
-    public func saveUserKey(_ userKey: Data) throws {
+    public func saveUserKey(_ userKey: Data, allowDevicePasscodeFallback: Bool = false) throws {
         guard !userKey.isEmpty else {
             throw KeychainStoreError.invalidData
         }
-        try saveRaw(userKey, account: Self.userKeyAccount)
+        try saveRaw(
+            userKey,
+            account: Self.userKeyAccount,
+            accessControl: allowDevicePasscodeFallback ? .biometryCurrentSetOrDevicePasscode : .biometryCurrentSet
+        )
     }
 
     public func loadUserKey() throws -> Data? {
-        guard let data = try loadRaw(account: Self.userKeyAccount), !data.isEmpty else {
+        let query = lookupQuery(account: Self.userKeyAccount)
+        let data: Data?
+        do {
+            data = try backend.loadAuthenticated(query, reason: Self.userKeyUnlockReason)
+        } catch KeychainStoreError.osStatus(let status) {
+            switch status {
+            case errSecUserCanceled:
+                throw BiometricAuthError.cancelled
+            case errSecAuthFailed:
+                throw BiometricAuthError.failed("Biometric authentication failed.")
+            case errSecNotAvailable:
+                throw BiometricAuthError.unavailable("Biometric authentication is unavailable.")
+            default:
+                throw KeychainStoreError.osStatus(status)
+            }
+        }
+        guard let data, !data.isEmpty else {
             return nil
         }
         return data
     }
 
     public func hasUserKey() throws -> Bool {
-        try loadUserKey() != nil
+        try backend.exists(lookupQuery(account: Self.userKeyAccount))
+    }
+
+    @discardableResult
+    public func removeLegacyUserKeyIfUnprotected() throws -> Bool {
+        let query = lookupQuery(account: Self.userKeyAccount)
+        guard try backend.protection(of: query) == .unprotected else {
+            return false
+        }
+        try backend.delete(query)
+        return true
     }
 
     public func deleteUserKey() throws {
@@ -377,12 +549,21 @@ public final class KeychainStore: Sendable {
         try deleteAccountMetadata()
     }
 
-    private func saveRaw(_ data: Data, account: String) throws {
+    private func lookupQuery(account: String) -> KeychainLookupQuery {
+        KeychainLookupQuery(service: service, account: account, accessGroup: accessGroup)
+    }
+
+    private func saveRaw(
+        _ data: Data,
+        account: String,
+        accessControl: KeychainAccessControl? = nil
+    ) throws {
         let request = KeychainWriteRequest(
             service: service,
             account: account,
             accessGroup: accessGroup,
             accessible: Self.requiredAccessibility,
+            accessControl: accessControl,
             data: data
         )
         try backend.save(request)

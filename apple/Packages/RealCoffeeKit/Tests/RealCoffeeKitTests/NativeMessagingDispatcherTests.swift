@@ -27,6 +27,7 @@ struct NativeMessagingDispatcherTests {
             accessGroup: nil,
             backend: keychainBackend
         )
+        biometrics.attach(to: keychainBackend)
         let store = VaultStore(
             environment: environment,
             keychainStore: keychain,
