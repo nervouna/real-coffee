@@ -1,11 +1,61 @@
 import RealCoffeeKit
 import SwiftUI
 
+enum SignInFocusField: Hashable {
+    case serverUrl
+    case email
+    case masterPassword
+}
+
+enum SignInSubmitOutcome: Equatable {
+    case focus(SignInFocusField)
+    case submit
+    case ignore
+}
+
 struct iOSSignInView: View {
     @Bindable var store: VaultStore
     @Bindable var authViewModel: AuthViewModel
     let userDefaults: UserDefaults
     @State private var revealPassword = false
+    @FocusState private var focusedField: SignInFocusField?
+
+    static func nextFocusField(after field: SignInFocusField) -> SignInFocusField? {
+        switch field {
+        case .serverUrl:
+            return .email
+        case .email:
+            return .masterPassword
+        case .masterPassword:
+            return nil
+        }
+    }
+
+    static func submitOutcome(after field: SignInFocusField, isLoading: Bool) -> SignInSubmitOutcome {
+        if let nextField = nextFocusField(after: field) {
+            return .focus(nextField)
+        }
+        return isLoading ? .ignore : .submit
+    }
+
+    static func shouldPreserveMasterPasswordFocusOnRevealToggle(currentFocus: SignInFocusField?) -> Bool {
+        currentFocus == .masterPassword
+    }
+
+    @MainActor
+    static func performSignIn(
+        store: VaultStore,
+        authViewModel: AuthViewModel,
+        userDefaults: UserDefaults
+    ) async {
+        guard !authViewModel.isLoading else {
+            return
+        }
+        await authViewModel.signIn(store: store)
+        if store.status == .unlocked {
+            authViewModel.saveRememberedAccount(to: userDefaults)
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -33,24 +83,44 @@ struct iOSSignInView: View {
                         .textContentType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($focusedField, equals: .serverUrl)
+                        .submitLabel(.next)
+                        .onSubmit {
+                            handleSubmit(from: .serverUrl)
+                        }
 
                     TextField("Email", text: $authViewModel.email)
                         .keyboardType(.emailAddress)
                         .textContentType(.emailAddress)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($focusedField, equals: .email)
+                        .submitLabel(.next)
+                        .onSubmit {
+                            handleSubmit(from: .email)
+                        }
 
                     HStack {
                         if revealPassword {
                             TextField("Master Password", text: $authViewModel.masterPassword)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
+                                .focused($focusedField, equals: .masterPassword)
+                                .submitLabel(.go)
+                                .onSubmit {
+                                    handleSubmit(from: .masterPassword)
+                                }
                         } else {
                             SecureField("Master Password", text: $authViewModel.masterPassword)
+                                .focused($focusedField, equals: .masterPassword)
+                                .submitLabel(.go)
+                                .onSubmit {
+                                    handleSubmit(from: .masterPassword)
+                                }
                         }
 
                         Button {
-                            revealPassword.toggle()
+                            toggleRevealPassword()
                         } label: {
                             Image(systemName: revealPassword ? "eye.slash" : "eye")
                                 .foregroundStyle(.secondary)
@@ -70,12 +140,7 @@ struct iOSSignInView: View {
 
                 Section {
                     Button {
-                        Task {
-                            await authViewModel.signIn(store: store)
-                            if store.status == .unlocked {
-                                authViewModel.saveRememberedAccount(to: userDefaults)
-                            }
-                        }
+                        submitSignIn()
                     } label: {
                         HStack(spacing: 8) {
                             Spacer()
@@ -101,12 +166,77 @@ struct iOSSignInView: View {
             }
         }
     }
+
+    private func handleSubmit(from field: SignInFocusField) {
+        switch Self.submitOutcome(after: field, isLoading: authViewModel.isLoading) {
+        case .focus(let nextField):
+            focusedField = nextField
+        case .submit:
+            submitSignIn()
+        case .ignore:
+            break
+        }
+    }
+
+    private func submitSignIn() {
+        guard !authViewModel.isLoading else {
+            return
+        }
+        focusedField = nil
+        Task {
+            await Self.performSignIn(
+                store: store,
+                authViewModel: authViewModel,
+                userDefaults: userDefaults
+            )
+        }
+    }
+
+    private func toggleRevealPassword() {
+        let shouldPreserveFocus = Self.shouldPreserveMasterPasswordFocusOnRevealToggle(
+            currentFocus: focusedField
+        )
+        revealPassword.toggle()
+        guard shouldPreserveFocus else {
+            return
+        }
+        focusedField = .masterPassword
+        Task { @MainActor in
+            await Task.yield()
+            if focusedField == nil {
+                focusedField = .masterPassword
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+            if focusedField == nil {
+                focusedField = .masterPassword
+            }
+        }
+    }
 }
 
 struct iOSTwoFactorChallengeSheet: View {
     @Bindable var store: VaultStore
     @Bindable var authViewModel: AuthViewModel
     let userDefaults: UserDefaults
+
+    static func shouldSubmitTwoFactorOnSubmit(isLoading: Bool) -> Bool {
+        !isLoading
+    }
+
+    @MainActor
+    static func performTwoFactorSubmit(
+        store: VaultStore,
+        authViewModel: AuthViewModel,
+        userDefaults: UserDefaults
+    ) async {
+        guard shouldSubmitTwoFactorOnSubmit(isLoading: authViewModel.isLoading) else {
+            return
+        }
+        await authViewModel.submitTwoFactor(store: store)
+        if store.status == .unlocked {
+            authViewModel.saveRememberedAccount(to: userDefaults)
+        }
+    }
 
     private var availableProviders: [FfiTwoFactorProvider] {
         let providers = authViewModel.twoFactorChallenge?.providers ?? []
@@ -133,6 +263,10 @@ struct iOSTwoFactorChallengeSheet: View {
                         .keyboardType(.numberPad)
                         .textContentType(.oneTimeCode)
                         .font(.system(.title3, design: .monospaced))
+                        .submitLabel(.go)
+                        .onSubmit {
+                            submitTwoFactor()
+                        }
 
                     Toggle("Remember this device", isOn: $authViewModel.rememberDevice)
                 }
@@ -155,12 +289,7 @@ struct iOSTwoFactorChallengeSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
-                        Task {
-                            await authViewModel.submitTwoFactor(store: store)
-                            if store.status == .unlocked {
-                                authViewModel.saveRememberedAccount(to: userDefaults)
-                            }
-                        }
+                        submitTwoFactor()
                     } label: {
                         if authViewModel.isLoading {
                             ProgressView()
@@ -171,6 +300,19 @@ struct iOSTwoFactorChallengeSheet: View {
                     .disabled(authViewModel.isLoading)
                 }
             }
+        }
+    }
+
+    private func submitTwoFactor() {
+        guard Self.shouldSubmitTwoFactorOnSubmit(isLoading: authViewModel.isLoading) else {
+            return
+        }
+        Task {
+            await Self.performTwoFactorSubmit(
+                store: store,
+                authViewModel: authViewModel,
+                userDefaults: userDefaults
+            )
         }
     }
 }

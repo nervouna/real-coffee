@@ -2,13 +2,36 @@ import RealCoffeeKit
 import SwiftUI
 
 struct iOSSettingsView: View {
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var lifecycleCoordinator: iOSAppLifecycleCoordinator
     @Bindable var clipboardBanner: ClipboardBannerController
+    @State private var autoFillHelper: AutoFillSettingsHelper
     @State private var isConfirmingSignOut = false
     @State private var isSyncingAutoFill = false
     @State private var autoFillSyncMessage: String?
+
+    init(
+        store: VaultStore,
+        splitViewModel: VaultSplitViewModel,
+        lifecycleCoordinator: iOSAppLifecycleCoordinator,
+        clipboardBanner: ClipboardBannerController,
+        autoFillHelper: AutoFillSettingsHelper? = nil
+    ) {
+        self.store = store
+        self.splitViewModel = splitViewModel
+        self.lifecycleCoordinator = lifecycleCoordinator
+        self.clipboardBanner = clipboardBanner
+        let syncService = store.credentialIdentitySyncService
+        let resolvedHelper = autoFillHelper ?? AutoFillSettingsHelper(
+            fetchIsEnabled: {
+                await syncService.isEnabled()
+            }
+        )
+        self._autoFillHelper = State(initialValue: resolvedHelper)
+    }
 
     var body: some View {
         NavigationStack {
@@ -86,14 +109,52 @@ struct iOSSettingsView: View {
                 }
 
                 Section("AutoFill") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Enable Real Coffee in iOS Settings")
+                    LabeledContent("Status") {
+                        if autoFillHelper.isRefreshing && !autoFillHelper.hasCheckedStatus {
+                            ProgressView()
+                        } else {
+                            Label(
+                                autoFillHelper.isEnabled ? "Enabled" : "Not Enabled",
+                                systemImage: autoFillHelper.isEnabled ? "checkmark.circle.fill" : "exclamationmark.circle"
+                            )
                             .font(.subheadline.weight(.medium))
-                        Text("Open Settings > General > AutoFill & Passwords and enable Real Coffee under AutoFill Passwords and Passkeys.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(autoFillHelper.isEnabled ? .green : .orange)
+                        }
                     }
-                    .padding(.vertical, 2)
+
+                    if autoFillHelper.canRequestTurnOn {
+                        Button {
+                            Task {
+                                await autoFillHelper.requestEnableAutoFill()
+                            }
+                        } label: {
+                            HStack {
+                                Label("Enable AutoFill", systemImage: "checkmark.shield")
+                                Spacer()
+                                if autoFillHelper.isRequestingTurnOn {
+                                    ProgressView()
+                                }
+                            }
+                        }
+                        .disabled(autoFillHelper.isRequestingTurnOn)
+                    }
+
+                    Button {
+                        Task {
+                            await autoFillHelper.openAutoFillSettings { url in
+                                openURL(url)
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Label("Open AutoFill Settings", systemImage: "gear")
+                            Spacer()
+                            if autoFillHelper.isOpeningSettings {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(autoFillHelper.isOpeningSettings)
 
                     if store.status == .unlocked {
                         Button {
@@ -112,6 +173,12 @@ struct iOSSettingsView: View {
                         .disabled(isSyncingAutoFill)
                     }
 
+                    if let autoFillErrorMessage = autoFillHelper.lastErrorMessage {
+                        Text(autoFillErrorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
                     if let autoFillSyncMessage {
                         Text(autoFillSyncMessage)
                             .font(.caption)
@@ -128,6 +195,17 @@ struct iOSSettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .task {
+                await autoFillHelper.refreshStatus()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                guard newPhase == .active else {
+                    return
+                }
+                Task {
+                    await autoFillHelper.refreshStatus()
+                }
+            }
             .confirmationDialog(
                 "Sign out of this account?",
                 isPresented: $isConfirmingSignOut,

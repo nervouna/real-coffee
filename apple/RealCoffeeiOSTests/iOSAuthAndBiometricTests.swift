@@ -107,4 +107,110 @@ struct iOSAuthAndBiometricTests {
 
         #expect(AuthViewModel.describeError(BiometricAuthError.cancelled) == "Face ID cancelled.")
     }
+
+    @Test
+    @MainActor
+    func signInFocusProgressionChainsThroughFieldsToSubmit() {
+        var currentField: SignInFocusField? = .serverUrl
+
+        let afterServerOutcome = iOSSignInView.submitOutcome(after: currentField!, isLoading: false)
+        #expect(afterServerOutcome == .focus(.email))
+        currentField = iOSSignInView.nextFocusField(after: currentField!)
+        #expect(currentField == .email)
+
+        let afterEmailOutcome = iOSSignInView.submitOutcome(after: currentField!, isLoading: false)
+        #expect(afterEmailOutcome == .focus(.masterPassword))
+        currentField = iOSSignInView.nextFocusField(after: currentField!)
+        #expect(currentField == .masterPassword)
+
+        let afterPasswordWhileLoading = iOSSignInView.submitOutcome(after: currentField!, isLoading: true)
+        #expect(afterPasswordWhileLoading == .ignore)
+
+        let afterPasswordOutcome = iOSSignInView.submitOutcome(after: currentField!, isLoading: false)
+        #expect(afterPasswordOutcome == .submit)
+        currentField = iOSSignInView.nextFocusField(after: currentField!)
+        #expect(currentField == nil)
+    }
+
+    @Test
+    @MainActor
+    func revealPasswordPreservesFocusOnlyWhenMasterPasswordIsFocused() {
+        #expect(iOSSignInView.shouldPreserveMasterPasswordFocusOnRevealToggle(currentFocus: .masterPassword))
+        #expect(!iOSSignInView.shouldPreserveMasterPasswordFocusOnRevealToggle(currentFocus: .serverUrl))
+        #expect(!iOSSignInView.shouldPreserveMasterPasswordFocusOnRevealToggle(currentFocus: .email))
+        #expect(!iOSSignInView.shouldPreserveMasterPasswordFocusOnRevealToggle(currentFocus: nil))
+    }
+
+    @Test
+    @MainActor
+    func performSignInRespectsLoadingGuardAndSavesRememberedAccountWhenUnlocked() async {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        let auth = AuthViewModel()
+        auth.serverUrl = "https://vw.focus-test.example"
+        auth.email = "focus@example.com"
+        auth.masterPassword = "MasterPassword!2026"
+        auth.isLoading = true
+
+        await iOSSignInView.performSignIn(
+            store: harness.store,
+            authViewModel: auth,
+            userDefaults: harness.userDefaults
+        )
+        #expect(harness.store.status == .signedOut)
+
+        auth.isLoading = false
+        await iOSSignInView.performSignIn(
+            store: harness.store,
+            authViewModel: auth,
+            userDefaults: harness.userDefaults
+        )
+        #expect(harness.store.status == .unlocked)
+
+        let remembered = AuthViewModel()
+        remembered.loadRememberedAccount(from: harness.userDefaults)
+        #expect(remembered.serverUrl == "https://vw.focus-test.example")
+        #expect(remembered.email == "focus@example.com")
+    }
+
+    @Test
+    @MainActor
+    func twoFactorSubmitRespectsLoadingGuardAndSavesRememberedAccountWhenUnlocked() async {
+        #expect(iOSTwoFactorChallengeSheet.shouldSubmitTwoFactorOnSubmit(isLoading: false))
+        #expect(!iOSTwoFactorChallengeSheet.shouldSubmitTwoFactorOnSubmit(isLoading: true))
+
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.requireTwoFactorOnFirstSignIn = true
+
+        let auth = AuthViewModel()
+        auth.serverUrl = "https://vw.twofactor-submit.example"
+        auth.email = "twofactor@example.com"
+        auth.masterPassword = "MasterPassword!2026"
+        await auth.signIn(store: harness.store)
+        #expect(auth.isTwoFactorSheetPresented)
+
+        auth.twoFactorCode = "123456"
+        auth.isLoading = true
+        await iOSTwoFactorChallengeSheet.performTwoFactorSubmit(
+            store: harness.store,
+            authViewModel: auth,
+            userDefaults: harness.userDefaults
+        )
+        #expect(harness.store.status == .signedOut)
+
+        auth.isLoading = false
+        await iOSTwoFactorChallengeSheet.performTwoFactorSubmit(
+            store: harness.store,
+            authViewModel: auth,
+            userDefaults: harness.userDefaults
+        )
+        #expect(harness.store.status == .unlocked)
+
+        let remembered = AuthViewModel()
+        remembered.loadRememberedAccount(from: harness.userDefaults)
+        #expect(remembered.serverUrl == "https://vw.twofactor-submit.example")
+        #expect(remembered.email == "twofactor@example.com")
+    }
 }
