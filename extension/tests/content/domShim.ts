@@ -16,12 +16,14 @@ export class MockEvent {
   currentTarget: unknown = null;
   defaultPrevented = false;
   propagationStopped = false;
+  readonly isTrusted: boolean;
 
   constructor(
     type: string,
-    init: { bubbles?: boolean; cancelable?: boolean; composed?: boolean } = {},
+    init: { bubbles?: boolean; cancelable?: boolean; composed?: boolean; isTrusted?: boolean } = {},
   ) {
     this.type = type;
+    this.isTrusted = Boolean(init.isTrusted);
     this.bubbles = Boolean(init.bubbles);
     this.cancelable = Boolean(init.cancelable);
     this.composed = Boolean(init.composed);
@@ -52,6 +54,7 @@ export class MockKeyboardEvent extends MockEvent {
       bubbles?: boolean;
       cancelable?: boolean;
       composed?: boolean;
+      isTrusted?: boolean;
       shiftKey?: boolean;
       ctrlKey?: boolean;
       metaKey?: boolean;
@@ -75,6 +78,7 @@ type ListenerEntry = {
 
 export class MockStyle {
   private readonly props = new Map<string, string>();
+  private readonly priorities = new Map<string, string>();
   display = "";
   visibility = "";
   opacity = "";
@@ -84,13 +88,28 @@ export class MockStyle {
   width = "";
   minWidth = "";
   zIndex = "";
+  pointerEvents = "";
+  transform = "";
 
-  setProperty(name: string, value: string): void {
+  setProperty(name: string, value: string, priority = ""): void {
     this.props.set(name, value);
+    this.priorities.set(name, priority);
+    const camel = name.replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase());
+    (this as unknown as Record<string, string>)[camel] = value;
   }
 
   getPropertyValue(name: string): string {
-    return this.props.get(name) ?? "";
+    const stored = this.props.get(name);
+    if (stored !== undefined) {
+      return stored;
+    }
+    const camel = name.replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase());
+    const direct = (this as unknown as Record<string, unknown>)[camel];
+    return typeof direct === "string" ? direct : "";
+  }
+
+  getPropertyPriority(name: string): string {
+    return this.priorities.get(name) ?? "";
   }
 }
 
@@ -459,6 +478,12 @@ export class MockElement extends MockNode {
     this.dispatchEvent(new MockEvent("click", { bubbles: true, cancelable: true }));
   }
 
+  userClick(): void {
+    this.dispatchEvent(
+      new MockEvent("click", { bubbles: true, cancelable: true, isTrusted: true }),
+    );
+  }
+
   closest(selector: string): MockElement | null {
     let cur: MockElement | null = this;
     while (cur) {
@@ -782,6 +807,7 @@ export function installDomGlobals(): () => void {
     display: el.style.display || "block",
     visibility: el.style.visibility || "visible",
     opacity: el.style.opacity || "1",
+    pointerEvents: el.style.pointerEvents || "auto",
   });
 
   return () => {
@@ -796,4 +822,8 @@ export function installDomGlobals(): () => void {
     g.MutationObserver = prev.MutationObserver;
     g.getComputedStyle = prev.getComputedStyle;
   };
+}
+
+export function userClick(target: unknown): void {
+  (target as MockElement).userClick();
 }

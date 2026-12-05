@@ -2,6 +2,7 @@ import type { PasskeySummary, VaultErrorCode } from "../shared/types.ts";
 import {
   WEBAUTHN_BRIDGE_CHANNEL,
   normalizeRpId,
+  validatedRpIdForOrigin,
   type SerializedPasskeyCreateOptions,
   type SerializedPasskeyGetOptions,
   type WebAuthnIsolatedToMainMessage,
@@ -179,6 +180,15 @@ export class WebAuthnBridge {
     }
   }
 
+  private resolveValidatedRpId(requested: string): string | null {
+    const ctx = this.getTrustedOriginContext();
+    if (!ctx || ctx.crossOrigin) {
+      return null;
+    }
+    const candidate = (requested || this.doc.location?.hostname || "").trim();
+    return validatedRpIdForOrigin(candidate, ctx.origin);
+  }
+
   private getTrustedOriginContext(): { origin: string; crossOrigin: boolean } | null {
     const origin = this.doc.location?.origin ?? this.win.location?.origin ?? "";
     if (!origin || origin === "null") {
@@ -220,8 +230,9 @@ export class WebAuthnBridge {
     mode: "create" | "get",
     rpId: string,
     signal: AbortSignal,
-  ): Promise<"unlocked" | "fallback" | "aborted"> {
+  ): Promise<"unlocked" | "verified" | "fallback" | "aborted"> {
     let lockErrorMessage: string | null = null;
+    let sawLocked = false;
 
     while (!this.destroyed && !signal.aborted) {
       const statusRes = await this.sendRuntimeMessage({ type: "vault:getStatus" });
@@ -237,8 +248,9 @@ export class WebAuthnBridge {
         return "fallback";
       }
       if (status.status === "unlocked") {
-        return "unlocked";
+        return sawLocked ? "verified" : "unlocked";
       }
+      sawLocked = true;
 
       if (status.transport === "native" && status.canUnlockWithBiometrics) {
         const decision = await this.withAbortCancellation(signal, () =>
@@ -257,14 +269,14 @@ export class WebAuthnBridge {
 
         const unlockRes = await this.sendRuntimeMessage({
           type: "vault:unlockWithBiometrics",
-          reason: `Real Coffee wants to unlock your vault for ${rpId}`,
+          reason: `Unlock Real Coffee to use a passkey for ${rpId}`,
         });
         if (signal.aborted || this.destroyed) {
           return "aborted";
         }
         if (unlockRes.ok) {
           if (unlockRes.result.status === "unlocked") {
-            return "unlocked";
+            return "verified";
           }
           lockErrorMessage = null;
           continue;
@@ -300,9 +312,12 @@ export class WebAuthnBridge {
     options: SerializedPasskeyGetOptions,
     signal: AbortSignal,
   ): Promise<WebAuthnIsolatedToMainMessage | null> {
+    const rpId = this.resolveValidatedRpId(options.rpId);
+    if (!rpId || !options.challenge) {
+      return this.fallbackResponse(requestId);
+    }
     const originCtx = this.getTrustedOriginContext();
-    const rpId = (options.rpId || this.doc.location?.hostname || "").trim();
-    if (!originCtx || !rpId || !options.challenge) {
+    if (!originCtx) {
       return this.fallbackResponse(requestId);
     }
 
@@ -311,6 +326,10 @@ export class WebAuthnBridge {
       return null;
     }
     if (unlockState === "fallback") {
+      return this.fallbackResponse(requestId);
+    }
+    const userVerified = unlockState === "verified";
+    if (options.userVerification === "required" && !userVerified) {
       return this.fallbackResponse(requestId);
     }
 
@@ -354,7 +373,7 @@ export class WebAuthnBridge {
         challenge: options.challenge,
         origin: originCtx.origin,
         crossOrigin: originCtx.crossOrigin,
-        userVerified: options.userVerified,
+        userVerified,
       },
     });
     if (signal.aborted || this.destroyed) {
@@ -381,9 +400,12 @@ export class WebAuthnBridge {
     options: SerializedPasskeyCreateOptions,
     signal: AbortSignal,
   ): Promise<WebAuthnIsolatedToMainMessage | null> {
+    const rpId = this.resolveValidatedRpId(options.rpId);
+    if (!rpId || !options.challenge || !options.userHandle) {
+      return this.fallbackResponse(requestId);
+    }
     const originCtx = this.getTrustedOriginContext();
-    const rpId = (options.rpId || this.doc.location?.hostname || "").trim();
-    if (!originCtx || !rpId || !options.challenge || !options.userHandle) {
+    if (!originCtx) {
       return this.fallbackResponse(requestId);
     }
     if (!isSupportedAlgList(options.pubKeyCredParams)) {
@@ -395,6 +417,10 @@ export class WebAuthnBridge {
       return null;
     }
     if (unlockState === "fallback") {
+      return this.fallbackResponse(requestId);
+    }
+    const userVerified = unlockState === "verified";
+    if (options.userVerification === "required" && !userVerified) {
       return this.fallbackResponse(requestId);
     }
 
@@ -463,7 +489,7 @@ export class WebAuthnBridge {
         crossOrigin: originCtx.crossOrigin,
         pubKeyCredParams: options.pubKeyCredParams,
         discoverable: options.discoverable,
-        userVerified: options.userVerified,
+        userVerified,
         excludeCredentialIds: options.excludeCredentialIds,
         targetItemId: decision.targetItemId,
         itemName: decision.itemName,

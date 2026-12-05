@@ -84,7 +84,7 @@ export class ContentController {
     };
 
     this.onKeyDownBound = (event: Event) => {
-      if (!this.dropdown.isOpen()) {
+      if (event.isTrusted !== true || !this.dropdown.isOpen()) {
         return;
       }
       this.dropdown.handleKeyDown(event as KeyboardEvent);
