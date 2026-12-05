@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "Real Coffee",
+  "version": "0.1.0",
+  "description": "Cross-platform Vaultwarden password manager extension with desktop biometric bridge and standalone WASM crypto.",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "alarms",
+    "activeTab",
+    "tabs",
+    "scripting",
+    "offscreen",
+    "clipboardWrite"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Real Coffee",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*/*",
+        "http://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "commands": {
+    "quick-fill": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+L",
+        "mac": "Command+Shift+L"
+      },
+      "description": "Quick-fill credentials for the current page"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  }
+}

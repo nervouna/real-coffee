@@ -1,0 +1,587 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { StandaloneVault } from "../src/vault/standaloneVault.ts";
+import { VaultRouter } from "../src/background/vaultRouter.ts";
+import { NativeClient } from "../src/bridge/nativeClient.ts";
+import { VaultError } from "../src/shared/types.ts";
+import { SettingsStore } from "../src/vault/storage.ts";
+import { WasmClient } from "../src/wasm/client.ts";
+import { MemoryStorageArea, MockAlarms, readBuiltWasmBytes } from "./testHelpers.ts";
+
+test("StandaloneVault full lifecycle: prelogin, login, 2FA, sync, decrypt, match, TOTP, CRUD, lock, unlock, idle lock, sign-out", async () => {
+  const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
+  const localStorage = new MemoryStorageArea();
+  const sessionStorage = new MemoryStorageArea();
+  const alarms = new MockAlarms();
+  const settingsStore = new SettingsStore(localStorage);
+
+  const email = "Alice@Example.com";
+  const masterPassword = "Correct-Horse-Battery-Staple!42";
+  const kdf = { type: "pbkdf2" as const, iterations: 1000 };
+
+  const proof = await wasm.deriveLoginProof({ email, masterPassword, kdf });
+  const rawUserKeyBytes = new Uint8Array(64);
+  for (let i = 0; i < 64; i += 1) {
+    rawUserKeyBytes[i] = (i * 3 + 5) & 0xff;
+  }
+  const userKeyB64 = Buffer.from(rawUserKeyBytes).toString("base64");
+  const wrappedForServer = await wasm.unlockWithKeys({
+    userKey: userKeyB64,
+    wrappingKey: proof.stretchedKey,
+  });
+  const protectedKey = wrappedForServer.wrappedUserKey!;
+
+  const folderReq = { name: "Work" };
+  const encryptedFolderName = (
+    await wasm.encryptNewItem({
+      userKey: userKeyB64,
+      item: { cipherType: 1, name: folderReq.name },
+    })
+  ).cipherRequest.name;
+
+  const initialCipherReq = (
+    await wasm.encryptNewItem({
+      userKey: userKeyB64,
+      item: {
+        cipherType: 1,
+        folderId: "folder-1",
+        name: "GitHub",
+        notes: "initial note",
+        favorite: true,
+        login: {
+          username: "octocat",
+          password: "INITIAL_PW_123",
+          totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+          uris: [{ uri: "https://github.com/login", matchType: 0 }],
+        },
+      },
+    })
+  ).cipherRequest;
+
+  const encryptedApiNoteReq = (
+    await wasm.encryptNewItem({
+      userKey: userKeyB64,
+      item: (
+        await wasm.buildApiKeyItem({
+          name: "OpenAI",
+          credential: "sk-proj-secret123456",
+        })
+      ).item,
+    })
+  ).cipherRequest;
+
+  const ciphers: Array<Record<string, unknown>> = [
+    {
+      object: "cipher",
+      id: "cipher-gh",
+      folderId: initialCipherReq.folderId,
+      type: initialCipherReq.type,
+      name: initialCipherReq.name,
+      notes: initialCipherReq.notes,
+      favorite: initialCipherReq.favorite,
+      login: {
+        ...initialCipherReq.login,
+        futureLoginField: "keep-login-extra",
+      },
+      revisionDate: "2026-05-01T00:00:00Z",
+      creationDate: "2026-04-01T00:00:00Z",
+      futureCipherField: { nested: 99 },
+    },
+    {
+      object: "cipher",
+      id: "cipher-api",
+      folderId: null,
+      type: encryptedApiNoteReq.type,
+      name: encryptedApiNoteReq.name,
+      notes: encryptedApiNoteReq.notes,
+      favorite: encryptedApiNoteReq.favorite,
+      fields: encryptedApiNoteReq.fields,
+      secureNote: encryptedApiNoteReq.secureNote,
+      revisionDate: "2026-05-01T00:00:00Z",
+    },
+  ];
+
+  let forceExpiredAccessTokenOnce = false;
+  let currentAccessToken = "access-tok-1";
+  const createdBodies: Array<Record<string, unknown>> = [];
+  const updatedBodies: Array<Record<string, unknown>> = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = init?.method ?? "GET";
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+
+    if (url === "https://vault.example.test/identity/accounts/prelogin" && method === "POST") {
+      return new Response(
+        JSON.stringify({ kdf: 0, kdfIterations: 1000, kdfMemory: null, kdfParallelism: null }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url === "https://vault.example.test/identity/connect/token" && method === "POST") {
+      const form = new URLSearchParams(bodyText);
+      if (form.get("grant_type") === "refresh_token") {
+        assert.equal(form.get("refresh_token"), "refresh-tok-1");
+        currentAccessToken = "access-tok-2";
+        return new Response(
+          JSON.stringify({
+            access_token: currentAccessToken,
+            token_type: "Bearer",
+            expires_in: 3600,
+            refresh_token: "refresh-tok-2",
+            Key: protectedKey,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      assert.equal(form.get("username"), "alice@example.com");
+      assert.equal(form.get("password"), proof.masterPasswordHash);
+      const tfToken = form.get("twoFactorToken");
+      if (!tfToken) {
+        return new Response(
+          JSON.stringify({
+            error: "invalid_grant",
+            error_description: "Two factor required.",
+            TwoFactorProviders: [0, 8],
+            TwoFactorProviders2: { "0": null, "8": null },
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      assert.equal(form.get("twoFactorProvider"), "0");
+      assert.equal(tfToken, "654321");
+      assert.equal(form.get("twoFactorRemember"), "1");
+      return new Response(
+        JSON.stringify({
+          access_token: currentAccessToken,
+          token_type: "Bearer",
+          expires_in: 3600,
+          refresh_token: "refresh-tok-1",
+          Key: protectedKey,
+          TwoFactorToken: "remember-device-tok-1",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    const headers = new Headers(init?.headers);
+    const auth = headers.get("authorization");
+    if (forceExpiredAccessTokenOnce && auth === "Bearer access-tok-1") {
+      forceExpiredAccessTokenOnce = false;
+      return new Response(JSON.stringify({ Message: "Expired" }), { status: 401 });
+    }
+    assert.equal(auth, `Bearer ${currentAccessToken}`);
+
+    if (url === "https://vault.example.test/api/sync" && method === "GET") {
+      return new Response(
+        JSON.stringify({
+          object: "sync",
+          profile: {
+            object: "profile",
+            id: "user-1",
+            email: "alice@example.com",
+            kdf: 0,
+            kdfIterations: 1000,
+            key: protectedKey,
+          },
+          folders: [
+            {
+              object: "folder",
+              id: "folder-1",
+              name: encryptedFolderName,
+            },
+          ],
+          collections: [],
+          ciphers,
+          futureTopLevel: "kept-top",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url === "https://vault.example.test/api/ciphers" && method === "POST") {
+      const bodyObj = JSON.parse(bodyText) as Record<string, unknown>;
+      createdBodies.push(bodyObj);
+      const created = {
+        object: "cipher",
+        id: "cipher-created",
+        folderId: bodyObj.folderId ?? null,
+        type: bodyObj.type,
+        name: bodyObj.name,
+        notes: bodyObj.notes ?? null,
+        favorite: bodyObj.favorite ?? false,
+        login: bodyObj.login ?? null,
+        revisionDate: "2026-05-02T00:00:00Z",
+        creationDate: "2026-05-02T00:00:00Z",
+      };
+      ciphers.push(created);
+      return new Response(JSON.stringify(created), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (url === "https://vault.example.test/api/ciphers/cipher-gh" && method === "PUT") {
+      const bodyObj = JSON.parse(bodyText) as Record<string, unknown>;
+      updatedBodies.push(bodyObj);
+      const updated = {
+        ...ciphers[0],
+        ...bodyObj,
+        id: "cipher-gh",
+        revisionDate: "2026-05-03T00:00:00Z",
+      };
+      ciphers[0] = updated;
+      return new Response(JSON.stringify(updated), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (url === "http://127.0.0.1:8080/api/ciphers" && method === "POST") {
+      const bodyObj = JSON.parse(bodyText) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          object: "cipher",
+          id: "cf-api-1",
+          folderId: bodyObj.folderId ?? null,
+          type: bodyObj.type,
+          name: bodyObj.name,
+          notes: bodyObj.notes ?? null,
+          favorite: bodyObj.favorite ?? false,
+          fields: bodyObj.fields ?? null,
+          secureNote: bodyObj.secureNote ?? null,
+          revisionDate: "2026-05-03T00:00:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  let clockMs = 1770000000000;
+  const vault = new StandaloneVault({
+    wasm,
+    localStorage,
+    sessionStorage,
+    fetchImpl: mockFetch,
+    nowMs: () => clockMs,
+  });
+
+  await assert.rejects(
+    () =>
+      vault.signIn({
+        baseUrl: "http://vault.example.test",
+        email,
+        masterPassword,
+      }),
+    (err: unknown) => err instanceof VaultError && err.code === "invalidRequest",
+  );
+
+  const twoFaResult = await vault.signIn({
+    baseUrl: "https://vault.example.test",
+    email,
+    masterPassword,
+  });
+  assert.equal(twoFaResult.status, "twoFactorRequired");
+  if (twoFaResult.status === "twoFactorRequired") {
+    assert.equal(twoFaResult.challenge.supportsTotp, true);
+    assert.deepEqual(twoFaResult.challenge.providers, [0, 8]);
+  }
+
+  const loginResult = await vault.signIn({
+    baseUrl: "https://vault.example.test",
+    email,
+    masterPassword,
+    twoFactor: { provider: 0, token: "654321", remember: true },
+  });
+  assert.equal(loginResult.status, "unlocked");
+
+  const localSerialized = JSON.stringify(Object.fromEntries(localStorage.data.entries()));
+  assert.equal(localSerialized.includes(masterPassword), false);
+  assert.equal(localSerialized.includes(userKeyB64), false);
+  assert.equal(localSerialized.includes("access-tok-1"), false);
+  assert.equal(localSerialized.includes("refresh-tok-1"), false);
+
+  const sessionSerialized = JSON.stringify(Object.fromEntries(sessionStorage.data.entries()));
+  assert.equal(sessionSerialized.includes(masterPassword), false);
+  assert.equal(sessionSerialized.includes(userKeyB64), false);
+
+  const syncSummary = await vault.sync();
+  assert.equal(syncSummary.ciphers, 2);
+  assert.equal(syncSummary.folders, 1);
+
+  const localAfterSync = JSON.stringify(Object.fromEntries(localStorage.data.entries()));
+  assert.equal(localAfterSync.includes("INITIAL_PW_123"), false);
+  assert.equal(localAfterSync.includes("sk-proj-secret123456"), false);
+
+  const folders = await vault.listFolders();
+  assert.equal(folders.length, 1);
+  assert.equal(folders[0]?.name, "Work");
+
+  const matched = await vault.listItemsForUri("https://gist.github.com/octocat");
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0]?.id, "cipher-gh");
+  assert.equal(matched[0]?.domainMatched, true);
+  assert.equal(matched[0]?.hasTotp, true);
+
+  const detail = await vault.getItem("cipher-gh", { recordUsage: true });
+  assert.equal(detail.login?.password, "INITIAL_PW_123");
+  assert.equal(detail.totpCode?.code.length, 6);
+
+  const totp = await vault.generateTotp({ itemId: "cipher-gh", timestampSecs: 59 });
+  assert.equal(totp.code, "287082");
+  assert.equal(totp.periodSeconds, 30);
+
+  const created = await vault.createItem({
+    name: "GitLab",
+    cipherType: "login",
+    login: {
+      username: "tanuki",
+      password: "GITLAB_PASSWORD_1",
+      uris: [{ uri: "https://gitlab.com/users/sign_in", matchType: 0 }],
+    },
+  });
+  assert.equal(created.id, "cipher-created");
+  assert.equal(created.login?.password, "GITLAB_PASSWORD_1");
+  assert.equal(createdBodies.length, 1);
+
+  const updated = await vault.updateItem({
+    id: "cipher-gh",
+    login: {
+      password: "ROTATED_PW_456",
+    },
+  });
+  assert.equal(updated.login?.password, "ROTATED_PW_456");
+  const lastUpdatedBody = updatedBodies[0];
+  assert.ok(lastUpdatedBody);
+  assert.deepEqual(lastUpdatedBody.futureCipherField, { nested: 99 });
+  assert.equal(
+    (lastUpdatedBody.login as Record<string, unknown>).futureLoginField,
+    "keep-login-extra",
+  );
+  assert.equal((lastUpdatedBody.passwordHistory as unknown[]).length, 1);
+
+  const apiNotes = await vault.listApiKeyNotes();
+  assert.equal(apiNotes.length, 1);
+  assert.equal(apiNotes[0]?.itemId, "cipher-api");
+
+  const report = await vault.analyzeVault();
+  assert.equal(report.totalLogins, 2);
+
+  forceExpiredAccessTokenOnce = true;
+  const refreshedSync = await vault.sync();
+  assert.equal(refreshedSync.ciphers, 3);
+  assert.equal(currentAccessToken, "access-tok-2");
+
+  const restartedVault = new StandaloneVault({
+    wasm,
+    localStorage,
+    sessionStorage,
+    fetchImpl: mockFetch,
+    nowMs: () => clockMs,
+  });
+  const restartedStatus = await restartedVault.getStatus();
+  assert.equal(restartedStatus.status, "unlocked");
+  const restartedMatched = await restartedVault.listItemsForUri("https://gitlab.com");
+  assert.equal(restartedMatched[0]?.id, "cipher-created");
+
+  await restartedVault.lock();
+  assert.equal((await restartedVault.getStatus()).status, "locked");
+  assert.equal(sessionStorage.data.size, 0);
+
+  await assert.rejects(
+    () => restartedVault.getItem("cipher-gh"),
+    (err: unknown) => err instanceof VaultError && err.code === "locked",
+  );
+
+  const wrongUnlockSecret = "WRONG_MASTER_PW_CANARY";
+  await assert.rejects(
+    () => restartedVault.unlockWithPassword(wrongUnlockSecret),
+    (err: unknown) => {
+      assert.ok(err instanceof VaultError);
+      assert.equal(err.code, "authFailed");
+      assert.equal(err.message.includes(wrongUnlockSecret), false);
+      return true;
+    },
+  );
+
+  const unlockedAgain = await restartedVault.unlockWithPassword(masterPassword);
+  assert.equal(unlockedAgain.status, "unlocked");
+  assert.ok(sessionStorage.data.size > 0);
+  const afterUnlockItem = await restartedVault.getItem("cipher-gh");
+  assert.equal(afterUnlockItem.login?.password, "ROTATED_PW_456");
+
+  const unavailableNative = new NativeClient({
+    sendNativeMessage: async () => {
+      throw new Error("Specified native messaging host not found.");
+    },
+  });
+  const router = new VaultRouter({
+    nativeClient: unavailableNative,
+    standaloneVault: restartedVault,
+    wasmClient: wasm,
+    settingsStore,
+    alarms,
+  });
+  await router.handleAlarm("rc.idle-lock");
+  assert.equal((await restartedVault.getStatus()).status, "locked");
+  assert.equal(sessionStorage.data.size, 0);
+
+  await restartedVault.signOut();
+  assert.equal((await restartedVault.getStatus()).status, "signedOut");
+  assert.equal(sessionStorage.data.size, 0);
+  assert.equal(localStorage.data.has("rc.standalone.account.v1"), false);
+  assert.equal(localStorage.data.has("rc.standalone.cache.v1"), false);
+});
+
+test("StandaloneVault supports loopback HTTP, remember-device 2FA token, Argon2id, and sync key fallback", async () => {
+  const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
+  const localStorage = new MemoryStorageArea();
+  const sessionStorage = new MemoryStorageArea();
+
+  const email = "bob@example.org";
+  const masterPassword = "argon2-master-password";
+  const kdf = { type: "argon2id" as const, iterations: 2, memoryMb: 16, parallelism: 2 };
+  const proof = await wasm.deriveLoginProof({ email, masterPassword, kdf });
+  const rawUserKeyBytes = new Uint8Array(64).fill(7);
+  const userKeyB64 = Buffer.from(rawUserKeyBytes).toString("base64");
+  const protectedKey = (
+    await wasm.unlockWithKeys({
+      userKey: userKeyB64,
+      wrappingKey: proof.stretchedKey,
+    })
+  ).wrappedUserKey!;
+
+  let loginCalls = 0;
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const method = init?.method ?? "GET";
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+
+    if (url === "http://127.0.0.1:8080/identity/accounts/prelogin") {
+      return new Response(
+        JSON.stringify({ Kdf: 1, KdfIterations: 2, KdfMemory: 16, KdfParallelism: 2 }),
+        { status: 200 },
+      );
+    }
+    if (url === "http://127.0.0.1:8080/identity/connect/token") {
+      loginCalls += 1;
+      const form = new URLSearchParams(bodyText);
+      const provider = form.get("twoFactorProvider");
+      const token = form.get("twoFactorToken");
+      if (loginCalls === 1) {
+        assert.equal(provider, "0");
+        assert.equal(token, "111222");
+        assert.equal(form.get("twoFactorRemember"), "1");
+        return new Response(
+          JSON.stringify({
+            access_token: "loopback-tok-1",
+            token_type: "Bearer",
+            expires_in: 3600,
+            TwoFactorToken: "remember-me-token",
+          }),
+          { status: 200 },
+        );
+      }
+      assert.equal(provider, "5");
+      assert.equal(token, "remember-me-token");
+      return new Response(
+        JSON.stringify({
+          access_token: "loopback-tok-2",
+          token_type: "Bearer",
+          expires_in: 3600,
+          Key: protectedKey,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === "http://127.0.0.1:8080/api/sync") {
+      return new Response(
+        JSON.stringify({
+          object: "sync",
+          profile: {
+            object: "profile",
+            id: "bob-1",
+            email: "bob@example.org",
+            kdf: 1,
+            kdfIterations: 2,
+            kdfMemory: 16,
+            kdfParallelism: 2,
+            key: protectedKey,
+          },
+          folders: [],
+          collections: [],
+          ciphers: [],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === "http://127.0.0.1:8080/api/ciphers" && method === "POST") {
+      const bodyObj = JSON.parse(bodyText) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          object: "cipher",
+          id: "cf-api-1",
+          folderId: bodyObj.folderId ?? null,
+          type: bodyObj.type,
+          name: bodyObj.name,
+          notes: bodyObj.notes ?? null,
+          favorite: bodyObj.favorite ?? false,
+          fields: bodyObj.fields ?? null,
+          secureNote: bodyObj.secureNote ?? null,
+          revisionDate: "2026-05-03T00:00:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const vault = new StandaloneVault({
+    wasm,
+    localStorage,
+    sessionStorage,
+    fetchImpl: mockFetch,
+  });
+
+  const first = await vault.signIn({
+    baseUrl: "http://127.0.0.1:8080",
+    email,
+    masterPassword,
+    twoFactor: { provider: 0, token: "111222", remember: true },
+  });
+  assert.equal(first.status, "unlocked");
+
+  await vault.lock();
+  const second = await vault.signIn({
+    baseUrl: "http://127.0.0.1:8080",
+    email,
+    masterPassword,
+  });
+  assert.equal(second.status, "unlocked");
+  assert.equal(loginCalls, 2);
+
+  const generated = await vault.generatePassphrase({ wordCount: 4, separator: "." });
+  assert.equal(generated.passphrase.split(".").length, 4);
+
+  const rawTotp = await vault.generateTotp({
+    secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+    timestampSecs: 59,
+  });
+  assert.equal(rawTotp.code, "287082");
+
+  const apiItem = await vault.createApiKeyNote({
+    name: "Cloudflare",
+    credential: "cf_secret_1234567890",
+  });
+  assert.equal(apiItem.id, "cf-api-1");
+  assert.equal(apiItem.cipherType, "secureNote");
+  assert.equal(await vault.isApiKeyNote(apiItem), true);
+  const extracted = await vault.extractApiKeyNote(apiItem);
+  assert.equal(extracted?.fields[0]?.maskedValue, "cf_s••••7890");
+
+  const searchHits = await vault.searchItems("cloud");
+  assert.equal(searchHits.length, 1);
+  assert.equal(searchHits[0]?.id, "cf-api-1");
+});
