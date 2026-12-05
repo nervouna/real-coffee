@@ -4,7 +4,7 @@ import { WasmClient, WasmError } from "../src/wasm/client.ts";
 import { readBuiltWasmBytes } from "./testHelpers.ts";
 
 const PROTECTED_KEY =
-  "2.AAECAwQFBgcICQoLDA0ODw==|MmwByc6jwaa1PsI5Tyu7hdD1I2uHvAL/ia+XPKWG73ecH4pftYNprN7Twmmr1/YEg8oJZJ1WH7EY5GbnjfNEaC6LYUIdtpEdA+5U9bUe76w=|3ijlPB0xtF4+kw3FPTGfTYzIDNeM1QdNUEqPhw0k/I0=";
+  "2.AAECAwQFBgcICQoLDA0ODw==|YxOr+InRSmfJ9RR0BhDuQytZ7SLPDxv5a2uX5vzEhppUiDvmB1QDCAmg9yYIYZNwK1nM4dX5AqRZ6ZR07bynyNo7Sc5wC/Tiq2KvoxiKfjk=|3VPsIqLPmlM27TZeiAvKCDsVSB3OqPUCf7TVI08gP8k=";
 
 test("WasmClient executes real rc_wasm.wasm operations via ArrayBuffer fallback", async () => {
   const client = await WasmClient.fromBytes(readBuiltWasmBytes());
@@ -16,11 +16,11 @@ test("WasmClient executes real rc_wasm.wasm operations via ArrayBuffer fallback"
   const proof = await client.deriveLoginProof({
     email: "  Alice.Example@Bitwarden.COM \n",
     masterPassword: "correct horse battery staple",
-    kdf: { type: "pbkdf2", iterations: 1000 },
+    kdf: { type: "pbkdf2", iterations: 5000 },
   });
   assert.equal(
     proof.masterPasswordHash,
-    "ZqulHWNQKRHlebn6I4uxyE5789745+hYNwO8xqaWg14=",
+    "fQv7aTY1M8PdzmmzAnCfcsxc3xUXI5Ea0nlHraNhoWY=",
   );
 
   const wrappingBytes = new Uint8Array(64);
@@ -89,7 +89,7 @@ test("WasmClient executes real rc_wasm.wasm operations via ArrayBuffer fallback"
         id: "user-1",
         email: "alice.example@bitwarden.com",
         kdf: 0,
-        kdfIterations: 1000,
+        kdfIterations: 5000,
       },
       folders: [],
       collections: [],
@@ -205,7 +205,7 @@ test("WasmClient executes real rc_wasm.wasm operations via ArrayBuffer fallback"
 
   const listedPk = await client.listPasskeysForRp({
     items: pkDecrypted.items,
-    rpId: "app.example.com",
+    rpId: "example.com",
   });
   assert.equal(listedPk.passkeys.length, 1);
   assert.equal(listedPk.passkeys[0]?.rawId, createdPk.rawId);

@@ -1079,7 +1079,7 @@ impl fmt::Debug for FfiTotpCode {
 impl From<TotpCode> for FfiTotpCode {
     fn from(value: TotpCode) -> Self {
         Self {
-            code: value.code,
+            code: value.code.expose_secret().to_owned(),
             period_seconds: value.period_seconds,
             remaining_seconds: value.remaining_seconds,
         }

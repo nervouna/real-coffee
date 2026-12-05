@@ -66,19 +66,35 @@ impl KdfConfig {
 
     pub fn validate(&self) -> Result<(), CoreError> {
         match *self {
-            Self::Pbkdf2 { iterations } => {
-                if iterations == 0 {
-                    return Err(CoreError::InvalidInput(
-                        "PBKDF2 iterations must be at least 1".to_owned(),
-                    ));
-                }
-                Ok(())
-            }
+            Self::Pbkdf2 { iterations } => check_range(
+                "PBKDF2 iterations",
+                iterations,
+                PBKDF2_MIN_ITERATIONS,
+                PBKDF2_MAX_ITERATIONS,
+            ),
             Self::Argon2id {
                 iterations,
                 memory_mb,
                 parallelism,
             } => {
+                check_range(
+                    "Argon2id iterations",
+                    iterations,
+                    ARGON2_MIN_ITERATIONS,
+                    ARGON2_MAX_ITERATIONS,
+                )?;
+                check_range(
+                    "Argon2id memory_mb",
+                    memory_mb,
+                    ARGON2_MIN_MEMORY_MB,
+                    ARGON2_MAX_MEMORY_MB,
+                )?;
+                check_range(
+                    "Argon2id parallelism",
+                    parallelism,
+                    ARGON2_MIN_PARALLELISM,
+                    ARGON2_MAX_PARALLELISM,
+                )?;
                 let _ = argon2_params(iterations, memory_mb, parallelism)?;
                 Ok(())
             }
@@ -86,22 +102,30 @@ impl KdfConfig {
     }
 }
 
+pub const PBKDF2_MIN_ITERATIONS: u32 = 5_000;
+pub const PBKDF2_MAX_ITERATIONS: u32 = 2_000_000;
+pub const ARGON2_MIN_ITERATIONS: u32 = 2;
+pub const ARGON2_MAX_ITERATIONS: u32 = 10;
+pub const ARGON2_MIN_MEMORY_MB: u32 = 16;
+pub const ARGON2_MAX_MEMORY_MB: u32 = 1024;
+pub const ARGON2_MIN_PARALLELISM: u32 = 1;
+pub const ARGON2_MAX_PARALLELISM: u32 = 16;
+
+fn check_range(name: &str, value: u32, min: u32, max: u32) -> Result<(), CoreError> {
+    if value < min {
+        return Err(CoreError::InvalidInput(format!(
+            "KDF downgrade refused: {name} {value} is below the minimum {min}"
+        )));
+    }
+    if value > max {
+        return Err(CoreError::InvalidInput(format!(
+            "KDF parameters refused: {name} {value} exceeds the maximum {max}"
+        )));
+    }
+    Ok(())
+}
+
 fn argon2_params(iterations: u32, memory_mb: u32, parallelism: u32) -> Result<Params, CoreError> {
-    if iterations == 0 {
-        return Err(CoreError::InvalidInput(
-            "Argon2id iterations must be at least 1".to_owned(),
-        ));
-    }
-    if memory_mb == 0 {
-        return Err(CoreError::InvalidInput(
-            "Argon2id memory_mb must be at least 1".to_owned(),
-        ));
-    }
-    if parallelism == 0 {
-        return Err(CoreError::InvalidInput(
-            "Argon2id parallelism must be at least 1".to_owned(),
-        ));
-    }
     let m_cost = memory_mb
         .checked_mul(1024)
         .ok_or_else(|| CoreError::InvalidInput("Argon2id memory_mb overflows KiB".to_owned()))?;
@@ -202,24 +226,24 @@ mod tests {
     fn pbkdf2_master_key_login_hash_and_hkdf_stretch_golden_vector() {
         let password = SecretString::new("correct horse battery staple");
         let email = "  Alice.Example@Bitwarden.COM \n";
-        let config = KdfConfig::Pbkdf2 { iterations: 1000 };
+        let config = KdfConfig::Pbkdf2 { iterations: 5000 };
 
         let master_key = derive_master_key(&password, email, config).unwrap();
         let expected_mk =
-            decode_hex_32("db9e46a2566a8dde1da15efa4d04c794e612f0c3058ec636dff824835624a436");
+            decode_hex_32("639d8ac49bbf394c724bf0b87732ae015f631d45d14f0ad5d4cb0baecf484e37");
         assert_eq!(master_key, MasterKey::from_bytes(expected_mk));
 
         let login_hash = derive_master_password_hash(&master_key, &password);
         assert_eq!(
             login_hash,
-            SecretString::new("ZqulHWNQKRHlebn6I4uxyE5789745+hYNwO8xqaWg14=")
+            SecretString::new("fQv7aTY1M8PdzmmzAnCfcsxc3xUXI5Ea0nlHraNhoWY=")
         );
 
         let stretched = stretch_master_key(&master_key).unwrap();
         let expected_enc =
-            decode_hex_32("ce7cef59ff868764c5a253ebd8be2d988241eb566bd45e11c423d53fdc78b032");
+            decode_hex_32("4b0e303459b73be2172ef3dde28a9d21d69ad6fbd4405f5e25d765f0ebf0b5f3");
         let expected_mac =
-            decode_hex_32("bdbce9c66ce4fe44a4d31d24fc610f83c62e44955482da7fae7f0770d11d58c3");
+            decode_hex_32("5d98e5bbf6466519876b9f2c227c8046f80d1227a0b9a2189d6afd4c97faf25c");
         assert_eq!(
             stretched,
             SymmetricKey::from_enc_mac(&expected_enc, &expected_mac)
@@ -292,38 +316,61 @@ mod tests {
         assert_eq!(master_key, MasterKey::from_bytes(expected_mk));
     }
 
+    fn argon(iterations: u32, memory_mb: u32, parallelism: u32) -> KdfConfig {
+        KdfConfig::Argon2id {
+            iterations,
+            memory_mb,
+            parallelism,
+        }
+    }
+
     #[test]
-    fn kdf_rejects_invalid_and_zero_parameters() {
+    fn pbkdf2_bounds_are_enforced() {
+        assert!(KdfConfig::from_prelogin(0, 4999, None, None).is_err());
+        assert!(KdfConfig::from_prelogin(0, 5000, None, None).is_ok());
+        assert!(KdfConfig::from_prelogin(0, 2_000_000, None, None).is_ok());
+        assert!(KdfConfig::from_prelogin(0, 2_000_001, None, None).is_err());
+        assert!(KdfConfig::from_prelogin(0, 1, None, None).is_err());
+        assert!(KdfConfig::from_prelogin(0, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn argon2id_floors_and_ceilings_are_enforced() {
+        let ok = |i, m, p| argon(i, m, p).validate().is_ok();
+        assert!(ok(2, 16, 1));
+        assert!(ok(10, 1024, 16));
+        assert!(!ok(1, 16, 1));
+        assert!(!ok(11, 16, 1));
+        assert!(!ok(2, 15, 1));
+        assert!(!ok(2, 1025, 1));
+        assert!(!ok(2, 16, 0));
+        assert!(!ok(2, 16, 17));
+        assert!(KdfConfig::from_prelogin(1, 1, Some(16), Some(1)).is_err());
+        assert!(KdfConfig::from_prelogin(1, 2, Some(16), Some(1)).is_ok());
+    }
+
+    #[test]
+    fn derive_master_key_refuses_weak_parameters() {
+        let pw = SecretString::new("pw");
+        let err = derive_master_key(&pw, "u@example.com", KdfConfig::Pbkdf2 { iterations: 1 })
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("PBKDF2 iterations"));
+        assert!(message.contains("downgrade refused"));
+    }
+
+    #[test]
+    fn kdf_rejects_invalid_and_missing_parameters() {
         let pw = SecretString::new("pw");
         let email = "user@example.com";
 
         let invalid_configs = [
             KdfConfig::Pbkdf2 { iterations: 0 },
-            KdfConfig::Argon2id {
-                iterations: 0,
-                memory_mb: 16,
-                parallelism: 1,
-            },
-            KdfConfig::Argon2id {
-                iterations: 1,
-                memory_mb: 0,
-                parallelism: 1,
-            },
-            KdfConfig::Argon2id {
-                iterations: 1,
-                memory_mb: 16,
-                parallelism: 0,
-            },
-            KdfConfig::Argon2id {
-                iterations: 1,
-                memory_mb: u32::MAX,
-                parallelism: 1,
-            },
-            KdfConfig::Argon2id {
-                iterations: 1,
-                memory_mb: 1,
-                parallelism: 200,
-            },
+            argon(0, 16, 1),
+            argon(2, 0, 1),
+            argon(2, 16, 0),
+            argon(2, u32::MAX, 1),
+            argon(2, 16, 200),
         ];
 
         for config in invalid_configs {
@@ -334,7 +381,7 @@ mod tests {
         }
 
         assert!(matches!(
-            KdfConfig::from_prelogin(2, 1000, None, None),
+            KdfConfig::from_prelogin(2, 5000, None, None),
             Err(CoreError::InvalidInput(_))
         ));
         assert!(matches!(

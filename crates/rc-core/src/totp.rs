@@ -40,11 +40,21 @@ impl fmt::Debug for TotpConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TotpCode {
-    pub code: String,
+    pub code: SecretString,
     pub period_seconds: u64,
     pub remaining_seconds: u64,
+}
+
+impl fmt::Debug for TotpCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpCode")
+            .field("code", &self.code)
+            .field("period_seconds", &self.period_seconds)
+            .field("remaining_seconds", &self.remaining_seconds)
+            .finish()
+    }
 }
 
 fn decode_base32(input: &str) -> Result<Zeroizing<Vec<u8>>, CoreError> {
@@ -300,7 +310,7 @@ impl TotpConfig {
             .map_err(|_| CoreError::InvalidInput("TOTP digits overflow".to_owned()))?;
 
         Ok(TotpCode {
-            code: format!("{otp:0width$}"),
+            code: SecretString::from(format!("{otp:0width$}")),
             period_seconds: self.period_seconds,
             remaining_seconds,
         })
@@ -348,7 +358,7 @@ mod tests {
         ];
         for (ts, expected, remaining) in vectors {
             let otp = cfg.generate_at(ts).unwrap();
-            assert_eq!(otp.code, expected);
+            assert_eq!(otp.code.expose_secret(), expected);
             assert_eq!(otp.period_seconds, 30);
             assert_eq!(otp.remaining_seconds, remaining);
         }
@@ -356,7 +366,10 @@ mod tests {
         let uri = SecretString::new(format!(
             "otpauth://totp/Example:alice@google.com?secret={SECRET_20_BASE32}&algorithm=SHA1&digits=8&period=30"
         ));
-        assert_eq!(generate_totp(&uri, 59).unwrap().code, "94287082");
+        assert_eq!(
+            generate_totp(&uri, 59).unwrap().code.expose_secret(),
+            "94287082"
+        );
     }
 
     #[test]
@@ -373,7 +386,10 @@ mod tests {
             (20_000_000_000, "77737706"),
         ];
         for (ts, expected) in vectors {
-            assert_eq!(generate_totp(&uri, ts).unwrap().code, expected);
+            assert_eq!(
+                generate_totp(&uri, ts).unwrap().code.expose_secret(),
+                expected
+            );
         }
     }
 
@@ -391,7 +407,10 @@ mod tests {
             (20_000_000_000, "47863826"),
         ];
         for (ts, expected) in vectors {
-            assert_eq!(generate_totp(&uri, ts).unwrap().code, expected);
+            assert_eq!(
+                generate_totp(&uri, ts).unwrap().code.expose_secret(),
+                expected
+            );
         }
     }
 
@@ -404,7 +423,7 @@ mod tests {
         assert_eq!(parsed.period_seconds, 30);
 
         let otp = generate_totp(&bare, 59).unwrap();
-        assert_eq!(otp.code, "287082");
+        assert_eq!(otp.code.expose_secret(), "287082");
         assert_eq!(otp.remaining_seconds, 1);
     }
 
@@ -426,7 +445,12 @@ mod tests {
         let otp = cfg.generate_at(65).unwrap();
         assert_eq!(otp.period_seconds, 60);
         assert_eq!(otp.remaining_seconds, 55);
-        assert_eq!(otp.code.len(), 6);
+        assert_eq!(otp.code.expose_secret().len(), 6);
+
+        let code = otp.code.expose_secret().to_owned();
+        let otp_debug = format!("{otp:?}");
+        assert!(!otp_debug.contains(&code));
+        assert!(otp_debug.contains("[REDACTED]"));
     }
 
     #[test]

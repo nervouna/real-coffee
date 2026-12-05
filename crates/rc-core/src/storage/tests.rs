@@ -239,7 +239,7 @@ fn sqlite_clear_all_removes_all_cached_records() {
     let account = AccountRecord {
         user_id: Some("user-1".to_owned()),
         email: "alice@example.com".to_owned(),
-        kdf: KdfConfig::Pbkdf2 { iterations: 1000 },
+        kdf: KdfConfig::Pbkdf2 { iterations: 5000 },
         encrypted_user_key: "2.wrapped|user|key".to_owned(),
         encrypted_private_key: None,
         user_key_verifier: Some("2.verifier|ct|mac".to_owned()),

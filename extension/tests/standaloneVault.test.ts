@@ -17,7 +17,7 @@ test("StandaloneVault full lifecycle: prelogin, login, 2FA, sync, decrypt, match
 
   const email = "Alice@Example.com";
   const masterPassword = "Correct-Horse-Battery-Staple!42";
-  const kdf = { type: "pbkdf2" as const, iterations: 1000 };
+  const kdf = { type: "pbkdf2" as const, iterations: 5000 };
 
   const proof = await wasm.deriveLoginProof({ email, masterPassword, kdf });
   const rawUserKeyBytes = new Uint8Array(64);
@@ -113,7 +113,7 @@ test("StandaloneVault full lifecycle: prelogin, login, 2FA, sync, decrypt, match
 
     if (url === "https://vault.example.test/identity/accounts/prelogin" && method === "POST") {
       return new Response(
-        JSON.stringify({ kdf: 0, kdfIterations: 1000, kdfMemory: null, kdfParallelism: null }),
+        JSON.stringify({ kdf: 0, kdfIterations: 5000, kdfMemory: null, kdfParallelism: null }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
     }
@@ -182,7 +182,7 @@ test("StandaloneVault full lifecycle: prelogin, login, 2FA, sync, decrypt, match
             id: "user-1",
             email: "alice@example.com",
             kdf: 0,
-            kdfIterations: 1000,
+            kdfIterations: 5000,
             key: protectedKey,
           },
           folders: [
@@ -593,7 +593,7 @@ test("StandaloneVault creates, attaches, lists, and asserts passkeys with server
 
   const email = "passkey@example.com";
   const masterPassword = "Passkey-Master-Password!26";
-  const kdf = { type: "pbkdf2" as const, iterations: 1000 };
+  const kdf = { type: "pbkdf2" as const, iterations: 5000 };
   const proof = await wasm.deriveLoginProof({ email, masterPassword, kdf });
   const rawUserKeyBytes = new Uint8Array(64).fill(9);
   const userKeyB64 = Buffer.from(rawUserKeyBytes).toString("base64");
@@ -638,7 +638,7 @@ test("StandaloneVault creates, attaches, lists, and asserts passkeys with server
     const bodyText = typeof init?.body === "string" ? init.body : "";
 
     if (url === "https://vault.pk.test/identity/accounts/prelogin") {
-      return new Response(JSON.stringify({ kdf: 0, kdfIterations: 1000 }), { status: 200 });
+      return new Response(JSON.stringify({ kdf: 0, kdfIterations: 5000 }), { status: 200 });
     }
     if (url === "https://vault.pk.test/identity/connect/token") {
       return new Response(
@@ -661,7 +661,7 @@ test("StandaloneVault creates, attaches, lists, and asserts passkeys with server
             id: "user-pk",
             email,
             kdf: 0,
-            kdfIterations: 1000,
+            kdfIterations: 5000,
             key: protectedKey,
           },
           folders: [],
@@ -765,7 +765,7 @@ test("StandaloneVault creates, attaches, lists, and asserts passkeys with server
     (err: unknown) => err instanceof VaultError && err.code === "conflict",
   );
 
-  const listed = await vault.listPasskeysForRp({ rpId: "app.example.com" });
+  const listed = await vault.listPasskeysForRp({ rpId: "example.com" });
   assert.equal(listed.length, 1);
   assert.equal(listed[0]?.credentialId, created.rawId);
   assert.equal("keyValue" in (listed[0] as unknown as Record<string, unknown>), false);

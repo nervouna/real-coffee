@@ -492,7 +492,7 @@ test("MAIN-world create + WASM VaultRouter fulfills passkey registration onto ex
     const proof = await wasm.deriveLoginProof({
       email,
       masterPassword,
-      kdf: { type: "pbkdf2", iterations: 1000 },
+      kdf: { type: "pbkdf2", iterations: 5000 },
     });
     const userKeyB64 = Buffer.from(new Uint8Array(64).fill(5)).toString("base64");
     const protectedKey = (
@@ -532,7 +532,7 @@ test("MAIN-world create + WASM VaultRouter fulfills passkey registration onto ex
       const method = init?.method ?? "GET";
       const bodyText = typeof init?.body === "string" ? init.body : "";
       if (url === "https://vault.webauthn.test/identity/accounts/prelogin") {
-        return new Response(JSON.stringify({ kdf: 0, kdfIterations: 1000 }), { status: 200 });
+        return new Response(JSON.stringify({ kdf: 0, kdfIterations: 5000 }), { status: 200 });
       }
       if (url === "https://vault.webauthn.test/identity/connect/token") {
         return new Response(
@@ -555,7 +555,7 @@ test("MAIN-world create + WASM VaultRouter fulfills passkey registration onto ex
               id: "u-wa",
               email,
               kdf: 0,
-              kdfIterations: 1000,
+              kdfIterations: 5000,
               key: protectedKey,
             },
             folders: [],

@@ -591,7 +591,7 @@ fn run_totp(
         item_id: item.id,
         item_name: item.name,
         code: if reveal {
-            otp.code
+            otp.code.expose_secret().to_owned()
         } else {
             REDACTED.to_owned()
         },

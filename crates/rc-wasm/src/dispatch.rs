@@ -807,27 +807,24 @@ fn handle_analyze_vault(params: Value) -> Result<AnalyzeVaultResult, CoreError> 
 
 fn parse_wasm_client_data(
     client_data_json: Option<String>,
-    client_data_hash: Option<String>,
+    client_data_hash: Option<&str>,
     challenge: Option<String>,
     origin: Option<String>,
     cross_origin: bool,
 ) -> Result<ClientDataInput, CoreError> {
+    if client_data_hash.is_some() {
+        return Err(CoreError::InvalidInput(
+            "clientDataHash is not accepted; supply challenge and origin or clientDataJson"
+                .to_owned(),
+        ));
+    }
     if let Some(json_b64) = client_data_json {
         return Ok(ClientDataInput::PrecomputedJson(decode_base64url(
             &json_b64,
         )?));
     }
-    if let Some(hash_b64) = client_data_hash {
-        let bytes = decode_base64url(&hash_b64)?;
-        let hash: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| CoreError::InvalidInput("clientDataHash must be 32 bytes".to_owned()))?;
-        return Ok(ClientDataInput::PrecomputedHash(hash));
-    }
     let challenge_b64 = challenge.ok_or_else(|| {
-        CoreError::InvalidInput(
-            "challenge, clientDataJson, or clientDataHash is required".to_owned(),
-        )
+        CoreError::InvalidInput("challenge or clientDataJson is required".to_owned())
     })?;
     Ok(ClientDataInput::BuildFromChallenge {
         challenge: decode_base64url(&challenge_b64)?,
@@ -866,8 +863,14 @@ fn handle_create_passkey(params: Value) -> Result<CreatePasskeyWasmResult, CoreE
         .map(|s| parse_credential_id(s))
         .collect::<Result<Vec<Vec<u8>>, CoreError>>()?;
     let excluded_items = std::mem::take(&mut req.items);
-    if !exclude_ids.is_empty() && !excluded_items.is_empty() {
-        let core_items: Vec<VaultItem> = excluded_items.into_iter().map(VaultItem::from).collect();
+    if !exclude_ids.is_empty() {
+        let mut core_items: Vec<VaultItem> =
+            excluded_items.into_iter().map(VaultItem::from).collect();
+        if let Some(target) = req.target_item.clone() {
+            let core_target = VaultItem::from(target);
+            core_items.retain(|item| item.id != core_target.id);
+            core_items.push(core_target);
+        }
         if !find_matching_passkeys(&core_items, &norm_rp_id, &exclude_ids)?.is_empty() {
             return Err(CoreError::Conflict(
                 "passkey already exists for excluded credential".to_owned(),
@@ -878,7 +881,7 @@ fn handle_create_passkey(params: Value) -> Result<CreatePasskeyWasmResult, CoreE
     let user_handle = SecretBytes::from(decode_base64url(&req.user_handle)?);
     let client_data = parse_wasm_client_data(
         req.client_data_json.clone(),
-        req.client_data_hash.clone(),
+        req.client_data_hash.as_deref(),
         req.challenge.clone(),
         req.origin.clone(),
         req.cross_origin,
@@ -974,7 +977,7 @@ fn handle_assert_passkey(params: Value) -> Result<AssertPasskeyWasmResult, CoreE
     let req: AssertPasskeyParams = parse_params(params, "assertPasskey")?;
     let client_data = parse_wasm_client_data(
         req.client_data_json,
-        req.client_data_hash,
+        req.client_data_hash.as_deref(),
         req.challenge,
         req.origin,
         req.cross_origin,

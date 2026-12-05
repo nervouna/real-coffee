@@ -21,7 +21,7 @@ fn sample_create_request(
         user_display_name: Some("Alice Example".to_owned()),
         client_data: ClientDataInput::BuildFromChallenge {
             challenge: b"create-challenge-32-bytes-long!!".to_vec(),
-            origin: origin.map(str::to_owned),
+            origin: Some(origin.map_or_else(|| format!("https://{rp_id}"), str::to_owned)),
             cross_origin: false,
         },
         pub_key_cred_params: algs,
@@ -401,10 +401,23 @@ fn find_matching_passkeys_filters_by_rp_allow_list_discoverable_and_deleted() {
     ];
 
     let matches_sub = find_matching_passkeys(&items, "app.example.com", &[]).unwrap();
-    assert_eq!(matches_sub.len(), 2);
+    assert_eq!(matches_sub.len(), 1);
     assert_eq!(matches_sub[0].item.id, "1");
-    assert_eq!(matches_sub[1].item.id, "2");
-    assert_eq!(matches_sub[1].credential_id_raw, c_parent.credential_id_raw);
+
+    let matches_parent = find_matching_passkeys(&items, "example.com", &[]).unwrap();
+    assert_eq!(matches_parent.len(), 1);
+    assert_eq!(matches_parent[0].item.id, "2");
+    assert_eq!(
+        matches_parent[0].credential_id_raw,
+        c_parent.credential_id_raw
+    );
+
+    assert_eq!(
+        find_matching_passkeys(&items, "sub.app.example.com", &[])
+            .unwrap()
+            .len(),
+        0
+    );
 
     let matches_allowed = find_matching_passkeys(
         &items,
@@ -545,4 +558,68 @@ fn passkey_edge_cases_cover_b64_prefix_presupplied_client_data_and_overflow() {
 
     let unsupported = create_passkey(&sample_create_request("example.com", None, vec![-257]));
     assert!(matches!(unsupported, Err(CoreError::InvalidInput(_))));
+}
+
+#[test]
+fn webauthn_origin_is_required_for_client_data() {
+    for origin in [None, Some(""), Some("   ")] {
+        let mut req = sample_create_request("example.com", Some("https://example.com"), vec![-7]);
+        req.client_data = ClientDataInput::BuildFromChallenge {
+            challenge: b"create-challenge-32-bytes-long!!".to_vec(),
+            origin: origin.map(str::to_owned),
+            cross_origin: false,
+        };
+        assert!(matches!(
+            create_passkey(&req),
+            Err(CoreError::InvalidInput(_))
+        ));
+    }
+
+    let created = create_passkey(&sample_create_request(
+        "example.com",
+        Some("https://example.com"),
+        vec![-7],
+    ))
+    .unwrap();
+    for json in [
+        br#"{"type":"webauthn.get","challenge":"Y2hhbGxlbmdl"}"#.to_vec(),
+        br#"{"type":"webauthn.get","challenge":"Y2hhbGxlbmdl","origin":""}"#.to_vec(),
+        br#"{"type":"webauthn.get","challenge":"Y2hhbGxlbmdl","origin":5}"#.to_vec(),
+    ] {
+        let result = assert_passkey(
+            &created.credential,
+            &AssertPasskeyRequest {
+                rp_id: "example.com".to_owned(),
+                client_data: ClientDataInput::PrecomputedJson(json),
+                user_verified: true,
+            },
+        );
+        assert!(matches!(result, Err(CoreError::InvalidInput(_))));
+    }
+
+    let hashed = assert_passkey(
+        &created.credential,
+        &AssertPasskeyRequest {
+            rp_id: "example.com".to_owned(),
+            client_data: ClientDataInput::PrecomputedHash([9_u8; 32]),
+            user_verified: true,
+        },
+    );
+    assert!(hashed.is_ok());
+}
+
+#[test]
+fn es256_is_preferred_when_acceptable() {
+    let alg_es_then_ed = create_passkey(&sample_create_request("example.com", None, vec![-7, -8]));
+    assert_eq!(alg_es_then_ed.unwrap().algorithm, PasskeyAlgorithm::Es256);
+    let alg_ed_then_es = create_passkey(&sample_create_request("example.com", None, vec![-8, -7]));
+    assert_eq!(alg_ed_then_es.unwrap().algorithm, PasskeyAlgorithm::Es256);
+    let alg_ed_only = create_passkey(&sample_create_request("example.com", None, vec![-8]));
+    assert_eq!(alg_ed_only.unwrap().algorithm, PasskeyAlgorithm::EdDsa);
+    let alg_unknown_then_ed =
+        create_passkey(&sample_create_request("example.com", None, vec![-257, -8]));
+    assert_eq!(
+        alg_unknown_then_ed.unwrap().algorithm,
+        PasskeyAlgorithm::EdDsa
+    );
 }

@@ -108,12 +108,12 @@ assert.ok(versionResp.result.version.length > 0);
 const pbkdf2Resp = invoke("deriveLoginProof", {
   email: "  Alice.Example@Bitwarden.COM \n",
   masterPassword: "correct horse battery staple",
-  kdf: { type: "pbkdf2", iterations: 1000 },
+  kdf: { type: "pbkdf2", iterations: 5000 },
 });
 assert.equal(pbkdf2Resp.ok, true);
 assert.equal(
   pbkdf2Resp.result.masterPasswordHash,
-  "ZqulHWNQKRHlebn6I4uxyE5789745+hYNwO8xqaWg14=",
+  "fQv7aTY1M8PdzmmzAnCfcsxc3xUXI5Ea0nlHraNhoWY=",
 );
 assert.equal(
   Buffer.from(pbkdf2Resp.result.stretchedKey, "base64").length,
@@ -132,7 +132,7 @@ assert.equal(
 );
 
 const protectedKey =
-  "2.AAECAwQFBgcICQoLDA0ODw==|MmwByc6jwaa1PsI5Tyu7hdD1I2uHvAL/ia+XPKWG73ecH4pftYNprN7Twmmr1/YEg8oJZJ1WH7EY5GbnjfNEaC6LYUIdtpEdA+5U9bUe76w=|3ijlPB0xtF4+kw3FPTGfTYzIDNeM1QdNUEqPhw0k/I0=";
+  "2.AAECAwQFBgcICQoLDA0ODw==|YxOr+InRSmfJ9RR0BhDuQytZ7SLPDxv5a2uX5vzEhppUiDvmB1QDCAmg9yYIYZNwK1nM4dX5AqRZ6ZR07bynyNo7Sc5wC/Tiq2KvoxiKfjk=|3VPsIqLPmlM27TZeiAvKCDsVSB3OqPUCf7TVI08gP8k=";
 
 const unlockResp = invoke("unlockWithKeys", {
   stretchedKey: pbkdf2Resp.result.stretchedKey,
@@ -199,7 +199,7 @@ const syncResp = invoke("decryptSyncPayload", {
       id: "user-1",
       email: "alice.example@bitwarden.com",
       kdf: 0,
-      kdfIterations: 1000,
+      kdfIterations: 5000,
     },
     folders: [],
     collections: [],
@@ -349,7 +349,7 @@ for (const alg of [-7, -8]) {
 
   const listPkResp = invoke("listPasskeysForRp", {
     items: pkItems,
-    rpId: "app.example.com",
+    rpId: "example.com",
   });
   assert.equal(listPkResp.ok, true);
   assert.equal(listPkResp.result.passkeys.length, 1);

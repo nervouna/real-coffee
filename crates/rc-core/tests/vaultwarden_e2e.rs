@@ -271,7 +271,7 @@ async fn enable_totp_2fa(
         .bearer_auth(access_token.expose_secret())
         .json(&json!({
             "key": secret.expose_secret(),
-            "token": enable_code.code,
+            "token": enable_code.code.expose_secret(),
             "masterPasswordHash": password_hash.expose_secret(),
             "userVerificationToken": get_body.user_verification_token
         }))
@@ -412,7 +412,7 @@ fn verify_login_item_fields(login_item: &VaultItem) -> TestResult {
 
     let totp_secret = login.totp.as_ref().ok_or("login item missing totp")?;
     let otp = generate_totp(totp_secret, 1_700_000_000)?;
-    assert_eq!(otp.code.len(), 6);
+    assert_eq!(otp.code.expose_secret().len(), 6);
     assert_eq!(otp.period_seconds, 30);
 
     assert_eq!(login.fido2_credentials.len(), 1);
@@ -513,7 +513,7 @@ async fn verify_remember_and_refresh(
                 &user.device.device_identifier,
                 &user.device.device_name,
             )
-            .with_totp(SecretString::from(code_next.code), true),
+            .with_totp(code_next.code, true),
         )
         .await?
     else {
@@ -592,7 +592,7 @@ async fn verify_2fa_remember_and_refresh_flow(
             user.email,
             user.password,
             user.device,
-            Some(TwoFactorAuth::totp(SecretString::from(code_now.code), true)),
+            Some(TwoFactorAuth::totp(code_now.code, true)),
         )
         .await?;
     assert_eq!(unlocked, SignInOutcome::Unlocked);

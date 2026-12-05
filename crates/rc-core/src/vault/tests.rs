@@ -211,7 +211,7 @@ fn sample_server_sync_json(email: &str, wrapped_user_key: &str, user_key: &UserK
             "emailVerified": true,
             "premium": true,
             "kdf": 0,
-            "kdfIterations": 1000,
+            "kdfIterations": 5000,
             "key": wrapped_user_key,
             "futureProfileProp": 123
         },
@@ -245,7 +245,7 @@ async fn sign_in_with_mock(
         .and(path("/identity/accounts/prelogin"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "kdf": 0,
-            "kdfIterations": 1000
+            "kdfIterations": 5000
         })))
         .expect(1)
         .mount(server)
@@ -270,7 +270,7 @@ async fn sign_in_with_mock(
                 "refresh_token": "token-refresh-1",
                 "Key": wrapped_key_resp,
                 "Kdf": 0,
-                "KdfIterations": 1000
+                "KdfIterations": 5000
             }))
         })
         .expect(1)
@@ -385,7 +385,7 @@ async fn sign_in_with_2fa_flow(
         .and(path("/identity/accounts/prelogin"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "kdf": 0,
-            "kdfIterations": 1000
+            "kdfIterations": 5000
         })))
         .expect(1)
         .mount(server)
@@ -414,7 +414,7 @@ async fn sign_in_with_2fa_flow(
         .and(path("/identity/accounts/prelogin"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "kdf": 0,
-            "kdfIterations": 1000
+            "kdfIterations": 5000
         })))
         .expect(1)
         .mount(server)
@@ -466,7 +466,7 @@ async fn sign_in_2fa_sync_offline_restart_and_no_plaintext_on_disk() {
     let server = MockServer::start().await;
     let email = "alice@example.com";
     let password = "correct horse battery staple";
-    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let (pw_hash, wrapped_user_key, user_key) = setup_user_crypto(email, password, kdf);
 
     let storage = VaultStorage::open(temp.db_path()).unwrap();
@@ -527,7 +527,7 @@ async fn lock_zeroizes_and_biometric_rejects_wrong_or_tampered_keys() {
     let server = MockServer::start().await;
     let email = "bob@example.com";
     let password = "strong-password-123";
-    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let (pw_hash, wrapped_user_key, _user_key) = setup_user_crypto(email, password, kdf);
 
     let storage = VaultStorage::open_in_memory().unwrap();
@@ -597,7 +597,7 @@ async fn unlock_with_user_key_rejects_tampered_sqlite_verifier() {
     let server = MockServer::start().await;
     let email = "tamper@example.com";
     let password = "tamper-test-password";
-    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let (pw_hash, wrapped_user_key, _) = setup_user_crypto(email, password, kdf);
 
     let storage_handle = storage;
@@ -638,7 +638,7 @@ async fn setup_synced_engine(
     email: &str,
     password: &str,
 ) -> (VaultEngine, UserKey) {
-    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let (pw_hash, wrapped_user_key, user_key) = setup_user_crypto(email, password, kdf);
     let storage = VaultStorage::open_in_memory().unwrap();
     let engine = VaultEngine::new(storage, test_client(server)).unwrap();
@@ -975,7 +975,7 @@ async fn sign_in_falls_back_to_sync_profile_key_and_supports_sync_while_locked()
     let server = MockServer::start().await;
     let email = "fallback@example.com";
     let password = "fallback-password-123";
-    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let (_pw_hash, wrapped_user_key, user_key) = setup_user_crypto(email, password, kdf);
 
     let storage = VaultStorage::open_in_memory().unwrap();
@@ -985,7 +985,7 @@ async fn sign_in_falls_back_to_sync_profile_key_and_supports_sync_while_locked()
         .and(path("/identity/accounts/prelogin"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "kdf": 0,
-            "kdfIterations": 1000
+            "kdfIterations": 5000
         })))
         .expect(1)
         .mount(&server)
@@ -1272,12 +1272,30 @@ async fn mount_passkey_create_and_update_mocks(server: &MockServer) {
         .await;
 }
 
+fn example_passkey_request(challenge: &[u8], origin: &str) -> crate::passkey::CreatePasskeyRequest {
+    crate::passkey::CreatePasskeyRequest {
+        rp_id: "example.com".to_owned(),
+        rp_name: Some("Example".to_owned()),
+        user_handle: crate::secret::SecretBytes::new(b"uid-42".to_vec()),
+        user_name: "pk@example.com".to_owned(),
+        user_display_name: Some("PK User".to_owned()),
+        client_data: crate::passkey::ClientDataInput::BuildFromChallenge {
+            challenge: challenge.to_vec(),
+            origin: Some(origin.to_owned()),
+            cross_origin: false,
+        },
+        pub_key_cred_params: vec![-7],
+        discoverable: true,
+        user_verified: true,
+        creation_date: None,
+    }
+}
+
 #[tokio::test]
 async fn vault_engine_passkey_create_list_and_counter_persistence() {
     use crate::passkey::cose::verify_cose_signature;
     use crate::passkey::{
-        AssertPasskeyRequest, ClientDataInput, CreatePasskeyRequest, VaultAssertPasskeySpec,
-        VaultCreatePasskeySpec,
+        AssertPasskeyRequest, ClientDataInput, VaultAssertPasskeySpec, VaultCreatePasskeySpec,
     };
     use sha2::{Digest, Sha256};
 
@@ -1287,22 +1305,7 @@ async fn vault_engine_passkey_create_list_and_counter_persistence() {
 
     let created = engine
         .create_passkey(&VaultCreatePasskeySpec {
-            request: CreatePasskeyRequest {
-                rp_id: "example.com".to_owned(),
-                rp_name: Some("Example".to_owned()),
-                user_handle: SecretBytes::new(b"uid-42".to_vec()),
-                user_name: "pk@example.com".to_owned(),
-                user_display_name: Some("PK User".to_owned()),
-                client_data: ClientDataInput::BuildFromChallenge {
-                    challenge: b"reg-challenge-1".to_vec(),
-                    origin: Some("https://login.example.com".to_owned()),
-                    cross_origin: false,
-                },
-                pub_key_cred_params: vec![-7],
-                discoverable: true,
-                user_verified: true,
-                creation_date: None,
-            },
+            request: example_passkey_request(b"reg-challenge-1", "https://login.example.com"),
             target_item_id: None,
             item_name: Some("Example Passkey".to_owned()),
             exclude_credential_ids: Vec::new(),
@@ -1314,7 +1317,24 @@ async fn vault_engine_passkey_create_list_and_counter_persistence() {
     assert_eq!(created.item.name, "Example Passkey");
     assert!(created.response.credential.creation_date.is_some());
 
-    let listed = engine.list_passkeys_for_rp("app.example.com", &[]).unwrap();
+    let excluded = engine
+        .create_passkey(&VaultCreatePasskeySpec {
+            request: example_passkey_request(b"reg-challenge-2", "https://example.com"),
+            target_item_id: Some("cipher-passkey-1".to_owned()),
+            item_name: None,
+            exclude_credential_ids: vec![created.response.credential_id_raw.clone()],
+        })
+        .await;
+    assert!(matches!(excluded, Err(CoreError::Conflict(_))));
+
+    let listed = engine.list_passkeys_for_rp("example.com", &[]).unwrap();
+    assert_eq!(
+        engine
+            .list_passkeys_for_rp("app.example.com", &[])
+            .unwrap()
+            .len(),
+        0
+    );
     assert!(listed.iter().any(|entry| {
         entry.item_id == "cipher-passkey-1"
             && entry.credential_id_raw == created.response.credential_id_raw

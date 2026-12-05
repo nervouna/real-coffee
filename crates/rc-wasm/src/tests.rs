@@ -119,13 +119,13 @@ fn derive_login_proof_supports_pbkdf2_and_argon2id_and_matches_golden_vectors() 
         &json!({
             "email": "  Alice.Example@Bitwarden.COM \n",
             "masterPassword": "correct horse battery staple",
-            "kdf": { "type": "pbkdf2", "iterations": 1000 }
+            "kdf": { "type": "pbkdf2", "iterations": 5000 }
         }),
     );
     assert_eq!(pbkdf2["ok"], json!(true));
     assert_eq!(
         pbkdf2["result"]["masterPasswordHash"],
-        json!("ZqulHWNQKRHlebn6I4uxyE5789745+hYNwO8xqaWg14=")
+        json!("fQv7aTY1M8PdzmmzAnCfcsxc3xUXI5Ea0nlHraNhoWY=")
     );
     let stretched = STANDARD
         .decode(pbkdf2["result"]["stretchedKey"].as_str().unwrap())
@@ -150,7 +150,7 @@ fn derive_login_proof_supports_pbkdf2_and_argon2id_and_matches_golden_vectors() 
 #[test]
 fn unlock_with_keys_decrypts_user_key_and_validates_verifier() {
     let pw = SecretString::new("unlock-test-password");
-    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let mk = derive_master_key(&pw, "alice@example.com", kdf).unwrap();
     let stretched = stretch_master_key(&mk).unwrap();
     let user_key = UserKey::generate().unwrap();
@@ -538,6 +538,16 @@ fn passkey_create_list_assert_and_counter_persistence_work() {
         }),
     );
     assert_eq!(listed["ok"], json!(true));
+    assert_eq!(listed["result"]["passkeys"].as_array().unwrap().len(), 0);
+
+    let listed = invoke(
+        "listPasskeysForRp",
+        &json!({
+            "items": items,
+            "rpId": "example.com"
+        }),
+    );
+    assert_eq!(listed["ok"], json!(true));
     assert_eq!(listed["result"]["passkeys"].as_array().unwrap().len(), 1);
     let raw_id = listed["result"]["passkeys"][0]["rawId"]
         .as_str()
@@ -622,4 +632,151 @@ fn errors_never_leak_secrets_or_keys() {
         assert!(!resp_raw.contains(canary_cred));
         assert!(!resp_raw.contains(canary_passkey_key));
     }
+}
+
+#[test]
+fn derive_login_proof_refuses_weak_kdf_parameters() {
+    for kdf in [
+        json!({ "type": "pbkdf2", "iterations": 4999 }),
+        json!({ "type": "argon2id", "iterations": 1, "memoryMb": 16, "parallelism": 1 }),
+        json!({ "type": "argon2id", "iterations": 2, "memoryMb": 8, "parallelism": 1 }),
+        json!({ "kdf": 0, "kdfIterations": 1 }),
+    ] {
+        let resp = invoke(
+            "deriveLoginProof",
+            &json!({ "email": "a@b.com", "masterPassword": "pw", "kdf": kdf }),
+        );
+        assert_eq!(resp["ok"], json!(false));
+    }
+    let resp = invoke(
+        "deriveLoginProof",
+        &json!({
+            "email": "a@b.com",
+            "masterPassword": "pw",
+            "kdf": { "type": "pbkdf2", "iterations": 5000 }
+        }),
+    );
+    assert_eq!(resp["ok"], json!(true));
+}
+
+#[test]
+fn passkey_requests_reject_client_data_hash_and_missing_origin() {
+    let user_handle_b64 = rc_core::passkey::encode_base64url(b"wasm-user-handle-42");
+    let challenge_b64 = rc_core::passkey::encode_base64url(b"wasm-unit-challenge");
+    let hash_b64 = rc_core::passkey::encode_base64url(&[7_u8; 32]);
+
+    let with_hash = invoke(
+        "createPasskey",
+        &json!({
+            "rpId": "example.com",
+            "userHandle": user_handle_b64,
+            "userName": "alice@example.com",
+            "clientDataHash": hash_b64,
+            "origin": "https://example.com",
+            "pubKeyCredParams": [-7]
+        }),
+    );
+    assert_eq!(with_hash["ok"], json!(false));
+
+    let without_origin = invoke(
+        "createPasskey",
+        &json!({
+            "rpId": "example.com",
+            "userHandle": user_handle_b64,
+            "userName": "alice@example.com",
+            "challenge": challenge_b64,
+            "pubKeyCredParams": [-7]
+        }),
+    );
+    assert_eq!(without_origin["ok"], json!(false));
+
+    let asserted = invoke(
+        "assertPasskey",
+        &json!({
+            "rpId": "example.com",
+            "credential": {
+                "credentialId": "a2e10494-af23-400c-8146-23234e1830ed",
+                "keyType": "public-key",
+                "keyAlgorithm": "ECDSA",
+                "keyCurve": "P-256",
+                "keyValue": "AAAA",
+                "rpId": "example.com"
+            },
+            "clientDataHash": hash_b64
+        }),
+    );
+    assert_eq!(asserted["ok"], json!(false));
+    assert!(
+        asserted["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("clientDataHash")
+    );
+}
+
+#[test]
+fn create_passkey_excluded_credential_on_target_item_is_detected() {
+    let user_key = UserKey::generate().unwrap();
+    let user_key_b64 = STANDARD.encode(user_key.as_bytes());
+    let user_handle_b64 = rc_core::passkey::encode_base64url(b"wasm-user-handle-42");
+    let challenge_b64 = rc_core::passkey::encode_base64url(b"wasm-unit-challenge");
+
+    let created = invoke(
+        "createPasskey",
+        &json!({
+            "rpId": "example.com",
+            "userHandle": user_handle_b64,
+            "userName": "alice@example.com",
+            "challenge": challenge_b64,
+            "origin": "https://example.com",
+            "pubKeyCredParams": [-7],
+            "nowUnixSecs": 1_770_000_000_u64,
+            "userKey": user_key_b64
+        }),
+    );
+    assert_eq!(created["ok"], json!(true));
+    let credential_id = created["result"]["id"].as_str().unwrap().to_owned();
+
+    let mut cipher_json = created["result"]["cipherRequest"].clone();
+    cipher_json["id"] = json!("cipher-wasm-pk-1");
+    cipher_json["revisionDate"] = json!("2026-05-01T00:00:00Z");
+    let decrypted = invoke(
+        "decryptSyncPayload",
+        &json!({
+            "userKey": user_key_b64,
+            "sync": { "object": "sync", "folders": [], "collections": [], "ciphers": [cipher_json] }
+        }),
+    );
+    let target_item = decrypted["result"]["items"][0].clone();
+
+    let excluded = invoke(
+        "createPasskey",
+        &json!({
+            "rpId": "example.com",
+            "userHandle": user_handle_b64,
+            "userName": "alice@example.com",
+            "challenge": challenge_b64,
+            "origin": "https://example.com",
+            "pubKeyCredParams": [-7],
+            "excludeCredentials": [credential_id],
+            "targetItem": target_item
+        }),
+    );
+    assert_eq!(excluded["ok"], json!(false));
+    assert_eq!(excluded["error"]["code"], json!("conflict"));
+
+    let other_rp = invoke(
+        "createPasskey",
+        &json!({
+            "rpId": "other.example.com",
+            "userHandle": user_handle_b64,
+            "userName": "alice@example.com",
+            "challenge": challenge_b64,
+            "origin": "https://other.example.com",
+            "pubKeyCredParams": [-7],
+            "excludeCredentials": [credential_id],
+            "targetItem": target_item
+        }),
+    );
+    assert_eq!(other_rp["ok"], json!(true));
 }
