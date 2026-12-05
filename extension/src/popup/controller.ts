@@ -12,6 +12,7 @@ import {
 } from "../shared/types.ts";
 import { extractApiKeyView, isWebUrl } from "./format.ts";
 import type {
+  ItemFormDraft,
   ItemFormMode,
   PopupEnvironment,
   PopupNotice,
@@ -44,6 +45,7 @@ const DEFAULT_PASSPHRASE_OPTIONS: Required<PassphraseOptions> = {
 export class PopupController {
   private readonly env: PopupEnvironment;
   private readonly listeners = new Set<PopupStateListener>();
+  private pendingReprompt: (() => Promise<void>) | null = null;
   private state: PopupState;
 
   constructor(env: PopupEnvironment) {
@@ -79,6 +81,8 @@ export class PopupController {
       revealedSecrets: [],
       itemFormMode: "none",
       editingItem: null,
+      itemFormDraft: null,
+      reprompt: null,
       totpByItemId: {},
       generatorMode: "password",
       passwordOptions: structuredClone(DEFAULT_PASSWORD_OPTIONS),
@@ -374,9 +378,12 @@ export class PopupController {
       revealedSecrets: [],
       itemFormMode: "none",
       editingItem: null,
+      itemFormDraft: null,
+      reprompt: null,
       totpByItemId: {},
       watchtowerReport: null,
     });
+    this.pendingReprompt = null;
   }
 
   async signOut(): Promise<void> {
@@ -402,9 +409,12 @@ export class PopupController {
       revealedSecrets: [],
       itemFormMode: "none",
       editingItem: null,
+      itemFormDraft: null,
+      reprompt: null,
       totpByItemId: {},
       watchtowerReport: null,
     });
+    this.pendingReprompt = null;
   }
 
   async sync(): Promise<void> {
@@ -526,7 +536,96 @@ export class PopupController {
     }
   }
 
+  private async resolveRepromptSubject(
+    itemId: string,
+  ): Promise<{ id: string; name: string; reprompt: number | null } | null> {
+    const selected = this.state.selectedItem?.id === itemId ? this.state.selectedItem : null;
+    const known =
+      selected ??
+      this.state.matches.find((entry) => entry.id === itemId) ??
+      this.state.searchResults.find((entry) => entry.id === itemId);
+    if (known) {
+      return { id: known.id, name: known.name, reprompt: known.reprompt };
+    }
+    const res = await this.env.sendRuntimeMessage({ type: "vault:getItem", id: itemId });
+    if (!res.ok) {
+      this.setNotice(this.errorNotice(res.error.message));
+      return null;
+    }
+    return {
+      id: res.result.item.id,
+      name: res.result.item.name,
+      reprompt: res.result.item.reprompt,
+    };
+  }
+
+  private async guardReprompt(
+    subject: { id: string; name: string; reprompt: number | null },
+    run: () => Promise<void>,
+  ): Promise<void> {
+    if (subject.reprompt !== 1) {
+      await run();
+      return;
+    }
+    if (this.state.status?.transport === "native") {
+      this.setNotice({
+        kind: "error",
+        message:
+          "This item requires your master password, which the desktop bridge cannot verify yet. Open it in the Real Coffee app instead.",
+      });
+      return;
+    }
+    this.pendingReprompt = run;
+    this.setState({
+      reprompt: { itemId: subject.id, itemName: subject.name, busy: false, error: null },
+      notice: null,
+    });
+  }
+
+  async submitReprompt(masterPassword: string): Promise<void> {
+    const prompt = this.state.reprompt;
+    const run = this.pendingReprompt;
+    if (!prompt || !run || prompt.busy) {
+      return;
+    }
+    if (!masterPassword) {
+      this.setState({ reprompt: { ...prompt, error: "Master password is required" } });
+      return;
+    }
+    this.setState({ reprompt: { ...prompt, busy: true, error: null } });
+    const res = await this.env.sendRuntimeMessage({
+      type: "vault:verifyMasterPassword",
+      masterPassword,
+    });
+    if (!res.ok) {
+      this.setState({
+        reprompt: {
+          ...prompt,
+          busy: false,
+          error: redactSecrets(res.error.message, [masterPassword]),
+        },
+      });
+      return;
+    }
+    this.pendingReprompt = null;
+    this.setState({ reprompt: null });
+    await run();
+  }
+
+  cancelReprompt(): void {
+    this.pendingReprompt = null;
+    this.setState({ reprompt: null });
+  }
+
   async fillItem(itemId: string): Promise<void> {
+    const subject = await this.resolveRepromptSubject(itemId);
+    if (!subject) {
+      return;
+    }
+    await this.guardReprompt(subject, () => this.performFill(itemId));
+  }
+
+  private async performFill(itemId: string): Promise<void> {
     if (this.state.activeTab.id === null) {
       this.setNotice({ kind: "error", message: "No active browser tab available to fill" });
       return;
@@ -644,6 +743,14 @@ export class PopupController {
   }
 
   async copyItemPassword(itemId: string): Promise<void> {
+    const subject = await this.resolveRepromptSubject(itemId);
+    if (!subject) {
+      return;
+    }
+    await this.guardReprompt(subject, () => this.performCopyPassword(itemId));
+  }
+
+  private async performCopyPassword(itemId: string): Promise<void> {
     const res = await this.env.sendRuntimeMessage({
       type: "vault:getItem",
       id: itemId,
@@ -658,6 +765,23 @@ export class PopupController {
   }
 
   async copyItemTotp(itemId: string): Promise<void> {
+    const subject = await this.resolveRepromptSubject(itemId);
+    if (!subject) {
+      return;
+    }
+    await this.guardReprompt(subject, () => this.performCopyTotp(itemId));
+  }
+
+  async copySelectedItemSecret(text: string, label: string, isSensitive: boolean): Promise<void> {
+    const item = this.state.selectedItem;
+    if (!item || !isSensitive) {
+      await this.copyText(text, label, isSensitive);
+      return;
+    }
+    await this.guardReprompt(item, () => this.copyText(text, label, true));
+  }
+
+  private async performCopyTotp(itemId: string): Promise<void> {
     const cached = this.state.totpByItemId[itemId];
     const code =
       cached && cached.code && cached.remainingSeconds > 0
@@ -827,9 +951,18 @@ export class PopupController {
     this.setState({ revealedSecrets: Array.from(current) });
   }
 
+  getItemFormDraft(): ItemFormDraft | null {
+    return this.state.itemFormDraft;
+  }
+
+  setItemFormDraft(draft: ItemFormDraft | null): void {
+    this.state = { ...this.state, itemFormDraft: draft };
+  }
+
   openCreateItem(mode: Exclude<ItemFormMode, "none" | "editItem">): void {
     this.setState({
       itemFormMode: mode,
+      itemFormDraft: null,
       editingItem: null,
       selectedItem: null,
       selectedItemApiKey: null,
@@ -840,6 +973,7 @@ export class PopupController {
   openEditItem(item: VaultItem): void {
     this.setState({
       itemFormMode: "editItem",
+      itemFormDraft: null,
       editingItem: item,
       notice: null,
     });
@@ -848,6 +982,7 @@ export class PopupController {
   cancelItemForm(): void {
     this.setState({
       itemFormMode: "none",
+      itemFormDraft: null,
       editingItem: null,
       notice: null,
     });
@@ -868,12 +1003,29 @@ export class PopupController {
     ].filter(Boolean);
 
     const normalizedFields = input.fields
-      .filter((f) => f.name.trim().length > 0 || f.value.trim().length > 0)
+      .filter(
+        (f) =>
+          (f.fieldType !== "text" && f.fieldType !== "hidden") ||
+          f.name.trim().length > 0 ||
+          f.value.trim().length > 0,
+      )
       .map((f) => ({
         name: f.name.trim() || "Field",
         fieldType: f.fieldType,
-        value: f.value,
+        value: f.fieldType === "linked" ? null : f.value,
+        linkedId: f.linkedId,
       }));
+
+    const existingMatchTypes = new Map<string, Array<number | null>>();
+    if (input.mode === "edit") {
+      for (const existing of this.state.editingItem?.login?.uris ?? []) {
+        const key = existing.uri?.trim();
+        if (key) {
+          existingMatchTypes.set(key, [...(existingMatchTypes.get(key) ?? []), existing.matchType]);
+        }
+      }
+    }
+    const folderPatch = input.folderId === undefined ? {} : { folderId: input.folderId };
 
     const loginPayload =
       input.cipherType === "login"
@@ -884,7 +1036,10 @@ export class PopupController {
             uris: input.uris
               .map((u) => u.trim())
               .filter(Boolean)
-              .map((uri) => ({ uri, matchType: null })),
+              .map((uri) => ({
+                uri,
+                matchType: existingMatchTypes.get(uri)?.shift() ?? null,
+              })),
           }
         : null;
 
@@ -895,7 +1050,7 @@ export class PopupController {
             item: {
               cipherType: input.cipherType,
               name,
-              folderId: input.folderId,
+              ...folderPatch,
               favorite: input.favorite,
               notes: input.notes?.trim() || null,
               fields: normalizedFields,
@@ -908,7 +1063,7 @@ export class PopupController {
             item: {
               id: input.id ?? "",
               name,
-              folderId: input.folderId,
+              ...folderPatch,
               favorite: input.favorite,
               notes: input.notes?.trim() || null,
               fields: normalizedFields,
@@ -928,6 +1083,7 @@ export class PopupController {
     this.setState({
       busyAction: null,
       itemFormMode: "none",
+      itemFormDraft: null,
       editingItem: null,
       notice: {
         kind: "success",
@@ -1035,6 +1191,18 @@ export class PopupController {
       busyAction: null,
       generatedValue: res.result.password,
     });
+    return res.result.password;
+  }
+
+  async generatePasswordValue(): Promise<string | null> {
+    const res = await this.env.sendRuntimeMessage({
+      type: "vault:generatePassword",
+      options: this.state.passwordOptions,
+    });
+    if (!res.ok) {
+      this.setNotice(this.errorNotice(res.error.message));
+      return null;
+    }
     return res.result.password;
   }
 

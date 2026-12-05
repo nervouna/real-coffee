@@ -29,6 +29,16 @@ export interface TwoFactorSubmitParams {
   remember?: boolean;
 }
 
+export interface PendingCaptureInput {
+  title: string;
+  username: string;
+  password: string;
+}
+
+export interface PendingCapture extends PendingCaptureInput {
+  origin: string;
+}
+
 export type RuntimeRequest =
   | { type: "vault:getStatus" }
   | { type: "vault:getSettings" }
@@ -48,7 +58,13 @@ export type RuntimeRequest =
   | { type: "vault:sync" }
   | { type: "vault:listItemsForUri"; uri: string; matchMode?: UriMatchMode }
   | { type: "vault:searchItems"; query: string; contextUri?: string; includeDeleted?: boolean }
-  | { type: "vault:getItem"; id: string; recordUsage?: boolean; includeDeleted?: boolean }
+  | {
+      type: "vault:getItem";
+      id: string;
+      recordUsage?: boolean;
+      includeDeleted?: boolean;
+      userInitiated?: boolean;
+    }
   | { type: "vault:listFolders" }
   | { type: "vault:generateTotp"; itemId?: string; secret?: string; timestampSecs?: number }
   | { type: "vault:createItem"; item: NewVaultItem }
@@ -64,6 +80,10 @@ export type RuntimeRequest =
   | { type: "vault:createPasskey"; request: PasskeyCreateParams }
   | { type: "vault:assertPasskey"; request: PasskeyAssertParams }
   | { type: "vault:touchActivity" }
+  | { type: "vault:verifyMasterPassword"; masterPassword: string }
+  | { type: "vault:stashCapture"; capture: PendingCaptureInput }
+  | { type: "vault:takeCapture" }
+  | { type: "vault:discardCapture" }
   | {
       type: "clipboard:copy";
       text: string;
@@ -102,6 +122,10 @@ export type RuntimeResultMap = {
   "vault:createPasskey": PasskeyCreateResult;
   "vault:assertPasskey": PasskeyAssertResult;
   "vault:touchActivity": { ok: true };
+  "vault:verifyMasterPassword": { verified: true };
+  "vault:stashCapture": { stashed: true };
+  "vault:takeCapture": { capture: PendingCapture | null };
+  "vault:discardCapture": { discarded: true };
   "clipboard:copy": { copied: true; clearScheduled: boolean };
   "clipboard:clear": { cleared: boolean };
 };

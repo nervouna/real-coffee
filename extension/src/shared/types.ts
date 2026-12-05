@@ -369,6 +369,7 @@ export type VaultErrorCode =
   | "authFailed"
   | "invalidRequest"
   | "forbidden"
+  | "repromptRequired"
   | "notFound"
   | "networkError"
   | "syncInProgress"

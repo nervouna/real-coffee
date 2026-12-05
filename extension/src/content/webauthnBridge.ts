@@ -153,6 +153,11 @@ export class WebAuthnBridge {
 
     this.ceremonyQueue = this.ceremonyQueue
       .then(() => this.runQueuedCeremony(msg, controller.signal))
+      .catch(() => {
+        if (!controller.signal.aborted && !this.abortedRequests.has(msg.requestId)) {
+          this.postToMain(this.fallbackResponse(msg.requestId));
+        }
+      })
       .finally(() => {
         this.requestAborters.delete(msg.requestId);
         this.abortedRequests.delete(msg.requestId);

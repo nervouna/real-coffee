@@ -24,6 +24,17 @@ function normalizeUsername(value: string | null | undefined): string {
   return (value ?? "").trim().toLowerCase();
 }
 
+function capturedPasswordField(form: DetectedForm): HTMLInputElement | null {
+  if (form.newPasswordField?.value) {
+    return form.newPasswordField;
+  }
+  return form.passwordField;
+}
+
+function capturedPassword(form: DetectedForm): string {
+  return capturedPasswordField(form)?.value ?? "";
+}
+
 function originHostName(origin: string, fallbackTitle: string): string {
   try {
     const parsed = new URL(origin);
@@ -100,6 +111,7 @@ export class SaveCaptureController {
   } | null = null;
   private lastEvaluatedKey = "";
   private inFlightKey = "";
+  private captureSeq = 0;
   private observer: MutationObserver | null = null;
   private attached = false;
 
@@ -132,7 +144,7 @@ export class SaveCaptureController {
       const forms = detectForms(this.doc);
       const matched =
         forms.find((f) => f.form === target) ??
-        forms.find((f) => Boolean(f.passwordField?.value));
+        forms.find((f) => Boolean(capturedPassword(f)));
       if (matched) {
         void this.captureFromForm(matched);
       }
@@ -150,7 +162,7 @@ export class SaveCaptureController {
       this.recordInputChange(target);
       const forms = detectForms(this.doc);
       const matched = findFormForInput(target, forms);
-      if (matched && (matched.passwordField?.value || matched.usernameField?.value)) {
+      if (matched && (capturedPassword(matched) || matched.usernameField?.value)) {
         void this.captureFromForm(matched);
       }
     };
@@ -170,10 +182,10 @@ export class SaveCaptureController {
         (ownerForm ? forms.find((f) => f.form === ownerForm) : null) ??
         forms.find(
           (f) =>
-            Boolean(f.passwordField?.value) &&
+            Boolean(capturedPassword(f)) &&
             (f.form === null || button.closest?.("form") === f.form),
         );
-      if (matched && matched.passwordField?.value) {
+      if (matched && capturedPassword(matched)) {
         void this.captureFromForm(matched);
       }
     };
@@ -254,7 +266,7 @@ export class SaveCaptureController {
     if (matched.usernameField?.value?.trim()) {
       this.pendingUsername = matched.usernameField.value.trim();
     }
-    const password = matched.passwordField?.value ?? "";
+    const password = capturedPassword(matched);
     if (password) {
       this.lastTracked = {
         form: matched,
@@ -268,7 +280,7 @@ export class SaveCaptureController {
     if (!this.lastTracked) {
       return;
     }
-    const passField = this.lastTracked.form.passwordField;
+    const passField = capturedPasswordField(this.lastTracked.form);
     if (passField && !passField.isConnected && this.lastTracked.password) {
       const captured: CapturedCredentials = {
         origin: this.currentOrigin(),
@@ -287,7 +299,7 @@ export class SaveCaptureController {
       this.pendingUsername = usernameFromField;
     }
     const username = usernameFromField || this.pendingUsername;
-    const password = form.passwordField?.value ?? "";
+    const password = capturedPassword(form);
     if (!password) {
       return;
     }
@@ -300,11 +312,36 @@ export class SaveCaptureController {
     });
   }
 
+  async resumePendingCapture(): Promise<void> {
+    if (!this.isEnabled()) {
+      return;
+    }
+    let res;
+    try {
+      res = await this.sendRuntimeMessage({ type: "vault:takeCapture" });
+    } catch {
+      return;
+    }
+    if (!res.ok || !res.result.capture) {
+      return;
+    }
+    const pending = res.result.capture;
+    if (pending.origin !== this.currentOrigin()) {
+      return;
+    }
+    await this.processCaptured({
+      origin: pending.origin,
+      title: pending.title,
+      username: pending.username,
+      password: pending.password,
+    });
+  }
+
   private async processCaptured(captured: CapturedCredentials): Promise<void> {
     if (!this.isEnabled()) {
       return;
     }
-    const dedupKey = `${captured.origin}|${captured.username}|${captured.password.length}`;
+    const dedupKey = JSON.stringify([captured.origin, captured.username, captured.password]);
     if (dedupKey === this.inFlightKey) {
       return;
     }
@@ -313,13 +350,31 @@ export class SaveCaptureController {
     }
     this.inFlightKey = dedupKey;
     this.lastEvaluatedKey = dedupKey;
+    this.captureSeq += 1;
+    const seq = this.captureSeq;
 
     try {
+      try {
+        await this.sendRuntimeMessage({
+          type: "vault:stashCapture",
+          capture: {
+            title: captured.title,
+            username: captured.username,
+            password: captured.password,
+          },
+        });
+      } catch {
+      }
       const decision = await evaluateCaptureDecision(this.sendRuntimeMessage, captured);
+      if (seq !== this.captureSeq) {
+        return;
+      }
       if (decision.action === "none") {
+        await this.discardPending();
         return;
       }
       this.showBanner(decision);
+    } catch {
     } finally {
       if (this.inFlightKey === dedupKey) {
         this.inFlightKey = "";
@@ -378,6 +433,7 @@ export class SaveCaptureController {
     dismissBtn.textContent = "Not now";
     dismissBtn.addEventListener("click", () => {
       this.closeBanner();
+      void this.discardPending();
     });
 
     const confirmBtn = this.doc.createElement("button");
@@ -403,6 +459,7 @@ export class SaveCaptureController {
       return;
     }
     this.closeBanner();
+    void this.discardPending();
 
     if (decision.action === "save") {
       const res = await this.sendRuntimeMessage({
@@ -437,6 +494,13 @@ export class SaveCaptureController {
     });
     if (res.ok) {
       this.toast?.show("Password updated");
+    }
+  }
+
+  private async discardPending(): Promise<void> {
+    try {
+      await this.sendRuntimeMessage({ type: "vault:discardCapture" });
+    } catch {
     }
   }
 

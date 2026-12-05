@@ -120,6 +120,8 @@ export class ContentController {
       );
     }
 
+    void this.saveCapture.resumePendingCapture();
+
     await this.maybeAutofillOnPageLoad();
   }
 
@@ -349,7 +351,7 @@ export class ContentController {
     }
 
     if (loginItems.length === 1 && loginItems[0]) {
-      await this.fillByItemId(loginItems[0].id, form, anchor);
+      await this.fillByItemId(loginItems[0].id, form, anchor, null, true);
       return;
     }
 
@@ -359,7 +361,7 @@ export class ContentController {
     }
 
     if (loginItems[0]) {
-      await this.fillByItemId(loginItems[0].id, form, null);
+      await this.fillByItemId(loginItems[0].id, form, null, null, true);
     }
   }
 
@@ -368,7 +370,7 @@ export class ContentController {
   ): Promise<void> {
     const { form, anchor } = this.resolveTargetFormAndInput();
     if (message.username === undefined && message.password === undefined) {
-      await this.fillByItemId(message.itemId, form, anchor, message.totp ?? null);
+      await this.fillByItemId(message.itemId, form, anchor, message.totp ?? null, true);
       return;
     }
 
@@ -391,7 +393,7 @@ export class ContentController {
   private async selectAndFillItem(summary: VaultItemSummary): Promise<void> {
     const anchor = this.dropdown.getAnchor() ?? this.activeInput;
     const form = anchor ? findFormForInput(anchor, this.forms) : this.resolveTargetFormAndInput().form;
-    await this.fillByItemId(summary.id, form, anchor);
+    await this.fillByItemId(summary.id, form, anchor, null, true);
   }
 
   private async fillByItemId(
@@ -399,13 +401,18 @@ export class ContentController {
     form: DetectedForm | null,
     anchor: HTMLInputElement | null,
     providedTotp: string | null = null,
+    userInitiated = false,
   ): Promise<void> {
     const itemRes = await this.sendRuntimeMessage({
       type: "vault:getItem",
       id: itemId,
       recordUsage: true,
+      ...(userInitiated ? { userInitiated: true } : {}),
     });
     if (!itemRes.ok) {
+      if (itemRes.error.code === "repromptRequired") {
+        this.toast.show("This item needs your master password. Fill it from the Real Coffee toolbar popup");
+      }
       return;
     }
     await fillVaultItem(
@@ -435,7 +442,9 @@ export class ContentController {
     if (!listRes.ok) {
       return;
     }
-    const loginItems = listRes.result.items.filter((item) => item.cipherType === "login");
+    const loginItems = listRes.result.items.filter(
+      (item) => item.cipherType === "login" && item.reprompt !== 1,
+    );
     if (loginItems.length === 1 && loginItems[0]) {
       this.autofilledOnLoad = true;
       await this.fillByItemId(loginItems[0].id, targetForm, targetForm.usernameField);

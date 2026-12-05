@@ -3,30 +3,14 @@ import { PopupController } from "./controller.ts";
 import type { PopupState } from "./types.ts";
 import { renderAuthView } from "./views/authView.ts";
 import { clearEl, el, updateTotpWidgetsInDom } from "./views/dom.ts";
+import { isOnlyTotpChanged, shouldSkipTotpTickRender } from "./renderPolicy.ts";
 import { renderGeneratorView } from "./views/generatorView.ts";
 import { renderHeader, renderTabBar } from "./views/headerView.ts";
 import { renderMatchesView } from "./views/matchesView.ts";
+import { renderRepromptView } from "./views/repromptView.ts";
 import { renderSettingsView } from "./views/settingsView.ts";
 import { renderVaultItemsListInto, renderVaultView } from "./views/vaultView.ts";
 import { renderWatchtowerView } from "./views/watchtowerView.ts";
-
-function isOnlyTotpChanged(prev: PopupState | null, next: PopupState): boolean {
-  if (!prev) {
-    return false;
-  }
-  return (
-    prev.loading === next.loading &&
-    prev.busyAction === next.busyAction &&
-    prev.status === next.status &&
-    prev.activeViewTab === next.activeViewTab &&
-    prev.showSettingsInAuth === next.showSettingsInAuth &&
-    prev.notice === next.notice &&
-    prev.matches === next.matches &&
-    prev.selectedItem === next.selectedItem &&
-    prev.itemFormMode === next.itemFormMode &&
-    prev.totpByItemId !== next.totpByItemId
-  );
-}
 
 function isVaultSearchOnlyChanged(prev: PopupState | null, next: PopupState): boolean {
   if (!prev) {
@@ -95,6 +79,11 @@ function renderPopup(
     return;
   }
 
+  if (state.reprompt) {
+    root.appendChild(renderRepromptView(state, controller));
+    return;
+  }
+
   root.appendChild(renderTabBar(state, controller));
 
   let body: HTMLElement;
@@ -123,9 +112,12 @@ export function mountPopup(root: HTMLElement): () => void {
   let prevState: PopupState | null = null;
 
   const unsubscribe = controller.subscribe((state) => {
-    if (isOnlyTotpChanged(prevState, state) && updateTotpWidgetsInDom(root, state.totpByItemId)) {
-      prevState = state;
-      return;
+    if (isOnlyTotpChanged(prevState, state)) {
+      const updated = updateTotpWidgetsInDom(root, state.totpByItemId);
+      if (shouldSkipTotpTickRender(state, updated)) {
+        prevState = state;
+        return;
+      }
     }
 
     if (isVaultSearchOnlyChanged(prevState, state)) {
