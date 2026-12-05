@@ -36,6 +36,7 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 ## Entrypoints
 
 - Full local gate (format, lint, zero-comment, tests): `./scripts/check`
+- Apple Rust FFI & XCFramework build (macOS + iOS): `./scripts/build-apple-rust.sh --all`
 - Local Vaultwarden E2E harness (Apple `container` CLI): `./scripts/vw-test.sh`
 - Live Vaultwarden E2E suite (`rc-core` + extension WASM): `./scripts/test-e2e.sh`
 - Extension WASM build: `./scripts/build-extension-wasm.sh`
