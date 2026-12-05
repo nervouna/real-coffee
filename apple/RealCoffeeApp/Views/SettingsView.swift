@@ -7,6 +7,17 @@ struct SettingsView: View {
     @Bindable var store: VaultStore
     @Bindable var hotkeyManager: GlobalHotkeyManager
     @State private var isConfirmingSignOut = false
+    @State private var bridgeViewModel: BrowserBridgeViewModel
+
+    init(store: VaultStore, hotkeyManager: GlobalHotkeyManager) {
+        self.store = store
+        self.hotkeyManager = hotkeyManager
+        self._bridgeViewModel = State(
+            initialValue: BrowserBridgeViewModel(
+                userDefaults: store.environment.sharedUserDefaults()
+            )
+        )
+    }
 
     var body: some View {
         Form {
@@ -71,9 +82,64 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Section("Browser Bridge") {
+                TextField(
+                    "Chrome Extension ID",
+                    text: $bridgeViewModel.extensionId,
+                    prompt: Text("32-character ID (a-p)")
+                )
+                .font(.system(.body, design: .monospaced))
+
+                if !bridgeViewModel.trimmedExtensionId.isEmpty && !bridgeViewModel.isExtensionIdValid {
+                    Text("Chrome extension IDs must be 32 lowercase characters from a-p.")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                LabeledContent("Host binary") {
+                    Text(bridgeViewModel.hostBinaryPath ?? "Not bundled")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.trailing)
+                }
+
+                LabeledContent("Installed browsers") {
+                    Text(
+                        bridgeViewModel.installedBrowsers.isEmpty
+                            ? "None"
+                            : bridgeViewModel.installedBrowsers.map(\.displayName).joined(separator: ", ")
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                }
+
+                HStack {
+                    Button("Install Host Manifest") {
+                        bridgeViewModel.installManifest()
+                    }
+                    Button("Remove Host Manifest", role: .destructive) {
+                        bridgeViewModel.removeManifest()
+                    }
+                }
+
+                if let statusMessage = bridgeViewModel.statusMessage {
+                    Text(statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let errorMessage = bridgeViewModel.errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 500)
+        .frame(width: 480, height: 580)
         .confirmationDialog(
             "Sign out of this account?",
             isPresented: $isConfirmingSignOut,
