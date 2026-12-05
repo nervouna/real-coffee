@@ -153,11 +153,11 @@ test("WasmClient executes real rc_wasm.wasm operations via ArrayBuffer fallback"
 
   const phrase = await client.generatePassphrase({
     wordCount: 5,
-    separator: "-",
+    separator: ".",
     capitalize: true,
     includeNumber: true,
   });
-  assert.equal(phrase.passphrase.split("-").length, 5);
+  assert.equal(phrase.passphrase.split(".").length, 5);
 
   const builtApiKey = await client.buildApiKeyItem({
     name: "Stripe",

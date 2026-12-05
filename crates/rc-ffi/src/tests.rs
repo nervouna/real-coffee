@@ -489,12 +489,12 @@ fn pure_generator_and_totp_functions_work() {
 
     let phrase = generate_passphrase(FfiPassphraseOptions {
         word_count: 4,
-        separator: "-".to_owned(),
+        separator: ".".to_owned(),
         capitalize: true,
         include_number: true,
     })
     .unwrap();
-    assert_eq!(phrase.split('-').count(), 4);
+    assert_eq!(phrase.split('.').count(), 4);
 
     let totp = generate_totp(
         "otpauth://totp/Example:alice@google.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1&digits=8&period=30".to_owned(),

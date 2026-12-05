@@ -393,7 +393,15 @@ mod tests {
         let a = generate_passphrase(&PassphraseOptions::default()).unwrap();
         let b = generate_passphrase(&PassphraseOptions::default()).unwrap();
         assert_ne!(a, b);
-        assert_eq!(a.expose_secret().split('-').count(), 6);
+        let defaults = PassphraseOptions::default();
+        assert_eq!(defaults.word_count, 6);
+        assert_eq!(defaults.separator, "-");
+        let dotted = generate_passphrase(&PassphraseOptions {
+            separator: ".".to_owned(),
+            ..PassphraseOptions::default()
+        })
+        .unwrap();
+        assert_eq!(dotted.expose_secret().split('.').count(), 6);
     }
 
     #[test]
