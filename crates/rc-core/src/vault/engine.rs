@@ -31,6 +31,7 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultStatus {
@@ -402,11 +403,8 @@ impl VaultEngine {
             | SessionState::Unlocked { account, auth, .. } => (account.clone(), auth.clone()),
         };
 
-        let master_key = derive_master_key(master_password, &account.email, account.kdf)?;
-        let stretched = stretch_master_key(&master_key)?;
-        let parsed_key = EncString::parse(&account.encrypted_user_key)?;
-        let user_key = UserKey::decrypt(&parsed_key, &stretched)
-            .map_err(|_| CoreError::Auth("invalid master password".to_owned()))?;
+        let user_key = decrypt_user_key_with_password(&account, master_password)?
+            .ok_or_else(|| CoreError::Auth("invalid master password".to_owned()))?;
 
         let mut updated_account = account;
         if let Some(verifier) = self.storage.load_user_key_verifier()? {
@@ -424,6 +422,27 @@ impl VaultEngine {
             user_key,
         };
         Ok(())
+    }
+
+    pub fn verify_master_password(&self, master_password: &SecretString) -> Result<(), CoreError> {
+        let guard = self.read_state()?;
+        let (account, user_key) = match &guard.session {
+            SessionState::SignedOut => return Err(CoreError::SignedOut),
+            SessionState::Locked { .. } => return Err(CoreError::VaultLocked),
+            SessionState::Unlocked {
+                account, user_key, ..
+            } => (account, user_key),
+        };
+        if master_password.is_empty() {
+            return Err(CoreError::InvalidMasterPassword);
+        }
+        let candidate = decrypt_user_key_with_password(account, master_password)?
+            .ok_or(CoreError::InvalidMasterPassword)?;
+        if bool::from(candidate.as_bytes().ct_eq(user_key.as_bytes())) {
+            Ok(())
+        } else {
+            Err(CoreError::InvalidMasterPassword)
+        }
     }
 
     pub fn export_user_key_for_keystore(&self) -> Result<SecretBytes, CoreError> {
@@ -949,6 +968,16 @@ impl VaultEngine {
         }
         Ok(new_access)
     }
+}
+
+fn decrypt_user_key_with_password(
+    account: &AccountRecord,
+    master_password: &SecretString,
+) -> Result<Option<UserKey>, CoreError> {
+    let master_key = derive_master_key(master_password, &account.email, account.kdf)?;
+    let stretched = stretch_master_key(&master_key)?;
+    let parsed_key = EncString::parse(&account.encrypted_user_key)?;
+    Ok(UserKey::decrypt(&parsed_key, &stretched).ok())
 }
 
 fn unlocked_key(guard: &InnerState) -> Result<&UserKey, CoreError> {

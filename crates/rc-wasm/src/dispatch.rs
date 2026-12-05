@@ -541,7 +541,7 @@ const fn map_core_error_code(err: &CoreError) -> &'static str {
         CoreError::InvalidInput(_) => "invalid_input",
         CoreError::Crypto(_) => "crypto",
         CoreError::Network(_) => "network",
-        CoreError::Auth(_) => "auth",
+        CoreError::Auth(_) | CoreError::InvalidMasterPassword => "auth",
         CoreError::Api { .. } => "api",
         CoreError::Storage(_) => "storage",
         CoreError::Serialization(_) => "serialization",

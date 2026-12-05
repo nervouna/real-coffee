@@ -12,6 +12,7 @@ use crate::model::{
 use crate::secret::{SecretBytes, SecretString};
 use crate::storage::VaultStorage;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use wiremock::matchers::{body_string_contains, header, method, path};
@@ -589,6 +590,95 @@ async fn lock_zeroizes_and_biometric_rejects_wrong_or_tampered_keys() {
         Err(CoreError::SignedOut)
     ));
     assert!(matches!(engine.lock(), Err(CoreError::SignedOut)));
+}
+
+fn vault_file_digests(db_path: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+    let digest = |bytes: Vec<u8>| Sha256::digest(&bytes).to_vec();
+    let db = digest(std::fs::read(db_path).unwrap());
+    let wal = std::fs::read(db_path.with_extension("sqlite-wal"))
+        .ok()
+        .map(digest);
+    (db, wal)
+}
+
+fn assert_session_unchanged(
+    engine: &VaultEngine,
+    db_path: &Path,
+    files: &(Vec<u8>, Option<Vec<u8>>),
+    tokens: Option<&SessionTokens>,
+    user_key: &SecretBytes,
+) {
+    assert_eq!(engine.status(), VaultStatus::Unlocked);
+    assert_eq!(vault_file_digests(db_path), *files);
+    assert_eq!(
+        engine.export_session_for_keystore().unwrap().as_ref(),
+        tokens
+    );
+    assert_eq!(engine.export_user_key_for_keystore().unwrap(), *user_key);
+}
+
+#[tokio::test]
+async fn verify_master_password_checks_the_unlocked_session_without_changing_state() {
+    let temp = TempVaultDir::new("verify-master-password");
+    let server = MockServer::start().await;
+    let email = "Verify@Example.com";
+    let password = "verify-master-password-1";
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
+    let (pw_hash, wrapped_user_key, _) = setup_user_crypto(email, password, kdf);
+    let storage = VaultStorage::open(temp.db_path()).unwrap();
+    let engine = VaultEngine::new(storage, test_client(&server)).unwrap();
+    sign_in_with_mock(
+        &engine,
+        &server,
+        email,
+        password,
+        &pw_hash,
+        &wrapped_user_key,
+    )
+    .await;
+
+    let files = vault_file_digests(temp.db_path());
+    let tokens = engine.export_session_for_keystore().unwrap();
+    let user_key = engine.export_user_key_for_keystore().unwrap();
+
+    assert_eq!(
+        engine.verify_master_password(&SecretString::new("wrong-master-password")),
+        Err(CoreError::InvalidMasterPassword)
+    );
+    assert_session_unchanged(&engine, temp.db_path(), &files, tokens.as_ref(), &user_key);
+
+    assert_eq!(
+        engine.verify_master_password(&SecretString::new("")),
+        Err(CoreError::InvalidMasterPassword)
+    );
+    assert_session_unchanged(&engine, temp.db_path(), &files, tokens.as_ref(), &user_key);
+
+    engine
+        .verify_master_password(&SecretString::new(password))
+        .unwrap();
+    assert_session_unchanged(&engine, temp.db_path(), &files, tokens.as_ref(), &user_key);
+
+    engine.lock().unwrap();
+    for candidate in [password, "wrong-master-password"] {
+        assert_eq!(
+            engine.verify_master_password(&SecretString::new(candidate)),
+            Err(CoreError::VaultLocked)
+        );
+        assert_eq!(engine.status(), VaultStatus::Locked);
+    }
+
+    engine.sign_out().unwrap();
+    assert_eq!(
+        engine.verify_master_password(&SecretString::new(password)),
+        Err(CoreError::SignedOut)
+    );
+}
+
+#[test]
+fn invalid_master_password_error_carries_no_secret_material() {
+    let err = CoreError::InvalidMasterPassword;
+    assert_eq!(err.to_string(), "invalid master password");
+    assert_ne!(err, CoreError::VaultLocked);
 }
 
 #[tokio::test]

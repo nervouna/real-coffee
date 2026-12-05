@@ -186,6 +186,13 @@ impl FfiVaultEngine {
             .map_err(FfiError::from)
     }
 
+    pub fn verify_master_password(&self, master_password: String) -> Result<(), FfiError> {
+        let password = SecretString::from(master_password);
+        self.engine
+            .verify_master_password(&password)
+            .map_err(FfiError::from)
+    }
+
     pub fn export_user_key_for_keystore(&self) -> Result<Vec<u8>, FfiError> {
         let key = self.engine.export_user_key_for_keystore()?;
         Ok(key.expose_secret().to_vec())
