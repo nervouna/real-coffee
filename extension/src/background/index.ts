@@ -6,9 +6,7 @@ import {
   createDefaultSessionStorage,
 } from "../vault/storage.ts";
 import { WasmClient } from "../wasm/client.ts";
-import { getTabFrames } from "../shared/frames.ts";
 import { ClipboardService } from "./clipboard.ts";
-import { dispatchQuickFill } from "./quickFill.ts";
 import { VaultRouter } from "./vaultRouter.ts";
 
 const localStorage = createDefaultLocalStorage();
@@ -54,11 +52,7 @@ if (typeof chrome !== "undefined" && chrome.alarms?.onAlarm) {
 }
 
 async function quickFillTab(tabId: number): Promise<void> {
-  await dispatchQuickFill(tabId, {
-    getFrames: getTabFrames,
-    hasMatch: (url) => router.hasMatchingLogin(url),
-    send: (id, push, frameId) => chrome.tabs.sendMessage(id, push, { frameId }),
-  });
+  await router.startQuickFill(tabId);
 }
 
 if (typeof chrome !== "undefined" && chrome.commands?.onCommand) {

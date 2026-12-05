@@ -686,6 +686,7 @@ async function makeAuthzRouter(
   extra: {
     frames?: Array<{ frameId: number; parentFrameId: number; url: string }>;
     sendToFrame?: (tabId: number, message: { type: string }, frameId: number) => Promise<unknown>;
+    now?: () => number;
   } = {},
 ) {
   const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
@@ -717,6 +718,7 @@ async function makeAuthzRouter(
     getFrames: async () => frames,
     getActiveTabId: async () => 5,
     sendToFrame: extra.sendToFrame as never,
+    now: extra.now,
   });
   return { router, ...fake, copies };
 }
@@ -777,40 +779,115 @@ test("RP IDs are normalized like rc-core: trailing dots, public suffixes", async
   }
 });
 
-test("vault:requestQuickFill pushes only to matching frames, never to a fallback frame", async () => {
+test("vault:requestQuickFill is a one-shot continuation of a quick-fill command", async () => {
   const pushes: Array<{ tabId: number; message: unknown; frameId: number }> = [];
+  let clock = 1_000;
+  const frames = [
+    { frameId: 0, parentFrameId: -1, url: "https://top.example/page" },
+    { frameId: 2, parentFrameId: 0, url: "https://github.com/embed" },
+    { frameId: 3, parentFrameId: 0, url: "https://evil.example/frame" },
+  ];
   const ctx = await makeAuthzRouter("wasm", {
-    frames: [
-      { frameId: 0, parentFrameId: -1, url: "https://top.example/page" },
-      { frameId: 2, parentFrameId: 0, url: "https://github.com/embed" },
-      { frameId: 3, parentFrameId: 0, url: "https://evil.example/frame" },
-    ],
+    frames,
+    now: () => clock,
     sendToFrame: async (tabId, message, frameId) => {
       pushes.push({ tabId, message, frameId });
     },
   });
   const top = contentSender("https://top.example/page", 0, 5);
-  const res = await ctx.router.handleRuntimeMessage({ type: "vault:requestQuickFill" }, top);
-  assert.equal(res.ok, true);
-  if (res.ok) {
-    assert.deepEqual(res.result, { frameIds: [2] });
-  }
-  assert.deepEqual(pushes, [{ tabId: 5, message: { type: "content:quickFill" }, frameId: 2 }]);
+  const request = () => ctx.router.handleRuntimeMessage({ type: "vault:requestQuickFill" }, top);
+  const assertForbidden = (res: Awaited<ReturnType<typeof request>>) => {
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.error.code, "forbidden");
+    }
+  };
 
-  pushes.length = 0;
-  const none = await makeAuthzRouter("wasm", {
-    frames: [
-      { frameId: 0, parentFrameId: -1, url: "https://top.example/page" },
-      { frameId: 3, parentFrameId: 0, url: "https://evil.example/frame" },
-    ],
+  assertForbidden(await request());
+  assert.deepEqual(pushes, []);
+
+  assert.deepEqual(await ctx.router.startQuickFill(5), [2]);
+  assertForbidden(await request());
+
+  const noMatchPushes: unknown[] = [];
+  const noMatch = await makeAuthzRouter("wasm", {
+    frames: [frames[0]!, frames[2]!],
+    now: () => clock,
     sendToFrame: async (tabId, message, frameId) => {
-      pushes.push({ tabId, message, frameId });
+      noMatchPushes.push({ tabId, message, frameId });
     },
   });
-  const noMatch = await none.router.handleRuntimeMessage({ type: "vault:requestQuickFill" }, top);
-  assert.equal(noMatch.ok, true);
-  if (noMatch.ok) {
-    assert.deepEqual(noMatch.result, { frameIds: [] });
+  assert.deepEqual(await noMatch.router.startQuickFill(5), [0]);
+  noMatchPushes.length = 0;
+  const noMatchRequest = await noMatch.router.handleRuntimeMessage(
+    { type: "vault:requestQuickFill" },
+    top,
+  );
+  assert.equal(noMatchRequest.ok, true);
+  if (noMatchRequest.ok) {
+    assert.deepEqual(noMatchRequest.result, { frameIds: [] });
+  }
+  assert.deepEqual(noMatchPushes, []);
+  assertForbidden(
+    await noMatch.router.handleRuntimeMessage({ type: "vault:requestQuickFill" }, top),
+  );
+});
+
+test("vault:requestQuickFill after a locked fallback pushes to the matching iframe once", async () => {
+  const pushes: Array<{ tabId: number; frameId: number }> = [];
+  let clock = 0;
+  let unlocked = false;
+  const frames = [
+    { frameId: 0, parentFrameId: -1, url: "https://top.example/page" },
+    { frameId: 2, parentFrameId: 0, url: "https://github.com/embed" },
+  ];
+  const ctx = await makeAuthzRouter("wasm", {
+    frames,
+    now: () => clock,
+    sendToFrame: async (tabId, _message, frameId) => {
+      pushes.push({ tabId, frameId });
+    },
+  });
+  const original = ctx.router.hasMatchingLogin.bind(ctx.router);
+  ctx.router.hasMatchingLogin = async (url) => {
+    if (!unlocked) {
+      throw new VaultError("locked", "locked");
+    }
+    return original(url);
+  };
+  const top = contentSender("https://top.example/page", 0, 5);
+  const request = (sender = top) =>
+    ctx.router.handleRuntimeMessage({ type: "vault:requestQuickFill" }, sender);
+
+  assert.deepEqual(await ctx.router.startQuickFill(5), [0]);
+  assert.deepEqual(pushes, [{ tabId: 5, frameId: 0 }]);
+  pushes.length = 0;
+
+  const other = await request(contentSender("https://top.example/page", 0, 6));
+  assert.equal(other.ok, false);
+
+  unlocked = true;
+  const first = await request();
+  assert.equal(first.ok, true);
+  assert.deepEqual(pushes, [{ tabId: 5, frameId: 2 }]);
+  pushes.length = 0;
+
+  const second = await request();
+  assert.equal(second.ok, false);
+  if (!second.ok) {
+    assert.equal(second.error.code, "forbidden");
+  }
+  assert.deepEqual(pushes, []);
+
+  unlocked = false;
+  await ctx.router.startQuickFill(5);
+  pushes.length = 0;
+  unlocked = true;
+  clock += 60_001;
+  const expired = await request();
+  assert.equal(expired.ok, false);
+  if (!expired.ok) {
+    assert.equal(expired.error.code, "forbidden");
   }
   assert.deepEqual(pushes, []);
 });

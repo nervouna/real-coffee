@@ -73,7 +73,10 @@ export interface VaultRouterOptions {
     message: ContentScriptPushMessage,
     frameId: number,
   ) => Promise<unknown>;
+  now?: () => number;
 }
+
+export const QUICK_FILL_TOKEN_TTL_MS = 60_000;
 
 interface ResolvedRoute {
   transport: ActiveVaultTransport;
@@ -118,6 +121,8 @@ export class VaultRouter {
   private readonly runtimeIdentity: RuntimeIdentity | undefined;
   private readonly getFrames: (tabId: number) => Promise<TabFrame[]>;
   private readonly getActiveTabId: () => Promise<number | undefined>;
+  private readonly now: () => number;
+  private readonly pendingQuickFill = new Map<number, number>();
   private readonly sendToFrame: (
     tabId: number,
     message: ContentScriptPushMessage,
@@ -140,6 +145,7 @@ export class VaultRouter {
     this.getFrames = options.getFrames ?? getTabFrames;
     this.getActiveTabId = options.getActiveTabId ?? defaultActiveTabId;
     this.sendToFrame = options.sendToFrame ?? defaultSendToFrame;
+    this.now = options.now ?? Date.now;
   }
 
   private async resolveRoute(): Promise<ResolvedRoute> {
@@ -427,6 +433,31 @@ export class VaultRouter {
     }
   }
 
+  async startQuickFill(tabId: number): Promise<number[]> {
+    let matched = false;
+    const frameIds = await dispatchQuickFill(tabId, {
+      getFrames: this.getFrames,
+      hasMatch: async (url) => {
+        const hit = await this.hasMatchingLogin(url);
+        matched = matched || hit;
+        return hit;
+      },
+      send: this.sendToFrame,
+    });
+    if (matched) {
+      this.pendingQuickFill.delete(tabId);
+    } else {
+      this.pendingQuickFill.set(tabId, this.now() + QUICK_FILL_TOKEN_TTL_MS);
+    }
+    return frameIds;
+  }
+
+  private consumeQuickFillToken(tabId: number): boolean {
+    const expiry = this.pendingQuickFill.get(tabId);
+    this.pendingQuickFill.delete(tabId);
+    return expiry !== undefined && expiry > this.now();
+  }
+
   async hasMatchingLogin(url: string): Promise<boolean> {
     const items = await this.listItemsForUri(url);
     return items.some((item) => item.cipherType === "login" && item.domainMatched === true);
@@ -579,6 +610,9 @@ export class VaultRouter {
       case "vault:requestQuickFill": {
         if (caller.frameId !== 0) {
           throw new VaultError("forbidden", "Quick fill can only be requested by the top frame");
+        }
+        if (!this.consumeQuickFillToken(caller.tabId)) {
+          throw new VaultError("forbidden", "No quick fill is pending for this tab");
         }
         const frameIds = await dispatchQuickFill(
           caller.tabId,
