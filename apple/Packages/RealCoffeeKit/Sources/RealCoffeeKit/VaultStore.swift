@@ -59,6 +59,7 @@ public final class VaultStore {
             guard oldValue != isBiometricUnlockEnabled else {
                 return
             }
+            advanceBiometricKeyGeneration()
             if isBiometricUnlockEnabled {
                 storeBiometricKeyIfUnlocked()
             } else {
@@ -73,6 +74,7 @@ public final class VaultStore {
             guard oldValue != allowDevicePasscodeFallback, isBiometricUnlockEnabled else {
                 return
             }
+            advanceBiometricKeyGeneration()
             if status == .unlocked {
                 storeBiometricKeyIfUnlocked()
             } else {
@@ -124,6 +126,8 @@ public final class VaultStore {
     private var activeEngineBaseUrl: String?
     private var idleLockTask: Task<Void, Never>?
     private var sessionEpoch: UInt64 = 0
+    private var biometricKeyGeneration: UInt64 = 0
+    private let biometricKeyExecutor = BiometricKeyExecutor()
 
     public init(
         environment: AppEnvironment,
@@ -289,8 +293,6 @@ public final class VaultStore {
         let keychain = keychainStore
         let dbPath = environment.storagePaths.databaseURL.path
         let deviceName = environment.deviceName
-        let saveBiometricKey = isBiometricUnlockEnabled
-        let passcodeFallback = allowDevicePasscodeFallback
 
         sessionEpoch &+= 1
         let epoch = sessionEpoch
@@ -299,7 +301,6 @@ public final class VaultStore {
             engine: any FfiVaultEngineProtocol,
             outcome: FfiSignInOutcome,
             deviceId: String,
-            savedUserKey: Bool,
             snapshot: UnlockedSnapshot?
         ) in
             let existingMetadata = try keychain.loadAccountMetadata()
@@ -316,7 +317,7 @@ public final class VaultStore {
 
             switch outcome {
             case .twoFactorRequired:
-                return (activeEngine, outcome, deviceId, false, nil)
+                return (activeEngine, outcome, deviceId, nil)
             case .unlocked:
                 let metadata = KeychainAccountMetadata(
                     baseUrl: trimmedBaseUrl,
@@ -325,21 +326,12 @@ public final class VaultStore {
                 )
                 try keychain.saveAccountMetadata(metadata)
 
-                var savedKey = false
-                if saveBiometricKey {
-                    let userKeyBytes = try activeEngine.exportUserKeyForKeystore()
-                    savedKey = (try? keychain.saveUserKey(
-                        userKeyBytes,
-                        allowDevicePasscodeFallback: passcodeFallback
-                    )) != nil
-                }
-
                 if let tokens = try activeEngine.exportSessionForKeystore() {
                     try keychain.saveSessionTokens(tokens)
                 }
 
                 let snapshot = try Self.loadUnlockedSnapshot(from: activeEngine)
-                return (activeEngine, outcome, deviceId, savedKey, snapshot)
+                return (activeEngine, outcome, deviceId, snapshot)
             }
         }
 
@@ -347,12 +339,18 @@ public final class VaultStore {
             return result.outcome
         }
 
+        if case .unlocked = result.outcome {
+            await reconcileBiometricKeyAfterUnlock(engine: result.engine)
+            guard epoch == sessionEpoch else {
+                return result.outcome
+            }
+        }
+
         engine = result.engine
         activeEngineBaseUrl = trimmedBaseUrl
         if case .unlocked = result.outcome {
             self.baseUrl = trimmedBaseUrl
             self.email = normalizedEmail
-            self.hasBiometricKeyStored = result.savedUserKey || ((try? keychainStore.hasUserKey()) ?? false)
             self.status = .unlocked
             if let snapshot = result.snapshot {
                 applyUnlockedSnapshot(snapshot)
@@ -369,34 +367,25 @@ public final class VaultStore {
     public func unlockWithPassword(_ masterPassword: String) async throws {
         let activeEngine = try await resolveEngineForSession()
         let keychain = keychainStore
-        let saveBiometricKey = isBiometricUnlockEnabled
-        let passcodeFallback = allowDevicePasscodeFallback
         let epoch = sessionEpoch
 
-        let result = try await runDetached { () -> (snapshot: UnlockedSnapshot, savedUserKey: Bool) in
+        let snapshot = try await runDetached { () -> UnlockedSnapshot in
             try activeEngine.unlockWithPassword(masterPassword: masterPassword)
             try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
-
-            var savedKey = false
-            if saveBiometricKey {
-                let keyBytes = try activeEngine.exportUserKeyForKeystore()
-                savedKey = (try? keychain.saveUserKey(
-                    keyBytes,
-                    allowDevicePasscodeFallback: passcodeFallback
-                )) != nil
-            }
-
-            let snapshot = try Self.loadUnlockedSnapshot(from: activeEngine)
-            return (snapshot, savedKey)
+            return try Self.loadUnlockedSnapshot(from: activeEngine)
         }
 
         guard epoch == sessionEpoch else {
             return
         }
 
-        hasBiometricKeyStored = result.savedUserKey || ((try? keychainStore.hasUserKey()) ?? false)
+        await reconcileBiometricKeyAfterUnlock(engine: activeEngine)
+        guard epoch == sessionEpoch else {
+            return
+        }
+
         status = .unlocked
-        applyUnlockedSnapshot(result.snapshot)
+        applyUnlockedSnapshot(snapshot)
         await syncCredentialIdentitiesIfUnlocked()
         scheduleIdleAutoLockTimer()
     }
@@ -434,9 +423,9 @@ public final class VaultStore {
                 return try Self.loadUnlockedSnapshot(from: activeEngine)
             }
         } catch VaultStoreError.missingBiometricKey {
-            try? await runDetached {
+            _ = try? await biometricKeyExecutor.enqueue {
                 try keychain.deleteUserKey()
-            }
+            }.value
             hasBiometricKeyStored = false
             throw VaultStoreError.missingBiometricKey
         }
@@ -452,46 +441,81 @@ public final class VaultStore {
         scheduleIdleAutoLockTimer()
     }
 
-    private func storeBiometricKeyIfUnlocked() {
-        guard status == .unlocked, let activeEngine = engine else {
-            return
-        }
+    private func advanceBiometricKeyGeneration() {
+        biometricKeyGeneration &+= 1
+    }
+
+    private func enqueueBiometricKeySave(engine: any FfiVaultEngineProtocol) -> Task<Bool, Error> {
         let keychain = keychainStore
         let passcodeFallback = allowDevicePasscodeFallback
-        let epoch = sessionEpoch
-        Task { [weak self] in
-            guard let owner = self else {
-                return
-            }
-            let saved: Bool
+        return biometricKeyExecutor.enqueue { () -> Bool in
+            var saved = false
             do {
-                try await owner.runDetached { () -> Void in
-                    let keyBytes = try activeEngine.exportUserKeyForKeystore()
-                    try keychain.saveUserKey(keyBytes, allowDevicePasscodeFallback: passcodeFallback)
-                }
+                let keyBytes = try engine.exportUserKeyForKeystore()
+                try keychain.saveUserKey(keyBytes, allowDevicePasscodeFallback: passcodeFallback)
                 saved = true
             } catch {
                 saved = false
             }
-            guard let self, epoch == self.sessionEpoch else {
-                return
-            }
-            if saved, !self.isBiometricUnlockEnabled {
-                self.discardStoredBiometricKey()
-                return
-            }
-            self.hasBiometricKeyStored = saved
+            return saved || ((try? keychain.hasUserKey()) ?? false)
         }
     }
 
+    private func enqueueBiometricKeyRefresh() -> Task<Bool, Error> {
+        let keychain = keychainStore
+        return biometricKeyExecutor.enqueue { () -> Bool in
+            (try? keychain.hasUserKey()) ?? false
+        }
+    }
+
+    private func trackBiometricKeyCompletion(_ task: Task<Bool, Error>) {
+        let generation = biometricKeyGeneration
+        Task { [weak self] in
+            let stored = (try? await task.value) ?? false
+            self?.completeBiometricKeyOperation(generation: generation, stored: stored)
+        }
+    }
+
+    private func completeBiometricKeyOperation(generation: UInt64, stored: Bool) {
+        guard generation == biometricKeyGeneration else {
+            return
+        }
+        hasBiometricKeyStored = stored
+    }
+
+    private func reconcileBiometricKeyAfterUnlock(engine activeEngine: any FfiVaultEngineProtocol) async {
+        let generation = biometricKeyGeneration
+        let task = isBiometricUnlockEnabled
+            ? enqueueBiometricKeySave(engine: activeEngine)
+            : enqueueBiometricKeyRefresh()
+        let stored = (try? await task.value) ?? false
+        completeBiometricKeyOperation(generation: generation, stored: stored)
+    }
+
+    private func storeBiometricKeyIfUnlocked() {
+        guard status == .unlocked, let activeEngine = engine else {
+            return
+        }
+        trackBiometricKeyCompletion(enqueueBiometricKeySave(engine: activeEngine))
+    }
+
     private func discardStoredBiometricKey() {
-        try? keychainStore.deleteUserKey()
         hasBiometricKeyStored = false
+        let keychain = keychainStore
+        _ = biometricKeyExecutor.enqueue {
+            try keychain.deleteUserKey()
+        }
+    }
+
+    func settleBiometricKeyOperations() async {
+        await biometricKeyExecutor.settle()
     }
 
     public func lock() async throws {
         cancelIdleAutoLockTimer()
         sessionEpoch &+= 1
+        advanceBiometricKeyGeneration()
+        trackBiometricKeyCompletion(enqueueBiometricKeyRefresh())
         clearDecryptedCollections()
 
         guard let activeEngine = engine, status != .signedOut else {
@@ -508,6 +532,7 @@ public final class VaultStore {
     public func signOut() async throws {
         cancelIdleAutoLockTimer()
         sessionEpoch &+= 1
+        advanceBiometricKeyGeneration()
 
         let activeEngine = engine
         engine = nil
@@ -524,12 +549,12 @@ public final class VaultStore {
         userDefaults?.removeObject(forKey: DefaultsKey.frecencyMap)
 
         let keychain = keychainStore
-        try await runDetached {
+        try await biometricKeyExecutor.enqueue {
             if let activeEngine {
                 try activeEngine.signOut()
             }
             try keychain.clearAll()
-        }
+        }.value
         await clearCredentialIdentities()
     }
 

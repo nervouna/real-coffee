@@ -1146,6 +1146,7 @@ struct VaultStoreTests {
 
         store.isBiometricUnlockEnabled = false
         #expect(!store.hasBiometricKeyStored)
+        await store.settleBiometricKeyOperations()
         #expect(keychainBackend.deleteHistory.contains(userKeyQuery))
         #expect(!(try keychainBackend.exists(userKeyQuery)))
 
@@ -1161,6 +1162,7 @@ struct VaultStoreTests {
         store.isBiometricUnlockEnabled = false
         store.isBiometricUnlockEnabled = true
         #expect(!store.hasBiometricKeyStored)
+        await store.settleBiometricKeyOperations()
         #expect(!(try keychainBackend.exists(userKeyQuery)))
     }
 
@@ -1186,6 +1188,111 @@ struct VaultStoreTests {
         await #expect(throws: VaultStoreError.missingBiometricKey) {
             try await store.unlockWithBiometrics()
         }
+    }
+
+    @Test
+    @MainActor
+    func fallbackToggledOffOnOffLeavesKeyOnStrictestPolicy() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = makeStore(keychainBackend: keychainBackend, pasteboard: pasteboard, tempDir: tempDir)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let gate = ControlledSaveGate()
+        keychainBackend.saveGate = { gate.enter($0) }
+
+        store.allowDevicePasscodeFallback = false
+        store.allowDevicePasscodeFallback = true
+        store.allowDevicePasscodeFallback = false
+
+        gate.release { $0.accessControl == .biometryCurrentSet }
+        for _ in 0..<500 where gate.enteredCount < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        gate.releaseAll()
+        await store.settleBiometricKeyOperations()
+
+        #expect(
+            keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.accessControl
+                == .biometryCurrentSet
+        )
+        #expect(store.hasBiometricKeyStored)
+    }
+
+    @Test
+    @MainActor
+    func disablingBiometricsThenLockingWithSaveInFlightLeavesNoKey() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = makeStore(keychainBackend: keychainBackend, pasteboard: pasteboard, tempDir: tempDir)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        store.isBiometricUnlockEnabled = false
+        await store.settleBiometricKeyOperations()
+        let gate = ControlledSaveGate()
+        keychainBackend.saveGate = { gate.enter($0) }
+
+        store.isBiometricUnlockEnabled = true
+        for _ in 0..<500 where gate.enteredCount < 1 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        store.isBiometricUnlockEnabled = false
+        try await store.lock()
+        gate.releaseAll()
+        await store.settleBiometricKeyOperations()
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        #expect(!(try keychainBackend.exists(userKeyQuery)))
+        #expect(!store.hasBiometricKeyStored)
+    }
+
+    @Test
+    @MainActor
+    func passwordUnlockSaveRacingWithBiometricsToggleOffLeavesNoKey() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = makeStore(keychainBackend: keychainBackend, pasteboard: pasteboard, tempDir: tempDir)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await store.lock()
+        let gate = ControlledSaveGate()
+        keychainBackend.saveGate = { gate.enter($0) }
+
+        let unlock = Task { @MainActor in
+            try await store.unlockWithPassword("MasterPassword!2026")
+        }
+        for _ in 0..<500 where gate.enteredCount < 1 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        store.isBiometricUnlockEnabled = false
+        gate.releaseAll()
+        try await unlock.value
+        await store.settleBiometricKeyOperations()
+
+        #expect(store.status == .unlocked)
+        #expect(!(try keychainBackend.exists(userKeyQuery)))
+        #expect(!store.hasBiometricKeyStored)
     }
 
     @Test

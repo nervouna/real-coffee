@@ -16,9 +16,11 @@ final class MockKeychainBackend: KeychainBackend, @unchecked Sendable {
     var authenticationGate: (@Sendable () throws -> Void)?
     var authenticatedLoadError: Error?
     var saveError: Error?
+    var saveGate: (@Sendable (KeychainWriteRequest) -> Void)?
     var invalidatedOnRead = false
 
     func save(_ request: KeychainWriteRequest) throws {
+        saveGate?(request)
         try lock.withLock {
             if let saveError {
                 throw saveError
@@ -99,6 +101,41 @@ final class MockKeychainBackend: KeychainBackend, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return storage.count
+    }
+}
+
+final class ControlledSaveGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var entered = 0
+    private var openAll = false
+    private var releasable: [@Sendable (KeychainWriteRequest) -> Bool] = []
+
+    var enteredCount: Int {
+        condition.withLock { entered }
+    }
+
+    func enter(_ request: KeychainWriteRequest) {
+        condition.lock()
+        defer { condition.unlock() }
+        entered += 1
+        condition.broadcast()
+        while !openAll && !releasable.contains(where: { $0(request) }) {
+            condition.wait()
+        }
+    }
+
+    func release(matching predicate: @escaping @Sendable (KeychainWriteRequest) -> Bool) {
+        condition.withLock {
+            releasable.append(predicate)
+            condition.broadcast()
+        }
+    }
+
+    func releaseAll() {
+        condition.withLock {
+            openAll = true
+            condition.broadcast()
+        }
     }
 }
 
