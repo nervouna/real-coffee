@@ -34,7 +34,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-required_tools=(xcodegen xcodebuild codesign hdiutil shasum ditto)
+required_tools=(xcodegen xcodebuild codesign hdiutil shasum ditto python3)
 if [[ "${skip_notarize}" == false ]]; then
     required_tools+=(xcrun spctl)
 fi
@@ -102,7 +102,10 @@ xcodebuild -exportArchive \
 
 app_path="${export_dir}/RealCoffee.app"
 appex_path="${app_path}/Contents/PlugIns/RealCoffeeAutoFill.appex"
-host_path="${app_path}/Contents/Helpers/RealCoffeeNativeMessagingHost"
+host_app_path="${app_path}/Contents/Helpers/RealCoffeeNativeMessagingHost.app"
+host_path="${host_app_path}/Contents/MacOS/RealCoffeeNativeMessagingHost"
+host_plist_path="${host_app_path}/Contents/Info.plist"
+host_profile_path="${host_app_path}/Contents/embedded.provisionprofile"
 
 if [[ ! -d "${app_path}" ]]; then
     printf 'error: exported app bundle missing at %s\n' "${app_path}" >&2
@@ -114,8 +117,30 @@ if [[ ! -d "${appex_path}" ]]; then
     exit 1
 fi
 
-if [[ ! -x "${host_path}" ]]; then
-    printf 'error: embedded Native Messaging host missing at %s\n' "${host_path}" >&2
+if [[ ! -d "${host_app_path}" ]]; then
+    printf 'error: embedded Native Messaging helper app bundle missing at %s\n' "${host_app_path}" >&2
+    exit 1
+fi
+
+if [[ ! -f "${host_path}" || ! -x "${host_path}" ]]; then
+    printf 'error: embedded Native Messaging host binary missing at %s\n' "${host_path}" >&2
+    exit 1
+fi
+
+if [[ ! -f "${host_profile_path}" ]]; then
+    printf 'error: Native Messaging helper provisioning profile missing at %s\n' "${host_profile_path}" >&2
+    exit 1
+fi
+
+host_package_type="$(/usr/libexec/PlistBuddy -c 'Print :CFBundlePackageType' "${host_plist_path}" 2>/dev/null || true)"
+if [[ "${host_package_type}" != "APPL" ]]; then
+    printf 'error: Native Messaging helper CFBundlePackageType must be APPL (got %s)\n' "${host_package_type}" >&2
+    exit 1
+fi
+
+host_lsuielement="$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "${host_plist_path}" 2>/dev/null || true)"
+if [[ "${host_lsuielement}" != "true" && "${host_lsuielement}" != "1" ]]; then
+    printf 'error: Native Messaging helper LSUIElement must be true (got %s)\n' "${host_lsuielement}" >&2
     exit 1
 fi
 
@@ -147,23 +172,81 @@ verify_target_entitlements() {
 }
 
 current_sig_info="$(codesign -dvvv "${app_path}" 2>&1 || true)"
-host_sig_info="$(codesign -dvvv "${host_path}" 2>&1 || true)"
+host_sig_info="$(codesign -dvvv "${host_app_path}" 2>&1 || true)"
 if ! printf '%s\n' "${current_sig_info}" | grep -Fq "Authority=${signing_identity}" || ! printf '%s\n' "${host_sig_info}" | grep -Fq "Authority=${signing_identity}"; then
     resign_bundle "${appex_path}" "${work_dir}/appex.entitlements"
-    if ! codesign -d --entitlements "${work_dir}/host.entitlements" --xml "${host_path}" >/dev/null 2>&1; then
+    if ! codesign -d --entitlements "${work_dir}/host.entitlements" --xml "${host_app_path}" >/dev/null 2>&1; then
         render_host_entitlements "${work_dir}/host.entitlements"
     fi
-    codesign --force --options runtime --timestamp --sign "${signing_identity}" --entitlements "${work_dir}/host.entitlements" "${host_path}"
+    codesign --force --options runtime --timestamp --sign "${signing_identity}" --entitlements "${work_dir}/host.entitlements" "${host_app_path}"
     resign_bundle "${app_path}" "${work_dir}/app.entitlements"
 fi
 
-codesign --verify --strict --verbose=2 "${host_path}"
+codesign --verify --deep --strict --verbose=2 "${host_app_path}"
 codesign --verify --deep --strict --verbose=2 "${appex_path}"
 codesign --verify --deep --strict --verbose=2 "${app_path}"
 
-verify_target_entitlements "${host_path}" "Native Messaging host"
+verify_target_entitlements "${host_app_path}" "Native Messaging host"
 verify_target_entitlements "${appex_path}" "AutoFill extension"
 verify_target_entitlements "${app_path}" "RealCoffee.app"
+
+python3 - "${host_path}" <<'PY'
+import json
+import struct
+import subprocess
+import sys
+
+host_path = sys.argv[1]
+payload = json.dumps({"id": "pkg-smoke", "method": "ping"}).encode("utf-8")
+frame = struct.pack("<I", len(payload)) + payload
+
+proc = subprocess.run(
+    [host_path],
+    input=frame,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    timeout=15,
+    check=False,
+)
+
+if proc.returncode != 0:
+    sys.stderr.write(
+        f"error: Native Messaging host smoke check failed with exit code {proc.returncode}\n"
+    )
+    if proc.stderr:
+        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace") + "\n")
+    sys.exit(1)
+
+if len(proc.stdout) < 4:
+    sys.stderr.write("error: Native Messaging host returned truncated stdout\n")
+    sys.exit(1)
+
+(resp_len,) = struct.unpack("<I", proc.stdout[:4])
+resp_bytes = proc.stdout[4 : 4 + resp_len]
+if len(resp_bytes) != resp_len:
+    sys.stderr.write("error: Native Messaging host returned incomplete response frame\n")
+    sys.exit(1)
+
+response = json.loads(resp_bytes.decode("utf-8"))
+if response.get("id") != "pkg-smoke" or response.get("ok") is not True:
+    sys.stderr.write(f"error: unexpected ping response: {response}\n")
+    sys.exit(1)
+
+result = response.get("result")
+if not isinstance(result, dict) or "status" not in result or "version" not in result:
+    sys.stderr.write(f"error: missing status/version in ping result: {response}\n")
+    sys.exit(1)
+
+sanitized_result = {
+    "status": result.get("status"),
+    "canUnlockWithBiometrics": result.get("canUnlockWithBiometrics"),
+    "version": result.get("version"),
+}
+print(
+    "Native Messaging ping smoke check:",
+    json.dumps({"id": response.get("id"), "ok": response.get("ok"), "result": sanitized_result}),
+)
+PY
 
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${app_path}/Contents/Info.plist")"
 dmg_name="RealCoffee-${version}-macos-arm64.dmg"

@@ -70,7 +70,7 @@ targets:
           - "@executable_path/../Frameworks"
           - "@executable_path/../../../../Frameworks"
   RealCoffeeNativeMessagingHost:
-    type: tool
+    type: application
     platform: macOS
     sources:
       - path: RealCoffeeNativeMessagingHost
@@ -86,7 +86,6 @@ targets:
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: RealCoffeeNativeMessagingHost/Info.plist
-        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
         CODE_SIGN_ENTITLEMENTS: RealCoffeeNativeMessagingHost/RealCoffeeNativeMessagingHost.entitlements
         ENABLE_HARDENED_RUNTIME: YES
         SKIP_INSTALL: YES
@@ -95,6 +94,7 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - $(inherited)
           - "@executable_path/../Frameworks"
+          - "@executable_path/../../../../Frameworks"
   RealCoffeeAppTests:
     type: bundle.unit-test
     platform: macOS

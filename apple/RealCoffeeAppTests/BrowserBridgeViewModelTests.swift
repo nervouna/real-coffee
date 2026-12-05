@@ -16,7 +16,7 @@ struct BrowserBridgeViewModelTests {
             .appendingPathComponent("realcoffee-bridge-ui-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempAppSupport) }
 
-        let hostPath = "/tmp/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost"
+        let hostPath = "/tmp/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
         let viewModel = BrowserBridgeViewModel(
             userDefaults: defaults,
             hostBinaryPath: hostPath,

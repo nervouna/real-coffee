@@ -219,14 +219,28 @@ public enum NativeMessagingManifestInstaller {
         fileManager: FileManager = .default
     ) -> String? {
         let rawCandidates: [String?] = [
-            bundle.bundleURL.appendingPathComponent("Contents/Helpers/RealCoffeeNativeMessagingHost", isDirectory: false).path,
-            bundle.bundleURL.appendingPathComponent("Contents/MacOS/RealCoffeeNativeMessagingHost", isDirectory: false).path,
+            bundle.bundleURL
+                .appendingPathComponent(
+                    "Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost",
+                    isDirectory: false
+                ).path,
+            bundle.bundleURL
+                .appendingPathComponent("Contents/Helpers/RealCoffeeNativeMessagingHost", isDirectory: false)
+                .path,
+            bundle.bundleURL
+                .appendingPathComponent("Contents/MacOS/RealCoffeeNativeMessagingHost", isDirectory: false)
+                .path,
             bundle.url(forAuxiliaryExecutable: "RealCoffeeNativeMessagingHost")?.path,
         ]
         let candidates = rawCandidates.compactMap { $0 }
 
-        for candidate in candidates where fileManager.isExecutableFile(atPath: candidate) {
-            return candidate
+        for candidate in candidates {
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: candidate, isDirectory: &isDirectory),
+               !isDirectory.boolValue,
+               fileManager.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
         }
         return nil
     }
