@@ -1,0 +1,186 @@
+import Foundation
+import RealCoffeeKit
+import Testing
+@testable import RealCoffeeiOS
+
+@Suite
+struct iOSVaultAndSearchTests {
+    @Test
+    @MainActor
+    func categoryFolderAndSearchFrecencyFilteringWorkTogether() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        let workFolder = FfiVaultFolder(
+            id: "folder-work",
+            name: "Work",
+            creationDate: nil,
+            revisionDate: nil
+        )
+        let personalFolder = FfiVaultFolder(
+            id: "folder-personal",
+            name: "Personal",
+            creationDate: nil,
+            revisionDate: nil
+        )
+        harness.engine.storedFolders = [workFolder, personalFolder]
+        harness.engine.storedItems = [
+            iOSTestFixtures.login(
+                id: "login-work",
+                name: "Portal Alpha",
+                username: "alice@work.example",
+                password: "Strong!Password#1",
+                uri: "https://alpha.work.example",
+                folderId: workFolder.id,
+                favorite: true
+            ),
+            iOSTestFixtures.login(
+                id: "login-personal",
+                name: "Portal Beta",
+                username: "alice@home.example",
+                password: "Strong!Password#2",
+                uri: "https://beta.home.example",
+                folderId: personalFolder.id,
+                favorite: false
+            ),
+            iOSTestFixtures.secureNote(
+                id: "api-1",
+                name: "OpenAI Key",
+                notes: nil,
+                fields: [FfiVaultField(name: "api_key", fieldType: .hidden, value: "sk-1234567890", linkedId: nil)],
+                folderId: workFolder.id,
+                favorite: true
+            ),
+            iOSTestFixtures.secureNote(
+                id: "note-1",
+                name: "Recovery Codes",
+                notes: "Stored offline",
+                folderId: personalFolder.id
+            ),
+            iOSTestFixtures.card(id: "card-1", name: "Corporate Visa", folderId: workFolder.id),
+            iOSTestFixtures.identity(id: "id-1", name: "Alice Identity"),
+            iOSTestFixtures.login(id: "trash-1", name: "Old Account", deletedDate: "2026-12-01T00:00:00Z"),
+        ]
+
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let vm = VaultSplitViewModel()
+        vm.selectedSection = .allItems
+        #expect(vm.filteredItems(in: harness.store).count == 6)
+
+        vm.selectedSection = .logins
+        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["login-work", "login-personal"])
+
+        vm.selectedFolderId = workFolder.id
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["login-work"])
+
+        vm.selectedSection = .allItems
+        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["login-work", "api-1", "card-1"])
+
+        vm.selectedFolderId = nil
+        vm.selectedSection = .apiKeys
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["api-1"])
+
+        vm.selectedSection = .secureNotes
+        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["api-1", "note-1"])
+
+        vm.selectedSection = .cards
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["card-1"])
+
+        vm.selectedSection = .identities
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["id-1"])
+
+        vm.selectedSection = .trash
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["trash-1"])
+
+        vm.selectedSection = .allItems
+        for _ in 0..<10 {
+            harness.store.recordUsage(for: "login-personal")
+        }
+        vm.searchQuery = "Portal"
+        let searchIds = vm.filteredItems(in: harness.store).map(\.id)
+        #expect(searchIds.first == "login-personal")
+    }
+
+    @Test
+    @MainActor
+    func clipboardBannerTracksCopyAutoClearCountdownAndTotp() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.store.clipboardClearTimeoutSeconds = 30
+
+        let login = iOSTestFixtures.login(
+            id: "totp-item",
+            name: "GitHub",
+            username: "octocat",
+            password: "MySecretPassword!1",
+            totp: "JBSWY3DPEHPK3PXP"
+        )
+        harness.engine.storedItems = [login]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let banner = ClipboardBannerController()
+        let copyTime = Date(timeIntervalSince1970: 1_765_000_000)
+        banner.copySensitive(
+            "MySecretPassword!1",
+            label: "Password",
+            forItemId: login.id,
+            store: harness.store,
+            now: copyTime
+        )
+
+        #expect(banner.isVisible)
+        #expect(banner.copiedLabel == "Password")
+        #expect(banner.remainingSeconds(at: copyTime.addingTimeInterval(10)) == 20)
+        #expect(harness.pasteboard.string == "MySecretPassword!1")
+
+        try banner.copyTotp(for: login, timestampSecs: 59, store: harness.store, now: copyTime)
+        #expect(banner.copiedLabel == "TOTP Code")
+        #expect(harness.pasteboard.string?.count == 6)
+
+        banner.clearClipboardNow(store: harness.store)
+        #expect(!banner.isVisible)
+        #expect(harness.pasteboard.string == nil)
+    }
+
+    @Test
+    @MainActor
+    func crudTrashRestoreDeleteAndSyncFlow() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        harness.engine.storedItems = [iOSTestFixtures.login(id: "login-1", name: "GitHub")]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let vm = VaultSplitViewModel()
+        await vm.sync(store: harness.store)
+        #expect(harness.engine.syncCallCount == 1)
+
+        vm.newFolderName = "Cloud"
+        await vm.createFolder(store: harness.store)
+        #expect(harness.store.folders.map(\.name) == ["Cloud"])
+
+        await vm.softDelete(id: "login-1", store: harness.store)
+        #expect(harness.store.items.isEmpty)
+        #expect(harness.store.deletedItems.map(\.id) == ["login-1"])
+
+        await vm.restore(id: "login-1", store: harness.store)
+        #expect(harness.store.items.map(\.id) == ["login-1"])
+
+        await vm.deletePermanently(id: "login-1", store: harness.store)
+        #expect(harness.store.items.isEmpty)
+        #expect(harness.store.deletedItems.isEmpty)
+    }
+}

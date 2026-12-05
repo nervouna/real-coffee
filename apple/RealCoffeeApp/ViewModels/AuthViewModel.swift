@@ -6,6 +6,8 @@ import RealCoffeeKit
 @Observable
 final class AuthViewModel {
     static let defaultServerUrl = "https://vault.bitwarden.com"
+    private static let rememberedServerUrlKey = "realcoffee.rememberedServerUrl"
+    private static let rememberedEmailKey = "realcoffee.rememberedEmail"
 
     var serverUrl: String = AuthViewModel.defaultServerUrl
     var email: String = ""
@@ -20,6 +22,28 @@ final class AuthViewModel {
     var rememberDevice: Bool = true
     private(set) var hasAttemptedAutoBiometricUnlock: Bool = false
     private(set) var biometricUnlockAttemptCount: Int = 0
+
+    func loadRememberedAccount(from defaults: UserDefaults) {
+        if let savedServer = defaults.string(forKey: Self.rememberedServerUrlKey),
+           !savedServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            serverUrl = savedServer
+        }
+        if let savedEmail = defaults.string(forKey: Self.rememberedEmailKey),
+           !savedEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            email = savedEmail
+        }
+    }
+
+    func saveRememberedAccount(to defaults: UserDefaults) {
+        let trimmedUrl = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedUrl.isEmpty {
+            defaults.set(trimmedUrl, forKey: Self.rememberedServerUrlKey)
+        }
+        if !trimmedEmail.isEmpty {
+            defaults.set(trimmedEmail, forKey: Self.rememberedEmailKey)
+        }
+    }
 
     func syncFromStore(_ store: VaultStore) {
         if let baseUrl = store.baseUrl, !baseUrl.isEmpty {
@@ -216,7 +240,12 @@ final class AuthViewModel {
         if let bioError = error as? BiometricAuthError {
             switch bioError {
             case .unavailable(let message), .failed(let message): return message
-            case .cancelled: return "Touch ID cancelled."
+            case .cancelled:
+                #if os(iOS)
+                return "Face ID cancelled."
+                #else
+                return "Touch ID cancelled."
+                #endif
             case .userFallback: return "Enter master password to unlock."
             }
         }

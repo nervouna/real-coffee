@@ -35,6 +35,7 @@ enum ItemEditorMode: Identifiable {
 @Observable
 final class VaultSplitViewModel {
     var selectedSection: VaultSidebarSection = .allItems
+    var selectedFolderId: String?
     var selectedItemId: String?
     var searchQuery: String = ""
     var searchFocusRequestToken: Int = 0
@@ -69,6 +70,11 @@ final class VaultSplitViewModel {
         section: VaultSidebarSection,
         store: VaultStore
     ) -> Bool {
+        if let selectedFolderId, case .folder = section {
+            _ = selectedFolderId
+        } else if let selectedFolderId, section != .trash, item.folderId != selectedFolderId {
+            return false
+        }
         switch section {
         case .allItems:
             return item.deletedDate == nil
