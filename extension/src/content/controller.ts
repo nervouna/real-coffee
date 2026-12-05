@@ -278,6 +278,15 @@ export class ContentController {
     }
   }
 
+  private async handBackQuickFill(): Promise<boolean> {
+    try {
+      const res = await this.sendRuntimeMessage({ type: "vault:requestQuickFill" });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
   private async handleQuickFill(): Promise<void> {
     await this.loadSettings();
     let statusRes = await this.sendRuntimeMessage({ type: "vault:getStatus" });
@@ -303,6 +312,9 @@ export class ContentController {
           return;
         }
         status = unlockRes.result;
+        if (await this.handBackQuickFill()) {
+          return;
+        }
       } else {
         if (anchor) {
           this.dropdown.openLocked(anchor, "wasm");

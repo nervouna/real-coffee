@@ -113,7 +113,7 @@ export function renderMatchesView(state: PopupState, controller: PopupController
           disabled: !item.username,
           onClick: () => {
             if (item.username) {
-              void controller.copyText(item.username, "username", false);
+              void controller.copyText(item.username, "username", false, item.id);
             }
           },
         }),

@@ -35,7 +35,7 @@ test("esbuild output contains valid MV3 manifest, entrypoints, and rc_wasm.wasm 
     "alarms",
     "activeTab",
     "tabs",
-    "scripting",
+    "webNavigation",
     "offscreen",
     "clipboardWrite",
   ]);

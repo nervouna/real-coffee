@@ -1,5 +1,4 @@
 import { NativeClient } from "../bridge/nativeClient.ts";
-import type { ContentScriptPushMessage } from "../shared/messages.ts";
 import { StandaloneVault } from "../vault/standaloneVault.ts";
 import {
   SettingsStore,
@@ -31,7 +30,7 @@ const router = new VaultRouter({
 });
 
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (
       message &&
       typeof message === "object" &&
@@ -41,7 +40,7 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     ) {
       return false;
     }
-    void router.handleRuntimeMessage(message).then(sendResponse);
+    void router.handleRuntimeMessage(message, sender).then(sendResponse);
     return true;
   });
 }
@@ -52,14 +51,17 @@ if (typeof chrome !== "undefined" && chrome.alarms?.onAlarm) {
   });
 }
 
+async function quickFillTab(tabId: number): Promise<void> {
+  await router.startQuickFill(tabId);
+}
+
 if (typeof chrome !== "undefined" && chrome.commands?.onCommand) {
   chrome.commands.onCommand.addListener((command, tab) => {
     if (command !== "quick-fill") {
       return;
     }
-    const push: ContentScriptPushMessage = { type: "content:quickFill" };
     if (tab?.id !== undefined) {
-      void chrome.tabs.sendMessage(tab.id, push).catch(() => {});
+      void quickFillTab(tab.id).catch(() => {});
       return;
     }
     void chrome.tabs
@@ -67,7 +69,7 @@ if (typeof chrome !== "undefined" && chrome.commands?.onCommand) {
       .then((tabs) => {
         const activeId = tabs[0]?.id;
         if (activeId !== undefined) {
-          return chrome.tabs.sendMessage(activeId, push);
+          return quickFillTab(activeId);
         }
         return undefined;
       })

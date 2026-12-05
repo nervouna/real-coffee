@@ -139,6 +139,7 @@ test("tab matches load active tab items, fill credentials + auto-copy TOTP, and 
   assert.equal(mock.calls.tabMessages.length, 1);
   assert.deepEqual(mock.calls.tabMessages[0], {
     tabId: 77,
+    frameId: 0,
     message: {
       type: "content:fillCredentials",
       itemId: "login-1",

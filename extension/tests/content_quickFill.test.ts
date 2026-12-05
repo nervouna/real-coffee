@@ -232,6 +232,12 @@ test("quick-fill triggers Touch ID unlock when locked in Native mode and fills o
             result: { item: makeItem("item-1", "alice@example.com", "pw-biometric") },
           } as unknown as RuntimeResponseFor<K>;
         }
+        if (req.type === "vault:requestQuickFill") {
+          return {
+            ok: false,
+            error: { code: "forbidden", message: "No quick fill is pending for this tab" },
+          } as unknown as RuntimeResponseFor<K>;
+        }
         throw new Error(`Unexpected request ${req.type}`);
       },
     });
@@ -240,6 +246,98 @@ test("quick-fill triggers Touch ID unlock when locked in Native mode and fills o
     assert.ok(called.includes("vault:unlockWithBiometrics"));
     assert.equal((userInput as unknown as HTMLInputElement).value, "alice@example.com");
     assert.equal((passInput as unknown as HTMLInputElement).value, "pw-biometric");
+    controller.destroy();
+  } finally {
+    restore();
+  }
+});
+
+test("quick-fill after unlock with no own match asks the router once to re-run frame matching", async () => {
+  const restore = installDomGlobals();
+  try {
+    const doc = new MockDocument();
+    let locked = true;
+    const called: string[] = [];
+    const controller = new ContentController({
+      doc: doc as unknown as Document,
+      sendRuntimeMessage: async <K extends RuntimeRequest["type"]>(
+        request: Extract<RuntimeRequest, { type: K }>,
+      ): Promise<RuntimeResponseFor<K>> => {
+        const req = request as RuntimeRequest;
+        called.push(req.type);
+        if (req.type === "vault:getSettings") {
+          return { ok: true, result: DEFAULT_SETTINGS } as unknown as RuntimeResponseFor<K>;
+        }
+        if (req.type === "vault:getStatus") {
+          return {
+            ok: true,
+            result: makeStatus({ status: locked ? "locked" : "unlocked" }),
+          } as unknown as RuntimeResponseFor<K>;
+        }
+        if (req.type === "vault:unlockWithBiometrics") {
+          locked = false;
+          return { ok: true, result: makeStatus() } as unknown as RuntimeResponseFor<K>;
+        }
+        if (req.type === "vault:listItemsForUri") {
+          return { ok: true, result: { items: [] } } as unknown as RuntimeResponseFor<K>;
+        }
+        if (req.type === "vault:requestQuickFill") {
+          return { ok: true, result: { frameIds: [2] } } as unknown as RuntimeResponseFor<K>;
+        }
+        throw new Error(`Unexpected request ${req.type}`);
+      },
+    });
+
+    await controller.handlePushMessage({ type: "content:quickFill" });
+    assert.equal(called.filter((type) => type === "vault:requestQuickFill").length, 1);
+    controller.destroy();
+  } finally {
+    restore();
+  }
+});
+
+test("quick-fill after unlock hands back to the router even when the top URL matches", async () => {
+  const restore = installDomGlobals();
+  try {
+    const doc = new MockDocument();
+    let locked = true;
+    const called: string[] = [];
+    const controller = new ContentController({
+      doc: doc as unknown as Document,
+      sendRuntimeMessage: async <K extends RuntimeRequest["type"]>(
+        request: Extract<RuntimeRequest, { type: K }>,
+      ): Promise<RuntimeResponseFor<K>> => {
+        const req = request as RuntimeRequest;
+        called.push(req.type);
+        if (req.type === "vault:getSettings") {
+          return { ok: true, result: DEFAULT_SETTINGS } as unknown as RuntimeResponseFor<K>;
+        }
+        if (req.type === "vault:getStatus") {
+          return {
+            ok: true,
+            result: makeStatus({ status: locked ? "locked" : "unlocked" }),
+          } as unknown as RuntimeResponseFor<K>;
+        }
+        if (req.type === "vault:unlockWithBiometrics") {
+          locked = false;
+          return { ok: true, result: makeStatus() } as unknown as RuntimeResponseFor<K>;
+        }
+        if (req.type === "vault:listItemsForUri") {
+          return {
+            ok: true,
+            result: { items: [makeSummary("item-1", "Example", "alice@example.com", false)] },
+          } as unknown as RuntimeResponseFor<K>;
+        }
+        if (req.type === "vault:requestQuickFill") {
+          return { ok: true, result: { frameIds: [0, 2] } } as unknown as RuntimeResponseFor<K>;
+        }
+        throw new Error(`Unexpected request ${req.type}`);
+      },
+    });
+
+    await controller.handlePushMessage({ type: "content:quickFill" });
+    assert.equal(called.filter((type) => type === "vault:requestQuickFill").length, 1);
+    assert.ok(!called.includes("vault:getItem"));
     controller.destroy();
   } finally {
     restore();

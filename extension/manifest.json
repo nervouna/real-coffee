@@ -9,7 +9,7 @@
     "alarms",
     "activeTab",
     "tabs",
-    "scripting",
+    "webNavigation",
     "offscreen",
     "clipboardWrite"
   ],

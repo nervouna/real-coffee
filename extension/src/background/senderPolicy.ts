@@ -1,0 +1,168 @@
+import {
+  DEFAULT_SETTINGS,
+  VaultError,
+  type ExtensionSettings,
+  type VaultFido2Credential,
+  type VaultItem,
+  type VaultStatus,
+} from "../shared/types.ts";
+
+export interface SenderLike {
+  id?: string;
+  url?: string;
+  origin?: string;
+  frameId?: number;
+  tab?: { id?: number };
+}
+
+export interface RuntimeIdentity {
+  id: string;
+  baseUrl: string;
+}
+
+export interface ContentCaller {
+  kind: "content";
+  tabId: number;
+  frameId: number;
+  url: string;
+  origin: string;
+}
+
+export type Caller = { kind: "privileged" } | ContentCaller;
+
+export const TOTP_PLACEHOLDER = "redacted";
+
+export const CONTENT_ALLOWED_TYPES: ReadonlySet<string> = new Set([
+  "vault:getStatus",
+  "vault:getSettings",
+  "vault:unlockWithBiometrics",
+  "vault:requestQuickFill",
+  "vault:listItemsForUri",
+  "vault:getItem",
+  "vault:generateTotp",
+  "vault:createItem",
+  "vault:updateItem",
+  "vault:listPasskeysForRp",
+  "vault:createPasskey",
+  "vault:assertPasskey",
+  "clipboard:copy",
+]);
+
+export function defaultRuntimeIdentity(): RuntimeIdentity | undefined {
+  if (typeof chrome === "undefined" || !chrome.runtime?.id) {
+    return undefined;
+  }
+  return { id: chrome.runtime.id, baseUrl: chrome.runtime.getURL("") };
+}
+
+export function parseWebUrl(value: unknown): URL | null {
+  if (typeof value !== "string" || !value) {
+    return null;
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    if (parsed.origin === "null") {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function classifySender(
+  sender: SenderLike,
+  identity: RuntimeIdentity | undefined,
+): Caller | null {
+  if (!sender || typeof sender !== "object" || !identity || sender.id !== identity.id) {
+    return null;
+  }
+  if (sender.tab) {
+    const tabId = sender.tab.id;
+    const parsed = parseWebUrl(sender.url);
+    if (typeof tabId !== "number" || !parsed) {
+      return null;
+    }
+    if (sender.origin !== parsed.origin) {
+      return null;
+    }
+    return {
+      kind: "content",
+      tabId,
+      frameId: typeof sender.frameId === "number" ? sender.frameId : 0,
+      url: parsed.href,
+      origin: parsed.origin,
+    };
+  }
+  if (typeof sender.url === "string" && identity.baseUrl && sender.url.startsWith(identity.baseUrl)) {
+    return { kind: "privileged" };
+  }
+  return null;
+}
+
+export function assertSameOrigin(caller: ContentCaller, value: unknown, label: string): void {
+  const parsed = parseWebUrl(value);
+  if (!parsed || parsed.origin !== caller.origin) {
+    throw new VaultError("forbidden", `${label} does not match the requesting frame`);
+  }
+}
+
+export function sanitizeStatus(status: VaultStatus): VaultStatus {
+  return {
+    ...status,
+    email: null,
+    baseUrl: null,
+    lastSyncAt: null,
+    version: null,
+  };
+}
+
+export function sanitizeSettings(settings: ExtensionSettings): ExtensionSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    defaultUriMatchMode: settings.defaultUriMatchMode,
+    autofillOnPageLoad: settings.autofillOnPageLoad,
+    showInlineMenu: settings.showInlineMenu,
+    askToSaveLogins: settings.askToSaveLogins,
+  };
+}
+
+function stripFido2(credential: VaultFido2Credential): VaultFido2Credential {
+  const { keyValue: _keyValue, ...rest } = credential;
+  return rest as VaultFido2Credential;
+}
+
+export function toFillItem(item: VaultItem): VaultItem {
+  const login = item.login;
+  return {
+    id: item.id,
+    organizationId: item.organizationId,
+    folderId: item.folderId,
+    cipherType: item.cipherType,
+    name: item.name,
+    notes: null,
+    favorite: item.favorite,
+    reprompt: item.reprompt,
+    fields: [],
+    login: login
+      ? {
+          username: login.username,
+          password: login.password,
+          totp: login.totp ? TOTP_PLACEHOLDER : null,
+          uris: login.uris,
+          passwordRevisionDate: login.passwordRevisionDate ?? null,
+          fido2Credentials: (login.fido2Credentials ?? []).map(stripFido2),
+        }
+      : null,
+    secureNote: null,
+    card: null,
+    identity: null,
+    totpCode: item.totpCode ?? null,
+    revisionDate: item.revisionDate,
+    creationDate: item.creationDate,
+    deletedDate: item.deletedDate,
+  };
+}

@@ -368,6 +368,7 @@ export type VaultErrorCode =
   | "biometricsUnavailable"
   | "authFailed"
   | "invalidRequest"
+  | "forbidden"
   | "notFound"
   | "networkError"
   | "syncInProgress"

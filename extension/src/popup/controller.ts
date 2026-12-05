@@ -1,3 +1,4 @@
+import { selectMatchingFrameIds } from "../shared/frames.ts";
 import { redactSecrets, safeErrorMessage } from "../shared/redact.ts";
 import {
   DEFAULT_SETTINGS,
@@ -557,13 +558,32 @@ export class PopupController {
     }
 
     try {
-      await this.env.sendTabMessage(this.state.activeTab.id, {
-        type: "content:fillCredentials",
-        itemId: item.id,
-        username: item.login?.username ?? null,
-        password: item.login?.password ?? null,
-        totp: totpValue,
+      const tabId = this.state.activeTab.id;
+      const frames = await this.env.getTabFrames(tabId);
+      const frameIds = await selectMatchingFrameIds(frames, async (url) => {
+        const res = await this.env.sendRuntimeMessage({ type: "vault:listItemsForUri", uri: url });
+        return res.ok && res.result.items.some((entry) => entry.id === item.id && entry.domainMatched);
       });
+      if (frameIds.length === 0) {
+        this.setState({
+          busyAction: null,
+          notice: { kind: "error", message: "No frame on this page matches the selected login" },
+        });
+        return;
+      }
+      for (const frameId of frameIds) {
+        await this.env.sendTabMessage(
+          tabId,
+          {
+            type: "content:fillCredentials",
+            itemId: item.id,
+            username: item.login?.username ?? null,
+            password: item.login?.password ?? null,
+            totp: totpValue,
+          },
+          frameId,
+        );
+      }
     } catch (error) {
       this.setState({
         busyAction: null,
@@ -579,6 +599,7 @@ export class PopupController {
         type: "clipboard:copy",
         text: totpValue,
         isSensitive: true,
+        itemId: item.id,
       });
     }
 
@@ -594,7 +615,12 @@ export class PopupController {
     });
   }
 
-  async copyText(text: string, label: string, isSensitive: boolean): Promise<void> {
+  async copyText(
+    text: string,
+    label: string,
+    isSensitive: boolean,
+    itemId?: string,
+  ): Promise<void> {
     if (!text) {
       this.setNotice({ kind: "info", message: `No ${label.toLowerCase()} to copy` });
       return;
@@ -603,6 +629,7 @@ export class PopupController {
       type: "clipboard:copy",
       text,
       isSensitive,
+      ...(itemId ? { itemId } : {}),
     });
     if (!res.ok) {
       this.setNotice(this.errorNotice(res.error.message, [text]));
@@ -627,7 +654,7 @@ export class PopupController {
       return;
     }
     const pw = res.result.item.login?.password ?? "";
-    await this.copyText(pw, "password", true);
+    await this.copyText(pw, "password", true, itemId);
   }
 
   async copyItemTotp(itemId: string): Promise<void> {
@@ -636,7 +663,7 @@ export class PopupController {
       cached && cached.code && cached.remainingSeconds > 0
         ? cached.code
         : (await this.loadTotpForItem(itemId))?.code ?? "";
-    await this.copyText(code, "TOTP code", true);
+    await this.copyText(code, "TOTP code", true, itemId);
   }
 
   private async loadFolders(): Promise<void> {
