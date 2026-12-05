@@ -102,6 +102,7 @@ xcodebuild -exportArchive \
 
 app_path="${export_dir}/RealCoffee.app"
 appex_path="${app_path}/Contents/PlugIns/RealCoffeeAutoFill.appex"
+host_path="${app_path}/Contents/Helpers/RealCoffeeNativeMessagingHost"
 
 if [[ ! -d "${app_path}" ]]; then
     printf 'error: exported app bundle missing at %s\n' "${app_path}" >&2
@@ -113,6 +114,11 @@ if [[ ! -d "${appex_path}" ]]; then
     exit 1
 fi
 
+if [[ ! -x "${host_path}" ]]; then
+    printf 'error: embedded Native Messaging host missing at %s\n' "${host_path}" >&2
+    exit 1
+fi
+
 resign_bundle() {
     local target="$1"
     local ent_plist="$2"
@@ -120,10 +126,31 @@ resign_bundle() {
     codesign --force --options runtime --timestamp --sign "${signing_identity}" --entitlements "${ent_plist}" "${target}"
 }
 
-current_sig_info="$(codesign -dvvv "${app_path}" 2>&1)"
-if ! printf '%s\n' "${current_sig_info}" | grep -Fq "Authority=${signing_identity}"; then
+render_host_entitlements() {
+    local output_plist="$1"
+    sed "s/\$(AppIdentifierPrefix)/${team_id}./g" "apple/RealCoffeeNativeMessagingHost/RealCoffeeNativeMessagingHost.entitlements" > "${output_plist}"
+}
+
+current_sig_info="$(codesign -dvvv "${app_path}" 2>&1 || true)"
+host_sig_info="$(codesign -dvvv "${host_path}" 2>&1 || true)"
+if ! printf '%s\n' "${current_sig_info}" | grep -Fq "Authority=${signing_identity}" || ! printf '%s\n' "${host_sig_info}" | grep -Fq "Authority=${signing_identity}"; then
     resign_bundle "${appex_path}" "${work_dir}/appex.entitlements"
+    if ! codesign -d --entitlements "${work_dir}/host.entitlements" --xml "${host_path}" >/dev/null 2>&1; then
+        render_host_entitlements "${work_dir}/host.entitlements"
+    fi
+    codesign --force --options runtime --timestamp --sign "${signing_identity}" --entitlements "${work_dir}/host.entitlements" "${host_path}"
     resign_bundle "${app_path}" "${work_dir}/app.entitlements"
+fi
+
+codesign --verify --strict --verbose=2 "${host_path}"
+host_entitlements="$(codesign -d --entitlements - --xml "${host_path}" 2>/dev/null || true)"
+if ! printf '%s\n' "${host_entitlements}" | grep -Fq "group.com.nervouna.realcoffee"; then
+    printf 'error: Native Messaging host missing app group entitlement\n' >&2
+    exit 1
+fi
+if ! printf '%s\n' "${host_entitlements}" | grep -Fq "com.nervouna.realcoffee.shared"; then
+    printf 'error: Native Messaging host missing keychain access group entitlement\n' >&2
+    exit 1
 fi
 
 codesign --verify --deep --strict --verbose=2 "${appex_path}"

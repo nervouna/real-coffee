@@ -1,0 +1,526 @@
+import Foundation
+
+public enum NativeMessagingRequestId: Codable, Sendable, Equatable, Hashable, ExpressibleByStringLiteral, ExpressibleByIntegerLiteral {
+    case string(String)
+    case int(Int)
+
+    public init(stringLiteral value: String) {
+        self = .string(value)
+    }
+
+    public init(integerLiteral value: Int) {
+        self = .int(value)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let intValue = try? container.decode(Int.self) {
+            self = .int(intValue)
+            return
+        }
+        if let stringValue = try? container.decode(String.self) {
+            self = .string(stringValue)
+            return
+        }
+        throw DecodingError.typeMismatch(
+            NativeMessagingRequestId.self,
+            DecodingError.Context(
+                codingPath: decoder.codingPath,
+                debugDescription: "Expected string or integer request id."
+            )
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let value):
+            try container.encode(value)
+        case .int(let value):
+            try container.encode(value)
+        }
+    }
+}
+
+public enum JSONValue: Codable, Sendable, Equatable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let boolValue = try? container.decode(Bool.self) {
+            self = .bool(boolValue)
+        } else if let intValue = try? container.decode(Int64.self) {
+            self = .int(intValue)
+        } else if let doubleValue = try? container.decode(Double.self) {
+            self = .double(doubleValue)
+        } else if let stringValue = try? container.decode(String.self) {
+            self = .string(stringValue)
+        } else if let arrayValue = try? container.decode([JSONValue].self) {
+            self = .array(arrayValue)
+        } else if let objectValue = try? container.decode([String: JSONValue].self) {
+            self = .object(objectValue)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unsupported JSON value."
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let value):
+            try container.encode(value)
+        case .int(let value):
+            try container.encode(value)
+        case .double(let value):
+            try container.encode(value)
+        case .string(let value):
+            try container.encode(value)
+        case .array(let value):
+            try container.encode(value)
+        case .object(let value):
+            try container.encode(value)
+        }
+    }
+
+    public func decode<T: Decodable>(
+        _ type: T.Type,
+        decoder: JSONDecoder = JSONDecoder()
+    ) throws -> T {
+        let data = try JSONEncoder().encode(self)
+        return try decoder.decode(type, from: data)
+    }
+
+    public static func fromEncodable<T: Encodable>(
+        _ value: T,
+        encoder: JSONEncoder = JSONEncoder()
+    ) throws -> JSONValue {
+        let data = try encoder.encode(value)
+        return try JSONDecoder().decode(JSONValue.self, from: data)
+    }
+}
+
+public struct NativeMessagingRequest: Codable, Sendable, Equatable {
+    public let id: NativeMessagingRequestId?
+    public let method: String
+    public let params: JSONValue?
+
+    public init(
+        id: NativeMessagingRequestId? = nil,
+        method: String,
+        params: JSONValue? = nil
+    ) {
+        self.id = id
+        self.method = method
+        self.params = params
+    }
+}
+
+public enum NativeMessagingErrorCode: String, Codable, Sendable, Equatable {
+    case notSignedIn
+    case locked
+    case biometricsCancelled
+    case biometricsUnavailable
+    case authFailed
+    case invalidRequest
+    case notFound
+    case networkError
+    case syncInProgress
+    case conflict
+    case internalError
+}
+
+public struct NativeMessagingErrorPayload: Codable, Sendable, Equatable {
+    public let code: NativeMessagingErrorCode
+    public let message: String
+
+    public init(code: NativeMessagingErrorCode, message: String) {
+        self.code = code
+        self.message = message
+    }
+}
+
+public struct NativeMessagingResponse: Codable, Sendable, Equatable {
+    public let id: NativeMessagingRequestId?
+    public let ok: Bool
+    public let result: JSONValue?
+    public let error: NativeMessagingErrorPayload?
+
+    public init(
+        id: NativeMessagingRequestId?,
+        ok: Bool,
+        result: JSONValue? = nil,
+        error: NativeMessagingErrorPayload? = nil
+    ) {
+        self.id = id
+        self.ok = ok
+        self.result = result
+        self.error = error
+    }
+
+    public static func success<T: Encodable>(
+        id: NativeMessagingRequestId?,
+        result: T
+    ) throws -> NativeMessagingResponse {
+        let encoded = try JSONValue.fromEncodable(result)
+        return NativeMessagingResponse(id: id, ok: true, result: encoded, error: nil)
+    }
+
+    public static func failure(
+        id: NativeMessagingRequestId?,
+        code: NativeMessagingErrorCode,
+        message: String
+    ) -> NativeMessagingResponse {
+        NativeMessagingResponse(
+            id: id,
+            ok: false,
+            result: nil,
+            error: NativeMessagingErrorPayload(code: code, message: message)
+        )
+    }
+
+    public func decodeResult<T: Decodable>(_ type: T.Type) throws -> T {
+        guard let result else {
+            throw DecodingError.valueNotFound(
+                type,
+                DecodingError.Context(
+                    codingPath: [],
+                    debugDescription: "Response does not contain a result payload."
+                )
+            )
+        }
+        return try result.decode(type)
+    }
+}
+
+public struct NativeVaultStatusResult: Codable, Sendable, Equatable {
+    public let status: String
+    public let email: String?
+    public let baseUrl: String?
+    public let canUnlockWithBiometrics: Bool
+    public let lastSyncAt: String?
+    public let version: String
+
+    public init(
+        status: String,
+        email: String?,
+        baseUrl: String?,
+        canUnlockWithBiometrics: Bool,
+        lastSyncAt: String?,
+        version: String
+    ) {
+        self.status = status
+        self.email = email
+        self.baseUrl = baseUrl
+        self.canUnlockWithBiometrics = canUnlockWithBiometrics
+        self.lastSyncAt = lastSyncAt
+        self.version = version
+    }
+}
+
+public struct NativeSyncResult: Codable, Sendable, Equatable {
+    public let ciphers: UInt64
+    public let folders: UInt64
+    public let collections: UInt64
+    public let syncedAtMs: Int64
+    public let lastSyncAt: String?
+
+    public init(
+        ciphers: UInt64,
+        folders: UInt64,
+        collections: UInt64,
+        syncedAtMs: Int64,
+        lastSyncAt: String?
+    ) {
+        self.ciphers = ciphers
+        self.folders = folders
+        self.collections = collections
+        self.syncedAtMs = syncedAtMs
+        self.lastSyncAt = lastSyncAt
+    }
+}
+
+public struct NativeVaultLoginUriDTO: Codable, Sendable, Equatable {
+    public let uri: String?
+    public let matchType: UInt8?
+
+    public init(uri: String?, matchType: UInt8? = nil) {
+        self.uri = uri
+        self.matchType = matchType
+    }
+}
+
+public struct NativeVaultFieldDTO: Codable, Sendable, Equatable {
+    public let name: String?
+    public let fieldType: String
+    public let value: String?
+    public let linkedId: UInt32?
+
+    public init(
+        name: String?,
+        fieldType: String = "text",
+        value: String?,
+        linkedId: UInt32? = nil
+    ) {
+        self.name = name
+        self.fieldType = fieldType
+        self.value = value
+        self.linkedId = linkedId
+    }
+}
+
+public struct NativeVaultItemSummary: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let cipherType: String
+    public let folderId: String?
+    public let favorite: Bool
+    public let reprompt: UInt8?
+    public let username: String?
+    public let uris: [NativeVaultLoginUriDTO]
+    public let hasTotp: Bool
+    public let score: Int64
+    public let domainMatched: Bool
+    public let matchedFields: [String]
+}
+
+public struct NativeItemListResult: Codable, Sendable, Equatable {
+    public let items: [NativeVaultItemSummary]
+
+    public init(items: [NativeVaultItemSummary]) {
+        self.items = items
+    }
+}
+
+public struct NativeTotpResult: Codable, Sendable, Equatable {
+    public let code: String
+    public let periodSeconds: UInt64
+    public let remainingSeconds: UInt64
+
+    public init(code: String, periodSeconds: UInt64, remainingSeconds: UInt64) {
+        self.code = code
+        self.periodSeconds = periodSeconds
+        self.remainingSeconds = remainingSeconds
+    }
+}
+
+public struct NativeVaultLoginDTO: Codable, Sendable, Equatable {
+    public let username: String?
+    public let password: String?
+    public let totp: String?
+    public let uris: [NativeVaultLoginUriDTO]?
+
+    public init(
+        username: String? = nil,
+        password: String? = nil,
+        totp: String? = nil,
+        uris: [NativeVaultLoginUriDTO]? = nil
+    ) {
+        self.username = username
+        self.password = password
+        self.totp = totp
+        self.uris = uris
+    }
+}
+
+public struct NativeVaultSecureNoteDTO: Codable, Sendable, Equatable {
+    public let noteType: UInt8
+
+    public init(noteType: UInt8 = 0) {
+        self.noteType = noteType
+    }
+}
+
+public struct NativeVaultCardDTO: Codable, Sendable, Equatable {
+    public let cardholderName: String?
+    public let brand: String?
+    public let number: String?
+    public let expMonth: String?
+    public let expYear: String?
+    public let code: String?
+}
+
+public struct NativeVaultIdentityDTO: Codable, Sendable, Equatable {
+    public let title: String?
+    public let firstName: String?
+    public let middleName: String?
+    public let lastName: String?
+    public let address1: String?
+    public let address2: String?
+    public let address3: String?
+    public let city: String?
+    public let state: String?
+    public let postalCode: String?
+    public let country: String?
+    public let company: String?
+    public let email: String?
+    public let phone: String?
+    public let ssn: String?
+    public let username: String?
+    public let passportNumber: String?
+    public let licenseNumber: String?
+}
+
+public struct NativeVaultItemDetail: Codable, Sendable, Equatable {
+    public let id: String
+    public let organizationId: String?
+    public let folderId: String?
+    public let cipherType: String
+    public let name: String
+    public let notes: String?
+    public let favorite: Bool
+    public let reprompt: UInt8?
+    public let fields: [NativeVaultFieldDTO]
+    public let login: NativeVaultLoginDTO?
+    public let secureNote: NativeVaultSecureNoteDTO?
+    public let card: NativeVaultCardDTO?
+    public let identity: NativeVaultIdentityDTO?
+    public let totpCode: NativeTotpResult?
+    public let revisionDate: String?
+    public let creationDate: String?
+    public let deletedDate: String?
+}
+
+public struct NativePasswordGenerationResult: Codable, Sendable, Equatable {
+    public let password: String
+
+    public init(password: String) {
+        self.password = password
+    }
+}
+
+public struct NativePassphraseGenerationResult: Codable, Sendable, Equatable {
+    public let passphrase: String
+
+    public init(passphrase: String) {
+        self.passphrase = passphrase
+    }
+}
+
+public struct NativeUnlockBiometricsParams: Codable, Sendable, Equatable {
+    public let reason: String?
+}
+
+public struct NativeUnlockPasswordParams: Codable, Sendable, Equatable {
+    public let masterPassword: String
+}
+
+public struct NativeListItemsForUriParams: Codable, Sendable, Equatable {
+    public let uri: String
+    public let matchMode: String?
+}
+
+public struct NativeSearchItemsParams: Codable, Sendable, Equatable {
+    public let query: String
+    public let contextUri: String?
+    public let includeDeleted: Bool?
+}
+
+public struct NativeGetItemParams: Codable, Sendable, Equatable {
+    public let id: String
+    public let recordUsage: Bool?
+    public let includeDeleted: Bool?
+}
+
+public struct NativeGenerateTotpParams: Codable, Sendable, Equatable {
+    public let itemId: String?
+    public let id: String?
+    public let secret: String?
+    public let timestampSecs: UInt64?
+}
+
+public struct NativeCreateItemParams: Codable, Sendable, Equatable {
+    public let name: String
+    public let cipherType: String?
+    public let folderId: String?
+    public let organizationId: String?
+    public let notes: String?
+    public let favorite: Bool?
+    public let reprompt: UInt8?
+    public let fields: [NativeVaultFieldDTO]?
+    public let login: NativeVaultLoginDTO?
+    public let secureNote: NativeVaultSecureNoteDTO?
+    public let card: NativeVaultCardDTO?
+    public let identity: NativeVaultIdentityDTO?
+}
+
+public struct NativeUpdateItemParams: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String?
+    public let folderId: String?
+    public let notes: String?
+    public let favorite: Bool?
+    public let reprompt: UInt8?
+    public let fields: [NativeVaultFieldDTO]?
+    public let login: NativeVaultLoginDTO?
+    public let secureNote: NativeVaultSecureNoteDTO?
+    public let card: NativeVaultCardDTO?
+    public let identity: NativeVaultIdentityDTO?
+}
+
+public struct NativeCharClassRuleDTO: Codable, Sendable, Equatable {
+    public let enabled: Bool
+    public let minCount: UInt32?
+}
+
+public enum NativeCharClassOption: Codable, Sendable, Equatable {
+    case bool(Bool)
+    case rule(NativeCharClassRuleDTO)
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let flag = try? container.decode(Bool.self) {
+            self = .bool(flag)
+            return
+        }
+        let rule = try container.decode(NativeCharClassRuleDTO.self)
+        self = .rule(rule)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .bool(let flag):
+            try container.encode(flag)
+        case .rule(let rule):
+            try container.encode(rule)
+        }
+    }
+
+    public func toFfiRule() -> FfiCharClassRule {
+        switch self {
+        case .bool(let flag):
+            return flag ? .optional : .disabled
+        case .rule(let rule):
+            return FfiCharClassRule(enabled: rule.enabled, minCount: rule.minCount ?? 0)
+        }
+    }
+}
+
+public struct NativeGeneratePasswordParams: Codable, Sendable, Equatable {
+    public let length: UInt32?
+    public let uppercase: NativeCharClassOption?
+    public let lowercase: NativeCharClassOption?
+    public let digits: NativeCharClassOption?
+    public let symbols: NativeCharClassOption?
+    public let excludeAmbiguous: Bool?
+}
+
+public struct NativeGeneratePassphraseParams: Codable, Sendable, Equatable {
+    public let wordCount: UInt32?
+    public let separator: String?
+    public let capitalize: Bool?
+    public let includeNumber: Bool?
+}
