@@ -449,15 +449,14 @@ public final class VaultStore {
         let keychain = keychainStore
         let passcodeFallback = allowDevicePasscodeFallback
         return biometricKeyExecutor.enqueue { () -> Bool in
-            var saved = false
             do {
                 let keyBytes = try engine.exportUserKeyForKeystore()
                 try keychain.saveUserKey(keyBytes, allowDevicePasscodeFallback: passcodeFallback)
-                saved = true
+                return true
             } catch {
-                saved = false
+                try? keychain.deleteUserKey()
+                return (try? keychain.hasUserKey()) ?? false
             }
-            return saved || ((try? keychain.hasUserKey()) ?? false)
         }
     }
 

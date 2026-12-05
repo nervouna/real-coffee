@@ -1228,6 +1228,41 @@ struct VaultStoreTests {
 
     @Test
     @MainActor
+    func stricterPolicySaveFailingAfterLockRemovesPasscodeEnabledKey() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = makeStore(keychainBackend: keychainBackend, pasteboard: pasteboard, tempDir: tempDir)
+        store.allowDevicePasscodeFallback = true
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        await store.settleBiometricKeyOperations()
+        let gate = ControlledSaveGate()
+        keychainBackend.saveGate = { gate.enter($0) }
+
+        store.isBiometricUnlockEnabled = false
+        store.isBiometricUnlockEnabled = true
+        for _ in 0..<500 where gate.enteredCount < 1 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        store.allowDevicePasscodeFallback = false
+        try await store.lock()
+        gate.releaseAll()
+        await store.settleBiometricKeyOperations()
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        #expect(!(try keychainBackend.exists(userKeyQuery)))
+        #expect(!store.hasBiometricKeyStored)
+    }
+
+    @Test
+    @MainActor
     func disablingBiometricsThenLockingWithSaveInFlightLeavesNoKey() async throws {
         let tempDir = makeStoreTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }
