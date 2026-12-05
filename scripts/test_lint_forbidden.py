@@ -65,6 +65,28 @@ class LintForbiddenTest(unittest.TestCase):
         }
         self.assertEqual(self.run_rules(bad), [("extension/src/a.ts", 2, "tab-send-frame")])
 
+    def test_tab_send_frame_payload_key_is_not_options(self) -> None:
+        bad = {"extension/src/a.ts": 'chrome.tabs.sendMessage(tabId, { frameId: 1, type: "x" });\n'}
+        self.assertEqual(self.ids(bad), ["tab-send-frame"])
+        two_args = {"extension/src/a.ts": "chrome.tabs.sendMessage(tabId, frameId);\n"}
+        self.assertEqual(self.ids(two_args), ["tab-send-frame"])
+
+    def test_tab_send_frame_options_variable_is_flagged(self) -> None:
+        files = {"extension/src/a.ts": "chrome.tabs.sendMessage(tabId, msg, options);\n"}
+        self.assertEqual(self.ids(files), ["tab-send-frame"])
+
+    def test_tab_send_frame_ignores_string_contents(self) -> None:
+        good = {
+            "extension/src/a.ts": (
+                'chrome.tabs.sendMessage(tabId, "a), b", { frameId });\n'
+                'chrome.tabs.sendMessage(tabId, `x ${f("),")} ),`, { frameId });\n'
+                "chrome.tabs.sendMessage(tabId, 'it\\'s ,', { frameId: 0 });\n"
+            )
+        }
+        self.assertEqual(self.ids(good), [])
+        bad = {"extension/src/a.ts": 'chrome.tabs.sendMessage(tabId, "frameId, frameId)");\n'}
+        self.assertEqual(self.ids(bad), ["tab-send-frame"])
+
     def test_honest_uv(self) -> None:
         bad = {"apple/RealCoffeeAutoFill/A.swift": "let r = f(userVerified: true)\n"}
         self.assertEqual(

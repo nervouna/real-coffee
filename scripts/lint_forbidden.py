@@ -16,7 +16,8 @@ class Rule:
     paths: tuple[str, ...]
     excludes: tuple[str, ...]
     message: str
-    call_must_contain: str | None = None
+    call_arg_index: int = 0
+    call_arg_token: str | None = None
 
 
 SWIFT_TEST_TARGETS = ("apple/*Tests/**", "apple/Packages/*/Tests/**")
@@ -34,8 +35,9 @@ RULES: tuple[Rule, ...] = (
         pattern=re.compile(r"\btabs\.sendMessage\("),
         paths=("extension/src/**",),
         excludes=(),
-        message="chrome.tabs.sendMessage must pass a frameId option",
-        call_must_contain="frameId",
+        message="chrome.tabs.sendMessage must pass frameId in its options argument",
+        call_arg_index=2,
+        call_arg_token="frameId",
     ),
     Rule(
         id="honest-uv",
@@ -91,24 +93,76 @@ def matches(rel: str, globs: tuple[str, ...]) -> bool:
     return any(glob_to_regex(g).match(rel) for g in globs)
 
 
-def call_arguments(text: str, open_paren: int) -> str:
-    depth = 0
-    for i in range(open_paren, len(text)):
-        if text[i] == "(":
+def skip_string(text: str, i: int) -> int:
+    quote = text[i]
+    i += 1
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+        elif ch == quote:
+            return i + 1
+        elif quote == "`" and text.startswith("${", i):
+            i = skip_braces(text, i + 2)
+        else:
+            i += 1
+    return i
+
+
+def skip_braces(text: str, i: int) -> int:
+    depth = 1
+    while i < len(text):
+        ch = text[i]
+        if ch in "'\"`":
+            i = skip_string(text, i)
+            continue
+        if ch == "{":
             depth += 1
-        elif text[i] == ")":
+        elif ch == "}":
             depth -= 1
             if depth == 0:
-                return text[open_paren + 1 : i]
-    return text[open_paren + 1 :]
+                return i + 1
+        i += 1
+    return i
+
+
+def call_arguments(text: str, open_paren: int) -> list[str]:
+    args: list[str] = [""]
+    depth = 0
+    i = open_paren
+    while i < len(text):
+        ch = text[i]
+        if ch in "'\"`":
+            i = skip_string(text, i)
+            args[-1] += '""'
+            continue
+        if ch in "([{":
+            depth += 1
+            if depth > 1:
+                args[-1] += ch
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                break
+            args[-1] += ch
+        elif ch == "," and depth == 1:
+            args.append("")
+        else:
+            args[-1] += ch
+        i += 1
+    if not args[-1].strip():
+        args.pop()
+    return args
 
 
 def scan_text(rule: Rule, text: str) -> list[int]:
     lines: list[int] = []
     for match in rule.pattern.finditer(text):
-        if rule.call_must_contain is not None:
+        if rule.call_arg_token is not None:
             args = call_arguments(text, match.end() - 1)
-            if re.search(rf"\b{re.escape(rule.call_must_contain)}\b", args):
+            if len(args) > rule.call_arg_index and re.search(
+                rf"\b{re.escape(rule.call_arg_token)}\b", args[rule.call_arg_index]
+            ):
                 continue
         lines.append(text.count("\n", 0, match.start()) + 1)
     return lines
