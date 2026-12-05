@@ -811,8 +811,13 @@ impl VaultEngine {
         &self,
         spec: &VaultCreatePasskeySpec,
     ) -> Result<VaultCreatePasskeyOutcome, CoreError> {
-        let items = self.list_items()?;
+        let mut items = self.list_items()?;
         let norm_rp_id = normalize_rp_id(&spec.request.rp_id)?;
+        if let Some(target_item_id) = spec.target_item_id.as_deref() {
+            let target = self.get_item(target_item_id)?;
+            items.retain(|item| item.id != target.id);
+            items.push(target);
+        }
         if !spec.exclude_credential_ids.is_empty()
             && !find_matching_passkeys(&items, &norm_rp_id, &spec.exclude_credential_ids)?
                 .is_empty()

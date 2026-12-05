@@ -63,7 +63,7 @@ pub enum UriMatchStrength {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SchemeKind {
-    Web,
+    Web { secure: bool },
     AndroidApp,
     IosApp,
     Other(String),
@@ -113,7 +113,8 @@ fn parse_uri(raw: &str) -> Option<ParsedUri> {
 
     let scheme_lower = url.scheme().to_ascii_lowercase();
     let scheme = match scheme_lower.as_str() {
-        "http" | "https" | "ws" | "wss" => SchemeKind::Web,
+        "http" | "ws" => SchemeKind::Web { secure: false },
+        "https" | "wss" => SchemeKind::Web { secure: true },
         "androidapp" => SchemeKind::AndroidApp,
         "iosapp" => SchemeKind::IosApp,
         _ => SchemeKind::Other(scheme_lower),
@@ -136,6 +137,20 @@ fn parse_uri(raw: &str) -> Option<ParsedUri> {
         host,
         non_default_port: url.port(),
     })
+}
+
+fn schemes_compatible(stored: &SchemeKind, target: &SchemeKind) -> bool {
+    match (stored, target) {
+        (
+            SchemeKind::Web {
+                secure: stored_secure,
+            },
+            SchemeKind::Web {
+                secure: target_secure,
+            },
+        ) => !*stored_secure || *target_secure,
+        _ => stored == target,
+    }
 }
 
 fn base_domain_of_host(host: &str) -> String {
@@ -178,13 +193,15 @@ pub fn uris_match(stored_uri: &str, target_uri: &str, mode: UriMatchMode) -> boo
             let (Some(s), Some(t)) = (parse_uri(stored), parse_uri(target)) else {
                 return false;
             };
-            s.scheme == t.scheme && s.non_default_port == t.non_default_port && s.host == t.host
+            schemes_compatible(&s.scheme, &t.scheme)
+                && s.non_default_port == t.non_default_port
+                && s.host == t.host
         }
         UriMatchMode::BaseDomain => {
             let (Some(s), Some(t)) = (parse_uri(stored), parse_uri(target)) else {
                 return false;
             };
-            if s.scheme != t.scheme {
+            if !schemes_compatible(&s.scheme, &t.scheme) {
                 return false;
             }
             if s.non_default_port.is_some() && s.non_default_port != t.non_default_port {
@@ -383,6 +400,45 @@ mod tests {
             Some("example.co.uk")
         );
         assert_eq!(base_domain("example.com.").as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn https_saved_uri_does_not_match_http_page_in_domain_and_host_modes() {
+        for mode in [UriMatchMode::BaseDomain, UriMatchMode::Host] {
+            assert!(!uris_match(
+                "https://bank.example",
+                "http://bank.example",
+                mode
+            ));
+            assert!(!uris_match("wss://bank.example", "ws://bank.example", mode));
+            assert!(uris_match(
+                "https://bank.example",
+                "https://bank.example",
+                mode
+            ));
+            assert!(uris_match(
+                "http://bank.example",
+                "http://bank.example",
+                mode
+            ));
+            assert!(uris_match(
+                "http://bank.example",
+                "https://bank.example",
+                mode
+            ));
+            assert!(uris_match("bank.example", "https://bank.example", mode));
+            assert!(uris_match("bank.example", "http://bank.example", mode));
+        }
+        assert!(uris_match(
+            "https://bank.example",
+            "https://bank.example",
+            UriMatchMode::Exact
+        ));
+        assert!(uris_match(
+            "https://bank.example",
+            "https://bank.example/login",
+            UriMatchMode::StartsWith
+        ));
     }
 
     #[test]

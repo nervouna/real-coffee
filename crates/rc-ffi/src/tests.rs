@@ -607,7 +607,7 @@ async fn mount_mock_vault_endpoints(
         .and(path("/identity/accounts/prelogin"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "kdf": 0,
-            "kdfIterations": 1000
+            "kdfIterations": 5000
         })))
         .expect(2)
         .mount(server)
@@ -646,7 +646,7 @@ async fn mount_mock_vault_endpoints(
                     "TwoFactorToken": "remember-2fa-1",
                     "Key": wrapped,
                     "Kdf": 0,
-                    "KdfIterations": 1000
+                    "KdfIterations": 5000
                 })),
                 Some(_) => ResponseTemplate::new(400).set_body_json(json!({
                     "error": "invalid_grant",
@@ -669,7 +669,7 @@ async fn mount_mock_vault_endpoints(
                 "name": "Alice",
                 "email": email,
                 "kdf": 0,
-                "kdfIterations": 1000,
+                "kdfIterations": 5000,
                 "key": wrapped_user_key
             },
             "folders": [{
@@ -983,7 +983,7 @@ fn ffi_passkey_standalone_roundtrip_and_redaction() {
         .fido2_credentials
         .push(standalone.credential);
     let found =
-        find_matching_passkeys(vec![login_item], "sub.example.com".to_owned(), Vec::new()).unwrap();
+        find_matching_passkeys(vec![login_item], "example.com".to_owned(), Vec::new()).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].item_id, "pk-item-1");
 }
@@ -998,7 +998,7 @@ async fn mount_mock_passkey_endpoints(
         .and(path("/identity/accounts/prelogin"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "kdf": 0,
-            "kdfIterations": 1000
+            "kdfIterations": 5000
         })))
         .expect(1)
         .mount(server)
@@ -1019,7 +1019,7 @@ async fn mount_mock_passkey_endpoints(
                 "refresh_token": "refresh-pk-1",
                 "Key": wrapped,
                 "Kdf": 0,
-                "KdfIterations": 1000
+                "KdfIterations": 5000
             }))
         })
         .expect(1)
@@ -1035,7 +1035,7 @@ async fn mount_mock_passkey_endpoints(
                 "id": "user-pk-1",
                 "email": email,
                 "kdf": 0,
-                "kdfIterations": 1000,
+                "kdfIterations": 5000,
                 "key": wrapped_user_key
             },
             "folders": [],
@@ -1084,7 +1084,7 @@ fn ffi_passkey_engine_lifecycle_persists_passkeys_and_counter() {
 
     let email = "ffipk@example.com";
     let password = "MasterPassword!2026#PK";
-    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let master_key = derive_master_key(&SecretString::new(password), email, kdf).unwrap();
     let pw_hash = derive_master_password_hash(&master_key, &SecretString::new(password));
     let stretched = stretch_master_key(&master_key).unwrap();
@@ -1141,7 +1141,7 @@ fn ffi_passkey_engine_lifecycle_persists_passkeys_and_counter() {
     assert_eq!(created.response.algorithm, FfiPasskeyAlgorithm::EdDsa);
 
     let listed = engine
-        .list_passkeys_for_rp("app.example.org".to_owned(), Vec::new())
+        .list_passkeys_for_rp("example.org".to_owned(), Vec::new())
         .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].item_id, "cipher-ffi-pk-1");
@@ -1189,7 +1189,7 @@ fn engine_lifecycle_sign_in_sync_crud_lock_and_restore() {
 
     let email = "ffi@example.com";
     let password = "MasterPassword!2026#FFI";
-    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let master_key = derive_master_key(&SecretString::new(password), email, kdf).unwrap();
     let pw_hash = derive_master_password_hash(&master_key, &SecretString::new(password));
     let stretched = stretch_master_key(&master_key).unwrap();

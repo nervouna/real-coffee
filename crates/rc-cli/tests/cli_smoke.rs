@@ -199,7 +199,7 @@ fn make_api_cipher(user_key: &UserKey) -> TestResult<Cipher> {
 }
 
 fn populate_encrypted_cache(data_dir: &Path) -> TestResult<UserKey> {
-    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let pw = SecretString::new(TEST_PASSWORD);
     let mk = derive_master_key(&pw, TEST_EMAIL, kdf)?;
     let stretched = stretch_master_key(&mk)?;
@@ -233,7 +233,7 @@ fn populate_encrypted_cache(data_dir: &Path) -> TestResult<UserKey> {
             private_key: None,
             security_stamp: None,
             kdf: Some(0),
-            kdf_iterations: Some(1000),
+            kdf_iterations: Some(5000),
             kdf_memory: None,
             kdf_parallelism: None,
             extra: BTreeMap::new(),
@@ -503,7 +503,7 @@ fn totp_subcommand_redacts_code_and_seed_unless_reveal_is_passed() -> TestResult
     assert!(redacted_totp.status.success());
     let redacted_text = String::from_utf8(redacted_totp.stdout)?;
     assert!(!redacted_text.contains(TEST_TOTP_SEED));
-    assert!(!redacted_text.contains(&expected_now.code));
+    assert!(!redacted_text.contains(expected_now.code.expose_secret()));
     let redacted_json: Value = serde_json::from_str(&redacted_text)?;
     assert_eq!(redacted_json["revealed"], json!(false));
     assert_eq!(redacted_json["code"], json!("[REDACTED]"));
@@ -527,7 +527,10 @@ fn totp_subcommand_redacts_code_and_seed_unless_reveal_is_passed() -> TestResult
         .unwrap_or_default()
         .as_secs();
     let expected_after = generate_totp(&SecretString::new(TEST_TOTP_SEED), after_secs)?;
-    assert!(code_str == expected_now.code || code_str == expected_after.code);
+    assert!(
+        code_str == expected_now.code.expose_secret()
+            || code_str == expected_after.code.expose_secret()
+    );
     Ok(())
 }
 
@@ -541,7 +544,7 @@ async fn mount_prelogin_and_token(
         .and(path("/identity/accounts/prelogin"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "kdf": 0,
-            "kdfIterations": 1000
+            "kdfIterations": 5000
         })))
         .mount(server)
         .await;
@@ -549,7 +552,8 @@ async fn mount_prelogin_and_token(
     let hash_encoded = expected_hash
         .expose_secret()
         .replace('+', "%2B")
-        .replace('=', "%3D");
+        .replace('=', "%3D")
+        .replace('/', "%2F");
     Mock::given(method("POST"))
         .and(path("/identity/connect/token"))
         .and(body_string_contains(format!("password={hash_encoded}")))
@@ -590,7 +594,7 @@ async fn mount_sync_ciphers(
                 "id": "user-mock-1",
                 "email": TEST_EMAIL,
                 "kdf": 0,
-                "kdfIterations": 1000,
+                "kdfIterations": 5000,
                 "key": wrapped_key
             },
             "folders": [],
@@ -608,7 +612,7 @@ async fn login_and_sync_with_mock_server_persist_no_plaintext_secrets_to_disk() 
     let dir_str = temp.path().to_str().ok_or("non-utf8 temp dir")?;
     let server = MockServer::start().await;
 
-    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let pw = SecretString::new(TEST_PASSWORD);
     let mk = derive_master_key(&pw, TEST_EMAIL, kdf)?;
     let expected_hash = derive_master_password_hash(&mk, &pw);

@@ -1450,7 +1450,7 @@ impl fmt::Debug for WasmTotpCode {
 impl From<TotpCode> for WasmTotpCode {
     fn from(value: TotpCode) -> Self {
         Self {
-            code: value.code,
+            code: value.code.expose_secret().to_owned(),
             period: value.period_seconds,
             remaining_secs: value.remaining_seconds,
         }

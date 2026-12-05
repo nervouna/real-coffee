@@ -66,13 +66,17 @@ impl PasskeyAlgorithm {
         if requested.is_empty() {
             return Ok(Self::Es256);
         }
-        requested
+        let supported: Vec<Self> = requested
             .iter()
             .copied()
-            .find_map(Self::from_cose_id)
-            .ok_or_else(|| {
-                CoreError::InvalidInput("no supported passkey algorithm requested".to_owned())
-            })
+            .filter_map(Self::from_cose_id)
+            .collect();
+        if supported.contains(&Self::Es256) {
+            return Ok(Self::Es256);
+        }
+        supported.first().copied().ok_or_else(|| {
+            CoreError::InvalidInput("no supported passkey algorithm requested".to_owned())
+        })
     }
 
     pub fn from_bitwarden_fields(
@@ -326,19 +330,17 @@ fn resolve_client_data(
                     "WebAuthn challenge cannot be empty".to_owned(),
                 ));
             }
-            let effective_origin = match origin.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            {
-                Some(explicit) => {
-                    rp_id::validate_rp_id_for_origin(rp_id, explicit)?;
-                    explicit.to_owned()
-                }
-                None => format!("https://{rp_id}"),
-            };
+            let effective_origin = origin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CoreError::InvalidInput("WebAuthn origin is required".to_owned()))?;
+            rp_id::validate_rp_id_for_origin(rp_id, effective_origin)?;
             let challenge_b64 = encode_base64url(challenge);
             let data = CollectedClientData {
                 kind,
                 challenge: &challenge_b64,
-                origin: &effective_origin,
+                origin: effective_origin,
                 cross_origin: *cross_origin,
             };
             let json_bytes = serde_json::to_vec(&data).map_err(|_| {
@@ -355,9 +357,15 @@ fn resolve_client_data(
             }
             let parsed: serde_json::Value = serde_json::from_slice(json_bytes)
                 .map_err(|_| CoreError::InvalidInput("invalid clientDataJSON".to_owned()))?;
-            if let Some(origin) = parsed.get("origin").and_then(serde_json::Value::as_str) {
-                rp_id::validate_rp_id_for_origin(rp_id, origin)?;
-            }
+            let origin = parsed
+                .get("origin")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("clientDataJSON origin is required".to_owned())
+                })?;
+            rp_id::validate_rp_id_for_origin(rp_id, origin)?;
             let hash: [u8; 32] = Sha256::digest(json_bytes).into();
             Ok((json_bytes.clone(), hash))
         }
@@ -529,7 +537,7 @@ pub fn find_matching_passkeys<'a>(
     allow_credential_ids: &[Vec<u8>],
 ) -> Result<Vec<PasskeyMatch<'a>>, CoreError> {
     let norm_query = rp_id::normalize_rp_id(rp_id)?;
-    let mut matches: Vec<(bool, PasskeyMatch<'a>)> = Vec::new();
+    let mut matches: Vec<PasskeyMatch<'a>> = Vec::new();
 
     for item in items {
         if item.deleted_date.is_some() || item.cipher_type != CipherType::LOGIN {
@@ -545,7 +553,7 @@ pub fn find_matching_passkeys<'a>(
             let Ok(norm_cred_rp_id) = rp_id::normalize_rp_id(cred_rp_id) else {
                 continue;
             };
-            if !rp_id::is_registrable_domain_suffix(&norm_cred_rp_id, &norm_query) {
+            if norm_cred_rp_id != norm_query {
                 continue;
             }
             let Some(cred_id_str) = cred.credential_id.as_deref() else {
@@ -569,31 +577,27 @@ pub fn find_matching_passkeys<'a>(
                 continue;
             }
 
-            let is_exact = norm_cred_rp_id == norm_query;
             let credential_id_b64 = encode_base64url(&credential_id_raw);
-            matches.push((
-                is_exact,
-                PasskeyMatch {
-                    item,
-                    credential_index: idx,
-                    credential: cred,
-                    credential_id_raw,
-                    credential_id_b64,
-                },
-            ));
+            matches.push(PasskeyMatch {
+                item,
+                credential_index: idx,
+                credential: cred,
+                credential_id_raw,
+                credential_id_b64,
+            });
         }
     }
 
-    matches.sort_by(|(exact_a, a), (exact_b, b)| {
-        exact_b
-            .cmp(exact_a)
-            .then_with(|| b.item.favorite.cmp(&a.item.favorite))
+    matches.sort_by(|a, b| {
+        b.item
+            .favorite
+            .cmp(&a.item.favorite)
             .then_with(|| a.item.name.to_lowercase().cmp(&b.item.name.to_lowercase()))
             .then_with(|| a.item.id.cmp(&b.item.id))
             .then_with(|| a.credential_index.cmp(&b.credential_index))
     });
 
-    Ok(matches.into_iter().map(|(_, m)| m).collect())
+    Ok(matches)
 }
 
 fn parse_counter(raw: Option<&str>) -> Result<u32, CoreError> {
