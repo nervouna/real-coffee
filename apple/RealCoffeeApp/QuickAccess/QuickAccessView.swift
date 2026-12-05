@@ -4,8 +4,12 @@ import SwiftUI
 struct QuickAccessView: View {
     @Bindable var store: VaultStore
     @Bindable var viewModel: QuickAccessViewModel
-    @FocusState private var isSearchFocused: Bool
-    @FocusState private var isPasswordFocused: Bool
+    @FocusState private var focusedField: FocusTarget?
+
+    private enum FocusTarget: Hashable {
+        case search
+        case password
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,17 +29,29 @@ struct QuickAccessView: View {
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
         .onChange(of: viewModel.searchFocusRequestToken) { _, _ in
-            isSearchFocused = true
+            requestFocus(.search)
         }
         .onChange(of: viewModel.passwordFocusRequestToken) { _, _ in
-            isPasswordFocused = true
+            requestFocus(.password)
         }
         .onChange(of: store.status) { _, newStatus in
             if newStatus == .unlocked {
-                isSearchFocused = true
+                requestFocus(.search)
             } else if newStatus == .locked {
-                isPasswordFocused = true
+                requestFocus(.password)
             }
+        }
+    }
+
+    private func requestFocus(_ target: FocusTarget) {
+        Task { @MainActor in
+            switch target {
+            case .search:
+                guard store.status == .unlocked, viewModel.pendingReprompt == nil else { return }
+            case .password:
+                guard store.status == .locked || viewModel.pendingReprompt != nil else { return }
+            }
+            focusedField = target
         }
     }
 
@@ -55,9 +71,9 @@ struct QuickAccessView: View {
             TextField("Search vault items...", text: searchTextBinding)
                 .textFieldStyle(.plain)
                 .font(.title3)
-                .focused($isSearchFocused)
+                .focused($focusedField, equals: .search)
                 .onAppear {
-                    isSearchFocused = true
+                    requestFocus(.search)
                 }
 
             if !viewModel.searchQuery.isEmpty {
@@ -162,9 +178,9 @@ struct QuickAccessView: View {
                     .lineLimit(1)
                 SecureField("Master password", text: $viewModel.repromptPassword)
                     .textFieldStyle(.roundedBorder)
-                    .focused($isPasswordFocused)
+                    .focused($focusedField, equals: .password)
                     .onAppear {
-                        isPasswordFocused = true
+                        requestFocus(.password)
                     }
                     .onSubmit {
                         Task {
@@ -268,7 +284,7 @@ struct QuickAccessView: View {
                 HStack(spacing: 8) {
                     SecureField("Master password", text: $viewModel.unlockPassword)
                         .textFieldStyle(.roundedBorder)
-                        .focused($isPasswordFocused)
+                        .focused($focusedField, equals: .password)
                         .onSubmit {
                             Task {
                                 await viewModel.unlockWithPassword(store: store)
