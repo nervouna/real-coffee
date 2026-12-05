@@ -1,13 +1,16 @@
 use crate::error::FfiError;
 use crate::types::{
-    FfiSessionTokens, FfiSignInOutcome, FfiSyncSummary, FfiTwoFactorProvider, FfiVaultFolder,
-    FfiVaultItem, FfiVaultProfile, FfiVaultStatus, NewFfiVaultItem,
+    FfiAssertPasskeyOutcome, FfiAssertPasskeyRequest, FfiCreatePasskeyOutcome,
+    FfiCreatePasskeyRequest, FfiSessionTokens, FfiSignInOutcome, FfiSyncSummary,
+    FfiTwoFactorProvider, FfiVaultFolder, FfiVaultItem, FfiVaultPasskeyEntry, FfiVaultProfile,
+    FfiVaultStatus, NewFfiVaultItem,
 };
 use rc_core::api::{
     AuthSession, DeviceType, ServerUrl, TwoFactorAuth, TwoFactorProvider, VaultwardenClient,
 };
 use rc_core::error::CoreError;
 use rc_core::model::{NewVaultItem, VaultItem};
+use rc_core::passkey::{VaultAssertPasskeySpec, VaultCreatePasskeySpec};
 use rc_core::secret::{SecretBytes, SecretString};
 use rc_core::storage::VaultStorage;
 use rc_core::vault::{DeviceInfo, VaultEngine};
@@ -305,5 +308,34 @@ impl FfiVaultEngine {
     pub fn export_session_for_keystore(&self) -> Result<Option<FfiSessionTokens>, FfiError> {
         let tokens = self.engine.export_session_for_keystore()?;
         Ok(tokens.map(FfiSessionTokens::from))
+    }
+
+    pub fn list_passkeys_for_rp(
+        &self,
+        rp_id: String,
+        allow_credential_ids: Vec<Vec<u8>>,
+    ) -> Result<Vec<FfiVaultPasskeyEntry>, FfiError> {
+        let entries = self
+            .engine
+            .list_passkeys_for_rp(&rp_id, &allow_credential_ids)?;
+        Ok(entries.iter().map(FfiVaultPasskeyEntry::from).collect())
+    }
+
+    pub fn create_passkey(
+        &self,
+        request: FfiCreatePasskeyRequest,
+    ) -> Result<FfiCreatePasskeyOutcome, FfiError> {
+        let spec = VaultCreatePasskeySpec::try_from(request)?;
+        let outcome = self.block_on(self.engine.create_passkey(&spec))?;
+        Ok(FfiCreatePasskeyOutcome::from(&outcome))
+    }
+
+    pub fn assert_passkey(
+        &self,
+        request: FfiAssertPasskeyRequest,
+    ) -> Result<FfiAssertPasskeyOutcome, FfiError> {
+        let spec = VaultAssertPasskeySpec::try_from(request)?;
+        let outcome = self.block_on(self.engine.assert_passkey(&spec))?;
+        Ok(FfiAssertPasskeyOutcome::from(&outcome))
     }
 }

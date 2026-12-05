@@ -8,6 +8,8 @@ mod tests;
 
 #[cfg(feature = "native")]
 pub use engine::{DeviceInfo, SessionTokens, SignInOutcome, SyncSummary, VaultEngine, VaultStatus};
+#[cfg(feature = "native")]
+pub type VaultService = VaultEngine;
 
 #[cfg(feature = "native")]
 pub(crate) fn now_utc_iso8601() -> String {

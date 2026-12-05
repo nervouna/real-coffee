@@ -923,6 +923,265 @@ fn verify_reopen_and_unlock_flows(
 }
 
 #[test]
+fn ffi_passkey_standalone_roundtrip_and_redaction() {
+    let req = FfiCreatePasskeyRequest {
+        rp_id: "example.com".to_owned(),
+        rp_name: Some("Example".to_owned()),
+        user_handle: b"FFI_SECRET_USER_HANDLE".to_vec(),
+        user_name: "alice@example.com".to_owned(),
+        user_display_name: Some("Alice".to_owned()),
+        client_data: FfiPasskeyClientDataInput::Challenge {
+            challenge: b"ffi-create-challenge".to_vec(),
+            origin: Some("https://login.example.com".to_owned()),
+            cross_origin: false,
+        },
+        pub_key_cred_params: vec![-7],
+        discoverable: true,
+        user_verified: true,
+        creation_date: Some("2026-05-01T00:00:00Z".to_owned()),
+        target_item_id: None,
+        item_name: Some("Example FFI Passkey".to_owned()),
+        exclude_credential_ids: Vec::new(),
+    };
+    assert!(!format!("{req:?}").contains("20, 70"));
+
+    let standalone = create_passkey_credential(req).unwrap();
+    assert_eq!(standalone.algorithm, FfiPasskeyAlgorithm::Es256);
+    assert!(
+        !format!("{standalone:?}").contains(standalone.credential.key_value.as_deref().unwrap())
+    );
+
+    let asserted_standalone = assert_passkey_credential(
+        standalone.credential.clone(),
+        FfiAssertPasskeyRequest {
+            item_id: None,
+            credential_id: None,
+            rp_id: "example.com".to_owned(),
+            client_data: FfiPasskeyClientDataInput::Challenge {
+                challenge: b"ffi-assert-challenge".to_vec(),
+                origin: Some("https://app.example.com".to_owned()),
+                cross_origin: false,
+            },
+            user_verified: true,
+        },
+    )
+    .unwrap();
+    assert!(!format!("{asserted_standalone:?}").contains("70, 70"));
+    verify_passkey_signature(
+        standalone.public_key_cose.clone(),
+        asserted_standalone.authenticator_data.clone(),
+        asserted_standalone.client_data_json.clone(),
+        asserted_standalone.signature.clone(),
+    )
+    .unwrap();
+
+    let mut login_item = make_login_ffi_item("pk-item-1", "Example", "https://example.com", "pw");
+    login_item
+        .login
+        .as_mut()
+        .unwrap()
+        .fido2_credentials
+        .push(standalone.credential);
+    let found =
+        find_matching_passkeys(vec![login_item], "sub.example.com".to_owned(), Vec::new()).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].item_id, "pk-item-1");
+}
+
+async fn mount_mock_passkey_endpoints(
+    server: &MockServer,
+    email: &str,
+    pw_hash: &SecretString,
+    wrapped_user_key: &str,
+) {
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": 1000
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    let expected_hash = pw_hash.expose_secret().to_owned();
+    let wrapped = wrapped_user_key.to_owned();
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(move |req: &wiremock::Request| {
+            let has_hash = url::form_urlencoded::parse(&req.body)
+                .any(|(k, v)| k == "password" && v == expected_hash);
+            assert!(has_hash);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "jwt-pk-1",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "refresh-pk-1",
+                "Key": wrapped,
+                "Kdf": 0,
+                "KdfIterations": 1000
+            }))
+        })
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "sync",
+            "profile": {
+                "object": "profile",
+                "id": "user-pk-1",
+                "email": email,
+                "kdf": 0,
+                "kdfIterations": 1000,
+                "key": wrapped_user_key
+            },
+            "folders": [],
+            "collections": [],
+            "ciphers": [],
+            "domains": null,
+            "sends": [],
+            "policies": []
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(|req: &wiremock::Request| {
+            let mut body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            body["object"] = json!("cipher");
+            body["id"] = json!("cipher-ffi-pk-1");
+            body["revisionDate"] = json!("2026-05-01T00:00:00Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-ffi-pk-1"))
+        .respond_with(|req: &wiremock::Request| {
+            let mut body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            body["object"] = json!("cipher");
+            body["id"] = json!("cipher-ffi-pk-1");
+            body["revisionDate"] = json!("2026-05-01T00:01:00Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(2)
+        .mount(server)
+        .await;
+}
+
+#[test]
+fn ffi_passkey_engine_lifecycle_persists_passkeys_and_counter() {
+    let temp = TempDirGuard::new("ffi-passkey-engine");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockServer::start());
+
+    let email = "ffipk@example.com";
+    let password = "MasterPassword!2026#PK";
+    let kdf = KdfConfig::Pbkdf2 { iterations: 1000 };
+    let master_key = derive_master_key(&SecretString::new(password), email, kdf).unwrap();
+    let pw_hash = derive_master_password_hash(&master_key, &SecretString::new(password));
+    let stretched = stretch_master_key(&master_key).unwrap();
+    let user_key = UserKey::generate().unwrap();
+    let wrapped_user_key =
+        EncString::encrypt(user_key.to_secret_bytes().expose_secret(), &stretched)
+            .unwrap()
+            .to_string();
+
+    rt.block_on(mount_mock_passkey_endpoints(
+        &server,
+        email,
+        &pw_hash,
+        &wrapped_user_key,
+    ));
+
+    let engine = new_engine(
+        temp.db_path_str(),
+        server.uri(),
+        "dev-pk".to_owned(),
+        "macOS".to_owned(),
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .sign_in(email.to_owned(), password.to_owned(), None, None, false)
+            .unwrap(),
+        FfiSignInOutcome::Unlocked
+    );
+    engine.sync().unwrap();
+
+    let created = engine
+        .create_passkey(FfiCreatePasskeyRequest {
+            rp_id: "example.org".to_owned(),
+            rp_name: Some("Example Org".to_owned()),
+            user_handle: b"user-handle-99".to_vec(),
+            user_name: "bob@example.org".to_owned(),
+            user_display_name: Some("Bob".to_owned()),
+            client_data: FfiPasskeyClientDataInput::Challenge {
+                challenge: b"engine-reg-challenge".to_vec(),
+                origin: Some("https://example.org".to_owned()),
+                cross_origin: false,
+            },
+            pub_key_cred_params: vec![-8],
+            discoverable: true,
+            user_verified: true,
+            creation_date: None,
+            target_item_id: None,
+            item_name: Some("Org Passkey".to_owned()),
+            exclude_credential_ids: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(created.item.id, "cipher-ffi-pk-1");
+    assert_eq!(created.response.algorithm, FfiPasskeyAlgorithm::EdDsa);
+
+    let listed = engine
+        .list_passkeys_for_rp("app.example.org".to_owned(), Vec::new())
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].item_id, "cipher-ffi-pk-1");
+
+    let mut updated_item = created.item;
+    updated_item.login.as_mut().unwrap().fido2_credentials[0].counter = Some("9".to_owned());
+    let _ = engine.update_item(updated_item).unwrap();
+
+    let asserted = engine
+        .assert_passkey(FfiAssertPasskeyRequest {
+            item_id: Some("cipher-ffi-pk-1".to_owned()),
+            credential_id: Some(created.response.credential_id_raw),
+            rp_id: "example.org".to_owned(),
+            client_data: FfiPasskeyClientDataInput::Challenge {
+                challenge: b"engine-auth-challenge".to_vec(),
+                origin: Some("https://app.example.org".to_owned()),
+                cross_origin: false,
+            },
+            user_verified: true,
+        })
+        .unwrap();
+
+    assert!(asserted.response.counter_updated);
+    assert_eq!(asserted.response.credential.counter.as_deref(), Some("10"));
+    assert_eq!(
+        asserted.item.login.as_ref().unwrap().fido2_credentials[0]
+            .counter
+            .as_deref(),
+        Some("10")
+    );
+    verify_passkey_signature(
+        created.response.public_key_cose,
+        asserted.response.authenticator_data,
+        asserted.response.client_data_json,
+        asserted.response.signature,
+    )
+    .unwrap();
+}
+
+#[test]
 fn engine_lifecycle_sign_in_sync_crud_lock_and_restore() {
     let temp = TempDirGuard::new("lifecycle");
     let rt = tokio::runtime::Runtime::new().unwrap();

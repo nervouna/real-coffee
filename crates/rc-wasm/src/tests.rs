@@ -484,11 +484,111 @@ fn api_key_note_and_watchtower_operations_work() {
 }
 
 #[test]
+fn passkey_create_list_assert_and_counter_persistence_work() {
+    let user_key = UserKey::generate().unwrap();
+    let user_key_b64 = STANDARD.encode(user_key.as_bytes());
+    let challenge_b64 = rc_core::passkey::encode_base64url(b"wasm-unit-challenge");
+    let user_handle_b64 = rc_core::passkey::encode_base64url(b"wasm-user-handle-42");
+
+    let created = invoke(
+        "createPasskey",
+        &json!({
+            "rpId": "example.com",
+            "rpName": "Example",
+            "userHandle": user_handle_b64,
+            "userName": "alice@example.com",
+            "userDisplayName": "Alice",
+            "challenge": challenge_b64,
+            "origin": "https://login.example.com",
+            "pubKeyCredParams": [-7],
+            "nowUnixSecs": 1_770_000_000_u64,
+            "userKey": user_key_b64
+        }),
+    );
+    assert_eq!(created["ok"], json!(true));
+    assert_eq!(created["result"]["algorithm"], json!(-7));
+    assert_eq!(created["result"]["credential"]["counter"], json!("0"));
+    assert!(
+        created["result"]["cipherRequest"]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("2.")
+    );
+
+    let mut cipher_json = created["result"]["cipherRequest"].clone();
+    cipher_json["id"] = json!("cipher-wasm-pk-1");
+    cipher_json["revisionDate"] = json!("2026-05-01T00:00:00Z");
+
+    let decrypted = invoke(
+        "decryptSyncPayload",
+        &json!({
+            "userKey": user_key_b64,
+            "sync": { "object": "sync", "folders": [], "collections": [], "ciphers": [cipher_json] }
+        }),
+    );
+    assert_eq!(decrypted["ok"], json!(true));
+    let mut items = decrypted["result"]["items"].clone();
+    items[0]["login"]["fido2Credentials"][0]["counter"] = json!("3");
+
+    let listed = invoke(
+        "listPasskeysForRp",
+        &json!({
+            "items": items,
+            "rpId": "app.example.com"
+        }),
+    );
+    assert_eq!(listed["ok"], json!(true));
+    assert_eq!(listed["result"]["passkeys"].as_array().unwrap().len(), 1);
+    let raw_id = listed["result"]["passkeys"][0]["rawId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let auth_challenge = rc_core::passkey::encode_base64url(b"wasm-auth-challenge");
+    let asserted = invoke(
+        "assertPasskey",
+        &json!({
+            "items": items,
+            "rpId": "example.com",
+            "credentialId": raw_id,
+            "challenge": auth_challenge,
+            "origin": "https://app.example.com",
+            "existingCipher": cipher_json,
+            "userKey": user_key_b64,
+            "nowUnixSecs": 1_770_000_100_u64
+        }),
+    );
+    assert_eq!(asserted["ok"], json!(true));
+    assert_eq!(asserted["result"]["counterUpdated"], json!(true));
+    assert_eq!(asserted["result"]["credential"]["counter"], json!("4"));
+    assert_eq!(
+        asserted["result"]["updatedItem"]["login"]["fido2Credentials"][0]["counter"],
+        json!("4")
+    );
+    assert!(
+        asserted["result"]["cipherRequest"]["login"]["fido2Credentials"][0]["counter"].is_string()
+    );
+
+    let verified = invoke(
+        "verifyPasskeySignature",
+        &json!({
+            "publicKeyCose": created["result"]["publicKeyCose"],
+            "authenticatorData": asserted["result"]["authenticatorData"],
+            "clientDataJson": asserted["result"]["clientDataJson"],
+            "signature": asserted["result"]["signature"]
+        }),
+    );
+    assert_eq!(verified["ok"], json!(true));
+    assert_eq!(verified["result"]["valid"], json!(true));
+}
+
+#[test]
 fn errors_never_leak_secrets_or_keys() {
     let canary_pw = "CANARY_MASTER_PASSWORD_SECRET_999";
     let canary_key = "CANARY_STRETCHED_KEY_SECRET_888!";
     let canary_totp = "CANARY_TOTP_SECRET_0189";
     let canary_cred = "CANARY_API_CREDENTIAL_666";
+    let canary_passkey_key = "CANARY_PASSKEY_PRIV_777";
 
     let bad_inputs = [
         format!(
@@ -506,6 +606,9 @@ fn errors_never_leak_secrets_or_keys() {
         format!(
             r#"{{"method":"buildApiKeyItem","params":{{"name":"","credential":"{canary_cred}"}}}}"#
         ),
+        format!(
+            r#"{{"method":"assertPasskey","params":{{"rpId":"example.com","challenge":"Y2hhbGxlbmdl","credential":{{"credentialId":"a2e10494-af23-400c-8146-23234e1830ed","keyType":"public-key","keyAlgorithm":"ECDSA","keyCurve":"P-256","keyValue":"{canary_passkey_key}","rpId":"example.com"}}}}}}"#
+        ),
         format!(r#"not valid json with "{canary_pw}" and "{canary_key}""#),
     ];
 
@@ -517,5 +620,6 @@ fn errors_never_leak_secrets_or_keys() {
         assert!(!resp_raw.contains(canary_key));
         assert!(!resp_raw.contains(canary_totp));
         assert!(!resp_raw.contains(canary_cred));
+        assert!(!resp_raw.contains(canary_passkey_key));
     }
 }

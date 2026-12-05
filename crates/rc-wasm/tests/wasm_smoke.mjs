@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { webcrypto } from "node:crypto";
+import crypto, { webcrypto } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -291,6 +291,101 @@ const watchtowerResp = invoke("analyzeVault", {
 });
 assert.equal(watchtowerResp.ok, true);
 assert.equal(watchtowerResp.result.report.totalLogins, 1);
+
+function b64url(bytes) {
+  return Buffer.from(bytes).toString("base64url");
+}
+
+function verifyNodeSpkiSignature(spkiB64, authDataB64, clientDataB64, sigB64, alg) {
+  const spkiDer = Buffer.from(spkiB64, "base64url");
+  const authData = Buffer.from(authDataB64, "base64url");
+  const clientData = Buffer.from(clientDataB64, "base64url");
+  const sig = Buffer.from(sigB64, "base64url");
+  const clientHash = crypto.createHash("sha256").update(clientData).digest();
+  const signedData = Buffer.concat([authData, clientHash]);
+  const keyObj = crypto.createPublicKey({ key: spkiDer, format: "der", type: "spki" });
+  const hashAlg = alg === -8 ? null : "sha256";
+  assert.equal(crypto.verify(hashAlg, signedData, keyObj, sig), true);
+}
+
+for (const alg of [-7, -8]) {
+  const createPkResp = invoke("createPasskey", {
+    state: unlockResp.result.state,
+    rpId: "example.com",
+    rpName: "Example",
+    userHandle: b64url("wasm-smoke-user-id"),
+    userName: "alice@example.com",
+    userDisplayName: "Alice",
+    challenge: b64url("wasm-smoke-create-challenge"),
+    origin: "https://login.example.com",
+    pubKeyCredParams: [alg],
+    nowUnixSecs: 1770000000,
+  });
+  assert.equal(createPkResp.ok, true);
+  assert.equal(createPkResp.result.algorithm, alg);
+  assert.equal(createPkResp.result.credential.counter, "0");
+
+  const pkCipher = {
+    object: "cipher",
+    id: `cipher-pk-${alg}`,
+    type: createPkResp.result.cipherRequest.type,
+    name: createPkResp.result.cipherRequest.name,
+    favorite: createPkResp.result.cipherRequest.favorite,
+    login: createPkResp.result.cipherRequest.login,
+    revisionDate: "2026-05-01T00:00:00Z",
+  };
+  const pkSyncResp = invoke("decryptSyncPayload", {
+    state: unlockResp.result.state,
+    sync: {
+      object: "sync",
+      folders: [],
+      collections: [],
+      ciphers: [pkCipher],
+    },
+  });
+  assert.equal(pkSyncResp.ok, true);
+  const pkItems = pkSyncResp.result.items;
+  pkItems[0].login.fido2Credentials[0].counter = "2";
+
+  const listPkResp = invoke("listPasskeysForRp", {
+    items: pkItems,
+    rpId: "app.example.com",
+  });
+  assert.equal(listPkResp.ok, true);
+  assert.equal(listPkResp.result.passkeys.length, 1);
+
+  const assertPkResp = invoke("assertPasskey", {
+    state: unlockResp.result.state,
+    items: pkItems,
+    credentialId: listPkResp.result.passkeys[0].rawId,
+    rpId: "example.com",
+    challenge: b64url("wasm-smoke-assert-challenge"),
+    origin: "https://app.example.com",
+    existingCipher: pkCipher,
+    nowUnixSecs: 1770000060,
+  });
+  assert.equal(assertPkResp.ok, true);
+  assert.equal(assertPkResp.result.counterUpdated, true);
+  assert.equal(assertPkResp.result.credential.counter, "3");
+  assert.ok(assertPkResp.result.cipherRequest.login.fido2Credentials[0].counter.startsWith("2."));
+
+  const verifyResp = invoke("verifyPasskeySignature", {
+    publicKeyCose: createPkResp.result.publicKeyCose,
+    authenticatorData: assertPkResp.result.authenticatorData,
+    clientDataJson: assertPkResp.result.clientDataJson,
+    signature: assertPkResp.result.signature,
+  });
+  assert.equal(verifyResp.ok, true);
+  assert.equal(verifyResp.result.valid, true);
+
+  verifyNodeSpkiSignature(
+    createPkResp.result.publicKeySpki,
+    assertPkResp.result.authenticatorData,
+    assertPkResp.result.clientDataJson,
+    assertPkResp.result.signature,
+    alg,
+  );
+}
 
 const badPwCanary = "CANARY_WASM_SECRET_XYZ";
 const errResp = invoke("deriveLoginProof", {

@@ -10,8 +10,13 @@ use rc_core::model::{
     VaultFieldValue, VaultFolder, VaultIdentity, VaultItem, VaultLogin, VaultLoginUri,
     VaultPasswordHistory, VaultProfile, VaultSecureNote,
 };
+use rc_core::passkey::{
+    AssertPasskeyRequest, AssertPasskeyResult, ClientDataInput, CreatePasskeyRequest,
+    CreatePasskeyResult, PasskeyAlgorithm, VaultAssertPasskeyOutcome, VaultAssertPasskeySpec,
+    VaultCreatePasskeyOutcome, VaultCreatePasskeySpec, VaultPasskeyEntry,
+};
 use rc_core::search::{FrecencyEntry, MatchedField, SearchHit};
-use rc_core::secret::SecretString;
+use rc_core::secret::{SecretBytes, SecretString};
 use rc_core::totp::TotpCode;
 use rc_core::uri::UriMatchMode;
 use rc_core::vault::{SessionTokens, SignInOutcome as CoreSignInOutcome, SyncSummary, VaultStatus};
@@ -1473,6 +1478,316 @@ impl From<&WatchtowerReport> for FfiWatchtowerReport {
                 .map(FfiWatchtowerItemRef::from)
                 .collect(),
             reused_item_count: usize_to_u64(value.reused_item_count()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiPasskeyAlgorithm {
+    Es256,
+    EdDsa,
+}
+
+impl From<PasskeyAlgorithm> for FfiPasskeyAlgorithm {
+    fn from(value: PasskeyAlgorithm) -> Self {
+        match value {
+            PasskeyAlgorithm::Es256 => Self::Es256,
+            PasskeyAlgorithm::EdDsa => Self::EdDsa,
+        }
+    }
+}
+
+impl From<FfiPasskeyAlgorithm> for PasskeyAlgorithm {
+    fn from(value: FfiPasskeyAlgorithm) -> Self {
+        match value {
+            FfiPasskeyAlgorithm::Es256 => Self::Es256,
+            FfiPasskeyAlgorithm::EdDsa => Self::EdDsa,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPasskeyClientDataInput {
+    Challenge {
+        challenge: Vec<u8>,
+        origin: Option<String>,
+        cross_origin: bool,
+    },
+    Json {
+        client_data_json: Vec<u8>,
+    },
+    Hash {
+        client_data_hash: Vec<u8>,
+    },
+}
+
+impl TryFrom<FfiPasskeyClientDataInput> for ClientDataInput {
+    type Error = FfiError;
+
+    fn try_from(value: FfiPasskeyClientDataInput) -> Result<Self, Self::Error> {
+        match value {
+            FfiPasskeyClientDataInput::Challenge {
+                challenge,
+                origin,
+                cross_origin,
+            } => Ok(Self::BuildFromChallenge {
+                challenge,
+                origin,
+                cross_origin,
+            }),
+            FfiPasskeyClientDataInput::Json { client_data_json } => {
+                Ok(Self::PrecomputedJson(client_data_json))
+            }
+            FfiPasskeyClientDataInput::Hash { client_data_hash } => {
+                let hash: [u8; 32] =
+                    client_data_hash
+                        .try_into()
+                        .map_err(|_| FfiError::InvalidInput {
+                            message: "client_data_hash must be 32 bytes".to_owned(),
+                        })?;
+                Ok(Self::PrecomputedHash(hash))
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCreatePasskeyRequest {
+    pub rp_id: String,
+    pub rp_name: Option<String>,
+    pub user_handle: Vec<u8>,
+    pub user_name: String,
+    pub user_display_name: Option<String>,
+    pub client_data: FfiPasskeyClientDataInput,
+    pub pub_key_cred_params: Vec<i64>,
+    pub discoverable: bool,
+    pub user_verified: bool,
+    pub creation_date: Option<String>,
+    pub target_item_id: Option<String>,
+    pub item_name: Option<String>,
+    pub exclude_credential_ids: Vec<Vec<u8>>,
+}
+
+impl fmt::Debug for FfiCreatePasskeyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiCreatePasskeyRequest")
+            .field("rp_id", &self.rp_id)
+            .field("rp_name", &self.rp_name)
+            .field("user_handle", &REDACTED)
+            .field("user_name", &self.user_name)
+            .field("user_display_name", &self.user_display_name)
+            .field("client_data", &self.client_data)
+            .field("pub_key_cred_params", &self.pub_key_cred_params)
+            .field("discoverable", &self.discoverable)
+            .field("user_verified", &self.user_verified)
+            .field("creation_date", &self.creation_date)
+            .field("target_item_id", &self.target_item_id)
+            .field("item_name", &self.item_name)
+            .field("exclude_credential_ids", &self.exclude_credential_ids)
+            .finish()
+    }
+}
+
+impl TryFrom<FfiCreatePasskeyRequest> for CreatePasskeyRequest {
+    type Error = FfiError;
+
+    fn try_from(value: FfiCreatePasskeyRequest) -> Result<Self, Self::Error> {
+        Ok(Self {
+            rp_id: value.rp_id,
+            rp_name: value.rp_name,
+            user_handle: SecretBytes::from(value.user_handle),
+            user_name: value.user_name,
+            user_display_name: value.user_display_name,
+            client_data: ClientDataInput::try_from(value.client_data)?,
+            pub_key_cred_params: value.pub_key_cred_params,
+            discoverable: value.discoverable,
+            user_verified: value.user_verified,
+            creation_date: value.creation_date,
+        })
+    }
+}
+
+impl TryFrom<FfiCreatePasskeyRequest> for VaultCreatePasskeySpec {
+    type Error = FfiError;
+
+    fn try_from(value: FfiCreatePasskeyRequest) -> Result<Self, Self::Error> {
+        let target_item_id = value.target_item_id.clone();
+        let item_name = value.item_name.clone();
+        let exclude_credential_ids = value.exclude_credential_ids.clone();
+        Ok(Self {
+            request: CreatePasskeyRequest::try_from(value)?,
+            target_item_id,
+            item_name,
+            exclude_credential_ids,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCreatePasskeyResult {
+    pub credential: FfiVaultFido2Credential,
+    pub credential_id_raw: Vec<u8>,
+    pub credential_id_b64: String,
+    pub client_data_json: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub attestation_object: Vec<u8>,
+    pub public_key_cose: Vec<u8>,
+    pub public_key_spki: Vec<u8>,
+    pub algorithm: FfiPasskeyAlgorithm,
+    pub transports: Vec<String>,
+}
+
+impl From<&CreatePasskeyResult> for FfiCreatePasskeyResult {
+    fn from(value: &CreatePasskeyResult) -> Self {
+        Self {
+            credential: FfiVaultFido2Credential::from(&value.credential),
+            credential_id_raw: value.credential_id_raw.clone(),
+            credential_id_b64: value.credential_id_b64.clone(),
+            client_data_json: value.client_data_json.clone(),
+            authenticator_data: value.authenticator_data.clone(),
+            attestation_object: value.attestation_object.clone(),
+            public_key_cose: value.public_key_cose.clone(),
+            public_key_spki: value.public_key_spki.clone(),
+            algorithm: FfiPasskeyAlgorithm::from(value.algorithm),
+            transports: value.transports.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCreatePasskeyOutcome {
+    pub item: FfiVaultItem,
+    pub response: FfiCreatePasskeyResult,
+}
+
+impl From<&VaultCreatePasskeyOutcome> for FfiCreatePasskeyOutcome {
+    fn from(value: &VaultCreatePasskeyOutcome) -> Self {
+        Self {
+            item: FfiVaultItem::from(&value.item),
+            response: FfiCreatePasskeyResult::from(&value.response),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVaultPasskeyEntry {
+    pub item_id: String,
+    pub item_name: String,
+    pub username: Option<String>,
+    pub credential_index: u32,
+    pub credential: FfiVaultFido2Credential,
+    pub credential_id_raw: Vec<u8>,
+    pub credential_id_b64: String,
+}
+
+impl From<&VaultPasskeyEntry> for FfiVaultPasskeyEntry {
+    fn from(value: &VaultPasskeyEntry) -> Self {
+        Self {
+            item_id: value.item_id.clone(),
+            item_name: value.item_name.clone(),
+            username: value.username.clone(),
+            credential_index: u32::try_from(value.credential_index).unwrap_or(u32::MAX),
+            credential: FfiVaultFido2Credential::from(&value.credential),
+            credential_id_raw: value.credential_id_raw.clone(),
+            credential_id_b64: value.credential_id_b64.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAssertPasskeyRequest {
+    pub item_id: Option<String>,
+    pub credential_id: Option<Vec<u8>>,
+    pub rp_id: String,
+    pub client_data: FfiPasskeyClientDataInput,
+    pub user_verified: bool,
+}
+
+impl TryFrom<FfiAssertPasskeyRequest> for AssertPasskeyRequest {
+    type Error = FfiError;
+
+    fn try_from(value: FfiAssertPasskeyRequest) -> Result<Self, Self::Error> {
+        Ok(Self {
+            rp_id: value.rp_id,
+            client_data: ClientDataInput::try_from(value.client_data)?,
+            user_verified: value.user_verified,
+        })
+    }
+}
+
+impl TryFrom<FfiAssertPasskeyRequest> for VaultAssertPasskeySpec {
+    type Error = FfiError;
+
+    fn try_from(value: FfiAssertPasskeyRequest) -> Result<Self, Self::Error> {
+        let item_id = value.item_id.clone();
+        let credential_id = value.credential_id.clone();
+        Ok(Self {
+            item_id,
+            credential_id,
+            request: AssertPasskeyRequest::try_from(value)?,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAssertPasskeyResult {
+    pub credential: FfiVaultFido2Credential,
+    pub counter_updated: bool,
+    pub credential_id_raw: Vec<u8>,
+    pub credential_id_b64: String,
+    pub vault_credential_id: String,
+    pub client_data_json: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub user_handle: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for FfiAssertPasskeyResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiAssertPasskeyResult")
+            .field("credential", &self.credential)
+            .field("counter_updated", &self.counter_updated)
+            .field("credential_id_raw", &self.credential_id_raw)
+            .field("credential_id_b64", &self.credential_id_b64)
+            .field("vault_credential_id", &self.vault_credential_id)
+            .field("client_data_json", &self.client_data_json)
+            .field("authenticator_data", &self.authenticator_data)
+            .field("signature", &self.signature)
+            .field("user_handle", &redacted_opt(self.user_handle.as_ref()))
+            .finish()
+    }
+}
+
+impl From<&AssertPasskeyResult> for FfiAssertPasskeyResult {
+    fn from(value: &AssertPasskeyResult) -> Self {
+        Self {
+            credential: FfiVaultFido2Credential::from(&value.credential),
+            counter_updated: value.counter_updated,
+            credential_id_raw: value.credential_id_raw.clone(),
+            credential_id_b64: value.credential_id_b64.clone(),
+            vault_credential_id: value.vault_credential_id.clone(),
+            client_data_json: value.client_data_json.clone(),
+            authenticator_data: value.authenticator_data.clone(),
+            signature: value.signature.clone(),
+            user_handle: value
+                .user_handle
+                .as_ref()
+                .map(|h| h.expose_secret().to_vec()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAssertPasskeyOutcome {
+    pub item: FfiVaultItem,
+    pub response: FfiAssertPasskeyResult,
+}
+
+impl From<&VaultAssertPasskeyOutcome> for FfiAssertPasskeyOutcome {
+    fn from(value: &VaultAssertPasskeyOutcome) -> Self {
+        Self {
+            item: FfiVaultItem::from(&value.item),
+            response: FfiAssertPasskeyResult::from(&value.response),
         }
     }
 }
