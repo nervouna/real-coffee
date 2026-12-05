@@ -399,32 +399,67 @@ struct QuickAccessViewModelTests {
             defer: true
         )
         window.isReleasedWhenClosed = false
+        QuickAccessFocusProbe.window = window
+        QuickAccessFocusProbe.log("test window created")
         window.contentView = hostingView
+        QuickAccessFocusProbe.log("test contentView set")
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         defer { window.orderOut(nil) }
+        QuickAccessFocusProbe.log("test made key active=\(NSApp.isActive)")
 
         let beforePrompt = try await Self.renderedTextFields(in: hostingView)
+        Self.probeFields("beforePrompt", beforePrompt)
         #expect(beforePrompt.count == 1)
         #expect(beforePrompt.allSatisfy { !($0 is NSSecureTextField) })
         await Self.waitForFocus(in: window, on: beforePrompt.first)
+        QuickAccessFocusProbe.log("test beforePrompt wait done match=\(Self.focusedTextField(in: window) === beforePrompt.first)")
         #expect(Self.focusedTextField(in: window) === beforePrompt.first)
 
+        QuickAccessFocusProbe.log("test performPrimaryAction begin")
         vm.updateSearchQuery("bank", in: harness.store)
         #expect(!vm.performPrimaryAction(store: harness.store))
+        QuickAccessFocusProbe.log("test performPrimaryAction end")
         let whilePending = try await Self.renderedTextFields(in: hostingView)
+        Self.probeFields("whilePending", whilePending)
         #expect(whilePending.count == 1)
         #expect(whilePending.allSatisfy { $0 is NSSecureTextField })
         await Self.waitForFocus(in: window, on: whilePending.first)
+        QuickAccessFocusProbe.log("test whilePending wait done match=\(Self.focusedTextField(in: window) === whilePending.first)")
         #expect(Self.focusedTextField(in: window) === whilePending.first)
 
+        QuickAccessFocusProbe.log("test dismiss begin")
         vm.dismiss()
+        QuickAccessFocusProbe.log("test dismiss end")
         let afterDismissal = try await Self.renderedTextFields(in: hostingView)
+        Self.probeFields("afterDismissal", afterDismissal)
         #expect(afterDismissal.count == 1)
         #expect(afterDismissal.allSatisfy { !($0 is NSSecureTextField) })
         await Self.waitForFocus(in: window, on: afterDismissal.first)
+        QuickAccessFocusProbe.log("test afterDismissal wait done match=\(Self.focusedTextField(in: window) === afterDismissal.first)")
         #expect(Self.focusedTextField(in: window) === afterDismissal.first)
+
+        if Self.focusedTextField(in: window) !== afterDismissal.first {
+            QuickAccessFocusProbe.log("test experiment1 bump searchFocusRequestToken")
+            vm.searchFocusRequestToken &+= 1
+            await Self.waitForFocus(in: window, on: afterDismissal.first)
+            QuickAccessFocusProbe.log("test experiment1 done match=\(Self.focusedTextField(in: window) === afterDismissal.first)")
+        }
+        if Self.focusedTextField(in: window) !== afterDismissal.first {
+            let accepted = window.makeFirstResponder(afterDismissal.first)
+            QuickAccessFocusProbe.log("test experiment2 makeFirstResponder accepted=\(accepted)")
+            try await Task.sleep(for: .milliseconds(300))
+            QuickAccessFocusProbe.log("test experiment2 done match=\(Self.focusedTextField(in: window) === afterDismissal.first)")
+        }
+        QuickAccessFocusProbe.log("test end")
+        QuickAccessFocusProbe.window = nil
         withExtendedLifetime(window) {}
+    }
+
+    @MainActor
+    private static func probeFields(_ label: String, _ fields: [NSTextField]) {
+        let names = fields.map { QuickAccessFocusProbe.describe($0) }.joined(separator: ",")
+        QuickAccessFocusProbe.log("test \(label) fields=[\(names)] active=\(NSApp.isActive)")
     }
 
     @MainActor
@@ -438,8 +473,15 @@ struct QuickAccessViewModelTests {
     @MainActor
     private static func waitForFocus(in window: NSWindow, on field: NSTextField?) async {
         let deadline = ContinuousClock.now + .seconds(2)
+        var last = QuickAccessFocusProbe.describe(window.firstResponder)
+        QuickAccessFocusProbe.log("test wait start target=\(QuickAccessFocusProbe.describe(field))")
         while focusedTextField(in: window) !== field, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(20))
+            let now = QuickAccessFocusProbe.describe(window.firstResponder)
+            if now != last {
+                QuickAccessFocusProbe.log("test wait responder changed")
+                last = now
+            }
         }
     }
 
