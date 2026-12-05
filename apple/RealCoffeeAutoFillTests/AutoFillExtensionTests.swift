@@ -66,10 +66,54 @@ final class AutoFillMockKeychainBackend: KeychainBackend, @unchecked Sendable {
     }
 }
 
+final class AutoFillCallGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isOpen = false
+    private var entered = 0
+
+    func pass() {
+        condition.lock()
+        defer { condition.unlock() }
+        entered += 1
+        condition.broadcast()
+        while !isOpen {
+            condition.wait()
+        }
+    }
+
+    func passAsync() async {
+        condition.withLock {
+            entered += 1
+            condition.broadcast()
+        }
+        while !condition.withLock({ isOpen }) {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+    }
+
+    func open() {
+        condition.withLock {
+            isOpen = true
+            condition.broadcast()
+        }
+    }
+
+    func waitUntilEntered() async throws {
+        for _ in 0..<2000 {
+            if condition.withLock({ entered }) > 0 {
+                return
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        throw POSIXError(.ETIMEDOUT)
+    }
+}
+
 final class AutoFillMockBiometricAuthenticator: BiometricAuthenticator, @unchecked Sendable {
     private let lock = NSLock()
     var available: Bool
     var nextResult: Result<Void, BiometricAuthError>
+    var authenticateGate: AutoFillCallGate?
     private(set) var callCount = 0
     private(set) var authenticateCallCount = 0
 
@@ -83,10 +127,11 @@ final class AutoFillMockBiometricAuthenticator: BiometricAuthenticator, @uncheck
     }
 
     func authenticate(reason: String, allowDevicePasscodeFallback: Bool) async throws {
-        let result = lock.withLock {
+        let (result, gate) = lock.withLock {
             authenticateCallCount += 1
-            return nextResult
+            return (nextResult, authenticateGate)
         }
+        await gate?.passAsync()
         try result.get()
     }
 
@@ -127,6 +172,8 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     var expectedMasterPassword = "MasterPassword!2026"
     var nextItemNumber = 1
     var publicKeyCoseByCredentialId: [Data: Data] = [:]
+    var verifyGate: AutoFillCallGate?
+    var profileGate: AutoFillCallGate?
     private(set) var verifyMasterPasswordCallCount = 0
     private(set) var lastCreatePasskeyRequest: FfiCreatePasskeyRequest?
     private(set) var lastAssertPasskeyRequest: FfiAssertPasskeyRequest?
@@ -164,8 +211,12 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     }
 
     func verifyMasterPassword(masterPassword: String) throws {
-        try withLock {
+        let gate = withLock {
             verifyMasterPasswordCallCount += 1
+            return verifyGate
+        }
+        gate?.pass()
+        try withLock {
             switch currentStatus {
             case .signedOut:
                 throw FfiError.SignedOut
@@ -221,7 +272,11 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     }
 
     func lastSyncAtMs() throws -> Int64? { withLock { storedLastSyncAtMs } }
-    func profile() throws -> FfiVaultProfile? { withLock { storedProfile } }
+    func profile() throws -> FfiVaultProfile? {
+        let gate = withLock { profileGate }
+        gate?.pass()
+        return withLock { storedProfile }
+    }
     func listItems() throws -> [FfiVaultItem] { withLock { storedItems.filter { $0.deletedDate == nil } } }
     func listDeletedItems() throws -> [FfiVaultItem] { withLock { storedItems.filter { $0.deletedDate != nil } } }
     func listAllItems() throws -> [FfiVaultItem] { withLock { storedItems } }
@@ -1661,5 +1716,150 @@ struct AutoFillExtensionTests {
         #expect(harness.biometrics.authenticateCallCount == 1)
         #expect(responder.completedPasskeyRegistrations.count == 2)
         #expect(harness.engine.lastCreatePasskeyRequest?.userVerified == false)
+    }
+
+    @Test
+    @MainActor
+    func cancelDuringMasterPasswordVerificationReleasesNothingFromARepromptLogin() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let bank = makeAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            username: "alice",
+            password: "BankPassword",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+        harness.engine.storedItems = [bank]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        await viewModel.prepare(
+            serviceIdentifiers: [ASCredentialServiceIdentifier(identifier: "bank.example", type: .domain)],
+            responder: responder
+        )
+        viewModel.select(bank, responder: responder)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.verifyGate = gate
+        viewModel.masterPassword = "MasterPassword!2026"
+        let verifying = Task { await viewModel.verifyMasterPassword(responder: responder) }
+        try await gate.waitUntilEntered()
+        viewModel.cancel(responder: responder)
+        gate.open()
+        await verifying.value
+
+        #expect(harness.engine.verifyMasterPasswordCallCount == 1)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(harness.store.frecency["bank-1"] == nil)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(viewModel.masterPassword.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func cancelDuringMasterPasswordVerificationSignsNoPasskeyAssertion() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let fixture = try makeAutoFillPasskeyFixture(rpId: "bank.example", itemId: "bank-1", itemName: "Bank", reprompt: 1)
+        harness.engine.storedItems = [fixture.item]
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.required))
+        await controller.prepareTask?.value
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.verifyGate = gate
+        viewModel.masterPassword = "MasterPassword!2026"
+        let verifying = Task { await viewModel.verifyMasterPassword(responder: responder) }
+        try await gate.waitUntilEntered()
+        viewModel.cancel(responder: responder)
+        gate.open()
+        await verifying.value
+
+        #expect(harness.engine.verifyMasterPasswordCallCount == 1)
+        #expect(responder.completedPasskeyAssertions.isEmpty)
+        #expect(harness.engine.lastAssertPasskeyRequest == nil)
+        #expect(harness.store.frecency["bank-1"] == nil)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
+        #expect(viewModel.masterPasswordPrompt == nil)
+    }
+
+    @Test
+    @MainActor
+    func cancelDuringTheBiometricUserVerificationCheckSignsNoPasskeyAssertion() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let fixture = try makeAutoFillPasskeyFixture(rpId: "github.com", itemId: "gh-1", itemName: "GitHub")
+        harness.engine.storedItems = [fixture.item]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.biometrics.authenticateGate = gate
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.required))
+        try await gate.waitUntilEntered()
+        viewModel.cancel(responder: responder)
+        gate.open()
+        await controller.prepareTask?.value
+
+        #expect(harness.biometrics.authenticateCallCount == 1)
+        #expect(responder.completedPasskeyAssertions.isEmpty)
+        #expect(harness.engine.lastAssertPasskeyRequest == nil)
+        #expect(harness.store.frecency["gh-1"] == nil)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
+        #expect(viewModel.masterPasswordPrompt == nil)
+    }
+
+    @Test
+    @MainActor
+    func cancelWhileTheStoreBootstrapsStopsTheRequestBeforeAnyUnlock() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [
+            makeAutoFillLogin(id: "gh-1", name: "GitHub", uris: [("https://github.com", nil)]),
+        ]
+
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.profileGate = gate
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.prepareInterfaceToProvideCredential(
+            for: ASPasswordCredentialRequest(
+                credentialIdentity: ASPasswordCredentialIdentity(
+                    serviceIdentifier: ASCredentialServiceIdentifier(identifier: "github.com", type: .domain),
+                    user: "octocat",
+                    recordIdentifier: "gh-1"
+                )
+            )
+        )
+        try await gate.waitUntilEntered()
+        viewModel.cancel(responder: responder)
+        gate.open()
+        await controller.prepareTask?.value
+
+        #expect(harness.biometrics.callCount == 0)
+        #expect(harness.store.status == .locked)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.store.frecency["gh-1"] == nil)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
     }
 }

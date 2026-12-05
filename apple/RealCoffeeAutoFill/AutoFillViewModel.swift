@@ -254,7 +254,7 @@ final class AutoFillViewModel {
         excludedCredentialIds: [Data]? = nil,
         responder: any CredentialProviderExtensionResponding
     ) async {
-        beginRequest()
+        invalidatePendingAuthorizations()
         self.serviceIdentifiers = serviceIdentifiers
         if let configurationFailure {
             failForConfiguration(configurationFailure, responder: responder)
@@ -299,6 +299,7 @@ final class AutoFillViewModel {
         self.hasAttemptedAutoBiometrics = false
 
         if store.status == .signedOut {
+            let generation = requestGeneration
             isLoading = true
             do {
                 try await store.bootstrap()
@@ -306,6 +307,9 @@ final class AutoFillViewModel {
                 errorMessage = Self.describeError(error)
             }
             isLoading = false
+            guard generation == requestGeneration else {
+                return
+            }
         }
 
         if store.status == .locked && store.canUnlockWithBiometrics && !hasAttemptedAutoBiometrics {
@@ -321,7 +325,7 @@ final class AutoFillViewModel {
         for credentialRequest: any ASCredentialRequest,
         responder: any CredentialProviderExtensionResponding
     ) -> Task<Void, Never>? {
-        beginRequest()
+        invalidatePendingAuthorizations()
         if let configurationFailure {
             failForConfiguration(configurationFailure, responder: responder)
             return nil
@@ -599,6 +603,7 @@ final class AutoFillViewModel {
     }
 
     func cancel(responder: any CredentialProviderExtensionResponding) {
+        invalidatePendingAuthorizations()
         responder.cancelRequest(
             withError: NSError(
                 domain: ASExtensionErrorDomain,
@@ -607,7 +612,7 @@ final class AutoFillViewModel {
         )
     }
 
-    private func beginRequest() {
+    private func invalidatePendingAuthorizations() {
         requestGeneration &+= 1
         verifiedWithMasterPassword = false
         verifiedWithBiometrics = false
