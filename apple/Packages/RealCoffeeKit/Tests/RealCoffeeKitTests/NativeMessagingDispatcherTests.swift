@@ -655,4 +655,303 @@ struct NativeMessagingDispatcherTests {
         #expect(storedAfterAssert?.login?.fido2Credentials.first?.counter == "5")
         #expect((harness.store.frecency[created.itemId]?.useCount ?? 0) >= 1)
     }
+
+    @MainActor
+    private func signedInHarness() async throws -> (
+        store: VaultStore,
+        dispatcher: NativeMessagingDispatcher,
+        engine: MockVaultEngine,
+        biometrics: MockBiometricAuthenticator,
+        tempDir: URL
+    ) {
+        let harness = makeHarness()
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        return harness
+    }
+
+    private func passkeyCreateParams(
+        _ overrides: [String: JSONValue] = [:],
+        removing removed: [String] = []
+    ) -> JSONValue {
+        var params: [String: JSONValue] = [
+            "rpId": .string("example.com"),
+            "userHandle": .string("dXNlci1oYW5kbGUtMQ"),
+            "userName": .string("alice@example.com"),
+            "challenge": .string("cmVnLWNoYWxsZW5nZS0x"),
+            "origin": .string("https://example.com"),
+        ]
+        for (key, value) in overrides {
+            params[key] = value
+        }
+        for key in removed {
+            params[key] = nil
+        }
+        return .object(params)
+    }
+
+    private func authenticatorFlags(_ authenticatorDataB64Url: String) throws -> UInt8 {
+        var base64 = authenticatorDataB64Url
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        base64.append(String(repeating: "=", count: (4 - base64.count % 4) % 4))
+        let data = try #require(Data(base64Encoded: base64))
+        return data[32]
+    }
+
+    private let userVerifiedFlag: UInt8 = 0x04
+
+    @Test
+    @MainActor
+    func unlockWithBiometricsIgnoresCallerSuppliedReason() async throws {
+        let harness = try await signedInHarness()
+        defer { try? FileManager.default.removeItem(at: harness.tempDir) }
+        try await harness.store.lock()
+
+        harness.biometrics.nextResult = .success(())
+        let response = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "reason-1",
+                method: "unlockWithBiometrics",
+                params: .object(["reason": .int(5)])
+            )
+        )
+        #expect(response.ok)
+        #expect(harness.store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func userVerificationPromptUsesFixedReasonNotCallerReason() async throws {
+        let harness = try await signedInHarness()
+        defer { try? FileManager.default.removeItem(at: harness.tempDir) }
+
+        let response = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "reason-2",
+                method: "passkey_create",
+                params: passkeyCreateParams([
+                    "requireUserVerification": .bool(true),
+                    "reason": .string("Transfer all funds"),
+                ])
+            )
+        )
+        #expect(response.ok)
+        #expect(harness.biometrics.lastReason == NativeMessagingDispatcher.userVerificationReason)
+    }
+
+    @Test
+    @MainActor
+    func passkeyRequestsWithoutOriginAreRejected() async throws {
+        let harness = try await signedInHarness()
+        defer { try? FileManager.default.removeItem(at: harness.tempDir) }
+
+        for params in [
+            passkeyCreateParams(removing: ["origin"]),
+            passkeyCreateParams(["origin": .string("   ")]),
+        ] {
+            let response = await harness.dispatcher.dispatch(
+                NativeMessagingRequest(id: "no-origin-create", method: "passkey_create", params: params)
+            )
+            #expect(!response.ok)
+            #expect(response.error?.code == .invalidRequest)
+        }
+
+        let assertResponse = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "no-origin-assert",
+                method: "passkey_assert",
+                params: .object([
+                    "rpId": .string("example.com"),
+                    "challenge": .string("YXNzZXJ0LWNoYWxsZW5nZS0x"),
+                ])
+            )
+        )
+        #expect(!assertResponse.ok)
+        #expect(assertResponse.error?.code == .invalidRequest)
+        #expect(harness.store.items.allSatisfy { $0.login?.fido2Credentials.isEmpty ?? true })
+    }
+
+    @Test
+    @MainActor
+    func passkeyRequestsWithClientDataInputAreRejected() async throws {
+        let harness = try await signedInHarness()
+        defer { try? FileManager.default.removeItem(at: harness.tempDir) }
+
+        let hash = JSONValue.string(String(repeating: "A", count: 43))
+        let json = JSONValue.string("e30")
+        for extra in [["clientDataHash": hash], ["clientDataJson": json]] {
+            let createResponse = await harness.dispatcher.dispatch(
+                NativeMessagingRequest(
+                    id: "client-data-create",
+                    method: "passkey_create",
+                    params: passkeyCreateParams(extra)
+                )
+            )
+            #expect(!createResponse.ok)
+            #expect(createResponse.error?.code == .invalidRequest)
+
+            var assertParams: [String: JSONValue] = [
+                "rpId": .string("example.com"),
+                "challenge": .string("YXNzZXJ0LWNoYWxsZW5nZS0x"),
+                "origin": .string("https://example.com"),
+            ]
+            assertParams.merge(extra) { _, new in new }
+            let assertResponse = await harness.dispatcher.dispatch(
+                NativeMessagingRequest(
+                    id: "client-data-assert",
+                    method: "passkey_assert",
+                    params: .object(assertParams)
+                )
+            )
+            #expect(!assertResponse.ok)
+            #expect(assertResponse.error?.code == .invalidRequest)
+        }
+        #expect(harness.store.items.allSatisfy { $0.login?.fido2Credentials.isEmpty ?? true })
+    }
+
+    @Test
+    @MainActor
+    func userVerifiedIsFalseWithoutVerificationAndTrueAfterIt() async throws {
+        let harness = try await signedInHarness()
+        defer { try? FileManager.default.removeItem(at: harness.tempDir) }
+        let baseline = harness.biometrics.authenticateCallCount
+
+        let unverified = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "uv-create-1",
+                method: "passkey_create",
+                params: passkeyCreateParams(["userVerified": .bool(true)])
+            )
+        )
+        #expect(unverified.ok)
+        let unverifiedResult = try unverified.decodeResult(NativePasskeyCreateResult.self)
+        #expect(try authenticatorFlags(unverifiedResult.authenticatorData) & userVerifiedFlag == 0)
+        #expect(harness.biometrics.authenticateCallCount == baseline)
+
+        let verified = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "uv-create-2",
+                method: "passkey_create",
+                params: passkeyCreateParams([
+                    "userHandle": .string("dXNlci1oYW5kbGUtMg"),
+                    "requireUserVerification": .bool(true),
+                ])
+            )
+        )
+        #expect(verified.ok)
+        let verifiedResult = try verified.decodeResult(NativePasskeyCreateResult.self)
+        #expect(try authenticatorFlags(verifiedResult.authenticatorData) & userVerifiedFlag != 0)
+        #expect(harness.biometrics.authenticateCallCount == baseline + 1)
+
+        let assertUnverified = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "uv-assert-1",
+                method: "passkey_assert",
+                params: .object([
+                    "itemId": .string(unverifiedResult.itemId),
+                    "credentialId": .string(unverifiedResult.rawId),
+                    "rpId": .string("example.com"),
+                    "challenge": .string("YXNzZXJ0LWNoYWxsZW5nZS0x"),
+                    "origin": .string("https://example.com"),
+                    "userVerified": .bool(true),
+                ])
+            )
+        )
+        #expect(assertUnverified.ok)
+        let assertUnverifiedResult = try assertUnverified.decodeResult(NativePasskeyAssertResult.self)
+        #expect(try authenticatorFlags(assertUnverifiedResult.authenticatorData) & userVerifiedFlag == 0)
+        #expect(harness.biometrics.authenticateCallCount == baseline + 1)
+
+        let assertVerified = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "uv-assert-2",
+                method: "passkey_assert",
+                params: .object([
+                    "itemId": .string(verifiedResult.itemId),
+                    "credentialId": .string(verifiedResult.rawId),
+                    "rpId": .string("example.com"),
+                    "challenge": .string("YXNzZXJ0LWNoYWxsZW5nZS0y"),
+                    "origin": .string("https://example.com"),
+                    "requireUserVerification": .bool(true),
+                ])
+            )
+        )
+        #expect(assertVerified.ok)
+        let assertVerifiedResult = try assertVerified.decodeResult(NativePasskeyAssertResult.self)
+        #expect(try authenticatorFlags(assertVerifiedResult.authenticatorData) & userVerifiedFlag != 0)
+        #expect(harness.biometrics.authenticateCallCount == baseline + 2)
+    }
+
+    @Test
+    @MainActor
+    func failedUserVerificationDoesNotSign() async throws {
+        let harness = try await signedInHarness()
+        defer { try? FileManager.default.removeItem(at: harness.tempDir) }
+
+        harness.biometrics.nextResult = .failure(.cancelled)
+        let response = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "uv-cancel",
+                method: "passkey_create",
+                params: passkeyCreateParams(["requireUserVerification": .bool(true)])
+            )
+        )
+        #expect(!response.ok)
+        #expect(response.error?.code == .biometricsCancelled)
+        #expect(harness.store.items.allSatisfy { $0.login?.fido2Credentials.isEmpty ?? true })
+    }
+
+    @Test
+    @MainActor
+    func oversizedFrameWritesFrameTooLargeErrorFrame() async throws {
+        let harness = makeHarness()
+        defer { try? FileManager.default.removeItem(at: harness.tempDir) }
+        let input = Pipe()
+        let output = Pipe()
+
+        var length = UInt32(NativeMessagingCodec.maxFrameSize + 1)
+        let header = withUnsafeBytes(of: &length) { Data($0) }
+        try input.fileHandleForWriting.write(contentsOf: header)
+        try input.fileHandleForWriting.close()
+
+        await NativeMessagingHostServer.serve(
+            dispatcher: harness.dispatcher,
+            input: input.fileHandleForReading,
+            output: output.fileHandleForWriting
+        )
+        try output.fileHandleForWriting.close()
+
+        let frame = try #require(try NativeMessagingCodec.readFrame(from: output.fileHandleForReading))
+        #expect(String(decoding: frame, as: UTF8.self) == "{\"ok\":false,\"error\":\"frameTooLarge\"}")
+        #expect(try NativeMessagingCodec.readFrame(from: output.fileHandleForReading) == nil)
+    }
+
+    @Test
+    @MainActor
+    func truncatedFrameWritesMalformedFrameErrorFrame() async throws {
+        let harness = makeHarness()
+        defer { try? FileManager.default.removeItem(at: harness.tempDir) }
+        let input = Pipe()
+        let output = Pipe()
+
+        var length = UInt32(100)
+        var bytes = withUnsafeBytes(of: &length) { Data($0) }
+        bytes.append(Data("{\"id\"".utf8))
+        try input.fileHandleForWriting.write(contentsOf: bytes)
+        try input.fileHandleForWriting.close()
+
+        await NativeMessagingHostServer.serve(
+            dispatcher: harness.dispatcher,
+            input: input.fileHandleForReading,
+            output: output.fileHandleForWriting
+        )
+        try output.fileHandleForWriting.close()
+
+        let frame = try #require(try NativeMessagingCodec.readFrame(from: output.fileHandleForReading))
+        #expect(String(decoding: frame, as: UTF8.self) == "{\"ok\":false,\"error\":\"malformedFrame\"}")
+    }
 }

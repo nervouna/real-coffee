@@ -4,6 +4,14 @@ import RealCoffeeKit
 @main
 struct NativeMessagingHostMain {
     static func main() async {
+        guard NativeMessagingHostServer.admit(
+            arguments: CommandLine.arguments,
+            verifier: ManifestNativeMessagingCallerVerifier(),
+            output: FileHandle.standardOutput
+        ) else {
+            exit(1)
+        }
+
         let dispatcher: NativeMessagingDispatcher
         do {
             let store = try await MainActor.run {
@@ -18,25 +26,11 @@ struct NativeMessagingHostMain {
             return
         }
 
-        while true {
-            let requestData: Data?
-            do {
-                requestData = try await readNextFrame()
-            } catch {
-                break
-            }
-
-            guard let requestData else {
-                break
-            }
-
-            let responseData = await dispatcher.dispatch(requestData: requestData)
-            do {
-                try NativeMessagingCodec.writeFrame(responseData, to: FileHandle.standardOutput)
-            } catch {
-                break
-            }
-        }
+        await NativeMessagingHostServer.serve(
+            dispatcher: dispatcher,
+            input: FileHandle.standardInput,
+            output: FileHandle.standardOutput
+        )
     }
 
     private static func readNextFrame() async throws -> Data? {
@@ -52,6 +46,11 @@ struct NativeMessagingHostMain {
             do {
                 requestData = try await readNextFrame()
             } catch {
+                let code = NativeMessagingHostServer.errorCode(for: error)
+                try? NativeMessagingCodec.writeFrame(
+                    NativeMessagingHostServer.errorFrame(code),
+                    to: FileHandle.standardOutput
+                )
                 break
             }
             guard requestData != nil else {
