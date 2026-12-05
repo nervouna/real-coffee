@@ -126,6 +126,19 @@ def skip_braces(text: str, i: int) -> int:
     return i
 
 
+def quoted_key(text: str, start: int, end: int, before: str) -> str | None:
+    if text[start] == "`":
+        return None
+    name = text[start + 1 : end - 1]
+    if not re.fullmatch(r"\w+", name):
+        return None
+    if not re.search(r"[{,]\s*\Z", before):
+        return None
+    if not re.match(r"\s*:", text[end:]):
+        return None
+    return name
+
+
 def call_arguments(text: str, open_paren: int) -> list[str]:
     args: list[str] = [""]
     depth = 0
@@ -133,8 +146,9 @@ def call_arguments(text: str, open_paren: int) -> list[str]:
     while i < len(text):
         ch = text[i]
         if ch in "'\"`":
-            i = skip_string(text, i)
-            args[-1] += '""'
+            end = skip_string(text, i)
+            args[-1] += quoted_key(text, i, end, args[-1]) or '""'
+            i = end
             continue
         if ch in "([{":
             depth += 1
