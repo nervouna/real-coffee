@@ -16,6 +16,14 @@ private final class LiveExtensionResponder: CredentialProviderExtensionRespondin
         controller?.extensionContext.completeRequest(withSelectedCredential: credential, completionHandler: nil)
     }
 
+    func completeAssertionRequest(using credential: ASPasskeyAssertionCredential) {
+        controller?.extensionContext.completeAssertionRequest(using: credential, completionHandler: nil)
+    }
+
+    func completeRegistrationRequest(using credential: ASPasskeyRegistrationCredential) {
+        controller?.extensionContext.completeRegistrationRequest(using: credential, completionHandler: nil)
+    }
+
     func cancelRequest(withError error: Error) {
         controller?.extensionContext.cancelRequest(withError: error)
     }
@@ -49,6 +57,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private let activeResponder: any CredentialProviderExtensionResponding
     private let prepareTaskBox = TaskCancellationBox()
     private(set) var prepareTask: Task<Void, Never>?
+    private(set) var assertionTask: Task<Void, Never>?
     private var hostingController: UIHostingController<AutoFillCredentialPickerView>?
 
     override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
@@ -111,29 +120,79 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
     override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
-        startPreparation(serviceIdentifiers: serviceIdentifiers, requestedRecordId: nil)
+        startPreparation(serviceIdentifiers: serviceIdentifiers)
     }
 
     override func prepareCredentialList(
         for serviceIdentifiers: [ASCredentialServiceIdentifier],
         requestParameters: ASPasskeyCredentialRequestParameters
     ) {
-        prepareCredentialList(for: serviceIdentifiers)
+        startPreparation(
+            serviceIdentifiers: serviceIdentifiers,
+            passkeyParameters: AutoFillPasskeyRequestParameters(requestParameters)
+        )
     }
 
     override func provideCredentialWithoutUserInteraction(for credentialRequest: any ASCredentialRequest) {
-        viewModel.provideCredentialWithoutUserInteraction(
+        assertionTask?.cancel()
+        assertionTask = viewModel.provideCredentialWithoutUserInteraction(
             for: credentialRequest,
             responder: activeResponder
         )
     }
 
     override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
-        let passwordIdentity = credentialRequest.credentialIdentity as? ASPasswordCredentialIdentity
-        let identifiers = passwordIdentity.map { [$0.serviceIdentifier] } ?? []
+        if credentialRequest.type == .password,
+           let passwordIdentity = credentialRequest.credentialIdentity as? ASPasswordCredentialIdentity {
+            startPreparation(
+                serviceIdentifiers: [passwordIdentity.serviceIdentifier],
+                requestedRecordId: passwordIdentity.recordIdentifier
+            )
+            return
+        }
+
+        if credentialRequest.type == .passkeyAssertion,
+           let passkeyRequest = credentialRequest as? ASPasskeyCredentialRequest,
+           let passkeyIdentity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity {
+            let serviceIdentifier = ASCredentialServiceIdentifier(
+                identifier: passkeyIdentity.relyingPartyIdentifier,
+                type: .domain
+            )
+            startPreparation(
+                serviceIdentifiers: [serviceIdentifier],
+                passkeyAssertionRequest: passkeyRequest
+            )
+            return
+        }
+
+        activeResponder.cancelRequest(
+            withError: NSError(
+                domain: ASExtensionErrorDomain,
+                code: ASExtensionError.failed.rawValue
+            )
+        )
+    }
+
+    override func prepareInterface(forPasskeyRegistration registrationRequest: any ASCredentialRequest) {
+        guard let passkeyRequest = registrationRequest as? ASPasskeyCredentialRequest,
+              let passkeyIdentity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity
+        else {
+            activeResponder.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.failed.rawValue
+                )
+            )
+            return
+        }
+
+        let serviceIdentifier = ASCredentialServiceIdentifier(
+            identifier: passkeyIdentity.relyingPartyIdentifier,
+            type: .domain
+        )
         startPreparation(
-            serviceIdentifiers: identifiers,
-            requestedRecordId: passwordIdentity?.recordIdentifier
+            serviceIdentifiers: [serviceIdentifier],
+            passkeyRegistrationRequest: passkeyRequest
         )
     }
 
@@ -143,7 +202,10 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     private func startPreparation(
         serviceIdentifiers: [ASCredentialServiceIdentifier],
-        requestedRecordId: String?
+        requestedRecordId: String? = nil,
+        passkeyParameters: AutoFillPasskeyRequestParameters? = nil,
+        passkeyAssertionRequest: ASPasskeyCredentialRequest? = nil,
+        passkeyRegistrationRequest: ASPasskeyCredentialRequest? = nil
     ) {
         prepareTaskBox.cancel()
         let responder = activeResponder
@@ -152,6 +214,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             await vm.prepare(
                 serviceIdentifiers: serviceIdentifiers,
                 requestedRecordId: requestedRecordId,
+                passkeyParameters: passkeyParameters,
+                passkeyAssertionRequest: passkeyAssertionRequest,
+                passkeyRegistrationRequest: passkeyRegistrationRequest,
                 responder: responder
             )
         }

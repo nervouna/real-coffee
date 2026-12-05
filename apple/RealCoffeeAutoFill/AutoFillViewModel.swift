@@ -6,8 +6,36 @@ import RealCoffeeKit
 @MainActor
 protocol CredentialProviderExtensionResponding: AnyObject {
     func completeRequest(withSelectedCredential credential: ASPasswordCredential)
+    func completeAssertionRequest(using credential: ASPasskeyAssertionCredential)
+    func completeRegistrationRequest(using credential: ASPasskeyRegistrationCredential)
     func cancelRequest(withError error: Error)
     func completeExtensionConfigurationRequest()
+}
+
+struct AutoFillPasskeyRequestParameters: Sendable, Equatable {
+    let relyingPartyIdentifier: String
+    let clientDataHash: Data
+    let userVerificationPreference: ASAuthorizationPublicKeyCredentialUserVerificationPreference
+    let allowedCredentials: [Data]
+
+    init(
+        relyingPartyIdentifier: String,
+        clientDataHash: Data,
+        userVerificationPreference: ASAuthorizationPublicKeyCredentialUserVerificationPreference = .preferred,
+        allowedCredentials: [Data] = []
+    ) {
+        self.relyingPartyIdentifier = relyingPartyIdentifier
+        self.clientDataHash = clientDataHash
+        self.userVerificationPreference = userVerificationPreference
+        self.allowedCredentials = allowedCredentials
+    }
+
+    init(_ parameters: ASPasskeyCredentialRequestParameters) {
+        self.relyingPartyIdentifier = parameters.relyingPartyIdentifier
+        self.clientDataHash = parameters.clientDataHash
+        self.userVerificationPreference = parameters.userVerificationPreference
+        self.allowedCredentials = parameters.allowedCredentials
+    }
 }
 
 @MainActor
@@ -18,29 +46,66 @@ final class AutoFillViewModel {
     var targetUris: [String] = []
     var searchQuery: String = ""
     var masterPassword: String = ""
+    var passkeyItemName: String = ""
     var isLoading: Bool = false
     var errorMessage: String?
     var pendingRecordId: String?
+    var passkeyParameters: AutoFillPasskeyRequestParameters?
+    private(set) var pendingPasskeyAssertionRequest: ASPasskeyCredentialRequest?
+    private(set) var pendingPasskeyRegistrationRequest: ASPasskeyCredentialRequest?
+    private(set) var excludedCredentialIds: [Data] = []
     private(set) var hasAttemptedAutoBiometrics: Bool = false
 
     init(store: VaultStore) {
         self.store = store
     }
 
+    var isPasskeyRegistrationMode: Bool {
+        pendingPasskeyRegistrationRequest != nil
+    }
+
+    var isPasskeyAssertionPromptMode: Bool {
+        pendingPasskeyAssertionRequest != nil
+    }
+
+    var isPasskeyListMode: Bool {
+        passkeyParameters != nil
+    }
+
+    var passkeyRegistrationRpId: String? {
+        (pendingPasskeyRegistrationRequest?.credentialIdentity as? ASPasskeyCredentialIdentity)?.relyingPartyIdentifier
+    }
+
+    var passkeyRegistrationUserName: String? {
+        (pendingPasskeyRegistrationRequest?.credentialIdentity as? ASPasskeyCredentialIdentity)?.userName
+    }
+
+    var passkeyAssertionIdentity: ASPasskeyCredentialIdentity? {
+        pendingPasskeyAssertionRequest?.credentialIdentity as? ASPasskeyCredentialIdentity
+    }
+
     var primaryContextDisplayName: String? {
-        guard let first = serviceIdentifiers.first else {
-            return nil
+        if let first = serviceIdentifiers.first {
+            let raw = first.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty {
+                if first.type == .URL,
+                   let host = URLComponents(string: raw)?.host,
+                   !host.isEmpty {
+                    return host
+                }
+                return raw
+            }
         }
-        let raw = first.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else {
-            return nil
+        let rpFallback = passkeyRegistrationRpId
+            ?? passkeyAssertionIdentity?.relyingPartyIdentifier
+            ?? passkeyParameters?.relyingPartyIdentifier
+        if let rpFallback {
+            let trimmed = rpFallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
         }
-        if first.type == .URL,
-           let host = URLComponents(string: raw)?.host,
-           !host.isEmpty {
-            return host
-        }
-        return raw
+        return nil
     }
 
     var activeLoginItems: [FfiVaultItem] {
@@ -48,6 +113,32 @@ final class AutoFillViewModel {
             return []
         }
         return store.items.filter { $0.deletedDate == nil && $0.cipherType == .login }
+    }
+
+    var matchingPasskeys: [FfiVaultPasskeyEntry] {
+        guard store.status == .unlocked, let params = passkeyParameters else {
+            return []
+        }
+        return (try? RealCoffeeCore.findMatchingPasskeys(
+            activeLoginItems,
+            rpId: params.relyingPartyIdentifier,
+            allowCredentialIds: params.allowedCredentials
+        )) ?? []
+    }
+
+    var filteredMatchingPasskeys: [FfiVaultPasskeyEntry] {
+        let entries = matchingPasskeys
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return entries
+        }
+        return entries.filter { entry in
+            entry.itemName.localizedCaseInsensitiveContains(trimmed)
+                || (entry.username?.localizedCaseInsensitiveContains(trimmed) ?? false)
+                || (entry.credential.userName?.localizedCaseInsensitiveContains(trimmed) ?? false)
+                || (entry.credential.userDisplayName?.localizedCaseInsensitiveContains(trimmed) ?? false)
+                || (entry.credential.rpId?.localizedCaseInsensitiveContains(trimmed) ?? false)
+        }
     }
 
     var matchedItems: [FfiVaultItem] {
@@ -110,12 +201,48 @@ final class AutoFillViewModel {
 
     func prepare(
         serviceIdentifiers: [ASCredentialServiceIdentifier],
-        requestedRecordId: String?,
+        requestedRecordId: String? = nil,
+        passkeyParameters: AutoFillPasskeyRequestParameters? = nil,
+        passkeyAssertionRequest: ASPasskeyCredentialRequest? = nil,
+        passkeyRegistrationRequest: ASPasskeyCredentialRequest? = nil,
+        excludedCredentialIds: [Data]? = nil,
         responder: any CredentialProviderExtensionResponding
     ) async {
         self.serviceIdentifiers = serviceIdentifiers
-        self.targetUris = AutoFillCredentialMapper.targetUris(from: serviceIdentifiers)
+
+        var resolvedTargetUris = AutoFillCredentialMapper.targetUris(from: serviceIdentifiers)
+        let activeRpId = (passkeyRegistrationRequest?.credentialIdentity as? ASPasskeyCredentialIdentity)?.relyingPartyIdentifier
+            ?? (passkeyAssertionRequest?.credentialIdentity as? ASPasskeyCredentialIdentity)?.relyingPartyIdentifier
+            ?? passkeyParameters?.relyingPartyIdentifier
+        if let activeRpId {
+            let trimmedRp = activeRpId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedRp.isEmpty {
+                let rpUri = "https://\(trimmedRp)"
+                if !resolvedTargetUris.contains(rpUri) {
+                    resolvedTargetUris.append(rpUri)
+                }
+            }
+        }
+        self.targetUris = resolvedTargetUris
+
         self.pendingRecordId = requestedRecordId
+        self.passkeyParameters = passkeyParameters
+        self.pendingPasskeyAssertionRequest = passkeyAssertionRequest
+        self.pendingPasskeyRegistrationRequest = passkeyRegistrationRequest
+        if let excludedCredentialIds {
+            self.excludedCredentialIds = excludedCredentialIds
+        } else if let passkeyRegistrationRequest, #available(macOS 15.0, iOS 18.0, *) {
+            self.excludedCredentialIds = passkeyRegistrationRequest.excludedCredentials?.map(\.credentialID) ?? []
+        } else {
+            self.excludedCredentialIds = []
+        }
+
+        if let regIdentity = passkeyRegistrationRequest?.credentialIdentity as? ASPasskeyCredentialIdentity {
+            self.passkeyItemName = regIdentity.relyingPartyIdentifier
+        } else {
+            self.passkeyItemName = ""
+        }
+
         self.searchQuery = ""
         self.errorMessage = nil
         self.hasAttemptedAutoBiometrics = false
@@ -134,14 +261,15 @@ final class AutoFillViewModel {
             hasAttemptedAutoBiometrics = true
             await unlockWithBiometrics(responder: responder)
         } else if store.status == .unlocked {
-            completePendingCredentialIfPresent(responder: responder, allowRepromptAutoComplete: false)
+            await completePendingCredentialIfPresent(responder: responder, allowRepromptAutoComplete: false)
         }
     }
 
+    @discardableResult
     func provideCredentialWithoutUserInteraction(
         for credentialRequest: any ASCredentialRequest,
         responder: any CredentialProviderExtensionResponding
-    ) {
+    ) -> Task<Void, Never>? {
         guard store.status == .unlocked else {
             responder.cancelRequest(
                 withError: NSError(
@@ -149,44 +277,82 @@ final class AutoFillViewModel {
                     code: ASExtensionError.userInteractionRequired.rawValue
                 )
             )
-            return
+            return nil
         }
 
-        guard credentialRequest.type == .password,
-              let passwordIdentity = credentialRequest.credentialIdentity as? ASPasswordCredentialIdentity
-        else {
-            responder.cancelRequest(
-                withError: NSError(
-                    domain: ASExtensionErrorDomain,
-                    code: ASExtensionError.failed.rawValue
+        if credentialRequest.type == .password,
+           let passwordIdentity = credentialRequest.credentialIdentity as? ASPasswordCredentialIdentity {
+            guard let recordId = passwordIdentity.recordIdentifier,
+                  let item = activeLoginItems.first(where: { $0.id == recordId })
+            else {
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.credentialIdentityNotFound.rawValue
+                    )
                 )
-            )
-            return
-        }
+                return nil
+            }
 
-        guard let recordId = passwordIdentity.recordIdentifier,
-              let item = activeLoginItems.first(where: { $0.id == recordId })
-        else {
-            responder.cancelRequest(
-                withError: NSError(
-                    domain: ASExtensionErrorDomain,
-                    code: ASExtensionError.credentialIdentityNotFound.rawValue
+            if item.reprompt == 1 {
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.userInteractionRequired.rawValue
+                    )
                 )
-            )
-            return
+                return nil
+            }
+
+            select(item, responder: responder)
+            return nil
         }
 
-        if item.reprompt == 1 {
-            responder.cancelRequest(
-                withError: NSError(
-                    domain: ASExtensionErrorDomain,
-                    code: ASExtensionError.userInteractionRequired.rawValue
+        if credentialRequest.type == .passkeyAssertion,
+           let passkeyRequest = credentialRequest as? ASPasskeyCredentialRequest,
+           let passkeyIdentity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity {
+            guard let resolved = resolvePasskeyEntry(for: passkeyIdentity) else {
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.credentialIdentityNotFound.rawValue
+                    )
                 )
-            )
-            return
+                return nil
+            }
+
+            if resolved.item.reprompt == 1 {
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.userInteractionRequired.rawValue
+                    )
+                )
+                return nil
+            }
+
+            let entry = resolved.entry
+            let rpId = passkeyIdentity.relyingPartyIdentifier
+            let clientDataHash = passkeyRequest.clientDataHash
+            let userHandleFallback = passkeyIdentity.userHandle
+            return Task { @MainActor in
+                await self.performPasskeyAssertionWithoutUI(
+                    entry: entry,
+                    relyingParty: rpId,
+                    clientDataHash: clientDataHash,
+                    userHandleFallback: userHandleFallback,
+                    responder: responder
+                )
+            }
         }
 
-        select(item, responder: responder)
+        responder.cancelRequest(
+            withError: NSError(
+                domain: ASExtensionErrorDomain,
+                code: ASExtensionError.failed.rawValue
+            )
+        )
+        return nil
     }
 
     func unlockWithBiometrics(responder: any CredentialProviderExtensionResponding) async {
@@ -195,13 +361,13 @@ final class AutoFillViewModel {
         }
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        var unlocked = false
 
         do {
             try await store.unlockWithBiometrics(reason: "Unlock Real Coffee to autofill")
             masterPassword = ""
             hasAttemptedAutoBiometrics = false
-            completePendingCredentialIfPresent(responder: responder, allowRepromptAutoComplete: true)
+            unlocked = true
         } catch let authError as BiometricAuthError {
             switch authError {
             case .cancelled, .userFallback:
@@ -211,6 +377,11 @@ final class AutoFillViewModel {
             }
         } catch {
             errorMessage = Self.describeError(error)
+        }
+        isLoading = false
+
+        if unlocked {
+            await completePendingCredentialIfPresent(responder: responder, allowRepromptAutoComplete: true)
         }
     }
 
@@ -224,15 +395,20 @@ final class AutoFillViewModel {
         }
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        var unlocked = false
 
         do {
             try await store.unlockWithPassword(masterPassword)
             masterPassword = ""
             hasAttemptedAutoBiometrics = false
-            completePendingCredentialIfPresent(responder: responder, allowRepromptAutoComplete: true)
+            unlocked = true
         } catch {
             errorMessage = Self.describeError(error)
+        }
+        isLoading = false
+
+        if unlocked {
+            await completePendingCredentialIfPresent(responder: responder, allowRepromptAutoComplete: true)
         }
     }
 
@@ -259,6 +435,60 @@ final class AutoFillViewModel {
         responder.completeRequest(withSelectedCredential: credential)
     }
 
+    func selectPasskey(
+        _ entry: FfiVaultPasskeyEntry,
+        responder: any CredentialProviderExtensionResponding
+    ) async {
+        guard store.status == .unlocked, let params = passkeyParameters, !isLoading else {
+            return
+        }
+        await performPasskeyAssertion(
+            entry: entry,
+            relyingParty: params.relyingPartyIdentifier,
+            clientDataHash: params.clientDataHash,
+            userHandleFallback: Data(),
+            responder: responder
+        )
+    }
+
+    func confirmPendingPasskeyAssertion(responder: any CredentialProviderExtensionResponding) async {
+        guard store.status == .unlocked,
+              let request = pendingPasskeyAssertionRequest,
+              let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity,
+              !isLoading
+        else {
+            return
+        }
+        guard let resolved = resolvePasskeyEntry(for: identity) else {
+            pendingPasskeyAssertionRequest = nil
+            responder.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.credentialIdentityNotFound.rawValue
+                )
+            )
+            return
+        }
+        await performPasskeyAssertion(
+            entry: resolved.entry,
+            relyingParty: identity.relyingPartyIdentifier,
+            clientDataHash: request.clientDataHash,
+            userHandleFallback: identity.userHandle,
+            responder: responder
+        )
+    }
+
+    func registerPasskeyAsNewLogin(responder: any CredentialProviderExtensionResponding) async {
+        await registerPasskey(targetItemId: nil, responder: responder)
+    }
+
+    func registerPasskey(
+        onExistingItem item: FfiVaultItem,
+        responder: any CredentialProviderExtensionResponding
+    ) async {
+        await registerPasskey(targetItemId: item.id, responder: responder)
+    }
+
     func cancel(responder: any CredentialProviderExtensionResponding) {
         responder.cancelRequest(
             withError: NSError(
@@ -271,18 +501,252 @@ final class AutoFillViewModel {
     private func completePendingCredentialIfPresent(
         responder: any CredentialProviderExtensionResponding,
         allowRepromptAutoComplete: Bool
-    ) {
-        guard let recordId = pendingRecordId,
-              store.status == .unlocked,
-              let matched = activeLoginItems.first(where: { $0.id == recordId })
+    ) async {
+        guard store.status == .unlocked else {
+            return
+        }
+
+        if let recordId = pendingRecordId,
+           let matched = activeLoginItems.first(where: { $0.id == recordId }) {
+            if matched.reprompt == 1 && !allowRepromptAutoComplete {
+                return
+            }
+            pendingRecordId = nil
+            select(matched, responder: responder)
+            return
+        }
+
+        if let passkeyRequest = pendingPasskeyAssertionRequest {
+            guard let passkeyIdentity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity else {
+                pendingPasskeyAssertionRequest = nil
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.failed.rawValue
+                    )
+                )
+                return
+            }
+            guard let resolved = resolvePasskeyEntry(for: passkeyIdentity) else {
+                pendingPasskeyAssertionRequest = nil
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.credentialIdentityNotFound.rawValue
+                    )
+                )
+                return
+            }
+            if resolved.item.reprompt == 1 && !allowRepromptAutoComplete {
+                return
+            }
+            await performPasskeyAssertion(
+                entry: resolved.entry,
+                relyingParty: passkeyIdentity.relyingPartyIdentifier,
+                clientDataHash: passkeyRequest.clientDataHash,
+                userHandleFallback: passkeyIdentity.userHandle,
+                responder: responder
+            )
+        }
+    }
+
+    private func registerPasskey(
+        targetItemId: String?,
+        responder: any CredentialProviderExtensionResponding
+    ) async {
+        guard store.status == .unlocked,
+              let request = pendingPasskeyRegistrationRequest,
+              let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity,
+              !isLoading
         else {
             return
         }
-        if matched.reprompt == 1 && !allowRepromptAutoComplete {
+
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        let trimmedItemName = passkeyItemName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedItemName = trimmedItemName.isEmpty ? identity.relyingPartyIdentifier : trimmedItemName
+
+        let ffiRequest = FfiCreatePasskeyRequest(
+            rpId: identity.relyingPartyIdentifier,
+            rpName: nil,
+            userHandle: identity.userHandle,
+            userName: identity.userName,
+            userDisplayName: nil,
+            clientData: .hash(clientDataHash: request.clientDataHash),
+            pubKeyCredParams: request.supportedAlgorithms.map { Int64($0.rawValue) },
+            discoverable: true,
+            userVerified: true,
+            creationDate: nil,
+            targetItemId: targetItemId,
+            itemName: targetItemId == nil ? resolvedItemName : nil,
+            excludeCredentialIds: excludedCredentialIds
+        )
+
+        do {
+            let outcome = try await store.createPasskey(ffiRequest)
+            store.recordUsage(for: outcome.item.id)
+            pendingPasskeyRegistrationRequest = nil
+            let credential = ASPasskeyRegistrationCredential(
+                relyingParty: identity.relyingPartyIdentifier,
+                clientDataHash: request.clientDataHash,
+                credentialID: outcome.response.credentialIdRaw,
+                attestationObject: outcome.response.attestationObject
+            )
+            responder.completeRegistrationRequest(using: credential)
+        } catch let ffiError as FfiError {
+            if case .Conflict(let message) = ffiError {
+                errorMessage = message
+                let code: Int
+                if #available(macOS 15.0, iOS 18.0, *) {
+                    code = ASExtensionError.matchedExcludedCredential.rawValue
+                } else {
+                    code = ASExtensionError.failed.rawValue
+                }
+                responder.cancelRequest(
+                    withError: NSError(domain: ASExtensionErrorDomain, code: code)
+                )
+                return
+            }
+            errorMessage = Self.describeError(ffiError)
+        } catch {
+            errorMessage = Self.describeError(error)
+        }
+    }
+
+    private func performPasskeyAssertion(
+        entry: FfiVaultPasskeyEntry,
+        relyingParty: String,
+        clientDataHash: Data,
+        userHandleFallback: Data,
+        responder: any CredentialProviderExtensionResponding
+    ) async {
+        guard !isLoading else {
             return
         }
-        pendingRecordId = nil
-        select(matched, responder: responder)
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        let ffiRequest = FfiAssertPasskeyRequest(
+            itemId: entry.itemId,
+            credentialId: entry.credentialIdRaw,
+            rpId: relyingParty,
+            clientData: .hash(clientDataHash: clientDataHash),
+            userVerified: true
+        )
+
+        do {
+            let outcome = try await store.assertPasskey(ffiRequest)
+            store.recordUsage(for: outcome.item.id)
+            pendingPasskeyAssertionRequest = nil
+            let credential = ASPasskeyAssertionCredential(
+                userHandle: outcome.response.userHandle ?? userHandleFallback,
+                relyingParty: relyingParty,
+                signature: outcome.response.signature,
+                clientDataHash: clientDataHash,
+                authenticatorData: outcome.response.authenticatorData,
+                credentialID: outcome.response.credentialIdRaw
+            )
+            responder.completeAssertionRequest(using: credential)
+        } catch let ffiError as FfiError {
+            if case .NotFound = ffiError {
+                pendingPasskeyAssertionRequest = nil
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.credentialIdentityNotFound.rawValue
+                    )
+                )
+                return
+            }
+            errorMessage = Self.describeError(ffiError)
+        } catch {
+            errorMessage = Self.describeError(error)
+        }
+    }
+
+    private func performPasskeyAssertionWithoutUI(
+        entry: FfiVaultPasskeyEntry,
+        relyingParty: String,
+        clientDataHash: Data,
+        userHandleFallback: Data,
+        responder: any CredentialProviderExtensionResponding
+    ) async {
+        let ffiRequest = FfiAssertPasskeyRequest(
+            itemId: entry.itemId,
+            credentialId: entry.credentialIdRaw,
+            rpId: relyingParty,
+            clientData: .hash(clientDataHash: clientDataHash),
+            userVerified: true
+        )
+
+        do {
+            let outcome = try await store.assertPasskey(ffiRequest)
+            store.recordUsage(for: outcome.item.id)
+            let credential = ASPasskeyAssertionCredential(
+                userHandle: outcome.response.userHandle ?? userHandleFallback,
+                relyingParty: relyingParty,
+                signature: outcome.response.signature,
+                clientDataHash: clientDataHash,
+                authenticatorData: outcome.response.authenticatorData,
+                credentialID: outcome.response.credentialIdRaw
+            )
+            responder.completeAssertionRequest(using: credential)
+        } catch let ffiError as FfiError {
+            let code: Int
+            switch ffiError {
+            case .VaultLocked, .SignedOut:
+                code = ASExtensionError.userInteractionRequired.rawValue
+            case .NotFound:
+                code = ASExtensionError.credentialIdentityNotFound.rawValue
+            default:
+                code = ASExtensionError.failed.rawValue
+            }
+            responder.cancelRequest(
+                withError: NSError(domain: ASExtensionErrorDomain, code: code)
+            )
+        } catch {
+            responder.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.failed.rawValue
+                )
+            )
+        }
+    }
+
+    private func resolvePasskeyEntry(
+        for identity: ASPasskeyCredentialIdentity
+    ) -> (item: FfiVaultItem, entry: FfiVaultPasskeyEntry)? {
+        let logins = activeLoginItems
+        if let parsed = AutoFillCredentialMapper.parsePasskeyRecordIdentifier(identity.recordIdentifier),
+           let item = logins.first(where: { $0.id == parsed.itemId }) {
+            let allowIds = [identity.credentialID, parsed.credentialIdRaw].filter { !$0.isEmpty }
+            if let matches = try? RealCoffeeCore.findMatchingPasskeys(
+                [item],
+                rpId: identity.relyingPartyIdentifier,
+                allowCredentialIds: allowIds
+            ),
+               let entry = matches.first {
+                return (item, entry)
+            }
+        }
+
+        let allowIds = identity.credentialID.isEmpty ? [] : [identity.credentialID]
+        guard let matches = try? RealCoffeeCore.findMatchingPasskeys(
+            logins,
+            rpId: identity.relyingPartyIdentifier,
+            allowCredentialIds: allowIds
+        ),
+              let entry = matches.first,
+              let item = logins.first(where: { $0.id == entry.itemId })
+        else {
+            return nil
+        }
+        return (item, entry)
     }
 
     private static func describeError(_ error: Error) -> String {

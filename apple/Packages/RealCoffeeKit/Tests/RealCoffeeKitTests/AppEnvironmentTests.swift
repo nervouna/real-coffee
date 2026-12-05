@@ -366,6 +366,7 @@ struct AppEnvironmentTests {
                 attributes["ASCredentialProviderExtensionCapabilities"] as? [String: Any]
             )
             #expect(capabilities["ProvidesPasswords"] as? Bool == true)
+            #expect(capabilities["ProvidesPasskeys"] as? Bool == true)
             #expect(capabilities["ShowsConfigurationUI"] == nil)
             #expect(attributes["ASCredentialProviderExtensionShowsConfigurationUI"] as? Bool == false)
         }

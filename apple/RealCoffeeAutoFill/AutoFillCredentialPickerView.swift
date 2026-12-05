@@ -4,6 +4,7 @@ import AppKit
 import LocalAuthentication
 import UIKit
 #endif
+import AuthenticationServices
 import RealCoffeeKit
 import SwiftUI
 
@@ -25,12 +26,12 @@ struct AutoFillCredentialPickerView: View {
 
     private var headerBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "cup.and.saucer.fill")
+            Image(systemName: viewModel.isPasskeyRegistrationMode ? "person.badge.key.fill" : "cup.and.saucer.fill")
                 .font(.title3)
                 .foregroundStyle(.tint)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("Real Coffee AutoFill")
+                Text(viewModel.isPasskeyRegistrationMode ? "Save Passkey" : "Real Coffee AutoFill")
                     .font(.headline)
                 if let contextName = viewModel.primaryContextDisplayName {
                     Text(contextName)
@@ -60,7 +61,13 @@ struct AutoFillCredentialPickerView: View {
         case .locked:
             lockedView
         case .unlocked:
-            unlockedView
+            if viewModel.isPasskeyRegistrationMode {
+                passkeyRegistrationView
+            } else if viewModel.isPasskeyAssertionPromptMode {
+                passkeyAssertionPromptView
+            } else {
+                unlockedView
+            }
         }
     }
 
@@ -69,7 +76,11 @@ struct AutoFillCredentialPickerView: View {
             ContentUnavailableView(
                 "Sign In Required",
                 systemImage: "person.crop.circle.badge.exclamationmark",
-                description: Text("Open Real Coffee and sign in to your vault to autofill passwords.")
+                description: Text(
+                    viewModel.isPasskeyRegistrationMode
+                        ? "Open Real Coffee and sign in to your vault to save passkeys."
+                        : "Open Real Coffee and sign in to your vault to autofill credentials."
+                )
             )
             Button("Close") {
                 viewModel.cancel(responder: responder)
@@ -168,30 +179,233 @@ struct AutoFillCredentialPickerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var unlockedView: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Search logins", text: $viewModel.searchQuery)
-                    .textFieldStyle(.plain)
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    #endif
-                    .focused($isSearchFocused)
-                if !viewModel.searchQuery.isEmpty {
-                    Button {
-                        viewModel.searchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.borderless)
+    private var passkeyAssertionPromptView: some View {
+        VStack(spacing: 18) {
+            VStack(spacing: 8) {
+                Image(systemName: "person.badge.key.fill")
+                    .font(.system(size: 36))
+                    .foregroundStyle(.tint)
+                Text("Confirm Passkey Sign-In")
+                    .font(.title3.weight(.semibold))
+                if let rpId = viewModel.passkeyAssertionIdentity?.relyingPartyIdentifier {
+                    Text(rpId)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                if let userName = viewModel.passkeyAssertionIdentity?.userName, !userName.isEmpty {
+                    Text(userName)
+                        .font(.callout.weight(.medium))
                 }
             }
-            .padding(10)
+
+            if let errorMessage = viewModel.errorMessage {
+                Text(errorMessage)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button {
+                Task {
+                    await viewModel.confirmPendingPasskeyAssertion(responder: responder)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if viewModel.isLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text("Use Passkey")
+                }
+                .frame(maxWidth: 240)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(viewModel.isLoading)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var passkeyRegistrationView: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "key.fill")
+                        .font(.title3)
+                        .foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(viewModel.passkeyRegistrationRpId ?? "Passkey")
+                            .font(.subheadline.weight(.semibold))
+                        if let userName = viewModel.passkeyRegistrationUserName, !userName.isEmpty {
+                            Text(userName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    TextField("New login name", text: $viewModel.passkeyItemName)
+                        .textFieldStyle(.roundedBorder)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
+
+                    Button {
+                        Task {
+                            await viewModel.registerPasskeyAsNewLogin(responder: responder)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if viewModel.isLoading {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Text("Save New")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.isLoading)
+                }
+
+                if let errorMessage = viewModel.errorMessage {
+                    Text(errorMessage)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
             .background(searchBarBackground)
+
+            Divider()
+
+            searchBar
+
+            Divider()
+
+            attachPasskeyLoginList
+
+            Divider()
+
+            HStack {
+                Text("Or select an existing login to attach passkey")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(viewModel.activeLoginItems.count) logins")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.bar)
+        }
+    }
+
+    @ViewBuilder
+    private var attachPasskeyLoginList: some View {
+        let trimmedQuery = viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedQuery.isEmpty {
+            let matched = viewModel.matchedItems
+            let others = viewModel.otherItems
+            if matched.isEmpty && others.isEmpty {
+                ContentUnavailableView(
+                    "No Existing Logins",
+                    systemImage: "person.badge.key",
+                    description: Text("Use Save New above to create a login for this passkey.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    if !matched.isEmpty {
+                        Section("Suggested Existing Logins") {
+                            ForEach(matched, id: \.id) { item in
+                                attachPasskeyRow(item)
+                            }
+                        }
+                    }
+                    if !others.isEmpty {
+                        Section(matched.isEmpty ? "Existing Logins" : "Other Logins") {
+                            ForEach(others, id: \.id) { item in
+                                attachPasskeyRow(item)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.inset)
+            }
+        } else {
+            let results = viewModel.searchResultItems
+            if results.isEmpty {
+                ContentUnavailableView(
+                    "No Matches",
+                    systemImage: "magnifyingglass",
+                    description: Text("Try a different search term or use Save New above.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(results, id: \.id) { item in
+                    attachPasskeyRow(item)
+                }
+                .listStyle(.inset)
+            }
+        }
+    }
+
+    private func attachPasskeyRow(_ item: FfiVaultItem) -> some View {
+        Button {
+            Task {
+                await viewModel.registerPasskey(onExistingItem: item, responder: responder)
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "plus.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.tint)
+                    .frame(width: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.name)
+                        .fontWeight(.medium)
+                        .lineLimit(1)
+                    if let subtitle = rowSubtitle(for: item) {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer()
+
+                if let count = item.login?.fido2Credentials.count, count > 0 {
+                    Text("\(count) passkey\(count == 1 ? "" : "s")")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(viewModel.isLoading)
+    }
+
+    private var unlockedView: some View {
+        VStack(spacing: 0) {
+            searchBar
+
+            if let errorMessage = viewModel.errorMessage {
+                Text(errorMessage)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+            }
 
             Divider()
 
@@ -204,9 +418,15 @@ struct AutoFillCredentialPickerView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(viewModel.activeLoginItems.count) logins")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if viewModel.isPasskeyListMode {
+                    Text("\(viewModel.matchingPasskeys.count) passkeys")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(viewModel.activeLoginItems.count) logins")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -219,21 +439,54 @@ struct AutoFillCredentialPickerView: View {
         }
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("Search credentials", text: $viewModel.searchQuery)
+                .textFieldStyle(.plain)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                #endif
+                .focused($isSearchFocused)
+            if !viewModel.searchQuery.isEmpty {
+                Button {
+                    viewModel.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(10)
+        .background(searchBarBackground)
+    }
+
     @ViewBuilder
     private var credentialList: some View {
         let trimmedQuery = viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let passkeys = viewModel.filteredMatchingPasskeys
         if trimmedQuery.isEmpty {
             let matched = viewModel.matchedItems
             let others = viewModel.otherItems
-            if matched.isEmpty && others.isEmpty {
+            if passkeys.isEmpty && matched.isEmpty && others.isEmpty {
                 ContentUnavailableView(
-                    "No Logins",
+                    "No Credentials",
                     systemImage: "person.badge.key",
-                    description: Text("Add a login in Real Coffee to autofill here.")
+                    description: Text("Add a login or passkey in Real Coffee to autofill here.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
+                    if !passkeys.isEmpty {
+                        Section("Passkeys") {
+                            ForEach(passkeys, id: \.credentialIdB64) { entry in
+                                passkeyRow(entry)
+                            }
+                        }
+                    }
                     if !matched.isEmpty {
                         Section("Suggested") {
                             ForEach(matched, id: \.id) { item in
@@ -253,7 +506,7 @@ struct AutoFillCredentialPickerView: View {
             }
         } else {
             let results = viewModel.searchResultItems
-            if results.isEmpty {
+            if passkeys.isEmpty && results.isEmpty {
                 ContentUnavailableView(
                     "No Matches",
                     systemImage: "magnifyingglass",
@@ -261,12 +514,72 @@ struct AutoFillCredentialPickerView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(results, id: \.id) { item in
-                    credentialRow(item)
+                List {
+                    if !passkeys.isEmpty {
+                        Section("Passkeys") {
+                            ForEach(passkeys, id: \.credentialIdB64) { entry in
+                                passkeyRow(entry)
+                            }
+                        }
+                    }
+                    if !results.isEmpty {
+                        Section("Logins") {
+                            ForEach(results, id: \.id) { item in
+                                credentialRow(item)
+                            }
+                        }
+                    }
                 }
                 .listStyle(.inset)
             }
         }
+    }
+
+    private func passkeyRow(_ entry: FfiVaultPasskeyEntry) -> some View {
+        Button {
+            Task {
+                await viewModel.selectPasskey(entry, responder: responder)
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "key.fill")
+                    .font(.title3)
+                    .foregroundStyle(.tint)
+                    .frame(width: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.itemName)
+                        .fontWeight(.medium)
+                        .lineLimit(1)
+                    let subtitle = entry.credential.userName
+                        ?? entry.credential.userDisplayName
+                        ?? entry.username
+                        ?? entry.credential.rpId
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer()
+
+                Text("Passkey")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .foregroundStyle(.tint)
+
+                Image(systemName: "arrow.right.circle")
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(viewModel.isLoading)
     }
 
     private func credentialRow(_ item: FfiVaultItem) -> some View {

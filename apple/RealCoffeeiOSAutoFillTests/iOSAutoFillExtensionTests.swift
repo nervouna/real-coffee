@@ -1,4 +1,5 @@
 import AuthenticationServices
+import CryptoKit
 import Foundation
 import RealCoffeeKit
 import Testing
@@ -7,11 +8,21 @@ import UIKit
 @MainActor
 final class MockiOSExtensionResponder: CredentialProviderExtensionResponding {
     private(set) var completedCredentials: [ASPasswordCredential] = []
+    private(set) var completedPasskeyAssertions: [ASPasskeyAssertionCredential] = []
+    private(set) var completedPasskeyRegistrations: [ASPasskeyRegistrationCredential] = []
     private(set) var cancelledErrors: [NSError] = []
     private(set) var extensionConfigurationCompletedCount = 0
 
     func completeRequest(withSelectedCredential credential: ASPasswordCredential) {
         completedCredentials.append(credential)
+    }
+
+    func completeAssertionRequest(using credential: ASPasskeyAssertionCredential) {
+        completedPasskeyAssertions.append(credential)
+    }
+
+    func completeRegistrationRequest(using credential: ASPasskeyRegistrationCredential) {
+        completedPasskeyRegistrations.append(credential)
     }
 
     func cancelRequest(withError error: Error) {
@@ -78,8 +89,8 @@ final class iOSAutoFillMockBiometricAuthenticator: BiometricAuthenticator, @unch
 final class iOSAutoFillMockCredentialIdentityStore: CredentialIdentityStoreClient, @unchecked Sendable {
     private let lock = NSLock()
     var currentState: CredentialIdentityStoreState
-    var storedIdentities: [ASPasswordCredentialIdentity] = []
-    var replaceCalls: [[ASPasswordCredentialIdentity]] = []
+    var storedIdentities: [any ASCredentialIdentity] = []
+    var replaceCalls: [[any ASCredentialIdentity]] = []
     var removeAllCallCount = 0
 
     init(isEnabled: Bool = true) {
@@ -93,7 +104,7 @@ final class iOSAutoFillMockCredentialIdentityStore: CredentialIdentityStoreClien
         lock.withLock { currentState }
     }
 
-    func replaceCredentialIdentities(_ identities: [ASPasswordCredentialIdentity]) async throws {
+    func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {
         lock.withLock {
             replaceCalls.append(identities)
             storedIdentities = identities
@@ -290,15 +301,129 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     func createFolder(name: String) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
 
     func createPasskey(request: FfiCreatePasskeyRequest) throws -> FfiCreatePasskeyOutcome {
-        throw FfiError.InvalidInput(message: "passkey not implemented in mock")
+        try withLock {
+            guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
+            if !request.excludeCredentialIds.isEmpty {
+                let excluded = try RealCoffeeCore.findMatchingPasskeys(
+                    storedItems,
+                    rpId: request.rpId,
+                    allowCredentialIds: request.excludeCredentialIds
+                )
+                if !excluded.isEmpty {
+                    throw FfiError.Conflict(message: "passkey already exists for excluded credential")
+                }
+            }
+            var effectiveRequest = request
+            if effectiveRequest.creationDate == nil {
+                effectiveRequest.creationDate = Date.now.ISO8601Format()
+            }
+            let result = try RealCoffeeCore.createPasskeyCredential(effectiveRequest)
+            if let targetItemId = effectiveRequest.targetItemId {
+                guard let idx = storedItems.firstIndex(where: { $0.id == targetItemId && $0.deletedDate == nil }) else {
+                    throw FfiError.NotFound(message: "missing item \(targetItemId)")
+                }
+                guard storedItems[idx].cipherType == .login else {
+                    throw FfiError.InvalidInput(message: "passkeys require a login item")
+                }
+                var updated = storedItems[idx]
+                var login = updated.login ?? FfiVaultLogin(
+                    username: nil,
+                    password: nil,
+                    totp: nil,
+                    uris: [],
+                    passwordRevisionDate: nil,
+                    fido2Credentials: []
+                )
+                if (login.username?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   !effectiveRequest.userName.isEmpty {
+                    login.username = effectiveRequest.userName
+                }
+                login.fido2Credentials.append(result.credential)
+                updated.login = login
+                storedItems[idx] = updated
+                return FfiCreatePasskeyOutcome(item: updated, response: result)
+            }
+
+            nextItemNumber += 1
+            let resolvedName = [
+                effectiveRequest.itemName,
+                effectiveRequest.rpName,
+                effectiveRequest.rpId,
+            ]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? effectiveRequest.rpId
+            let created = FfiVaultItem(
+                id: "created-\(nextItemNumber)",
+                organizationId: nil,
+                folderId: nil,
+                cipherType: .login,
+                name: resolvedName,
+                notes: nil,
+                favorite: false,
+                reprompt: nil,
+                fields: [],
+                login: FfiVaultLogin(
+                    username: effectiveRequest.userName.isEmpty ? nil : effectiveRequest.userName,
+                    password: nil,
+                    totp: nil,
+                    uris: [FfiVaultLoginUri(uri: "https://\(effectiveRequest.rpId)", matchType: nil)],
+                    passwordRevisionDate: nil,
+                    fido2Credentials: [result.credential]
+                ),
+                secureNote: nil,
+                card: nil,
+                identity: nil,
+                passwordHistory: [],
+                collectionIds: [],
+                revisionDate: "2026-12-05T00:00:00Z",
+                creationDate: "2026-12-05T00:00:00Z",
+                deletedDate: nil
+            )
+            storedItems.append(created)
+            return FfiCreatePasskeyOutcome(item: created, response: result)
+        }
     }
 
     func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
-        throw FfiError.InvalidInput(message: "passkey not implemented in mock")
+        try withLock {
+            guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
+            let allowIds = request.credentialId.map { [$0] } ?? []
+            let candidates = try RealCoffeeCore.findMatchingPasskeys(
+                storedItems,
+                rpId: request.rpId,
+                allowCredentialIds: allowIds
+            ).filter { entry in
+                if let itemId = request.itemId {
+                    return entry.itemId == itemId
+                }
+                return true
+            }
+            guard let chosen = candidates.first else {
+                throw FfiError.NotFound(message: "matching passkey not found")
+            }
+            if request.credentialId == nil && candidates.count > 1 {
+                throw FfiError.InvalidInput(message: "credential_id is required when multiple passkeys match")
+            }
+            let result = try RealCoffeeCore.assertPasskeyCredential(chosen.credential, request: request)
+            guard let itemIdx = storedItems.firstIndex(where: { $0.id == chosen.itemId }) else {
+                throw FfiError.NotFound(message: "missing item \(chosen.itemId)")
+            }
+            if result.counterUpdated {
+                storedItems[itemIdx].login?.fido2Credentials[Int(chosen.credentialIndex)] = result.credential
+            }
+            return FfiAssertPasskeyOutcome(item: storedItems[itemIdx], response: result)
+        }
     }
 
     func listPasskeysForRp(rpId: String, allowCredentialIds: [Data]) throws -> [FfiVaultPasskeyEntry] {
-        []
+        try withLock {
+            guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
+            return try RealCoffeeCore.findMatchingPasskeys(
+                storedItems,
+                rpId: rpId,
+                allowCredentialIds: allowCredentialIds
+            )
+        }
     }
 }
 
@@ -799,7 +924,170 @@ struct iOSAutoFillExtensionTests {
             attributes["ASCredentialProviderExtensionCapabilities"] as? [String: Any]
         )
         #expect(capabilities["ProvidesPasswords"] as? Bool == true)
+        #expect(capabilities["ProvidesPasskeys"] as? Bool == true)
         #expect(capabilities["ShowsConfigurationUI"] == nil)
         #expect(attributes["ASCredentialProviderExtensionShowsConfigurationUI"] as? Bool == false)
+    }
+
+    @Test
+    @MainActor
+    func providePasskeyWithoutUserInteractionAndInteractiveAssertionWorkOniOS() async throws {
+        let harness = try iOSAutoFillTestHarness.make(
+            prepopulateSignedInLocked: true,
+            credentialStoreEnabled: true
+        )
+        defer { harness.cleanup() }
+
+        let seedClientData = Data(#"{"type":"webauthn.create","challenge":"Y2hhbGxlbmdl","origin":"https://github.com","crossOrigin":false}"#.utf8)
+        let createdPasskey = try RealCoffeeCore.createPasskeyCredential(
+            FfiCreatePasskeyRequest(
+                rpId: "github.com",
+                rpName: "GitHub",
+                userHandle: Data("user-octocat".utf8),
+                userName: "octocat",
+                userDisplayName: "Octocat",
+                clientData: .json(clientDataJson: seedClientData),
+                pubKeyCredParams: [-7],
+                discoverable: true,
+                userVerified: true,
+                creationDate: "2026-12-05T00:00:00Z",
+                targetItemId: nil,
+                itemName: "GitHub",
+                excludeCredentialIds: []
+            )
+        )
+        var ghItem = makeiOSAutoFillLogin(id: "gh-1", name: "GitHub", username: "octocat", uris: [("https://github.com", nil)])
+        ghItem.login?.fido2Credentials = [createdPasskey.credential]
+        harness.engine.storedItems = [ghItem]
+
+        let assertClientDataJson = Data(#"{"type":"webauthn.get","challenge":"aW9zLWFzc2VydA","origin":"https://github.com","crossOrigin":false}"#.utf8)
+        let assertClientDataHash = Data(SHA256.hash(data: assertClientDataJson))
+
+        let ghIdentity = ASPasskeyCredentialIdentity(
+            relyingPartyIdentifier: "github.com",
+            userName: "octocat",
+            credentialID: createdPasskey.credentialIdRaw,
+            userHandle: Data("user-octocat".utf8),
+            recordIdentifier: AutoFillCredentialMapper.passkeyRecordIdentifier(
+                itemId: "gh-1",
+                credentialIdRaw: createdPasskey.credentialIdRaw
+            )
+        )
+        let ghRequest = ASPasskeyCredentialRequest(
+            credentialIdentity: ghIdentity,
+            clientDataHash: assertClientDataHash,
+            userVerificationPreference: .preferred,
+            supportedAlgorithms: [ASCOSEAlgorithmIdentifier]()
+        )
+
+        let responder = MockiOSExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.loadViewIfNeeded()
+
+        controller.provideCredentialWithoutUserInteraction(for: ghRequest)
+        await controller.assertionTask?.value
+        #expect(responder.cancelledErrors.last?.code == ASExtensionError.userInteractionRequired.rawValue)
+
+        controller.prepareInterfaceToProvideCredential(for: ghRequest)
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedPasskeyAssertions.count == 1)
+
+        let interactiveAssertion = try #require(responder.completedPasskeyAssertions.first)
+        try RealCoffeeCore.verifyPasskeySignature(
+            publicKeyCose: createdPasskey.publicKeyCose,
+            authenticatorData: interactiveAssertion.authenticatorData,
+            clientDataJson: assertClientDataJson,
+            signature: interactiveAssertion.signature
+        )
+
+        let syncedPasskeys = harness.credentialStore.storedIdentities.compactMap { $0 as? ASPasskeyCredentialIdentity }
+        #expect(syncedPasskeys.count == 1)
+        #expect(syncedPasskeys.first?.credentialID == createdPasskey.credentialIdRaw)
+
+        controller.provideCredentialWithoutUserInteraction(for: ghRequest)
+        await controller.assertionTask?.value
+        #expect(responder.completedPasskeyAssertions.count == 2)
+    }
+
+    @Test
+    @MainActor
+    func prepareInterfaceForPasskeyRegistrationAndExcludedCredentialsWorkOniOS() async throws {
+        let harness = try iOSAutoFillTestHarness.make(
+            prepopulateSignedInLocked: true,
+            credentialStoreEnabled: true
+        )
+        defer { harness.cleanup() }
+
+        let createClientDataJson = Data(#"{"type":"webauthn.create","challenge":"aW9zLXJlZw","origin":"https://example.org","crossOrigin":false}"#.utf8)
+        let createClientDataHash = Data(SHA256.hash(data: createClientDataJson))
+        let regIdentity = ASPasskeyCredentialIdentity(
+            relyingPartyIdentifier: "example.org",
+            userName: "alice@example.org",
+            credentialID: Data(),
+            userHandle: Data("user-ios-1".utf8),
+            recordIdentifier: nil
+        )
+        let regRequest = ASPasskeyCredentialRequest(
+            credentialIdentity: regIdentity,
+            clientDataHash: createClientDataHash,
+            userVerificationPreference: .required,
+            supportedAlgorithms: [.ES256]
+        )
+
+        let responder = MockiOSExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.loadViewIfNeeded()
+
+        controller.prepareInterface(forPasskeyRegistration: regRequest)
+        await controller.prepareTask?.value
+
+        #expect(harness.store.status == .unlocked)
+        #expect(viewModel.isPasskeyRegistrationMode)
+        viewModel.passkeyItemName = "Example iOS Passkey"
+        await viewModel.registerPasskeyAsNewLogin(responder: responder)
+
+        #expect(responder.completedPasskeyRegistrations.count == 1)
+        let registered = try #require(responder.completedPasskeyRegistrations.first)
+        #expect(registered.relyingParty == "example.org")
+        #expect(registered.clientDataHash == createClientDataHash)
+        #expect(!registered.credentialID.isEmpty)
+        #expect(!registered.attestationObject.isEmpty)
+
+        let syncedPasskeys = harness.credentialStore.storedIdentities.compactMap { $0 as? ASPasskeyCredentialIdentity }
+        #expect(syncedPasskeys.count == 1)
+        #expect(syncedPasskeys.first?.credentialID == registered.credentialID)
+
+        let listParams = AutoFillPasskeyRequestParameters(
+            relyingPartyIdentifier: "example.org",
+            clientDataHash: createClientDataHash,
+            userVerificationPreference: .preferred,
+            allowedCredentials: [registered.credentialID]
+        )
+        await viewModel.prepare(
+            serviceIdentifiers: [ASCredentialServiceIdentifier(identifier: "example.org", type: .domain)],
+            passkeyParameters: listParams,
+            responder: responder
+        )
+        #expect(viewModel.matchingPasskeys.count == 1)
+        let selectedPasskey = try #require(viewModel.matchingPasskeys.first)
+        await viewModel.selectPasskey(selectedPasskey, responder: responder)
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        #expect(responder.completedPasskeyAssertions.first?.credentialID == registered.credentialID)
+
+        await viewModel.prepare(
+            serviceIdentifiers: [ASCredentialServiceIdentifier(identifier: "example.org", type: .domain)],
+            passkeyRegistrationRequest: regRequest,
+            excludedCredentialIds: [registered.credentialID],
+            responder: responder
+        )
+        await viewModel.registerPasskeyAsNewLogin(responder: responder)
+        #expect(responder.completedPasskeyRegistrations.count == 1)
+        #expect(!responder.cancelledErrors.isEmpty)
+        if #available(iOS 18.0, *) {
+            #expect(responder.cancelledErrors.last?.code == ASExtensionError.matchedExcludedCredential.rawValue)
+        }
     }
 }

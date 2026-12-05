@@ -6,8 +6,8 @@ import Testing
 final class MockCredentialIdentityStore: CredentialIdentityStoreClient, @unchecked Sendable {
     private let lock = NSLock()
     var currentState: CredentialIdentityStoreState
-    var storedIdentities: [ASPasswordCredentialIdentity] = []
-    var replaceCalls: [[ASPasswordCredentialIdentity]] = []
+    var storedIdentities: [any ASCredentialIdentity] = []
+    var replaceCalls: [[any ASCredentialIdentity]] = []
     var removeAllCallCount = 0
     var nextError: Error?
 
@@ -25,7 +25,7 @@ final class MockCredentialIdentityStore: CredentialIdentityStoreClient, @uncheck
         lock.withLock { currentState }
     }
 
-    func replaceCredentialIdentities(_ identities: [ASPasswordCredentialIdentity]) async throws {
+    func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {
         try lock.withLock {
             if let nextError {
                 throw nextError
@@ -53,6 +53,7 @@ private func makeTestLogin(
     password: String? = "Secret!123",
     totp: String? = nil,
     uris: [(String?, UInt8?)] = [],
+    fido2Credentials: [FfiVaultFido2Credential] = [],
     favorite: Bool = false,
     deletedDate: String? = nil
 ) -> FfiVaultItem {
@@ -72,7 +73,7 @@ private func makeTestLogin(
             totp: totp,
             uris: uris.map { FfiVaultLoginUri(uri: $0.0, matchType: $0.1) },
             passwordRevisionDate: nil,
-            fido2Credentials: []
+            fido2Credentials: fido2Credentials
         ),
         secureNote: nil,
         card: nil,
@@ -82,6 +83,31 @@ private func makeTestLogin(
         revisionDate: nil,
         creationDate: nil,
         deletedDate: deletedDate
+    )
+}
+
+private func makeTestFido2Credential(
+    credentialId: String?,
+    rpId: String?,
+    userName: String? = "octocat",
+    userDisplayName: String? = nil,
+    userHandle: String? = "dXNlci0x",
+    creationDate: String? = "2026-12-05T00:00:00Z"
+) -> FfiVaultFido2Credential {
+    FfiVaultFido2Credential(
+        credentialId: credentialId,
+        keyType: "public-key",
+        keyAlgorithm: "ECDSA",
+        keyCurve: "P-256",
+        keyValue: "dGVzdC1rZXk",
+        rpId: rpId,
+        userHandle: userHandle,
+        userName: userName,
+        counter: "0",
+        rpName: rpId,
+        userDisplayName: userDisplayName,
+        discoverable: "true",
+        creationDate: creationDate
     )
 }
 
@@ -342,5 +368,198 @@ struct CredentialIdentitySyncTests {
         try await directXpcService.sync(items: items, frecency: [:])
         try await directXpcService.clearAll()
         #endif
+    }
+
+    @Test
+    func passkeyCredentialIdentitiesEncodeDeterministicRecordIdentifiersAndDecodeCredentials() throws {
+        let uuid = try #require(UUID(uuidString: "F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6"))
+        let uuidBytes = withUnsafeBytes(of: uuid.uuid) { Data($0) }
+        let b64Bytes = Data([0x10, 0x20, 0x30, 0x40, 0x50])
+        let b64Encoded = AutoFillCredentialMapper.encodeBase64Url(b64Bytes)
+
+        let itemWithColonId = makeTestLogin(
+            id: "vault:item-1",
+            name: "GitHub",
+            username: "fallback-user",
+            password: "pw",
+            uris: [("https://github.com", nil)],
+            fido2Credentials: [
+                makeTestFido2Credential(
+                    credentialId: uuid.uuidString.lowercased(),
+                    rpId: "GITHUB.COM.",
+                    userName: "octocat",
+                    userHandle: "dXNlci0x"
+                ),
+                makeTestFido2Credential(
+                    credentialId: "b64.\(b64Encoded)",
+                    rpId: "gist.github.com",
+                    userName: nil,
+                    userDisplayName: nil,
+                    userHandle: nil
+                ),
+                makeTestFido2Credential(
+                    credentialId: nil,
+                    rpId: "github.com"
+                ),
+                makeTestFido2Credential(
+                    credentialId: b64Encoded,
+                    rpId: "   "
+                ),
+            ],
+            favorite: true
+        )
+        let passkeyOnlyItem = makeTestLogin(
+            id: "passkey-only",
+            name: "Passkey Only",
+            username: nil,
+            password: nil,
+            uris: [],
+            fido2Credentials: [
+                makeTestFido2Credential(
+                    credentialId: b64Encoded,
+                    rpId: "example.org",
+                    userName: "alice@example.org",
+                    userHandle: "YWxpY2U"
+                ),
+            ]
+        )
+        let deletedPasskeyItem = makeTestLogin(
+            id: "deleted-pk",
+            name: "Deleted",
+            fido2Credentials: [
+                makeTestFido2Credential(credentialId: b64Encoded, rpId: "deleted.example"),
+            ],
+            deletedDate: "2026-12-01T00:00:00Z"
+        )
+
+        let frecency: [String: FfiFrecencyEntry] = [
+            "vault:item-1": FfiFrecencyEntry(useCount: 4, lastUsedUnixSecs: 1_765_000_000),
+            "passkey-only": FfiFrecencyEntry(useCount: 9, lastUsedUnixSecs: 1_765_000_000),
+        ]
+
+        let passkeyIdentities = AutoFillCredentialMapper.passkeyCredentialIdentities(
+            from: [itemWithColonId, passkeyOnlyItem, deletedPasskeyItem],
+            frecency: frecency
+        )
+
+        #expect(passkeyIdentities.count == 3)
+
+        let first = passkeyIdentities[0]
+        #expect(first.relyingPartyIdentifier == "github.com")
+        #expect(first.userName == "octocat")
+        #expect(first.credentialID == uuidBytes)
+        #expect(first.userHandle == Data("user-1".utf8))
+        #expect(first.rank == 10_004)
+        let parsedFirst = AutoFillCredentialMapper.parsePasskeyRecordIdentifier(first.recordIdentifier)
+        #expect(parsedFirst?.itemId == "vault:item-1")
+        #expect(parsedFirst?.credentialIdRaw == uuidBytes)
+        #expect(
+            first.recordIdentifier == AutoFillCredentialMapper.passkeyRecordIdentifier(
+                itemId: "vault:item-1",
+                credentialIdRaw: uuidBytes
+            )
+        )
+
+        let second = passkeyIdentities[1]
+        #expect(second.relyingPartyIdentifier == "gist.github.com")
+        #expect(second.userName == "fallback-user")
+        #expect(second.credentialID == b64Bytes)
+        #expect(second.userHandle.isEmpty)
+
+        let third = passkeyIdentities[2]
+        #expect(third.relyingPartyIdentifier == "example.org")
+        #expect(third.userName == "alice@example.org")
+        #expect(third.credentialID == b64Bytes)
+        #expect(third.userHandle == Data("alice".utf8))
+        #expect(third.rank == 9)
+
+        let combined = AutoFillCredentialMapper.allCredentialIdentities(
+            from: [itemWithColonId, passkeyOnlyItem, deletedPasskeyItem],
+            frecency: frecency
+        )
+        #expect(combined.compactMap { $0 as? ASPasswordCredentialIdentity }.count == 1)
+        #expect(combined.compactMap { $0 as? ASPasskeyCredentialIdentity }.count == 3)
+    }
+
+    @Test
+    @MainActor
+    func credentialIdentitySyncServiceRegistersAndUpdatesPasskeysAlongsidePasswords() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-passkey-sync-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let engine = MockVaultEngine()
+        engine.storedItems = [
+            makeTestLogin(
+                id: "login-1",
+                name: "GitHub",
+                username: "octocat",
+                password: "pw1",
+                uris: [("https://github.com", nil)]
+            ),
+        ]
+        let keychainBackend = MockKeychainBackend()
+        let biometrics = MockBiometricAuthenticator()
+        let mockCredentialStore = MockCredentialIdentityStore(isEnabled: true)
+        let syncService = CredentialIdentitySyncService(store: mockCredentialStore)
+
+        let environment = AppEnvironment(
+            keychainService: "io.damao.realcoffee.test",
+            storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
+        )
+        let store = VaultStore(
+            environment: environment,
+            keychainStore: KeychainStore(service: environment.keychainService, backend: keychainBackend),
+            biometricAuthenticator: biometrics,
+            engineFactory: { _, _, _, _ in engine },
+            credentialIdentitySyncService: syncService
+        )
+
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        #expect(mockCredentialStore.storedIdentities.compactMap { $0 as? ASPasswordCredentialIdentity }.count == 1)
+        #expect(mockCredentialStore.storedIdentities.compactMap { $0 as? ASPasskeyCredentialIdentity }.isEmpty)
+
+        let clientDataJson = Data(#"{"type":"webauthn.create","challenge":"Y2hhbGxlbmdl","origin":"https://example.com","crossOrigin":false}"#.utf8)
+        let outcome = try await store.createPasskey(
+            FfiCreatePasskeyRequest(
+                rpId: "example.com",
+                rpName: "Example",
+                userHandle: Data("user-handle-1".utf8),
+                userName: "alice@example.com",
+                userDisplayName: "Alice",
+                clientData: .json(clientDataJson: clientDataJson),
+                pubKeyCredParams: [-7],
+                discoverable: true,
+                userVerified: true,
+                creationDate: nil,
+                targetItemId: nil,
+                itemName: "Example Passkey",
+                excludeCredentialIds: []
+            )
+        )
+
+        let syncedPasswords = mockCredentialStore.storedIdentities.compactMap { $0 as? ASPasswordCredentialIdentity }
+        let syncedPasskeys = mockCredentialStore.storedIdentities.compactMap { $0 as? ASPasskeyCredentialIdentity }
+        #expect(syncedPasswords.contains(where: { $0.recordIdentifier == "login-1" }))
+        #expect(syncedPasswords.count == 2)
+        #expect(syncedPasskeys.count == 1)
+        #expect(syncedPasskeys.first?.relyingPartyIdentifier == "example.com")
+        #expect(syncedPasskeys.first?.userName == "alice@example.com")
+        #expect(syncedPasskeys.first?.credentialID == outcome.response.credentialIdRaw)
+        #expect(
+            syncedPasskeys.first?.recordIdentifier == AutoFillCredentialMapper.passkeyRecordIdentifier(
+                itemId: outcome.item.id,
+                credentialIdRaw: outcome.response.credentialIdRaw
+            )
+        )
+
+        var itemWithoutPasskey = outcome.item
+        itemWithoutPasskey.login?.fido2Credentials = []
+        _ = try await store.updateItem(itemWithoutPasskey)
+        #expect(mockCredentialStore.storedIdentities.compactMap { $0 as? ASPasskeyCredentialIdentity }.isEmpty)
     }
 }
