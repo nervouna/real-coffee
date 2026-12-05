@@ -4,6 +4,8 @@ import type {
   RuntimeResponseFor,
 } from "../shared/messages.ts";
 import { ContentController } from "./controller.ts";
+import { PasskeyPrompt } from "./passkeyPrompt.ts";
+import { WebAuthnBridge } from "./webauthnBridge.ts";
 
 export async function sendRuntimeMessage<K extends RuntimeRequest["type"]>(
   request: Extract<RuntimeRequest, { type: K }>,
@@ -23,6 +25,22 @@ async function copyTextInPage(text: string): Promise<boolean> {
   return false;
 }
 
+const passkeyPrompt = typeof document !== "undefined" ? new PasskeyPrompt(document) : null;
+
+const webauthnBridge =
+  typeof window !== "undefined" && typeof document !== "undefined" && passkeyPrompt
+    ? new WebAuthnBridge({
+        win: window,
+        doc: document,
+        prompt: passkeyPrompt,
+        sendRuntimeMessage,
+      })
+    : null;
+
+if (webauthnBridge) {
+  webauthnBridge.attach();
+}
+
 const controller =
   typeof document !== "undefined"
     ? new ContentController({
@@ -33,7 +51,17 @@ const controller =
     : null;
 
 if (controller) {
-  void controller.start();
+  if (document.readyState === "loading") {
+    document.addEventListener(
+      "DOMContentLoaded",
+      () => {
+        void controller.start();
+      },
+      { once: true },
+    );
+  } else {
+    void controller.start();
+  }
 }
 
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {

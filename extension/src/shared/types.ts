@@ -394,3 +394,80 @@ export class VaultError extends Error {
     return { code: this.code, message: this.message };
   }
 }
+
+export interface PasskeySummary {
+  itemId: string;
+  itemName: string;
+  username: string | null;
+  credentialId: string;
+  vaultCredentialId: string | null;
+  rpId: string | null;
+  rpName: string | null;
+  userName: string | null;
+  userDisplayName: string | null;
+  creationDate: string | null;
+  discoverable: boolean;
+  credentialIndex: number;
+}
+
+export interface PasskeyListParams {
+  rpId: string;
+  allowCredentialIds?: string[];
+}
+
+export interface PasskeyCreateParams {
+  rpId: string;
+  rpName?: string | null;
+  userHandle: string;
+  userName: string;
+  userDisplayName?: string | null;
+  challenge?: string | null;
+  origin?: string | null;
+  crossOrigin?: boolean;
+  clientDataJson?: string | null;
+  clientDataHash?: string | null;
+  pubKeyCredParams?: number[];
+  discoverable?: boolean;
+  userVerified?: boolean;
+  creationDate?: string | null;
+  targetItemId?: string | null;
+  itemName?: string | null;
+  excludeCredentialIds?: string[];
+}
+
+export interface PasskeyCreateResult {
+  itemId: string;
+  itemName: string;
+  id: string;
+  rawId: string;
+  clientDataJson: string;
+  authenticatorData: string;
+  attestationObject: string;
+  publicKeySpki: string;
+  algorithm: number;
+  transports: string[];
+}
+
+export interface PasskeyAssertParams {
+  itemId?: string | null;
+  credentialId?: string | null;
+  rpId: string;
+  challenge?: string | null;
+  origin?: string | null;
+  crossOrigin?: boolean;
+  clientDataJson?: string | null;
+  clientDataHash?: string | null;
+  userVerified?: boolean;
+}
+
+export interface PasskeyAssertResult {
+  itemId: string;
+  itemName: string;
+  id: string;
+  rawId: string;
+  clientDataJson: string;
+  authenticatorData: string;
+  signature: string;
+  userHandle: string | null;
+  counterUpdated: boolean;
+}

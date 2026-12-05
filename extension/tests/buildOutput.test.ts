@@ -14,6 +14,7 @@ test("esbuild output contains valid MV3 manifest, entrypoints, and rc_wasm.wasm 
     "popup.js",
     "popup.html",
     "content.js",
+    "webauthnMain.js",
     "offscreen.js",
     "offscreen.html",
     path.join("wasm", "rc_wasm.wasm"),
@@ -56,11 +57,24 @@ test("esbuild output contains valid MV3 manifest, entrypoints, and rc_wasm.wasm 
   const action = manifest.action as { default_popup?: string };
   assert.equal(action.default_popup, "popup.html");
 
-  const contentScripts = manifest.content_scripts as Array<{ js?: string[] }>;
+  const contentScripts = manifest.content_scripts as Array<{
+    js?: string[];
+    run_at?: string;
+    world?: string;
+    all_frames?: boolean;
+  }>;
   assert.ok(contentScripts[0]?.js?.includes("content.js"));
+  const mainScript = contentScripts.find((entry) => entry.js?.includes("webauthnMain.js"));
+  assert.ok(mainScript);
+  assert.equal(mainScript.world, "MAIN");
+  assert.equal(mainScript.run_at, "document_start");
+  assert.equal(mainScript.all_frames, true);
 
   const contentJs = fs.readFileSync(path.join(distDir, "content.js"), "utf8");
   assert.equal(/\bexport\s/.test(contentJs), false);
+
+  const webauthnMainJs = fs.readFileSync(path.join(distDir, "webauthnMain.js"), "utf8");
+  assert.equal(/\bexport\s/.test(webauthnMainJs), false);
 
   const wasmBytes = fs.readFileSync(path.join(distDir, "wasm", "rc_wasm.wasm"));
   assert.equal(wasmBytes[0], 0x00);

@@ -35,7 +35,19 @@
       "js": [
         "content.js"
       ],
-      "run_at": "document_idle",
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://*/*",
+        "http://*/*"
+      ],
+      "js": [
+        "webauthnMain.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
       "all_frames": true
     }
   ],

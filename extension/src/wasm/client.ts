@@ -11,6 +11,7 @@ import type {
   TotpCode,
   UriMatchMode,
   VaultField,
+  VaultFido2Credential,
   VaultFolder,
   VaultItem,
   VaultLogin,
@@ -109,6 +110,46 @@ export interface WasmSearchHit {
   score: number;
   domainMatched: boolean;
   matchedFields: MatchedField[];
+}
+
+export interface WasmVaultPasskeyEntry {
+  itemId: string;
+  itemName: string;
+  username?: string | null;
+  credentialIndex: number;
+  credential: VaultFido2Credential;
+  id: string;
+  rawId: string;
+}
+
+export interface WasmCreatePasskeyResult {
+  credential: VaultFido2Credential;
+  id: string;
+  rawId: string;
+  clientDataJson: string;
+  authenticatorData: string;
+  attestationObject: string;
+  publicKeyCose: string;
+  publicKeySpki: string;
+  algorithm: number;
+  transports: string[];
+  newItem?: WasmNewVaultItem | null;
+  updatedItem?: WasmVaultItem | null;
+  cipherRequest?: WireCipherRequest | null;
+}
+
+export interface WasmAssertPasskeyResult {
+  credential: VaultFido2Credential;
+  counterUpdated: boolean;
+  id: string;
+  rawId: string;
+  vaultCredentialId: string;
+  clientDataJson: string;
+  authenticatorData: string;
+  signature: string;
+  userHandle?: string | null;
+  updatedItem?: WasmVaultItem | null;
+  cipherRequest?: WireCipherRequest | null;
 }
 
 export interface WasmFrecencyEntry {
@@ -786,5 +827,80 @@ export class WasmClient {
 
   analyzeVault(params: { items: WasmVaultItem[] }): Promise<{ report: WatchtowerReport }> {
     return this.invoke("analyzeVault", params);
+  }
+
+  listPasskeysForRp(params: {
+    items: WasmVaultItem[];
+    rpId: string;
+    allowCredentials?: string[];
+  }): Promise<{ passkeys: WasmVaultPasskeyEntry[] }> {
+    return this.invoke("listPasskeysForRp", params);
+  }
+
+  createPasskey(params: {
+    rpId: string;
+    rpName?: string | null;
+    userHandle: string;
+    userName: string;
+    userDisplayName?: string | null;
+    challenge?: string | null;
+    origin?: string | null;
+    crossOrigin?: boolean;
+    clientDataJson?: string | null;
+    clientDataHash?: string | null;
+    pubKeyCredParams?: number[];
+    discoverable?: boolean;
+    userVerified?: boolean;
+    nowIso8601?: string;
+    nowUnixSecs?: number;
+    items?: WasmVaultItem[];
+    excludeCredentials?: string[];
+    itemName?: string | null;
+    targetItem?: WasmVaultItem;
+    existingCipher?: WireCipher;
+    userKey?: string;
+    state?: WasmVaultState | string;
+  }): Promise<WasmCreatePasskeyResult> {
+    const secrets = [
+      params.userKey,
+      typeof params.state === "string" ? params.state : params.state?.userKey,
+      ...(params.targetItem ? collectSecretsFromItem(params.targetItem) : []),
+    ].filter((v): v is string => typeof v === "string" && v.length > 0);
+    return this.invoke("createPasskey", params, secrets);
+  }
+
+  assertPasskey(params: {
+    credential?: VaultFido2Credential;
+    items?: WasmVaultItem[];
+    itemId?: string | null;
+    credentialId?: string | null;
+    rpId: string;
+    challenge?: string | null;
+    origin?: string | null;
+    crossOrigin?: boolean;
+    clientDataJson?: string | null;
+    clientDataHash?: string | null;
+    userVerified?: boolean;
+    existingCipher?: WireCipher;
+    userKey?: string;
+    state?: WasmVaultState | string;
+    nowIso8601?: string;
+    nowUnixSecs?: number;
+  }): Promise<WasmAssertPasskeyResult> {
+    const secrets = [
+      params.userKey,
+      typeof params.state === "string" ? params.state : params.state?.userKey,
+      params.credential?.keyValue ?? undefined,
+    ].filter((v): v is string => typeof v === "string" && v.length > 0);
+    return this.invoke("assertPasskey", params, secrets);
+  }
+
+  verifyPasskeySignature(params: {
+    publicKeyCose: string;
+    authenticatorData: string;
+    clientDataJson: string;
+    signature: string;
+  }): Promise<{ valid: boolean }> {
+    return this.invoke("verifyPasskeySignature", params);
   }
 }

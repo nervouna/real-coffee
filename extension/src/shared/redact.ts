@@ -1,8 +1,8 @@
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi;
 const JSON_SECRET_RE =
-  /"(access_token|accessToken|refresh_token|refreshToken|two_factor_token|twoFactorToken|master_password|masterPassword|masterPasswordHash|user_key|userKey|stretchedKey|wrappedUserKey|password|totp|secret|credential)"\s*:\s*"[^"]*"/gi;
+  /"(access_token|accessToken|refresh_token|refreshToken|two_factor_token|twoFactorToken|master_password|masterPassword|masterPasswordHash|user_key|userKey|key_value|keyValue|stretchedKey|wrappedUserKey|password|totp|secret|credential)"\s*:\s*"[^"]*"/gi;
 const KV_SECRET_RE =
-  /\b(access_token|accessToken|refresh_token|refreshToken|two_factor_token|twoFactorToken|master_password|masterPassword|masterPasswordHash|user_key|userKey|stretchedKey|wrappedUserKey|password|totp|secret|credential)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi;
+  /\b(access_token|accessToken|refresh_token|refreshToken|two_factor_token|twoFactorToken|master_password|masterPassword|masterPasswordHash|user_key|userKey|key_value|keyValue|stretchedKey|wrappedUserKey|password|totp|secret|credential)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi;
 
 export function redactSecrets(message: string, extraSecrets: readonly string[] = []): string {
   let sanitized = message;

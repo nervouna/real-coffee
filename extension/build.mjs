@@ -45,6 +45,12 @@ await Promise.all([
   }),
   build({
     ...sharedBuildOptions,
+    format: "iife",
+    entryPoints: [path.join(extensionDir, "src", "content", "webauthnMain.ts")],
+    outfile: path.join(distDir, "webauthnMain.js"),
+  }),
+  build({
+    ...sharedBuildOptions,
     format: "esm",
     entryPoints: [path.join(extensionDir, "src", "offscreen", "index.ts")],
     outfile: path.join(distDir, "offscreen.js"),

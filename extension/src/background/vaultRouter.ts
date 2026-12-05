@@ -14,6 +14,12 @@ import {
   type ActiveVaultTransport,
   type ExtensionSettings,
   type NewVaultItem,
+  type PasskeyAssertParams,
+  type PasskeyAssertResult,
+  type PasskeyCreateParams,
+  type PasskeyCreateResult,
+  type PasskeyListParams,
+  type PasskeySummary,
   type SignInResult,
   type SyncResult,
   type TotpCode,
@@ -313,6 +319,36 @@ export class VaultRouter {
     return updated;
   }
 
+  async listPasskeysForRp(params: PasskeyListParams): Promise<PasskeySummary[]> {
+    const route = await this.resolveRoute();
+    const passkeys =
+      route.transport === "native"
+        ? await this.nativeClient.listPasskeysForRp(params)
+        : await this.standaloneVault.listPasskeysForRp(params);
+    await this.scheduleIdleLockIfEnabled();
+    return passkeys;
+  }
+
+  async createPasskey(params: PasskeyCreateParams): Promise<PasskeyCreateResult> {
+    const route = await this.resolveRoute();
+    const created =
+      route.transport === "native"
+        ? await this.nativeClient.createPasskey(params)
+        : await this.standaloneVault.createPasskey(params);
+    await this.scheduleIdleLockIfEnabled();
+    return created;
+  }
+
+  async assertPasskey(params: PasskeyAssertParams): Promise<PasskeyAssertResult> {
+    const route = await this.resolveRoute();
+    const asserted =
+      route.transport === "native"
+        ? await this.nativeClient.assertPasskey(params)
+        : await this.standaloneVault.assertPasskey(params);
+    await this.scheduleIdleLockIfEnabled();
+    return asserted;
+  }
+
   async handleAlarm(alarmName: string): Promise<void> {
     if (alarmName === IDLE_LOCK_ALARM) {
       try {
@@ -516,6 +552,26 @@ export class VaultRouter {
         }
         return { notes: await this.standaloneVault.listApiKeyNotes() };
       }
+      case "vault:listPasskeysForRp":
+        if (typeof message.rpId !== "string" || !message.rpId.trim()) {
+          throw new VaultError("invalidRequest", "rpId is required");
+        }
+        return {
+          passkeys: await this.listPasskeysForRp({
+            rpId: message.rpId,
+            allowCredentialIds: message.allowCredentialIds,
+          }),
+        };
+      case "vault:createPasskey":
+        if (!message.request || typeof message.request.rpId !== "string") {
+          throw new VaultError("invalidRequest", "passkey creation request is required");
+        }
+        return this.createPasskey(message.request);
+      case "vault:assertPasskey":
+        if (!message.request || typeof message.request.rpId !== "string") {
+          throw new VaultError("invalidRequest", "passkey assertion request is required");
+        }
+        return this.assertPasskey(message.request);
       case "vault:touchActivity":
         await this.scheduleIdleLockIfEnabled();
         return { ok: true as const };

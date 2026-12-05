@@ -3,6 +3,12 @@ import {
   VaultError,
   type ActiveVaultTransport,
   type NewVaultItem,
+  type PasskeyAssertParams,
+  type PasskeyAssertResult,
+  type PasskeyCreateParams,
+  type PasskeyCreateResult,
+  type PasskeyListParams,
+  type PasskeySummary,
   type PassphraseOptions,
   type PasswordOptions,
   type SyncResult,
@@ -389,5 +395,33 @@ export class NativeClient {
 
   generatePassphrase(options: PassphraseOptions = {}): Promise<{ passphrase: string }> {
     return this.call<{ passphrase: string }>("generatePassphrase", { ...options }, this.timeoutMs);
+  }
+
+  async listPasskeysForRp(params: PasskeyListParams): Promise<PasskeySummary[]> {
+    const res = await this.call<{ passkeys: PasskeySummary[] }>(
+      "passkey_list",
+      {
+        rpId: params.rpId,
+        allowCredentialIds: params.allowCredentialIds,
+      },
+      this.timeoutMs,
+    );
+    return res.passkeys;
+  }
+
+  createPasskey(params: PasskeyCreateParams): Promise<PasskeyCreateResult> {
+    return this.call<PasskeyCreateResult>(
+      "passkey_create",
+      { ...params },
+      this.interactiveTimeoutMs,
+    );
+  }
+
+  assertPasskey(params: PasskeyAssertParams): Promise<PasskeyAssertResult> {
+    return this.call<PasskeyAssertResult>(
+      "passkey_assert",
+      { ...params },
+      this.interactiveTimeoutMs,
+    );
   }
 }
