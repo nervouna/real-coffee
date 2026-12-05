@@ -1,0 +1,72 @@
+import type {
+  ContentScriptPushMessage,
+  RuntimeRequest,
+  RuntimeResponseFor,
+} from "../shared/messages.ts";
+import type { ActiveTabInfo, PopupEnvironment, PopupPreferences } from "./types.ts";
+
+const PREFERENCES_KEY = "rc.popup.preferences";
+
+export function createChromePopupEnvironment(): PopupEnvironment {
+  return {
+    async sendRuntimeMessage<K extends RuntimeRequest["type"]>(
+      request: Extract<RuntimeRequest, { type: K }>,
+    ): Promise<RuntimeResponseFor<K>> {
+      return (await chrome.runtime.sendMessage(request)) as RuntimeResponseFor<K>;
+    },
+
+    async getActiveTab(): Promise<ActiveTabInfo> {
+      if (typeof chrome === "undefined" || !chrome.tabs?.query) {
+        return { id: null, url: null, title: null };
+      }
+      try {
+        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+        const tab = tabs[0];
+        return {
+          id: tab?.id ?? null,
+          url: tab?.url ?? null,
+          title: tab?.title ?? null,
+        };
+      } catch {
+        return { id: null, url: null, title: null };
+      }
+    },
+
+    async sendTabMessage(tabId: number, message: ContentScriptPushMessage): Promise<void> {
+      await chrome.tabs.sendMessage(tabId, message);
+    },
+
+    async loadPreferences(): Promise<PopupPreferences> {
+      if (typeof chrome === "undefined" || !chrome.storage?.local) {
+        return { autoCopyTotp: false };
+      }
+      try {
+        const stored = await chrome.storage.local.get(PREFERENCES_KEY);
+        const raw = stored[PREFERENCES_KEY] as Partial<PopupPreferences> | undefined;
+        return {
+          autoCopyTotp: Boolean(raw?.autoCopyTotp),
+        };
+      } catch {
+        return { autoCopyTotp: false };
+      }
+    },
+
+    async savePreferences(prefs: PopupPreferences): Promise<void> {
+      if (typeof chrome === "undefined" || !chrome.storage?.local) {
+        return;
+      }
+      await chrome.storage.local.set({ [PREFERENCES_KEY]: prefs });
+    },
+
+    getExtensionId(): string {
+      if (typeof chrome === "undefined" || !chrome.runtime?.id) {
+        return "";
+      }
+      return chrome.runtime.id;
+    },
+
+    nowMs(): number {
+      return Date.now();
+    },
+  };
+}
