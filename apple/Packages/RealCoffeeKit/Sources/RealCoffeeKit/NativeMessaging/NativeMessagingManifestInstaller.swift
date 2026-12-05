@@ -19,6 +19,21 @@ public enum NativeMessagingBrowser: String, CaseIterable, Sendable, Codable, Ide
         }
     }
 
+    public var verifiedBundleIdentifier: String? {
+        switch self {
+        case .chrome: return "com.google.Chrome"
+        case .chromium, .brave, .arc, .edge: return nil
+        }
+    }
+
+    public static var supported: [NativeMessagingBrowser] {
+        allCases.filter { $0.verifiedBundleIdentifier != nil }
+    }
+
+    public static var unsupported: [NativeMessagingBrowser] {
+        allCases.filter { $0.verifiedBundleIdentifier == nil }
+    }
+
     public var relativeNativeMessagingHostsDirectory: String {
         switch self {
         case .chrome: return "Google/Chrome/NativeMessagingHosts"
@@ -146,7 +161,7 @@ public enum NativeMessagingManifestInstaller {
     public static func installManifest(
         extensionId: String,
         hostExecutablePath: String,
-        browsers: [NativeMessagingBrowser] = NativeMessagingBrowser.allCases,
+        browsers: [NativeMessagingBrowser] = NativeMessagingBrowser.supported,
         applicationSupportDirectory: URL? = nil,
         fileManager: FileManager = .default
     ) throws -> [NativeMessagingManifestInstallResult] {
@@ -160,7 +175,7 @@ public enum NativeMessagingManifestInstaller {
         data.append(0x0a)
 
         var results: [NativeMessagingManifestInstallResult] = []
-        for browser in browsers {
+        for browser in browsers where browser.verifiedBundleIdentifier != nil {
             let fileURL = try manifestURL(
                 for: browser,
                 applicationSupportDirectory: applicationSupportDirectory,
@@ -171,7 +186,23 @@ public enum NativeMessagingManifestInstaller {
             try data.write(to: fileURL, options: [.atomic])
             results.append(NativeMessagingManifestInstallResult(browser: browser, manifestURL: fileURL))
         }
+        try removeStaleManifests(
+            applicationSupportDirectory: applicationSupportDirectory,
+            fileManager: fileManager
+        )
         return results
+    }
+
+    @discardableResult
+    public static func removeStaleManifests(
+        applicationSupportDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) throws -> [URL] {
+        try removeManifests(
+            browsers: NativeMessagingBrowser.unsupported,
+            applicationSupportDirectory: applicationSupportDirectory,
+            fileManager: fileManager
+        )
     }
 
     @discardableResult
@@ -196,7 +227,7 @@ public enum NativeMessagingManifestInstaller {
     }
 
     public static func installedBrowsers(
-        browsers: [NativeMessagingBrowser] = NativeMessagingBrowser.allCases,
+        browsers: [NativeMessagingBrowser] = NativeMessagingBrowser.supported,
         applicationSupportDirectory: URL? = nil,
         fileManager: FileManager = .default
     ) throws -> [NativeMessagingBrowser] {
