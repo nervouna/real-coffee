@@ -278,6 +278,15 @@ export class ContentController {
     }
   }
 
+  private async handBackQuickFill(): Promise<boolean> {
+    try {
+      const res = await this.sendRuntimeMessage({ type: "vault:requestQuickFill" });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
   private async handleQuickFill(): Promise<void> {
     await this.loadSettings();
     let statusRes = await this.sendRuntimeMessage({ type: "vault:getStatus" });
@@ -287,7 +296,6 @@ export class ContentController {
 
     let status: VaultStatus = statusRes.result;
     const { form, anchor } = this.resolveTargetFormAndInput();
-    let unlockedHere = false;
 
     if (status.status === "locked") {
       if (status.canUnlockWithBiometrics || status.transport === "native") {
@@ -304,7 +312,9 @@ export class ContentController {
           return;
         }
         status = unlockRes.result;
-        unlockedHere = true;
+        if (await this.handBackQuickFill()) {
+          return;
+        }
       } else {
         if (anchor) {
           this.dropdown.openLocked(anchor, "wasm");
@@ -334,10 +344,6 @@ export class ContentController {
 
     const loginItems = listRes.result.items.filter((item) => item.cipherType === "login");
     if (loginItems.length === 0) {
-      if (unlockedHere) {
-        await this.sendRuntimeMessage({ type: "vault:requestQuickFill" });
-        return;
-      }
       this.toast.show("No matching logins for this site");
       return;
     }
