@@ -36,4 +36,16 @@ struct ThreadSafeUserDefaultsBox: @unchecked Sendable {
     func bool(forKey key: String) -> Bool? {
         defaults?.object(forKey: key) as? Bool
     }
+
+    func string(forKey key: String) -> String? {
+        defaults?.string(forKey: key)
+    }
+
+    func set(_ value: String, forKey key: String) {
+        defaults?.set(value, forKey: key)
+    }
+
+    func remove(forKey key: String) {
+        defaults?.removeObject(forKey: key)
+    }
 }

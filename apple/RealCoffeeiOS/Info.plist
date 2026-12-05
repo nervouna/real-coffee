@@ -4,5 +4,7 @@
 <dict>
 	<key>RCAppIdentifierPrefix</key>
 	<string>$(AppIdentifierPrefix)</string>
+	<key>RCAllowStorageFallback</key>
+	<string>$(RC_ALLOW_STORAGE_FALLBACK)</string>
 </dict>
 </plist>

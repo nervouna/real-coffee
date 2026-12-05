@@ -48,6 +48,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var storedSessionTokens: FfiSessionTokens?
     var expectedMasterPassword = "MasterPassword!2026"
     var requireTwoFactorOnFirstSignIn = false
+    var signInGate: OneShotGate?
     var nextItemNumber = 100
     var nextFolderNumber = 100
 
@@ -74,7 +75,8 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         twoFactorProviderOpt: FfiTwoFactorProvider?,
         remember: Bool
     ) throws -> FfiSignInOutcome {
-        try withLock {
+        signInGate?.pass()
+        return try withLock {
             if email.isEmpty || masterPassword.isEmpty {
                 throw FfiError.InvalidInput(message: "missing credentials")
             }
