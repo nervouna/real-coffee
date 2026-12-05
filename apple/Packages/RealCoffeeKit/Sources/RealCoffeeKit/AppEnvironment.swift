@@ -30,6 +30,7 @@ public enum EntitlementInspector {
     }
 
     private static func copyStringArrayEntitlement(_ key: String) -> [String]? {
+        #if os(macOS)
         guard let task = SecTaskCreateFromSelf(nil) else {
             return nil
         }
@@ -37,6 +38,9 @@ public enum EntitlementInspector {
             return nil
         }
         return value as? [String]
+        #else
+        return nil
+        #endif
     }
 }
 
@@ -85,8 +89,18 @@ public struct StoragePaths: Sendable, Equatable {
             )
         }
 
-        let activeGroups = entitledAppGroups ?? EntitlementInspector.currentApplicationGroups()
-        if activeGroups.contains(appGroupIdentifier),
+        let shouldTryAppGroup: Bool
+        if let entitledAppGroups {
+            shouldTryAppGroup = entitledAppGroups.contains(appGroupIdentifier)
+        } else {
+            #if os(macOS)
+            shouldTryAppGroup = EntitlementInspector.currentApplicationGroups().contains(appGroupIdentifier)
+            #else
+            shouldTryAppGroup = true
+            #endif
+        }
+
+        if shouldTryAppGroup,
            let containerURL = groupContainerURLProvider(appGroupIdentifier) {
             return StoragePaths(
                 baseDirectory: containerURL,
@@ -114,7 +128,11 @@ public struct AppEnvironment: Sendable, Equatable {
     public static let defaultKeychainAccessGroupSuffix = "com.nervouna.realcoffee.shared"
     public static let defaultApplicationSupportSubdirectory = "RealCoffee"
     public static let defaultDatabaseFilename = "vault.db"
+    #if os(iOS)
+    public static let defaultDeviceName = "Real Coffee iOS"
+    #else
     public static let defaultDeviceName = "Real Coffee macOS"
+    #endif
 
     public let appGroupIdentifier: String
     public let keychainService: String
@@ -155,10 +173,25 @@ public struct AppEnvironment: Sendable, Equatable {
         )
     }
 
-    public func sharedUserDefaults(entitledAppGroups: Set<String>? = nil) -> UserDefaults {
-        let activeGroups = entitledAppGroups ?? EntitlementInspector.currentApplicationGroups()
-        if activeGroups.contains(appGroupIdentifier),
-           let suiteDefaults = UserDefaults(suiteName: appGroupIdentifier) {
+    public func sharedUserDefaults(
+        entitledAppGroups: Set<String>? = nil,
+        groupContainerURLProvider: (String) -> URL? = {
+            FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
+        },
+        userDefaultsFactory: (String) -> UserDefaults? = { UserDefaults(suiteName: $0) }
+    ) -> UserDefaults {
+        let shouldTryAppGroup: Bool
+        if let entitledAppGroups {
+            shouldTryAppGroup = entitledAppGroups.contains(appGroupIdentifier)
+        } else {
+            #if os(macOS)
+            shouldTryAppGroup = EntitlementInspector.currentApplicationGroups().contains(appGroupIdentifier)
+            #else
+            shouldTryAppGroup = groupContainerURLProvider(appGroupIdentifier) != nil
+            #endif
+        }
+        if shouldTryAppGroup,
+           let suiteDefaults = userDefaultsFactory(appGroupIdentifier) {
             return suiteDefaults
         }
         return .standard

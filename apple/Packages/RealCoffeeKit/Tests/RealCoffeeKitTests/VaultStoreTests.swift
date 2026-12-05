@@ -1,7 +1,40 @@
+#if os(macOS)
 import AppKit
+typealias TestPasteboard = NSPasteboard
+#elseif os(iOS)
+import UIKit
+typealias TestPasteboard = UIPasteboard
+#endif
 import Foundation
 import Testing
 @testable import RealCoffeeKit
+
+@MainActor
+private func makeTestPasteboard() -> TestPasteboard {
+    #if os(macOS)
+    NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+    #elseif os(iOS)
+    UIPasteboard.withUniqueName()
+    #endif
+}
+
+@MainActor
+private func releaseTestPasteboard(_ pasteboard: TestPasteboard) {
+    #if os(macOS)
+    pasteboard.releaseGlobally()
+    #elseif os(iOS)
+    UIPasteboard.remove(withName: pasteboard.name)
+    #endif
+}
+
+@MainActor
+private func readPasteboardString(_ pasteboard: TestPasteboard) -> String? {
+    #if os(macOS)
+    pasteboard.string(forType: .string)
+    #elseif os(iOS)
+    pasteboard.string
+    #endif
+}
 
 final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private let lockState = NSLock()
@@ -381,7 +414,7 @@ struct VaultStoreTests {
         engine: MockVaultEngine = MockVaultEngine(),
         keychainBackend: MockKeychainBackend = MockKeychainBackend(),
         biometrics: MockBiometricAuthenticator = MockBiometricAuthenticator(),
-        pasteboard: NSPasteboard,
+        pasteboard: TestPasteboard,
         tempDir: URL
     ) -> VaultStore {
         let storagePaths = StoragePaths(baseDirectory: tempDir, source: .custom)
@@ -413,8 +446,8 @@ struct VaultStoreTests {
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
 
         let engine = MockVaultEngine()
         engine.requireTwoFactorOnFirstSignIn = true
@@ -491,8 +524,8 @@ struct VaultStoreTests {
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
 
         let engine = MockVaultEngine()
         engine.storedItems = [
@@ -529,8 +562,8 @@ struct VaultStoreTests {
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
 
         let engine = MockVaultEngine()
         engine.storedItems = [
@@ -576,8 +609,8 @@ struct VaultStoreTests {
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
 
         let engine = MockVaultEngine()
         engine.storedItems = [
@@ -608,8 +641,8 @@ struct VaultStoreTests {
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
 
         let engine = MockVaultEngine()
         let alpha = makeLoginItem(
@@ -656,12 +689,14 @@ struct VaultStoreTests {
 
         store.autoCopyTotp = false
         _ = try store.copyTotpIfEnabled(for: alpha, timestampSecs: 59)
-        #expect(pasteboard.string(forType: .string) == nil)
+        #expect(readPasteboardString(pasteboard) == nil)
 
         store.autoCopyTotp = true
         _ = try store.copyTotpIfEnabled(for: alpha, timestampSecs: 59)
-        #expect(pasteboard.string(forType: .string) == "94287082")
+        #expect(readPasteboardString(pasteboard) == "94287082")
+        #if os(macOS)
         #expect(Set(pasteboard.types ?? []).contains(.concealed))
+        #endif
     }
 
     @Test
@@ -671,8 +706,8 @@ struct VaultStoreTests {
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
 
         let engine = MockVaultEngine()
         let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir)
@@ -735,8 +770,8 @@ struct VaultStoreTests {
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
 
         let keychainBackend = MockKeychainBackend()
         let keychain = KeychainStore(service: "com.nervouna.realcoffee.test", backend: keychainBackend)
@@ -815,8 +850,8 @@ struct VaultStoreTests {
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
 
         let environment = AppEnvironment(
             keychainService: "com.nervouna.realcoffee.test",
@@ -862,8 +897,8 @@ struct VaultStoreTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
 
         let environment = AppEnvironment(
             keychainService: "com.nervouna.realcoffee.test",

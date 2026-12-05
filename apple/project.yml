@@ -40,12 +40,6 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - $(inherited)
           - "@executable_path/../Frameworks"
-        LIBRARY_SEARCH_PATHS:
-          - $(inherited)
-          - $(PROJECT_DIR)/.rust-artifacts/macos
-        OTHER_LDFLAGS:
-          - $(inherited)
-          - -lrc_ffi
   RealCoffeeAutoFill:
     type: app-extension
     platform: macOS
@@ -73,12 +67,6 @@ targets:
           - $(inherited)
           - "@executable_path/../Frameworks"
           - "@executable_path/../../../../Frameworks"
-        LIBRARY_SEARCH_PATHS:
-          - $(inherited)
-          - $(PROJECT_DIR)/.rust-artifacts/macos
-        OTHER_LDFLAGS:
-          - $(inherited)
-          - -lrc_ffi
   RealCoffeeNativeMessagingHost:
     type: tool
     platform: macOS
@@ -104,12 +92,6 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - $(inherited)
           - "@executable_path/../Frameworks"
-        LIBRARY_SEARCH_PATHS:
-          - $(inherited)
-          - $(PROJECT_DIR)/.rust-artifacts/macos
-        OTHER_LDFLAGS:
-          - $(inherited)
-          - -lrc_ffi
   RealCoffeeAppTests:
     type: bundle.unit-test
     platform: macOS
