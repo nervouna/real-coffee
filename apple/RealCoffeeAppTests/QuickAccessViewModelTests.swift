@@ -392,7 +392,7 @@ struct QuickAccessViewModelTests {
         let (harness, vm) = try await Self.presentRepromptLogin()
         defer { harness.cleanup() }
         let hostingView = NSHostingView(rootView: QuickAccessView(store: harness.store, viewModel: vm))
-        let window = NSWindow(
+        let window = QuickAccessPanel(
             contentRect: NSRect(origin: .zero, size: QuickAccessPanelController.defaultPanelSize),
             styleMask: [.borderless],
             backing: .buffered,
@@ -400,6 +400,9 @@ struct QuickAccessViewModelTests {
         )
         window.isReleasedWhenClosed = false
         window.contentView = hostingView
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
 
         let beforePrompt = try await Self.renderedTextFields(in: hostingView)
         #expect(beforePrompt.count == 1)
