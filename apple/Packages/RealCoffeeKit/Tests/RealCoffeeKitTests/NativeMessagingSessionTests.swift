@@ -138,6 +138,12 @@ func eventually<T>(_ probe: () -> T?) async throws -> T {
     throw POSIXError(.ETIMEDOUT)
 }
 
+extension NativeMessagingLockPushLedger {
+    mutating func pushes(after statuses: [VaultStatus]) -> [Bool] {
+        statuses.map { observe($0) }
+    }
+}
+
 func isStatusPush(_ frame: Data) -> Bool {
     guard let object = try? JSONSerialization.jsonObject(with: frame) as? [String: Any] else {
         return false
@@ -762,6 +768,31 @@ struct NativeMessagingSessionTests {
         #expect(host.responseCount("get") == 1)
         #expect(!host.framesContainSecret)
         await host.tearDown()
+    }
+
+    @Test
+    func aSessionLockIsPushedOnceWhetherItsStatusChangeIsObservedBeforeOrAfterItFinishes() {
+        var observedFirst = NativeMessagingLockPushLedger(observedStatus: .unlocked)
+        observedFirst.sessionLockStarted()
+        let pushedWhileLocking = observedFirst.observe(.locked)
+        observedFirst.sessionLockFinished(storeStatus: .locked)
+
+        var observedLate = NativeMessagingLockPushLedger(observedStatus: .unlocked)
+        observedLate.sessionLockStarted()
+        observedLate.sessionLockFinished(storeStatus: .locked)
+        let pushedAfterLocking = observedLate.observe(.locked)
+
+        #expect(!pushedWhileLocking)
+        #expect(!pushedAfterLocking)
+        for var ledger in [observedFirst, observedLate] {
+            #expect(ledger.pushes(after: [.unlocked, .locked]) == [false, true])
+        }
+    }
+
+    @Test
+    func aLockTheSessionDidNotStartIsPushedOnce() {
+        var ledger = NativeMessagingLockPushLedger(observedStatus: .unlocked)
+        #expect(ledger.pushes(after: [.locked, .locked, .unlocked, .locked, .signedOut]) == [true, false, false, true, false])
     }
 
     @Test

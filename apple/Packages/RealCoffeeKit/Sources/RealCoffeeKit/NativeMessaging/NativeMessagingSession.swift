@@ -53,6 +53,30 @@ public final class NativeMessagingFrameWriter: @unchecked Sendable {
     }
 }
 
+struct NativeMessagingLockPushLedger {
+    private var observedStatus: VaultStatus
+    private var sessionLocksInFlight = 0
+
+    init(observedStatus: VaultStatus) {
+        self.observedStatus = observedStatus
+    }
+
+    mutating func sessionLockStarted() {
+        sessionLocksInFlight += 1
+    }
+
+    mutating func sessionLockFinished(storeStatus: VaultStatus) {
+        sessionLocksInFlight -= 1
+        observedStatus = storeStatus
+    }
+
+    mutating func observe(_ status: VaultStatus) -> Bool {
+        let previous = observedStatus
+        observedStatus = status
+        return previous == .unlocked && status != .unlocked && sessionLocksInFlight == 0
+    }
+}
+
 @MainActor
 public final class NativeMessagingSession {
     private struct PendingRequest {
@@ -85,8 +109,7 @@ public final class NativeMessagingSession {
     private var nextRequestToken: UInt64 = 0
     private var idleTask: Task<Void, Never>?
     private var idleToken: UInt64 = 0
-    private var sessionLocksInFlight = 0
-    private var lastObservedStatus: VaultStatus = .signedOut
+    private var lockPushes = NativeMessagingLockPushLedger(observedStatus: .signedOut)
     private var started = false
     private var finished = false
 
@@ -146,7 +169,7 @@ public final class NativeMessagingSession {
             return
         }
         started = true
-        lastObservedStatus = store.status
+        lockPushes = NativeMessagingLockPushLedger(observedStatus: store.status)
         observeStatus()
         if store.status == .unlocked {
             scheduleIdleTimer()
@@ -229,9 +252,9 @@ public final class NativeMessagingSession {
     private func lockStore() async {
         failPendingRequests()
         cancelIdleTimer()
-        sessionLocksInFlight += 1
+        lockPushes.sessionLockStarted()
         try? await store.lock()
-        sessionLocksInFlight -= 1
+        lockPushes.sessionLockFinished(storeStatus: store.status)
     }
 
     private func recordUserActivity() {
@@ -302,9 +325,8 @@ public final class NativeMessagingSession {
     }
 
     private func statusDidChange() {
-        let previous = lastObservedStatus
         let current = store.status
-        lastObservedStatus = current
+        let newlyLocked = lockPushes.observe(current)
         if current == .unlocked {
             if idleTask == nil {
                 scheduleIdleTimer()
@@ -312,7 +334,7 @@ public final class NativeMessagingSession {
             return
         }
         cancelIdleTimer()
-        if previous == .unlocked, sessionLocksInFlight == 0 {
+        if newlyLocked {
             push()
         }
     }
