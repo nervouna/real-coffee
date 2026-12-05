@@ -10,11 +10,13 @@ use crate::model::{
     VaultField, VaultIdentity, VaultLogin, VaultLoginUri,
 };
 use crate::secret::{SecretBytes, SecretString};
-use crate::storage::VaultStorage;
+use crate::storage::{AccountRecord, VaultStorage};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -679,6 +681,68 @@ fn invalid_master_password_error_carries_no_secret_material() {
     let err = CoreError::InvalidMasterPassword;
     assert_eq!(err.to_string(), "invalid master password");
     assert_ne!(err, CoreError::VaultLocked);
+}
+
+#[test]
+fn verify_master_password_lets_a_concurrent_lock_through_and_then_reports_the_lock() {
+    let email = "slow-kdf@example.com";
+    let password = SecretString::new("slow-kdf-master-password");
+    let kdf = KdfConfig::Pbkdf2 {
+        iterations: 150_000,
+    };
+    let (_, wrapped_user_key, user_key) = setup_user_crypto(email, password.expose_secret(), kdf);
+    let storage = VaultStorage::open_in_memory().unwrap();
+    storage
+        .save_account(&AccountRecord {
+            user_id: Some("user-slow-kdf".to_owned()),
+            email: email.to_owned(),
+            kdf,
+            encrypted_user_key: wrapped_user_key,
+            encrypted_private_key: None,
+            user_key_verifier: None,
+            server_url: None,
+        })
+        .unwrap();
+    storage
+        .set_user_key_verifier(&codec::build_user_key_verifier(&user_key).unwrap())
+        .unwrap();
+    let engine = VaultEngine::new(storage, offline_client()).unwrap();
+    engine
+        .unlock_with_user_key(user_key.to_secret_bytes())
+        .unwrap();
+
+    let started = Instant::now();
+    engine.verify_master_password(&password).unwrap();
+    let kdf_time = started.elapsed();
+    let lock_delay = kdf_time / 4;
+
+    let start_line = Barrier::new(2);
+    let (verify_result, verify_time, lock_time) = std::thread::scope(|scope| {
+        let verifying = scope.spawn(|| {
+            start_line.wait();
+            let started = Instant::now();
+            let result = engine.verify_master_password(&password);
+            (result, started.elapsed())
+        });
+        start_line.wait();
+        std::thread::sleep(lock_delay);
+        let started = Instant::now();
+        engine.lock().unwrap();
+        let lock_time = started.elapsed();
+        let (verify_result, verify_time) = verifying.join().unwrap();
+        (verify_result, verify_time, lock_time)
+    });
+
+    assert_eq!(verify_result, Err(CoreError::VaultLocked));
+    assert!(
+        verify_time > lock_delay,
+        "verification returned after {verify_time:?}, before the lock at {lock_delay:?}"
+    );
+    assert!(
+        lock_time < lock_delay,
+        "lock waited {lock_time:?} for a {kdf_time:?} key derivation"
+    );
+    assert_eq!(engine.status(), VaultStatus::Locked);
 }
 
 #[tokio::test]

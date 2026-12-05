@@ -425,23 +425,30 @@ impl VaultEngine {
     }
 
     pub fn verify_master_password(&self, master_password: &SecretString) -> Result<(), CoreError> {
-        let guard = self.read_state()?;
-        let (account, user_key) = match &guard.session {
-            SessionState::SignedOut => return Err(CoreError::SignedOut),
-            SessionState::Locked { .. } => return Err(CoreError::VaultLocked),
-            SessionState::Unlocked {
-                account, user_key, ..
-            } => (account, user_key),
+        let (epoch, account) = {
+            let guard = self.read_state()?;
+            match &guard.session {
+                SessionState::SignedOut => return Err(CoreError::SignedOut),
+                SessionState::Locked { .. } => return Err(CoreError::VaultLocked),
+                SessionState::Unlocked { account, .. } => (guard.epoch, account.clone()),
+            }
         };
         if master_password.is_empty() {
             return Err(CoreError::InvalidMasterPassword);
         }
-        let candidate = decrypt_user_key_with_password(account, master_password)?
-            .ok_or(CoreError::InvalidMasterPassword)?;
-        if bool::from(candidate.as_bytes().ct_eq(user_key.as_bytes())) {
-            Ok(())
-        } else {
-            Err(CoreError::InvalidMasterPassword)
+        let candidate = decrypt_user_key_with_password(&account, master_password)?;
+        let guard = self.read_state()?;
+        let SessionState::Unlocked { user_key, .. } = &guard.session else {
+            return Err(CoreError::VaultLocked);
+        };
+        if guard.epoch != epoch {
+            return Err(CoreError::VaultLocked);
+        }
+        match candidate {
+            Some(candidate) if bool::from(candidate.as_bytes().ct_eq(user_key.as_bytes())) => {
+                Ok(())
+            }
+            _ => Err(CoreError::InvalidMasterPassword),
         }
     }
 
