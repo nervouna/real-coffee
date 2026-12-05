@@ -210,6 +210,36 @@ class CleanupWorktreesTest(unittest.TestCase):
         self.assertIn(str(unmerged_wt), skipped_by_path)
         self.assertIn(str(dirty_wt), skipped_by_path)
 
+    def test_agent_worktree_derived_data_follows_worktree_removal(self) -> None:
+        merged = self.create_agent_worktree("jjj111", "40-merged")
+        self.merge_agent_work(merged, "40-merged")
+        live = self.create_agent_worktree("jjj222", "41-live")
+        (live / "dirty.txt").write_text("wip\n", encoding="utf-8")
+        gone = self.repo / ".claude" / "worktrees" / "agent-jjj333"
+
+        removed_dd = write_derived_data_entry(
+            self.derived_data_dir, "RealCoffee-agentmerged", merged / "apple" / "RealCoffee.xcodeproj"
+        )
+        gone_dd = write_derived_data_entry(
+            self.derived_data_dir, "RealCoffeeKit-agentgone", gone / "apple" / "Packages" / "RealCoffeeKit"
+        )
+        live_dd = write_derived_data_entry(
+            self.derived_data_dir, "RealCoffee-agentlive", live / "apple" / "RealCoffee.xcodeproj"
+        )
+        main_dd = write_derived_data_entry(
+            self.derived_data_dir, "RealCoffee-mainco", self.repo / "apple" / "RealCoffee.xcodeproj"
+        )
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(
+            sorted(summary["removedDerivedData"]), sorted([str(removed_dd), str(gone_dd)])
+        )
+        self.assertFalse(removed_dd.exists())
+        self.assertFalse(gone_dd.exists())
+        self.assertTrue(live_dd.exists())
+        self.assertTrue(main_dd.exists())
+
     def test_derived_data_cleanup_scope_and_preservations(self) -> None:
         existing_wt = self.create_worktree("14-active", "14-active")
         (existing_wt / "a.txt").write_text("a\n", encoding="utf-8")

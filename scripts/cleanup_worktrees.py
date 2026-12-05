@@ -491,12 +491,18 @@ def cleanup(
                 continue
 
             ws_real = pathlib.Path(os.path.realpath(raw_ws))
-            if not is_under(ws_real, worktree_dir_real):
+            root_dir = next(
+                (d for d in (worktree_dir_real, agent_dir_real) if is_under(ws_real, d)),
+                None,
+            )
+            if root_dir is None:
                 continue
-            if ws_real == main_checkout or is_under(ws_real, main_checkout):
+            if root_dir != agent_dir_real and (
+                ws_real == main_checkout or is_under(ws_real, main_checkout)
+            ):
                 continue
 
-            wt_entry_root = worktree_dir_real / ws_real.relative_to(worktree_dir_real).parts[0]
+            wt_entry_root = root_dir / ws_real.relative_to(root_dir).parts[0]
             if dry_run:
                 ws_gone = (not ws_real.exists() and not wt_entry_root.exists()) or any(
                     wt_entry_root == wt or ws_real == wt or is_under(ws_real, wt)
