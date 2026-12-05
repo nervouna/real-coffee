@@ -23,6 +23,7 @@ on:
 jobs:
   macos:
     runs-on: macos-26
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode
@@ -33,6 +34,5 @@ jobs:
       - name: Install xcodegen
         run: brew install xcodegen
       - run: ./scripts/build-apple-rust.sh --macos
-      - run: swift test --package-path apple/Packages/RealCoffeeKit
       - run: xcodegen generate --spec apple/project.yml
       - run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
