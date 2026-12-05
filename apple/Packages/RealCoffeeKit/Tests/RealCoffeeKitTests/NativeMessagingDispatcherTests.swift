@@ -582,14 +582,25 @@ struct NativeMessagingDispatcherTests {
             NativeMessagingRequest(
                 id: "pk-list",
                 method: "passkey_list",
-                params: .object(["rpId": .string("app.example.com")])
+                params: .object(["rpId": .string("example.com")])
             )
         )
         #expect(listResp.ok)
         let listed = try listResp.decodeResult(NativePasskeyListResult.self)
         #expect(listed.passkeys.count == 1)
-        #expect(listed.passkeys[0].credentialId == created.rawId)
-        #expect(listed.passkeys[0].userName == "alice@example.com")
+        let listedPasskey = try #require(listed.passkeys.first)
+        #expect(listedPasskey.credentialId == created.rawId)
+        #expect(listedPasskey.userName == "alice@example.com")
+
+        let subdomainResp = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "pk-list-subdomain",
+                method: "passkey_list",
+                params: .object(["rpId": .string("app.example.com")])
+            )
+        )
+        #expect(subdomainResp.ok)
+        #expect(try subdomainResp.decodeResult(NativePasskeyListResult.self).passkeys.isEmpty)
         let encodedListJson = String(data: try JSONEncoder().encode(listResp), encoding: .utf8) ?? ""
         let storedKeyValue = harness.store.items
             .first(where: { $0.id == created.itemId })?
