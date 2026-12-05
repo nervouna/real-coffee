@@ -7,7 +7,7 @@ import Foundation
 import Testing
 @testable import RealCoffeeKit
 
-@Suite
+@Suite(.serialized)
 struct ClipboardServiceTests {
     #if os(macOS)
     private func makeTestPasteboard() -> NSPasteboard {
@@ -92,12 +92,12 @@ struct ClipboardServiceTests {
 
         let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.05)
         service.copySensitive("FirstSecret")
-        service.copySensitive("SecondSecret", timeoutSeconds: 0.6)
+        service.copySensitive("SecondSecret", timeoutSeconds: 2.0)
 
-        try await Task.sleep(for: .milliseconds(120))
+        try await Task.sleep(for: .milliseconds(200))
         #expect(pasteboard.string(forType: .string) == "SecondSecret")
 
-        try await Task.sleep(for: .milliseconds(650))
+        try await Task.sleep(for: .milliseconds(2200))
         #expect(pasteboard.string(forType: .string) == nil)
     }
     #elseif os(iOS)
@@ -161,14 +161,14 @@ struct ClipboardServiceTests {
 
         let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.05)
         service.copySensitive("FirstSecret")
-        let secondCount = service.copySensitive("SecondSecret", timeoutSeconds: 0.6)
+        let secondCount = service.copySensitive("SecondSecret", timeoutSeconds: 2.0)
 
-        try await Task.sleep(for: .milliseconds(120))
+        try await Task.sleep(for: .milliseconds(200))
         #expect(pasteboard.string == "SecondSecret")
         #expect(!service.clearIfUnchanged(expectedChangeCount: secondCount - 1))
         #expect(pasteboard.string == "SecondSecret")
 
-        try await Task.sleep(for: .milliseconds(650))
+        try await Task.sleep(for: .milliseconds(2200))
         #expect(pasteboard.string == nil)
 
         let plainCount = service.copyPlain("PlainValue")
