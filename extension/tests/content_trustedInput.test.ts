@@ -733,6 +733,57 @@ test("WebAuthn bridge never answers InvalidStateError for an RP ID outside the o
   }
 });
 
+test("WebAuthn bridge never offers or defaults a reprompt login as the passkey creation target", async () => {
+  const restore = installDomGlobals();
+  try {
+    const guarded = { ...makeSummary("guarded-bob", "Guarded"), username: "bob", reprompt: 1 };
+    const plainBob = { ...makeSummary("plain-bob", "Plain"), username: "bob" };
+    const other = { ...makeSummary("other", "Other"), username: "carol" };
+    for (const c of [
+      { items: [guarded, other], offered: ["other", "__new__"], expectedTarget: null },
+      { items: [guarded, plainBob], offered: ["plain-bob", "__new__"], expectedTarget: "plain-bob" },
+    ]) {
+      const harness = makeBridge(makeWindow("https://app.example.com", "app.example.com"), (req) => {
+        if (req.type === "vault:listPasskeysForRp") {
+          return { ok: true, result: { passkeys: [] } };
+        }
+        if (req.type === "vault:listItemsForUri") {
+          return { ok: true, result: { items: c.items } };
+        }
+        return unlockedVault(req);
+      });
+      try {
+        const pending = harness.send("create", createOptions("example.com"));
+        let offered: string[] = [];
+        let selected: string | null = null;
+        for (let i = 0; i < 200; i += 1) {
+          const shadow = harness.prompt.getShadowRoot();
+          const confirm = shadow?.querySelector('[data-action="confirm"]');
+          if (shadow && confirm) {
+            offered = Array.from(shadow.querySelectorAll("[data-target-id]")).map(
+              (el) => el.getAttribute("data-target-id") ?? "",
+            );
+            selected = shadow.querySelector('[aria-checked="true"]')?.getAttribute("data-target-id") ?? null;
+            userClick(confirm);
+            break;
+          }
+          await tick(5);
+        }
+        await pending;
+        assert.deepEqual(offered, c.offered);
+        assert.equal(selected, c.expectedTarget ?? "__new__");
+        const createReq = harness.requests.find((r) => r.type === "vault:createPasskey");
+        assert.ok(createReq && createReq.type === "vault:createPasskey");
+        assert.equal(createReq.request.targetItemId, c.expectedTarget);
+      } finally {
+        harness.destroy();
+      }
+    }
+  } finally {
+    restore();
+  }
+});
+
 function standaloneStatus(overrides: Partial<VaultStatus> = {}): VaultStatus {
   return makeStatus({ transport: "wasm", nativeAvailable: false, canUnlockWithBiometrics: false, ...overrides });
 }

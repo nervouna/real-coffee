@@ -1,8 +1,9 @@
-import type {
-  ActiveVaultTransport,
-  PasskeySummary,
-  UserVerificationPreference,
-  VaultErrorCode,
+import {
+  requiresReprompt,
+  type ActiveVaultTransport,
+  type PasskeySummary,
+  type UserVerificationPreference,
+  type VaultErrorCode,
 } from "../shared/types.ts";
 import {
   WEBAUTHN_BRIDGE_CHANNEL,
@@ -486,7 +487,7 @@ export class WebAuthnBridge {
       return null;
     }
     const existingLogins = itemsRes.ok
-      ? itemsRes.result.items.filter((item) => item.cipherType === "login")
+      ? itemsRes.result.items.filter((item) => item.cipherType === "login" && !requiresReprompt(item))
       : [];
 
     const decision = await this.withAbortCancellation(signal, () =>
