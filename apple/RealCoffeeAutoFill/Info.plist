@@ -28,9 +28,9 @@
 			<dict>
 				<key>ProvidesPasswords</key>
 				<true/>
-				<key>ShowsConfigurationUI</key>
-				<false/>
 			</dict>
+			<key>ASCredentialProviderExtensionShowsConfigurationUI</key>
+			<false/>
 		</dict>
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.authentication-services-credential-provider-ui</string>

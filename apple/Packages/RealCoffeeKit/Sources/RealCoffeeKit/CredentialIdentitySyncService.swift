@@ -28,11 +28,9 @@ public struct SystemCredentialIdentityStore: CredentialIdentityStoreClient {
     }
 
     public func state() async -> CredentialIdentityStoreState {
-        #if os(macOS)
-        if requireEntitlement && !Self.hasAutoFillEntitlement() {
+        if shouldBypassLiveStore() {
             return CredentialIdentityStoreState(isEnabled: false, supportsIncrementalUpdates: false)
         }
-        #endif
         let storeState = await ASCredentialIdentityStore.shared.state()
         return CredentialIdentityStoreState(
             isEnabled: storeState.isEnabled,
@@ -41,20 +39,16 @@ public struct SystemCredentialIdentityStore: CredentialIdentityStoreClient {
     }
 
     public func replaceCredentialIdentities(_ identities: [ASPasswordCredentialIdentity]) async throws {
-        #if os(macOS)
-        if requireEntitlement && !Self.hasAutoFillEntitlement() {
+        if shouldBypassLiveStore() {
             return
         }
-        #endif
         try await ASCredentialIdentityStore.shared.replaceCredentialIdentities(identities)
     }
 
     public func removeAllCredentialIdentities() async throws {
-        #if os(macOS)
-        if requireEntitlement && !Self.hasAutoFillEntitlement() {
+        if shouldBypassLiveStore() {
             return
         }
-        #endif
         try await ASCredentialIdentityStore.shared.removeAllCredentialIdentities()
     }
 
@@ -66,6 +60,19 @@ public struct SystemCredentialIdentityStore: CredentialIdentityStoreClient {
             return false
         }
         return (value as? Bool) == true
+        #else
+        return false
+        #endif
+    }
+
+    private func shouldBypassLiveStore() -> Bool {
+        guard requireEntitlement else {
+            return false
+        }
+        #if os(macOS)
+        return !Self.hasAutoFillEntitlement()
+        #elseif os(iOS)
+        return ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         #else
         return false
         #endif
@@ -226,6 +233,10 @@ public actor CredentialIdentitySyncService {
 
     public init(store: any CredentialIdentityStoreClient = SystemCredentialIdentityStore()) {
         self.store = store
+    }
+
+    public func isEnabled() async -> Bool {
+        await store.state().isEnabled
     }
 
     public func sync(

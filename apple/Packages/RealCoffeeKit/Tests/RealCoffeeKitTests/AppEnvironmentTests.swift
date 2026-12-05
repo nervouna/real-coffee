@@ -286,5 +286,111 @@ struct AppEnvironmentTests {
         )
         #expect(resolvedWithoutContainer === UserDefaults.standard)
     }
+
+    @Test
+    func iosResolvesKeychainAccessGroupFromRCAppIdentifierPrefix() {
+        let withTrailingDot = EntitlementInspector.resolveKeychainAccessGroup(
+            matchingSuffix: AppEnvironment.defaultKeychainAccessGroupSuffix,
+            entitledGroups: nil,
+            infoDictionary: ["RCAppIdentifierPrefix": "T7976FL2LP."]
+        )
+        #expect(withTrailingDot == "T7976FL2LP.io.damao.realcoffee.shared")
+
+        let withoutTrailingDot = EntitlementInspector.resolveKeychainAccessGroup(
+            matchingSuffix: AppEnvironment.defaultKeychainAccessGroupSuffix,
+            entitledGroups: nil,
+            infoDictionary: ["RCAppIdentifierPrefix": "T7976FL2LP"]
+        )
+        #expect(withoutTrailingDot == "T7976FL2LP.io.damao.realcoffee.shared")
+
+        let unresolvedPlaceholder = EntitlementInspector.resolveKeychainAccessGroup(
+            matchingSuffix: AppEnvironment.defaultKeychainAccessGroupSuffix,
+            entitledGroups: nil,
+            infoDictionary: ["RCAppIdentifierPrefix": "$(AppIdentifierPrefix)"]
+        )
+        #expect(unresolvedPlaceholder == nil)
+
+        let emptyPrefix = EntitlementInspector.resolveKeychainAccessGroup(
+            matchingSuffix: AppEnvironment.defaultKeychainAccessGroupSuffix,
+            entitledGroups: nil,
+            infoDictionary: ["RCAppIdentifierPrefix": "   "]
+        )
+        #expect(emptyPrefix == nil)
+
+        let missingKey = EntitlementInspector.resolveKeychainAccessGroup(
+            matchingSuffix: AppEnvironment.defaultKeychainAccessGroupSuffix,
+            entitledGroups: nil,
+            infoDictionary: [:]
+        )
+        #expect(missingKey == nil)
+
+        let nilInfoDictionary = EntitlementInspector.resolveKeychainAccessGroup(
+            matchingSuffix: AppEnvironment.defaultKeychainAccessGroupSuffix,
+            entitledGroups: nil,
+            infoDictionary: nil
+        )
+        #expect(nilInfoDictionary == nil)
+
+        let explicitGroupsOverride = EntitlementInspector.resolveKeychainAccessGroup(
+            matchingSuffix: AppEnvironment.defaultKeychainAccessGroupSuffix,
+            entitledGroups: ["EXPLICIT12.io.damao.realcoffee.shared"],
+            infoDictionary: ["RCAppIdentifierPrefix": "T7976FL2LP."]
+        )
+        #expect(explicitGroupsOverride == "EXPLICIT12.io.damao.realcoffee.shared")
+    }
+    #endif
+
+    #if os(macOS)
+    @Test
+    func autoFillInfoPlistsAndContainingAppEntitlementsAreValid() throws {
+        let appleDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let autoFillPlistPaths = [
+            "RealCoffeeAutoFill/Info.plist",
+            "RealCoffeeiOSAutoFill/Info.plist",
+        ]
+        for relativePath in autoFillPlistPaths {
+            let plistURL = appleDirectory.appendingPathComponent(relativePath)
+            let data = try Data(contentsOf: plistURL)
+            let plist = try #require(
+                PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            )
+            let nsExtension = try #require(plist["NSExtension"] as? [String: Any])
+            let attributes = try #require(nsExtension["NSExtensionAttributes"] as? [String: Any])
+            let capabilities = try #require(
+                attributes["ASCredentialProviderExtensionCapabilities"] as? [String: Any]
+            )
+            #expect(capabilities["ProvidesPasswords"] as? Bool == true)
+            #expect(capabilities["ShowsConfigurationUI"] == nil)
+            #expect(attributes["ASCredentialProviderExtensionShowsConfigurationUI"] as? Bool == false)
+        }
+
+        let iosPlistURL = appleDirectory.appendingPathComponent("RealCoffeeiOSAutoFill/Info.plist")
+        let iosPlistData = try Data(contentsOf: iosPlistURL)
+        let iosPlist = try #require(
+            PropertyListSerialization.propertyList(from: iosPlistData, format: nil) as? [String: Any]
+        )
+        #expect(iosPlist["RCAppIdentifierPrefix"] as? String == "$(AppIdentifierPrefix)")
+
+        let entitlementPaths = [
+            "RealCoffeeApp/RealCoffee.entitlements",
+            "RealCoffeeiOS/RealCoffeeiOS.entitlements",
+        ]
+        for relativePath in entitlementPaths {
+            let entitlementURL = appleDirectory.appendingPathComponent(relativePath)
+            let data = try Data(contentsOf: entitlementURL)
+            let entitlements = try #require(
+                PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            )
+            #expect(
+                entitlements["com.apple.developer.authentication-services.autofill-credential-provider"] as? Bool == true
+            )
+        }
+    }
     #endif
 }

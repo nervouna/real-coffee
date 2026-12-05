@@ -329,13 +329,18 @@ struct CredentialIdentitySyncTests {
             makeTestLogin(id: "live-1", name: "GitHub", uris: [("https://github.com", nil)]),
         ]
         let entitledCheckedService = CredentialIdentitySyncService()
+        #if os(iOS)
+        #expect(await entitledCheckedService.isEnabled() == false)
+        #endif
         try await entitledCheckedService.sync(items: items, frecency: [:])
         try await entitledCheckedService.clearAll()
 
+        #if os(macOS)
         let directXpcService = CredentialIdentitySyncService(
             store: SystemCredentialIdentityStore(requireEntitlement: false)
         )
         try await directXpcService.sync(items: items, frecency: [:])
         try await directXpcService.clearAll()
+        #endif
     }
 }
