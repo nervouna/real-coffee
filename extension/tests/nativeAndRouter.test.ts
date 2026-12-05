@@ -11,79 +11,34 @@ import { StandaloneVault } from "../src/vault/standaloneVault.ts";
 import { SettingsStore } from "../src/vault/storage.ts";
 import { WasmClient } from "../src/wasm/client.ts";
 import { MemoryStorageArea, MockAlarms, readBuiltWasmBytes } from "./testHelpers.ts";
+import { FakeHostError, FakeNativeHostFactory, unavailableNativeHost } from "./fakeNativeHost.ts";
 
 test("NativeClient sends expected protocol frames, maps errors, and detects unavailable host", async () => {
-  const requests: Array<{ app: string; payload: Record<string, unknown> }> = [];
-  const client = new NativeClient({
-    sendNativeMessage: async (app, msg) => {
-      const payload = msg as Record<string, unknown>;
-      requests.push({ app, payload });
-      if (payload.method === "ping") {
-        return {
-          id: payload.id,
-          ok: true,
-          result: {
-            status: "unlocked",
-            email: "alice@example.com",
-            baseUrl: "https://vault.example",
-            canUnlockWithBiometrics: true,
-            lastSyncAt: "2026-05-01T00:00:00Z",
-            version: "0.1.0",
-          },
-        };
-      }
-      if (payload.method === "listItemsForUri") {
-        return {
-          id: payload.id,
-          ok: true,
-          result: {
-            items: [
-              {
-                id: "item-1",
-                name: "GitHub",
-                cipherType: "login",
-                folderId: null,
-                favorite: true,
-                reprompt: null,
-                username: "octocat",
-                uris: [{ uri: "https://github.com", matchType: 0 }],
-                hasTotp: true,
-                score: 120000,
-                domainMatched: true,
-                matchedFields: ["domainContext"],
-              },
-            ],
-          },
-        };
-      }
-      if (payload.method === "unlockWithPassword") {
-        const params = payload.params as { masterPassword: string };
-        return {
-          id: payload.id,
-          ok: false,
-          error: {
-            code: "authFailed",
-            message: `Invalid password ${params.masterPassword}`,
-          },
-        };
-      }
-      return {
-        id: payload.id,
-        ok: false,
-        error: { code: "invalidRequest", message: "Unknown method" },
-      };
+  const hosts = new FakeNativeHostFactory({
+    items: [makeFullItem("item-1", "github.com")],
+    handlers: {
+      unlockWithPassword: (frame) => {
+        const params = frame.params as { masterPassword: string };
+        throw new FakeHostError("authFailed", `Invalid password ${params.masterPassword}`);
+      },
     },
   });
+  const client = new NativeClient({ connectNative: hosts.connect });
 
   const status = await client.ping();
-  assert.equal(status.status, "unlocked");
+  assert.equal(status.status, "locked");
   assert.equal(status.canUnlockWithBiometrics, true);
-  assert.equal(requests[0]?.app, "io.damao.realcoffee");
-  assert.equal(requests[0]?.payload.method, "ping");
+  assert.deepEqual(hosts.applications, ["io.damao.realcoffee"]);
+  assert.deepEqual(hosts.frames[0], { id: hosts.frames[0]?.id, method: "ping" });
+
+  const unlocked = await client.unlockWithBiometrics("Unlock to fill");
+  assert.equal(unlocked.status, "unlocked");
+  assert.deepEqual(hosts.frames[1]?.params, { reason: "Unlock to fill" });
 
   const items = await client.listItemsForUri("https://github.com");
   assert.equal(items.length, 1);
   assert.equal(items[0]?.id, "item-1");
+  assert.deepEqual(hosts.frames[2]?.params, { uri: "https://github.com" });
 
   const canaryPw = "CANARY_NATIVE_PW_555";
   await assert.rejects(
@@ -95,12 +50,9 @@ test("NativeClient sends expected protocol frames, maps errors, and detects unav
       return true;
     },
   );
+  assert.equal(hosts.hosts.length, 1);
 
-  const missingHostClient = new NativeClient({
-    sendNativeMessage: async () => {
-      throw new Error("Specified native messaging host not found.");
-    },
-  });
+  const missingHostClient = new NativeClient({ connectNative: unavailableNativeHost() });
   await assert.rejects(
     () => missingHostClient.ping(),
     (err: unknown) => {
@@ -110,11 +62,22 @@ test("NativeClient sends expected protocol frames, maps errors, and detects unav
     },
   );
 
-  const timeoutClient = new NativeClient({
-    timeoutMs: 20,
-    sendNativeMessage: async () =>
-      await new Promise(() => {}),
+  const throwingClient = new NativeClient({
+    connectNative: () => {
+      throw new Error("Specified native messaging host not found.");
+    },
   });
+  await assert.rejects(
+    () => throwingClient.ping(),
+    (err: unknown) => {
+      assert.ok(err instanceof VaultError);
+      assert.equal(err.code, "nativeUnavailable");
+      return true;
+    },
+  );
+
+  const silentHosts = new FakeNativeHostFactory({ handlers: { ping: () => new Promise(() => {}) } });
+  const timeoutClient = new NativeClient({ timeoutMs: 20, connectNative: silentHosts.connect });
   await assert.rejects(
     () => timeoutClient.ping(),
     (err: unknown) => {
@@ -138,59 +101,12 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     sessionStorage,
   });
 
-  let nativeReachable = true;
-  let nativeStatusValue: "unlocked" | "locked" | "signedOut" = "unlocked";
-  const nativeCalls: string[] = [];
-
-  const nativeClient = new NativeClient({
-    sendNativeMessage: async (_app, msg) => {
-      const payload = msg as { id: string; method: string; params?: Record<string, unknown> };
-      nativeCalls.push(payload.method);
-      if (!nativeReachable) {
-        throw new Error("Specified native messaging host not found.");
-      }
-      if (payload.method === "ping" || payload.method === "getStatus") {
-        return {
-          id: payload.id,
-          ok: true,
-          result: {
-            status: nativeStatusValue,
-            email: nativeStatusValue === "signedOut" ? null : "native@example.com",
-            baseUrl: nativeStatusValue === "signedOut" ? null : "https://native.example",
-            canUnlockWithBiometrics: nativeStatusValue !== "signedOut",
-            lastSyncAt: null,
-            version: "0.1.0",
-          },
-        };
-      }
-      if (payload.method === "generatePassword") {
-        return {
-          id: payload.id,
-          ok: true,
-          result: { password: "native-generated-password" },
-        };
-      }
-      if (payload.method === "listItemsForUri") {
-        if (nativeStatusValue === "locked") {
-          return {
-            id: payload.id,
-            ok: false,
-            error: { code: "locked", message: "Vault is locked." },
-          };
-        }
-        return {
-          id: payload.id,
-          ok: true,
-          result: { items: [] },
-        };
-      }
-      return {
-        id: payload.id,
-        ok: false,
-        error: { code: "invalidRequest", message: "unsupported in mock" },
-      };
-    },
-  });
+  const hosts = new FakeNativeHostFactory();
+  const nativeClient = new NativeClient({ connectNative: hosts.connect });
+  const stopHost = (available: boolean) => {
+    hosts.available = available;
+    hosts.current.port.exit();
+  };
 
   const copiedTexts: string[] = [];
   let clearCount = 0;
@@ -215,6 +131,9 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     runtimeIdentity: { id: EXT_ID, baseUrl: EXT_BASE },
   });
 
+  const nativeUnlockResp = await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
+  assert.equal(nativeUnlockResp.ok, true);
+
   const nativeStatusResp = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
   assert.equal(nativeStatusResp.ok, true);
   if (nativeStatusResp.ok) {
@@ -229,7 +148,7 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     assert.equal(nativePwResp.result.password, "native-generated-password");
   }
 
-  nativeStatusValue = "locked";
+  hosts.current.pushLocked();
   const lockedResp = await router.handleRuntimeMessage({
     type: "vault:listItemsForUri",
     uri: "https://github.com",
@@ -239,7 +158,7 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     assert.equal(lockedResp.error.code, "locked");
   }
 
-  nativeReachable = false;
+  stopHost(false);
   const fallbackStatusResp = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
   assert.equal(fallbackStatusResp.ok, true);
   if (fallbackStatusResp.ok) {
@@ -257,8 +176,7 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     assert.equal(wasmPwResp.result.password.length, 18);
   }
 
-  nativeReachable = true;
-  nativeStatusValue = "unlocked";
+  hosts.available = true;
   await router.handleRuntimeMessage({
     type: "vault:updateSettings",
     settings: { ...DEFAULT_SETTINGS, transportPreference: "wasm" },
@@ -274,7 +192,7 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     type: "vault:updateSettings",
     settings: { transportPreference: "native" },
   }, popupSender);
-  nativeReachable = false;
+  stopHost(false);
   const strictNativeErr = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
   assert.equal(strictNativeErr.ok, false);
   if (!strictNativeErr.ok) {
@@ -298,8 +216,8 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     type: "vault:updateSettings",
     settings: { transportPreference: "auto", lockTimeoutMinutes: 10 },
   }, popupSender);
-  nativeReachable = true;
-  nativeStatusValue = "signedOut";
+  hosts.available = true;
+  hosts.config.initialStatus = "signedOut";
   const autoSignedOutStatus = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
   assert.equal(autoSignedOutStatus.ok, true);
   if (autoSignedOutStatus.ok) {
@@ -307,7 +225,7 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     assert.equal(autoSignedOutStatus.result.status, "signedOut");
   }
 
-  nativeReachable = false;
+  stopHost(false);
   const bioErr = await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
   assert.equal(bioErr.ok, false);
   if (!bioErr.ok) {
@@ -324,95 +242,56 @@ test("VaultRouter routes to native when available and auto-falls back to standal
   assert.equal(touchResp.ok, true);
   assert.ok(alarms.created.some((a) => a.name === "rc.idle-lock" && a.delayInMinutes === 10));
 
-  assert.ok(nativeCalls.includes("ping"));
+  assert.ok(hosts.frames.some((frame) => frame.method === "ping"));
 });
 
 test("NativeClient and VaultRouter route passkey_list, passkey_create, and passkey_assert across Native and WASM", async () => {
-  const nativeRequests: Array<{ method: string; params?: Record<string, unknown> }> = [];
-  const nativeClient = new NativeClient({
-    sendNativeMessage: async (_app, msg) => {
-      const payload = msg as { id: string; method: string; params?: Record<string, unknown> };
-      nativeRequests.push({ method: payload.method, params: payload.params });
-      if (payload.method === "ping" || payload.method === "getStatus") {
-        return {
-          id: payload.id,
-          ok: true,
-          result: {
-            status: "unlocked",
-            email: "native@example.com",
-            baseUrl: "https://native.example",
-            canUnlockWithBiometrics: true,
-            lastSyncAt: null,
-            version: "0.1.0",
-          },
-        };
-      }
-      if (payload.method === "passkey_list") {
-        return {
-          id: payload.id,
-          ok: true,
-          result: {
-            passkeys: [
-              {
-                itemId: "native-item-1",
-                itemName: "GitHub",
-                username: "octocat",
-                credentialId: "Y3JlZC0x",
-                vaultCredentialId: "cred-uuid-1",
-                rpId: "github.com",
-                rpName: "GitHub",
-                userName: "octocat",
-                userDisplayName: "Octocat",
-                creationDate: "2026-05-01T00:00:00Z",
-                discoverable: true,
-                credentialIndex: 0,
-              },
-            ],
-          },
-        };
-      }
-      if (payload.method === "passkey_create") {
-        return {
-          id: payload.id,
-          ok: true,
-          result: {
-            itemId: "native-item-2",
-            itemName: "Example",
-            id: "bmV3LWNyZWQ",
-            rawId: "bmV3LWNyZWQ",
-            clientDataJson: "Y2xpZW50",
-            authenticatorData: "YXV0aA",
-            attestationObject: "YXR0",
-            publicKeySpki: "c3BraQ",
-            algorithm: -7,
-            transports: ["internal"],
-          },
-        };
-      }
-      if (payload.method === "passkey_assert") {
-        return {
-          id: payload.id,
-          ok: true,
-          result: {
+  const hosts = new FakeNativeHostFactory({
+    handlers: {
+      passkey_list: () => ({
+        passkeys: [
+          {
             itemId: "native-item-1",
             itemName: "GitHub",
-            id: "Y3JlZC0x",
-            rawId: "Y3JlZC0x",
-            clientDataJson: "Y2xpZW50LWFzc2VydA",
-            authenticatorData: "YXV0aC1hc3NlcnQ",
-            signature: "c2lnbmF0dXJl",
-            userHandle: "dXNlci0x",
-            counterUpdated: true,
+            username: "octocat",
+            credentialId: "Y3JlZC0x",
+            vaultCredentialId: "cred-uuid-1",
+            rpId: "github.com",
+            rpName: "GitHub",
+            userName: "octocat",
+            userDisplayName: "Octocat",
+            creationDate: "2026-05-01T00:00:00Z",
+            discoverable: true,
+            credentialIndex: 0,
           },
-        };
-      }
-      return {
-        id: payload.id,
-        ok: false,
-        error: { code: "invalidRequest", message: "Unsupported method" },
-      };
+        ],
+      }),
+      passkey_create: () => ({
+        itemId: "native-item-2",
+        itemName: "Example",
+        id: "bmV3LWNyZWQ",
+        rawId: "bmV3LWNyZWQ",
+        clientDataJson: "Y2xpZW50",
+        authenticatorData: "YXV0aA",
+        attestationObject: "YXR0",
+        publicKeySpki: "c3BraQ",
+        algorithm: -7,
+        transports: ["internal"],
+      }),
+      passkey_assert: () => ({
+        itemId: "native-item-1",
+        itemName: "GitHub",
+        id: "Y3JlZC0x",
+        rawId: "Y3JlZC0x",
+        clientDataJson: "Y2xpZW50LWFzc2VydA",
+        authenticatorData: "YXV0aC1hc3NlcnQ",
+        signature: "c2lnbmF0dXJl",
+        userHandle: "dXNlci0x",
+        counterUpdated: true,
+      }),
     },
   });
+  const nativeClient = new NativeClient({ connectNative: hosts.connect });
 
   const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
   const localStorage = new MemoryStorageArea();
@@ -427,6 +306,9 @@ test("NativeClient and VaultRouter route passkey_list, passkey_create, and passk
     alarms: new MockAlarms(),
     runtimeIdentity: { id: EXT_ID, baseUrl: EXT_BASE },
   });
+
+  const unlockRes = await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
+  assert.equal(unlockRes.ok, true);
 
   const listRes = await router.handleRuntimeMessage({
     type: "vault:listPasskeysForRp",
@@ -473,7 +355,7 @@ test("NativeClient and VaultRouter route passkey_list, passkey_create, and passk
   }
 
   assert.deepEqual(
-    nativeRequests.filter((r) => r.method.startsWith("passkey_")).map((r) => r.method),
+    hosts.frames.filter((r) => r.method.startsWith("passkey_")).map((r) => r.method),
     ["passkey_list", "passkey_create", "passkey_assert"],
   );
 });
@@ -552,6 +434,15 @@ function makeBackend() {
     calls.push(name);
   };
   const backend = {
+    withUserActivity() {
+      return this;
+    },
+    isConnected() {
+      return false;
+    },
+    onHostEvent() {
+      return () => {};
+    },
     async ping() {
       return { ...status, transport: "native" };
     },

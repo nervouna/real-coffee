@@ -143,6 +143,7 @@ final class MockBiometricAuthenticator: BiometricAuthenticator, @unchecked Senda
     private let lock = NSLock()
     var available: Bool
     var nextResult: Result<Void, BiometricAuthError>
+    var authenticateGate: (@Sendable () async -> Void)?
     private(set) var callCount = 0
     private(set) var authenticateCallCount = 0
     private(set) var lastReason: String?
@@ -163,12 +164,13 @@ final class MockBiometricAuthenticator: BiometricAuthenticator, @unchecked Senda
     }
 
     func authenticate(reason: String, allowDevicePasscodeFallback: Bool) async throws {
-        let result = lock.withLock {
+        let (result, gate) = lock.withLock {
             authenticateCallCount += 1
             lastReason = reason
             lastAllowDevicePasscodeFallback = allowDevicePasscodeFallback
-            return nextResult
+            return (nextResult, authenticateGate)
         }
+        await gate?()
         try result.get()
     }
 

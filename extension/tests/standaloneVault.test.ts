@@ -7,6 +7,7 @@ import { VaultError } from "../src/shared/types.ts";
 import { SettingsStore } from "../src/vault/storage.ts";
 import { WasmClient } from "../src/wasm/client.ts";
 import { MemoryStorageArea, MockAlarms, readBuiltWasmBytes } from "./testHelpers.ts";
+import { unavailableNativeHost } from "./fakeNativeHost.ts";
 
 test("StandaloneVault full lifecycle: prelogin, login, 2FA, sync, decrypt, match, TOTP, CRUD, lock, unlock, idle lock, sign-out", async () => {
   const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
@@ -412,11 +413,7 @@ test("StandaloneVault full lifecycle: prelogin, login, 2FA, sync, decrypt, match
   const afterUnlockItem = await restartedVault.getItem("cipher-gh");
   assert.equal(afterUnlockItem.login?.password, "ROTATED_PW_456");
 
-  const unavailableNative = new NativeClient({
-    sendNativeMessage: async () => {
-      throw new Error("Specified native messaging host not found.");
-    },
-  });
+  const unavailableNative = new NativeClient({ connectNative: unavailableNativeHost() });
   const router = new VaultRouter({
     nativeClient: unavailableNative,
     standaloneVault: restartedVault,

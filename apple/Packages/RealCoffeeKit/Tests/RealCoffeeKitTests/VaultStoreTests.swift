@@ -51,6 +51,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var signInGate: OneShotGate?
     var unlockGate: OneShotGate?
     var userKeyGate: OneShotGate?
+    var assertPasskeyGate: OneShotGate?
     var verifyGate: OneShotGate?
     var nextItemNumber = 100
     var nextFolderNumber = 100
@@ -481,7 +482,8 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
-        try withLock {
+        assertPasskeyGate?.pass()
+        return try withLock {
             try requireUnlocked()
             let allowIds = request.credentialId.map { [$0] } ?? []
             let candidates = try findMatchingPasskeys(

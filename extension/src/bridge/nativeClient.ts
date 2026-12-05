@@ -26,8 +26,20 @@ export const NATIVE_HOST_NAME = "io.damao.realcoffee";
 const DEFAULT_TIMEOUT_MS = 5000;
 const PING_TIMEOUT_MS = 1500;
 const INTERACTIVE_TIMEOUT_MS = 60000;
+const HOST_DISCONNECTED_MESSAGE = "Native messaging host disconnected";
 
-export type SendNativeMessageFn = (application: string, message: object) => Promise<unknown>;
+export interface NativePortLike {
+  postMessage(message: unknown): void;
+  disconnect(): void;
+  readonly onMessage: { addListener(listener: (message: unknown) => void): void };
+  readonly onDisconnect: { addListener(listener: () => void): void };
+}
+
+export type ConnectNativeFn = (application: string) => NativePortLike;
+
+export type NativeHostEvent = "locked" | "disconnected";
+
+export type NativeHostEventListener = (event: NativeHostEvent) => void;
 
 export interface NativeVaultStatusRaw {
   status: "signedOut" | "locked" | "unlocked";
@@ -53,7 +65,15 @@ export interface NativeClientOptions {
   timeoutMs?: number;
   pingTimeoutMs?: number;
   interactiveTimeoutMs?: number;
-  sendNativeMessage?: SendNativeMessageFn;
+  connectNative?: ConnectNativeFn;
+  lastError?: () => string | undefined;
+}
+
+interface PendingNativeRequest {
+  port: NativePortLike;
+  resolve: (response: unknown) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 const KNOWN_NATIVE_ERROR_CODES = new Set<VaultErrorCode>([
@@ -90,15 +110,153 @@ function isHostUnavailableError(message: string): boolean {
   );
 }
 
-function defaultSendNativeMessage(): SendNativeMessageFn | null {
+function defaultConnectNative(): ConnectNativeFn | null {
   if (
     typeof chrome !== "undefined" &&
     chrome.runtime &&
-    typeof chrome.runtime.sendNativeMessage === "function"
+    typeof chrome.runtime.connectNative === "function"
   ) {
-    return (application, message) => chrome.runtime.sendNativeMessage(application, message);
+    return (application) => chrome.runtime.connectNative(application);
   }
   return null;
+}
+
+function defaultLastError(): string | undefined {
+  if (typeof chrome === "undefined") {
+    return undefined;
+  }
+  return chrome.runtime?.lastError?.message;
+}
+
+function isStatusLockedPush(frame: { type?: unknown; status?: unknown }): boolean {
+  return frame.type === "status" && frame.status === "locked";
+}
+
+export class NativeConnection {
+  readonly timeoutMs: number;
+  readonly pingTimeoutMs: number;
+  readonly interactiveTimeoutMs: number;
+  private readonly hostName: string;
+  private readonly connectNative: ConnectNativeFn | null;
+  private readonly lastError: () => string | undefined;
+  private readonly pending = new Map<string, PendingNativeRequest>();
+  private readonly listeners = new Set<NativeHostEventListener>();
+  private port: NativePortLike | null = null;
+  private nextId = 1;
+
+  constructor(options: NativeClientOptions = {}) {
+    this.hostName = options.hostName ?? NATIVE_HOST_NAME;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.pingTimeoutMs = options.pingTimeoutMs ?? Math.min(this.timeoutMs, PING_TIMEOUT_MS);
+    this.interactiveTimeoutMs = options.interactiveTimeoutMs ?? INTERACTIVE_TIMEOUT_MS;
+    this.connectNative = options.connectNative ?? defaultConnectNative();
+    this.lastError = options.lastError ?? defaultLastError;
+  }
+
+  isConnected(): boolean {
+    return this.port !== null;
+  }
+
+  onHostEvent(listener: NativeHostEventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  request(payload: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
+    const port = this.ensurePort();
+    const id = `rc-${this.nextId++}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject(new Error(`Native messaging request timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, { port, resolve, reject, timer });
+      try {
+        port.postMessage({ id, ...payload });
+      } catch (error) {
+        this.closed(port, error instanceof Error ? error.message : HOST_DISCONNECTED_MESSAGE);
+      }
+    });
+  }
+
+  releaseIfIdle(): void {
+    const port = this.port;
+    if (!port) {
+      return;
+    }
+    for (const entry of this.pending.values()) {
+      if (entry.port === port) {
+        return;
+      }
+    }
+    this.port = null;
+    port.disconnect();
+  }
+
+  private ensurePort(): NativePortLike {
+    if (this.port) {
+      return this.port;
+    }
+    if (!this.connectNative) {
+      throw new VaultError("nativeUnavailable", "Chrome nativeMessaging API is unavailable");
+    }
+    const port = this.connectNative(this.hostName);
+    this.port = port;
+    port.onMessage.addListener((message) => {
+      this.received(port, message);
+    });
+    port.onDisconnect.addListener(() => {
+      this.closed(port, this.lastError() ?? HOST_DISCONNECTED_MESSAGE);
+    });
+    return port;
+  }
+
+  private received(port: NativePortLike, message: unknown): void {
+    if (port !== this.port || !message || typeof message !== "object") {
+      return;
+    }
+    const frame = message as { id?: unknown; type?: unknown; status?: unknown };
+    if (frame.id === undefined || frame.id === null) {
+      if (isStatusLockedPush(frame)) {
+        this.emit("locked");
+      }
+      return;
+    }
+    if (typeof frame.id !== "string") {
+      return;
+    }
+    const entry = this.pending.get(frame.id);
+    if (!entry || entry.port !== port) {
+      return;
+    }
+    this.pending.delete(frame.id);
+    clearTimeout(entry.timer);
+    entry.resolve(message);
+  }
+
+  private closed(port: NativePortLike, reason: string): void {
+    if (port !== this.port) {
+      return;
+    }
+    this.port = null;
+    for (const [id, entry] of this.pending) {
+      if (entry.port === port) {
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        entry.reject(new Error(reason));
+      }
+    }
+    this.emit("disconnected");
+  }
+
+  private emit(event: NativeHostEvent): void {
+    for (const listener of [...this.listeners]) {
+      listener(event);
+    }
+  }
 }
 
 function collectNewItemSecrets(item: NewVaultItem): string[] {
@@ -175,19 +333,30 @@ export function toVaultStatus(
 }
 
 export class NativeClient {
-  private readonly hostName: string;
+  private readonly connection: NativeConnection;
+  private readonly userActivity: boolean;
   private readonly timeoutMs: number;
   private readonly pingTimeoutMs: number;
   private readonly interactiveTimeoutMs: number;
-  private readonly customSender: SendNativeMessageFn | undefined;
-  private nextId = 1;
 
-  constructor(options: NativeClientOptions = {}) {
-    this.hostName = options.hostName ?? NATIVE_HOST_NAME;
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.pingTimeoutMs = options.pingTimeoutMs ?? Math.min(this.timeoutMs, PING_TIMEOUT_MS);
-    this.interactiveTimeoutMs = options.interactiveTimeoutMs ?? INTERACTIVE_TIMEOUT_MS;
-    this.customSender = options.sendNativeMessage;
+  constructor(options: NativeClientOptions | NativeConnection = {}, userActivity = false) {
+    this.connection = options instanceof NativeConnection ? options : new NativeConnection(options);
+    this.userActivity = userActivity;
+    this.timeoutMs = this.connection.timeoutMs;
+    this.pingTimeoutMs = this.connection.pingTimeoutMs;
+    this.interactiveTimeoutMs = this.connection.interactiveTimeoutMs;
+  }
+
+  withUserActivity(): NativeClient {
+    return new NativeClient(this.connection, true);
+  }
+
+  isConnected(): boolean {
+    return this.connection.isConnected();
+  }
+
+  onHostEvent(listener: NativeHostEventListener): () => void {
+    return this.connection.onHostEvent(listener);
   }
 
   private async call<TResult>(
@@ -196,33 +365,23 @@ export class NativeClient {
     timeoutMs: number,
     extraSecrets: readonly string[] = [],
   ): Promise<TResult> {
-    const sender = this.customSender ?? defaultSendNativeMessage();
-    if (!sender) {
-      throw new VaultError("nativeUnavailable", "Chrome nativeMessaging API is unavailable");
+    const payload: Record<string, unknown> = params === undefined ? { method } : { method, params };
+    if (this.userActivity) {
+      payload.userActivity = true;
     }
 
-    const id = `rc-${this.nextId++}`;
-    const payload = params === undefined ? { id, method } : { id, method, params };
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let rawResponse: unknown;
     try {
-      const timeoutPromise = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`Native messaging request timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-      });
-      rawResponse = await Promise.race([sender(this.hostName, payload), timeoutPromise]);
+      rawResponse = await this.connection.request(payload, timeoutMs);
     } catch (error) {
+      if (error instanceof VaultError) {
+        throw error;
+      }
       const message = safeErrorMessage(error, extraSecrets);
       if (isHostUnavailableError(message)) {
         throw new VaultError("nativeUnavailable", message, extraSecrets);
       }
       throw new VaultError("nativeUnavailable", `Native host error: ${message}`, extraSecrets);
-    } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
     }
 
     if (!rawResponse || typeof rawResponse !== "object") {
@@ -243,7 +402,7 @@ export class NativeClient {
     return envelope.result as TResult;
   }
 
-  async isAvailable(): Promise<boolean> {
+  async isAvailable(options: { keepConnection?: boolean } = {}): Promise<boolean> {
     try {
       await this.ping();
       return true;
@@ -252,6 +411,10 @@ export class NativeClient {
         return false;
       }
       return true;
+    } finally {
+      if (options.keepConnection === false) {
+        this.connection.releaseIfIdle();
+      }
     }
   }
 

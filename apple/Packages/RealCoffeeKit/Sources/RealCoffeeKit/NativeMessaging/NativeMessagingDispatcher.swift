@@ -57,7 +57,6 @@ public final class NativeMessagingDispatcher {
     public static let userVerificationReason = "Verify it is you before Real Coffee signs with a passkey"
 
     private let store: VaultStore
-    private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
     public init(store: VaultStore) {
@@ -70,13 +69,21 @@ public final class NativeMessagingDispatcher {
             let request = try decoder.decode(NativeMessagingRequest.self, from: requestData)
             response = await dispatch(request)
         } catch {
-            let extractedId = Self.extractRequestId(from: requestData)
-            response = .failure(
-                id: extractedId,
-                code: .invalidRequest,
-                message: "Invalid native messaging request payload."
-            )
+            response = Self.invalidPayloadResponse(for: requestData)
         }
+        return Self.encode(response)
+    }
+
+    public nonisolated static func invalidPayloadResponse(for requestData: Data) -> NativeMessagingResponse {
+        .failure(
+            id: requestId(in: requestData),
+            code: .invalidRequest,
+            message: "Invalid native messaging request payload."
+        )
+    }
+
+    public nonisolated static func encode(_ response: NativeMessagingResponse) -> Data {
+        let encoder = JSONEncoder()
         if let encoded = try? encoder.encode(response) {
             return encoded
         }
@@ -223,6 +230,7 @@ public final class NativeMessagingDispatcher {
                 let cipherType = try parseCipherType(params.cipherType ?? "login")
                 let newItem = try buildNewItem(params: params, trimmedName: trimmedName, cipherType: cipherType)
                 let created = try await store.createItem(newItem)
+                try requireLiveRequest()
                 return try NativeMessagingResponse.success(id: request.id, result: makeItemDetail(created))
 
             case "updateItem":
@@ -236,6 +244,7 @@ public final class NativeMessagingDispatcher {
                 let existing = try findItem(id: itemId, includeDeleted: false)
                 let updatedInput = try buildUpdatedItem(existing: existing, params: params)
                 let updated = try await store.updateItem(updatedInput)
+                try requireLiveRequest()
                 return try NativeMessagingResponse.success(id: request.id, result: makeItemDetail(updated))
 
             case "generatePassword":
@@ -310,7 +319,14 @@ public final class NativeMessagingDispatcher {
         )
     }
 
+    private func requireLiveRequest() throws {
+        if Task.isCancelled {
+            throw DispatchError.locked
+        }
+    }
+
     private func requireUnlocked() throws {
+        try requireLiveRequest()
         switch store.status {
         case .signedOut:
             throw DispatchError.notSignedIn
@@ -393,6 +409,7 @@ public final class NativeMessagingDispatcher {
             itemName: params.itemName,
             excludeCredentialIds: excludeIds
         )
+        try requireUnlocked()
         let outcome = try await store.createPasskey(ffiRequest)
         let algorithmCode: Int64 = switch outcome.response.algorithm {
         case .es256: -7
@@ -447,7 +464,9 @@ public final class NativeMessagingDispatcher {
             clientData: clientData,
             userVerified: userVerified
         )
+        try requireUnlocked()
         let outcome = try await store.assertPasskey(ffiRequest)
+        try requireLiveRequest()
         store.recordUsage(for: outcome.item.id)
         return NativePasskeyAssertResult(
             itemId: outcome.item.id,
@@ -1000,7 +1019,7 @@ public final class NativeMessagingDispatcher {
         return (pair.0, redactedMessage)
     }
 
-    private static func extractRequestId(from data: Data) -> NativeMessagingRequestId? {
+    public nonisolated static func requestId(in data: Data) -> NativeMessagingRequestId? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawId = obj["id"]
         else {

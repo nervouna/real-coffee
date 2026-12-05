@@ -116,15 +116,22 @@ public struct NativeMessagingRequest: Codable, Sendable, Equatable {
     public let id: NativeMessagingRequestId?
     public let method: String
     public let params: JSONValue?
+    public let userActivity: Bool?
 
     public init(
         id: NativeMessagingRequestId? = nil,
         method: String,
-        params: JSONValue? = nil
+        params: JSONValue? = nil,
+        userActivity: Bool? = nil
     ) {
         self.id = id
         self.method = method
         self.params = params
+        self.userActivity = userActivity
+    }
+
+    public var isUserActivity: Bool {
+        userActivity == true
     }
 }
 
