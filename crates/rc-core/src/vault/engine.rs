@@ -1,6 +1,6 @@
 use crate::api::{
-    AuthSession, DeviceType, LoginOutcome, LoginRequest, TwoFactorAuth, TwoFactorChallenge,
-    VaultwardenClient,
+    AuthSession, DeviceType, LoginOutcome, LoginRequest, ServerUrl, TwoFactorAuth,
+    TwoFactorChallenge, VaultwardenClient,
 };
 use crate::crypto::{
     EncString, KdfConfig, MasterKey, UserKey, derive_master_key, derive_master_password_hash,
@@ -8,7 +8,8 @@ use crate::crypto::{
 };
 use crate::error::CoreError;
 use crate::model::{
-    CipherRequest, FolderRequest, NewVaultItem, Profile, VaultFolder, VaultItem, VaultProfile,
+    CipherRequest, FolderRequest, NewVaultItem, Profile, SyncResponse, VaultFolder, VaultItem,
+    VaultProfile,
 };
 use crate::passkey::{
     VaultAssertPasskeyOutcome, VaultAssertPasskeySpec, VaultCreatePasskeyOutcome,
@@ -27,6 +28,7 @@ use crate::vault::now_utc_iso8601;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -142,6 +144,7 @@ pub struct VaultEngine {
     storage: VaultStorage,
     client: VaultwardenClient,
     state: RwLock<InnerState>,
+    write_generation: AtomicU64,
 }
 
 impl std::fmt::Debug for VaultEngine {
@@ -168,6 +171,7 @@ impl VaultEngine {
                 epoch: 0,
                 session: initial_session,
             }),
+            write_generation: AtomicU64::new(0),
         })
     }
 
@@ -258,6 +262,7 @@ impl VaultEngine {
                 &session,
                 None,
                 &effective_master_key,
+                None,
             )?;
             return Ok(SignInOutcome::Unlocked);
         }
@@ -277,8 +282,8 @@ impl VaultEngine {
             &merged_session,
             user_id,
             &effective_master_key,
+            Some(&sync_response),
         )?;
-        self.storage.apply_sync(&sync_response, now_epoch_ms())?;
         Ok(SignInOutcome::Unlocked)
     }
 
@@ -299,7 +304,7 @@ impl VaultEngine {
             ));
         }
         let master_key = derive_master_key(master_password, &normalized_email, kdf)?;
-        self.finish_sign_in_with_master_key(normalized_email, kdf, session, None, &master_key)
+        self.finish_sign_in_with_master_key(normalized_email, kdf, session, None, &master_key, None)
     }
 
     fn finish_sign_in_with_master_key(
@@ -309,6 +314,7 @@ impl VaultEngine {
         session: &AuthSession,
         user_id: Option<String>,
         master_key: &MasterKey,
+        initial_sync: Option<&SyncResponse>,
     ) -> Result<(), CoreError> {
         let encrypted_user_key = session
             .encrypted_user_key
@@ -326,18 +332,31 @@ impl VaultEngine {
         let resolved_user_id =
             user_id.or_else(|| extract_jwt_subject(session.access_token.expose_secret()));
         let verifier = build_user_key_verifier(&user_key)?;
-        let account = AccountRecord {
+        let mut account = AccountRecord {
             user_id: resolved_user_id,
             email,
             kdf,
             encrypted_user_key,
             encrypted_private_key: session.private_key.clone(),
             user_key_verifier: Some(verifier),
+            server_url: Some(server_identity(self.client.base_url())),
         };
+        if let Some(profile) = initial_sync.and_then(|sync| sync.profile.as_ref()) {
+            sync_account_with_profile(&mut account, profile)?;
+        }
         let auth = AuthTokens::from_session(session);
 
         let mut guard = self.write_state()?;
-        self.storage.save_account(&account)?;
+        let reset_cache = self
+            .storage
+            .load_account()?
+            .is_none_or(|cached| !same_account(&cached, &account));
+        self.storage.commit_sign_in(
+            &account,
+            initial_sync.map(|sync| (sync, now_epoch_ms())),
+            reset_cache,
+        )?;
+        self.record_local_write();
         guard.epoch = guard.epoch.wrapping_add(1);
         guard.session = SessionState::Unlocked {
             account,
@@ -474,6 +493,7 @@ impl VaultEngine {
 
     pub async fn sync(&self) -> Result<SyncSummary, CoreError> {
         let (epoch, access_token, refresh_token) = self.signed_in_tokens()?;
+        let generation = self.write_generation.load(Ordering::SeqCst);
         let sync_response = match self.client.sync(&access_token).await {
             Ok(resp) => resp,
             Err(CoreError::Auth(_)) if refresh_token.is_some() => {
@@ -487,6 +507,11 @@ impl VaultEngine {
         let mut guard = self.write_state()?;
         if guard.epoch != epoch || matches!(guard.session, SessionState::SignedOut) {
             return Err(CoreError::SignedOut);
+        }
+        if self.write_generation.load(Ordering::SeqCst) != generation {
+            return Err(CoreError::Conflict(
+                "a local change completed while syncing; sync again".to_owned(),
+            ));
         }
         self.storage.apply_sync(&sync_response, synced_at_ms)?;
         if let Some(profile) = &sync_response.profile {
@@ -611,6 +636,7 @@ impl VaultEngine {
             return Err(CoreError::SignedOut);
         }
         self.storage.upsert_cipher(&created)?;
+        self.record_local_write();
         let user_key = unlocked_key(&guard)?;
         decrypt_cipher(&created, user_key)
     }
@@ -659,6 +685,7 @@ impl VaultEngine {
             return Err(CoreError::SignedOut);
         }
         self.storage.upsert_cipher(&updated)?;
+        self.record_local_write();
         let user_key = unlocked_key(&guard)?;
         decrypt_cipher(&updated, user_key)
     }
@@ -689,6 +716,7 @@ impl VaultEngine {
         }
         self.storage
             .mark_cipher_deleted(item_id, &now_utc_iso8601())?;
+        self.record_local_write();
         Ok(())
     }
 
@@ -726,6 +754,7 @@ impl VaultEngine {
                 .get_cipher(item_id)?
                 .ok_or_else(|| CoreError::NotFound(format!("cipher {item_id} not found")))?
         };
+        self.record_local_write();
 
         let user_key = unlocked_key(&guard)?;
         decrypt_cipher(&cipher, user_key)
@@ -756,6 +785,7 @@ impl VaultEngine {
             return Err(CoreError::SignedOut);
         }
         self.storage.delete_cipher(item_id)?;
+        self.record_local_write();
         Ok(())
     }
 
@@ -782,6 +812,7 @@ impl VaultEngine {
             return Err(CoreError::SignedOut);
         }
         self.storage.upsert_folder(&created)?;
+        self.record_local_write();
         let user_key = unlocked_key(&guard)?;
         decrypt_folder(&created, user_key)
     }
@@ -870,6 +901,10 @@ impl VaultEngine {
         })
     }
 
+    fn record_local_write(&self) {
+        self.write_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn signed_in_tokens(&self) -> Result<(u64, SecretString, Option<SecretString>), CoreError> {
         let guard = self.read_state()?;
         let auth = match &guard.session {
@@ -941,6 +976,20 @@ fn unlocked_user_id(guard: &InnerState) -> Option<String> {
     match &guard.session {
         SessionState::Unlocked { account, .. } => account.user_id.clone(),
         SessionState::SignedOut | SessionState::Locked { .. } => None,
+    }
+}
+
+fn server_identity(url: &ServerUrl) -> String {
+    url.as_str().trim_end_matches('/').to_owned()
+}
+
+fn same_account(cached: &AccountRecord, candidate: &AccountRecord) -> bool {
+    match (&cached.server_url, &candidate.server_url) {
+        (Some(cached_server), Some(candidate_server)) => {
+            cached_server == candidate_server
+                && normalize_email(&cached.email) == normalize_email(&candidate.email)
+        }
+        _ => false,
     }
 }
 

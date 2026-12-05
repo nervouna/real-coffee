@@ -135,7 +135,8 @@ fn normalize_key_name(name: &str) -> String {
         .collect()
 }
 
-fn is_credential_key_name(name: &str) -> bool {
+#[must_use]
+pub fn is_credential_key_name(name: &str) -> bool {
     let norm = normalize_key_name(name);
     if norm.is_empty() {
         return false;

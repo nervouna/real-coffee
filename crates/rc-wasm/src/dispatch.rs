@@ -42,6 +42,47 @@ use std::collections::BTreeMap;
 use std::fmt;
 use zeroize::Zeroizing;
 
+#[derive(Clone)]
+pub(crate) struct SecretJson(Zeroizing<String>);
+
+impl SecretJson {
+    pub(crate) fn from_bytes_base64(bytes: &[u8]) -> Self {
+        let mut encoded = Zeroizing::new(String::with_capacity(bytes.len().div_ceil(3) * 4));
+        STANDARD.encode_string(bytes, &mut encoded);
+        Self(encoded)
+    }
+
+    fn from_secret(secret: &SecretString) -> Self {
+        Self(Zeroizing::new(secret.expose_secret().to_owned()))
+    }
+}
+
+impl std::ops::Deref for SecretJson {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for SecretJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Serialize for SecretJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|value| Self(Zeroizing::new(value)))
+    }
+}
+
 #[derive(Serialize)]
 struct SuccessEnvelope<T: Serialize> {
     ok: bool,
@@ -71,7 +112,7 @@ struct RpcRequest {
 #[serde(rename_all = "camelCase")]
 struct DeriveLoginProofParams {
     email: String,
-    master_password: String,
+    master_password: SecretJson,
     kdf: WasmKdfInput,
 }
 
@@ -88,14 +129,14 @@ impl fmt::Debug for DeriveLoginProofParams {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DeriveLoginProofResult {
-    master_password_hash: String,
-    stretched_key: String,
+    master_password_hash: SecretJson,
+    stretched_key: SecretJson,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VaultState {
-    user_key: String,
+    user_key: SecretJson,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verifier: Option<String>,
 }
@@ -113,28 +154,28 @@ impl fmt::Debug for VaultState {
 #[serde(untagged)]
 enum VaultStateInput {
     Object(VaultState),
-    Json(String),
+    Json(SecretJson),
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UnlockWithKeysParams {
     #[serde(default)]
-    stretched_key: Option<String>,
+    stretched_key: Option<SecretJson>,
     #[serde(default)]
     protected_key: Option<String>,
     #[serde(default)]
-    user_key: Option<String>,
+    user_key: Option<SecretJson>,
     #[serde(default)]
     verifier: Option<String>,
     #[serde(default)]
-    wrapping_key: Option<String>,
+    wrapping_key: Option<SecretJson>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UnlockWithKeysResult {
-    user_key: String,
+    user_key: SecretJson,
     verifier: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     wrapped_user_key: Option<String>,
@@ -152,7 +193,7 @@ enum SyncPayloadInput {
 #[serde(rename_all = "camelCase")]
 struct DecryptSyncPayloadParams {
     #[serde(default)]
-    user_key: Option<String>,
+    user_key: Option<SecretJson>,
     #[serde(default)]
     state: Option<VaultStateInput>,
     #[serde(alias = "payload", alias = "syncPayload")]
@@ -171,7 +212,7 @@ struct DecryptSyncPayloadResult {
 #[serde(rename_all = "camelCase")]
 struct EncryptNewItemParams {
     #[serde(default)]
-    user_key: Option<String>,
+    user_key: Option<SecretJson>,
     #[serde(default)]
     state: Option<VaultStateInput>,
     item: WasmNewVaultItem,
@@ -181,7 +222,7 @@ struct EncryptNewItemParams {
 #[serde(rename_all = "camelCase")]
 struct EncryptUpdateItemParams {
     #[serde(default)]
-    user_key: Option<String>,
+    user_key: Option<SecretJson>,
     #[serde(default)]
     state: Option<VaultStateInput>,
     #[serde(alias = "existing")]
@@ -243,20 +284,20 @@ struct SearchItemsResult {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GenerateTotpParams {
-    raw_secret: String,
+    raw_secret: SecretJson,
     timestamp_secs: u64,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GeneratePasswordResult {
-    password: String,
+    password: SecretJson,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GeneratePassphraseResult {
-    passphrase: String,
+    passphrase: SecretJson,
 }
 
 #[derive(Deserialize)]
@@ -368,7 +409,7 @@ struct CreatePasskeyParams {
     #[serde(default)]
     existing_cipher: Option<Box<Cipher>>,
     #[serde(default)]
-    user_key: Option<String>,
+    user_key: Option<SecretJson>,
     #[serde(default)]
     state: Option<VaultStateInput>,
 }
@@ -435,7 +476,7 @@ struct AssertPasskeyParams {
     #[serde(default)]
     existing_cipher: Option<Box<Cipher>>,
     #[serde(default)]
-    user_key: Option<String>,
+    user_key: Option<SecretJson>,
     #[serde(default)]
     state: Option<VaultStateInput>,
     #[serde(default)]
@@ -576,7 +617,7 @@ fn handle_derive_login_proof(params: Value) -> Result<DeriveLoginProofResult, Co
     if email.is_empty() {
         return Err(CoreError::InvalidInput("email cannot be empty".to_owned()));
     }
-    let password = SecretString::from(req.master_password);
+    let password = SecretString::new(&*req.master_password);
     if password.is_empty() {
         return Err(CoreError::InvalidInput(
             "masterPassword cannot be empty".to_owned(),
@@ -587,8 +628,8 @@ fn handle_derive_login_proof(params: Value) -> Result<DeriveLoginProofResult, Co
     let password_hash = derive_master_password_hash(&master_key, &password);
     let stretched = stretch_master_key(&master_key)?;
     Ok(DeriveLoginProofResult {
-        master_password_hash: password_hash.expose_secret().to_owned(),
-        stretched_key: STANDARD.encode(stretched.as_bytes()),
+        master_password_hash: SecretJson::from_secret(&password_hash),
+        stretched_key: SecretJson::from_bytes_base64(stretched.as_bytes()),
     })
 }
 
@@ -632,7 +673,7 @@ fn handle_unlock_with_keys(params: Value) -> Result<UnlockWithKeysResult, CoreEr
         })
         .transpose()?;
 
-    let user_key_b64 = STANDARD.encode(user_key.as_bytes());
+    let user_key_b64 = SecretJson::from_bytes_base64(user_key.as_bytes());
     let state = VaultState {
         user_key: user_key_b64.clone(),
         verifier: Some(verifier.clone()),
@@ -747,7 +788,7 @@ fn handle_search_items(params: Value) -> Result<SearchItemsResult, CoreError> {
 
 fn handle_generate_totp(params: Value) -> Result<WasmTotpCode, CoreError> {
     let req: GenerateTotpParams = parse_params(params, "generateTotp")?;
-    let secret = SecretString::from(req.raw_secret);
+    let secret = SecretString::new(&*req.raw_secret);
     let code = generate_totp(&secret, req.timestamp_secs)?;
     Ok(WasmTotpCode::from(code))
 }
@@ -756,7 +797,7 @@ fn handle_generate_password(params: Value) -> Result<GeneratePasswordResult, Cor
     let req: WasmPasswordOptions = parse_params(params, "generatePassword")?;
     let secret = generate_password(&PasswordOptions::from(req))?;
     Ok(GeneratePasswordResult {
-        password: secret.expose_secret().to_owned(),
+        password: SecretJson::from_secret(&secret),
     })
 }
 
@@ -764,7 +805,7 @@ fn handle_generate_passphrase(params: Value) -> Result<GeneratePassphraseResult,
     let req: WasmPassphraseOptions = parse_params(params, "generatePassphrase")?;
     let secret = generate_passphrase(&PassphraseOptions::from(req))?;
     Ok(GeneratePassphraseResult {
-        passphrase: secret.expose_secret().to_owned(),
+        passphrase: SecretJson::from_secret(&secret),
     })
 }
 

@@ -616,35 +616,66 @@ fn encrypt_fido2_credentials(
         }
         None => Vec::new(),
     };
-    let mut out = Vec::with_capacity(creds.len());
+    let mut claimed = vec![false; decoded_existing.len()];
+    let mut slots: Vec<Option<Fido2Credential>> = vec![None; creds.len()];
+    for (slot, cred) in slots.iter_mut().zip(creds) {
+        let exact = decoded_existing
+            .iter()
+            .enumerate()
+            .find(|(prev_idx, (prev, _))| !claimed[*prev_idx] && prev == cred);
+        if let Some((prev_idx, (_, prev_wire))) = exact {
+            claimed[prev_idx] = true;
+            *slot = Some((*prev_wire).clone());
+        }
+    }
+    let mut extras: Vec<Option<BTreeMap<String, serde_json::Value>>> = vec![None; creds.len()];
     for (idx, cred) in creds.iter().enumerate() {
-        let matched = cred
-            .credential_id
-            .as_ref()
-            .and_then(|id| {
-                decoded_existing
-                    .iter()
-                    .find(|(prev, _)| prev.credential_id.as_ref() == Some(id))
-            })
-            .or_else(|| {
-                decoded_existing
-                    .get(idx)
-                    .filter(|(prev, _)| prev.credential_id == cred.credential_id)
-            });
-        match matched {
-            Some((prev_decrypted, prev_wire)) if prev_decrypted == cred => {
-                out.push((*prev_wire).clone());
-            }
-            Some((_, prev_wire)) => {
-                out.push(encrypt_fido2_credential(
-                    cred,
-                    prev_wire.extra.clone(),
-                    key,
-                )?);
-            }
-            None => {
-                out.push(encrypt_fido2_credential(cred, BTreeMap::new(), key)?);
-            }
+        if slots[idx].is_some() {
+            continue;
+        }
+        let by_id = cred.credential_id.as_ref().and_then(|id| {
+            decoded_existing
+                .iter()
+                .enumerate()
+                .find(|(prev_idx, (prev, _))| {
+                    !claimed[*prev_idx] && prev.credential_id.as_ref() == Some(id)
+                })
+        });
+        if let Some((prev_idx, (_, prev_wire))) = by_id {
+            claimed[prev_idx] = true;
+            extras[idx] = Some(prev_wire.extra.clone());
+        }
+    }
+    let unmatched_new: Vec<usize> = (0..creds.len())
+        .filter(|&idx| {
+            slots[idx].is_none() && extras[idx].is_none() && creds[idx].credential_id.is_none()
+        })
+        .collect();
+    let unmatched_prev: Vec<usize> = (0..decoded_existing.len())
+        .filter(|&idx| !claimed[idx] && decoded_existing[idx].0.credential_id.is_none())
+        .collect();
+    if !unmatched_new.is_empty() && !unmatched_prev.is_empty() {
+        if unmatched_new.len() != unmatched_prev.len() {
+            return Err(CoreError::InvalidInput(
+                "ambiguous passkey edit: credentials without an ID were added or removed while others changed"
+                    .to_owned(),
+            ));
+        }
+        for (&new_idx, &prev_idx) in unmatched_new.iter().zip(&unmatched_prev) {
+            claimed[prev_idx] = true;
+            extras[new_idx] = Some(decoded_existing[prev_idx].1.extra.clone());
+        }
+    }
+    let mut out = Vec::with_capacity(creds.len());
+    for ((slot, extra), cred) in slots.into_iter().zip(extras).zip(creds) {
+        if let Some(reused) = slot {
+            out.push(reused);
+        } else {
+            out.push(encrypt_fido2_credential(
+                cred,
+                extra.unwrap_or_default(),
+                key,
+            )?);
         }
     }
     Ok(Some(out))
@@ -833,5 +864,226 @@ mod tests {
             json!("2026-02-02T02:40:00Z")
         );
         assert_eq!(req_json["passwordHistory"].as_array().unwrap().len(), 1);
+    }
+
+    fn passkey_json(
+        user_key: &UserKey,
+        id: Option<&str>,
+        rp: &str,
+        counter: &str,
+        tag: &str,
+    ) -> serde_json::Value {
+        let sk = user_key.as_symmetric_key();
+        let encrypt = |text: &str| EncString::encrypt(text.as_bytes(), sk).unwrap().to_string();
+        let mut value = json!({
+            "keyType": encrypt("public-key"),
+            "keyAlgorithm": encrypt("ECDSA"),
+            "keyCurve": encrypt("P-256"),
+            "keyValue": encrypt(&format!("key-{tag}")),
+            "rpId": encrypt(rp),
+            "userHandle": encrypt(&format!("handle-{tag}")),
+            "userName": encrypt("alice"),
+            "counter": encrypt(counter),
+            "discoverable": encrypt("true"),
+            "creationDate": "2026-01-25T00:00:00Z",
+            "futurePasskeyMeta": { "tag": tag }
+        });
+        if let Some(id) = id {
+            value["credentialId"] = json!(encrypt(id));
+        }
+        value
+    }
+
+    fn cipher_with_passkeys(user_key: &UserKey, passkeys: &[serde_json::Value]) -> Cipher {
+        let sk = user_key.as_symmetric_key();
+        serde_json::from_value(json!({
+            "object": "cipher",
+            "id": "c-pk",
+            "type": 1,
+            "name": EncString::encrypt(b"Site", sk).unwrap().to_string(),
+            "favorite": false,
+            "revisionDate": "2026-01-01T00:00:00Z",
+            "login": {
+                "username": EncString::encrypt(b"alice", sk).unwrap().to_string(),
+                "fido2Credentials": passkeys
+            }
+        }))
+        .unwrap()
+    }
+
+    fn update_passkeys(
+        cipher: &Cipher,
+        user_key: &UserKey,
+        edit: impl FnOnce(&mut Vec<VaultFido2Credential>),
+    ) -> Vec<serde_json::Value> {
+        let mut item = decrypt_cipher(cipher, user_key).unwrap();
+        edit(&mut item.login.as_mut().unwrap().fido2_credentials);
+        let req = encrypt_update_item_at(cipher, &item, user_key, "2026-02-02T02:40:00Z").unwrap();
+        let body = serde_json::to_value(&req).unwrap();
+        body["login"]["fido2Credentials"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn original_passkeys(cipher: &Cipher) -> Vec<serde_json::Value> {
+        serde_json::to_value(cipher).unwrap()["login"]["fido2Credentials"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn removing_one_passkey_keeps_the_others_byte_identical() {
+        let user_key = UserKey::generate().unwrap();
+        let cipher = cipher_with_passkeys(
+            &user_key,
+            &[
+                passkey_json(&user_key, Some("id-a"), "a.example.com", "1", "a"),
+                passkey_json(&user_key, Some("id-b"), "b.example.com", "2", "b"),
+                passkey_json(&user_key, Some("id-c"), "c.example.com", "3", "c"),
+            ],
+        );
+        let before = original_passkeys(&cipher);
+        let after = update_passkeys(&cipher, &user_key, |creds| {
+            creds.remove(1);
+        });
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1], before[2]);
+    }
+
+    #[test]
+    fn adding_one_passkey_keeps_existing_ones_byte_identical() {
+        let user_key = UserKey::generate().unwrap();
+        let cipher = cipher_with_passkeys(
+            &user_key,
+            &[
+                passkey_json(&user_key, Some("id-a"), "a.example.com", "1", "a"),
+                passkey_json(&user_key, Some("id-b"), "b.example.com", "2", "b"),
+            ],
+        );
+        let before = original_passkeys(&cipher);
+        let after = update_passkeys(&cipher, &user_key, |creds| {
+            creds.push(VaultFido2Credential {
+                credential_id: Some("id-new".to_owned()),
+                rp_id: Some("new.example.com".to_owned()),
+                ..VaultFido2Credential::default()
+            });
+        });
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1], before[1]);
+        assert!(after[2].get("futurePasskeyMeta").is_none());
+    }
+
+    #[test]
+    fn counter_update_keeps_neighbours_identical_and_own_unknown_fields() {
+        let user_key = UserKey::generate().unwrap();
+        let cipher = cipher_with_passkeys(
+            &user_key,
+            &[
+                passkey_json(&user_key, Some("id-a"), "a.example.com", "1", "a"),
+                passkey_json(&user_key, Some("id-b"), "b.example.com", "2", "b"),
+                passkey_json(&user_key, Some("id-c"), "c.example.com", "3", "c"),
+            ],
+        );
+        let before = original_passkeys(&cipher);
+        let after = update_passkeys(&cipher, &user_key, |creds| {
+            creds[1].counter = Some("9".to_owned());
+        });
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[2], before[2]);
+        assert_ne!(after[1]["counter"], before[1]["counter"]);
+        assert_eq!(after[1]["futurePasskeyMeta"], json!({ "tag": "b" }));
+    }
+
+    #[test]
+    fn removing_a_passkey_without_credential_id_never_borrows_another_passkeys_unknown_fields() {
+        let user_key = UserKey::generate().unwrap();
+        let cipher = cipher_with_passkeys(
+            &user_key,
+            &[
+                passkey_json(&user_key, None, "a.example.com", "1", "a"),
+                passkey_json(&user_key, None, "b.example.com", "2", "b"),
+            ],
+        );
+        let before = original_passkeys(&cipher);
+        let after = update_passkeys(&cipher, &user_key, |creds| {
+            creds.remove(0);
+        });
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0], before[1]);
+    }
+
+    #[test]
+    fn reordering_passkeys_keeps_each_one_byte_identical() {
+        let user_key = UserKey::generate().unwrap();
+        let cipher = cipher_with_passkeys(
+            &user_key,
+            &[
+                passkey_json(&user_key, Some("id-a"), "a.example.com", "1", "a"),
+                passkey_json(&user_key, Some("id-b"), "b.example.com", "2", "b"),
+            ],
+        );
+        let before = original_passkeys(&cipher);
+        let after = update_passkeys(&cipher, &user_key, |creds| creds.reverse());
+        assert_eq!(after[0], before[1]);
+        assert_eq!(after[1], before[0]);
+    }
+
+    #[test]
+    fn editing_the_only_passkey_without_credential_id_keeps_its_unknown_fields() {
+        let user_key = UserKey::generate().unwrap();
+        let cipher = cipher_with_passkeys(
+            &user_key,
+            &[passkey_json(&user_key, None, "a.example.com", "1", "a")],
+        );
+        let before = original_passkeys(&cipher);
+        let after = update_passkeys(&cipher, &user_key, |creds| {
+            creds[0].counter = Some("9".to_owned());
+        });
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0]["futurePasskeyMeta"],
+            before[0]["futurePasskeyMeta"]
+        );
+        assert_ne!(after[0]["counter"], before[0]["counter"]);
+    }
+
+    #[test]
+    fn editing_two_passkeys_without_credential_id_keeps_each_ones_unknown_fields() {
+        let user_key = UserKey::generate().unwrap();
+        let cipher = cipher_with_passkeys(
+            &user_key,
+            &[
+                passkey_json(&user_key, None, "a.example.com", "1", "a"),
+                passkey_json(&user_key, None, "b.example.com", "2", "b"),
+            ],
+        );
+        let after = update_passkeys(&cipher, &user_key, |creds| {
+            creds[0].counter = Some("7".to_owned());
+            creds[1].counter = Some("8".to_owned());
+        });
+        assert_eq!(after[0]["futurePasskeyMeta"], json!({ "tag": "a" }));
+        assert_eq!(after[1]["futurePasskeyMeta"], json!({ "tag": "b" }));
+    }
+
+    #[test]
+    fn removing_one_passkey_without_id_while_editing_the_other_is_rejected() {
+        let user_key = UserKey::generate().unwrap();
+        let cipher = cipher_with_passkeys(
+            &user_key,
+            &[
+                passkey_json(&user_key, None, "a.example.com", "1", "a"),
+                passkey_json(&user_key, None, "b.example.com", "2", "b"),
+            ],
+        );
+        let mut item = decrypt_cipher(&cipher, &user_key).unwrap();
+        let login = item.login.as_mut().unwrap();
+        login.fido2_credentials.remove(0);
+        login.fido2_credentials[0].counter = Some("9".to_owned());
+        let result = encrypt_update_item_at(&cipher, &item, &user_key, "2026-02-02T02:40:00Z");
+        assert!(matches!(result, Err(CoreError::InvalidInput(_))));
     }
 }

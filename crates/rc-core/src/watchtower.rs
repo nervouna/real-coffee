@@ -2,7 +2,8 @@ use crate::model::{CipherType, VaultItem};
 use crate::secret::SecretString;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use zeroize::{Zeroize, Zeroizing};
 
 const COMMON_PASSWORDS: &[&str] = &[
     "123456",
@@ -115,8 +116,19 @@ impl WatchtowerReport {
     }
 }
 
+fn distinct_count<T: Ord + Copy + Zeroize>(values: &[T]) -> usize {
+    let mut sorted = Zeroizing::new(values.to_vec());
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted.len()
+}
+
+fn lowercase_copy(raw: &str) -> Zeroizing<String> {
+    Zeroizing::new(raw.to_ascii_lowercase())
+}
+
 fn has_repeated_or_sequential_run(raw: &str) -> bool {
-    let chars: Vec<u32> = raw.chars().map(u32::from).collect();
+    let chars: Zeroizing<Vec<u32>> = Zeroizing::new(raw.chars().map(u32::from).collect());
     if chars.len() < 4 {
         return false;
     }
@@ -150,8 +162,7 @@ fn has_repeated_or_sequential_run(raw: &str) -> bool {
         }
     }
 
-    let unique: BTreeSet<u32> = chars.iter().copied().collect();
-    chars.len() >= 6 && unique.len() <= 2
+    chars.len() >= 6 && distinct_count(&chars) <= 2
 }
 
 fn pool_bits_per_char(raw: &str) -> f64 {
@@ -211,9 +222,9 @@ pub fn assess_password(password: &SecretString) -> PasswordAssessment {
     }
 
     let mut reasons = Vec::new();
-    let lower = raw.to_ascii_lowercase();
+    let lower = lowercase_copy(raw);
     let char_len = raw.chars().count();
-    let unique_count = raw.chars().collect::<BTreeSet<char>>().len();
+    let unique_count = distinct_count(&Zeroizing::new(raw.chars().collect::<Vec<char>>()));
 
     let is_common = COMMON_PASSWORDS.contains(&lower.as_str());
     if is_common {
@@ -299,8 +310,8 @@ fn keyed_password_tag(key: &[u8; 32], password: &SecretString) -> [u8; 32] {
 
 #[must_use]
 pub fn analyze_vault(items: &[VaultItem]) -> WatchtowerReport {
-    let mut hmac_key = [0_u8; 32];
-    let _ = getrandom::fill(&mut hmac_key);
+    let mut hmac_key = Zeroizing::new([0_u8; 32]);
+    let _ = getrandom::fill(&mut *hmac_key);
 
     let mut total_logins = 0_usize;
     let mut weak_passwords = Vec::new();
@@ -352,8 +363,6 @@ pub fn analyze_vault(items: &[VaultItem]) -> WatchtowerReport {
             missing_two_factor.push(item_ref);
         }
     }
-
-    zeroize::Zeroize::zeroize(&mut hmac_key);
 
     let mut reused_password_groups = Vec::new();
     for bucket in buckets.into_values() {
@@ -481,6 +490,21 @@ mod tests {
         assert!(!strong.is_weak());
         assert!(strong.strength >= PasswordStrength::Strong);
         assert_eq!(strong.reasons, Vec::new());
+    }
+
+    #[test]
+    fn password_derived_temporaries_are_zeroizing_and_keep_results() {
+        let lower: Zeroizing<String> = lowercase_copy("AbC-DeF");
+        assert_eq!(lower.as_str(), "abc-def");
+
+        let codes: Zeroizing<Vec<u32>> = Zeroizing::new(vec![1, 2, 2, 3, 3, 3]);
+        assert_eq!(distinct_count(&codes), 3);
+        assert_eq!(distinct_count::<char>(&[]), 0);
+
+        assert!(has_repeated_or_sequential_run("aaaaaa"));
+        assert!(has_repeated_or_sequential_run("abcdefg"));
+        assert!(!has_repeated_or_sequential_run("K9#mP2!vQx7$"));
+        assert!(assess_password(&SecretString::new("PASSWORD")).is_weak());
     }
 
     #[test]

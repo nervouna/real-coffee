@@ -165,6 +165,7 @@ fn sqlite_persists_losslessly_and_never_stores_plaintext_secrets_on_disk() {
         encrypted_user_key: "2.wrapped|user|key".to_owned(),
         encrypted_private_key: Some("2.wrapped|priv|key".to_owned()),
         user_key_verifier: Some(verifier.clone()),
+        server_url: None,
     };
 
     let sync = sample_sync(&user_key, "cipher-1", "folder-1");
@@ -243,6 +244,7 @@ fn sqlite_clear_all_removes_all_cached_records() {
         encrypted_user_key: "2.wrapped|user|key".to_owned(),
         encrypted_private_key: None,
         user_key_verifier: Some("2.verifier|ct|mac".to_owned()),
+        server_url: None,
     };
     storage.save_account(&account).unwrap();
     storage
@@ -256,4 +258,114 @@ fn sqlite_clear_all_removes_all_cached_records() {
     assert_eq!(storage.last_sync_at_ms().unwrap(), None);
     assert_eq!(storage.list_ciphers().unwrap(), Vec::new());
     assert_eq!(storage.list_folders().unwrap(), Vec::new());
+}
+
+fn account_for(email: &str, server_url: Option<&str>) -> AccountRecord {
+    AccountRecord {
+        user_id: Some("user-1".to_owned()),
+        email: email.to_owned(),
+        kdf: KdfConfig::Pbkdf2 { iterations: 5000 },
+        encrypted_user_key: "2.wrapped|user|key".to_owned(),
+        encrypted_private_key: None,
+        user_key_verifier: None,
+        server_url: server_url.map(str::to_owned),
+    }
+}
+
+#[test]
+fn commit_sign_in_resets_cache_and_writes_account_and_first_sync_in_one_transaction() {
+    let storage = VaultStorage::open_in_memory().unwrap();
+    let user_key = UserKey::generate().unwrap();
+    storage
+        .save_account(&account_for(
+            "alice@example.com",
+            Some("https://a.example/"),
+        ))
+        .unwrap();
+    storage
+        .apply_sync(&sample_sync(&user_key, "cipher-old", "folder-old"), 1_000)
+        .unwrap();
+
+    let bob = account_for("bob@example.com", Some("https://a.example/"));
+    storage
+        .commit_sign_in(
+            &bob,
+            Some((&sample_sync(&user_key, "cipher-new", "folder-new"), 2_000)),
+            true,
+        )
+        .unwrap();
+    assert_eq!(storage.load_account().unwrap(), Some(bob));
+    let ids: Vec<String> = storage
+        .list_ciphers()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec!["cipher-new".to_owned()]);
+    assert_eq!(storage.last_sync_at_ms().unwrap(), Some(2_000));
+
+    let mut broken = sample_sync(&user_key, "cipher-x", "folder-x");
+    broken.ciphers[0].id = String::new();
+    let carol = account_for("carol@example.com", Some("https://a.example/"));
+    assert!(
+        storage
+            .commit_sign_in(&carol, Some((&broken, 3_000)), true)
+            .is_err()
+    );
+    assert_eq!(
+        storage.load_account().unwrap().unwrap().email,
+        "bob@example.com"
+    );
+    let ids: Vec<String> = storage
+        .list_ciphers()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec!["cipher-new".to_owned()]);
+    assert_eq!(storage.last_sync_at_ms().unwrap(), Some(2_000));
+}
+
+#[test]
+fn account_state_without_server_url_column_is_migrated_in_place() {
+    let temp = TempDb::new("legacy-schema");
+    {
+        let conn = rusqlite::Connection::open(temp.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE account_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                user_id TEXT,
+                email TEXT NOT NULL,
+                kdf_type INTEGER NOT NULL,
+                kdf_iterations INTEGER NOT NULL,
+                kdf_memory INTEGER,
+                kdf_parallelism INTEGER,
+                encrypted_user_key TEXT NOT NULL,
+                encrypted_private_key TEXT,
+                user_key_verifier TEXT
+            );
+            INSERT INTO account_state (id, user_id, email, kdf_type, kdf_iterations, encrypted_user_key)
+            VALUES (1, 'user-1', 'legacy@example.com', 0, 5000, '2.wrapped|user|key');",
+        )
+        .unwrap();
+    }
+    let storage = VaultStorage::open(temp.path()).unwrap();
+    let loaded = storage.load_account().unwrap().unwrap();
+    assert_eq!(loaded.email, "legacy@example.com");
+    assert_eq!(loaded.server_url, None);
+    storage
+        .save_account(&account_for(
+            "legacy@example.com",
+            Some("https://a.example/"),
+        ))
+        .unwrap();
+    assert_eq!(
+        storage
+            .load_account()
+            .unwrap()
+            .unwrap()
+            .server_url
+            .as_deref(),
+        Some("https://a.example/")
+    );
 }
