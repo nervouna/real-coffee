@@ -22,12 +22,12 @@ struct NativeMessagingManifestInstallerTests {
         #expect(throws: NativeMessagingManifestError.invalidExtensionId("bad-id")) {
             _ = try NativeMessagingManifestInstaller.makeManifest(
                 extensionId: "bad-id",
-                hostExecutablePath: "/Applications/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost"
+                hostExecutablePath: "/Applications/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
             )
         }
 
         let validId = "aaaabbbbccccddddeeeeffffgggghhhh"
-        let hostPath = "/Applications/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost"
+        let hostPath = "/Applications/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
         let manifest = try NativeMessagingManifestInstaller.makeManifest(
             extensionId: validId,
             hostExecutablePath: hostPath
@@ -50,7 +50,7 @@ struct NativeMessagingManifestInstallerTests {
         defer { try? FileManager.default.removeItem(at: tempAppSupport) }
 
         let validId = "aaaabbbbccccddddeeeeffffgggghhhh"
-        let hostPath = "/tmp/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost"
+        let hostPath = "/tmp/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
 
         let results = try NativeMessagingManifestInstaller.installManifest(
             extensionId: validId,
@@ -83,5 +83,55 @@ struct NativeMessagingManifestInstallerTests {
             applicationSupportDirectory: tempAppSupport
         )
         #expect(afterRemoval.isEmpty)
+    }
+
+    @Test
+    func resolveBundledHostPathPrefersHelperAppOverLegacyPath() throws {
+        let fileManager = FileManager.default
+        let tempAppURL = fileManager.temporaryDirectory
+            .appendingPathComponent("RealCoffeeTest-\(UUID().uuidString).app", isDirectory: true)
+        defer { try? fileManager.removeItem(at: tempAppURL) }
+
+        let helperAppURL = tempAppURL
+            .appendingPathComponent("Contents/Helpers/RealCoffeeNativeMessagingHost.app", isDirectory: true)
+        let helperMacOSURL = helperAppURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fileManager.createDirectory(at: helperMacOSURL, withIntermediateDirectories: true)
+
+        let bundle = try #require(Bundle(url: tempAppURL))
+        #expect(
+            NativeMessagingManifestInstaller.resolveBundledHostPath(
+                bundle: bundle,
+                fileManager: fileManager
+            ) == nil
+        )
+
+        let helperExecutableURL = helperMacOSURL.appendingPathComponent("RealCoffeeNativeMessagingHost", isDirectory: false)
+        try Data("#!/bin/sh\n".utf8).write(to: helperExecutableURL)
+        try fileManager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: helperExecutableURL.path)
+        #expect(
+            NativeMessagingManifestInstaller.resolveBundledHostPath(
+                bundle: bundle,
+                fileManager: fileManager
+            ) == nil
+        )
+
+        let legacyExecutableURL = tempAppURL
+            .appendingPathComponent("Contents/Helpers/RealCoffeeNativeMessagingHost", isDirectory: false)
+        try Data("#!/bin/sh\n".utf8).write(to: legacyExecutableURL)
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyExecutableURL.path)
+        #expect(
+            NativeMessagingManifestInstaller.resolveBundledHostPath(
+                bundle: bundle,
+                fileManager: fileManager
+            ) == legacyExecutableURL.path
+        )
+
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperExecutableURL.path)
+        #expect(
+            NativeMessagingManifestInstaller.resolveBundledHostPath(
+                bundle: bundle,
+                fileManager: fileManager
+            ) == helperExecutableURL.path
+        )
     }
 }
