@@ -404,18 +404,29 @@ struct QuickAccessViewModelTests {
         let beforePrompt = try await Self.renderedTextFields(in: hostingView)
         #expect(beforePrompt.count == 1)
         #expect(beforePrompt.allSatisfy { !($0 is NSSecureTextField) })
+        #expect(Self.focusedTextField(in: window) === beforePrompt.first)
 
         vm.updateSearchQuery("bank", in: harness.store)
         #expect(!vm.performPrimaryAction(store: harness.store))
         let whilePending = try await Self.renderedTextFields(in: hostingView)
         #expect(whilePending.count == 1)
         #expect(whilePending.allSatisfy { $0 is NSSecureTextField })
+        #expect(Self.focusedTextField(in: window) === whilePending.first)
 
         vm.dismiss()
         let afterDismissal = try await Self.renderedTextFields(in: hostingView)
         #expect(afterDismissal.count == 1)
         #expect(afterDismissal.allSatisfy { !($0 is NSSecureTextField) })
+        #expect(Self.focusedTextField(in: window) === afterDismissal.first)
         withExtendedLifetime(window) {}
+    }
+
+    @MainActor
+    private static func focusedTextField(in window: NSWindow) -> NSTextField? {
+        if let editor = window.firstResponder as? NSText {
+            return editor.delegate as? NSTextField
+        }
+        return window.firstResponder as? NSTextField
     }
 
     @MainActor
