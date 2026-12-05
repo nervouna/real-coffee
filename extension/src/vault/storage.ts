@@ -16,9 +16,17 @@ export interface StorageAreaLike {
 }
 
 export interface EncryptedBlob {
+  saltB64: string;
   ivB64: string;
   ctB64: string;
 }
+
+export interface SessionAreaLike extends StorageAreaLike {
+  setAccessLevel?: (options: { accessLevel: string }) => Promise<void> | void;
+}
+
+const TOKEN_KEY_INFO = new TextEncoder().encode("io.damao.realcoffee/token-encryption/v1");
+const TOKEN_KEY_SALT_BYTES = 16;
 
 const SETTINGS_STORAGE_KEY = "rc.settings.v1";
 
@@ -95,13 +103,59 @@ export function createDefaultLocalStorage(): StorageAreaLike {
   return new FallbackMemoryStorageArea();
 }
 
+export class TrustedSessionStorageArea implements StorageAreaLike {
+  private readonly area: SessionAreaLike;
+  private restricted: Promise<void> | null = null;
+
+  constructor(area: SessionAreaLike) {
+    this.area = area;
+  }
+
+  private restrict(): Promise<void> {
+    if (!this.restricted) {
+      const pending = (async () => {
+        if (typeof this.area.setAccessLevel !== "function") {
+          throw new VaultError(
+            "internalError",
+            "Session storage cannot be restricted to trusted contexts",
+          );
+        }
+        await this.area.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+      })();
+      pending.catch(() => {
+        if (this.restricted === pending) {
+          this.restricted = null;
+        }
+      });
+      this.restricted = pending;
+    }
+    return this.restricted;
+  }
+
+  async get<T = Record<string, unknown>>(
+    keys?: string | string[] | Record<string, unknown> | null,
+  ): Promise<T> {
+    await this.restrict();
+    return this.area.get<T>(keys);
+  }
+
+  async set(items: Record<string, unknown>): Promise<void> {
+    await this.restrict();
+    await this.area.set(items);
+  }
+
+  async remove(keys: string | string[]): Promise<void> {
+    await this.area.remove(keys);
+  }
+
+  async clear(): Promise<void> {
+    await this.area.clear?.();
+  }
+}
+
 export function createDefaultSessionStorage(): StorageAreaLike {
   if (typeof chrome !== "undefined" && chrome.storage?.session) {
-    const sessionArea = chrome.storage.session;
-    if (typeof sessionArea.setAccessLevel === "function") {
-      void sessionArea.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
-    }
-    return sessionArea as unknown as StorageAreaLike;
+    return new TrustedSessionStorageArea(chrome.storage.session as unknown as SessionAreaLike);
   }
   return new FallbackMemoryStorageArea();
 }
@@ -183,7 +237,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-export function base64ToBytes(encoded: string): Uint8Array {
+export function base64ToBytes(encoded: string): Uint8Array<ArrayBuffer> {
   const binary = atob(encoded);
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
@@ -192,32 +246,29 @@ export function base64ToBytes(encoded: string): Uint8Array {
   return out;
 }
 
-export function generateRandomBase64Key(byteLength = 64): string {
-  const buf = new Uint8Array(byteLength);
-  globalThis.crypto.getRandomValues(buf);
-  const encoded = bytesToBase64(buf);
-  buf.fill(0);
-  return encoded;
-}
-
-async function importAesGcmKey(userKeyB64: string, usages: KeyUsage[]): Promise<CryptoKey> {
+async function deriveTokenKey(
+  userKeyB64: string,
+  salt: Uint8Array<ArrayBuffer>,
+  usages: KeyUsage[],
+): Promise<CryptoKey> {
   const raw = base64ToBytes(userKeyB64);
   if (raw.length < 32) {
     raw.fill(0);
     throw new VaultError("internalError", "Invalid user key length for token encryption");
   }
-  const keySlice = raw.slice(0, 32);
-  raw.fill(0);
   try {
-    return await globalThis.crypto.subtle.importKey(
-      "raw",
-      keySlice,
-      { name: "AES-GCM" },
+    const material = await globalThis.crypto.subtle.importKey("raw", raw, "HKDF", false, [
+      "deriveKey",
+    ]);
+    return await globalThis.crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: TOKEN_KEY_INFO },
+      material,
+      { name: "AES-GCM", length: 256 },
       false,
       usages,
     );
   } finally {
-    keySlice.fill(0);
+    raw.fill(0);
   }
 }
 
@@ -225,7 +276,9 @@ export async function encryptJsonWithUserKey(
   userKeyB64: string,
   payload: unknown,
 ): Promise<EncryptedBlob> {
-  const cryptoKey = await importAesGcmKey(userKeyB64, ["encrypt"]);
+  const salt = new Uint8Array(TOKEN_KEY_SALT_BYTES);
+  globalThis.crypto.getRandomValues(salt);
+  const cryptoKey = await deriveTokenKey(userKeyB64, salt, ["encrypt"]);
   const iv = new Uint8Array(12);
   globalThis.crypto.getRandomValues(iv);
   const encoded = new TextEncoder().encode(JSON.stringify(payload));
@@ -236,6 +289,7 @@ export async function encryptJsonWithUserKey(
       encoded,
     );
     return {
+      saltB64: bytesToBase64(salt),
       ivB64: bytesToBase64(iv),
       ctB64: bytesToBase64(new Uint8Array(ciphertext)),
     };
@@ -248,7 +302,10 @@ export async function decryptJsonWithUserKey<T>(
   userKeyB64: string,
   blob: EncryptedBlob,
 ): Promise<T> {
-  const cryptoKey = await importAesGcmKey(userKeyB64, ["decrypt"]);
+  if (typeof blob.saltB64 !== "string" || blob.saltB64.length === 0) {
+    throw new VaultError("authFailed", "Unsupported token blob format");
+  }
+  const cryptoKey = await deriveTokenKey(userKeyB64, base64ToBytes(blob.saltB64), ["decrypt"]);
   const ivBytes = base64ToBytes(blob.ivB64);
   const iv = new Uint8Array(ivBytes.length);
   iv.set(ivBytes);
