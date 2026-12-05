@@ -1,4 +1,3 @@
-import AppKit
 import RealCoffeeKit
 import SwiftUI
 
@@ -30,62 +29,34 @@ struct QuickAccessView: View {
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
         .onChange(of: viewModel.searchFocusRequestToken) { _, _ in
-            requestFocus(.search, source: "searchToken")
+            requestFocus(.search)
         }
         .onChange(of: viewModel.passwordFocusRequestToken) { _, _ in
-            requestFocus(.password, source: "passwordToken")
+            requestFocus(.password)
         }
-        .onChange(of: focusedField) { oldField, newField in
-            QuickAccessFocusProbe.log("onChange focusedField \(Self.name(oldField)) -> \(Self.name(newField)) pending=\(viewModel.pendingReprompt != nil) status=\(store.status)")
+        .onChange(of: focusedField) { _, newField in
             if newField == nil, viewModel.pendingReprompt != nil {
-                requestFocus(.password, source: "focusLost")
+                requestFocus(.password)
             }
-        }
-        .onChange(of: viewModel.pendingReprompt != nil) { oldValue, newValue in
-            QuickAccessFocusProbe.log("onChange pending \(oldValue) -> \(newValue) focusedField=\(Self.name(focusedField))")
         }
         .onChange(of: store.status) { _, newStatus in
             if newStatus == .unlocked {
-                requestFocus(.search, source: "statusUnlocked")
+                requestFocus(.search)
             } else if newStatus == .locked {
-                requestFocus(.password, source: "statusLocked")
+                requestFocus(.password)
             }
         }
     }
 
-    private static func name(_ field: FocusTarget?) -> String {
-        switch field {
-        case .search: return "search"
-        case .password: return "password"
-        case nil: return "nil"
-        }
-    }
-
-    private func requestFocus(_ target: FocusTarget, source: String) {
-        let probeTarget = Self.name(target)
-        QuickAccessFocusProbe.log("request scheduled target=\(probeTarget) source=\(source) focusedField=\(Self.name(focusedField)) pending=\(viewModel.pendingReprompt != nil)")
+    private func requestFocus(_ target: FocusTarget) {
         Task { @MainActor in
             switch target {
             case .search:
-                guard store.status == .unlocked, viewModel.pendingReprompt == nil else {
-                    QuickAccessFocusProbe.log("request skipped target=\(probeTarget) source=\(source) focusedField=\(Self.name(focusedField)) pending=\(viewModel.pendingReprompt != nil)")
-                    return
-                }
+                guard store.status == .unlocked, viewModel.pendingReprompt == nil else { return }
             case .password:
-                guard store.status == .locked || viewModel.pendingReprompt != nil else {
-                    QuickAccessFocusProbe.log("request skipped target=\(probeTarget) source=\(source) focusedField=\(Self.name(focusedField)) pending=\(viewModel.pendingReprompt != nil)")
-                    return
-                }
+                guard store.status == .locked || viewModel.pendingReprompt != nil else { return }
             }
-            QuickAccessFocusProbe.log("request apply target=\(probeTarget) source=\(source) before=\(Self.name(focusedField))")
             focusedField = target
-            QuickAccessFocusProbe.log("request applied target=\(probeTarget) source=\(source) after=\(Self.name(focusedField))")
-            Task { @MainActor in
-                QuickAccessFocusProbe.log("request hop target=\(probeTarget) source=\(source) focusedField=\(Self.name(focusedField))")
-                Task { @MainActor in
-                    QuickAccessFocusProbe.log("request hop2 target=\(probeTarget) source=\(source) focusedField=\(Self.name(focusedField))")
-                }
-            }
         }
     }
 
@@ -107,11 +78,7 @@ struct QuickAccessView: View {
                 .font(.title3)
                 .focused($focusedField, equals: .search)
                 .onAppear {
-                    QuickAccessFocusProbe.log("search onAppear focusedField=\(Self.name(focusedField))")
-                    requestFocus(.search, source: "searchAppear")
-                }
-                .onDisappear {
-                    QuickAccessFocusProbe.log("search onDisappear focusedField=\(Self.name(focusedField))")
+                    requestFocus(.search)
                 }
 
             if !viewModel.searchQuery.isEmpty {
@@ -218,11 +185,7 @@ struct QuickAccessView: View {
                     .textFieldStyle(.roundedBorder)
                     .focused($focusedField, equals: .password)
                     .onAppear {
-                        QuickAccessFocusProbe.log("reprompt onAppear focusedField=\(Self.name(focusedField))")
-                        requestFocus(.password, source: "repromptAppear")
-                    }
-                    .onDisappear {
-                        QuickAccessFocusProbe.log("reprompt onDisappear focusedField=\(Self.name(focusedField))")
+                        requestFocus(.password)
                     }
                     .onSubmit {
                         Task {
@@ -534,28 +497,5 @@ private struct ShortcutHintButton: View {
             }
         }
         .buttonStyle(.borderless)
-    }
-}
-
-@MainActor
-enum QuickAccessFocusProbe {
-    static weak var window: NSWindow?
-
-    static func log(_ message: String) {
-        NSLog("RC119 %@ | fr=%@ key=%ld", message, describe(window?.firstResponder), (window?.isKeyWindow ?? false) ? 1 : 0)
-    }
-
-    static func describe(_ responder: NSResponder?) -> String {
-        guard let responder else { return "nil" }
-        var text = "\(type(of: responder))@\(Unmanaged.passUnretained(responder).toOpaque())"
-        if let editor = responder as? NSText {
-            if let delegate = editor.delegate {
-                let object = delegate as AnyObject
-                text += " delegate=\(type(of: object))@\(Unmanaged.passUnretained(object).toOpaque())"
-            } else {
-                text += " delegate=nil"
-            }
-        }
-        return text
     }
 }
