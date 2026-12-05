@@ -453,3 +453,54 @@ test("the one-second TOTP tick never re-renders an open form or reprompt", async
   assert.ok(controller.getState().reprompt);
   assert.equal(shouldSkipTotpTickRender(controller.getState(), false), true);
 });
+
+async function staleSummarySetup() {
+  const stale = makeLogin("item-1", null);
+  const current = makeLogin("item-1", 1);
+  const mock = createMockPopupEnv({
+    status: unlockedStatus(),
+    activeTab: { id: 42, url: "https://github.com/login", title: "GitHub" },
+    matches: [makeSummary(stale, true)],
+    items: [current],
+    onMessage: (req: RuntimeRequest) => {
+      if (req.type === "vault:verifyMasterPassword") {
+        return req.masterPassword === MASTER
+          ? { ok: true, result: { verified: true } }
+          : { ok: false, error: { code: "authFailed", message: "bad" } };
+      }
+      return undefined;
+    },
+  });
+  const controller = new PopupController(mock.env);
+  await controller.initialize();
+  return { controller, calls: mock.calls };
+}
+
+test("a stale summary does not release a fill for an item that now requires reprompt", async () => {
+  const { controller, calls } = await staleSummarySetup();
+  await controller.fillItem("item-1");
+  assert.equal(calls.tabMessages.length, 0);
+  assert.equal(controller.getState().reprompt?.itemId, "item-1");
+  await controller.submitReprompt(MASTER);
+  assert.equal(calls.tabMessages.length, 1);
+  assert.equal(controller.getState().reprompt, null);
+});
+
+test("a stale summary does not release a password copy for an item that now requires reprompt", async () => {
+  const { controller, calls } = await staleSummarySetup();
+  await controller.copyItemPassword("item-1");
+  assert.equal(typesOf(calls).includes("clipboard:copy"), false);
+  assert.equal(controller.getState().reprompt?.itemId, "item-1");
+  await controller.submitReprompt(MASTER);
+  assert.equal(typesOf(calls).filter((t) => t === "clipboard:copy").length, 1);
+});
+
+test("a stale summary does not release a TOTP copy for an item that now requires reprompt", async () => {
+  const { controller, calls } = await staleSummarySetup();
+  await controller.copyItemTotp("item-1");
+  assert.equal(typesOf(calls).includes("clipboard:copy"), false);
+  assert.equal(controller.getState().reprompt?.itemId, "item-1");
+  await controller.submitReprompt(MASTER);
+  assert.equal(typesOf(calls).filter((t) => t === "clipboard:copy").length, 1);
+});
+

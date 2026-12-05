@@ -642,26 +642,39 @@ export class PopupController {
     await this.guardReprompt(subject, () => this.performFill(itemId));
   }
 
+  private async fetchItemForRelease(
+    itemId: string,
+    recordUsage: boolean,
+    retry: () => Promise<void>,
+  ): Promise<VaultItem | null> {
+    const res = await this.env.sendRuntimeMessage({
+      type: "vault:getItem",
+      id: itemId,
+      recordUsage,
+    });
+    if (!res.ok) {
+      this.setState({ busyAction: null, notice: this.errorNotice(res.error.message) });
+      return null;
+    }
+    const item = res.result.item;
+    if (item.reprompt === 1 && !this.verifiedItemIds.has(item.id)) {
+      this.setState({ busyAction: null });
+      await this.guardReprompt(item, retry);
+      return null;
+    }
+    return item;
+  }
+
   private async performFill(itemId: string): Promise<void> {
     if (this.state.activeTab.id === null) {
       this.setNotice({ kind: "error", message: "No active browser tab available to fill" });
       return;
     }
     this.setState({ busyAction: `fill:${itemId}`, notice: null });
-    const itemRes = await this.env.sendRuntimeMessage({
-      type: "vault:getItem",
-      id: itemId,
-      recordUsage: true,
-    });
-    if (!itemRes.ok) {
-      this.setState({
-        busyAction: null,
-        notice: this.errorNotice(itemRes.error.message),
-      });
+    const item = await this.fetchItemForRelease(itemId, true, () => this.performFill(itemId));
+    if (!item) {
       return;
     }
-
-    const item = itemRes.result.item;
     let totpValue: string | null = null;
     if (item.login?.totp) {
       const cached = this.state.totpByItemId[itemId];
@@ -768,16 +781,13 @@ export class PopupController {
   }
 
   private async performCopyPassword(itemId: string): Promise<void> {
-    const res = await this.env.sendRuntimeMessage({
-      type: "vault:getItem",
-      id: itemId,
-      recordUsage: true,
-    });
-    if (!res.ok) {
-      this.setNotice(this.errorNotice(res.error.message));
+    const item = await this.fetchItemForRelease(itemId, true, () =>
+      this.performCopyPassword(itemId),
+    );
+    if (!item) {
       return;
     }
-    const pw = res.result.item.login?.password ?? "";
+    const pw = item.login?.password ?? "";
     await this.copyText(pw, "password", true, itemId);
   }
 
@@ -799,6 +809,12 @@ export class PopupController {
   }
 
   private async performCopyTotp(itemId: string): Promise<void> {
+    const item = await this.fetchItemForRelease(itemId, false, () =>
+      this.performCopyTotp(itemId),
+    );
+    if (!item) {
+      return;
+    }
     const cached = this.state.totpByItemId[itemId];
     const code =
       cached && cached.code && cached.remainingSeconds > 0
