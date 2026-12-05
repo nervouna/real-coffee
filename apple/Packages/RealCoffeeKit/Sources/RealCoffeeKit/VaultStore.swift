@@ -129,6 +129,10 @@ public final class VaultStore {
     private var biometricKeyGeneration: UInt64 = 0
     private let biometricKeyExecutor = BiometricKeyExecutor()
 
+    private var userKeyLock: UserKeyMutationLock {
+        UserKeyMutationLock(directory: environment.storagePaths.baseDirectory)
+    }
+
     public init(
         environment: AppEnvironment,
         keychainStore: KeychainStore,
@@ -423,8 +427,9 @@ public final class VaultStore {
                 return try Self.loadUnlockedSnapshot(from: activeEngine)
             }
         } catch VaultStoreError.missingBiometricKey {
+            let lock = userKeyLock
             _ = try? await biometricKeyExecutor.enqueue {
-                try keychain.deleteUserKey()
+                try lock.withLock { try keychain.deleteUserKey() }
             }.value
             hasBiometricKeyStored = false
             throw VaultStoreError.missingBiometricKey
@@ -459,12 +464,30 @@ public final class VaultStore {
 
     private func enqueueBiometricKeySave(engine: any FfiVaultEngineProtocol) -> Task<Bool, Error> {
         let keychain = keychainStore
+        let lock = userKeyLock
+        let defaults = ThreadSafeUserDefaultsBox(userDefaults)
         let passcodeFallback = effectivePasscodeFallback
         return biometricKeyExecutor.enqueue { () -> Bool in
             do {
-                let keyBytes = try engine.exportUserKeyForKeystore()
-                try keychain.saveUserKey(keyBytes, allowDevicePasscodeFallback: passcodeFallback)
-                return true
+                return try lock.withLock { () -> Bool in
+                    do {
+                        let biometricEnabled = defaults.bool(forKey: DefaultsKey.biometricUnlockEnabled) ?? true
+                        guard biometricEnabled else {
+                            try keychain.deleteUserKey()
+                            return false
+                        }
+                        let persistedFallback = defaults.bool(forKey: DefaultsKey.allowDevicePasscodeFallback) ?? true
+                        let keyBytes = try engine.exportUserKeyForKeystore()
+                        try keychain.saveUserKey(
+                            keyBytes,
+                            allowDevicePasscodeFallback: passcodeFallback && persistedFallback
+                        )
+                        return true
+                    } catch {
+                        try? keychain.deleteUserKey()
+                        return (try? keychain.hasUserKey()) ?? false
+                    }
+                }
             } catch {
                 try? keychain.deleteUserKey()
                 return (try? keychain.hasUserKey()) ?? false
@@ -513,8 +536,9 @@ public final class VaultStore {
     private func discardStoredBiometricKey() {
         hasBiometricKeyStored = false
         let keychain = keychainStore
+        let lock = userKeyLock
         _ = biometricKeyExecutor.enqueue {
-            try keychain.deleteUserKey()
+            try lock.withLock { try keychain.deleteUserKey() }
         }
     }
 
@@ -560,11 +584,12 @@ public final class VaultStore {
         userDefaults?.removeObject(forKey: DefaultsKey.frecencyMap)
 
         let keychain = keychainStore
+        let lock = userKeyLock
         try await biometricKeyExecutor.enqueue {
             if let activeEngine {
                 try activeEngine.signOut()
             }
-            try keychain.clearAll()
+            try lock.withLock { try keychain.clearAll() }
         }.value
         await clearCredentialIdentities()
     }

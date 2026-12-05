@@ -1187,6 +1187,7 @@ struct VaultStoreTests {
 
         store.allowDevicePasscodeFallback = false
         #expect(!store.hasBiometricKeyStored)
+        await store.settleBiometricKeyOperations()
         await #expect(throws: VaultStoreError.missingBiometricKey) {
             try await store.unlockWithBiometrics()
         }
@@ -1294,6 +1295,133 @@ struct VaultStoreTests {
         await extensionStore.settleBiometricKeyOperations()
 
         #expect(keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount) == nil)
+        #expect(!(try keychainBackend.exists(userKeyQuery)))
+    }
+
+    @Test
+    @MainActor
+    func lateSaveFromStaleStoreCannotRestorePasscodeFallbackAfterStricterRewrite() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        defaults.set(true, forKey: "realcoffee.biometricUnlockEnabled")
+        defaults.set(true, forKey: "realcoffee.allowDevicePasscodeFallback")
+        let keychainBackend = MockKeychainBackend()
+        let storeA = makeStore(
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults
+        )
+        let staleStore = makeStore(
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults
+        )
+        _ = try await storeA.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        await storeA.settleBiometricKeyOperations()
+        #expect(staleStore.allowDevicePasscodeFallback)
+
+        let gate = ControlledSaveGate()
+        keychainBackend.saveGate = { request in
+            if request.account == KeychainStore.userKeyAccount,
+               request.accessControl == .biometryCurrentSetOrDevicePasscode {
+                gate.enter(request)
+            }
+        }
+        let externalLock = try ExternalLockHolder(directory: tempDir)
+        let staleSignIn = Task { @MainActor in
+            _ = try await staleStore.signIn(
+                baseUrl: "https://vault.example",
+                email: "alice@example.com",
+                masterPassword: "MasterPassword!2026"
+            )
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        storeA.allowDevicePasscodeFallback = false
+        try await Task.sleep(nanoseconds: 100_000_000)
+        externalLock.release()
+        gate.releaseAll()
+        try await staleSignIn.value
+        await staleStore.settleBiometricKeyOperations()
+        await storeA.settleBiometricKeyOperations()
+
+        #expect(
+            keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.accessControl
+                == .biometryCurrentSet
+        )
+        #expect(try keychainBackend.exists(userKeyQuery))
+    }
+
+    @Test
+    @MainActor
+    func lateSaveFromStaleStoreDeletesKeyWhenBiometricsWereDisabledElsewhere() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        defaults.set(true, forKey: "realcoffee.biometricUnlockEnabled")
+        defaults.set(true, forKey: "realcoffee.allowDevicePasscodeFallback")
+        let keychainBackend = MockKeychainBackend()
+        let storeA = makeStore(
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults
+        )
+        let staleStore = makeStore(
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults
+        )
+        _ = try await storeA.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        await storeA.settleBiometricKeyOperations()
+        #expect(staleStore.isBiometricUnlockEnabled)
+
+        let gate = ControlledSaveGate()
+        keychainBackend.saveGate = { request in
+            if request.account == KeychainStore.userKeyAccount {
+                gate.enter(request)
+            }
+        }
+        let externalLock = try ExternalLockHolder(directory: tempDir)
+        let staleSignIn = Task { @MainActor in
+            _ = try await staleStore.signIn(
+                baseUrl: "https://vault.example",
+                email: "alice@example.com",
+                masterPassword: "MasterPassword!2026"
+            )
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        storeA.isBiometricUnlockEnabled = false
+        try await Task.sleep(nanoseconds: 100_000_000)
+        externalLock.release()
+        gate.releaseAll()
+        try await staleSignIn.value
+        await staleStore.settleBiometricKeyOperations()
+        await storeA.settleBiometricKeyOperations()
+
         #expect(!(try keychainBackend.exists(userKeyQuery)))
     }
 
@@ -1543,5 +1671,23 @@ struct VaultStoreTests {
         #expect(store.status == .locked)
         #expect(biometrics.authenticateCallCount == 0)
         #expect(Set(keychainBackend.authenticatedLoadReasons) == [KeychainStore.userKeyUnlockReason])
+    }
+}
+
+private final class ExternalLockHolder {
+    private let descriptor: Int32
+
+    init(directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent("userkey.lock").path
+        descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard descriptor >= 0, flock(descriptor, LOCK_EX) == 0 else {
+            throw POSIXError(.EIO)
+        }
+    }
+
+    func release() {
+        flock(descriptor, LOCK_UN)
+        close(descriptor)
     }
 }

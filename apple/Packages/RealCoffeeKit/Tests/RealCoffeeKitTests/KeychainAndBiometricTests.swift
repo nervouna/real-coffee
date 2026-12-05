@@ -487,3 +487,56 @@ struct KeychainAndBiometricTests {
         #expect(try store.hasUserKey())
     }
 }
+
+final class UserKeyMutationLockTests {
+    @Test
+    func secondAcquirerBlocksUntilFirstReleases() {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-lock-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let lock = UserKeyMutationLock(directory: directory)
+        let events = LockEventLog()
+        let holding = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchGroup()
+
+        finished.enter()
+        DispatchQueue.global().async {
+            try? lock.withLock {
+                events.append("first-acquired")
+                holding.signal()
+                release.wait()
+                events.append("first-released")
+            }
+            finished.leave()
+        }
+        holding.wait()
+
+        finished.enter()
+        DispatchQueue.global().async {
+            try? lock.withLock {
+                events.append("second-acquired")
+            }
+            finished.leave()
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+        #expect(events.snapshot == ["first-acquired"])
+
+        release.signal()
+        finished.wait()
+        #expect(events.snapshot == ["first-acquired", "first-released", "second-acquired"])
+    }
+}
+
+private final class LockEventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+
+    func append(_ event: String) {
+        lock.withLock { events.append(event) }
+    }
+
+    var snapshot: [String] {
+        lock.withLock { events }
+    }
+}
