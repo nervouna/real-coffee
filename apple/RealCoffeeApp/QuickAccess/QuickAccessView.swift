@@ -74,6 +74,11 @@ struct QuickAccessView: View {
 
             Divider()
 
+            if let reprompt = viewModel.pendingReprompt {
+                repromptBar(reprompt)
+                Divider()
+            }
+
             if items.isEmpty {
                 ContentUnavailableView(
                     viewModel.searchQuery.isEmpty ? "Vault Empty" : "No Matches",
@@ -139,6 +144,50 @@ struct QuickAccessView: View {
 
             shortcutFooter(selectedItem: viewModel.selectedItem(in: store))
         }
+    }
+
+    private func repromptBar(_ reprompt: QuickAccessRepromptRequest) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.fill")
+                    .foregroundStyle(.tint)
+                Text(reprompt.itemName)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                SecureField("Master password", text: $viewModel.repromptPassword)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isPasswordFocused)
+                    .onAppear {
+                        isPasswordFocused = true
+                    }
+                    .onSubmit {
+                        Task {
+                            _ = await viewModel.submitRepromptPassword(store: store)
+                        }
+                    }
+                Button {
+                    Task {
+                        _ = await viewModel.submitRepromptPassword(store: store)
+                    }
+                } label: {
+                    if viewModel.isVerifyingReprompt {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("Copy")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(viewModel.isVerifyingReprompt)
+            }
+            if let errorMessage = viewModel.errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private func shortcutFooter(selectedItem: FfiVaultItem?) -> some View {

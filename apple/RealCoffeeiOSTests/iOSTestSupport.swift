@@ -127,6 +127,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private(set) var lockCallCount = 0
     private(set) var syncCallCount = 0
     private(set) var unlockWithUserKeyCallCount = 0
+    private(set) var verifyMasterPasswordCallCount = 0
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lockState.lock()
@@ -197,6 +198,22 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 throw FfiError.Auth(message: "invalid master password")
             }
             currentStatus = .unlocked
+        }
+    }
+
+    func verifyMasterPassword(masterPassword: String) throws {
+        try withLock {
+            verifyMasterPasswordCallCount += 1
+            switch currentStatus {
+            case .signedOut:
+                throw FfiError.SignedOut
+            case .locked:
+                throw FfiError.VaultLocked
+            case .unlocked:
+                guard masterPassword == expectedMasterPassword else {
+                    throw FfiError.Auth(message: "invalid master password")
+                }
+            }
         }
     }
 

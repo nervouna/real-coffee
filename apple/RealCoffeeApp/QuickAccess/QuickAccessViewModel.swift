@@ -2,6 +2,18 @@ import Foundation
 import Observation
 import RealCoffeeKit
 
+enum QuickAccessCopyAction: Equatable, Sendable {
+    case primary
+    case secret
+    case totp(timestampSecs: UInt64?)
+}
+
+struct QuickAccessRepromptRequest: Equatable, Sendable {
+    let itemId: String
+    let itemName: String
+    let action: QuickAccessCopyAction
+}
+
 @MainActor
 @Observable
 final class QuickAccessViewModel {
@@ -23,12 +35,16 @@ final class QuickAccessViewModel {
     private(set) var hasAttemptedAutoBiometricUnlock: Bool = false
     private(set) var biometricUnlockAttemptCount: Int = 0
     private(set) var isPresented: Bool = false
+    private(set) var pendingReprompt: QuickAccessRepromptRequest?
+    private(set) var isVerifyingReprompt: Bool = false
+    var repromptPassword: String = ""
 
     var onDismiss: (@MainActor () -> Void)?
     var onOpenInMainWindow: (@MainActor (String) -> Void)?
     var onOpenMainWindow: (@MainActor () -> Void)?
 
     private var totpAutoCopyTask: Task<Void, Never>?
+    private var repromptGeneration: UInt64 = 0
 
     func prepareForPresentation(store: VaultStore) async {
         isPresented = true
@@ -37,6 +53,7 @@ final class QuickAccessViewModel {
         errorMessage = nil
         toastMessage = nil
         hasAttemptedAutoBiometricUnlock = false
+        clearReprompt()
 
         switch store.status {
         case .unlocked:
@@ -55,10 +72,14 @@ final class QuickAccessViewModel {
     }
 
     func handleDidDismiss() {
+        if isPresented {
+            cancelPendingAutoCopyTotp()
+        }
         isPresented = false
         unlockPassword = ""
         errorMessage = nil
         hasAttemptedAutoBiometricUnlock = false
+        clearReprompt()
     }
 
     func dismiss() {
@@ -126,6 +147,48 @@ final class QuickAccessViewModel {
             searchFocusRequestToken &+= 1
         } catch {
             errorMessage = AuthViewModel.describeError(error)
+        }
+    }
+
+    @discardableResult
+    func submitRepromptPassword(store: VaultStore) async -> Bool {
+        guard let request = pendingReprompt, !isVerifyingReprompt else {
+            return false
+        }
+        guard !repromptPassword.isEmpty else {
+            errorMessage = "Enter your master password."
+            return false
+        }
+        let generation = repromptGeneration
+        isVerifyingReprompt = true
+        errorMessage = nil
+
+        do {
+            try await store.verifyMasterPassword(repromptPassword)
+        } catch {
+            isVerifyingReprompt = false
+            if generation == repromptGeneration {
+                errorMessage = AuthViewModel.describeError(error)
+            }
+            return false
+        }
+        isVerifyingReprompt = false
+
+        guard generation == repromptGeneration,
+              store.status == .unlocked,
+              let item = store.items.first(where: { $0.id == request.itemId && $0.deletedDate == nil })
+        else {
+            return false
+        }
+        clearReprompt()
+        cancelPendingAutoCopyTotp()
+        switch request.action {
+        case .primary:
+            return copyPrimary(of: item, store: store)
+        case .secret:
+            return copySecret(of: item, store: store)
+        case .totp(let timestampSecs):
+            return copyTotpCode(of: item, store: store, timestampSecs: timestampSecs)
         }
     }
 
@@ -199,27 +262,14 @@ final class QuickAccessViewModel {
             return false
         }
         cancelPendingAutoCopyTotp()
-
-        if let secret = primarySecret(for: item, store: store) {
-            _ = store.copySensitive(secret.value, forItemId: item.id)
-            if store.autoCopyTotp && hasTotp(item) {
-                scheduleAutoCopyTotp(for: item, store: store)
-                toastMessage = "Copied \(secret.label) • TOTP follows"
-            } else {
-                toastMessage = "Copied \(secret.label)"
-            }
-            dismiss()
-            return true
+        guard primarySecret(for: item, store: store) != nil || hasTotp(item) else {
+            toastMessage = "No copyable credential for \(item.name)"
+            return false
         }
-
-        if hasTotp(item), let code = try? store.copyTotp(for: item) {
-            toastMessage = "Copied TOTP \(code.code)"
-            dismiss()
-            return true
+        if requestRepromptIfNeeded(for: item, action: .primary) {
+            return false
         }
-
-        toastMessage = "No copyable credential for \(item.name)"
-        return false
+        return copyPrimary(of: item, store: store)
     }
 
     @discardableResult
@@ -241,6 +291,74 @@ final class QuickAccessViewModel {
             return false
         }
         cancelPendingAutoCopyTotp()
+        guard primarySecret(for: item, store: store) != nil else {
+            toastMessage = "No password or key for \(item.name)"
+            return false
+        }
+        if requestRepromptIfNeeded(for: item, action: .secret) {
+            return false
+        }
+        return copySecret(of: item, store: store)
+    }
+
+    @discardableResult
+    func copyTotp(store: VaultStore, timestampSecs: UInt64? = nil) -> Bool {
+        guard let item = selectedItem(in: store) else {
+            return false
+        }
+        cancelPendingAutoCopyTotp()
+        guard hasTotp(item) else {
+            toastMessage = "No TOTP configured for \(item.name)"
+            return false
+        }
+        if requestRepromptIfNeeded(for: item, action: .totp(timestampSecs: timestampSecs)) {
+            return false
+        }
+        return copyTotpCode(of: item, store: store, timestampSecs: timestampSecs)
+    }
+
+    private func requestRepromptIfNeeded(for item: FfiVaultItem, action: QuickAccessCopyAction) -> Bool {
+        guard item.reprompt == 1 else {
+            return false
+        }
+        repromptGeneration &+= 1
+        pendingReprompt = QuickAccessRepromptRequest(itemId: item.id, itemName: item.name, action: action)
+        repromptPassword = ""
+        errorMessage = nil
+        toastMessage = nil
+        passwordFocusRequestToken &+= 1
+        return true
+    }
+
+    private func clearReprompt() {
+        repromptGeneration &+= 1
+        pendingReprompt = nil
+        repromptPassword = ""
+    }
+
+    private func copyPrimary(of item: FfiVaultItem, store: VaultStore) -> Bool {
+        if let secret = primarySecret(for: item, store: store) {
+            let changeCount = store.copySensitive(secret.value, forItemId: item.id)
+            let totpFollows = store.autoCopyTotp && hasTotp(item)
+            toastMessage = totpFollows ? "Copied \(secret.label) • TOTP follows" : "Copied \(secret.label)"
+            dismiss()
+            if totpFollows {
+                scheduleAutoCopyTotp(itemId: item.id, store: store, expectedChangeCount: changeCount)
+            }
+            return true
+        }
+
+        if hasTotp(item), let code = try? store.copyTotp(for: item) {
+            toastMessage = "Copied TOTP \(code.code)"
+            dismiss()
+            return true
+        }
+
+        toastMessage = "No copyable credential for \(item.name)"
+        return false
+    }
+
+    private func copySecret(of item: FfiVaultItem, store: VaultStore) -> Bool {
         guard let secret = primarySecret(for: item, store: store) else {
             toastMessage = "No password or key for \(item.name)"
             return false
@@ -251,12 +369,7 @@ final class QuickAccessViewModel {
         return true
     }
 
-    @discardableResult
-    func copyTotp(store: VaultStore, timestampSecs: UInt64? = nil) -> Bool {
-        guard let item = selectedItem(in: store) else {
-            return false
-        }
-        cancelPendingAutoCopyTotp()
+    private func copyTotpCode(of item: FfiVaultItem, store: VaultStore, timestampSecs: UInt64?) -> Bool {
         guard let code = try? store.copyTotp(for: item, timestampSecs: timestampSecs) else {
             toastMessage = "No TOTP configured for \(item.name)"
             return false
@@ -375,22 +488,31 @@ final class QuickAccessViewModel {
         totpAutoCopyTask = nil
     }
 
-    private func scheduleAutoCopyTotp(for item: FfiVaultItem, store: VaultStore) {
+    private func scheduleAutoCopyTotp(itemId: String, store: VaultStore, expectedChangeCount: Int) {
         let delay = totpAutoCopyDelaySeconds
         guard delay > 0 else {
             return
         }
+        let epoch = store.sessionEpoch
         totpAutoCopyTask = Task { [weak self, weak store] in
             do {
                 try await Task.sleep(for: .seconds(delay))
             } catch {
                 return
             }
-            guard !Task.isCancelled, let store else {
+            guard !Task.isCancelled else {
+                return
+            }
+            self?.totpAutoCopyTask = nil
+            guard let store,
+                  store.status == .unlocked,
+                  store.sessionEpoch == epoch,
+                  store.clipboardService.changeCount == expectedChangeCount,
+                  let item = store.items.first(where: { $0.id == itemId && $0.deletedDate == nil })
+            else {
                 return
             }
             _ = try? store.copyTotpIfEnabled(for: item)
-            self?.totpAutoCopyTask = nil
         }
     }
 }

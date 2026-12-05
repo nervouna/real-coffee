@@ -71,6 +71,7 @@ final class AutoFillMockBiometricAuthenticator: BiometricAuthenticator, @uncheck
     var available: Bool
     var nextResult: Result<Void, BiometricAuthError>
     private(set) var callCount = 0
+    private(set) var authenticateCallCount = 0
 
     init(available: Bool = true, nextResult: Result<Void, BiometricAuthError> = .success(())) {
         self.available = available
@@ -83,6 +84,7 @@ final class AutoFillMockBiometricAuthenticator: BiometricAuthenticator, @uncheck
 
     func authenticate(reason: String, allowDevicePasscodeFallback: Bool) async throws {
         let result = lock.withLock {
+            authenticateCallCount += 1
             return nextResult
         }
         try result.get()
@@ -125,6 +127,9 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     var expectedMasterPassword = "MasterPassword!2026"
     var nextItemNumber = 1
     var publicKeyCoseByCredentialId: [Data: Data] = [:]
+    private(set) var verifyMasterPasswordCallCount = 0
+    private(set) var lastCreatePasskeyRequest: FfiCreatePasskeyRequest?
+    private(set) var lastAssertPasskeyRequest: FfiAssertPasskeyRequest?
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lockState.lock()
@@ -155,6 +160,22 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
                 throw FfiError.Auth(message: "Invalid master password")
             }
             currentStatus = .unlocked
+        }
+    }
+
+    func verifyMasterPassword(masterPassword: String) throws {
+        try withLock {
+            verifyMasterPasswordCallCount += 1
+            switch currentStatus {
+            case .signedOut:
+                throw FfiError.SignedOut
+            case .locked:
+                throw FfiError.VaultLocked
+            case .unlocked:
+                guard masterPassword == expectedMasterPassword else {
+                    throw FfiError.Auth(message: "Invalid master password")
+                }
+            }
         }
     }
 
@@ -280,6 +301,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     func createPasskey(request: FfiCreatePasskeyRequest) throws -> FfiCreatePasskeyOutcome {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
+            lastCreatePasskeyRequest = request
             if !request.excludeCredentialIds.isEmpty {
                 let excluded = try RealCoffeeCore.findMatchingPasskeys(
                     storedItems,
@@ -365,6 +387,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
+            lastAssertPasskeyRequest = request
             let allowIds = request.credentialId.map { [$0] } ?? []
             let candidates = try RealCoffeeCore.findMatchingPasskeys(
                 storedItems,
@@ -495,6 +518,100 @@ private func makeAutoFillLogin(
         revisionDate: nil,
         creationDate: nil,
         deletedDate: nil
+    )
+}
+
+private func userVerifiedFlag(_ authenticatorData: Data) -> Bool {
+    guard authenticatorData.count > 32 else {
+        return false
+    }
+    return authenticatorData[authenticatorData.startIndex + 32] & 0x04 != 0
+}
+
+private struct AutoFillPasskeyFixture {
+    let rpId: String
+    let item: FfiVaultItem
+    let created: FfiCreatePasskeyResult
+    let clientDataJson: Data
+    let clientDataHash: Data
+
+    var serviceIdentifier: ASCredentialServiceIdentifier {
+        ASCredentialServiceIdentifier(identifier: rpId, type: .domain)
+    }
+
+    var identity: ASPasskeyCredentialIdentity {
+        ASPasskeyCredentialIdentity(
+            relyingPartyIdentifier: rpId,
+            userName: item.login?.username ?? "",
+            credentialID: created.credentialIdRaw,
+            userHandle: Data("handle-\(item.id)".utf8),
+            recordIdentifier: AutoFillCredentialMapper.passkeyRecordIdentifier(
+                itemId: item.id,
+                credentialIdRaw: created.credentialIdRaw
+            )
+        )
+    }
+
+    func request(
+        _ preference: ASAuthorizationPublicKeyCredentialUserVerificationPreference
+    ) -> ASPasskeyCredentialRequest {
+        ASPasskeyCredentialRequest(
+            credentialIdentity: identity,
+            clientDataHash: clientDataHash,
+            userVerificationPreference: preference,
+            supportedAlgorithms: [ASCOSEAlgorithmIdentifier]()
+        )
+    }
+
+    func verifySignature(of assertion: ASPasskeyAssertionCredential) throws {
+        try RealCoffeeCore.verifyPasskeySignature(
+            publicKeyCose: created.publicKeyCose,
+            authenticatorData: assertion.authenticatorData,
+            clientDataJson: clientDataJson,
+            signature: assertion.signature
+        )
+    }
+}
+
+private func makeAutoFillPasskeyFixture(
+    rpId: String,
+    itemId: String,
+    itemName: String,
+    reprompt: UInt8? = nil
+) throws -> AutoFillPasskeyFixture {
+    let seedClientData = Data(#"{"type":"webauthn.create","challenge":"c2VlZA","origin":"https://\#(rpId)","crossOrigin":false}"#.utf8)
+    let created = try RealCoffeeCore.createPasskeyCredential(
+        FfiCreatePasskeyRequest(
+            rpId: rpId,
+            rpName: itemName,
+            userHandle: Data("handle-\(itemId)".utf8),
+            userName: "alice",
+            userDisplayName: nil,
+            clientData: .json(clientDataJson: seedClientData),
+            pubKeyCredParams: [-7],
+            discoverable: true,
+            userVerified: false,
+            creationDate: "2026-12-05T00:00:00Z",
+            targetItemId: nil,
+            itemName: itemName,
+            excludeCredentialIds: []
+        )
+    )
+    var item = makeAutoFillLogin(
+        id: itemId,
+        name: itemName,
+        username: "alice",
+        uris: [("https://\(rpId)", nil)],
+        reprompt: reprompt
+    )
+    item.login?.fido2Credentials = [created.credential]
+    let clientDataJson = Data(#"{"type":"webauthn.get","challenge":"YXNzZXJ0","origin":"https://\#(rpId)","crossOrigin":false}"#.utf8)
+    return AutoFillPasskeyFixture(
+        rpId: rpId,
+        item: item,
+        created: created,
+        clientDataJson: clientDataJson,
+        clientDataHash: Data(SHA256.hash(data: clientDataJson))
     )
 }
 
@@ -1198,65 +1315,351 @@ struct AutoFillExtensionTests {
 
     @Test
     @MainActor
-    func repromptPasskeyRequiresManualConfirmationWhenAlreadyUnlocked() async throws {
+    func repromptPasskeyNeedsAMasterPasswordVerificationInEveryRequest() async throws {
         let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
         defer { harness.cleanup() }
+        let fixture = try makeAutoFillPasskeyFixture(rpId: "bank.example", itemId: "bank-1", itemName: "Bank", reprompt: 1)
+        harness.engine.storedItems = [fixture.item]
 
-        let seedClientData = Data(#"{"type":"webauthn.create","challenge":"Y2hhbGxlbmdl","origin":"https://bank.example","crossOrigin":false}"#.utf8)
-        let bankPasskey = try RealCoffeeCore.createPasskeyCredential(
-            FfiCreatePasskeyRequest(
-                rpId: "bank.example",
-                rpName: "Bank",
-                userHandle: Data("bank-u".utf8),
-                userName: "alice",
-                userDisplayName: nil,
-                clientData: .json(clientDataJson: seedClientData),
-                pubKeyCredParams: [-7],
-                discoverable: true,
-                userVerified: true,
-                creationDate: "2026-12-05T00:00:00Z",
-                targetItemId: nil,
-                itemName: "Bank",
-                excludeCredentialIds: []
-            )
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.required))
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .unlocked)
+        #expect(harness.biometrics.callCount == 1)
+        #expect(responder.completedPasskeyAssertions.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        await viewModel.confirmPendingPasskeyAssertion(responder: responder)
+        #expect(responder.completedPasskeyAssertions.isEmpty)
+        #expect(harness.biometrics.authenticateCallCount == 0)
+
+        viewModel.masterPassword = "WrongPassword"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedPasskeyAssertions.isEmpty)
+        #expect(viewModel.errorMessage == "Invalid master password")
+        #expect(harness.store.status == .unlocked)
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        let assertion = try #require(responder.completedPasskeyAssertions.first)
+        try fixture.verifySignature(of: assertion)
+        #expect(userVerifiedFlag(assertion.authenticatorData))
+        #expect(harness.engine.lastAssertPasskeyRequest?.userVerified == true)
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(!viewModel.isPasskeyAssertionPromptMode)
+
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.discouraged))
+        await controller.prepareTask?.value
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        await viewModel.confirmPendingPasskeyAssertion(responder: responder)
+        #expect(responder.completedPasskeyAssertions.count == 1)
+
+        let listParams = AutoFillPasskeyRequestParameters(
+            relyingPartyIdentifier: fixture.rpId,
+            clientDataHash: fixture.clientDataHash,
+            userVerificationPreference: .discouraged,
+            allowedCredentials: []
         )
-        var bankItem = makeAutoFillLogin(id: "bank-1", name: "Bank", username: "alice", uris: [("https://bank.example", nil)], reprompt: 1)
-        bankItem.login?.fido2Credentials = [bankPasskey.credential]
-        harness.engine.storedItems = [bankItem]
+        await viewModel.prepare(
+            serviceIdentifiers: [fixture.serviceIdentifier],
+            passkeyParameters: listParams,
+            responder: responder
+        )
+        #expect(viewModel.masterPasswordPrompt == nil)
+        let entry = try #require(viewModel.matchingPasskeys.first)
+        await viewModel.selectPasskey(entry, responder: responder)
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
 
+        controller.provideCredentialWithoutUserInteraction(for: fixture.request(.discouraged))
+        await controller.assertionTask?.value
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        #expect(responder.cancelledErrors.last?.code == ASExtensionError.userInteractionRequired.rawValue)
+        #expect(harness.engine.verifyMasterPasswordCallCount == 2)
+    }
+
+    @Test
+    @MainActor
+    func selectingARepromptLoginNeedsAMasterPasswordVerificationInEveryRequest() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let bank = makeAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            username: "alice",
+            password: "BankPassword",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+        harness.engine.storedItems = [bank]
         try await harness.store.bootstrap()
         try await harness.store.unlockWithBiometrics()
 
-        let assertClientDataJson = Data(#"{"type":"webauthn.get","challenge":"cmVwcm9tcHQ","origin":"https://bank.example","crossOrigin":false}"#.utf8)
-        let assertClientDataHash = Data(SHA256.hash(data: assertClientDataJson))
-        let bankRequest = ASPasskeyCredentialRequest(
-            credentialIdentity: ASPasskeyCredentialIdentity(
-                relyingPartyIdentifier: "bank.example",
-                userName: "alice",
-                credentialID: bankPasskey.credentialIdRaw,
-                userHandle: Data("bank-u".utf8),
-                recordIdentifier: AutoFillCredentialMapper.passkeyRecordIdentifier(
-                    itemId: "bank-1",
-                    credentialIdRaw: bankPasskey.credentialIdRaw
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let services = [ASCredentialServiceIdentifier(identifier: "bank.example", type: .domain)]
+
+        await viewModel.prepare(serviceIdentifiers: services, responder: responder)
+        viewModel.select(bank, responder: responder)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        viewModel.masterPassword = "WrongPassword"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(viewModel.errorMessage == "Invalid master password")
+        #expect(harness.store.status == .unlocked)
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedCredentials.map(\.password) == ["BankPassword"])
+        #expect(harness.pasteboard.string(forType: .string) != nil)
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(viewModel.masterPassword.isEmpty)
+
+        await viewModel.prepare(serviceIdentifiers: services, responder: responder)
+        viewModel.select(bank, responder: responder)
+        #expect(responder.completedCredentials.count == 1)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.provideCredentialWithoutUserInteraction(
+            for: ASPasswordCredentialRequest(
+                credentialIdentity: ASPasswordCredentialIdentity(
+                    serviceIdentifier: services[0],
+                    user: "alice",
+                    recordIdentifier: "bank-1"
                 )
-            ),
-            clientDataHash: assertClientDataHash,
-            userVerificationPreference: .required,
-            supportedAlgorithms: [ASCOSEAlgorithmIdentifier]()
+            )
+        )
+        #expect(responder.completedCredentials.count == 1)
+        #expect(responder.cancelledErrors.last?.code == ASExtensionError.userInteractionRequired.rawValue)
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(harness.engine.verifyMasterPasswordCallCount == 2)
+    }
+
+    @Test
+    @MainActor
+    func onlyAMasterPasswordUnlockInTheSameRequestReleasesARepromptLogin() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let bank = makeAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            username: "alice",
+            password: "BankPassword",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+        harness.engine.storedItems = [bank]
+        let request = ASPasswordCredentialRequest(
+            credentialIdentity: ASPasswordCredentialIdentity(
+                serviceIdentifier: ASCredentialServiceIdentifier(identifier: "bank.example", type: .domain),
+                user: "alice",
+                recordIdentifier: "bank-1"
+            )
         )
 
         let responder = MockExtensionResponder()
         let viewModel = AutoFillViewModel(store: harness.store)
         let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
 
-        controller.prepareInterfaceToProvideCredential(for: bankRequest)
+        controller.prepareInterfaceToProvideCredential(for: request)
         await controller.prepareTask?.value
+        #expect(harness.store.status == .unlocked)
+        #expect(harness.biometrics.callCount == 1)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
 
-        #expect(responder.completedPasskeyAssertions.isEmpty)
-        #expect(viewModel.isPasskeyAssertionPromptMode)
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedCredentials.map(\.password) == ["BankPassword"])
 
-        await viewModel.confirmPendingPasskeyAssertion(responder: responder)
+        try await harness.store.lock()
+        harness.biometrics.nextResult = .failure(.cancelled)
+        controller.prepareInterfaceToProvideCredential(for: request)
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .locked)
+        #expect(responder.completedCredentials.count == 1)
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.unlockWithPassword(responder: responder)
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedCredentials.count == 2)
+        #expect(viewModel.masterPasswordPrompt == nil)
+
+        controller.prepareInterfaceToProvideCredential(for: request)
+        await controller.prepareTask?.value
+        #expect(responder.completedCredentials.count == 2)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        #expect(harness.engine.verifyMasterPasswordCallCount == 1)
+    }
+
+    @Test
+    @MainActor
+    func requiredUserVerificationRunsAFreshCheckWhenTheRequestHadNone() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let fixture = try makeAutoFillPasskeyFixture(rpId: "github.com", itemId: "gh-1", itemName: "GitHub")
+        harness.engine.storedItems = [fixture.item]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.required))
+        await controller.prepareTask?.value
+        #expect(harness.biometrics.authenticateCallCount == 1)
         #expect(responder.completedPasskeyAssertions.count == 1)
-        #expect(!viewModel.isPasskeyAssertionPromptMode)
+        let verified = try #require(responder.completedPasskeyAssertions.last)
+        try fixture.verifySignature(of: verified)
+        #expect(userVerifiedFlag(verified.authenticatorData))
+        #expect(harness.engine.lastAssertPasskeyRequest?.userVerified == true)
+
+        harness.biometrics.nextResult = .failure(.cancelled)
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.required))
+        await controller.prepareTask?.value
+        #expect(harness.biometrics.authenticateCallCount == 2)
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "GitHub")
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedPasskeyAssertions.count == 2)
+        #expect(userVerifiedFlag(try #require(responder.completedPasskeyAssertions.last).authenticatorData))
+
+        harness.biometrics.nextResult = .success(())
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.discouraged))
+        await controller.prepareTask?.value
+        #expect(harness.biometrics.authenticateCallCount == 2)
+        #expect(responder.completedPasskeyAssertions.count == 3)
+        let unverified = try #require(responder.completedPasskeyAssertions.last)
+        try fixture.verifySignature(of: unverified)
+        #expect(!userVerifiedFlag(unverified.authenticatorData))
+        #expect(harness.engine.lastAssertPasskeyRequest?.userVerified == false)
+
+        harness.biometrics.available = false
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.preferred))
+        await controller.prepareTask?.value
+        #expect(harness.biometrics.authenticateCallCount == 2)
+        #expect(responder.completedPasskeyAssertions.count == 3)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "GitHub")
+    }
+
+    @Test
+    @MainActor
+    func nonInteractivePasskeyRequestsRejectRequiredAndSignPreferredWithoutUserVerification() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let fixture = try makeAutoFillPasskeyFixture(rpId: "github.com", itemId: "gh-1", itemName: "GitHub")
+        harness.engine.storedItems = [fixture.item]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.provideCredentialWithoutUserInteraction(for: fixture.request(.required))
+        await controller.assertionTask?.value
+        #expect(responder.completedPasskeyAssertions.isEmpty)
+        #expect(responder.cancelledErrors.last?.code == ASExtensionError.userInteractionRequired.rawValue)
+
+        controller.provideCredentialWithoutUserInteraction(for: fixture.request(.preferred))
+        await controller.assertionTask?.value
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        let assertion = try #require(responder.completedPasskeyAssertions.first)
+        try fixture.verifySignature(of: assertion)
+        #expect(!userVerifiedFlag(assertion.authenticatorData))
+        #expect(harness.engine.lastAssertPasskeyRequest?.userVerified == false)
+        #expect(harness.biometrics.authenticateCallCount == 0)
+    }
+
+    @Test
+    @MainActor
+    func anUnlockInTheSameRequestCountsAsUserVerification() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let fixture = try makeAutoFillPasskeyFixture(rpId: "github.com", itemId: "gh-1", itemName: "GitHub")
+        harness.engine.storedItems = [fixture.item]
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.required))
+        await controller.prepareTask?.value
+        #expect(harness.biometrics.callCount == 1)
+        #expect(harness.biometrics.authenticateCallCount == 0)
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        let afterBiometricUnlock = try #require(responder.completedPasskeyAssertions.last)
+        try fixture.verifySignature(of: afterBiometricUnlock)
+        #expect(userVerifiedFlag(afterBiometricUnlock.authenticatorData))
+
+        try await harness.store.lock()
+        harness.biometrics.nextResult = .failure(.cancelled)
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.required))
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .locked)
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.unlockWithPassword(responder: responder)
+        #expect(responder.completedPasskeyAssertions.count == 2)
+        #expect(userVerifiedFlag(try #require(responder.completedPasskeyAssertions.last).authenticatorData))
+        #expect(harness.biometrics.authenticateCallCount == 0)
+    }
+
+    @Test
+    @MainActor
+    func passkeyRegistrationReportsUserVerificationOnlyWhenItHappened() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let createClientDataJson = Data(#"{"type":"webauthn.create","challenge":"dXY","origin":"https://passkeys.example","crossOrigin":false}"#.utf8)
+        func registration(
+            _ preference: ASAuthorizationPublicKeyCredentialUserVerificationPreference,
+            userName: String
+        ) -> ASPasskeyCredentialRequest {
+            ASPasskeyCredentialRequest(
+                credentialIdentity: ASPasskeyCredentialIdentity(
+                    relyingPartyIdentifier: "passkeys.example",
+                    userName: userName,
+                    credentialID: Data(),
+                    userHandle: Data(userName.utf8),
+                    recordIdentifier: nil
+                ),
+                clientDataHash: Data(SHA256.hash(data: createClientDataJson)),
+                userVerificationPreference: preference,
+                supportedAlgorithms: [.ES256]
+            )
+        }
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareInterface(forPasskeyRegistration: registration(.required, userName: "first"))
+        await controller.prepareTask?.value
+        await viewModel.registerPasskeyAsNewLogin(responder: responder)
+        #expect(harness.biometrics.authenticateCallCount == 1)
+        #expect(responder.completedPasskeyRegistrations.count == 1)
+        #expect(harness.engine.lastCreatePasskeyRequest?.userVerified == true)
+
+        controller.prepareInterface(forPasskeyRegistration: registration(.discouraged, userName: "second"))
+        await controller.prepareTask?.value
+        await viewModel.registerPasskeyAsNewLogin(responder: responder)
+        #expect(harness.biometrics.authenticateCallCount == 1)
+        #expect(responder.completedPasskeyRegistrations.count == 2)
+        #expect(harness.engine.lastCreatePasskeyRequest?.userVerified == false)
     }
 }
