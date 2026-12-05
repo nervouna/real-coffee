@@ -154,6 +154,227 @@ struct iOSApiKeyAndEditorTests {
         #expect(details.scopes == "charges:read")
     }
 
+    private struct ApiKeyNoteFixture {
+        let label: String
+        let item: FfiVaultItem
+        let expectedKey: String
+    }
+
+    private static func field(
+        _ name: String?,
+        _ fieldType: FfiFieldType,
+        _ value: String?,
+        linkedId: UInt32? = nil
+    ) -> FfiVaultField {
+        FfiVaultField(name: name, fieldType: fieldType, value: value, linkedId: linkedId)
+    }
+
+    private static func apiKeyNote(id: String, fields: [FfiVaultField], notes: String? = nil) -> FfiVaultItem {
+        FfiVaultItem(
+            id: id,
+            organizationId: nil,
+            folderId: nil,
+            cipherType: .secureNote,
+            name: "Fixture \(id)",
+            notes: notes,
+            favorite: false,
+            reprompt: nil,
+            fields: fields,
+            login: nil,
+            secureNote: FfiVaultSecureNote(noteType: 0),
+            card: nil,
+            identity: nil,
+            passwordHistory: [],
+            collectionIds: [],
+            revisionDate: nil,
+            creationDate: nil,
+            deletedDate: nil
+        )
+    }
+
+    private static let fixtures: [ApiKeyNoteFixture] = [
+        ApiKeyNoteFixture(
+            label: "hidden secret before api_key",
+            item: apiKeyNote(id: "hidden-first", fields: [
+                field("recovery_secret", .hidden, "rs-1111"),
+                field("provider", .text, "Stripe"),
+                field("api_key", .hidden, "sk-2222"),
+            ]),
+            expectedKey: "sk-2222"
+        ),
+        ApiKeyNoteFixture(
+            label: "text token before hidden secrets",
+            item: apiKeyNote(id: "text-token", fields: [
+                field("token", .text, "  tok-3333  "),
+                field("webhook_secret", .hidden, "wh-4444"),
+                field("client_secret", .hidden, "cs-5555"),
+            ]),
+            expectedKey: "tok-3333"
+        ),
+        ApiKeyNoteFixture(
+            label: "metadata aliases and duplicate names",
+            item: apiKeyNote(id: "aliases", fields: [
+                field("vendor", .text, "OpenAI"),
+                field("environment", .text, "production"),
+                field("endpoint", .hidden, "https://api.openai.example/v1"),
+                field("api_key", .hidden, "sk-6666"),
+                field("provider", .text, "Shadow Provider"),
+                field("api_key", .hidden, "sk-dup-7777"),
+                field("scope", .text, "read"),
+            ]),
+            expectedKey: "sk-6666"
+        ),
+        ApiKeyNoteFixture(
+            label: "boolean, unnamed, linked and unknown field types",
+            item: apiKeyNote(id: "mixed-types", fields: [
+                field("legacy", .other(code: 9), "lg-8888"),
+                field("rotated", .boolean, "true"),
+                field("api_key", .hidden, "sk-9999"),
+                field(nil, .boolean, "false"),
+                field(nil, .text, "orphan"),
+                field("empty_value", .text, nil),
+                field("blank_secret", .hidden, ""),
+                field("linked_user", .linked, nil, linkedId: 100),
+            ]),
+            expectedKey: "sk-9999"
+        ),
+        ApiKeyNoteFixture(
+            label: "primary secret only in notes",
+            item: apiKeyNote(
+                id: "notes-only",
+                fields: [
+                    field("env", .text, "staging"),
+                    field("rotated", .boolean, "false"),
+                ],
+                notes: "provider: Acme\ntoken: tok-notes-1212"
+            ),
+            expectedKey: "tok-notes-1212"
+        ),
+        ApiKeyNoteFixture(
+            label: "1Password API credential",
+            item: apiKeyNote(id: "one-password", fields: [
+                field("type", .text, "API Credential"),
+                field("username", .text, "svc-user"),
+                field("password", .hidden, "pw-1313"),
+                field("credential", .text, "cred-1414"),
+                field("hostname", .text, "api.example.com"),
+            ]),
+            expectedKey: "cred-1414"
+        ),
+    ]
+
+    private static func fixture(_ id: String) throws -> FfiVaultItem {
+        try #require(fixtures.first(where: { $0.item.id == id })).item
+    }
+
+    @MainActor
+    private static func signedInHarness() async throws -> iOSTestStoreHarness {
+        let harness = iOSTestStoreHarness.make()
+        harness.engine.storedItems = fixtures.map(\.item)
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        return harness
+    }
+
+    @Test
+    @MainActor
+    func savingAnUneditedApiKeyNoteKeepsEveryFieldAndTheParsedPrimarySecret() async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+
+        for fixture in Self.fixtures {
+            let extracted = try #require(harness.store.extractApiKeyNote(fixture.item), "\(fixture.label)")
+            let before = StructuredApiKeyDetails.parse(from: fixture.item, extracted: extracted)
+            #expect(before.apiKey == fixture.expectedKey, "\(fixture.label)")
+
+            let editor = StructuredApiKeyEditorViewModel(editing: fixture.item, extracted: extracted)
+            #expect(editor.apiKey == fixture.expectedKey, "\(fixture.label)")
+            let saved = try #require(await editor.save(store: harness.store), "\(fixture.label)")
+
+            #expect(saved.fields == fixture.item.fields, "\(fixture.label)")
+            #expect(saved.notes == fixture.item.notes, "\(fixture.label)")
+            let after = StructuredApiKeyDetails.parse(from: saved, extracted: harness.store.extractApiKeyNote(saved))
+            #expect(after == before, "\(fixture.label)")
+        }
+    }
+
+    @Test
+    @MainActor
+    func editingThePrimarySecretRewritesOnlyTheParsedFieldAndKeepsItsType() async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+
+        let expectations: [(id: String, newKey: String, expectedFields: [FfiVaultField])] = [
+            ("hidden-first", "sk-rotated", [
+                Self.field("recovery_secret", .hidden, "rs-1111"),
+                Self.field("provider", .text, "Stripe"),
+                Self.field("api_key", .hidden, "sk-rotated"),
+            ]),
+            ("text-token", "tok-rotated", [
+                Self.field("token", .text, "tok-rotated"),
+                Self.field("webhook_secret", .hidden, "wh-4444"),
+                Self.field("client_secret", .hidden, "cs-5555"),
+            ]),
+            ("notes-only", "tok-notes-rotated", [
+                Self.field("env", .text, "staging"),
+                Self.field("rotated", .boolean, "false"),
+                Self.field("token", .hidden, "tok-notes-rotated"),
+            ]),
+        ]
+
+        for expectation in expectations {
+            let item = try Self.fixture(expectation.id)
+            let editor = StructuredApiKeyEditorViewModel(
+                editing: item,
+                extracted: harness.store.extractApiKeyNote(item)
+            )
+            editor.apiKey = expectation.newKey
+            let saved = try #require(await editor.save(store: harness.store), "\(expectation.id)")
+
+            #expect(saved.fields == expectation.expectedFields, "\(expectation.id)")
+            #expect(saved.notes == item.notes, "\(expectation.id)")
+            let reparsed = StructuredApiKeyDetails.parse(from: saved, extracted: harness.store.extractApiKeyNote(saved))
+            #expect(reparsed.apiKey == expectation.newKey, "\(expectation.id)")
+        }
+    }
+
+    @Test
+    @MainActor
+    func editingExtraFieldsKeepsBooleanTypesAndLeavesOtherFieldsUntouched() async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+
+        let item = try Self.fixture("mixed-types")
+        let editor = StructuredApiKeyEditorViewModel(
+            editing: item,
+            extracted: harness.store.extractApiKeyNote(item)
+        )
+        let rotated = try #require(editor.extraFields.firstIndex(where: { $0.name == "rotated" }))
+        editor.extraFields[rotated].value = "false"
+        let orphan = try #require(editor.extraFields.first(where: { $0.value == "orphan" }))
+        editor.removeExtraField(id: orphan.id)
+        editor.addExtraField()
+        editor.extraFields[editor.extraFields.count - 1].name = "added_secret"
+        editor.extraFields[editor.extraFields.count - 1].value = "as-1515"
+        editor.extraFields[editor.extraFields.count - 1].secret = true
+
+        let saved = try #require(await editor.save(store: harness.store))
+
+        #expect(saved.fields == [
+            Self.field("legacy", .other(code: 9), "lg-8888"),
+            Self.field("rotated", .boolean, "false"),
+            Self.field("api_key", .hidden, "sk-9999"),
+            Self.field(nil, .boolean, "false"),
+            Self.field("empty_value", .text, nil),
+            Self.field("blank_secret", .hidden, ""),
+            Self.field("linked_user", .linked, nil, linkedId: 100),
+            Self.field("added_secret", .hidden, "as-1515"),
+        ])
+    }
+
     @Test
     @MainActor
     func itemEditorCreatesLoginCardIdentityAndSecureNote() async throws {
