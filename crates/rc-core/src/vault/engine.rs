@@ -13,8 +13,8 @@ use crate::model::{
 use crate::secret::{SecretBytes, SecretString};
 use crate::storage::{AccountRecord, VaultStorage};
 use crate::vault::codec::{
-    decrypt_cipher, decrypt_folder, encrypt_folder_request, encrypt_new_item, encrypt_update_item,
-    profile_to_domain,
+    build_user_key_verifier, decrypt_cipher, decrypt_folder, encrypt_folder_request,
+    encrypt_new_item, encrypt_update_item, profile_to_domain, verify_user_key_against_verifier,
 };
 use crate::vault::now_utc_iso8601;
 use base64::Engine;
@@ -22,9 +22,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
-use subtle::ConstantTimeEq;
-
-const USER_KEY_VERIFIER_PLAINTEXT: &[u8] = b"real-coffee:user-key-verifier:v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultStatus {
@@ -891,23 +888,6 @@ fn extract_jwt_subject(token: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-}
-
-fn build_user_key_verifier(user_key: &UserKey) -> Result<String, CoreError> {
-    EncString::encrypt(USER_KEY_VERIFIER_PLAINTEXT, user_key.as_symmetric_key())
-        .map(|enc| enc.to_string())
-}
-
-fn verify_user_key_against_verifier(user_key: &UserKey, verifier: &str) -> Result<(), CoreError> {
-    let parsed = EncString::parse(verifier)
-        .map_err(|_| CoreError::Auth("invalid stored user key verifier".to_owned()))?;
-    let decrypted = parsed
-        .decrypt(user_key.as_symmetric_key())
-        .map_err(|_| CoreError::Auth("invalid user key".to_owned()))?;
-    if !bool::from(decrypted.expose_secret().ct_eq(USER_KEY_VERIFIER_PLAINTEXT)) {
-        return Err(CoreError::Auth("invalid user key".to_owned()));
-    }
-    Ok(())
 }
 
 fn map_conflict_error(err: CoreError) -> CoreError {

@@ -4,6 +4,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use std::fmt;
+#[cfg(feature = "native")]
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 use zeroize::Zeroizing;
@@ -310,6 +311,7 @@ pub fn generate_totp(raw: &SecretString, timestamp_secs: u64) -> Result<TotpCode
     TotpConfig::parse(raw)?.generate_at(timestamp_secs)
 }
 
+#[cfg(feature = "native")]
 pub fn generate_totp_now(raw: &SecretString) -> Result<TotpCode, CoreError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

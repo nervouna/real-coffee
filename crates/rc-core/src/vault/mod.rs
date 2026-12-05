@@ -1,17 +1,26 @@
-mod codec;
+pub mod codec;
+#[cfg(feature = "native")]
 mod engine;
 
 #[cfg(test)]
+#[cfg(feature = "native")]
 mod tests;
 
+#[cfg(feature = "native")]
 pub use engine::{DeviceInfo, SessionTokens, SignInOutcome, SyncSummary, VaultEngine, VaultStatus};
 
+#[cfg(feature = "native")]
 pub(crate) fn now_utc_iso8601() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    format_utc_iso8601(secs)
+    now_utc_iso8601_at(secs)
+}
+
+#[must_use]
+pub fn now_utc_iso8601_at(epoch_secs: u64) -> String {
+    format_utc_iso8601(epoch_secs)
 }
 
 fn format_utc_iso8601(epoch_secs: u64) -> String {

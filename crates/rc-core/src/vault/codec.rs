@@ -7,8 +7,13 @@ use crate::model::{
     VaultItem, VaultLogin, VaultLoginUri, VaultPasswordHistory, VaultProfile, VaultSecureNote,
 };
 use crate::secret::SecretString;
+#[cfg(feature = "native")]
 use crate::vault::now_utc_iso8601;
+use crate::vault::now_utc_iso8601_at;
 use std::collections::BTreeMap;
+use subtle::ConstantTimeEq;
+
+const USER_KEY_VERIFIER_PLAINTEXT: &[u8] = b"real-coffee:user-key-verifier:v1";
 
 enum CipherKey<'a> {
     Borrowed(&'a SymmetricKey),
@@ -317,6 +322,7 @@ fn build_cipher_request(
     body: &CipherBody<'_>,
     existing: Option<&Cipher>,
     revision_override: Option<String>,
+    now_iso8601: Option<&str>,
     key: &SymmetricKey,
 ) -> Result<CipherRequest, CoreError> {
     if body.name.trim().is_empty() {
@@ -339,7 +345,7 @@ fn build_cipher_request(
 
     req.login = body
         .login
-        .map(|l| encrypt_login(l, existing_login, password_changed, key))
+        .map(|l| encrypt_login(l, existing_login, password_changed, now_iso8601, key))
         .transpose()?;
     req.secure_note = body.secure_note.map(|n| SecureNote {
         note_type: n.note_type,
@@ -425,14 +431,31 @@ pub fn encrypt_new_item(
         card: item.card.as_ref(),
         identity: item.identity.as_ref(),
     };
-    build_cipher_request(&body, None, None, user_key.as_symmetric_key())
+    build_cipher_request(&body, None, None, None, user_key.as_symmetric_key())
 }
 
+#[cfg(feature = "native")]
 pub fn encrypt_update_item(
     existing: &Cipher,
     item: &VaultItem,
     user_key: &UserKey,
 ) -> Result<CipherRequest, CoreError> {
+    let now = now_utc_iso8601();
+    encrypt_update_item_at(existing, item, user_key, &now)
+}
+
+pub fn encrypt_update_item_at(
+    existing: &Cipher,
+    item: &VaultItem,
+    user_key: &UserKey,
+    now_iso8601: &str,
+) -> Result<CipherRequest, CoreError> {
+    let trimmed_now = now_iso8601.trim();
+    if trimmed_now.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "timestamp cannot be empty".to_owned(),
+        ));
+    }
     let key_holder = resolve_cipher_key(existing, user_key)?;
     let body = CipherBody {
         organization_id: &item.organization_id,
@@ -452,8 +475,19 @@ pub fn encrypt_update_item(
         &body,
         Some(existing),
         item.revision_date.clone(),
+        Some(trimmed_now),
         key_holder.as_key(),
     )
+}
+
+pub fn encrypt_update_item_at_epoch(
+    existing: &Cipher,
+    item: &VaultItem,
+    user_key: &UserKey,
+    epoch_secs: u64,
+) -> Result<CipherRequest, CoreError> {
+    let now = now_utc_iso8601_at(epoch_secs);
+    encrypt_update_item_at(existing, item, user_key, &now)
 }
 
 fn encrypt_fields(
@@ -493,6 +527,7 @@ fn encrypt_login(
     login: &VaultLogin,
     existing: Option<&Login>,
     password_changed: bool,
+    now_iso8601: Option<&str>,
     key: &SymmetricKey,
 ) -> Result<Login, CoreError> {
     let existing_uris = existing.and_then(|l| l.uris.as_deref());
@@ -551,7 +586,7 @@ fn encrypt_login(
         && login.password.is_some()
         && login.password_revision_date.as_ref() == existing_pw_rev
     {
-        Some(now_utc_iso8601())
+        now_iso8601.map(str::to_owned)
     } else {
         login
             .password_revision_date
@@ -671,4 +706,87 @@ pub fn profile_to_domain(profile: &Profile) -> Result<VaultProfile, CoreError> {
         security_stamp: profile.security_stamp.clone(),
         kdf: profile.kdf_config()?,
     })
+}
+
+pub fn build_user_key_verifier(user_key: &UserKey) -> Result<String, CoreError> {
+    EncString::encrypt(USER_KEY_VERIFIER_PLAINTEXT, user_key.as_symmetric_key())
+        .map(|enc| enc.to_string())
+}
+
+pub fn verify_user_key_against_verifier(
+    user_key: &UserKey,
+    verifier: &str,
+) -> Result<(), CoreError> {
+    let parsed = EncString::parse(verifier)
+        .map_err(|_| CoreError::Auth("invalid stored user key verifier".to_owned()))?;
+    let decrypted = parsed
+        .decrypt(user_key.as_symmetric_key())
+        .map_err(|_| CoreError::Auth("invalid user key".to_owned()))?;
+    if !bool::from(decrypted.expose_secret().ct_eq(USER_KEY_VERIFIER_PLAINTEXT)) {
+        return Err(CoreError::Auth("invalid user key".to_owned()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Cipher;
+    use crate::vault::now_utc_iso8601_at;
+    use serde_json::json;
+
+    #[test]
+    fn deterministic_timestamp_and_update_at_helpers_preserve_fields() {
+        assert_eq!(now_utc_iso8601_at(1_770_000_000), "2026-02-02T02:40:00Z");
+
+        let user_key = UserKey::generate().unwrap();
+        let verifier = build_user_key_verifier(&user_key).unwrap();
+        verify_user_key_against_verifier(&user_key, &verifier).unwrap();
+
+        let wrong_key = UserKey::generate().unwrap();
+        assert!(verify_user_key_against_verifier(&wrong_key, &verifier).is_err());
+
+        let raw_cipher: Cipher = serde_json::from_value(json!({
+            "object": "cipher",
+            "id": "c-1",
+            "type": 1,
+            "name": EncString::encrypt(b"Site", user_key.as_symmetric_key()).unwrap().to_string(),
+            "favorite": false,
+            "revisionDate": "2026-01-01T00:00:00Z",
+            "futureCipherProp": "kept",
+            "login": {
+                "username": EncString::encrypt(b"alice", user_key.as_symmetric_key()).unwrap().to_string(),
+                "password": EncString::encrypt(b"old-pw", user_key.as_symmetric_key()).unwrap().to_string(),
+                "uris": [
+                    {
+                        "uri": EncString::encrypt(b"https://example.com", user_key.as_symmetric_key()).unwrap().to_string(),
+                        "match": 0,
+                        "uriChecksum": "sum-1",
+                        "futureUriProp": "kept-uri"
+                    }
+                ],
+                "futureLoginProp": "kept-login"
+            }
+        }))
+        .unwrap();
+
+        let mut item = decrypt_cipher(&raw_cipher, &user_key).unwrap();
+        item.login.as_mut().unwrap().password = Some(SecretString::new("new-pw"));
+
+        let req =
+            encrypt_update_item_at(&raw_cipher, &item, &user_key, "2026-02-02T02:40:00Z").unwrap();
+        let req_json = serde_json::to_value(&req).unwrap();
+        assert_eq!(req_json["futureCipherProp"], json!("kept"));
+        assert_eq!(req_json["login"]["futureLoginProp"], json!("kept-login"));
+        assert_eq!(
+            req_json["login"]["uris"][0]["futureUriProp"],
+            json!("kept-uri")
+        );
+        assert_eq!(req_json["login"]["uris"][0]["uriChecksum"], json!("sum-1"));
+        assert_eq!(
+            req_json["login"]["passwordRevisionDate"],
+            json!("2026-02-02T02:40:00Z")
+        );
+        assert_eq!(req_json["passwordHistory"].as_array().unwrap().len(), 1);
+    }
 }
