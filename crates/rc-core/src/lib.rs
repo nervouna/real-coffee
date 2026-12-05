@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod error;
 pub mod generator;
 pub mod model;
+pub mod passkey;
 pub mod search;
 pub mod secret;
 #[cfg(feature = "native")]

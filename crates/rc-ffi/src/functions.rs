@@ -1,12 +1,15 @@
 use crate::error::FfiError;
 use crate::types::{
-    FfiApiKeyNote, FfiFrecencyEntry, FfiPassphraseOptions, FfiPasswordAssessment,
-    FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiTotpCode, FfiUriMatchMode, FfiVaultItem,
-    FfiWatchtowerReport, NewFfiApiKeyNote, NewFfiVaultItem,
+    FfiApiKeyNote, FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCreatePasskeyRequest,
+    FfiCreatePasskeyResult, FfiFrecencyEntry, FfiPassphraseOptions, FfiPasswordAssessment,
+    FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiTotpCode, FfiUriMatchMode,
+    FfiVaultFido2Credential, FfiVaultItem, FfiVaultPasskeyEntry, FfiWatchtowerReport,
+    NewFfiApiKeyNote, NewFfiVaultItem,
 };
 use rc_core::api_key::NewApiKeyNote;
 use rc_core::generator::{PassphraseOptions, PasswordOptions};
-use rc_core::model::{VaultFolder, VaultItem};
+use rc_core::model::{VaultFido2Credential, VaultFolder, VaultItem};
+use rc_core::passkey::{AssertPasskeyRequest, CreatePasskeyRequest};
 use rc_core::search::{FrecencyEntry, SearchQuery};
 use rc_core::secret::SecretString;
 use rc_core::uri::UriMatchMode;
@@ -167,4 +170,63 @@ pub fn assess_password(password: String) -> FfiPasswordAssessment {
 pub fn analyze_vault(items: Vec<FfiVaultItem>) -> FfiWatchtowerReport {
     let core_items: Vec<VaultItem> = items.into_iter().map(VaultItem::from).collect();
     FfiWatchtowerReport::from(&rc_core::watchtower::analyze_vault(&core_items))
+}
+
+#[uniffi::export]
+pub fn find_matching_passkeys(
+    items: Vec<FfiVaultItem>,
+    rp_id: String,
+    allow_credential_ids: Vec<Vec<u8>>,
+) -> Result<Vec<FfiVaultPasskeyEntry>, FfiError> {
+    let core_items: Vec<VaultItem> = items.into_iter().map(VaultItem::from).collect();
+    let matches =
+        rc_core::passkey::find_matching_passkeys(&core_items, &rp_id, &allow_credential_ids)?;
+    Ok(matches
+        .into_iter()
+        .map(|matched| FfiVaultPasskeyEntry {
+            item_id: matched.item.id.clone(),
+            item_name: matched.item.name.clone(),
+            username: matched.item.login.as_ref().and_then(|l| l.username.clone()),
+            credential_index: u32::try_from(matched.credential_index).unwrap_or(u32::MAX),
+            credential: FfiVaultFido2Credential::from(matched.credential),
+            credential_id_raw: matched.credential_id_raw,
+            credential_id_b64: matched.credential_id_b64,
+        })
+        .collect())
+}
+
+#[uniffi::export]
+pub fn create_passkey_credential(
+    request: FfiCreatePasskeyRequest,
+) -> Result<FfiCreatePasskeyResult, FfiError> {
+    let core_req = CreatePasskeyRequest::try_from(request)?;
+    let created = rc_core::passkey::create_passkey(&core_req)?;
+    Ok(FfiCreatePasskeyResult::from(&created))
+}
+
+#[uniffi::export]
+pub fn assert_passkey_credential(
+    credential: FfiVaultFido2Credential,
+    request: FfiAssertPasskeyRequest,
+) -> Result<FfiAssertPasskeyResult, FfiError> {
+    let core_cred = VaultFido2Credential::from(credential);
+    let core_req = AssertPasskeyRequest::try_from(request)?;
+    let asserted = rc_core::passkey::assert_passkey(&core_cred, &core_req)?;
+    Ok(FfiAssertPasskeyResult::from(&asserted))
+}
+
+#[uniffi::export]
+pub fn verify_passkey_signature(
+    public_key_cose: Vec<u8>,
+    authenticator_data: Vec<u8>,
+    client_data_json: Vec<u8>,
+    signature: Vec<u8>,
+) -> Result<(), FfiError> {
+    rc_core::passkey::cose::verify_cose_assertion_signature(
+        &public_key_cose,
+        &authenticator_data,
+        &client_data_json,
+        &signature,
+    )
+    .map_err(FfiError::from)
 }

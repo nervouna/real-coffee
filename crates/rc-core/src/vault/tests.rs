@@ -1240,3 +1240,230 @@ async fn export_and_attach_session_tokens_for_keystore() {
         Err(CoreError::SignedOut)
     ));
 }
+
+async fn mount_passkey_create_and_update_mocks(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .and(header("authorization", "Bearer token-access-1"))
+        .respond_with(|req: &wiremock::Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["object"] = json!("cipher");
+            body["id"] = json!("cipher-passkey-1");
+            body["revisionDate"] = json!("2026-05-01T00:00:00Z");
+            body["creationDate"] = json!("2026-05-01T00:00:00Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-passkey-1"))
+        .and(header("authorization", "Bearer token-access-1"))
+        .respond_with(|req: &wiremock::Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["object"] = json!("cipher");
+            body["id"] = json!("cipher-passkey-1");
+            body["revisionDate"] = json!("2026-05-01T00:01:00Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(2)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn vault_engine_passkey_create_list_and_counter_persistence() {
+    use crate::passkey::cose::verify_cose_signature;
+    use crate::passkey::{
+        AssertPasskeyRequest, ClientDataInput, CreatePasskeyRequest, VaultAssertPasskeySpec,
+        VaultCreatePasskeySpec,
+    };
+    use sha2::{Digest, Sha256};
+
+    let server = MockServer::start().await;
+    let (engine, user_key) = setup_synced_engine(&server, "pk@example.com", "pw-passkey").await;
+    mount_passkey_create_and_update_mocks(&server).await;
+
+    let created = engine
+        .create_passkey(&VaultCreatePasskeySpec {
+            request: CreatePasskeyRequest {
+                rp_id: "example.com".to_owned(),
+                rp_name: Some("Example".to_owned()),
+                user_handle: SecretBytes::new(b"uid-42".to_vec()),
+                user_name: "pk@example.com".to_owned(),
+                user_display_name: Some("PK User".to_owned()),
+                client_data: ClientDataInput::BuildFromChallenge {
+                    challenge: b"reg-challenge-1".to_vec(),
+                    origin: Some("https://login.example.com".to_owned()),
+                    cross_origin: false,
+                },
+                pub_key_cred_params: vec![-7],
+                discoverable: true,
+                user_verified: true,
+                creation_date: None,
+            },
+            target_item_id: None,
+            item_name: Some("Example Passkey".to_owned()),
+            exclude_credential_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(created.item.id, "cipher-passkey-1");
+    assert_eq!(created.item.name, "Example Passkey");
+    assert!(created.response.credential.creation_date.is_some());
+
+    let listed = engine.list_passkeys_for_rp("app.example.com", &[]).unwrap();
+    assert!(listed.iter().any(|entry| {
+        entry.item_id == "cipher-passkey-1"
+            && entry.credential_id_raw == created.response.credential_id_raw
+    }));
+
+    let mut stored_item = engine.get_item("cipher-passkey-1").unwrap();
+    stored_item.login.as_mut().unwrap().fido2_credentials[0].counter = Some("4".to_owned());
+    let _ = engine.update_item(&stored_item).await.unwrap();
+
+    let asserted = engine
+        .assert_passkey(&VaultAssertPasskeySpec {
+            item_id: Some("cipher-passkey-1".to_owned()),
+            credential_id: Some(created.response.credential_id_raw.clone()),
+            request: AssertPasskeyRequest {
+                rp_id: "example.com".to_owned(),
+                client_data: ClientDataInput::BuildFromChallenge {
+                    challenge: b"auth-challenge-1".to_vec(),
+                    origin: Some("https://app.example.com".to_owned()),
+                    cross_origin: false,
+                },
+                user_verified: true,
+            },
+        })
+        .await
+        .unwrap();
+
+    assert!(asserted.response.counter_updated);
+    assert_eq!(asserted.response.credential.counter.as_deref(), Some("5"));
+
+    let mut signed = asserted.response.authenticator_data.clone();
+    signed.extend_from_slice(&Sha256::digest(&asserted.response.client_data_json));
+    verify_cose_signature(
+        &created.response.public_key_cose,
+        &signed,
+        &asserted.response.signature,
+    )
+    .unwrap();
+
+    let cached_cipher = engine
+        .storage()
+        .get_cipher("cipher-passkey-1")
+        .unwrap()
+        .unwrap();
+    let decrypted = crate::vault::codec::decrypt_cipher(&cached_cipher, &user_key).unwrap();
+    assert_eq!(
+        decrypted.login.as_ref().unwrap().fido2_credentials[0]
+            .counter
+            .as_deref(),
+        Some("5")
+    );
+}
+
+#[tokio::test]
+async fn vault_engine_passkey_attach_and_exclude_credentials_work() {
+    use crate::passkey::{ClientDataInput, CreatePasskeyRequest, VaultCreatePasskeySpec};
+
+    let server = MockServer::start().await;
+    let (engine, _user_key) = setup_synced_engine(&server, "pk2@example.com", "pw-passkey2").await;
+
+    let existing_cred_raw = crate::passkey::parse_credential_id(
+        engine
+            .get_item("cipher-login-1")
+            .unwrap()
+            .login
+            .as_ref()
+            .unwrap()
+            .fido2_credentials[0]
+            .credential_id
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+
+    let conflict = engine
+        .create_passkey(&VaultCreatePasskeySpec {
+            request: CreatePasskeyRequest {
+                rp_id: "example.com".to_owned(),
+                rp_name: None,
+                user_handle: SecretBytes::new(b"uid-42".to_vec()),
+                user_name: "pk2@example.com".to_owned(),
+                user_display_name: None,
+                client_data: ClientDataInput::BuildFromChallenge {
+                    challenge: b"reg-challenge-2".to_vec(),
+                    origin: Some("https://example.com".to_owned()),
+                    cross_origin: false,
+                },
+                pub_key_cred_params: vec![-7],
+                discoverable: true,
+                user_verified: true,
+                creation_date: None,
+            },
+            target_item_id: None,
+            item_name: None,
+            exclude_credential_ids: vec![existing_cred_raw],
+        })
+        .await;
+    assert!(matches!(conflict, Err(CoreError::Conflict(_))));
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-login-1"))
+        .and(header("authorization", "Bearer token-access-1"))
+        .respond_with(|req: &wiremock::Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["object"] = json!("cipher");
+            body["id"] = json!("cipher-login-1");
+            body["revisionDate"] = json!("2026-05-01T00:02:00Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let attached = engine
+        .create_passkey(&VaultCreatePasskeySpec {
+            request: CreatePasskeyRequest {
+                rp_id: "example.com".to_owned(),
+                rp_name: Some("Example".to_owned()),
+                user_handle: SecretBytes::new(b"uid-43".to_vec()),
+                user_name: "alice@example.com".to_owned(),
+                user_display_name: None,
+                client_data: ClientDataInput::BuildFromChallenge {
+                    challenge: b"reg-challenge-attach".to_vec(),
+                    origin: Some("https://example.com".to_owned()),
+                    cross_origin: false,
+                },
+                pub_key_cred_params: vec![-8],
+                discoverable: true,
+                user_verified: true,
+                creation_date: None,
+            },
+            target_item_id: Some("cipher-login-1".to_owned()),
+            item_name: None,
+            exclude_credential_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(attached.item.id, "cipher-login-1");
+    assert_eq!(
+        attached
+            .item
+            .login
+            .as_ref()
+            .unwrap()
+            .fido2_credentials
+            .len(),
+        2
+    );
+    assert_eq!(
+        attached.response.credential.key_algorithm.as_deref(),
+        Some("EdDSA")
+    );
+}
