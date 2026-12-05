@@ -336,6 +336,8 @@ def cleanup(
             if child.is_symlink() or not child.is_dir():
                 continue
             child_real = pathlib.Path(os.path.realpath(child))
+            if child_real in registered_paths:
+                continue
             if overlaps_registered(child_real, registered_paths):
                 skipped_worktrees.append({"path": str(child_real), "reason": "registered worktree"})
                 continue

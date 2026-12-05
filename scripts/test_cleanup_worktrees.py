@@ -316,6 +316,20 @@ class CleanupWorktreesTest(unittest.TestCase):
         skipped_by_path = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
         self.assertEqual(skipped_by_path[str(group)], "registered worktree")
 
+    def test_dry_run_does_not_list_removed_worktree_as_skipped(self) -> None:
+        merged_wt = self.create_worktree("22-merged", "22-merged")
+        (merged_wt / "m.txt").write_text("m\n", encoding="utf-8")
+        run_git(merged_wt, "add", "m.txt")
+        run_git(merged_wt, "commit", "-m", "merged")
+        run_git(self.repo, "merge", "--ff-only", "22-merged")
+        run_git(self.repo, "push", "origin", "main")
+
+        summary = self.invoke_cli("--dry-run")
+
+        self.assertEqual(summary["removedWorktrees"], [str(merged_wt)])
+        skipped_paths = [item["path"] for item in summary["skippedWorktrees"]]
+        self.assertNotIn(str(merged_wt), skipped_paths)
+
     def test_worktree_with_missing_metadata_is_skipped(self) -> None:
         orphan = self.create_worktree("21-orphan", "21-orphan")
         (orphan / "work.txt").write_text("keep\n", encoding="utf-8")
