@@ -15,6 +15,7 @@ final class BrowserBridgeViewModel {
     var errorMessage: String?
     private(set) var installedBrowsers: [NativeMessagingBrowser] = []
 
+    let supportedBrowserNames = NativeMessagingBrowser.supported.map(\.displayName).joined(separator: ", ")
     let hostBinaryPath: String?
     private let userDefaults: UserDefaults?
     private let applicationSupportDirectory: URL?

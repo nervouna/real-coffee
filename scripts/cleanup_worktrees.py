@@ -4,12 +4,15 @@ import json
 import os
 import pathlib
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
 
 
 PROTECTED_BRANCHES = {"main", "master"}
+ISOLATION_BRANCH_PREFIX = "worktree-agent-"
+LOCK_PID_PATTERN = re.compile(r"\(pid (\d+)[ )]")
 
 
 def is_under(path: pathlib.Path, parent: pathlib.Path) -> bool:
@@ -75,6 +78,7 @@ def parse_worktree_list(repo: pathlib.Path) -> list[dict[str, object]]:
                 "head": None,
                 "branch": None,
                 "locked": False,
+                "lock_reason": "",
                 "prunable": False,
                 "bare": False,
             }
@@ -89,6 +93,7 @@ def parse_worktree_list(repo: pathlib.Path) -> list[dict[str, object]]:
                     current["branch"] = ref
             elif line == "locked" or line.startswith("locked "):
                 current["locked"] = True
+                current["lock_reason"] = line[len("locked") :].strip()
             elif line == "prunable" or line.startswith("prunable "):
                 current["prunable"] = True
             elif line == "bare":
@@ -98,6 +103,29 @@ def parse_worktree_list(repo: pathlib.Path) -> list[dict[str, object]]:
         entries.append(current)
 
     return entries
+
+
+def lock_pid(reason: str) -> int | None:
+    match = LOCK_PID_PATTERN.search(reason)
+    if match is None:
+        return None
+    pid = int(match.group(1))
+    return pid if pid > 0 else None
+
+
+def pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def lock_is_stale(reason: str) -> bool:
+    pid = lock_pid(reason)
+    return pid is not None and not pid_is_alive(pid)
 
 
 def list_active_cwds() -> tuple[bool, list[pathlib.Path]]:
@@ -237,6 +265,48 @@ def find_derived_data_plist(entry: pathlib.Path) -> pathlib.Path | None:
     return None
 
 
+def remove_orphan_isolation_branches(
+    repo: pathlib.Path,
+    base_ref: str,
+    dry_run: bool,
+    removed_paths: set[pathlib.Path],
+    already_removed: set[str],
+) -> list[str]:
+    remaining = [
+        entry
+        for entry in parse_worktree_list(repo)
+        if pathlib.Path(str(entry["path"])) not in removed_paths
+    ]
+    checked_out = {str(entry["branch"]) for entry in remaining if isinstance(entry["branch"], str)}
+    checked_out |= {
+        f"worktree-{pathlib.Path(str(entry['path'])).name}"
+        for entry in remaining
+        if pathlib.Path(str(entry["path"])).name.startswith("agent-")
+    }
+    listing = run_git(
+        repo,
+        "for-each-ref",
+        "--format=%(refname:short) %(objectname)",
+        f"refs/heads/{ISOLATION_BRANCH_PREFIX}*",
+    )
+    if listing.returncode != 0:
+        return []
+
+    deleted: list[str] = []
+    for line in listing.stdout.splitlines():
+        name, _, oid = line.partition(" ")
+        if not name.startswith(ISOLATION_BRANCH_PREFIX) or not oid:
+            continue
+        if name in already_removed or name in checked_out:
+            continue
+        if not is_ancestor(repo, oid, base_ref):
+            continue
+        if not dry_run and run_git(repo, "branch", "-D", "--", name).returncode != 0:
+            continue
+        deleted.append(name)
+    return deleted
+
+
 def cleanup(
     repo: pathlib.Path,
     worktree_dir: pathlib.Path,
@@ -244,9 +314,13 @@ def cleanup(
     base_ref: str,
     dry_run: bool,
     offline: bool,
+    agent_worktree_dir: pathlib.Path | None = None,
 ) -> dict[str, object]:
     repo_real = pathlib.Path(os.path.realpath(repo))
     worktree_dir_real = pathlib.Path(os.path.realpath(worktree_dir))
+    agent_dir_real = pathlib.Path(
+        os.path.realpath(agent_worktree_dir or repo_real / ".claude" / "worktrees")
+    )
     derived_data_real = pathlib.Path(os.path.realpath(derived_data_dir))
 
     worktrees = parse_worktree_list(repo_real)
@@ -275,7 +349,7 @@ def cleanup(
         if bool(entry["prunable"]) or not wt_path.exists():
             continue
 
-        if not is_under(wt_path, worktree_dir_real):
+        if not (is_under(wt_path, worktree_dir_real) or is_under(wt_path, agent_dir_real)):
             skipped_worktrees.append({"path": str(wt_path), "reason": "outside worktree-dir"})
             continue
 
@@ -283,9 +357,12 @@ def cleanup(
             skipped_worktrees.append({"path": str(wt_path), "reason": "protected branch"})
             continue
 
+        stale_lock = False
         if bool(entry["locked"]):
-            skipped_worktrees.append({"path": str(wt_path), "reason": "locked worktree"})
-            continue
+            if not lock_is_stale(str(entry["lock_reason"])):
+                skipped_worktrees.append({"path": str(wt_path), "reason": "locked worktree"})
+                continue
+            stale_lock = True
 
         if not cwd_ok:
             skipped_worktrees.append({"path": str(wt_path), "reason": "process check failed"})
@@ -315,6 +392,11 @@ def cleanup(
             if branch and branch not in PROTECTED_BRANCHES:
                 removed_branches.append(branch)
         else:
+            if stale_lock:
+                unlock_res = run_git(repo_real, "worktree", "unlock", str(wt_path))
+                if unlock_res.returncode != 0:
+                    skipped_worktrees.append({"path": str(wt_path), "reason": "locked worktree"})
+                    continue
             rm_res = run_git(repo_real, "worktree", "remove", "--", str(wt_path))
             if rm_res.returncode != 0:
                 skipped_worktrees.append(
@@ -330,6 +412,16 @@ def cleanup(
 
     if not dry_run:
         run_git(repo_real, "worktree", "prune")
+
+    removed_branches.extend(
+        remove_orphan_isolation_branches(
+            repo_real,
+            base_ref,
+            dry_run,
+            {pathlib.Path(p) for p in removed_worktrees},
+            set(removed_branches),
+        )
+    )
 
     if worktree_dir_real.is_dir():
         for child in sorted(worktree_dir_real.iterdir()):
@@ -399,12 +491,18 @@ def cleanup(
                 continue
 
             ws_real = pathlib.Path(os.path.realpath(raw_ws))
-            if not is_under(ws_real, worktree_dir_real):
+            root_dir = next(
+                (d for d in (worktree_dir_real, agent_dir_real) if is_under(ws_real, d)),
+                None,
+            )
+            if root_dir is None:
                 continue
-            if ws_real == main_checkout or is_under(ws_real, main_checkout):
+            if root_dir != agent_dir_real and (
+                ws_real == main_checkout or is_under(ws_real, main_checkout)
+            ):
                 continue
 
-            wt_entry_root = worktree_dir_real / ws_real.relative_to(worktree_dir_real).parts[0]
+            wt_entry_root = root_dir / ws_real.relative_to(root_dir).parts[0]
             if dry_run:
                 ws_gone = (not ws_real.exists() and not wt_entry_root.exists()) or any(
                     wt_entry_root == wt or ws_real == wt or is_under(ws_real, wt)

@@ -1,6 +1,7 @@
 import { safeErrorMessage } from "../shared/redact.ts";
 import {
   VaultError,
+  isRepromptSummary,
   type ActiveVaultTransport,
   type NewVaultItem,
   type PasskeyAssertParams,
@@ -11,12 +12,12 @@ import {
   type PasskeySummary,
   type PassphraseOptions,
   type PasswordOptions,
+  type ReleasedVaultItem,
   type SyncResult,
   type TotpCode,
   type UpdateVaultItem,
   type UriMatchMode,
   type VaultErrorCode,
-  type VaultItem,
   type VaultItemSummary,
   type VaultStatus,
 } from "../shared/types.ts";
@@ -83,6 +84,7 @@ const KNOWN_NATIVE_ERROR_CODES = new Set<VaultErrorCode>([
   "biometricsUnavailable",
   "authFailed",
   "invalidRequest",
+  "repromptRequired",
   "notFound",
   "networkError",
   "syncInProgress",
@@ -315,6 +317,33 @@ function collectUpdateItemSecrets(item: UpdateVaultItem): string[] {
   return secrets;
 }
 
+function toReleasedItem(raw: ReleasedVaultItem): ReleasedVaultItem {
+  if (!isRepromptSummary(raw)) {
+    return raw;
+  }
+  return {
+    id: raw.id,
+    name: raw.name,
+    cipherType: raw.cipherType,
+    folderId: raw.folderId ?? null,
+    favorite: raw.favorite === true,
+    reprompt: raw.reprompt ?? null,
+    username: raw.username ?? null,
+    uris: (raw.uris ?? []).map((entry) => ({
+      uri: entry.uri ?? null,
+      matchType: entry.matchType ?? null,
+    })),
+    hasTotp: raw.hasTotp === true,
+    requiresReprompt: true,
+  };
+}
+
+function passkeyPayload(params: PasskeyCreateParams | PasskeyAssertParams): Record<string, unknown> {
+  const payload: Record<string, unknown> = { ...params };
+  delete payload.userVerified;
+  return payload;
+}
+
 export function toVaultStatus(
   raw: NativeVaultStatusRaw,
   transport: ActiveVaultTransport = "native",
@@ -484,11 +513,11 @@ export class NativeClient {
     return res.items;
   }
 
-  getItem(
+  async getItem(
     id: string,
     options: { recordUsage?: boolean; includeDeleted?: boolean } = {},
-  ): Promise<VaultItem> {
-    return this.call<VaultItem>(
+  ): Promise<ReleasedVaultItem> {
+    const item = await this.call<ReleasedVaultItem>(
       "getItem",
       {
         id,
@@ -497,6 +526,35 @@ export class NativeClient {
       },
       this.timeoutMs,
     );
+    return toReleasedItem(item);
+  }
+
+  async getItemWithMasterPassword(
+    id: string,
+    masterPassword: string,
+    options: { recordUsage?: boolean; includeDeleted?: boolean } = {},
+  ): Promise<ReleasedVaultItem> {
+    const item = await this.call<ReleasedVaultItem>(
+      "getItemWithMasterPassword",
+      {
+        id,
+        masterPassword,
+        recordUsage: options.recordUsage ?? false,
+        includeDeleted: options.includeDeleted ?? false,
+      },
+      this.interactiveTimeoutMs,
+      [masterPassword],
+    );
+    return toReleasedItem(item);
+  }
+
+  verifyMasterPassword(masterPassword: string): Promise<{ verified: true }> {
+    return this.call<{ verified: true }>(
+      "verifyMasterPassword",
+      { masterPassword },
+      this.interactiveTimeoutMs,
+      [masterPassword],
+    );
   }
 
   generateTotp(params: {
@@ -504,13 +562,18 @@ export class NativeClient {
     id?: string;
     secret?: string;
     timestampSecs?: number;
+    masterPassword?: string;
   }): Promise<TotpCode> {
-    const secrets = params.secret ? [params.secret] : [];
-    return this.call<TotpCode>("generateTotp", params, this.timeoutMs, secrets);
+    const secrets = [params.secret, params.masterPassword].filter(
+      (value): value is string => typeof value === "string" && value.length > 0,
+    );
+    const timeoutMs =
+      params.masterPassword === undefined ? this.timeoutMs : this.interactiveTimeoutMs;
+    return this.call<TotpCode>("generateTotp", params, timeoutMs, secrets);
   }
 
-  createItem(item: NewVaultItem): Promise<VaultItem> {
-    return this.call<VaultItem>(
+  async createItem(item: NewVaultItem): Promise<ReleasedVaultItem> {
+    const created = await this.call<ReleasedVaultItem>(
       "createItem",
       {
         name: item.name,
@@ -529,9 +592,10 @@ export class NativeClient {
       this.interactiveTimeoutMs,
       collectNewItemSecrets(item),
     );
+    return toReleasedItem(created);
   }
 
-  updateItem(item: UpdateVaultItem): Promise<VaultItem> {
+  async updateItem(item: UpdateVaultItem, masterPassword?: string): Promise<ReleasedVaultItem> {
     const params: Record<string, unknown> = { id: item.id };
     if (item.name !== undefined) params.name = item.name;
     if (item.folderId !== undefined) params.folderId = item.folderId;
@@ -543,13 +607,19 @@ export class NativeClient {
     if (item.secureNote !== undefined) params.secureNote = item.secureNote;
     if (item.card !== undefined) params.card = item.card;
     if (item.identity !== undefined) params.identity = item.identity;
+    const secrets = collectUpdateItemSecrets(item);
+    if (masterPassword !== undefined) {
+      params.masterPassword = masterPassword;
+      secrets.push(masterPassword);
+    }
 
-    return this.call<VaultItem>(
+    const updated = await this.call<ReleasedVaultItem>(
       "updateItem",
       params,
       this.interactiveTimeoutMs,
-      collectUpdateItemSecrets(item),
+      secrets,
     );
+    return toReleasedItem(updated);
   }
 
   generatePassword(options: PasswordOptions = {}): Promise<{ password: string }> {
@@ -575,7 +645,7 @@ export class NativeClient {
   createPasskey(params: PasskeyCreateParams): Promise<PasskeyCreateResult> {
     return this.call<PasskeyCreateResult>(
       "passkey_create",
-      { ...params },
+      passkeyPayload(params),
       this.interactiveTimeoutMs,
     );
   }
@@ -583,7 +653,7 @@ export class NativeClient {
   assertPasskey(params: PasskeyAssertParams): Promise<PasskeyAssertResult> {
     return this.call<PasskeyAssertResult>(
       "passkey_assert",
-      { ...params },
+      passkeyPayload(params),
       this.interactiveTimeoutMs,
     );
   }

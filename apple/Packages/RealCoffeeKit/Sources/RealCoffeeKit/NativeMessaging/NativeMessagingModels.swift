@@ -146,6 +146,7 @@ public enum NativeMessagingErrorCode: String, Codable, Sendable, Equatable {
     case networkError
     case syncInProgress
     case conflict
+    case repromptRequired
     case internalError
 }
 
@@ -303,6 +304,19 @@ public struct NativeVaultItemSummary: Codable, Sendable, Equatable {
     public let matchedFields: [String]
 }
 
+public struct NativeRepromptItemSummary: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let cipherType: String
+    public let folderId: String?
+    public let favorite: Bool
+    public let reprompt: UInt8?
+    public let username: String?
+    public let uris: [NativeVaultLoginUriDTO]
+    public let hasTotp: Bool
+    public let requiresReprompt: Bool
+}
+
 public struct NativeItemListResult: Codable, Sendable, Equatable {
     public let items: [NativeVaultItemSummary]
 
@@ -420,6 +434,21 @@ public struct NativeUnlockPasswordParams: Codable, Sendable, Equatable {
     public let masterPassword: String
 }
 
+public struct NativeVerifyMasterPasswordParams: Codable, Sendable, Equatable {
+    public let masterPassword: String
+}
+
+public struct NativeVerifyMasterPasswordResult: Codable, Sendable, Equatable {
+    public let verified: Bool
+}
+
+public struct NativeGetItemWithMasterPasswordParams: Codable, Sendable, Equatable {
+    public let id: String
+    public let masterPassword: String
+    public let recordUsage: Bool?
+    public let includeDeleted: Bool?
+}
+
 public struct NativeListItemsForUriParams: Codable, Sendable, Equatable {
     public let uri: String
     public let matchMode: String?
@@ -442,6 +471,7 @@ public struct NativeGenerateTotpParams: Codable, Sendable, Equatable {
     public let id: String?
     public let secret: String?
     public let timestampSecs: UInt64?
+    public let masterPassword: String?
 }
 
 public struct NativeCreateItemParams: Codable, Sendable, Equatable {
@@ -471,6 +501,7 @@ public struct NativeUpdateItemParams: Codable, Sendable, Equatable {
     public let secureNote: NativeVaultSecureNoteDTO?
     public let card: NativeVaultCardDTO?
     public let identity: NativeVaultIdentityDTO?
+    public let masterPassword: String?
 }
 
 public struct NativeCharClassRuleDTO: Codable, Sendable, Equatable {
@@ -598,6 +629,7 @@ public struct NativePasskeyCreateParams: Codable, Sendable, Equatable {
     public let pubKeyCredParams: [Int64]?
     public let discoverable: Bool?
     public let requireUserVerification: Bool?
+    public let userVerification: String?
     public let creationDate: String?
     public let targetItemId: String?
     public let itemName: String?
@@ -651,6 +683,7 @@ public struct NativePasskeyAssertParams: Codable, Sendable, Equatable {
     public let clientDataJson: String?
     public let clientDataHash: String?
     public let requireUserVerification: Bool?
+    public let userVerification: String?
 }
 
 public struct NativePasskeyAssertResult: Codable, Sendable, Equatable {

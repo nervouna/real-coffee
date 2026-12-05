@@ -770,6 +770,51 @@ struct NativeMessagingSessionTests {
         await host.tearDown()
     }
 
+    @Test(arguments: [
+        ("getItemWithMasterPassword", false),
+        ("getItemWithMasterPassword", true),
+        ("verifyMasterPassword", false),
+    ])
+    @MainActor
+    func aLockFiredWhileTheMasterPasswordIsVerifiedWinsOverTheVerification(method: String, unlockAgain: Bool) async throws {
+        let probe = HandlerProbe()
+        let host = try await SessionHarness(handler: probe.handler)
+        var protected = SessionHarness.secretItem()
+        protected.id = "protected-1"
+        protected.reprompt = 1
+        host.engine.storedItems.append(protected)
+        try await host.start()
+        try await host.unlock()
+        let verification = OneShotGate()
+        host.engine.verifyGate = verification
+
+        try host.send(
+            "verify-race",
+            method,
+            params: ["id": .string("protected-1"), "masterPassword": .string(SessionHarness.masterPassword)],
+            userActivity: true
+        )
+        try await verification.waitUntilEntered()
+        let pushesBefore = host.pushCount
+        host.lockEvents.fire(.screenLocked)
+        try await host.waitForPushes(pushesBefore + 1)
+        if unlockAgain {
+            try await host.unlock()
+        }
+        verification.open()
+        let dispatched = try await eventually { probe.dispatched("verify-race") }
+        try await host.drainFrames()
+
+        #expect(!dispatched.ok)
+        #expect(dispatched.error?.code == .locked)
+        #expect(!String(decoding: NativeMessagingDispatcher.encode(dispatched), as: UTF8.self).contains(SessionHarness.secretPassword))
+        #expect(try await host.response("verify-race").error?.code == .locked)
+        #expect(host.responseCount("verify-race") == 1)
+        #expect(!host.framesContainSecret)
+        #expect(host.store.status == (unlockAgain ? .unlocked : .locked))
+        await host.tearDown()
+    }
+
     @Test
     func aSessionLockIsPushedOnceWhetherItsStatusChangeIsObservedBeforeOrAfterItFinishes() {
         var observedFirst = NativeMessagingLockPushLedger(observedStatus: .unlocked)
