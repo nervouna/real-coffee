@@ -12,6 +12,8 @@ import type {
 import { safeErrorMessage } from "../shared/redact.ts";
 import {
   VaultError,
+  isRepromptSummary,
+  requiresReprompt,
   type ActiveVaultTransport,
   type ExtensionSettings,
   type NewVaultItem,
@@ -21,6 +23,7 @@ import {
   type PasskeyCreateResult,
   type PasskeyListParams,
   type PasskeySummary,
+  type ReleasedVaultItem,
   type SignInResult,
   type SyncResult,
   type TotpCode,
@@ -99,6 +102,16 @@ function defaultAlarms(): AlarmsLike | undefined {
     return chrome.alarms as unknown as AlarmsLike;
   }
   return undefined;
+}
+
+function optionalMasterPassword(value: unknown): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw new VaultError("invalidRequest", "masterPassword must be a string");
+  }
+  return value;
 }
 
 async function defaultActiveTabId(): Promise<number | undefined> {
@@ -377,15 +390,20 @@ export class VaultRouter {
 
   async getItem(
     id: string,
-    options: { recordUsage?: boolean; includeDeleted?: boolean } = {},
+    options: { recordUsage?: boolean; includeDeleted?: boolean; masterPassword?: string } = {},
     native: NativeClient = this.nativeClient,
-  ): Promise<VaultItem> {
+  ): Promise<ReleasedVaultItem> {
+    const { masterPassword, ...readOptions } = options;
     const route = await this.resolveRoute(native);
-    const item =
-      route.transport === "native"
-        ? await native.getItem(id, options)
-        : await this.standaloneVault.getItem(id, options);
-    return item;
+    if (route.transport === "native") {
+      return masterPassword === undefined
+        ? native.getItem(id, readOptions)
+        : native.getItemWithMasterPassword(id, masterPassword, readOptions);
+    }
+    if (masterPassword !== undefined) {
+      await this.standaloneVault.verifyMasterPassword(masterPassword);
+    }
+    return this.standaloneVault.getItem(id, readOptions);
   }
 
   async generateTotp(
@@ -393,21 +411,25 @@ export class VaultRouter {
       itemId?: string;
       secret?: string;
       timestampSecs?: number;
+      masterPassword?: string;
     },
     native: NativeClient = this.nativeClient,
   ): Promise<TotpCode> {
     const route = await this.resolveRoute(native);
-    const code =
-      route.transport === "native"
-        ? await native.generateTotp(params)
-        : await this.standaloneVault.generateTotp(params);
-    return code;
+    if (route.transport === "native") {
+      return native.generateTotp(params);
+    }
+    const { masterPassword, ...totpParams } = params;
+    if (masterPassword !== undefined) {
+      await this.standaloneVault.verifyMasterPassword(masterPassword);
+    }
+    return this.standaloneVault.generateTotp(totpParams);
   }
 
   async createItem(
     item: NewVaultItem,
     native: NativeClient = this.nativeClient,
-  ): Promise<VaultItem> {
+  ): Promise<ReleasedVaultItem> {
     const route = await this.resolveRoute(native);
     const created =
       route.transport === "native"
@@ -419,13 +441,16 @@ export class VaultRouter {
   async updateItem(
     item: UpdateVaultItem,
     native: NativeClient = this.nativeClient,
-  ): Promise<VaultItem> {
+    masterPassword?: string,
+  ): Promise<ReleasedVaultItem> {
     const route = await this.resolveRoute(native);
-    const updated =
-      route.transport === "native"
-        ? await native.updateItem(item)
-        : await this.standaloneVault.updateItem(item);
-    return updated;
+    if (route.transport === "native") {
+      return native.updateItem(item, masterPassword);
+    }
+    if (masterPassword !== undefined) {
+      await this.standaloneVault.verifyMasterPassword(masterPassword);
+    }
+    return this.standaloneVault.updateItem(item);
   }
 
   async listPasskeysForRp(
@@ -440,10 +465,45 @@ export class VaultRouter {
     return passkeys;
   }
 
+  private async refuseRepromptPasskeyItem(itemId: string, native: NativeClient): Promise<void> {
+    const item = await this.getItem(itemId, {}, native);
+    if (requiresReprompt(item)) {
+      throw new VaultError(
+        "repromptRequired",
+        "Passkeys on items that require the master password are not available in the browser",
+      );
+    }
+  }
+
+  private async resolvePasskeyItem(params: PasskeyAssertParams, native: NativeClient): Promise<string> {
+    if (typeof params.itemId === "string" && params.itemId.length > 0) {
+      return params.itemId;
+    }
+    if (typeof params.credentialId !== "string" || params.credentialId.length === 0) {
+      throw new VaultError("invalidRequest", "itemId or credentialId is required");
+    }
+    const entries = await this.listPasskeysForRp(
+      { rpId: params.rpId, allowCredentialIds: [params.credentialId] },
+      native,
+    );
+    const itemIds = [...new Set(entries.map((entry) => entry.itemId))];
+    const [itemId] = itemIds;
+    if (itemId === undefined) {
+      throw new VaultError("notFound", "Matching passkey not found");
+    }
+    if (itemIds.length > 1) {
+      throw new VaultError("invalidRequest", "itemId is required when several items hold the credential");
+    }
+    return itemId;
+  }
+
   async createPasskey(
     params: PasskeyCreateParams,
     native: NativeClient = this.nativeClient,
   ): Promise<PasskeyCreateResult> {
+    if (typeof params.targetItemId === "string" && params.targetItemId.trim().length > 0) {
+      await this.refuseRepromptPasskeyItem(params.targetItemId.trim(), native);
+    }
     const route = await this.resolveRoute(native);
     const created =
       route.transport === "native"
@@ -456,11 +516,14 @@ export class VaultRouter {
     params: PasskeyAssertParams,
     native: NativeClient = this.nativeClient,
   ): Promise<PasskeyAssertResult> {
+    const itemId = await this.resolvePasskeyItem(params, native);
+    await this.refuseRepromptPasskeyItem(itemId, native);
+    const pinned = { ...params, itemId };
     const route = await this.resolveRoute(native);
     const asserted =
       route.transport === "native"
-        ? await native.assertPasskey(params)
-        : await this.standaloneVault.assertPasskey(params);
+        ? await native.assertPasskey(pinned)
+        : await this.standaloneVault.assertPasskey(pinned);
     return asserted;
   }
 
@@ -556,7 +619,7 @@ export class VaultRouter {
     if (!hit) {
       throw new VaultError("forbidden", "Item does not match the requesting frame");
     }
-    if (hit.reprompt === 1) {
+    if (requiresReprompt(hit)) {
       throw new VaultError(
         "repromptRequired",
         "This item requires your master password; fill it from the Real Coffee toolbar popup",
@@ -603,6 +666,9 @@ export class VaultRouter {
     caller: ContentCaller,
     native: NativeClient,
   ): Promise<unknown> {
+    if ("masterPassword" in message) {
+      throw new VaultError("forbidden", "A master password cannot be supplied by page frames");
+    }
     switch (message.type) {
       case "vault:getStatus":
         return sanitizeStatus(await this.getStatus(native));
@@ -674,7 +740,7 @@ export class VaultRouter {
       case "vault:getItem": {
         const id = await this.requireMatchingItem(caller, message.id, native);
         const item = await this.getItem(id, { recordUsage: message.recordUsage === true }, native);
-        if (item.reprompt === 1) {
+        if (isRepromptSummary(item) || requiresReprompt(item)) {
           throw new VaultError(
             "repromptRequired",
             "This item requires your master password; fill it from the Real Coffee toolbar popup",
@@ -716,6 +782,9 @@ export class VaultRouter {
           },
           native,
         );
+        if (isRepromptSummary(created)) {
+          throw new VaultError("repromptRequired", "The saved item requires your master password");
+        }
         return { item: toFillItem({ ...created, totpCode: null }) };
       }
       case "vault:updateItem": {
@@ -734,6 +803,9 @@ export class VaultRouter {
           },
           native,
         );
+        if (isRepromptSummary(updated)) {
+          throw new VaultError("repromptRequired", "The saved item requires your master password");
+        }
         return { item: toFillItem({ ...updated, totpCode: null }) };
       }
       case "vault:listPasskeysForRp": {
@@ -823,34 +895,28 @@ export class VaultRouter {
       };
     }
     const extraSecrets: string[] = [];
+    const addSecret = (value: unknown): void => {
+      if (typeof value === "string" && value.length > 0) {
+        extraSecrets.push(value);
+      }
+    };
+    if ("masterPassword" in message) {
+      addSecret(message.masterPassword);
+    }
     if (message.type === "vault:signIn") {
-      if (typeof message.masterPassword === "string") {
-        extraSecrets.push(message.masterPassword);
-      }
-      if (message.twoFactor && typeof message.twoFactor.token === "string") {
-        extraSecrets.push(message.twoFactor.token);
-      }
-    } else if (
-      message.type === "vault:unlockWithPassword" ||
-      message.type === "vault:verifyMasterPassword"
-    ) {
-      if (typeof message.masterPassword === "string") {
-        extraSecrets.push(message.masterPassword);
-      }
-    } else if (message.type === "vault:stashCapture") {
-      if (typeof message.capture?.password === "string") {
-        extraSecrets.push(message.capture.password);
-      }
-    } else if (message.type === "vault:generateTotp" && typeof message.secret === "string") {
-      extraSecrets.push(message.secret);
-    } else if (message.type === "clipboard:copy" && typeof message.text === "string") {
-      extraSecrets.push(message.text);
-    } else if (
-      message.type === "vault:createApiKeyNote" &&
-      message.spec &&
-      typeof message.spec.credential === "string"
-    ) {
-      extraSecrets.push(message.spec.credential);
+      addSecret(message.twoFactor?.token);
+    }
+    if (message.type === "vault:stashCapture") {
+      addSecret(message.capture?.password);
+    }
+    if (message.type === "vault:generateTotp") {
+      addSecret(message.secret);
+    }
+    if (message.type === "clipboard:copy") {
+      addSecret(message.text);
+    }
+    if (message.type === "vault:createApiKeyNote") {
+      addSecret(message.spec?.credential);
     }
 
     const activity = this.countsAsActivity(message, caller);
@@ -959,6 +1025,7 @@ export class VaultRouter {
             {
               recordUsage: message.recordUsage,
               includeDeleted: message.includeDeleted,
+              masterPassword: optionalMasterPassword(message.masterPassword),
             },
             native,
           ),
@@ -979,13 +1046,20 @@ export class VaultRouter {
             itemId: message.itemId,
             secret: message.secret,
             timestampSecs: message.timestampSecs,
+            masterPassword: optionalMasterPassword(message.masterPassword),
           },
           native,
         );
       case "vault:createItem":
         return { item: await this.createItem(message.item, native) };
       case "vault:updateItem":
-        return { item: await this.updateItem(message.item, native) };
+        return {
+          item: await this.updateItem(
+            message.item,
+            native,
+            optionalMasterPassword(message.masterPassword),
+          ),
+        };
       case "vault:generatePassword": {
         const route = await this.resolveRoute(native);
         return route.transport === "native"
@@ -1072,10 +1146,7 @@ export class VaultRouter {
         }
         const route = await this.resolveRoute(native);
         if (route.transport === "native") {
-          throw new VaultError(
-            "unsupported",
-            "Master password re-entry is not available over the desktop bridge yet",
-          );
+          return native.verifyMasterPassword(message.masterPassword);
         }
         await this.standaloneVault.verifyMasterPassword(message.masterPassword);
         return { verified: true as const };

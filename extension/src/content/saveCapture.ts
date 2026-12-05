@@ -1,4 +1,4 @@
-import type { VaultItem } from "../shared/types.ts";
+import { isRepromptSummary, type VaultItem } from "../shared/types.ts";
 import { detectForms, findFormForInput, type DetectedForm } from "./formDetector.ts";
 import type { RuntimeSender } from "./filler.ts";
 import {
@@ -77,7 +77,7 @@ export async function evaluateCaptureDecision(
     id: matchingSummary.id,
     recordUsage: false,
   });
-  if (!itemRes.ok) {
+  if (!itemRes.ok || isRepromptSummary(itemRes.result.item)) {
     return { action: "none" };
   }
 
