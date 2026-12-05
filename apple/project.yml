@@ -140,6 +140,8 @@ targets:
       - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift
     dependencies:
       - package: RealCoffeeKit
+      - target: RealCoffeeiOSAutoFill
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.ios
@@ -155,6 +157,35 @@ targets:
         CODE_SIGN_ENTITLEMENTS: RealCoffeeiOS/RealCoffeeiOS.entitlements
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+  RealCoffeeiOSAutoFill:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: RealCoffeeiOSAutoFill
+        excludes:
+          - Info.plist
+          - RealCoffeeiOSAutoFill.entitlements
+      - path: RealCoffeeAutoFill/AutoFillViewModel.swift
+      - path: RealCoffeeAutoFill/AutoFillCredentialPickerView.swift
+    dependencies:
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.ios.autofill
+        PRODUCT_NAME: RealCoffeeiOSAutoFill
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: RealCoffeeiOSAutoFill/Info.plist
+        CODE_SIGN_ENTITLEMENTS: RealCoffeeiOSAutoFill/RealCoffeeiOSAutoFill.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
   RealCoffeeiOSTests:
     type: bundle.unit-test
     platform: iOS
@@ -166,6 +197,26 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+  RealCoffeeiOSAutoFillTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: RealCoffeeiOSAutoFillTests
+      - path: RealCoffeeiOSAutoFill
+        excludes:
+          - Info.plist
+          - RealCoffeeiOSAutoFill.entitlements
+      - path: RealCoffeeAutoFill/AutoFillViewModel.swift
+      - path: RealCoffeeAutoFill/AutoFillCredentialPickerView.swift
+    dependencies:
+      - target: RealCoffeeiOS
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.ios.autofill.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
@@ -186,7 +237,10 @@ schemes:
     build:
       targets:
         RealCoffeeiOS: all
+        RealCoffeeiOSAutoFill: all
         RealCoffeeiOSTests: [test]
+        RealCoffeeiOSAutoFillTests: [test]
     test:
       targets:
         - RealCoffeeiOSTests
+        - RealCoffeeiOSAutoFillTests
