@@ -8,7 +8,7 @@
 	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.io.damao.realcoffee</string>
+		<string>$(TeamIdentifierPrefix)io.damao.realcoffee</string>
 	</array>
 	<key>keychain-access-groups</key>
 	<array>

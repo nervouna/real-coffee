@@ -128,7 +128,22 @@ resign_bundle() {
 
 render_host_entitlements() {
     local output_plist="$1"
-    sed "s/\$(AppIdentifierPrefix)/${team_id}./g" "apple/RealCoffeeNativeMessagingHost/RealCoffeeNativeMessagingHost.entitlements" > "${output_plist}"
+    sed -e "s/\$(AppIdentifierPrefix)/${team_id}./g" -e "s/\$(TeamIdentifierPrefix)/${team_id}./g" "apple/RealCoffeeNativeMessagingHost/RealCoffeeNativeMessagingHost.entitlements" > "${output_plist}"
+}
+
+verify_target_entitlements() {
+    local target="$1"
+    local label="$2"
+    local entitlements
+    entitlements="$(codesign -d --entitlements - --xml "${target}" 2>/dev/null || true)"
+    if ! printf '%s\n' "${entitlements}" | grep -Fq "<string>${team_id}.io.damao.realcoffee</string>"; then
+        printf 'error: %s missing app group entitlement\n' "${label}" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "${entitlements}" | grep -Fq "<string>${team_id}.io.damao.realcoffee.shared</string>"; then
+        printf 'error: %s missing keychain access group entitlement\n' "${label}" >&2
+        exit 1
+    fi
 }
 
 current_sig_info="$(codesign -dvvv "${app_path}" 2>&1 || true)"
@@ -143,18 +158,12 @@ if ! printf '%s\n' "${current_sig_info}" | grep -Fq "Authority=${signing_identit
 fi
 
 codesign --verify --strict --verbose=2 "${host_path}"
-host_entitlements="$(codesign -d --entitlements - --xml "${host_path}" 2>/dev/null || true)"
-if ! printf '%s\n' "${host_entitlements}" | grep -Fq "group.io.damao.realcoffee"; then
-    printf 'error: Native Messaging host missing app group entitlement\n' >&2
-    exit 1
-fi
-if ! printf '%s\n' "${host_entitlements}" | grep -Fq "io.damao.realcoffee.shared"; then
-    printf 'error: Native Messaging host missing keychain access group entitlement\n' >&2
-    exit 1
-fi
-
 codesign --verify --deep --strict --verbose=2 "${appex_path}"
 codesign --verify --deep --strict --verbose=2 "${app_path}"
+
+verify_target_entitlements "${host_path}" "Native Messaging host"
+verify_target_entitlements "${appex_path}" "AutoFill extension"
+verify_target_entitlements "${app_path}" "RealCoffee.app"
 
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${app_path}/Contents/Info.plist")"
 dmg_name="RealCoffee-${version}-macos-arm64.dmg"

@@ -15,6 +15,27 @@ public enum EntitlementInspector {
         return Set(array)
     }
 
+    public static func resolveApplicationGroup(
+        matchingSuffix suffix: String,
+        entitledGroups: Set<String>? = nil
+    ) -> String? {
+        let groups = entitledGroups ?? currentApplicationGroups()
+        let dotSuffix = ".\(suffix)"
+        if let teamPrefixed = groups
+            .sorted()
+            .first(where: { $0.hasSuffix(dotSuffix) && !$0.hasPrefix("group.") }) {
+            return teamPrefixed
+        }
+        if groups.contains(suffix) {
+            return suffix
+        }
+        let groupPrefixed = "group.\(suffix)"
+        if groups.contains(groupPrefixed) {
+            return groupPrefixed
+        }
+        return nil
+    }
+
     public static func currentKeychainAccessGroups() -> [String] {
         copyStringArrayEntitlement("keychain-access-groups") ?? []
     }
@@ -63,6 +84,19 @@ public struct StoragePaths: Sendable, Equatable {
         try fileManager.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
     }
 
+    public static func isContainerWritable(_ containerURL: URL) -> Bool {
+        let fileManager = FileManager.default
+        do {
+            try fileManager.createDirectory(at: containerURL, withIntermediateDirectories: true)
+            let probeURL = containerURL.appendingPathComponent(".rc-probe-\(UUID().uuidString)", isDirectory: false)
+            try Data().write(to: probeURL, options: .withoutOverwriting)
+            try fileManager.removeItem(at: probeURL)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public static func resolve(
         appGroupIdentifier: String = AppEnvironment.defaultAppGroupIdentifier,
         applicationSupportSubdirectory: String = AppEnvironment.defaultApplicationSupportSubdirectory,
@@ -71,6 +105,9 @@ public struct StoragePaths: Sendable, Equatable {
         entitledAppGroups: Set<String>? = nil,
         groupContainerURLProvider: (String) -> URL? = {
             FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
+        },
+        containerAccessibilityCheck: (URL) -> Bool = {
+            StoragePaths.isContainerWritable($0)
         },
         applicationSupportDirectoryProvider: () throws -> URL = {
             try FileManager.default.url(
@@ -101,7 +138,8 @@ public struct StoragePaths: Sendable, Equatable {
         }
 
         if shouldTryAppGroup,
-           let containerURL = groupContainerURLProvider(appGroupIdentifier) {
+           let containerURL = groupContainerURLProvider(appGroupIdentifier),
+           containerAccessibilityCheck(containerURL) {
             return StoragePaths(
                 baseDirectory: containerURL,
                 databaseFilename: databaseFilename,
@@ -123,6 +161,7 @@ public struct StoragePaths: Sendable, Equatable {
 }
 
 public struct AppEnvironment: Sendable, Equatable {
+    public static let defaultAppGroupSuffix = "io.damao.realcoffee"
     public static let defaultAppGroupIdentifier = "group.io.damao.realcoffee"
     public static let defaultKeychainService = "io.damao.realcoffee.vault"
     public static let defaultKeychainAccessGroupSuffix = "io.damao.realcoffee.shared"
@@ -155,17 +194,29 @@ public struct AppEnvironment: Sendable, Equatable {
     }
 
     public static func live(
-        appGroupIdentifier: String = defaultAppGroupIdentifier,
+        appGroupIdentifier: String? = nil,
         keychainService: String = defaultKeychainService,
         keychainAccessGroupSuffix: String = defaultKeychainAccessGroupSuffix,
         deviceName: String = defaultDeviceName
     ) throws -> AppEnvironment {
-        let paths = try StoragePaths.resolve(appGroupIdentifier: appGroupIdentifier)
+        let resolvedAppGroupIdentifier: String
+        if let appGroupIdentifier {
+            resolvedAppGroupIdentifier = appGroupIdentifier
+        } else {
+            #if os(macOS)
+            resolvedAppGroupIdentifier = EntitlementInspector.resolveApplicationGroup(
+                matchingSuffix: defaultAppGroupSuffix
+            ) ?? defaultAppGroupIdentifier
+            #else
+            resolvedAppGroupIdentifier = defaultAppGroupIdentifier
+            #endif
+        }
+        let paths = try StoragePaths.resolve(appGroupIdentifier: resolvedAppGroupIdentifier)
         let accessGroup = EntitlementInspector.resolveKeychainAccessGroup(
             matchingSuffix: keychainAccessGroupSuffix
         )
         return AppEnvironment(
-            appGroupIdentifier: appGroupIdentifier,
+            appGroupIdentifier: resolvedAppGroupIdentifier,
             keychainService: keychainService,
             keychainAccessGroup: accessGroup,
             storagePaths: paths,
