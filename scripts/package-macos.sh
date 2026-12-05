@@ -209,43 +209,17 @@ proc = subprocess.run(
     check=False,
 )
 
-if proc.returncode != 0:
-    sys.stderr.write(
-        f"error: Native Messaging host smoke check failed with exit code {proc.returncode}\n"
-    )
-    if proc.stderr:
-        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace") + "\n")
+if proc.returncode == 0:
+    sys.stderr.write("error: Native Messaging host served an unverified caller\n")
     sys.exit(1)
 
-if len(proc.stdout) < 4:
-    sys.stderr.write("error: Native Messaging host returned truncated stdout\n")
+expected = b'{"ok":false,"error":"callerRejected"}'
+expected_frame = struct.pack("<I", len(expected)) + expected
+if proc.stdout != expected_frame:
+    sys.stderr.write(f"error: expected exactly one callerRejected frame, got {proc.stdout!r}\n")
     sys.exit(1)
 
-(resp_len,) = struct.unpack("<I", proc.stdout[:4])
-resp_bytes = proc.stdout[4 : 4 + resp_len]
-if len(resp_bytes) != resp_len:
-    sys.stderr.write("error: Native Messaging host returned incomplete response frame\n")
-    sys.exit(1)
-
-response = json.loads(resp_bytes.decode("utf-8"))
-if response.get("id") != "pkg-smoke" or response.get("ok") is not True:
-    sys.stderr.write(f"error: unexpected ping response: {response}\n")
-    sys.exit(1)
-
-result = response.get("result")
-if not isinstance(result, dict) or "status" not in result or "version" not in result:
-    sys.stderr.write(f"error: missing status/version in ping result: {response}\n")
-    sys.exit(1)
-
-sanitized_result = {
-    "status": result.get("status"),
-    "canUnlockWithBiometrics": result.get("canUnlockWithBiometrics"),
-    "version": result.get("version"),
-}
-print(
-    "Native Messaging ping smoke check:",
-    json.dumps({"id": response.get("id"), "ok": response.get("ok"), "result": sanitized_result}),
-)
+print("Native Messaging caller rejection smoke check: ok")
 PY
 
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${app_path}/Contents/Info.plist")"

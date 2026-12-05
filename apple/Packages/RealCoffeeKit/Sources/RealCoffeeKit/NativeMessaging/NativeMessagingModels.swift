@@ -409,10 +409,6 @@ public struct NativePassphraseGenerationResult: Codable, Sendable, Equatable {
     }
 }
 
-public struct NativeUnlockBiometricsParams: Codable, Sendable, Equatable {
-    public let reason: String?
-}
-
 public struct NativeUnlockPasswordParams: Codable, Sendable, Equatable {
     public let masterPassword: String
 }
@@ -594,7 +590,7 @@ public struct NativePasskeyCreateParams: Codable, Sendable, Equatable {
     public let clientDataHash: String?
     public let pubKeyCredParams: [Int64]?
     public let discoverable: Bool?
-    public let userVerified: Bool?
+    public let requireUserVerification: Bool?
     public let creationDate: String?
     public let targetItemId: String?
     public let itemName: String?
@@ -647,7 +643,7 @@ public struct NativePasskeyAssertParams: Codable, Sendable, Equatable {
     public let crossOrigin: Bool?
     public let clientDataJson: String?
     public let clientDataHash: String?
-    public let userVerified: Bool?
+    public let requireUserVerification: Bool?
 }
 
 public struct NativePasskeyAssertResult: Codable, Sendable, Equatable {

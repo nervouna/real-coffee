@@ -53,6 +53,9 @@ private enum DispatchError: Error {
 
 @MainActor
 public final class NativeMessagingDispatcher {
+    public static let unlockReason = "Unlock Real Coffee for the browser extension"
+    public static let userVerificationReason = "Verify it is you before Real Coffee signs with a passkey"
+
     private let store: VaultStore
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -93,15 +96,11 @@ public final class NativeMessagingDispatcher {
                 return try NativeMessagingResponse.success(id: request.id, result: currentStatusResult())
 
             case "unlockWithBiometrics":
-                let params = try decodeOptionalParams(NativeUnlockBiometricsParams.self, from: request.params)
                 if store.status == .signedOut {
                     throw DispatchError.notSignedIn
                 }
                 if store.status != .unlocked {
-                    let reason = params?.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    try await store.unlockWithBiometrics(
-                        reason: (reason?.isEmpty == false ? reason! : "Unlock Real Coffee")
-                    )
+                    try await store.unlockWithBiometrics(reason: Self.unlockReason)
                 }
                 return try NativeMessagingResponse.success(id: request.id, result: currentStatusResult())
 
@@ -378,6 +377,7 @@ public final class NativeMessagingDispatcher {
         }
         let targetItemId = params.targetItemId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedTargetId = (targetItemId?.isEmpty == false) ? targetItemId : nil
+        let userVerified = try await verifyUser(ifRequired: params.requireUserVerification)
         let ffiRequest = FfiCreatePasskeyRequest(
             rpId: rpId,
             rpName: params.rpName,
@@ -387,7 +387,7 @@ public final class NativeMessagingDispatcher {
             clientData: clientData,
             pubKeyCredParams: params.pubKeyCredParams ?? [],
             discoverable: params.discoverable ?? true,
-            userVerified: params.userVerified ?? true,
+            userVerified: userVerified,
             creationDate: params.creationDate,
             targetItemId: normalizedTargetId,
             itemName: params.itemName,
@@ -439,12 +439,13 @@ public final class NativeMessagingDispatcher {
         } else {
             nil
         }
+        let userVerified = try await verifyUser(ifRequired: params.requireUserVerification)
         let ffiRequest = FfiAssertPasskeyRequest(
             itemId: itemId,
             credentialId: credentialId,
             rpId: rpId,
             clientData: clientData,
-            userVerified: params.userVerified ?? true
+            userVerified: userVerified
         )
         let outcome = try await store.assertPasskey(ffiRequest)
         store.recordUsage(for: outcome.item.id)
@@ -461,6 +462,17 @@ public final class NativeMessagingDispatcher {
         )
     }
 
+    private func verifyUser(ifRequired required: Bool?) async throws -> Bool {
+        guard required == true else {
+            return false
+        }
+        try await store.biometricAuthenticator.authenticate(
+            reason: Self.userVerificationReason,
+            allowDevicePasscodeFallback: store.allowDevicePasscodeFallback
+        )
+        return true
+    }
+
     private func parseClientDataInput(
         challenge: String?,
         origin: String?,
@@ -468,21 +480,18 @@ public final class NativeMessagingDispatcher {
         clientDataJson: String?,
         clientDataHash: String?
     ) throws -> FfiPasskeyClientDataInput {
-        if let jsonB64 = clientDataJson {
-            return .json(clientDataJson: try decodeBase64Url(jsonB64, field: "clientDataJson"))
+        guard clientDataJson == nil, clientDataHash == nil else {
+            throw DispatchError.invalidRequest("clientDataJson and clientDataHash are not accepted.")
         }
-        if let hashB64 = clientDataHash {
-            let hashData = try decodeBase64Url(hashB64, field: "clientDataHash")
-            guard hashData.count == 32 else {
-                throw DispatchError.invalidRequest("clientDataHash must be 32 bytes.")
-            }
-            return .hash(clientDataHash: hashData)
+        guard let normalizedOrigin = origin?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !normalizedOrigin.isEmpty else {
+            throw DispatchError.invalidRequest("origin is required.")
         }
         guard let challengeB64 = challenge else {
-            throw DispatchError.invalidRequest("challenge, clientDataJson, or clientDataHash is required.")
+            throw DispatchError.invalidRequest("challenge is required.")
         }
         let challengeData = try decodeBase64Url(challengeB64, field: "challenge")
-        return .challenge(challenge: challengeData, origin: origin, crossOrigin: crossOrigin)
+        return .challenge(challenge: challengeData, origin: normalizedOrigin, crossOrigin: crossOrigin)
     }
 
     private func decodeBase64Url(_ encoded: String, field: String) throws -> Data {
