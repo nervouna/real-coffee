@@ -5,12 +5,16 @@ on:
     branches:
       - main
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "crates/**"
       - "apple/**"
       - "scripts/**"
       - ".github/workflows/apple.yml"
   pull_request:
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "crates/**"
       - "apple/**"
       - "scripts/**"
