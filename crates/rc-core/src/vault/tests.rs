@@ -1487,3 +1487,338 @@ async fn vault_engine_passkey_attach_and_exclude_credentials_work() {
         Some("EdDSA")
     );
 }
+
+struct LoginFixture {
+    email: String,
+    password: String,
+    wrapped_user_key: String,
+    user_key: UserKey,
+}
+
+fn login_fixture(email: &str, password: &str) -> LoginFixture {
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
+    let (_pw_hash, wrapped_user_key, user_key) = setup_user_crypto(email, password, kdf);
+    LoginFixture {
+        email: email.to_owned(),
+        password: password.to_owned(),
+        wrapped_user_key,
+        user_key,
+    }
+}
+
+async fn mount_prelogin(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": 5000
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn mount_login(server: &MockServer, wrapped_user_key: &str, token: &str) {
+    server.reset().await;
+    mount_prelogin(server).await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": token,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref-switch",
+            "Key": wrapped_user_key,
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn mount_sync(server: &MockServer, body: Value) {
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+fn cached_cipher_ids(engine: &VaultEngine) -> Vec<String> {
+    let mut ids: Vec<String> = engine
+        .storage()
+        .list_ciphers()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn cached_account_email(engine: &VaultEngine) -> String {
+    engine.storage().load_account().unwrap().unwrap().email
+}
+
+#[tokio::test]
+async fn signing_in_a_different_account_clears_the_previous_cache_with_the_new_account() {
+    let server = MockServer::start().await;
+    let (engine, _alice_key) =
+        setup_synced_engine(&server, "alice-sw@example.com", "pw-alice").await;
+    assert_eq!(cached_cipher_ids(&engine).len(), 3);
+    assert!(engine.storage().load_profile().unwrap().is_some());
+
+    let bob = login_fixture("bob-sw@example.com", "pw-bob");
+    mount_login(&server, &bob.wrapped_user_key, "token-bob").await;
+    engine
+        .sign_in(
+            &bob.email,
+            &SecretString::new(bob.password.clone()),
+            &test_device(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(cached_account_email(&engine), "bob-sw@example.com");
+    assert_eq!(cached_cipher_ids(&engine), Vec::<String>::new());
+    assert_eq!(engine.storage().list_folders().unwrap().len(), 0);
+    assert!(engine.storage().load_profile().unwrap().is_none());
+    assert!(engine.storage().last_sync_at_ms().unwrap().is_none());
+    assert_eq!(engine.list_items().unwrap().len(), 0);
+    drop(bob.user_key);
+}
+
+#[tokio::test]
+async fn signing_in_the_same_account_again_keeps_the_cache() {
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine(&server, "same-sw@example.com", "pw-same").await;
+    let before = cached_cipher_ids(&engine);
+    assert_eq!(before.len(), 3);
+
+    let stored_key = engine
+        .storage()
+        .load_account()
+        .unwrap()
+        .unwrap()
+        .encrypted_user_key;
+    mount_login(&server, &stored_key, "token-again").await;
+    engine
+        .sign_in(
+            "Same-SW@Example.com",
+            &SecretString::new("pw-same"),
+            &test_device(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_cipher_ids(&engine), before);
+}
+
+#[tokio::test]
+async fn failed_login_for_another_account_leaves_the_existing_cache_untouched() {
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine(&server, "alice-f@example.com", "pw-alice").await;
+    let before = cached_cipher_ids(&engine);
+
+    server.reset().await;
+    mount_prelogin(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "invalid_username_or_password"
+        })))
+        .mount(&server)
+        .await;
+    let rejected = engine
+        .sign_in(
+            "bob-f@example.com",
+            &SecretString::new("wrong"),
+            &test_device(),
+            None,
+        )
+        .await;
+    assert!(rejected.is_err());
+    assert_eq!(cached_cipher_ids(&engine), before);
+    assert_eq!(cached_account_email(&engine), "alice-f@example.com");
+
+    let other = login_fixture("bob-f@example.com", "other-password");
+    mount_login(&server, &other.wrapped_user_key, "token-bob").await;
+    let wrong_password = engine
+        .sign_in(
+            "bob-f@example.com",
+            &SecretString::new("pw-bob"),
+            &test_device(),
+            None,
+        )
+        .await;
+    assert!(matches!(wrong_password, Err(CoreError::Auth(_))));
+    assert_eq!(cached_cipher_ids(&engine), before);
+    assert_eq!(cached_account_email(&engine), "alice-f@example.com");
+    drop(other.user_key);
+}
+
+#[tokio::test]
+async fn account_switch_rolls_back_the_clear_when_the_first_write_fails() {
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine(&server, "alice-rb@example.com", "pw-alice").await;
+    let before = cached_cipher_ids(&engine);
+
+    let bob = login_fixture("bob-rb@example.com", "pw-bob");
+    server.reset().await;
+    mount_prelogin(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "jwt-bob",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .mount(&server)
+        .await;
+    let mut broken_sync = sample_server_sync_json(&bob.email, &bob.wrapped_user_key, &bob.user_key);
+    broken_sync["ciphers"][0]["id"] = json!("");
+    mount_sync(&server, broken_sync).await;
+
+    let result = engine
+        .sign_in(
+            &bob.email,
+            &SecretString::new(bob.password.clone()),
+            &test_device(),
+            None,
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(cached_cipher_ids(&engine), before);
+    assert_eq!(cached_account_email(&engine), "alice-rb@example.com");
+}
+
+#[tokio::test]
+async fn signing_in_to_a_different_server_with_the_same_email_clears_the_cache() {
+    let temp = TempVaultDir::new("server-switch");
+    let first = MockServer::start().await;
+    let email = "same-mail@example.com";
+    let fixture = login_fixture(email, "pw-shared");
+
+    {
+        let storage = VaultStorage::open(temp.db_path()).unwrap();
+        let engine = VaultEngine::new(storage, test_client(&first)).unwrap();
+        mount_login(&first, &fixture.wrapped_user_key, "token-first").await;
+        mount_sync(
+            &first,
+            sample_server_sync_json(email, &fixture.wrapped_user_key, &fixture.user_key),
+        )
+        .await;
+        engine
+            .sign_in(
+                email,
+                &SecretString::new(fixture.password.clone()),
+                &test_device(),
+                None,
+            )
+            .await
+            .unwrap();
+        engine.sync().await.unwrap();
+        assert_eq!(cached_cipher_ids(&engine).len(), 3);
+    }
+
+    let second = MockServer::start().await;
+    mount_login(&second, &fixture.wrapped_user_key, "token-second").await;
+    let storage = VaultStorage::open(temp.db_path()).unwrap();
+    let engine = VaultEngine::new(storage, test_client(&second)).unwrap();
+    assert_eq!(cached_cipher_ids(&engine).len(), 3);
+    engine
+        .sign_in(
+            email,
+            &SecretString::new(fixture.password.clone()),
+            &test_device(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_cipher_ids(&engine), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn sync_is_rejected_when_a_local_write_completed_after_it_started() {
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine(&server, "race@example.com", "pw-race").await;
+    let before = cached_cipher_ids(&engine);
+    assert_eq!(before.len(), 3);
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "object": "sync",
+                    "folders": [],
+                    "collections": [],
+                    "ciphers": [],
+                    "sends": [],
+                    "policies": []
+                }))
+                .set_delay(std::time::Duration::from_millis(400)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "object": "cipher",
+                "id": "cipher-raced-1",
+                "type": body["type"],
+                "name": body["name"],
+                "login": body["login"],
+                "favorite": false,
+                "revisionDate": "2026-03-01T00:01:00Z"
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let new_item = NewVaultItem::login(
+        "Raced Site",
+        VaultLogin {
+            username: Some("racer".to_owned()),
+            password: Some(SecretString::new("raced-secret")),
+            ..VaultLogin::default()
+        },
+    );
+    let (sync_result, create_result) = tokio::join!(engine.sync(), engine.create_item(&new_item));
+    create_result.unwrap();
+    assert!(matches!(sync_result, Err(CoreError::Conflict(_))));
+    let after = cached_cipher_ids(&engine);
+    assert_eq!(after.len(), 4);
+    assert!(after.contains(&"cipher-raced-1".to_owned()));
+
+    engine.sync().await.unwrap();
+    assert_eq!(cached_cipher_ids(&engine), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn sync_refreshes_the_in_memory_account_user_id_used_for_new_ciphers() {
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine(&server, "uid@example.com", "pw-uid").await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["encryptedFor"], json!("user-42"));
+            ResponseTemplate::new(200).set_body_json(json!({
+                "object": "cipher",
+                "id": "cipher-uid-1",
+                "type": body["type"],
+                "name": body["name"],
+                "login": body["login"],
+                "favorite": false,
+                "revisionDate": "2026-03-01T00:01:00Z"
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let item = NewVaultItem::login("Uid Site", VaultLogin::default());
+    engine.create_item(&item).await.unwrap();
+}

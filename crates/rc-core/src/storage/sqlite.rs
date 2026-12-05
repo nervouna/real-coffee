@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS account_state (
     kdf_parallelism INTEGER,
     encrypted_user_key TEXT NOT NULL,
     encrypted_private_key TEXT,
-    user_key_verifier TEXT
+    user_key_verifier TEXT,
+    server_url TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -84,6 +85,7 @@ pub struct AccountRecord {
     pub encrypted_user_key: String,
     pub encrypted_private_key: Option<String>,
     pub user_key_verifier: Option<String>,
+    pub server_url: Option<String>,
 }
 
 pub struct VaultStorage {
@@ -121,43 +123,30 @@ impl VaultStorage {
 
     pub fn save_account(&self, account: &AccountRecord) -> Result<(), CoreError> {
         let conn = self.lock_conn()?;
-        let (kdf_type, kdf_iterations, kdf_memory, kdf_parallelism) = encode_kdf(account.kdf);
-        conn.execute(
-            "INSERT INTO account_state (
-                id,
-                user_id,
-                email,
-                kdf_type,
-                kdf_iterations,
-                kdf_memory,
-                kdf_parallelism,
-                encrypted_user_key,
-                encrypted_private_key,
-                user_key_verifier
-            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ON CONFLICT(id) DO UPDATE SET
-                user_id = excluded.user_id,
-                email = excluded.email,
-                kdf_type = excluded.kdf_type,
-                kdf_iterations = excluded.kdf_iterations,
-                kdf_memory = excluded.kdf_memory,
-                kdf_parallelism = excluded.kdf_parallelism,
-                encrypted_user_key = excluded.encrypted_user_key,
-                encrypted_private_key = excluded.encrypted_private_key,
-                user_key_verifier = COALESCE(excluded.user_key_verifier, account_state.user_key_verifier)",
-            params![
-                account.user_id,
-                account.email,
-                kdf_type,
-                kdf_iterations,
-                kdf_memory,
-                kdf_parallelism,
-                account.encrypted_user_key,
-                account.encrypted_private_key,
-                account.user_key_verifier,
-            ],
-        )
-        .map_sqlite()?;
+        upsert_account(&conn, account)
+    }
+
+    pub fn commit_sign_in(
+        &self,
+        account: &AccountRecord,
+        initial_sync: Option<(&SyncResponse, i64)>,
+        reset_cache: bool,
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_sqlite()?;
+        if reset_cache {
+            clear_all_tables(&tx)?;
+        }
+        upsert_account(&tx, account)?;
+        if let Some((sync, synced_at_ms)) = initial_sync {
+            save_sync_meta(&tx, sync, synced_at_ms)?;
+            replace_ciphers(&tx, &sync.ciphers)?;
+            replace_folders(&tx, &sync.folders)?;
+            replace_collections(&tx, &sync.collections)?;
+        }
+        tx.commit().map_sqlite()?;
         Ok(())
     }
 
@@ -173,7 +162,8 @@ impl VaultStorage {
                 kdf_parallelism,
                 encrypted_user_key,
                 encrypted_private_key,
-                user_key_verifier
+                user_key_verifier,
+                server_url
             FROM account_state
             WHERE id = 1",
             [],
@@ -188,6 +178,7 @@ impl VaultStorage {
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             },
         )
@@ -204,6 +195,7 @@ impl VaultStorage {
                 encrypted_user_key,
                 encrypted_private_key,
                 user_key_verifier,
+                server_url,
             )| {
                 let kdf = decode_kdf(kdf_type, kdf_iterations, kdf_memory, kdf_parallelism)?;
                 Ok(AccountRecord {
@@ -213,6 +205,7 @@ impl VaultStorage {
                     encrypted_user_key,
                     encrypted_private_key,
                     user_key_verifier,
+                    server_url,
                 })
             },
         )
@@ -486,17 +479,65 @@ impl VaultStorage {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_sqlite()?;
-        tx.execute_batch(
-            "DELETE FROM ciphers;
-             DELETE FROM folders;
-             DELETE FROM collections;
-             DELETE FROM sync_meta;
-             DELETE FROM account_state;",
-        )
-        .map_sqlite()?;
+        clear_all_tables(&tx)?;
         tx.commit().map_sqlite()?;
         Ok(())
     }
+}
+
+fn clear_all_tables(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        "DELETE FROM ciphers;
+         DELETE FROM folders;
+         DELETE FROM collections;
+         DELETE FROM sync_meta;
+         DELETE FROM account_state;",
+    )
+    .map_sqlite()
+}
+
+fn upsert_account(conn: &Connection, account: &AccountRecord) -> Result<(), CoreError> {
+    let (kdf_type, kdf_iterations, kdf_memory, kdf_parallelism) = encode_kdf(account.kdf);
+    conn.execute(
+        "INSERT INTO account_state (
+            id,
+            user_id,
+            email,
+            kdf_type,
+            kdf_iterations,
+            kdf_memory,
+            kdf_parallelism,
+            encrypted_user_key,
+            encrypted_private_key,
+            user_key_verifier,
+            server_url
+        ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT(id) DO UPDATE SET
+            user_id = excluded.user_id,
+            email = excluded.email,
+            kdf_type = excluded.kdf_type,
+            kdf_iterations = excluded.kdf_iterations,
+            kdf_memory = excluded.kdf_memory,
+            kdf_parallelism = excluded.kdf_parallelism,
+            encrypted_user_key = excluded.encrypted_user_key,
+            encrypted_private_key = excluded.encrypted_private_key,
+            user_key_verifier = COALESCE(excluded.user_key_verifier, account_state.user_key_verifier),
+            server_url = excluded.server_url",
+        params![
+            account.user_id,
+            account.email,
+            kdf_type,
+            kdf_iterations,
+            kdf_memory,
+            kdf_parallelism,
+            account.encrypted_user_key,
+            account.encrypted_private_key,
+            account.user_key_verifier,
+            account.server_url,
+        ],
+    )
+    .map_sqlite()?;
+    Ok(())
 }
 
 fn save_sync_meta(
@@ -626,6 +667,19 @@ fn configure_connection(conn: &Connection, file_backed: bool) -> Result<(), Core
             .map_sqlite()?;
     }
     conn.execute_batch(SCHEMA_SQL).map_sqlite()?;
+    migrate_account_server_url(conn)
+}
+
+fn migrate_account_server_url(conn: &Connection) -> Result<(), CoreError> {
+    let has_column = conn
+        .prepare("SELECT 1 FROM pragma_table_info('account_state') WHERE name = 'server_url'")
+        .map_sqlite()?
+        .exists([])
+        .map_sqlite()?;
+    if !has_column {
+        conn.execute_batch("ALTER TABLE account_state ADD COLUMN server_url TEXT")
+            .map_sqlite()?;
+    }
     Ok(())
 }
 
