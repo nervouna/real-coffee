@@ -4,6 +4,43 @@ export function attachIsolatedShadow(host: HTMLElement): ShadowRoot {
   return host.attachShadow({ mode: "closed" });
 }
 
+export const HOST_SHIELD_STYLES: Readonly<Record<string, string>> = {
+  position: "fixed",
+  "z-index": "2147483647",
+  opacity: "1",
+  visibility: "visible",
+  display: "block",
+  "pointer-events": "auto",
+  transform: "none",
+};
+
+export function applyHostShield(
+  host: HTMLElement,
+  extra: Readonly<Record<string, string>> = {},
+): void {
+  const styles = { ...HOST_SHIELD_STYLES, ...extra };
+  for (const [name, value] of Object.entries(styles)) {
+    host.style.setProperty(name, value, "important");
+  }
+}
+
+export function isHostVisible(host: HTMLElement | null): boolean {
+  if (!host || !host.isConnected) {
+    return false;
+  }
+  if (typeof globalThis.getComputedStyle !== "function") {
+    return true;
+  }
+  const computed = globalThis.getComputedStyle(host);
+  return (
+    computed.display !== "none" &&
+    computed.visibility !== "hidden" &&
+    computed.visibility !== "collapse" &&
+    Number.parseFloat(computed.opacity || "1") > 0 &&
+    computed.pointerEvents !== "none"
+  );
+}
+
 export function isOwnUiElement(node: Node | null): boolean {
   let cur: Node | null = node;
   while (cur) {
@@ -106,10 +143,7 @@ export class ShadowToast {
     }
     const host = this.doc.createElement("div");
     host.setAttribute(REAL_COFFEE_HOST_ATTR, "toast");
-    host.style.position = "fixed";
-    host.style.right = "16px";
-    host.style.bottom = "16px";
-    host.style.zIndex = "2147483647";
+    applyHostShield(host, { right: "16px", bottom: "16px" });
     const shadow = attachIsolatedShadow(host);
     mountTarget.appendChild(host);
     this.host = host;

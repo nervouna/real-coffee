@@ -6,7 +6,14 @@ import {
   MockDocument,
   MockKeyboardEvent,
   installDomGlobals,
+  userClick,
 } from "./content/domShim.ts";
+
+function keyDown(key: string, target: unknown, isTrusted = true): KeyboardEvent {
+  const event = new MockKeyboardEvent("keydown", { key, isTrusted, bubbles: true, cancelable: true });
+  event.target = target;
+  return event as unknown as KeyboardEvent;
+}
 
 function makeSummary(overrides: Partial<VaultItemSummary> = {}): VaultItemSummary {
   return {
@@ -70,7 +77,7 @@ test("InlineDropdown renders inside closed Shadow DOM and anchors below input", 
     assert.ok(rows[0]?.textContent.includes("TOTP"));
     assert.equal(rows[1]?.textContent.includes("TOTP"), false);
 
-    (rows[1] as HTMLElement | undefined)?.click();
+    userClick(rows[1]);
     assert.equal(selected.length, 1);
     assert.equal(selected[0]?.id, "2");
     assert.equal(dropdown.isOpen(), false);
@@ -104,22 +111,22 @@ test("InlineDropdown supports ArrowDown, ArrowUp, Enter, and Escape keyboard nav
 
     assert.equal(dropdown.getActiveIndex(), 0);
     assert.equal(
-      dropdown.handleKeyDown(new MockKeyboardEvent("keydown", { key: "ArrowDown" }) as unknown as KeyboardEvent),
+      dropdown.handleKeyDown(keyDown("ArrowDown", input)),
       true,
     );
     assert.equal(dropdown.getActiveIndex(), 1);
     assert.equal(
-      dropdown.handleKeyDown(new MockKeyboardEvent("keydown", { key: "ArrowDown" }) as unknown as KeyboardEvent),
+      dropdown.handleKeyDown(keyDown("ArrowDown", input)),
       true,
     );
     assert.equal(dropdown.getActiveIndex(), 2);
     assert.equal(
-      dropdown.handleKeyDown(new MockKeyboardEvent("keydown", { key: "ArrowUp" }) as unknown as KeyboardEvent),
+      dropdown.handleKeyDown(keyDown("ArrowUp", input)),
       true,
     );
     assert.equal(dropdown.getActiveIndex(), 1);
     assert.equal(
-      dropdown.handleKeyDown(new MockKeyboardEvent("keydown", { key: "Enter" }) as unknown as KeyboardEvent),
+      dropdown.handleKeyDown(keyDown("Enter", input)),
       true,
     );
     assert.deepEqual(selected, ["second"]);
@@ -127,7 +134,7 @@ test("InlineDropdown supports ArrowDown, ArrowUp, Enter, and Escape keyboard nav
 
     dropdown.openForItems(input as unknown as HTMLInputElement, [makeSummary({ id: "only" })]);
     assert.equal(
-      dropdown.handleKeyDown(new MockKeyboardEvent("keydown", { key: "Escape" }) as unknown as KeyboardEvent),
+      dropdown.handleKeyDown(keyDown("Escape", input)),
       true,
     );
     assert.equal(dropdown.isOpen(), false);
@@ -160,7 +167,7 @@ test("InlineDropdown renders Touch ID CTA in native locked mode and Vault Locked
     let actionRow = dropdown.getShadowRoot()?.querySelector('[role="option"]') as HTMLElement | null;
     assert.ok(actionRow);
     assert.ok(actionRow.textContent.includes("Unlock with Touch ID"));
-    actionRow.click();
+    userClick(actionRow);
     assert.equal(biometricsClicks, 1);
     assert.equal(wasmClicks, 0);
 
@@ -168,7 +175,7 @@ test("InlineDropdown renders Touch ID CTA in native locked mode and Vault Locked
     actionRow = dropdown.getShadowRoot()?.querySelector('[role="option"]') as HTMLElement | null;
     assert.ok(actionRow);
     assert.ok(actionRow.textContent.includes("Vault Locked"));
-    actionRow.click();
+    userClick(actionRow);
     assert.equal(wasmClicks, 1);
 
     dropdown.destroy();

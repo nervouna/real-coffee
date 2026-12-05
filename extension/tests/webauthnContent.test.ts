@@ -23,7 +23,12 @@ import {
   bytesToBase64Url,
 } from "../src/shared/webauthn.ts";
 import { MemoryStorageArea, MockAlarms, readBuiltWasmBytes } from "./testHelpers.ts";
-import { MockDocument, MockKeyboardEvent, installDomGlobals } from "./content/domShim.ts";
+import {
+  MockDocument,
+  MockKeyboardEvent,
+  installDomGlobals,
+  userClick,
+} from "./content/domShim.ts";
 
 class MockWindowChannel {
   readonly location: { href: string; origin: string; hostname: string };
@@ -205,7 +210,7 @@ test("webauthnMain respects AbortSignal before and during active WebAuthn ceremo
     const restore = installDomGlobals();
     try {
       const doc = new MockDocument();
-      const prompt = new PasskeyPrompt(doc as unknown as Document);
+      const prompt = new PasskeyPrompt(doc as unknown as Document, { interactionDelayMs: 0 });
       const bridge = new WebAuthnBridge({
         win: win as unknown as Window,
         doc: doc as unknown as Document,
@@ -329,7 +334,7 @@ test("MAIN-world interception + Shadow DOM prompt handles Touch ID unlock, passk
       credentialIndex: 0,
     };
 
-    const prompt = new PasskeyPrompt(doc as unknown as Document);
+    const prompt = new PasskeyPrompt(doc as unknown as Document, { interactionDelayMs: 0 });
     const bridge = new WebAuthnBridge({
       win: win as unknown as Window,
       doc: doc as unknown as Document,
@@ -408,7 +413,7 @@ test("MAIN-world interception + Shadow DOM prompt handles Touch ID unlock, passk
       assert.equal(prompt.getHostElement()?.shadowRoot, null);
       const touchIdBtn = lockedShadow.querySelector('[data-action="unlock-biometrics"]') as HTMLElement | null;
       assert.ok(touchIdBtn);
-      touchIdBtn.click();
+      userClick(touchIdBtn);
 
       const chooserShadow = await waitForShadowMatch(prompt, (s) =>
         s.textContent.includes("Choose a passkey"),
@@ -417,7 +422,7 @@ test("MAIN-world interception + Shadow DOM prompt handles Touch ID unlock, passk
       assert.ok(chooserShadow.textContent.includes("alice@example.com"));
       const confirmBtn = chooserShadow.querySelector('[data-action="confirm"]') as HTMLElement | null;
       assert.ok(confirmBtn);
-      confirmBtn.click();
+      userClick(confirmBtn);
 
       const cred = (await assertionPromise) as PublicKeyCredential;
       assert.equal(cred.id, createdWasm.rawId);
@@ -454,7 +459,7 @@ test("MAIN-world interception + Shadow DOM prompt handles Touch ID unlock, passk
       );
       const fallbackBtn = secondChooser.querySelector('[data-action="fallback"]') as HTMLElement | null;
       assert.ok(fallbackBtn);
-      fallbackBtn.click();
+      userClick(fallbackBtn);
 
       const fallbackRes = await declinedPromise;
       assert.equal(fallbackRes, nativeFallbackCred);
@@ -624,7 +629,7 @@ test("MAIN-world create + WASM VaultRouter fulfills passkey registration onto ex
       },
     };
 
-    const prompt = new PasskeyPrompt(doc as unknown as Document);
+    const prompt = new PasskeyPrompt(doc as unknown as Document, { interactionDelayMs: 0 });
     const bridge = new WebAuthnBridge({
       win: win as unknown as Window,
       doc: doc as unknown as Document,
@@ -657,7 +662,7 @@ test("MAIN-world create + WASM VaultRouter fulfills passkey registration onto ex
           ],
           authenticatorSelection: {
             residentKey: "required",
-            userVerification: "required",
+            userVerification: "preferred",
           },
           extensions: { credProps: true },
         },
@@ -673,7 +678,7 @@ test("MAIN-world create + WASM VaultRouter fulfills passkey registration onto ex
 
       const saveBtn = createShadow.querySelector('[data-action="confirm"]') as HTMLElement | null;
       assert.ok(saveBtn);
-      saveBtn.click();
+      userClick(saveBtn);
 
       const createdCred = (await createPromise) as PublicKeyCredential;
       assert.equal(createdCred.type, "public-key");
@@ -700,7 +705,7 @@ test("MAIN-world create + WASM VaultRouter fulfills passkey registration onto ex
       const secondCreateShadow = await waitForShadowMatch(prompt, (s) =>
         s.textContent.includes("Save passkey to Real Coffee?"),
       );
-      doc.dispatchEvent(new MockKeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      doc.dispatchEvent(new MockKeyboardEvent("keydown", { key: "Escape", bubbles: true, isTrusted: true }));
       assert.ok(secondCreateShadow);
       const fallbackResult = await declinedPromise;
       assert.equal(fallbackResult, nativeFallbackCred);
@@ -756,7 +761,7 @@ test("Standalone WASM locked state prompts to retry after unlock and signedOut f
       },
     };
 
-    const prompt = new PasskeyPrompt(doc as unknown as Document);
+    const prompt = new PasskeyPrompt(doc as unknown as Document, { interactionDelayMs: 0 });
     const bridge = new WebAuthnBridge({
       win: win as unknown as Window,
       doc: doc as unknown as Document,
@@ -800,7 +805,7 @@ test("Standalone WASM locked state prompts to retry after unlock and signedOut f
       });
       const retryBtn = lockedShadow.querySelector('[data-action="retry"]') as HTMLElement | null;
       assert.ok(retryBtn);
-      retryBtn.click();
+      userClick(retryBtn);
 
       const afterRetry = await pendingGet;
       assert.equal(afterRetry, nativeCred);

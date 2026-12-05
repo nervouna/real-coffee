@@ -1,5 +1,12 @@
 import type { PasskeySummary, VaultItemSummary } from "../shared/types.ts";
-import { REAL_COFFEE_HOST_ATTR, attachIsolatedShadow } from "./shadowUi.ts";
+import { REAL_COFFEE_HOST_ATTR, applyHostShield, attachIsolatedShadow } from "./shadowUi.ts";
+
+export const PASSKEY_PROMPT_INTERACTION_DELAY_MS = 500;
+
+export interface PasskeyPromptOptions {
+  now?: () => number;
+  interactionDelayMs?: number;
+}
 
 export type PasskeyBiometricsDecision = "unlock" | "fallback";
 export type PasskeyWasmLockDecision = "retry" | "fallback";
@@ -67,9 +74,37 @@ export class PasskeyPrompt {
   private shadow: ShadowRoot | null = null;
   private activeCancel: (() => void) | null = null;
   private onKeyDownHandler: ((event: Event) => void) | null = null;
+  private readonly now: () => number;
+  private readonly interactionDelayMs: number;
+  private shownAt = 0;
 
-  constructor(doc: Document) {
+  constructor(doc: Document, options: PasskeyPromptOptions = {}) {
     this.doc = doc;
+    this.now = options.now ?? (() => Date.now());
+    this.interactionDelayMs = options.interactionDelayMs ?? PASSKEY_PROMPT_INTERACTION_DELAY_MS;
+  }
+
+  private acceptsApproval(event: Event | null | undefined): boolean {
+    if (!event || event.isTrusted !== true) {
+      return false;
+    }
+    return this.now() - this.shownAt >= this.interactionDelayMs;
+  }
+
+  private onApproval(handler: () => void): (event: Event) => void {
+    return (event: Event) => {
+      if (this.acceptsApproval(event)) {
+        handler();
+      }
+    };
+  }
+
+  private onTrusted(handler: () => void): (event: Event) => void {
+    return (event: Event) => {
+      if (event.isTrusted === true) {
+        handler();
+      }
+    };
   }
 
   getHostElement(): HTMLElement | null {
@@ -116,14 +151,14 @@ export class PasskeyPrompt {
       actions.className = "rc-actions";
 
       const fallbackBtn = this.makeButton("Use device passkey", "rc-btn rc-btn-secondary", "fallback");
-      fallbackBtn.addEventListener("click", () => finish("fallback"));
+      fallbackBtn.addEventListener("click", this.onTrusted(() => finish("fallback")));
 
       const unlockBtn = this.makeButton(
         "Unlock with Touch ID",
         "rc-btn rc-btn-primary",
         "unlock-biometrics",
       );
-      unlockBtn.addEventListener("click", () => finish("unlock"));
+      unlockBtn.addEventListener("click", this.onApproval(() => finish("unlock")));
 
       actions.appendChild(fallbackBtn);
       actions.appendChild(unlockBtn);
@@ -158,10 +193,10 @@ export class PasskeyPrompt {
       actions.className = "rc-actions";
 
       const fallbackBtn = this.makeButton("Use device passkey", "rc-btn rc-btn-secondary", "fallback");
-      fallbackBtn.addEventListener("click", () => finish("fallback"));
+      fallbackBtn.addEventListener("click", this.onTrusted(() => finish("fallback")));
 
       const retryBtn = this.makeButton("Retry", "rc-btn rc-btn-primary", "retry");
-      retryBtn.addEventListener("click", () => finish("retry"));
+      retryBtn.addEventListener("click", this.onApproval(() => finish("retry")));
 
       actions.appendChild(fallbackBtn);
       actions.appendChild(retryBtn);
@@ -227,9 +262,7 @@ export class PasskeyPrompt {
 
           btn.appendChild(titleEl);
           btn.appendChild(subEl);
-          btn.addEventListener("click", () => {
-            updateSelection(index);
-          });
+          btn.addEventListener("click", this.onApproval(() => updateSelection(index)));
 
           list.appendChild(btn);
           rowElements.push(btn);
@@ -245,17 +278,20 @@ export class PasskeyPrompt {
           "rc-btn rc-btn-secondary",
           "fallback",
         );
-        fallbackBtn.addEventListener("click", () => finish({ action: "fallback" }));
+        fallbackBtn.addEventListener("click", this.onTrusted(() => finish({ action: "fallback" })));
 
         const confirmBtn = this.makeButton("Use passkey", "rc-btn rc-btn-primary", "confirm");
-        confirmBtn.addEventListener("click", () => {
-          const chosen = params.passkeys[selectedIndex];
-          if (!chosen) {
-            finish({ action: "fallback" });
-            return;
-          }
-          finish({ action: "assert", passkey: chosen });
-        });
+        confirmBtn.addEventListener(
+          "click",
+          this.onApproval(() => {
+            const chosen = params.passkeys[selectedIndex];
+            if (!chosen) {
+              finish({ action: "fallback" });
+              return;
+            }
+            finish({ action: "assert", passkey: chosen });
+          }),
+        );
 
         actions.appendChild(fallbackBtn);
         actions.appendChild(confirmBtn);
@@ -356,10 +392,13 @@ export class PasskeyPrompt {
 
           btn.appendChild(itemTitle);
           btn.appendChild(itemSub);
-          btn.addEventListener("click", () => {
-            selectedTargetId = login.id;
-            syncRadioState();
-          });
+          btn.addEventListener(
+            "click",
+            this.onApproval(() => {
+              selectedTargetId = login.id;
+              syncRadioState();
+            }),
+          );
 
           list.appendChild(btn);
           radioButtons.push({ id: login.id, el: btn });
@@ -381,10 +420,13 @@ export class PasskeyPrompt {
 
         newBtn.appendChild(newTitle);
         newBtn.appendChild(newSub);
-        newBtn.addEventListener("click", () => {
-          selectedTargetId = "__new__";
-          syncRadioState();
-        });
+        newBtn.addEventListener(
+          "click",
+          this.onApproval(() => {
+            selectedTargetId = "__new__";
+            syncRadioState();
+          }),
+        );
         list.appendChild(newBtn);
         radioButtons.push({ id: "__new__", el: newBtn });
 
@@ -400,7 +442,7 @@ export class PasskeyPrompt {
           "rc-btn rc-btn-secondary",
           "fallback",
         );
-        fallbackBtn.addEventListener("click", () => finish({ action: "fallback" }));
+        fallbackBtn.addEventListener("click", this.onTrusted(() => finish({ action: "fallback" })));
 
         const confirmBtn = this.makeButton("Save passkey", "rc-btn rc-btn-primary", "confirm");
         const submitConfirm = (): void => {
@@ -411,7 +453,7 @@ export class PasskeyPrompt {
           }
           finish({ action: "create", targetItemId: selectedTargetId, itemName: null });
         };
-        confirmBtn.addEventListener("click", submitConfirm);
+        confirmBtn.addEventListener("click", this.onApproval(submitConfirm));
 
         actions.appendChild(fallbackBtn);
         actions.appendChild(confirmBtn);
@@ -468,7 +510,7 @@ export class PasskeyPrompt {
       const backdrop = this.doc.createElement("div");
       backdrop.className = "rc-backdrop";
       backdrop.addEventListener("click", (event: Event) => {
-        if (event.target === backdrop) {
+        if (event.isTrusted === true && event.target === backdrop) {
           finish(fallbackValue);
         }
       });
@@ -481,13 +523,20 @@ export class PasskeyPrompt {
       const hooks = render({ dialog, finish });
       backdrop.appendChild(dialog);
       this.shadow.replaceChildren(style, backdrop);
+      this.shownAt = this.now();
 
       this.onKeyDownHandler = (event: Event) => {
         const keyEvent = event as KeyboardEvent;
+        if (keyEvent.isTrusted !== true) {
+          return;
+        }
         if (keyEvent.key === "Escape") {
           keyEvent.preventDefault?.();
           keyEvent.stopPropagation?.();
           finish(fallbackValue);
+          return;
+        }
+        if (!this.acceptsApproval(keyEvent)) {
           return;
         }
         if (keyEvent.key === "ArrowDown" && hooks.onArrowDown) {
@@ -557,8 +606,7 @@ export class PasskeyPrompt {
     }
     const host = this.doc.createElement("div");
     host.setAttribute(REAL_COFFEE_HOST_ATTR, "passkey-modal");
-    host.style.position = "fixed";
-    host.style.zIndex = "2147483647";
+    applyHostShield(host, { top: "0", left: "0" });
     const shadow = attachIsolatedShadow(host);
     mountTarget.appendChild(host);
     this.host = host;
