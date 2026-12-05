@@ -151,7 +151,7 @@ fn assert_es256_attestation_cbor(created: &CreatePasskeyResult) {
     let att_stmt = cbor_map_get(att_map, &Value::Text("attStmt".to_owned()))
         .and_then(Value::as_map)
         .unwrap();
-    assert!(att_stmt.is_empty());
+    assert_eq!(att_stmt.as_slice(), []);
     let auth_data = cbor_map_get(att_map, &Value::Text("authData".to_owned()))
         .and_then(Value::as_bytes)
         .unwrap();
@@ -320,7 +320,7 @@ fn assert_es256_passkey_verifies_der_signature_and_handles_counter_increment() {
         &incremented.authenticator_data[33..37],
         &6_u32.to_be_bytes()
     );
-    assert!(incremented.client_data_json.is_empty());
+    assert_eq!(incremented.client_data_json.as_slice(), b"");
 
     let mut signed_inc = incremented.authenticator_data.clone();
     signed_inc.extend_from_slice(&[0xab; 32]);
