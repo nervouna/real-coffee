@@ -46,6 +46,7 @@ export class PopupController {
   private readonly env: PopupEnvironment;
   private readonly listeners = new Set<PopupStateListener>();
   private pendingReprompt: (() => Promise<void>) | null = null;
+  private readonly verifiedItemIds = new Set<string>();
   private state: PopupState;
 
   constructor(env: PopupEnvironment) {
@@ -105,7 +106,16 @@ export class PopupController {
     };
   }
 
+  private resetRepromptSession(): void {
+    this.pendingReprompt = null;
+    this.verifiedItemIds.clear();
+  }
+
   private setState(patch: Partial<PopupState>): void {
+    if (patch.status && patch.status.status !== "unlocked") {
+      this.resetRepromptSession();
+      patch = { ...patch, reprompt: null };
+    }
     this.state = { ...this.state, ...patch };
     for (const listener of this.listeners) {
       listener(this.state);
@@ -359,7 +369,8 @@ export class PopupController {
   }
 
   async lock(): Promise<void> {
-    this.setState({ busyAction: "lock", notice: null });
+    this.resetRepromptSession();
+    this.setState({ busyAction: "lock", notice: null, reprompt: null });
     const res = await this.env.sendRuntimeMessage({ type: "vault:lock" });
     if (!res.ok) {
       this.setState({
@@ -383,11 +394,11 @@ export class PopupController {
       totpByItemId: {},
       watchtowerReport: null,
     });
-    this.pendingReprompt = null;
   }
 
   async signOut(): Promise<void> {
-    this.setState({ busyAction: "signOut", notice: null });
+    this.resetRepromptSession();
+    this.setState({ busyAction: "signOut", notice: null, reprompt: null });
     const res = await this.env.sendRuntimeMessage({ type: "vault:signOut" });
     if (!res.ok) {
       this.setState({
@@ -414,7 +425,6 @@ export class PopupController {
       totpByItemId: {},
       watchtowerReport: null,
     });
-    this.pendingReprompt = null;
   }
 
   async sync(): Promise<void> {
@@ -463,7 +473,10 @@ export class PopupController {
     });
     await Promise.all(
       res.result.items
-        .filter((item) => item.hasTotp)
+        .filter(
+          (item) =>
+            item.hasTotp && (item.reprompt !== 1 || this.verifiedItemIds.has(item.id)),
+        )
         .map((item) => this.loadTotpForItem(item.id)),
     );
   }
@@ -563,7 +576,7 @@ export class PopupController {
     subject: { id: string; name: string; reprompt: number | null },
     run: () => Promise<void>,
   ): Promise<void> {
-    if (subject.reprompt !== 1) {
+    if (subject.reprompt !== 1 || this.verifiedItemIds.has(subject.id)) {
       await run();
       return;
     }
@@ -597,6 +610,9 @@ export class PopupController {
       type: "vault:verifyMasterPassword",
       masterPassword,
     });
+    if (this.pendingReprompt !== run || this.state.status?.status !== "unlocked") {
+      return;
+    }
     if (!res.ok) {
       this.setState({
         reprompt: {
@@ -608,6 +624,7 @@ export class PopupController {
       return;
     }
     this.pendingReprompt = null;
+    this.verifiedItemIds.add(prompt.itemId);
     this.setState({ reprompt: null });
     await run();
   }
@@ -892,6 +909,14 @@ export class PopupController {
   }
 
   async openItemDetail(itemId: string): Promise<void> {
+    const subject = await this.resolveRepromptSubject(itemId);
+    if (!subject) {
+      return;
+    }
+    await this.guardReprompt(subject, () => this.showItemDetail(itemId));
+  }
+
+  private async showItemDetail(itemId: string): Promise<void> {
     this.setState({ busyAction: `detail:${itemId}`, notice: null });
     const res = await this.env.sendRuntimeMessage({
       type: "vault:getItem",
@@ -905,6 +930,11 @@ export class PopupController {
       return;
     }
     const item = res.result.item;
+    if (item.reprompt === 1 && !this.verifiedItemIds.has(item.id)) {
+      this.setState({ busyAction: null });
+      await this.guardReprompt(item, () => this.showItemDetail(itemId));
+      return;
+    }
     let apiKeyView = null;
     if (item.cipherType === "secureNote") {
       const extRes = await this.env.sendRuntimeMessage({

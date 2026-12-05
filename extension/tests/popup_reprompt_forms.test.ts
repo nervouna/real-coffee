@@ -121,7 +121,7 @@ test("cancelling the reprompt performs no action", async () => {
   );
 });
 
-test("popup copy of a reprompt item password and TOTP requires re-entry", async () => {
+test("popup copy of a reprompt item password and TOTP require re-entry once per popup session", async () => {
   const { controller, calls } = await setup({ reprompt: 1 });
 
   await controller.copyItemPassword("item-1");
@@ -134,30 +134,171 @@ test("popup copy of a reprompt item password and TOTP requires re-entry", async 
   assert.equal(copies[0]?.text, "gh-secret-password");
 
   await controller.copyItemTotp("item-1");
-  assert.ok(controller.getState().reprompt);
-  await controller.submitReprompt(MASTER);
+  assert.equal(controller.getState().reprompt, null);
   assert.equal(
     calls.runtimeRequests.filter((r) => r.type === "clipboard:copy").length,
     2,
   );
 });
 
-test("copying a secret from an opened reprompt item detail is guarded, non-secrets are not", async () => {
+test("opening a reprompt item detail requires the master password and keeps the item verified afterwards", async () => {
   const { controller, calls } = await setup({ reprompt: 1 });
+  assert.equal(typesOf(calls).includes("vault:generateTotp"), false);
   await controller.openItemDetail("item-1");
+  assert.equal(controller.getState().selectedItem, null);
+  assert.equal(controller.getState().reprompt?.itemId, "item-1");
+  assert.equal(typesOf(calls).includes("vault:getItem"), false);
+  assert.equal(typesOf(calls).includes("vault:generateTotp"), false);
 
-  await controller.copySelectedItemSecret("gh-secret-password", "password", true);
-  assert.ok(controller.getState().reprompt);
-  assert.equal(typesOf(calls).includes("clipboard:copy"), false);
+  await controller.submitReprompt("wrong-master-password");
+  assert.equal(controller.getState().selectedItem, null);
+  assert.equal(typesOf(calls).includes("vault:getItem"), false);
+  assert.equal(typesOf(calls).includes("vault:generateTotp"), false);
+
   await controller.submitReprompt(MASTER);
-  assert.equal(typesOf(calls).includes("clipboard:copy"), true);
-
-  const copiesBefore = calls.runtimeRequests.filter((r) => r.type === "clipboard:copy").length;
-  await controller.copySelectedItemSecret("octocat", "username", false);
   assert.equal(controller.getState().reprompt, null);
+  assert.equal(controller.getState().selectedItem?.id, "item-1");
+  assert.equal(typesOf(calls).includes("vault:generateTotp"), true);
+
+  const verifies = () => typesOf(calls).filter((t) => t === "vault:verifyMasterPassword").length;
+  const verifiedCount = verifies();
+  controller.toggleSecretReveal("password");
+  await controller.copySelectedItemSecret("gh-secret-password", "password", true);
+  await controller.copyItemPassword("item-1");
+  await controller.copyItemTotp("item-1");
+  await controller.fillItem("item-1");
+  assert.equal(controller.getState().reprompt, null);
+  assert.equal(verifies(), verifiedCount);
+  assert.equal(typesOf(calls).filter((t) => t === "clipboard:copy").length, 3);
+  assert.equal(calls.tabMessages.length, 1);
+
+  const copiesBefore = typesOf(calls).filter((t) => t === "clipboard:copy").length;
+  await controller.copySelectedItemSecret("octocat", "username", false);
   assert.equal(
-    calls.runtimeRequests.filter((r) => r.type === "clipboard:copy").length,
+    typesOf(calls).filter((t) => t === "clipboard:copy").length,
     copiesBefore + 1,
+  );
+});
+
+test("a verified reprompt item prompts again after lock and a new unlock", async () => {
+  const mock = createMockPopupEnv({
+    status: unlockedStatus(),
+    activeTab: { id: 42, url: "https://github.com/login", title: "GitHub" },
+    matches: [makeSummary(makeLogin("item-1", 1), true)],
+    items: [makeLogin("item-1", 1)],
+    onMessage: (req: RuntimeRequest) =>
+      req.type === "vault:verifyMasterPassword"
+        ? { ok: true, result: { verified: true } }
+        : undefined,
+  });
+  const controller = new PopupController(mock.env);
+  await controller.initialize();
+  await controller.openItemDetail("item-1");
+  await controller.submitReprompt(MASTER);
+  assert.equal(controller.getState().selectedItem?.id, "item-1");
+
+  await controller.lock();
+  assert.equal(controller.getState().selectedItem, null);
+  mock.setStatus(unlockedStatus());
+  await controller.refreshStatus();
+  await controller.openItemDetail("item-1");
+  assert.equal(controller.getState().selectedItem, null);
+  assert.equal(controller.getState().reprompt?.itemId, "item-1");
+});
+
+test("over the desktop bridge opening a reprompt item detail is refused", async () => {
+  const { controller, calls } = await setup({ reprompt: 1, transport: "native" });
+  await controller.openItemDetail("item-1");
+  const state = controller.getState();
+  assert.equal(state.selectedItem, null);
+  assert.equal(state.reprompt, null);
+  assert.equal(state.notice?.kind, "error");
+  assert.ok(state.notice?.message.includes("master password"));
+  assert.equal(typesOf(calls).includes("vault:getItem"), false);
+  assert.equal(typesOf(calls).includes("vault:generateTotp"), false);
+});
+
+function deferredVerifySetup() {
+  const item = makeLogin("item-1", 1);
+  const other = makeLogin("item-2", 1);
+  const gates: Array<(ok: boolean) => void> = [];
+  const mock = createMockPopupEnv({
+    status: unlockedStatus(),
+    activeTab: { id: 42, url: "https://github.com/login", title: "GitHub" },
+    matches: [makeSummary(item, true), makeSummary(other, true)],
+    items: [item, other],
+    onMessage: (req: RuntimeRequest) => {
+      if (req.type !== "vault:verifyMasterPassword") {
+        return undefined;
+      }
+      return new Promise((resolve) => {
+        gates.push((ok) =>
+          resolve(
+            ok
+              ? { ok: true, result: { verified: true } }
+              : { ok: false, error: { code: "authFailed", message: "bad" } },
+          ),
+        );
+      });
+    },
+  });
+  const controller = new PopupController(mock.env);
+  return { controller, mock, gates };
+}
+
+test("a verification that resolves after lock performs nothing", async () => {
+  const { controller, mock, gates } = deferredVerifySetup();
+  await controller.initialize();
+  await controller.copyItemPassword("item-1");
+  const pending = controller.submitReprompt(MASTER);
+  await controller.lock();
+  assert.equal(controller.getState().reprompt, null);
+  gates[0]?.(true);
+  await pending;
+  const types = mock.calls.runtimeRequests.map((r) => r.type);
+  assert.equal(types.includes("clipboard:copy"), false);
+  assert.equal(mock.calls.tabMessages.length, 0);
+  assert.equal(controller.getState().reprompt, null);
+});
+
+test("a verification that resolves after lock does not open the item detail", async () => {
+  const { controller, mock, gates } = deferredVerifySetup();
+  await controller.initialize();
+  await controller.openItemDetail("item-1");
+  const pending = controller.submitReprompt(MASTER);
+  await controller.lock();
+  gates[0]?.(true);
+  await pending;
+  assert.equal(controller.getState().selectedItem, null);
+  assert.equal(
+    mock.calls.runtimeRequests.some((r) => r.type === "vault:generateTotp"),
+    false,
+  );
+});
+
+test("a verification that resolves after a newer prompt only runs the newer action", async () => {
+  const { controller, mock, gates } = deferredVerifySetup();
+  await controller.initialize();
+  await controller.copyItemPassword("item-1");
+  const first = controller.submitReprompt(MASTER);
+  controller.cancelReprompt();
+  await controller.fillItem("item-2");
+  assert.equal(controller.getState().reprompt?.itemId, "item-2");
+  gates[0]?.(true);
+  await first;
+  assert.equal(
+    mock.calls.runtimeRequests.some((r) => r.type === "clipboard:copy"),
+    false,
+  );
+  assert.equal(controller.getState().reprompt?.itemId, "item-2");
+
+  const second = controller.submitReprompt(MASTER);
+  gates[1]?.(true);
+  await second;
+  assert.equal(mock.calls.tabMessages.length, 1);
+  assert.equal(
+    mock.calls.runtimeRequests.some((r) => r.type === "clipboard:copy"),
+    false,
   );
 });
 
