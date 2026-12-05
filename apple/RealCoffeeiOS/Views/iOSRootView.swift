@@ -32,6 +32,11 @@ struct iOSRootView: View {
                 )
             }
         }
+        .overlay {
+            if lifecycleCoordinator.isPrivacyCoverVisible {
+                PrivacyCoverView()
+            }
+        }
         .onChange(of: store.status) { _, newStatus in
             authViewModel.syncFromStore(store)
             if newStatus == .unlocked {

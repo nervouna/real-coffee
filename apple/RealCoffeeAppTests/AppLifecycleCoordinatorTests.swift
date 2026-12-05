@@ -68,3 +68,91 @@ struct AppLifecycleCoordinatorTests {
         #expect(harness.store.status == .locked)
     }
 }
+
+@MainActor
+private final class FakeUserInputMonitor: UserInputMonitoring {
+    private var handler: (@MainActor () -> Void)?
+
+    func start(onInput: @escaping @MainActor () -> Void) {
+        handler = onInput
+    }
+
+    func stop() {
+        handler = nil
+    }
+
+    func send() {
+        handler?()
+    }
+}
+
+@MainActor
+private final class MutableClock {
+    var now = Date(timeIntervalSince1970: 1_000)
+}
+
+@Suite
+struct UserInputIdleTimerTests {
+    @Test
+    func unsignedTestBuildEnablesStorageFallbackThroughInfoPlist() {
+        #expect(Bundle.main.infoDictionary?["RCAllowStorageFallback"] as? String == "YES")
+        #expect(StorageFallbackPolicy.bundleDefault == .allowed)
+    }
+
+    @Test
+    @MainActor
+    func userInputResetsTheIdleTimerAndIsThrottled() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let monitor = FakeUserInputMonitor()
+        let clock = MutableClock()
+        let coordinator = AppLifecycleCoordinator(
+            store: harness.store,
+            workspaceNotificationCenter: NotificationCenter(),
+            inputMonitor: monitor,
+            dateProvider: { clock.now }
+        )
+        _ = coordinator
+
+        let baseline = harness.store.idleTimerResetCount
+        monitor.send()
+        #expect(harness.store.idleTimerResetCount == baseline + 1)
+
+        monitor.send()
+        monitor.send()
+        #expect(harness.store.idleTimerResetCount == baseline + 1)
+
+        clock.now = clock.now.addingTimeInterval(AppLifecycleCoordinator.minimumActivityInterval + 0.5)
+        monitor.send()
+        #expect(harness.store.idleTimerResetCount == baseline + 2)
+    }
+
+    @Test
+    @MainActor
+    func userInputDoesNotScheduleATimerWhileLocked() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await harness.store.lock()
+        let monitor = FakeUserInputMonitor()
+        let coordinator = AppLifecycleCoordinator(
+            store: harness.store,
+            workspaceNotificationCenter: NotificationCenter(),
+            inputMonitor: monitor
+        )
+        _ = coordinator
+
+        let baseline = harness.store.idleTimerResetCount
+        monitor.send()
+        #expect(harness.store.idleTimerResetCount == baseline)
+    }
+}

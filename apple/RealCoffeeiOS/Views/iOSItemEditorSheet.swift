@@ -114,6 +114,9 @@ struct iOSApiKeyEditorSheet: View {
                     }
                 }
             }
+            .onChange(of: viewModel.editFingerprint) { _, _ in
+                store.recordUserActivity()
+            }
             .navigationTitle(viewModel.isEditing ? "Edit API Key" : "New API Key")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -215,6 +218,9 @@ struct iOSItemEditorSheet: View {
                             .foregroundStyle(.red)
                     }
                 }
+            }
+            .onChange(of: viewModel.editFingerprint) { _, _ in
+                store.recordUserActivity()
             }
             .navigationTitle(viewModel.isEditing ? "Edit Item" : "New Item")
             .navigationBarTitleDisplayMode(.inline)

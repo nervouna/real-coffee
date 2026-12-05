@@ -7,6 +7,25 @@ import Testing
 struct VaultSplitViewModelTests {
     @Test
     @MainActor
+    func changingSelectionAdvancesTheDetailRevealEpochSoRevealedSecretsReset() {
+        let viewModel = VaultSplitViewModel()
+        let initial = viewModel.detailRevealEpoch
+
+        viewModel.selectedItemId = "login-1"
+        #expect(viewModel.detailRevealEpoch == initial + 1)
+
+        viewModel.selectedItemId = "login-1"
+        #expect(viewModel.detailRevealEpoch == initial + 1)
+
+        viewModel.selectedItemId = "login-2"
+        #expect(viewModel.detailRevealEpoch == initial + 2)
+
+        viewModel.selectedItemId = nil
+        #expect(viewModel.detailRevealEpoch == initial + 3)
+    }
+
+    @Test
+    @MainActor
     func sidebarFilteringCoversCategoriesApiKeysFoldersAndTrash() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }

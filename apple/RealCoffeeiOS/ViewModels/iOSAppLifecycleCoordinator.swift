@@ -70,6 +70,12 @@ enum VaultLockTimeoutOption: String, CaseIterable, Hashable, Sendable, Identifia
 }
 
 @MainActor
+protocol PrivacyCovering: AnyObject {
+    func show()
+    func hide()
+}
+
+@MainActor
 @Observable
 final class iOSAppLifecycleCoordinator {
     private static let timeoutOptionDefaultsKey = "realcoffee.ios.lockTimeoutOption"
@@ -77,17 +83,22 @@ final class iOSAppLifecycleCoordinator {
     private weak var store: VaultStore?
     private let userDefaults: UserDefaults?
     private let dateProvider: () -> Date
+    @ObservationIgnored private let privacyCover: any PrivacyCovering
+    @ObservationIgnored private var phaseGeneration = 0
     private(set) var backgroundedAt: Date?
+    private(set) var isPrivacyCoverVisible = false
     var lockTimeoutOption: VaultLockTimeoutOption
 
     init(
         store: VaultStore,
         userDefaults: UserDefaults? = nil,
-        dateProvider: @escaping () -> Date = { .now }
+        dateProvider: @escaping () -> Date = { .now },
+        privacyCover: any PrivacyCovering = WindowPrivacyCover()
     ) {
         self.store = store
         self.userDefaults = userDefaults
         self.dateProvider = dateProvider
+        self.privacyCover = privacyCover
 
         if let raw = userDefaults?.string(forKey: Self.timeoutOptionDefaultsKey),
            let saved = VaultLockTimeoutOption(rawValue: raw) {
@@ -115,8 +126,12 @@ final class iOSAppLifecycleCoordinator {
             return
         }
 
+        phaseGeneration &+= 1
+        let generation = phaseGeneration
+
         switch phase {
         case .background:
+            showPrivacyCover()
             if store.status == .unlocked {
                 if lockTimeoutOption == .immediately {
                     try? await store.lock()
@@ -130,7 +145,7 @@ final class iOSAppLifecycleCoordinator {
             }
 
         case .inactive:
-            break
+            showPrivacyCover()
 
         case .active:
             if store.status == .unlocked,
@@ -148,8 +163,22 @@ final class iOSAppLifecycleCoordinator {
                 await authViewModel.triggerAutoBiometricUnlockIfNeeded(store: store)
             }
 
+            if generation == phaseGeneration {
+                hidePrivacyCover()
+            }
+
         @unknown default:
-            break
+            showPrivacyCover()
         }
+    }
+
+    private func showPrivacyCover() {
+        isPrivacyCoverVisible = true
+        privacyCover.show()
+    }
+
+    private func hidePrivacyCover() {
+        isPrivacyCoverVisible = false
+        privacyCover.hide()
     }
 }

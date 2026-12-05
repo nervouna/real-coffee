@@ -502,6 +502,39 @@ private func makeAutoFillLogin(
 struct AutoFillExtensionTests {
     @Test
     @MainActor
+    func misconfiguredAppGroupFailsEveryRequestWithAnErrorResult() async throws {
+        let live = VaultStore.liveOrUnavailable(storageFallback: .forbidden)
+        let failure = try #require(live.configurationFailure)
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: live.store, configurationFailure: failure)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        let identity = ASPasswordCredentialIdentity(
+            serviceIdentifier: ASCredentialServiceIdentifier(identifier: "github.com", type: .domain),
+            user: "octocat",
+            recordIdentifier: "gh-1"
+        )
+        controller.provideCredentialWithoutUserInteraction(
+            for: ASPasswordCredentialRequest(credentialIdentity: identity)
+        )
+        controller.prepareCredentialList(
+            for: [ASCredentialServiceIdentifier(identifier: "github.com", type: .domain)]
+        )
+        await controller.prepareTask?.value
+
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.count == 2)
+        for error in responder.cancelledErrors {
+            #expect(error.domain == ASExtensionErrorDomain)
+            #expect(error.code == ASExtensionError.failed.rawValue)
+            #expect(error.localizedDescription == failure)
+        }
+        #expect(viewModel.errorMessage == failure)
+        #expect(live.store.status == .signedOut)
+    }
+
+    @Test
+    @MainActor
     func provideCredentialWithoutUserInteractionRejectsWhenLockedOrSignedOut() async throws {
         let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
         defer { harness.cleanup() }

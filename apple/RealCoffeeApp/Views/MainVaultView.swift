@@ -270,6 +270,7 @@ struct MainVaultView: View {
                 splitViewModel: splitViewModel,
                 item: item
             )
+            .id(splitViewModel.detailRevealEpoch)
         } else {
             ContentUnavailableView(
                 "Select an Item",

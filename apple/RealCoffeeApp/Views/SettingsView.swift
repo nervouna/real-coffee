@@ -14,7 +14,7 @@ struct SettingsView: View {
         self.hotkeyManager = hotkeyManager
         self._bridgeViewModel = State(
             initialValue: BrowserBridgeViewModel(
-                userDefaults: store.environment.sharedUserDefaults()
+                userDefaults: store.userDefaults ?? .standard
             )
         )
     }

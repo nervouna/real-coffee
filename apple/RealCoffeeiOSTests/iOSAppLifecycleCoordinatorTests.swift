@@ -179,4 +179,203 @@ struct iOSAppLifecycleCoordinatorTests {
     func hostBundleEmitsRCAppIdentifierPrefixInfoPlistKey() {
         #expect((Bundle.main.infoDictionary?["RCAppIdentifierPrefix"] as? String) != nil)
     }
+
+    @Test
+    func unsignedTestBuildEnablesStorageFallbackThroughInfoPlist() {
+        #expect(Bundle.main.infoDictionary?["RCAllowStorageFallback"] as? String == "YES")
+        #expect(StorageFallbackPolicy.bundleDefault == .allowed)
+    }
+}
+
+@MainActor
+private final class RecordingPrivacyCover: PrivacyCovering {
+    private(set) var isShown = false
+    private(set) var showCount = 0
+    private(set) var hideCount = 0
+
+    func show() {
+        isShown = true
+        showCount += 1
+    }
+
+    func hide() {
+        isShown = false
+        hideCount += 1
+    }
+}
+
+@Suite
+struct iOSPrivacyCoverTests {
+    @Test
+    @MainActor
+    func inactiveAndBackgroundCoverContentAndActiveUnlockedVaultUncoversIt() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let cover = RecordingPrivacyCover()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults,
+            privacyCover: cover
+        )
+        coordinator.setLockTimeout(.never)
+        let auth = AuthViewModel()
+        #expect(!coordinator.isPrivacyCoverVisible)
+
+        await coordinator.handleScenePhaseChange(.inactive, authViewModel: auth)
+        #expect(coordinator.isPrivacyCoverVisible)
+        #expect(cover.isShown)
+
+        await coordinator.handleScenePhaseChange(.background, authViewModel: auth)
+        #expect(coordinator.isPrivacyCoverVisible)
+        #expect(cover.isShown)
+        #expect(harness.store.status == .unlocked)
+
+        await coordinator.handleScenePhaseChange(.inactive, authViewModel: auth)
+        #expect(coordinator.isPrivacyCoverVisible)
+
+        await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+        #expect(!coordinator.isPrivacyCoverVisible)
+        #expect(!cover.isShown)
+    }
+
+    @Test
+    @MainActor
+    func coverStaysUpWhileTheLockedVaultIsBeingUnlockedAfterReturningActive() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let cover = RecordingPrivacyCover()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults,
+            privacyCover: cover
+        )
+        coordinator.setLockTimeout(.immediately)
+        let auth = AuthViewModel()
+
+        await coordinator.handleScenePhaseChange(.background, authViewModel: auth)
+        #expect(harness.store.status == .locked)
+        #expect(cover.isShown)
+
+        let gate = BiometricGate()
+        harness.keychainBackend.authenticationGate = { gate.pass() }
+        let resume = Task { @MainActor in
+            await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+        }
+        try await gate.waitUntilEntered()
+        #expect(coordinator.isPrivacyCoverVisible)
+        #expect(cover.isShown)
+        #expect(harness.store.status == .locked)
+
+        gate.open()
+        await resume.value
+
+        #expect(harness.store.status == .unlocked)
+        #expect(!coordinator.isPrivacyCoverVisible)
+        #expect(!cover.isShown)
+    }
+
+    @Test
+    @MainActor
+    func coverIsRemovedAfterFailedBiometricsSoTheLockScreenIsReachable() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let cover = RecordingPrivacyCover()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults,
+            privacyCover: cover
+        )
+        coordinator.setLockTimeout(.immediately)
+        let auth = AuthViewModel()
+
+        await coordinator.handleScenePhaseChange(.background, authViewModel: auth)
+        harness.biometrics.nextResult = .failure(.cancelled)
+        await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+
+        #expect(harness.store.status == .locked)
+        #expect(!coordinator.isPrivacyCoverVisible)
+        #expect(!cover.isShown)
+    }
+
+    @Test
+    @MainActor
+    func staleActiveHandlerCannotUncoverAfterTheSceneLeftActiveAgain() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let cover = RecordingPrivacyCover()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults,
+            privacyCover: cover
+        )
+        coordinator.setLockTimeout(.immediately)
+        let auth = AuthViewModel()
+
+        await coordinator.handleScenePhaseChange(.background, authViewModel: auth)
+        let gate = BiometricGate()
+        harness.keychainBackend.authenticationGate = { gate.pass() }
+        let resume = Task { @MainActor in
+            await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+        }
+        try await gate.waitUntilEntered()
+        await coordinator.handleScenePhaseChange(.inactive, authViewModel: auth)
+        gate.open()
+        await resume.value
+
+        #expect(coordinator.isPrivacyCoverVisible)
+        #expect(cover.isShown)
+    }
+}
+
+private final class BiometricGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isOpen = false
+    private var entered = 0
+
+    func pass() {
+        condition.lock()
+        defer { condition.unlock() }
+        entered += 1
+        condition.broadcast()
+        while !isOpen {
+            condition.wait()
+        }
+    }
+
+    func open() {
+        condition.withLock {
+            isOpen = true
+            condition.broadcast()
+        }
+    }
+
+    func waitUntilEntered() async throws {
+        for _ in 0..<2000 {
+            if condition.withLock({ entered }) > 0 {
+                return
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        throw POSIXError(.ETIMEDOUT)
+    }
 }

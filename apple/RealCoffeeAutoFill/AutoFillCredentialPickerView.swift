@@ -55,18 +55,26 @@ struct AutoFillCredentialPickerView: View {
 
     @ViewBuilder
     private var contentBody: some View {
-        switch viewModel.store.status {
-        case .signedOut:
-            signedOutView
-        case .locked:
-            lockedView
-        case .unlocked:
-            if viewModel.isPasskeyRegistrationMode {
-                passkeyRegistrationView
-            } else if viewModel.isPasskeyAssertionPromptMode {
-                passkeyAssertionPromptView
-            } else {
-                unlockedView
+        if let failure = viewModel.configurationFailure {
+            ContentUnavailableView(
+                "Real Coffee Is Misconfigured",
+                systemImage: "exclamationmark.triangle.fill",
+                description: Text(failure)
+            )
+        } else {
+            switch viewModel.store.status {
+            case .signedOut:
+                signedOutView
+            case .locked:
+                lockedView
+            case .unlocked:
+                if viewModel.isPasskeyRegistrationMode {
+                    passkeyRegistrationView
+                } else if viewModel.isPasskeyAssertionPromptMode {
+                    passkeyAssertionPromptView
+                } else {
+                    unlockedView
+                }
             }
         }
     }

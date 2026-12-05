@@ -42,6 +42,7 @@ struct AutoFillPasskeyRequestParameters: Sendable, Equatable {
 @Observable
 final class AutoFillViewModel {
     let store: VaultStore
+    let configurationFailure: String?
     var serviceIdentifiers: [ASCredentialServiceIdentifier] = []
     var targetUris: [String] = []
     var searchQuery: String = ""
@@ -56,8 +57,25 @@ final class AutoFillViewModel {
     private(set) var excludedCredentialIds: [Data] = []
     private(set) var hasAttemptedAutoBiometrics: Bool = false
 
-    init(store: VaultStore) {
+    init(store: VaultStore, configurationFailure: String? = nil) {
         self.store = store
+        self.configurationFailure = configurationFailure
+        self.errorMessage = configurationFailure
+    }
+
+    private func failForConfiguration(
+        _ message: String,
+        responder: any CredentialProviderExtensionResponding
+    ) {
+        errorMessage = message
+        isLoading = false
+        responder.cancelRequest(
+            withError: NSError(
+                domain: ASExtensionErrorDomain,
+                code: ASExtensionError.failed.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        )
     }
 
     var isPasskeyRegistrationMode: Bool {
@@ -209,6 +227,10 @@ final class AutoFillViewModel {
         responder: any CredentialProviderExtensionResponding
     ) async {
         self.serviceIdentifiers = serviceIdentifiers
+        if let configurationFailure {
+            failForConfiguration(configurationFailure, responder: responder)
+            return
+        }
 
         var resolvedTargetUris = AutoFillCredentialMapper.targetUris(from: serviceIdentifiers)
         let activeRpId = (passkeyRegistrationRequest?.credentialIdentity as? ASPasskeyCredentialIdentity)?.relyingPartyIdentifier
@@ -270,6 +292,10 @@ final class AutoFillViewModel {
         for credentialRequest: any ASCredentialRequest,
         responder: any CredentialProviderExtensionResponding
     ) -> Task<Void, Never>? {
+        if let configurationFailure {
+            failForConfiguration(configurationFailure, responder: responder)
+            return nil
+        }
         guard store.status == .unlocked else {
             responder.cancelRequest(
                 withError: NSError(
