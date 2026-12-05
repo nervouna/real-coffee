@@ -4,6 +4,7 @@ import RealCoffeeKit
 @main
 struct NativeMessagingHostMain {
     static func main() async {
+        signal(SIGPIPE, SIG_IGN)
         guard NativeMessagingHostServer.admit(
             arguments: CommandLine.arguments,
             verifier: ManifestNativeMessagingCallerVerifier(),
@@ -12,9 +13,10 @@ struct NativeMessagingHostMain {
             exit(1)
         }
 
+        let store: VaultStore
         let dispatcher: NativeMessagingDispatcher
         do {
-            let store = try await MainActor.run {
+            store = try await MainActor.run {
                 try VaultStore.live()
             }
             try? await store.bootstrap()
@@ -26,10 +28,15 @@ struct NativeMessagingHostMain {
             return
         }
 
-        await NativeMessagingHostServer.serve(
+        let lockEvents = await MainActor.run {
+            SystemLockEventSource()
+        }
+        await NativeMessagingHostServer.run(
+            store: store,
             dispatcher: dispatcher,
             input: FileHandle.standardInput,
-            output: FileHandle.standardOutput
+            output: FileHandle.standardOutput,
+            lockEvents: lockEvents
         )
     }
 
@@ -53,11 +60,11 @@ struct NativeMessagingHostMain {
                 )
                 break
             }
-            guard requestData != nil else {
+            guard let requestData else {
                 break
             }
             let response = NativeMessagingResponse.failure(
-                id: nil,
+                id: NativeMessagingDispatcher.requestId(in: requestData),
                 code: .internalError,
                 message: "Failed to initialize vault environment."
             )
