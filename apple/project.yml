@@ -133,6 +133,7 @@ targets:
     sources:
       - path: RealCoffeeiOS
         excludes:
+          - Info.plist
           - RealCoffeeiOS.entitlements
       - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
       - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
@@ -149,9 +150,9 @@ targets:
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: RealCoffeeiOS/Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: "Real Coffee"
         INFOPLIST_KEY_NSFaceIDUsageDescription: "Real Coffee uses Face ID to unlock your encrypted vault."
-        INFOPLIST_KEY_RCAppIdentifierPrefix: "$(AppIdentifierPrefix)"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"

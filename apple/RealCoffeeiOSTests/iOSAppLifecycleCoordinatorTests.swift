@@ -174,4 +174,9 @@ struct iOSAppLifecycleCoordinatorTests {
         try await Task.sleep(for: .milliseconds(100))
         #expect(harness.store.status == .locked)
     }
+
+    @Test
+    func hostBundleEmitsRCAppIdentifierPrefixInfoPlistKey() {
+        #expect((Bundle.main.infoDictionary?["RCAppIdentifierPrefix"] as? String) != nil)
+    }
 }
