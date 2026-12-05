@@ -287,6 +287,7 @@ export class ContentController {
 
     let status: VaultStatus = statusRes.result;
     const { form, anchor } = this.resolveTargetFormAndInput();
+    let unlockedHere = false;
 
     if (status.status === "locked") {
       if (status.canUnlockWithBiometrics || status.transport === "native") {
@@ -303,6 +304,7 @@ export class ContentController {
           return;
         }
         status = unlockRes.result;
+        unlockedHere = true;
       } else {
         if (anchor) {
           this.dropdown.openLocked(anchor, "wasm");
@@ -332,6 +334,10 @@ export class ContentController {
 
     const loginItems = listRes.result.items.filter((item) => item.cipherType === "login");
     if (loginItems.length === 0) {
+      if (unlockedHere) {
+        await this.sendRuntimeMessage({ type: "vault:requestQuickFill" });
+        return;
+      }
       this.toast.show("No matching logins for this site");
       return;
     }

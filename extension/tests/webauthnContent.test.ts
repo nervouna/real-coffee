@@ -613,6 +613,7 @@ test("MAIN-world create + WASM VaultRouter fulfills passkey registration onto ex
       wasmClient: wasm,
       settingsStore,
       alarms: new MockAlarms(),
+      runtimeIdentity: { id: "extensionidextensionidextension", baseUrl: "chrome-extension://extensionidextensionidextension/" },
     });
 
     let nativeCreateFallbackCount = 0;
@@ -634,7 +635,14 @@ test("MAIN-world create + WASM VaultRouter fulfills passkey registration onto ex
       win: win as unknown as Window,
       doc: doc as unknown as Document,
       prompt,
-      sendRuntimeMessage: (req) => router.handleRuntimeMessage(req),
+      sendRuntimeMessage: (req) =>
+        router.handleRuntimeMessage(req, {
+          id: "extensionidextensionidextension",
+          url: "https://example.com/signup",
+          origin: "https://example.com",
+          frameId: 0,
+          tab: { id: 1 },
+        }),
     });
     bridge.attach();
 

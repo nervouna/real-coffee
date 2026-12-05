@@ -44,6 +44,7 @@ export type RuntimeRequest =
   | { type: "vault:unlockWithPassword"; masterPassword: string }
   | { type: "vault:unlockWithBiometrics"; reason?: string }
   | { type: "vault:lock" }
+  | { type: "vault:requestQuickFill" }
   | { type: "vault:sync" }
   | { type: "vault:listItemsForUri"; uri: string; matchMode?: UriMatchMode }
   | { type: "vault:searchItems"; query: string; contextUri?: string; includeDeleted?: boolean }
@@ -81,6 +82,7 @@ export type RuntimeResultMap = {
   "vault:unlockWithPassword": VaultStatus;
   "vault:unlockWithBiometrics": VaultStatus;
   "vault:lock": VaultStatus;
+  "vault:requestQuickFill": { frameIds: number[] };
   "vault:sync": SyncResult;
   "vault:listItemsForUri": { items: VaultItemSummary[] };
   "vault:searchItems": { items: VaultItemSummary[] };

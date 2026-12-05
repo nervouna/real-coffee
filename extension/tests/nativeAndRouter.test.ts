@@ -212,9 +212,10 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     settingsStore,
     alarms,
     clipboard,
+    runtimeIdentity: { id: EXT_ID, baseUrl: EXT_BASE },
   });
 
-  const nativeStatusResp = await router.handleRuntimeMessage({ type: "vault:getStatus" });
+  const nativeStatusResp = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
   assert.equal(nativeStatusResp.ok, true);
   if (nativeStatusResp.ok) {
     assert.equal(nativeStatusResp.result.transport, "native");
@@ -222,7 +223,7 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     assert.equal(nativeStatusResp.result.status, "unlocked");
   }
 
-  const nativePwResp = await router.handleRuntimeMessage({ type: "vault:generatePassword" });
+  const nativePwResp = await router.handleRuntimeMessage({ type: "vault:generatePassword" }, popupSender);
   assert.equal(nativePwResp.ok, true);
   if (nativePwResp.ok) {
     assert.equal(nativePwResp.result.password, "native-generated-password");
@@ -232,14 +233,14 @@ test("VaultRouter routes to native when available and auto-falls back to standal
   const lockedResp = await router.handleRuntimeMessage({
     type: "vault:listItemsForUri",
     uri: "https://github.com",
-  });
+  }, popupSender);
   assert.equal(lockedResp.ok, false);
   if (!lockedResp.ok) {
     assert.equal(lockedResp.error.code, "locked");
   }
 
   nativeReachable = false;
-  const fallbackStatusResp = await router.handleRuntimeMessage({ type: "vault:getStatus" });
+  const fallbackStatusResp = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
   assert.equal(fallbackStatusResp.ok, true);
   if (fallbackStatusResp.ok) {
     assert.equal(fallbackStatusResp.result.transport, "wasm");
@@ -250,7 +251,7 @@ test("VaultRouter routes to native when available and auto-falls back to standal
   const wasmPwResp = await router.handleRuntimeMessage({
     type: "vault:generatePassword",
     options: { length: 18 },
-  });
+  }, popupSender);
   assert.equal(wasmPwResp.ok, true);
   if (wasmPwResp.ok) {
     assert.equal(wasmPwResp.result.password.length, 18);
@@ -261,8 +262,8 @@ test("VaultRouter routes to native when available and auto-falls back to standal
   await router.handleRuntimeMessage({
     type: "vault:updateSettings",
     settings: { ...DEFAULT_SETTINGS, transportPreference: "wasm" },
-  });
-  const forcedWasmStatus = await router.handleRuntimeMessage({ type: "vault:getStatus" });
+  }, popupSender);
+  const forcedWasmStatus = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
   assert.equal(forcedWasmStatus.ok, true);
   if (forcedWasmStatus.ok) {
     assert.equal(forcedWasmStatus.result.transport, "wasm");
@@ -272,9 +273,9 @@ test("VaultRouter routes to native when available and auto-falls back to standal
   await router.handleRuntimeMessage({
     type: "vault:updateSettings",
     settings: { transportPreference: "native" },
-  });
+  }, popupSender);
   nativeReachable = false;
-  const strictNativeErr = await router.handleRuntimeMessage({ type: "vault:getStatus" });
+  const strictNativeErr = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
   assert.equal(strictNativeErr.ok, false);
   if (!strictNativeErr.ok) {
     assert.equal(strictNativeErr.error.code, "nativeUnavailable");
@@ -285,7 +286,7 @@ test("VaultRouter routes to native when available and auto-falls back to standal
     text: "copied-secret-value",
     clearAfterSeconds: 20,
     isSensitive: true,
-  });
+  }, popupSender);
   assert.equal(copyResp.ok, true);
   assert.deepEqual(copiedTexts, ["copied-secret-value"]);
   assert.ok(alarms.created.some((a) => a.name === "rc.clipboard-clear"));
@@ -296,10 +297,10 @@ test("VaultRouter routes to native when available and auto-falls back to standal
   await router.handleRuntimeMessage({
     type: "vault:updateSettings",
     settings: { transportPreference: "auto", lockTimeoutMinutes: 10 },
-  });
+  }, popupSender);
   nativeReachable = true;
   nativeStatusValue = "signedOut";
-  const autoSignedOutStatus = await router.handleRuntimeMessage({ type: "vault:getStatus" });
+  const autoSignedOutStatus = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
   assert.equal(autoSignedOutStatus.ok, true);
   if (autoSignedOutStatus.ok) {
     assert.equal(autoSignedOutStatus.result.transport, "native");
@@ -307,19 +308,19 @@ test("VaultRouter routes to native when available and auto-falls back to standal
   }
 
   nativeReachable = false;
-  const bioErr = await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" });
+  const bioErr = await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
   assert.equal(bioErr.ok, false);
   if (!bioErr.ok) {
     assert.equal(bioErr.error.code, "biometricsUnavailable");
   }
 
-  const badMsg = await router.handleRuntimeMessage(null);
+  const badMsg = await router.handleRuntimeMessage(null, popupSender);
   assert.equal(badMsg.ok, false);
   if (!badMsg.ok) {
     assert.equal(badMsg.error.code, "invalidRequest");
   }
 
-  const touchResp = await router.handleRuntimeMessage({ type: "vault:touchActivity" });
+  const touchResp = await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
   assert.equal(touchResp.ok, true);
   assert.ok(alarms.created.some((a) => a.name === "rc.idle-lock" && a.delayInMinutes === 10));
 
@@ -424,13 +425,14 @@ test("NativeClient and VaultRouter route passkey_list, passkey_create, and passk
     wasmClient: wasm,
     settingsStore,
     alarms: new MockAlarms(),
+    runtimeIdentity: { id: EXT_ID, baseUrl: EXT_BASE },
   });
 
   const listRes = await router.handleRuntimeMessage({
     type: "vault:listPasskeysForRp",
     rpId: "github.com",
     allowCredentialIds: ["Y3JlZC0x"],
-  });
+  }, popupSender);
   assert.equal(listRes.ok, true);
   if (listRes.ok) {
     assert.equal(listRes.result.passkeys.length, 1);
@@ -447,7 +449,7 @@ test("NativeClient and VaultRouter route passkey_list, passkey_create, and passk
       challenge: "Y2hhbGxlbmdl",
       origin: "https://example.com",
     },
-  });
+  }, popupSender);
   assert.equal(createRes.ok, true);
   if (createRes.ok) {
     assert.equal(createRes.result.itemId, "native-item-2");
@@ -463,7 +465,7 @@ test("NativeClient and VaultRouter route passkey_list, passkey_create, and passk
       challenge: "Y2hhbGxlbmdl",
       origin: "https://github.com",
     },
-  });
+  }, popupSender);
   assert.equal(assertRes.ok, true);
   if (assertRes.ok) {
     assert.equal(assertRes.result.signature, "c2lnbmF0dXJl");
@@ -679,7 +681,13 @@ function makeBackend() {
 
 type FrameTarget = { tabId: number; frameIds: number[] } | undefined;
 
-async function makeAuthzRouter(transport: "native" | "wasm") {
+async function makeAuthzRouter(
+  transport: "native" | "wasm",
+  extra: {
+    frames?: Array<{ frameId: number; parentFrameId: number; url: string }>;
+    sendToFrame?: (tabId: number, message: { type: string }, frameId: number) => Promise<unknown>;
+  } = {},
+) {
   const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
   const localStorage = new MemoryStorageArea();
   const settingsStore = new SettingsStore(localStorage);
@@ -693,7 +701,7 @@ async function makeAuthzRouter(transport: "native" | "wasm") {
       copies.push({ text, target });
     },
   });
-  const frames = [
+  const frames = extra.frames ?? [
     { frameId: 0, parentFrameId: -1, url: "https://github.com/login" },
     { frameId: 2, parentFrameId: 0, url: "https://evil.example/frame" },
     { frameId: 3, parentFrameId: 0, url: "about:blank" },
@@ -708,6 +716,7 @@ async function makeAuthzRouter(transport: "native" | "wasm") {
     runtimeIdentity: { id: EXT_ID, baseUrl: EXT_BASE },
     getFrames: async () => frames,
     getActiveTabId: async () => 5,
+    sendToFrame: extra.sendToFrame as never,
   });
   return { router, ...fake, copies };
 }
@@ -717,6 +726,130 @@ function contentSender(url: string, frameId = 0, tabId = 5) {
 }
 
 const popupSender = { id: EXT_ID, url: `${EXT_BASE}popup.html` };
+
+test("handleRuntimeMessage denies a missing or malformed sender", async () => {
+  const ctx = await makeAuthzRouter("wasm");
+  for (const sender of [undefined, null, "popup", 7] as unknown[]) {
+    const res = await ctx.router.handleRuntimeMessage(
+      { type: "vault:getStatus" },
+      sender as never,
+    );
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.error.code, "forbidden");
+    }
+  }
+  assert.deepEqual(ctx.calls, []);
+});
+
+test("RP IDs are normalized like rc-core: trailing dots, public suffixes", async () => {
+  const ctx = await makeAuthzRouter("wasm");
+  const sender = contentSender("https://login.github.com/session");
+  const dotted = await ctx.router.handleRuntimeMessage(
+    { type: "vault:createPasskey", request: { rpId: "GitHub.com.", userHandle: "u", userName: "n" } },
+    sender,
+  );
+  assert.equal(dotted.ok, true);
+  assert.equal((ctx.passkeyRequests[0] as { rpId: string }).rpId, "github.com");
+
+  const dottedHost = contentSender("https://github.com./login");
+  const hostRes = await ctx.router.handleRuntimeMessage(
+    { type: "vault:listPasskeysForRp", rpId: "github.com" },
+    dottedHost,
+  );
+  assert.equal(hostRes.ok, true);
+  const bothRes = await ctx.router.handleRuntimeMessage(
+    { type: "vault:assertPasskey", request: { rpId: "github.com." } },
+    dottedHost,
+  );
+  assert.equal(bothRes.ok, true);
+  assert.equal((ctx.passkeyRequests[1] as { rpId: string }).rpId, "github.com");
+
+  for (const rpId of ["com", "com.", "co.uk", "github.com:443", "evil.github.com", ""]) {
+    const res = await ctx.router.handleRuntimeMessage(
+      { type: "vault:listPasskeysForRp", rpId },
+      sender,
+    );
+    assert.equal(res.ok, false, rpId);
+    if (!res.ok) {
+      assert.equal(res.error.code, "forbidden", rpId);
+    }
+  }
+});
+
+test("vault:requestQuickFill pushes only to matching frames, never to a fallback frame", async () => {
+  const pushes: Array<{ tabId: number; message: unknown; frameId: number }> = [];
+  const ctx = await makeAuthzRouter("wasm", {
+    frames: [
+      { frameId: 0, parentFrameId: -1, url: "https://top.example/page" },
+      { frameId: 2, parentFrameId: 0, url: "https://github.com/embed" },
+      { frameId: 3, parentFrameId: 0, url: "https://evil.example/frame" },
+    ],
+    sendToFrame: async (tabId, message, frameId) => {
+      pushes.push({ tabId, message, frameId });
+    },
+  });
+  const top = contentSender("https://top.example/page", 0, 5);
+  const res = await ctx.router.handleRuntimeMessage({ type: "vault:requestQuickFill" }, top);
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.deepEqual(res.result, { frameIds: [2] });
+  }
+  assert.deepEqual(pushes, [{ tabId: 5, message: { type: "content:quickFill" }, frameId: 2 }]);
+
+  pushes.length = 0;
+  const none = await makeAuthzRouter("wasm", {
+    frames: [
+      { frameId: 0, parentFrameId: -1, url: "https://top.example/page" },
+      { frameId: 3, parentFrameId: 0, url: "https://evil.example/frame" },
+    ],
+    sendToFrame: async (tabId, message, frameId) => {
+      pushes.push({ tabId, message, frameId });
+    },
+  });
+  const noMatch = await none.router.handleRuntimeMessage({ type: "vault:requestQuickFill" }, top);
+  assert.equal(noMatch.ok, true);
+  if (noMatch.ok) {
+    assert.deepEqual(noMatch.result, { frameIds: [] });
+  }
+  assert.deepEqual(pushes, []);
+});
+
+test("vault:requestQuickFill is refused from child frames and extension pages", async () => {
+  const pushes: unknown[] = [];
+  const ctx = await makeAuthzRouter("wasm", {
+    sendToFrame: async (...args) => {
+      pushes.push(args);
+    },
+  });
+  const child = await ctx.router.handleRuntimeMessage(
+    { type: "vault:requestQuickFill" },
+    contentSender("https://github.com/embed", 2, 5),
+  );
+  const popup = await ctx.router.handleRuntimeMessage({ type: "vault:requestQuickFill" }, popupSender);
+  for (const res of [child, popup]) {
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.error.code, "forbidden");
+    }
+  }
+  assert.deepEqual(pushes, []);
+});
+
+test("dispatchQuickFill skips the frame 0 fallback when asked", async () => {
+  const sent: number[] = [];
+  const deps = {
+    getFrames: async () => [{ frameId: 0, parentFrameId: -1, url: "https://top.example/" }],
+    hasMatch: async () => false,
+    send: async (_tab: number, _msg: unknown, frameId: number) => {
+      sent.push(frameId);
+    },
+  };
+  assert.deepEqual(await dispatchQuickFill(5, deps, { fallbackToTopFrame: false }), []);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await dispatchQuickFill(5, deps), [0]);
+  assert.deepEqual(sent, [0]);
+});
 
 for (const transport of ["native", "wasm"] as const) {
   test(`content-script senders cannot call privileged types (${transport})`, async () => {

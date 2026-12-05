@@ -36,6 +36,7 @@ export const CONTENT_ALLOWED_TYPES: ReadonlySet<string> = new Set([
   "vault:getStatus",
   "vault:getSettings",
   "vault:unlockWithBiometrics",
+  "vault:requestQuickFill",
   "vault:listItemsForUri",
   "vault:getItem",
   "vault:generateTotp",
@@ -73,12 +74,9 @@ export function parseWebUrl(value: unknown): URL | null {
 }
 
 export function classifySender(
-  sender: SenderLike | undefined,
+  sender: SenderLike,
   identity: RuntimeIdentity | undefined,
 ): Caller | null {
-  if (sender === undefined) {
-    return { kind: "privileged" };
-  }
   if (!sender || typeof sender !== "object" || !identity || sender.id !== identity.id) {
     return null;
   }
@@ -110,15 +108,6 @@ export function assertSameOrigin(caller: ContentCaller, value: unknown, label: s
   if (!parsed || parsed.origin !== caller.origin) {
     throw new VaultError("forbidden", `${label} does not match the requesting frame`);
   }
-}
-
-export function rpIdMatchesHost(rpId: string, host: string): boolean {
-  const normalizedRp = rpId.trim().toLowerCase();
-  const normalizedHost = host.trim().toLowerCase();
-  if (!normalizedRp || normalizedRp.includes("/") || normalizedRp.includes(":")) {
-    return false;
-  }
-  return normalizedHost === normalizedRp || normalizedHost.endsWith(`.${normalizedRp}`);
 }
 
 export function sanitizeStatus(status: VaultStatus): VaultStatus {

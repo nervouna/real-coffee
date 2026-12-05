@@ -7,10 +7,14 @@ export interface QuickFillDeps {
   send(tabId: number, message: ContentScriptPushMessage, frameId: number): Promise<unknown>;
 }
 
-export async function dispatchQuickFill(tabId: number, deps: QuickFillDeps): Promise<number[]> {
+export async function dispatchQuickFill(
+  tabId: number,
+  deps: QuickFillDeps,
+  options: { fallbackToTopFrame?: boolean } = {},
+): Promise<number[]> {
   const frames = await deps.getFrames(tabId);
   let frameIds = await selectMatchingFrameIds(frames, deps.hasMatch);
-  if (frameIds.length === 0) {
+  if (frameIds.length === 0 && options.fallbackToTopFrame !== false) {
     frameIds = [0];
   }
   const push: ContentScriptPushMessage = { type: "content:quickFill" };

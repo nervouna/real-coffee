@@ -4,6 +4,7 @@ import {
   type NativeVaultStatusRaw,
 } from "../bridge/nativeClient.ts";
 import type {
+  ContentScriptPushMessage,
   RuntimeRequest,
   RuntimeResponse,
   RuntimeResponseFor,
@@ -32,6 +33,8 @@ import {
 import { StandaloneVault } from "../vault/standaloneVault.ts";
 import { SettingsStore } from "../vault/storage.ts";
 import { WasmClient, fromWasmVaultItem } from "../wasm/client.ts";
+import { validatedRpIdForOrigin } from "../shared/webauthn.ts";
+import { dispatchQuickFill } from "./quickFill.ts";
 import { getTabFrames, selectMatchingFrameIds, type TabFrame } from "../shared/frames.ts";
 import {
   CLIPBOARD_CLEAR_ALARM,
@@ -44,7 +47,6 @@ import {
   assertSameOrigin,
   classifySender,
   defaultRuntimeIdentity,
-  rpIdMatchesHost,
   sanitizeSettings,
   sanitizeStatus,
   toFillItem,
@@ -66,6 +68,11 @@ export interface VaultRouterOptions {
   runtimeIdentity?: RuntimeIdentity;
   getFrames?: (tabId: number) => Promise<TabFrame[]>;
   getActiveTabId?: () => Promise<number | undefined>;
+  sendToFrame?: (
+    tabId: number,
+    message: ContentScriptPushMessage,
+    frameId: number,
+  ) => Promise<unknown>;
 }
 
 interface ResolvedRoute {
@@ -93,6 +100,14 @@ async function defaultActiveTabId(): Promise<number | undefined> {
   }
 }
 
+async function defaultSendToFrame(
+  tabId: number,
+  message: ContentScriptPushMessage,
+  frameId: number,
+): Promise<unknown> {
+  return chrome.tabs.sendMessage(tabId, message, { frameId });
+}
+
 export class VaultRouter {
   private readonly nativeClient: NativeClient;
   private readonly standaloneVault: StandaloneVault;
@@ -103,6 +118,11 @@ export class VaultRouter {
   private readonly runtimeIdentity: RuntimeIdentity | undefined;
   private readonly getFrames: (tabId: number) => Promise<TabFrame[]>;
   private readonly getActiveTabId: () => Promise<number | undefined>;
+  private readonly sendToFrame: (
+    tabId: number,
+    message: ContentScriptPushMessage,
+    frameId: number,
+  ) => Promise<unknown>;
 
   constructor(options: VaultRouterOptions) {
     this.nativeClient = options.nativeClient;
@@ -119,6 +139,7 @@ export class VaultRouter {
     this.runtimeIdentity = options.runtimeIdentity ?? defaultRuntimeIdentity();
     this.getFrames = options.getFrames ?? getTabFrames;
     this.getActiveTabId = options.getActiveTabId ?? defaultActiveTabId;
+    this.sendToFrame = options.sendToFrame ?? defaultSendToFrame;
   }
 
   private async resolveRoute(): Promise<ResolvedRoute> {
@@ -450,10 +471,12 @@ export class VaultRouter {
     return toFillItem(filled);
   }
 
-  private assertRpId(caller: ContentCaller, rpId: unknown): void {
-    if (typeof rpId !== "string" || !rpIdMatchesHost(rpId, new URL(caller.url).hostname)) {
+  private assertRpId(caller: ContentCaller, rpId: unknown): string {
+    const normalized = typeof rpId === "string" ? validatedRpIdForOrigin(rpId, caller.origin) : null;
+    if (!normalized) {
       throw new VaultError("forbidden", "rpId does not match the requesting frame");
     }
+    return normalized;
   }
 
   private assertPasskeyOrigin(
@@ -544,28 +567,46 @@ export class VaultRouter {
         });
         return { item: toFillItem({ ...updated, totpCode: null }) };
       }
-      case "vault:listPasskeysForRp":
-        this.assertRpId(caller, message.rpId);
+      case "vault:listPasskeysForRp": {
+        const rpId = this.assertRpId(caller, message.rpId);
         return {
           passkeys: await this.listPasskeysForRp({
-            rpId: message.rpId,
+            rpId,
             allowCredentialIds: message.allowCredentialIds,
           }),
         };
-      case "vault:createPasskey":
+      }
+      case "vault:requestQuickFill": {
+        if (caller.frameId !== 0) {
+          throw new VaultError("forbidden", "Quick fill can only be requested by the top frame");
+        }
+        const frameIds = await dispatchQuickFill(
+          caller.tabId,
+          {
+            getFrames: this.getFrames,
+            hasMatch: (url) => this.hasMatchingLogin(url),
+            send: this.sendToFrame,
+          },
+          { fallbackToTopFrame: false },
+        );
+        return { frameIds };
+      }
+      case "vault:createPasskey": {
         if (!message.request) {
           throw new VaultError("invalidRequest", "passkey creation request is required");
         }
-        this.assertRpId(caller, message.request.rpId);
+        const rpId = this.assertRpId(caller, message.request.rpId);
         this.assertPasskeyOrigin(caller, message.request);
-        return this.createPasskey({ ...message.request, origin: caller.origin });
-      case "vault:assertPasskey":
+        return this.createPasskey({ ...message.request, rpId, origin: caller.origin });
+      }
+      case "vault:assertPasskey": {
         if (!message.request) {
           throw new VaultError("invalidRequest", "passkey assertion request is required");
         }
-        this.assertRpId(caller, message.request.rpId);
+        const rpId = this.assertRpId(caller, message.request.rpId);
         this.assertPasskeyOrigin(caller, message.request);
-        return this.assertPasskey({ ...message.request, origin: caller.origin });
+        return this.assertPasskey({ ...message.request, rpId, origin: caller.origin });
+      }
       case "clipboard:copy":
         if (typeof message.text !== "string") {
           throw new VaultError("invalidRequest", "clipboard text is required");
@@ -581,10 +622,10 @@ export class VaultRouter {
 
   async handleRuntimeMessage<K extends RuntimeRequest["type"]>(
     rawMessage: Extract<RuntimeRequest, { type: K }>,
-    sender?: SenderLike,
+    sender: SenderLike,
   ): Promise<RuntimeResponseFor<K>>;
-  async handleRuntimeMessage(rawMessage: unknown, sender?: SenderLike): Promise<RuntimeResponse>;
-  async handleRuntimeMessage(rawMessage: unknown, sender?: SenderLike): Promise<RuntimeResponse> {
+  async handleRuntimeMessage(rawMessage: unknown, sender: SenderLike): Promise<RuntimeResponse>;
+  async handleRuntimeMessage(rawMessage: unknown, sender: SenderLike): Promise<RuntimeResponse> {
     if (!rawMessage || typeof rawMessage !== "object" || !("type" in rawMessage)) {
       return {
         ok: false,
@@ -683,6 +724,8 @@ export class VaultRouter {
         return this.unlockWithBiometrics(message.reason);
       case "vault:lock":
         return this.lock();
+      case "vault:requestQuickFill":
+        throw new VaultError("forbidden", "Quick fill can only be requested by a content frame");
       case "vault:sync":
         return this.sync();
       case "vault:listItemsForUri":
