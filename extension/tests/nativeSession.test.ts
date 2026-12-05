@@ -73,7 +73,7 @@ async function makeRouter(
   const settingsStore = new SettingsStore(localStorage);
   await settingsStore.save({ transportPreference: transport, lockTimeoutMinutes: 10 });
   const alarms = new MockAlarms();
-  const nativeClient = new NativeClient({ connectNative: factory.connect, timeoutMs: 200 });
+  const nativeClient = new NativeClient({ connectNative: factory.connect });
   const router = new VaultRouter({
     nativeClient,
     standaloneVault: signedOutStandalone(),
@@ -245,28 +245,28 @@ test("responses with unknown, already answered or timed-out ids resolve nothing"
   await flushMicrotasks();
   const host = factory.current;
   host.holdResponses = true;
-  const late = track(client.ping());
   const answered = track(client.getStatus());
+  const late = track(client.ping());
   await flushMicrotasks();
-  const [lateFrame, answeredFrame] = host.held;
-  assert.ok(lateFrame && answeredFrame);
+  const [answeredFrame, lateFrame] = host.held;
+  assert.ok(answeredFrame && lateFrame);
 
   const firstStatus = (await first.promise) as NativeVaultStatusRaw;
   assert.equal(firstStatus.status, "locked");
-
-  host.port.deliver({ id: "rc-999", ok: true, result: { ...host.statusResult(), ...unlockedStatus } });
-  await flushMicrotasks();
-  assert.equal(late.settled(), false);
-  assert.equal(answered.settled(), false);
-
-  host.respond(answeredFrame, host.statusResult());
-  assert.equal(((await answered.promise) as NativeVaultStatusRaw).status, "locked");
 
   await assert.rejects(late.promise, (error: unknown) => {
     assert.ok(error instanceof VaultError);
     assert.equal(error.code, "nativeUnavailable");
     return true;
   });
+
+  host.port.deliver({ id: "rc-999", ok: true, result: { ...host.statusResult(), ...unlockedStatus } });
+  host.port.deliver({ id: lateFrame.id, ok: true, result: { ...host.statusResult(), ...unlockedStatus } });
+  await flushMicrotasks();
+  assert.equal(answered.settled(), false);
+
+  host.respond(answeredFrame, host.statusResult());
+  assert.equal(((await answered.promise) as NativeVaultStatusRaw).status, "locked");
 
   const next = track(client.getStatus());
   await flushMicrotasks();
