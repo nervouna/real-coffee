@@ -33,7 +33,7 @@ struct BrowserBridgeViewModelTests {
         viewModel.installManifest()
         #expect(viewModel.errorMessage == nil)
         #expect(viewModel.statusMessage != nil)
-        #expect(viewModel.installedBrowsers.count == NativeMessagingBrowser.allCases.count)
+        #expect(viewModel.installedBrowsers == NativeMessagingBrowser.supported)
 
         let reloaded = BrowserBridgeViewModel(
             userDefaults: defaults,
@@ -41,7 +41,7 @@ struct BrowserBridgeViewModelTests {
             applicationSupportDirectory: tempAppSupport
         )
         #expect(reloaded.extensionId == validId)
-        #expect(reloaded.installedBrowsers.count == NativeMessagingBrowser.allCases.count)
+        #expect(reloaded.installedBrowsers == NativeMessagingBrowser.supported)
 
         reloaded.removeManifest()
         #expect(reloaded.errorMessage == nil)

@@ -57,12 +57,12 @@ struct NativeMessagingManifestInstallerTests {
             hostExecutablePath: hostPath,
             applicationSupportDirectory: tempAppSupport
         )
-        #expect(results.count == NativeMessagingBrowser.allCases.count)
+        #expect(results.map(\.browser) == NativeMessagingBrowser.supported)
 
         let installed = try NativeMessagingManifestInstaller.installedBrowsers(
             applicationSupportDirectory: tempAppSupport
         )
-        #expect(Set(installed) == Set(NativeMessagingBrowser.allCases))
+        #expect(installed == NativeMessagingBrowser.supported)
 
         let chromeManifestURL = try NativeMessagingManifestInstaller.manifestURL(
             for: .chrome,
@@ -77,12 +77,92 @@ struct NativeMessagingManifestInstallerTests {
         let removed = try NativeMessagingManifestInstaller.removeManifests(
             applicationSupportDirectory: tempAppSupport
         )
-        #expect(removed.count == NativeMessagingBrowser.allCases.count)
+        #expect(removed.count == NativeMessagingBrowser.supported.count)
 
         let afterRemoval = try NativeMessagingManifestInstaller.installedBrowsers(
             applicationSupportDirectory: tempAppSupport
         )
         #expect(afterRemoval.isEmpty)
+    }
+
+    @Test
+    func supportedBrowsersAreExactlyTheVerifiedOnes() {
+        #expect(NativeMessagingBrowser.supported == [.chrome])
+        #expect(NativeMessagingBrowser.unsupported == [.chromium, .brave, .arc, .edge])
+    }
+
+    #if os(macOS)
+    @Test
+    func everySupportedBrowserIsAdmittedByTheParentRequirement() throws {
+        for browser in NativeMessagingBrowser.supported {
+            let identifier = try #require(browser.verifiedBundleIdentifier)
+            #expect(ChromeCodeSignatureParentChecker.requirementString.contains("identifier \"\(identifier)\""))
+        }
+        for browser in NativeMessagingBrowser.unsupported {
+            #expect(browser.verifiedBundleIdentifier == nil)
+        }
+    }
+    #endif
+
+    @Test
+    func installWritesOnlySupportedBrowsersAndRemovesStaleManifestsOnly() throws {
+        let fileManager = FileManager.default
+        let tempAppSupport = fileManager.temporaryDirectory
+            .appendingPathComponent("realcoffee-stale-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: tempAppSupport) }
+
+        let staleManifest = Data("{}".utf8)
+        let otherManifest = Data("other".utf8)
+        var otherFiles: [URL] = []
+        for browser in [NativeMessagingBrowser.brave, .edge, .arc] {
+            let ours = try NativeMessagingManifestInstaller.manifestURL(
+                for: browser,
+                applicationSupportDirectory: tempAppSupport
+            )
+            try fileManager.createDirectory(
+                at: ours.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try staleManifest.write(to: ours)
+            let other = ours.deletingLastPathComponent().appendingPathComponent("com.example.other.json")
+            try otherManifest.write(to: other)
+            otherFiles.append(other)
+        }
+
+        let results = try NativeMessagingManifestInstaller.installManifest(
+            extensionId: "aaaabbbbccccddddeeeeffffgggghhhh",
+            hostExecutablePath: "/tmp/host",
+            applicationSupportDirectory: tempAppSupport
+        )
+        #expect(results.map(\.browser) == NativeMessagingBrowser.supported)
+
+        for browser in NativeMessagingBrowser.unsupported {
+            let ours = try NativeMessagingManifestInstaller.manifestURL(
+                for: browser,
+                applicationSupportDirectory: tempAppSupport
+            )
+            #expect(!fileManager.fileExists(atPath: ours.path))
+        }
+        for other in otherFiles {
+            #expect(try Data(contentsOf: other) == otherManifest)
+            #expect(fileManager.fileExists(atPath: other.deletingLastPathComponent().path))
+        }
+        let chromeURL = try NativeMessagingManifestInstaller.manifestURL(
+            for: .chrome,
+            applicationSupportDirectory: tempAppSupport
+        )
+        #expect(fileManager.fileExists(atPath: chromeURL.path))
+    }
+
+    @Test
+    func removeStaleManifestsToleratesMissingDirectories() throws {
+        let tempAppSupport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-stale-missing-\(UUID().uuidString)", isDirectory: true)
+        let removed = try NativeMessagingManifestInstaller.removeStaleManifests(
+            applicationSupportDirectory: tempAppSupport
+        )
+        #expect(removed.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: tempAppSupport.path))
     }
 
     @Test
