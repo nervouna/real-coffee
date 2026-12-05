@@ -538,7 +538,7 @@ fn passkey_create_list_assert_and_counter_persistence_work() {
         }),
     );
     assert_eq!(listed["ok"], json!(true));
-    assert!(listed["result"]["passkeys"].as_array().unwrap().is_empty());
+    assert_eq!(listed["result"]["passkeys"].as_array().unwrap().len(), 0);
 
     let listed = invoke(
         "listPasskeysForRp",

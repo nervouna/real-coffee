@@ -412,10 +412,11 @@ fn find_matching_passkeys_filters_by_rp_allow_list_discoverable_and_deleted() {
         c_parent.credential_id_raw
     );
 
-    assert!(
+    assert_eq!(
         find_matching_passkeys(&items, "sub.app.example.com", &[])
             .unwrap()
-            .is_empty()
+            .len(),
+        0
     );
 
     let matches_allowed = find_matching_passkeys(

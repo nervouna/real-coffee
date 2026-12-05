@@ -1328,11 +1328,12 @@ async fn vault_engine_passkey_create_list_and_counter_persistence() {
     assert!(matches!(excluded, Err(CoreError::Conflict(_))));
 
     let listed = engine.list_passkeys_for_rp("example.com", &[]).unwrap();
-    assert!(
+    assert_eq!(
         engine
             .list_passkeys_for_rp("app.example.com", &[])
             .unwrap()
-            .is_empty()
+            .len(),
+        0
     );
     assert!(listed.iter().any(|entry| {
         entry.item_id == "cipher-passkey-1"
