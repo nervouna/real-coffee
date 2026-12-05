@@ -1,17 +1,11 @@
 // swift-tools-version: 6.0
-import Foundation
 import PackageDescription
-
-let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let rustLibraryPath = packageRoot
-    .appendingPathComponent("../../.rust-artifacts/macos/librc_ffi.a")
-    .standardizedFileURL
-    .path
 
 let package = Package(
     name: "RealCoffeeKit",
     platforms: [
         .macOS(.v14),
+        .iOS(.v17),
     ],
     products: [
         .library(
@@ -20,20 +14,20 @@ let package = Package(
         ),
     ],
     targets: [
-        .systemLibrary(
+        .binaryTarget(
             name: "RealCoffeeFFI",
-            path: "Sources/RealCoffeeFFI/generated"
+            path: "../../.rust-artifacts/RealCoffeeFFI.xcframework"
         ),
         .target(
             name: "RealCoffeeKit",
             dependencies: ["RealCoffeeFFI"],
             linkerSettings: [
-                .unsafeFlags([rustLibraryPath]),
                 .linkedFramework("Security"),
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("LocalAuthentication"),
-                .linkedFramework("AppKit"),
                 .linkedFramework("AuthenticationServices"),
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
+                .linkedFramework("UIKit", .when(platforms: [.iOS])),
             ]
         ),
         .testTarget(

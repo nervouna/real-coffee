@@ -28,9 +28,11 @@ public struct SystemCredentialIdentityStore: CredentialIdentityStoreClient {
     }
 
     public func state() async -> CredentialIdentityStoreState {
+        #if os(macOS)
         if requireEntitlement && !Self.hasAutoFillEntitlement() {
             return CredentialIdentityStoreState(isEnabled: false, supportsIncrementalUpdates: false)
         }
+        #endif
         let storeState = await ASCredentialIdentityStore.shared.state()
         return CredentialIdentityStoreState(
             isEnabled: storeState.isEnabled,
@@ -39,26 +41,34 @@ public struct SystemCredentialIdentityStore: CredentialIdentityStoreClient {
     }
 
     public func replaceCredentialIdentities(_ identities: [ASPasswordCredentialIdentity]) async throws {
+        #if os(macOS)
         if requireEntitlement && !Self.hasAutoFillEntitlement() {
             return
         }
+        #endif
         try await ASCredentialIdentityStore.shared.replaceCredentialIdentities(identities)
     }
 
     public func removeAllCredentialIdentities() async throws {
+        #if os(macOS)
         if requireEntitlement && !Self.hasAutoFillEntitlement() {
             return
         }
+        #endif
         try await ASCredentialIdentityStore.shared.removeAllCredentialIdentities()
     }
 
     public static func hasAutoFillEntitlement() -> Bool {
+        #if os(macOS)
         guard let task = SecTaskCreateFromSelf(nil),
               let value = SecTaskCopyValueForEntitlement(task, autoFillEntitlement as CFString, nil)
         else {
             return false
         }
         return (value as? Bool) == true
+        #else
+        return false
+        #endif
     }
 }
 

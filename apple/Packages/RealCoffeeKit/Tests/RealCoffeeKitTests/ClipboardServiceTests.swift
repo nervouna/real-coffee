@@ -1,10 +1,15 @@
+#if os(macOS)
 import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 import Foundation
 import Testing
 @testable import RealCoffeeKit
 
 @Suite
 struct ClipboardServiceTests {
+    #if os(macOS)
     private func makeTestPasteboard() -> NSPasteboard {
         NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
     }
@@ -53,14 +58,14 @@ struct ClipboardServiceTests {
         let pasteboard = makeTestPasteboard()
         defer { pasteboard.releaseGlobally() }
 
-        let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.06)
+        let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.25)
         let capturedCount = service.copySensitive("VaultPassword")
 
         pasteboard.clearContents()
         pasteboard.setString("UserCopiedSomethingElse", forType: .string)
         #expect(pasteboard.changeCount != capturedCount)
 
-        try await Task.sleep(for: .milliseconds(160))
+        try await Task.sleep(for: .milliseconds(400))
 
         #expect(pasteboard.string(forType: .string) == "UserCopiedSomethingElse")
     }
@@ -87,12 +92,92 @@ struct ClipboardServiceTests {
 
         let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.05)
         service.copySensitive("FirstSecret")
-        service.copySensitive("SecondSecret", timeoutSeconds: 0.25)
+        service.copySensitive("SecondSecret", timeoutSeconds: 0.6)
 
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(120))
         #expect(pasteboard.string(forType: .string) == "SecondSecret")
 
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(650))
         #expect(pasteboard.string(forType: .string) == nil)
     }
+    #elseif os(iOS)
+    private func makeTestPasteboard() -> UIPasteboard {
+        UIPasteboard.withUniqueName()
+    }
+
+    @Test
+    @MainActor
+    func copySensitiveSetsStringAndAutoClearsWhenUnchanged() async throws {
+        let pasteboard = makeTestPasteboard()
+        defer { UIPasteboard.remove(withName: pasteboard.name) }
+
+        let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.05)
+        let count = service.copySensitive("SuperSecret#2026")
+        #expect(pasteboard.changeCount == count)
+        #expect(pasteboard.string == "SuperSecret#2026")
+
+        try await Task.sleep(for: .milliseconds(180))
+
+        #expect(pasteboard.string == nil)
+        #expect(pasteboard.items.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func preservesPasteboardWhenUserCopiesDifferentValueBeforeTimeout() async throws {
+        let pasteboard = makeTestPasteboard()
+        defer { UIPasteboard.remove(withName: pasteboard.name) }
+
+        let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.25)
+        let capturedCount = service.copySensitive("VaultPassword")
+
+        pasteboard.string = "UserCopiedSomethingElse"
+        #expect(pasteboard.changeCount != capturedCount)
+
+        try await Task.sleep(for: .milliseconds(400))
+
+        #expect(pasteboard.string == "UserCopiedSomethingElse")
+    }
+
+    @Test
+    @MainActor
+    func zeroTimeoutDisablesAutoClear() async throws {
+        let pasteboard = makeTestPasteboard()
+        defer { UIPasteboard.remove(withName: pasteboard.name) }
+
+        let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0)
+        service.copySensitive("StickySecret")
+
+        try await Task.sleep(for: .milliseconds(80))
+
+        #expect(pasteboard.string == "StickySecret")
+    }
+
+    @Test
+    @MainActor
+    func newCopyCancelsPreviousClearScheduleAndSupportsPlainCopyAndClear() async throws {
+        let pasteboard = makeTestPasteboard()
+        defer { UIPasteboard.remove(withName: pasteboard.name) }
+
+        let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.05)
+        service.copySensitive("FirstSecret")
+        let secondCount = service.copySensitive("SecondSecret", timeoutSeconds: 0.6)
+
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(pasteboard.string == "SecondSecret")
+        #expect(!service.clearIfUnchanged(expectedChangeCount: secondCount - 1))
+        #expect(pasteboard.string == "SecondSecret")
+
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(pasteboard.string == nil)
+
+        let plainCount = service.copyPlain("PlainValue")
+        #expect(pasteboard.string == "PlainValue")
+        #expect(pasteboard.changeCount == plainCount)
+
+        service.clearNow()
+        #expect(pasteboard.string == nil)
+        #expect(pasteboard.items.isEmpty)
+    }
+    #endif
 }

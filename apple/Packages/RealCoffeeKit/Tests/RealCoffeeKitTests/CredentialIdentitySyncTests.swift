@@ -110,7 +110,7 @@ struct CredentialIdentitySyncTests {
         let emptyId = ASCredentialServiceIdentifier(identifier: "   \n ", type: .domain)
         #expect(AutoFillCredentialMapper.targetUri(from: emptyId) == nil)
 
-        if #available(macOS 26.2, *) {
+        if #available(macOS 26.2, iOS 26.2, *) {
             let appId = ASCredentialServiceIdentifier(identifier: "com.example.MacApp", type: .app)
             #expect(AutoFillCredentialMapper.targetUri(from: appId) == "iosapp://com.example.MacApp")
         }
