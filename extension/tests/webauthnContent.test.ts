@@ -23,6 +23,7 @@ import {
   bytesToBase64Url,
 } from "../src/shared/webauthn.ts";
 import { MemoryStorageArea, MockAlarms, readBuiltWasmBytes } from "./testHelpers.ts";
+import { FakeNativeHostFactory, unavailableNativeHost } from "./fakeNativeHost.ts";
 import {
   MockDocument,
   MockKeyboardEvent,
@@ -286,7 +287,6 @@ test("MAIN-world interception + Shadow DOM prompt handles Touch ID unlock, passk
     doc.location.hostname = "app.example.com";
     const win = new MockWindowChannel("https://app.example.com", "app.example.com");
 
-    let unlocked = false;
     const calledMethods: string[] = [];
     let nativeFallbackCount = 0;
     const nativeFallbackCred = { id: "native-fallback", type: "public-key" } as unknown as Credential;
@@ -334,43 +334,23 @@ test("MAIN-world interception + Shadow DOM prompt handles Touch ID unlock, passk
       credentialIndex: 0,
     };
 
-    const prompt = new PasskeyPrompt(doc as unknown as Document, { interactionDelayMs: 0 });
-    const bridge = new WebAuthnBridge({
-      win: win as unknown as Window,
-      doc: doc as unknown as Document,
-      prompt,
-      sendRuntimeMessage: async <K extends RuntimeRequest["type"]>(
-        request: Extract<RuntimeRequest, { type: K }>,
-      ): Promise<RuntimeResponseFor<K>> => {
-        const req = request as RuntimeRequest;
-        calledMethods.push(req.type);
-        if (req.type === "vault:getStatus") {
-          return {
-            ok: true,
-            result: makeStatus({ status: unlocked ? "unlocked" : "locked" }),
-          } as unknown as RuntimeResponseFor<K>;
-        }
-        if (req.type === "vault:unlockWithBiometrics") {
-          unlocked = true;
-          return {
-            ok: true,
-            result: makeStatus({ status: "unlocked" }),
-          } as unknown as RuntimeResponseFor<K>;
-        }
-        if (req.type === "vault:listPasskeysForRp") {
-          return {
-            ok: true,
-            result: { passkeys: [passkeySummary] },
-          } as unknown as RuntimeResponseFor<K>;
-        }
-        if (req.type === "vault:assertPasskey") {
-          assert.equal(req.request.origin, "https://app.example.com");
+    const nativeHosts = new FakeNativeHostFactory({
+      handlers: {
+        passkey_list: () => ({ passkeys: [passkeySummary] }),
+        passkey_assert: async (frame) => {
+          const params = frame.params as {
+            rpId: string;
+            challenge: string;
+            origin: string;
+            crossOrigin?: boolean;
+          };
+          assert.equal(params.origin, "https://app.example.com");
           const asserted = await wasm.assertPasskey({
             credential: createdWasm.credential,
-            rpId: req.request.rpId,
-            challenge: req.request.challenge,
-            origin: req.request.origin,
-            crossOrigin: req.request.crossOrigin,
+            rpId: params.rpId,
+            challenge: params.challenge,
+            origin: params.origin,
+            crossOrigin: params.crossOrigin,
           });
           const res: PasskeyAssertResult = {
             itemId: "native-pk-item",
@@ -383,9 +363,39 @@ test("MAIN-world interception + Shadow DOM prompt handles Touch ID unlock, passk
             userHandle: asserted.userHandle ?? null,
             counterUpdated: asserted.counterUpdated,
           };
-          return { ok: true, result: res } as unknown as RuntimeResponseFor<K>;
-        }
-        throw new Error(`Unexpected request ${req.type}`);
+          return res;
+        },
+      },
+    });
+    const settingsStore = new SettingsStore(new MemoryStorageArea());
+    await settingsStore.save({ transportPreference: "native" });
+    const extensionId = "extensionidextensionidextension";
+    const router = new VaultRouter({
+      nativeClient: new NativeClient({ connectNative: nativeHosts.connect }),
+      standaloneVault: {} as StandaloneVault,
+      wasmClient: wasm,
+      settingsStore,
+      alarms: new MockAlarms(),
+      runtimeIdentity: { id: extensionId, baseUrl: `chrome-extension://${extensionId}/` },
+    });
+    const pageSender = {
+      id: extensionId,
+      url: "https://app.example.com/login",
+      origin: "https://app.example.com",
+      frameId: 0,
+      tab: { id: 3 },
+    };
+
+    const prompt = new PasskeyPrompt(doc as unknown as Document, { interactionDelayMs: 0 });
+    const bridge = new WebAuthnBridge({
+      win: win as unknown as Window,
+      doc: doc as unknown as Document,
+      prompt,
+      sendRuntimeMessage: async <K extends RuntimeRequest["type"]>(
+        request: Extract<RuntimeRequest, { type: K }>,
+      ): Promise<RuntimeResponseFor<K>> => {
+        calledMethods.push(request.type);
+        return (await router.handleRuntimeMessage(request, pageSender)) as RuntimeResponseFor<K>;
       },
     });
     bridge.attach();
@@ -447,6 +457,7 @@ test("MAIN-world interception + Shadow DOM prompt handles Touch ID unlock, passk
       assert.equal(verifyRes.valid, true);
       assert.equal(nativeFallbackCount, 0);
       assert.ok(calledMethods.includes("vault:unlockWithBiometrics"));
+      assert.equal(nativeHosts.hosts.length, 1);
 
       const declinedPromise = nav.credentials.get({
         publicKey: {
@@ -604,11 +615,7 @@ test("MAIN-world create + WASM VaultRouter fulfills passkey registration onto ex
     await standalone.sync();
 
     const router = new VaultRouter({
-      nativeClient: new NativeClient({
-        sendNativeMessage: async () => {
-          throw new Error("Native host unavailable");
-        },
-      }),
+      nativeClient: new NativeClient({ connectNative: unavailableNativeHost() }),
       standaloneVault: standalone,
       wasmClient: wasm,
       settingsStore,

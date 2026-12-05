@@ -157,9 +157,12 @@ export class VaultRouter {
     this.getActiveTabId = options.getActiveTabId ?? defaultActiveTabId;
     this.sendToFrame = options.sendToFrame ?? defaultSendToFrame;
     this.now = options.now ?? Date.now;
+    this.nativeClient.onHostEvent(() => {
+      this.pendingCaptures.clear();
+    });
   }
 
-  private async resolveRoute(): Promise<ResolvedRoute> {
+  private async resolveRoute(native: NativeClient = this.nativeClient): Promise<ResolvedRoute> {
     const settings = await this.settingsStore.load();
     if (settings.transportPreference === "wasm") {
       return { transport: "wasm", nativeAvailable: false };
@@ -169,7 +172,7 @@ export class VaultRouter {
     }
 
     try {
-      const nativeStatus = await this.nativeClient.ping();
+      const nativeStatus = await native.ping();
       if (nativeStatus.status === "signedOut") {
         const standaloneStatus = await this.standaloneVault.getStatus(true);
         if (standaloneStatus.status !== "signedOut") {
@@ -199,20 +202,20 @@ export class VaultRouter {
     }
   }
 
-  async getStatus(): Promise<VaultStatus> {
+  async getStatus(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
     const settings = await this.settingsStore.load();
     if (settings.transportPreference === "wasm") {
-      const nativeAvailable = await this.nativeClient.isAvailable();
+      const nativeAvailable = await native.isAvailable();
       return this.standaloneVault.getStatus(nativeAvailable);
     }
     if (settings.transportPreference === "native") {
-      const raw = await this.nativeClient.getStatus();
+      const raw = await native.getStatus();
       return toVaultStatus(raw, "native", true);
     }
 
-    const route = await this.resolveRoute();
+    const route = await this.resolveRoute(native);
     if (route.transport === "native") {
-      const raw = route.nativeStatus ?? (await this.nativeClient.getStatus());
+      const raw = route.nativeStatus ?? (await native.getStatus());
       return toVaultStatus(raw, "native", true);
     }
     return this.standaloneVault.getStatus(route.nativeAvailable);
@@ -233,6 +236,7 @@ export class VaultRouter {
     email: string,
     masterPassword: string,
     twoFactor?: { provider: number; token: string; remember?: boolean },
+    native: NativeClient = this.nativeClient,
   ): Promise<SignInResult> {
     const settings = await this.settingsStore.load();
     if (settings.transportPreference === "native") {
@@ -243,7 +247,7 @@ export class VaultRouter {
     }
     if (settings.transportPreference === "auto") {
       try {
-        const nativeStatus = await this.nativeClient.ping();
+        const nativeStatus = await native.ping();
         if (nativeStatus.status !== "signedOut") {
           throw new VaultError(
             "unsupported",
@@ -269,8 +273,8 @@ export class VaultRouter {
     return result;
   }
 
-  async signOut(): Promise<VaultStatus> {
-    const route = await this.resolveRoute();
+  async signOut(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
+    const route = await this.resolveRoute(native);
     if (route.transport === "native") {
       throw new VaultError(
         "unsupported",
@@ -282,10 +286,13 @@ export class VaultRouter {
     return this.standaloneVault.signOut();
   }
 
-  async unlockWithPassword(masterPassword: string): Promise<VaultStatus> {
-    const route = await this.resolveRoute();
+  async unlockWithPassword(
+    masterPassword: string,
+    native: NativeClient = this.nativeClient,
+  ): Promise<VaultStatus> {
+    const route = await this.resolveRoute(native);
     if (route.transport === "native") {
-      const raw = await this.nativeClient.unlockWithPassword(masterPassword);
+      const raw = await native.unlockWithPassword(masterPassword);
       await this.scheduleIdleLockIfEnabled();
       return toVaultStatus(raw, "native", true);
     }
@@ -294,10 +301,13 @@ export class VaultRouter {
     return status;
   }
 
-  async unlockWithBiometrics(reason?: string): Promise<VaultStatus> {
-    const route = await this.resolveRoute();
+  async unlockWithBiometrics(
+    reason?: string,
+    native: NativeClient = this.nativeClient,
+  ): Promise<VaultStatus> {
+    const route = await this.resolveRoute(native);
     if (route.transport === "native") {
-      const raw = await this.nativeClient.unlockWithBiometrics(reason);
+      const raw = await native.unlockWithBiometrics(reason);
       await this.scheduleIdleLockIfEnabled();
       return toVaultStatus(raw, "native", true);
     }
@@ -307,32 +317,36 @@ export class VaultRouter {
     );
   }
 
-  async lock(): Promise<VaultStatus> {
-    const route = await this.resolveRoute();
+  async lock(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
+    const route = await this.resolveRoute(native);
     await this.alarms?.clear(IDLE_LOCK_ALARM);
     this.pendingCaptures.clear();
     if (route.transport === "native") {
-      const raw = await this.nativeClient.lock();
+      const raw = await native.lock();
       return toVaultStatus(raw, "native", true);
     }
     return this.standaloneVault.lock();
   }
 
-  async sync(): Promise<SyncResult> {
-    const route = await this.resolveRoute();
+  async sync(native: NativeClient = this.nativeClient): Promise<SyncResult> {
+    const route = await this.resolveRoute(native);
     const res =
       route.transport === "native"
-        ? await this.nativeClient.sync()
+        ? await native.sync()
         : await this.standaloneVault.sync();
     return res;
   }
 
-  async listItemsForUri(uri: string, matchMode?: UriMatchMode): Promise<VaultItemSummary[]> {
-    const route = await this.resolveRoute();
+  async listItemsForUri(
+    uri: string,
+    matchMode?: UriMatchMode,
+    native: NativeClient = this.nativeClient,
+  ): Promise<VaultItemSummary[]> {
+    const route = await this.resolveRoute(native);
     const effectiveMode = matchMode ?? (await this.settingsStore.load()).defaultUriMatchMode;
     const items =
       route.transport === "native"
-        ? await this.nativeClient.listItemsForUri(uri, effectiveMode)
+        ? await native.listItemsForUri(uri, effectiveMode)
         : await this.standaloneVault.listItemsForUri(uri, effectiveMode);
     return items;
   }
@@ -341,11 +355,12 @@ export class VaultRouter {
     query: string,
     contextUri?: string,
     includeDeleted = false,
+    native: NativeClient = this.nativeClient,
   ): Promise<VaultItemSummary[]> {
-    const route = await this.resolveRoute();
+    const route = await this.resolveRoute(native);
     const items =
       route.transport === "native"
-        ? await this.nativeClient.searchItems(query, contextUri, includeDeleted)
+        ? await native.searchItems(query, contextUri, includeDeleted)
         : await this.standaloneVault.searchItems(query, contextUri, includeDeleted);
     return items;
   }
@@ -353,69 +368,88 @@ export class VaultRouter {
   async getItem(
     id: string,
     options: { recordUsage?: boolean; includeDeleted?: boolean } = {},
+    native: NativeClient = this.nativeClient,
   ): Promise<VaultItem> {
-    const route = await this.resolveRoute();
+    const route = await this.resolveRoute(native);
     const item =
       route.transport === "native"
-        ? await this.nativeClient.getItem(id, options)
+        ? await native.getItem(id, options)
         : await this.standaloneVault.getItem(id, options);
     return item;
   }
 
-  async generateTotp(params: {
-    itemId?: string;
-    secret?: string;
-    timestampSecs?: number;
-  }): Promise<TotpCode> {
-    const route = await this.resolveRoute();
+  async generateTotp(
+    params: {
+      itemId?: string;
+      secret?: string;
+      timestampSecs?: number;
+    },
+    native: NativeClient = this.nativeClient,
+  ): Promise<TotpCode> {
+    const route = await this.resolveRoute(native);
     const code =
       route.transport === "native"
-        ? await this.nativeClient.generateTotp(params)
+        ? await native.generateTotp(params)
         : await this.standaloneVault.generateTotp(params);
     return code;
   }
 
-  async createItem(item: NewVaultItem): Promise<VaultItem> {
-    const route = await this.resolveRoute();
+  async createItem(
+    item: NewVaultItem,
+    native: NativeClient = this.nativeClient,
+  ): Promise<VaultItem> {
+    const route = await this.resolveRoute(native);
     const created =
       route.transport === "native"
-        ? await this.nativeClient.createItem(item)
+        ? await native.createItem(item)
         : await this.standaloneVault.createItem(item);
     return created;
   }
 
-  async updateItem(item: UpdateVaultItem): Promise<VaultItem> {
-    const route = await this.resolveRoute();
+  async updateItem(
+    item: UpdateVaultItem,
+    native: NativeClient = this.nativeClient,
+  ): Promise<VaultItem> {
+    const route = await this.resolveRoute(native);
     const updated =
       route.transport === "native"
-        ? await this.nativeClient.updateItem(item)
+        ? await native.updateItem(item)
         : await this.standaloneVault.updateItem(item);
     return updated;
   }
 
-  async listPasskeysForRp(params: PasskeyListParams): Promise<PasskeySummary[]> {
-    const route = await this.resolveRoute();
+  async listPasskeysForRp(
+    params: PasskeyListParams,
+    native: NativeClient = this.nativeClient,
+  ): Promise<PasskeySummary[]> {
+    const route = await this.resolveRoute(native);
     const passkeys =
       route.transport === "native"
-        ? await this.nativeClient.listPasskeysForRp(params)
+        ? await native.listPasskeysForRp(params)
         : await this.standaloneVault.listPasskeysForRp(params);
     return passkeys;
   }
 
-  async createPasskey(params: PasskeyCreateParams): Promise<PasskeyCreateResult> {
-    const route = await this.resolveRoute();
+  async createPasskey(
+    params: PasskeyCreateParams,
+    native: NativeClient = this.nativeClient,
+  ): Promise<PasskeyCreateResult> {
+    const route = await this.resolveRoute(native);
     const created =
       route.transport === "native"
-        ? await this.nativeClient.createPasskey(params)
+        ? await native.createPasskey(params)
         : await this.standaloneVault.createPasskey(params);
     return created;
   }
 
-  async assertPasskey(params: PasskeyAssertParams): Promise<PasskeyAssertResult> {
-    const route = await this.resolveRoute();
+  async assertPasskey(
+    params: PasskeyAssertParams,
+    native: NativeClient = this.nativeClient,
+  ): Promise<PasskeyAssertResult> {
+    const route = await this.resolveRoute(native);
     const asserted =
       route.transport === "native"
-        ? await this.nativeClient.assertPasskey(params)
+        ? await native.assertPasskey(params)
         : await this.standaloneVault.assertPasskey(params);
     return asserted;
   }
@@ -423,6 +457,7 @@ export class VaultRouter {
   async handleAlarm(alarmName: string): Promise<void> {
     if (alarmName === IDLE_LOCK_ALARM) {
       this.pendingCaptures.clear();
+      await this.lockConnectedNativeHost();
       try {
         await this.standaloneVault.lock();
       } catch (error) {
@@ -434,6 +469,23 @@ export class VaultRouter {
     }
     if (alarmName === CLIPBOARD_CLEAR_ALARM) {
       await this.clipboard.clear();
+    }
+  }
+
+  private async lockConnectedNativeHost(): Promise<void> {
+    if (!this.nativeClient.isConnected()) {
+      return;
+    }
+    const settings = await this.settingsStore.load();
+    if (settings.transportPreference === "wasm") {
+      return;
+    }
+    try {
+      await this.nativeClient.lock();
+    } catch (error) {
+      if (!(error instanceof VaultError)) {
+        throw error;
+      }
     }
   }
 
@@ -458,29 +510,36 @@ export class VaultRouter {
     return expiry !== undefined && expiry > this.now();
   }
 
-  async hasMatchingLogin(url: string): Promise<boolean> {
-    const items = await this.listItemsForUri(url);
+  async hasMatchingLogin(url: string, native: NativeClient = this.nativeClient): Promise<boolean> {
+    const items = await this.listItemsForUri(url, undefined, native);
     return items.some((item) => item.cipherType === "login" && item.domainMatched === true);
   }
 
-  private async matchingFrameTarget(itemId: string): Promise<ClipboardFrameTarget | undefined> {
+  private async matchingFrameTarget(
+    itemId: string,
+    native: NativeClient,
+  ): Promise<ClipboardFrameTarget | undefined> {
     const tabId = await this.getActiveTabId();
     if (tabId === undefined) {
       return undefined;
     }
     const frames = await this.getFrames(tabId);
     const frameIds = await selectMatchingFrameIds(frames, async (url) => {
-      const items = await this.listItemsForUri(url);
+      const items = await this.listItemsForUri(url, undefined, native);
       return items.some((item) => item.id === itemId && item.domainMatched === true);
     });
     return frameIds.length > 0 ? { tabId, frameIds } : undefined;
   }
 
-  private async requireMatchingItem(caller: ContentCaller, id: unknown): Promise<string> {
+  private async requireMatchingItem(
+    caller: ContentCaller,
+    id: unknown,
+    native: NativeClient,
+  ): Promise<string> {
     if (typeof id !== "string" || !id) {
       throw new VaultError("invalidRequest", "id is required");
     }
-    const items = await this.listItemsForUri(caller.url);
+    const items = await this.listItemsForUri(caller.url, undefined, native);
     const hit = items.find(
       (item) => item.id === id && item.cipherType === "login" && item.domainMatched === true,
     );
@@ -496,11 +555,11 @@ export class VaultRouter {
     return id;
   }
 
-  private async buildFillItem(item: VaultItem): Promise<VaultItem> {
+  private async buildFillItem(item: VaultItem, native: NativeClient): Promise<VaultItem> {
     const filled = { ...item };
     if (item.login?.totp && !item.totpCode) {
       try {
-        filled.totpCode = await this.generateTotp({ itemId: item.id });
+        filled.totpCode = await this.generateTotp({ itemId: item.id }, native);
       } catch {
         filled.totpCode = null;
       }
@@ -532,20 +591,22 @@ export class VaultRouter {
   private async dispatchContentMessage(
     message: RuntimeRequest,
     caller: ContentCaller,
+    native: NativeClient,
   ): Promise<unknown> {
     switch (message.type) {
       case "vault:getStatus":
-        return sanitizeStatus(await this.getStatus());
+        return sanitizeStatus(await this.getStatus(native));
       case "vault:getSettings":
         return sanitizeSettings(await this.getSettings());
       case "vault:unlockWithBiometrics": {
-        const current = await this.getStatus();
+        const current = await this.getStatus(native);
         if (current.status === "unlocked") {
           return sanitizeStatus(current);
         }
         return sanitizeStatus(
           await this.unlockWithBiometrics(
             typeof message.reason === "string" ? message.reason : undefined,
+            native,
           ),
         );
       }
@@ -596,27 +657,27 @@ export class VaultRouter {
       case "vault:listItemsForUri":
         assertSameOrigin(caller, message.uri, "uri");
         return {
-          items: (await this.listItemsForUri(caller.url)).filter(
+          items: (await this.listItemsForUri(caller.url, undefined, native)).filter(
             (item) => item.domainMatched === true,
           ),
         };
       case "vault:getItem": {
-        const id = await this.requireMatchingItem(caller, message.id);
-        const item = await this.getItem(id, { recordUsage: message.recordUsage === true });
+        const id = await this.requireMatchingItem(caller, message.id, native);
+        const item = await this.getItem(id, { recordUsage: message.recordUsage === true }, native);
         if (item.reprompt === 1) {
           throw new VaultError(
             "repromptRequired",
             "This item requires your master password; fill it from the Real Coffee toolbar popup",
           );
         }
-        return { item: await this.buildFillItem(item) };
+        return { item: await this.buildFillItem(item, native) };
       }
       case "vault:generateTotp": {
         if (message.secret !== undefined) {
           throw new VaultError("forbidden", "TOTP secrets cannot be supplied by page frames");
         }
-        const id = await this.requireMatchingItem(caller, message.itemId);
-        return this.generateTotp({ itemId: id });
+        const id = await this.requireMatchingItem(caller, message.itemId, native);
+        return this.generateTotp({ itemId: id }, native);
       }
       case "vault:createItem": {
         const login = message.item?.login;
@@ -633,15 +694,18 @@ export class VaultRouter {
         for (const entry of login.uris) {
           assertSameOrigin(caller, entry?.uri, "login uri");
         }
-        const created = await this.createItem({
-          cipherType: "login",
-          name: message.item.name,
-          login: {
-            username: login.username ?? null,
-            password: login.password ?? null,
-            uris: login.uris.map((entry) => ({ uri: entry.uri ?? null, matchType: null })),
+        const created = await this.createItem(
+          {
+            cipherType: "login",
+            name: message.item.name,
+            login: {
+              username: login.username ?? null,
+              password: login.password ?? null,
+              uris: login.uris.map((entry) => ({ uri: entry.uri ?? null, matchType: null })),
+            },
           },
-        });
+          native,
+        );
         return { item: toFillItem({ ...created, totpCode: null }) };
       }
       case "vault:updateItem": {
@@ -649,23 +713,29 @@ export class VaultRouter {
         if (!patch || typeof patch.id !== "string") {
           throw new VaultError("invalidRequest", "item id is required");
         }
-        const id = await this.requireMatchingItem(caller, patch.id);
-        const updated = await this.updateItem({
-          id,
-          login: {
-            username: patch.login?.username,
-            password: patch.login?.password,
+        const id = await this.requireMatchingItem(caller, patch.id, native);
+        const updated = await this.updateItem(
+          {
+            id,
+            login: {
+              username: patch.login?.username,
+              password: patch.login?.password,
+            },
           },
-        });
+          native,
+        );
         return { item: toFillItem({ ...updated, totpCode: null }) };
       }
       case "vault:listPasskeysForRp": {
         const rpId = this.assertRpId(caller, message.rpId);
         return {
-          passkeys: await this.listPasskeysForRp({
-            rpId,
-            allowCredentialIds: message.allowCredentialIds,
-          }),
+          passkeys: await this.listPasskeysForRp(
+            {
+              rpId,
+              allowCredentialIds: message.allowCredentialIds,
+            },
+            native,
+          ),
         };
       }
       case "vault:requestQuickFill": {
@@ -679,7 +749,7 @@ export class VaultRouter {
           caller.tabId,
           {
             getFrames: this.getFrames,
-            hasMatch: (url) => this.hasMatchingLogin(url),
+            hasMatch: (url) => this.hasMatchingLogin(url, native),
             send: this.sendToFrame,
           },
           { fallbackToTopFrame: false },
@@ -692,7 +762,7 @@ export class VaultRouter {
         }
         const rpId = this.assertRpId(caller, message.request.rpId);
         this.assertPasskeyOrigin(caller, message.request);
-        return this.createPasskey({ ...message.request, rpId, origin: caller.origin });
+        return this.createPasskey({ ...message.request, rpId, origin: caller.origin }, native);
       }
       case "vault:assertPasskey": {
         if (!message.request) {
@@ -700,7 +770,7 @@ export class VaultRouter {
         }
         const rpId = this.assertRpId(caller, message.request.rpId);
         this.assertPasskeyOrigin(caller, message.request);
-        return this.assertPasskey({ ...message.request, rpId, origin: caller.origin });
+        return this.assertPasskey({ ...message.request, rpId, origin: caller.origin }, native);
       }
       case "clipboard:copy":
         if (typeof message.text !== "string") {
@@ -773,12 +843,14 @@ export class VaultRouter {
       extraSecrets.push(message.spec.credential);
     }
 
+    const activity = this.countsAsActivity(message, caller);
+    const native = activity ? this.nativeClient.withUserActivity() : this.nativeClient;
     try {
       const result =
         caller.kind === "content"
-          ? await this.dispatchContentMessage(message, caller)
-          : await this.dispatchMessage(message);
-      if (this.countsAsActivity(message, caller)) {
+          ? await this.dispatchContentMessage(message, caller, native)
+          : await this.dispatchMessage(message, native);
+      if (activity) {
         await this.scheduleIdleLockIfEnabled();
       }
       return { ok: true, result };
@@ -812,10 +884,10 @@ export class VaultRouter {
     return message.type === "vault:getItem" && message.userInitiated === true;
   }
 
-  private async dispatchMessage(message: RuntimeRequest): Promise<unknown> {
+  private async dispatchMessage(message: RuntimeRequest, native: NativeClient): Promise<unknown> {
     switch (message.type) {
       case "vault:getStatus":
-        return this.getStatus();
+        return this.getStatus(native);
       case "vault:getSettings":
         return this.getSettings();
       case "vault:updateSettings":
@@ -833,27 +905,28 @@ export class VaultRouter {
           message.email,
           message.masterPassword,
           message.twoFactor,
+          native,
         );
       case "vault:signOut":
-        return this.signOut();
+        return this.signOut(native);
       case "vault:unlockWithPassword":
         if (typeof message.masterPassword !== "string") {
           throw new VaultError("invalidRequest", "masterPassword is required");
         }
-        return this.unlockWithPassword(message.masterPassword);
+        return this.unlockWithPassword(message.masterPassword, native);
       case "vault:unlockWithBiometrics":
-        return this.unlockWithBiometrics(message.reason);
+        return this.unlockWithBiometrics(message.reason, native);
       case "vault:lock":
-        return this.lock();
+        return this.lock(native);
       case "vault:requestQuickFill":
         throw new VaultError("forbidden", "Quick fill can only be requested by a content frame");
       case "vault:sync":
-        return this.sync();
+        return this.sync(native);
       case "vault:listItemsForUri":
         if (typeof message.uri !== "string") {
           throw new VaultError("invalidRequest", "uri is required");
         }
-        return { items: await this.listItemsForUri(message.uri, message.matchMode) };
+        return { items: await this.listItemsForUri(message.uri, message.matchMode, native) };
       case "vault:searchItems":
         if (typeof message.query !== "string") {
           throw new VaultError("invalidRequest", "query is required");
@@ -863,6 +936,7 @@ export class VaultRouter {
             message.query,
             message.contextUri,
             message.includeDeleted ?? false,
+            native,
           ),
         };
       case "vault:getItem":
@@ -870,13 +944,17 @@ export class VaultRouter {
           throw new VaultError("invalidRequest", "id is required");
         }
         return {
-          item: await this.getItem(message.id, {
-            recordUsage: message.recordUsage,
-            includeDeleted: message.includeDeleted,
-          }),
+          item: await this.getItem(
+            message.id,
+            {
+              recordUsage: message.recordUsage,
+              includeDeleted: message.includeDeleted,
+            },
+            native,
+          ),
         };
       case "vault:listFolders": {
-        const route = await this.resolveRoute();
+        const route = await this.resolveRoute(native);
         if (route.transport === "native") {
           throw new VaultError(
             "unsupported",
@@ -886,29 +964,32 @@ export class VaultRouter {
         return { folders: await this.standaloneVault.listFolders() };
       }
       case "vault:generateTotp":
-        return this.generateTotp({
-          itemId: message.itemId,
-          secret: message.secret,
-          timestampSecs: message.timestampSecs,
-        });
+        return this.generateTotp(
+          {
+            itemId: message.itemId,
+            secret: message.secret,
+            timestampSecs: message.timestampSecs,
+          },
+          native,
+        );
       case "vault:createItem":
-        return { item: await this.createItem(message.item) };
+        return { item: await this.createItem(message.item, native) };
       case "vault:updateItem":
-        return { item: await this.updateItem(message.item) };
+        return { item: await this.updateItem(message.item, native) };
       case "vault:generatePassword": {
-        const route = await this.resolveRoute();
+        const route = await this.resolveRoute(native);
         return route.transport === "native"
-          ? this.nativeClient.generatePassword(message.options)
+          ? native.generatePassword(message.options)
           : this.standaloneVault.generatePassword(message.options);
       }
       case "vault:generatePassphrase": {
-        const route = await this.resolveRoute();
+        const route = await this.resolveRoute(native);
         return route.transport === "native"
-          ? this.nativeClient.generatePassphrase(message.options)
+          ? native.generatePassphrase(message.options)
           : this.standaloneVault.generatePassphrase(message.options);
       }
       case "vault:analyzeVault": {
-        const route = await this.resolveRoute();
+        const route = await this.resolveRoute(native);
         if (route.transport === "native") {
           throw new VaultError(
             "unsupported",
@@ -924,21 +1005,24 @@ export class VaultRouter {
       case "vault:createApiKeyNote": {
         const built = await this.wasmClient.buildApiKeyItem(message.spec);
         const converted = fromWasmVaultItem({ ...built.item, id: "" });
-        const item = await this.createItem({
-          organizationId: converted.organizationId,
-          folderId: converted.folderId,
-          cipherType: converted.cipherType,
-          name: converted.name,
-          notes: converted.notes,
-          favorite: converted.favorite,
-          reprompt: converted.reprompt,
-          fields: converted.fields,
-          secureNote: converted.secureNote,
-        });
+        const item = await this.createItem(
+          {
+            organizationId: converted.organizationId,
+            folderId: converted.folderId,
+            cipherType: converted.cipherType,
+            name: converted.name,
+            notes: converted.notes,
+            favorite: converted.favorite,
+            reprompt: converted.reprompt,
+            fields: converted.fields,
+            secureNote: converted.secureNote,
+          },
+          native,
+        );
         return { item };
       }
       case "vault:listApiKeyNotes": {
-        const route = await this.resolveRoute();
+        const route = await this.resolveRoute(native);
         if (route.transport === "native") {
           throw new VaultError(
             "unsupported",
@@ -952,28 +1036,31 @@ export class VaultRouter {
           throw new VaultError("invalidRequest", "rpId is required");
         }
         return {
-          passkeys: await this.listPasskeysForRp({
-            rpId: message.rpId,
-            allowCredentialIds: message.allowCredentialIds,
-          }),
+          passkeys: await this.listPasskeysForRp(
+            {
+              rpId: message.rpId,
+              allowCredentialIds: message.allowCredentialIds,
+            },
+            native,
+          ),
         };
       case "vault:createPasskey":
         if (!message.request || typeof message.request.rpId !== "string") {
           throw new VaultError("invalidRequest", "passkey creation request is required");
         }
-        return this.createPasskey(message.request);
+        return this.createPasskey(message.request, native);
       case "vault:assertPasskey":
         if (!message.request || typeof message.request.rpId !== "string") {
           throw new VaultError("invalidRequest", "passkey assertion request is required");
         }
-        return this.assertPasskey(message.request);
+        return this.assertPasskey(message.request, native);
       case "vault:touchActivity":
         return { ok: true as const };
       case "vault:verifyMasterPassword": {
         if (typeof message.masterPassword !== "string") {
           throw new VaultError("invalidRequest", "masterPassword is required");
         }
-        const route = await this.resolveRoute();
+        const route = await this.resolveRoute(native);
         if (route.transport === "native") {
           throw new VaultError(
             "unsupported",
@@ -996,7 +1083,7 @@ export class VaultRouter {
           isSensitive: message.isSensitive,
           target:
             typeof message.itemId === "string"
-              ? await this.matchingFrameTarget(message.itemId)
+              ? await this.matchingFrameTarget(message.itemId, native)
               : undefined,
         });
       case "clipboard:clear":

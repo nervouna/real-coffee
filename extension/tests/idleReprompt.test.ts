@@ -14,6 +14,7 @@ import type { StandaloneVault } from "../src/vault/standaloneVault.ts";
 import { SettingsStore } from "../src/vault/storage.ts";
 import type { WasmClient } from "../src/wasm/client.ts";
 import { MemoryStorageArea, MockAlarms } from "./testHelpers.ts";
+import { unavailableNativeHost } from "./fakeNativeHost.ts";
 
 const EXT_ID = "extensionidextensionidextension";
 const EXT_BASE = `chrome-extension://${EXT_ID}/`;
@@ -113,11 +114,7 @@ async function makeRouter(options: { transport?: "wasm" | "native"; nowRef?: { m
     lock: async () => ({ ...unlockedStatus(), status: "locked" as const }),
     signOut: async () => ({ ...unlockedStatus(), status: "signedOut" as const }),
   } as unknown as StandaloneVault;
-  const nativeClient = new NativeClient({
-    sendNativeMessage: async () => {
-      throw new Error("Specified native messaging host not found.");
-    },
-  });
+  const nativeClient = new NativeClient({ connectNative: unavailableNativeHost() });
   const nowRef = options.nowRef ?? { ms: 1_000_000 };
   const router = new VaultRouter({
     nativeClient,
