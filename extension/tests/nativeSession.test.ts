@@ -234,14 +234,18 @@ test("a pushed locked frame moves the router to locked and never resolves a pend
 
 test("responses with unknown, already answered or timed-out ids resolve nothing", async () => {
   const factory = new FakeNativeHostFactory();
-  const client = new NativeClient({ connectNative: factory.connect, timeoutMs: 40 });
+  const client = new NativeClient({
+    connectNative: factory.connect,
+    timeoutMs: 2000,
+    pingTimeoutMs: 30,
+  });
   const unlockedStatus = { status: "unlocked" };
 
   const first = track(client.getStatus());
   await flushMicrotasks();
   const host = factory.current;
   host.holdResponses = true;
-  const late = track(client.getStatus());
+  const late = track(client.ping());
   const answered = track(client.getStatus());
   await flushMicrotasks();
   const [lateFrame, answeredFrame] = host.held;
