@@ -3,8 +3,12 @@
 ## Commands
 
 Run from repo root:
-- `./scripts/build-apple-rust.sh --macos` (append `--release` for release static library)
+- `./scripts/build-apple-rust.sh --all` (or `--macos` / `--ios`; append `--release` for release static libraries)
 - `swift test --package-path apple/Packages/RealCoffeeKit`
+- `xcodegen generate --spec apple/project.yml`
+- `xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO`
+- `(cd apple/Packages/RealCoffeeKit && xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=<UDID>" CODE_SIGNING_ALLOWED=NO)`
+- `xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=<UDID>" CODE_SIGNING_ALLOWED=NO`
 
 ## Rules
 

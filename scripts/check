@@ -23,10 +23,52 @@ if [[ -f extension/package.json ]]; then
 fi
 
 if [[ "$(uname -s)" == "Darwin" && -f apple/Packages/RealCoffeeKit/Package.swift ]]; then
-    ./scripts/build-apple-rust.sh --macos
+    ./scripts/build-apple-rust.sh --all
     swift test --package-path apple/Packages/RealCoffeeKit
     if [[ -f apple/project.yml ]]; then
         xcodegen generate --spec apple/project.yml
         xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO
+        ios_sim_info="$(xcrun simctl list devices available -j | python3 -c '
+import json, sys
+
+data = json.load(sys.stdin)
+devices_by_runtime = data.get("devices", {})
+ios_runtimes = sorted(
+    (rt for rt in devices_by_runtime if rt.startswith("com.apple.CoreSimulator.SimRuntime.iOS-")),
+    key=lambda rt: tuple(int(p) if p.isdigit() else 0 for p in rt.removeprefix("com.apple.CoreSimulator.SimRuntime.iOS-").split("-")),
+    reverse=True,
+)
+candidates = []
+for rt in ios_runtimes:
+    for dev in devices_by_runtime.get(rt, []):
+        if not dev.get("isAvailable"):
+            continue
+        name = dev.get("name", "")
+        dtype = dev.get("deviceTypeIdentifier", "")
+        if "iPhone" in name or "iPhone" in dtype:
+            candidates.append(dev)
+if not candidates:
+    sys.stderr.write("error: no available iPhone iOS Simulator found\n")
+    sys.exit(1)
+chosen = next((d for d in candidates if d.get("name") == "iPhone 17"), None)
+if chosen is None:
+    chosen = next((d for d in candidates if "iPhone" in d.get("name", "")), candidates[0])
+print(chosen["udid"] + " " + chosen.get("state", ""))
+')"
+        ios_sim_id="${ios_sim_info%% *}"
+        ios_sim_state="${ios_sim_info#* }"
+        cleanup_ios_sim() {
+            if [[ "${ios_sim_state}" != "Booted" ]]; then
+                xcrun simctl shutdown "${ios_sim_id}" >/dev/null 2>&1 || true
+            fi
+        }
+        trap cleanup_ios_sim EXIT
+        (
+            cd apple/Packages/RealCoffeeKit
+            xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=${ios_sim_id}" CODE_SIGNING_ALLOWED=NO
+        )
+        xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${ios_sim_id}" CODE_SIGNING_ALLOWED=NO
+        cleanup_ios_sim
+        trap - EXIT
     fi
 fi
