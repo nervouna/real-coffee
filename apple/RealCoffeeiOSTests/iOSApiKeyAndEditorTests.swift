@@ -160,4 +160,91 @@ struct iOSApiKeyAndEditorTests {
         #expect(note.cipherType == .secureNote)
         #expect(note.notes == "Backup details")
     }
+
+    @Test
+    @MainActor
+    func editorPreservesPasskeysAndSplitViewModelDeletesPasskeyOniOS() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        let passkeyOne = FfiVaultFido2Credential(
+            credentialId: "11111111-1111-4111-8111-111111111111",
+            keyType: "public-key",
+            keyAlgorithm: "ECDSA",
+            keyCurve: "P-256",
+            keyValue: "dGVzdC1rZXktMQ",
+            rpId: "github.com",
+            userHandle: "dXNlci0x",
+            userName: "octocat",
+            counter: "0",
+            rpName: "GitHub",
+            userDisplayName: "Octocat",
+            discoverable: "true",
+            creationDate: "2026-12-05T00:00:00Z"
+        )
+        let passkeyTwo = FfiVaultFido2Credential(
+            credentialId: "22222222-2222-4222-8222-222222222222",
+            keyType: "public-key",
+            keyAlgorithm: "ECDSA",
+            keyCurve: "P-256",
+            keyValue: "dGVzdC1rZXktMg",
+            rpId: "example.org",
+            userHandle: "dXNlci0y",
+            userName: "alice",
+            counter: "0",
+            rpName: "Example",
+            userDisplayName: nil,
+            discoverable: "true",
+            creationDate: "2026-12-05T01:00:00Z"
+        )
+        let existing = FfiVaultItem(
+            id: "ios-passkeys",
+            organizationId: nil,
+            folderId: nil,
+            cipherType: .login,
+            name: "GitHub",
+            notes: nil,
+            favorite: false,
+            reprompt: nil,
+            fields: [],
+            login: FfiVaultLogin(
+                username: "octocat",
+                password: "OldPassword!1",
+                totp: "GEZDGNBVGY3TQOJQ",
+                uris: [FfiVaultLoginUri(uri: "https://github.com", matchType: nil)],
+                passwordRevisionDate: nil,
+                fido2Credentials: [passkeyOne, passkeyTwo]
+            ),
+            secureNote: nil,
+            card: nil,
+            identity: nil,
+            passwordHistory: [],
+            collectionIds: [],
+            revisionDate: nil,
+            creationDate: nil,
+            deletedDate: nil
+        )
+        harness.engine.storedItems = [existing]
+
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let editor = ItemEditorViewModel(editing: existing)
+        editor.loginPassword = "NewPassword!2"
+        let edited = try #require(await editor.save(store: harness.store))
+        #expect(edited.login?.fido2Credentials.count == 2)
+
+        let splitViewModel = VaultSplitViewModel()
+        await splitViewModel.deletePasskey(at: 0, from: edited, store: harness.store)
+        #expect(splitViewModel.errorMessage == nil)
+
+        let updated = try #require(harness.store.items.first(where: { $0.id == "ios-passkeys" }))
+        #expect(updated.login?.username == "octocat")
+        #expect(updated.login?.password == "NewPassword!2")
+        #expect(updated.login?.totp == "GEZDGNBVGY3TQOJQ")
+        #expect(updated.login?.fido2Credentials == [passkeyTwo])
+    }
 }

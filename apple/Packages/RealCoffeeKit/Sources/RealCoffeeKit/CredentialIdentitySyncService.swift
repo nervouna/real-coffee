@@ -14,7 +14,7 @@ public struct CredentialIdentityStoreState: Sendable, Equatable {
 
 public protocol CredentialIdentityStoreClient: Sendable {
     func state() async -> CredentialIdentityStoreState
-    func replaceCredentialIdentities(_ identities: [ASPasswordCredentialIdentity]) async throws
+    func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws
     func removeAllCredentialIdentities() async throws
 }
 
@@ -38,7 +38,7 @@ public struct SystemCredentialIdentityStore: CredentialIdentityStoreClient {
         )
     }
 
-    public func replaceCredentialIdentities(_ identities: [ASPasswordCredentialIdentity]) async throws {
+    public func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {
         if shouldBypassLiveStore() {
             return
         }
@@ -203,6 +203,155 @@ public enum AutoFillCredentialMapper {
         return identities
     }
 
+    public static func passkeyCredentialIdentities(
+        from items: [FfiVaultItem],
+        frecency: [String: FfiFrecencyEntry] = [:]
+    ) -> [ASPasskeyCredentialIdentity] {
+        var identities: [ASPasskeyCredentialIdentity] = []
+
+        for item in items where item.deletedDate == nil && item.cipherType == .login {
+            guard let login = item.login else {
+                continue
+            }
+            let rank = computeRank(for: item, frecency: frecency)
+            var seenKeys = Set<String>()
+
+            for credential in login.fido2Credentials {
+                guard let rawRpId = credential.rpId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawRpId.isEmpty
+                else {
+                    continue
+                }
+                let rpId = rawRpId.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                guard !rpId.isEmpty,
+                      let rawCredentialId = credential.credentialId,
+                      let credentialID = decodePasskeyCredentialId(rawCredentialId),
+                      !credentialID.isEmpty
+                else {
+                    continue
+                }
+
+                let dedupKey = "\(rpId):\(encodeBase64Url(credentialID))"
+                guard seenKeys.insert(dedupKey).inserted else {
+                    continue
+                }
+
+                let userName = [
+                    credential.userName,
+                    credential.userDisplayName,
+                    login.username,
+                ]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty } ?? ""
+
+                let userHandle = decodePasskeyUserHandle(credential.userHandle)
+                let recordIdentifier = passkeyRecordIdentifier(
+                    itemId: item.id,
+                    credentialIdRaw: credentialID
+                )
+
+                let identity = ASPasskeyCredentialIdentity(
+                    relyingPartyIdentifier: rpId,
+                    userName: userName,
+                    credentialID: credentialID,
+                    userHandle: userHandle,
+                    recordIdentifier: recordIdentifier
+                )
+                identity.rank = rank
+                identities.append(identity)
+            }
+        }
+
+        return identities
+    }
+
+    public static func allCredentialIdentities(
+        from items: [FfiVaultItem],
+        frecency: [String: FfiFrecencyEntry] = [:]
+    ) -> [any ASCredentialIdentity] {
+        let passwords: [any ASCredentialIdentity] = credentialIdentities(from: items, frecency: frecency)
+        let passkeys: [any ASCredentialIdentity] = passkeyCredentialIdentities(from: items, frecency: frecency)
+        return passwords + passkeys
+    }
+
+    public static func passkeyRecordIdentifier(itemId: String, credentialIdRaw: Data) -> String {
+        "passkey:\(itemId):\(encodeBase64Url(credentialIdRaw))"
+    }
+
+    public static func parsePasskeyRecordIdentifier(
+        _ recordIdentifier: String?
+    ) -> (itemId: String, credentialIdRaw: Data)? {
+        guard let recordIdentifier, recordIdentifier.hasPrefix("passkey:") else {
+            return nil
+        }
+        let remainder = recordIdentifier.dropFirst("passkey:".count)
+        guard let separator = remainder.lastIndex(of: ":") else {
+            return nil
+        }
+        let itemId = String(remainder[..<separator])
+        let encodedCredentialId = String(remainder[remainder.index(after: separator)...])
+        guard !itemId.isEmpty,
+              let credentialIdRaw = decodeBase64Url(encodedCredentialId),
+              !credentialIdRaw.isEmpty
+        else {
+            return nil
+        }
+        return (itemId, credentialIdRaw)
+    }
+
+    public static func decodePasskeyCredentialId(_ encoded: String) -> Data? {
+        let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("b64.") {
+            return decodeBase64Url(String(trimmed.dropFirst(4)))
+        }
+        if let uuid = UUID(uuidString: trimmed) {
+            return withUnsafeBytes(of: uuid.uuid) { Data($0) }
+        }
+        return decodeBase64Url(trimmed)
+    }
+
+    public static func decodePasskeyUserHandle(_ encoded: String?) -> Data {
+        guard let raw = encoded?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return Data()
+        }
+        if let decoded = decodeBase64Url(raw) {
+            return decoded
+        }
+        if let standard = Data(base64Encoded: raw) {
+            return standard
+        }
+        return Data()
+    }
+
+    public static func encodeBase64Url(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    public static func decodeBase64Url(_ encoded: String) -> Data? {
+        let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unpadded = trimmed.replacingOccurrences(of: "=", with: "")
+        guard !unpadded.isEmpty else {
+            return nil
+        }
+        var base64 = unpadded
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder == 1 {
+            return nil
+        }
+        if remainder > 0 {
+            base64.append(String(repeating: "=", count: 4 - remainder))
+        }
+        return Data(base64Encoded: base64)
+    }
+
     private static func computeRank(
         for item: FfiVaultItem,
         frecency: [String: FfiFrecencyEntry]
@@ -247,7 +396,7 @@ public actor CredentialIdentitySyncService {
         guard currentState.isEnabled else {
             return
         }
-        let identities = AutoFillCredentialMapper.credentialIdentities(from: items, frecency: frecency)
+        let identities = AutoFillCredentialMapper.allCredentialIdentities(from: items, frecency: frecency)
         try await store.replaceCredentialIdentities(identities)
     }
 

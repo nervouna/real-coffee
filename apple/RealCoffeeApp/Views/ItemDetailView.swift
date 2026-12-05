@@ -34,7 +34,13 @@ struct ItemDetailView: View {
                 switch item.cipherType {
                 case .login:
                     if let login = item.login {
-                        LoginDetailSection(store: store, item: item, login: login)
+                        LoginDetailSection(
+                            store: store,
+                            splitViewModel: splitViewModel,
+                            item: item,
+                            login: login,
+                            isInTrash: isInTrash
+                        )
                     }
                 case .card:
                     if let card = item.card {
@@ -238,8 +244,23 @@ struct ItemDetailView: View {
 
 private struct LoginDetailSection: View {
     @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
     let login: FfiVaultLogin
+    let isInTrash: Bool
+    @State private var pendingDeletePasskeyIndex: Int?
+
+    private var pendingDeletePasskeyRpId: String {
+        guard let index = pendingDeletePasskeyIndex,
+              index >= 0,
+              index < login.fido2Credentials.count,
+              let rpId = login.fido2Credentials[index].rpId,
+              !rpId.isEmpty
+        else {
+            return "this site"
+        }
+        return rpId
+    }
 
     var body: some View {
         GroupBox("Credentials") {
@@ -281,6 +302,52 @@ private struct LoginDetailSection: View {
             .padding(6)
         }
 
+        if !login.fido2Credentials.isEmpty {
+            GroupBox("Passkeys (\(login.fido2Credentials.count))") {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(login.fido2Credentials.enumerated()), id: \.offset) { index, passkey in
+                        if index > 0 {
+                            Divider()
+                        }
+                        PasskeyDetailRow(
+                            passkey: passkey,
+                            canDelete: !isInTrash,
+                            onDelete: {
+                                pendingDeletePasskeyIndex = index
+                            }
+                        )
+                    }
+                }
+                .padding(6)
+            }
+            .confirmationDialog(
+                "Delete passkey for \"\(pendingDeletePasskeyRpId)\"?",
+                isPresented: Binding(
+                    get: { pendingDeletePasskeyIndex != nil },
+                    set: { presented in
+                        if !presented {
+                            pendingDeletePasskeyIndex = nil
+                        }
+                    }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete Passkey", role: .destructive) {
+                    if let index = pendingDeletePasskeyIndex {
+                        pendingDeletePasskeyIndex = nil
+                        Task {
+                            await splitViewModel.deletePasskey(at: index, from: item, store: store)
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingDeletePasskeyIndex = nil
+                }
+            } message: {
+                Text("You will no longer be able to sign in with this passkey unless you register a new one.")
+            }
+        }
+
         if !login.uris.isEmpty {
             GroupBox("Websites") {
                 VStack(spacing: 8) {
@@ -305,6 +372,48 @@ private struct LoginDetailSection: View {
                     }
                 }
                 .padding(6)
+            }
+        }
+    }
+}
+
+private struct PasskeyDetailRow: View {
+    let passkey: FfiVaultFido2Credential
+    let canDelete: Bool
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "person.badge.key.fill")
+                .font(.title3)
+                .foregroundStyle(.tint)
+                .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(passkey.rpId ?? "Unknown Relying Party")
+                    .fontWeight(.medium)
+                    .textSelection(.enabled)
+                if let userName = passkey.userName, !userName.isEmpty {
+                    Text(userName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                if let creationDate = passkey.creationDate, !creationDate.isEmpty {
+                    Text("Created: \(creationDate)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            if canDelete {
+                Button(role: .destructive, action: onDelete) {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .help("Delete Passkey")
             }
         }
     }

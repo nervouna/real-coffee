@@ -226,4 +226,19 @@ final class VaultSplitViewModel {
             errorMessage = AuthViewModel.describeError(error)
         }
     }
+
+    func deletePasskey(at index: Int, from item: FfiVaultItem, store: VaultStore) async {
+        errorMessage = nil
+        guard var login = item.login, index >= 0, index < login.fido2Credentials.count else {
+            return
+        }
+        var updated = item
+        login.fido2Credentials.remove(at: index)
+        updated.login = login
+        do {
+            _ = try await store.updateItem(updated)
+        } catch {
+            errorMessage = AuthViewModel.describeError(error)
+        }
+    }
 }

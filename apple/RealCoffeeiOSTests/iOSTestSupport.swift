@@ -8,7 +8,7 @@ final class iOSTestCredentialIdentityStoreClient: CredentialIdentityStoreClient,
         CredentialIdentityStoreState(isEnabled: false, supportsIncrementalUpdates: false)
     }
 
-    func replaceCredentialIdentities(_ identities: [ASPasswordCredentialIdentity]) async throws {}
+    func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {}
 
     func removeAllCredentialIdentities() async throws {}
 }
