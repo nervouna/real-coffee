@@ -1,3 +1,4 @@
+use crate::dispatch::SecretJson;
 use crate::dispatch_json;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -779,4 +780,15 @@ fn create_passkey_excluded_credential_on_target_item_is_detected() {
         }),
     );
     assert_eq!(other_rp["ok"], json!(true));
+}
+
+#[test]
+fn secret_json_redacts_debug_and_roundtrips_through_serde() {
+    let secret = SecretJson::from_bytes_base64(&[1, 2, 3, 4, 5]);
+    assert_eq!(format!("{secret:?}"), "[REDACTED]");
+    assert_eq!(&*secret, "AQIDBAU=");
+    let json = serde_json::to_string(&secret).unwrap();
+    assert_eq!(json, "\"AQIDBAU=\"");
+    let parsed: SecretJson = serde_json::from_str(&json).unwrap();
+    assert_eq!(&*parsed, "AQIDBAU=");
 }
