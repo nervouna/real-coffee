@@ -1,5 +1,11 @@
 import type { VaultItemSummary } from "../shared/types.ts";
-import { REAL_COFFEE_HOST_ATTR, attachIsolatedShadow, isOwnUiElement } from "./shadowUi.ts";
+import {
+  REAL_COFFEE_HOST_ATTR,
+  applyHostShield,
+  attachIsolatedShadow,
+  isHostVisible,
+  isOwnUiElement,
+} from "./shadowUi.ts";
 
 export type LockedDropdownMode = "biometrics" | "wasm" | "signedOut";
 
@@ -116,6 +122,9 @@ export class InlineDropdown {
     if (!this.open || this.rows.length === 0) {
       return false;
     }
+    if (event.isTrusted !== true || !this.isActivatable() || event.target !== this.anchor) {
+      return false;
+    }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       this.activeIndex = (this.activeIndex + 1) % this.rows.length;
@@ -151,16 +160,20 @@ export class InlineDropdown {
     }
     const rect = this.anchor.getBoundingClientRect();
     const width = Math.max(Math.round(rect.width), 260);
-    this.host.style.position = "fixed";
-    this.host.style.top = `${Math.round(rect.bottom + 4)}px`;
-    this.host.style.left = `${Math.round(Math.max(8, rect.left))}px`;
-    this.host.style.minWidth = `${width}px`;
-    this.host.style.zIndex = "2147483647";
+    applyHostShield(this.host, {
+      top: `${Math.round(rect.bottom + 4)}px`,
+      left: `${Math.round(Math.max(8, rect.left))}px`,
+      "min-width": `${width}px`,
+    });
   }
 
   destroy(): void {
     this.doc.removeEventListener("mousedown", this.onDocMouseDownBound, true);
     this.close();
+  }
+
+  private isActivatable(): boolean {
+    return this.open && isHostVisible(this.host);
   }
 
   private activateIndex(index: number): void {
@@ -190,6 +203,7 @@ export class InlineDropdown {
     }
     const host = this.doc.createElement("div");
     host.setAttribute(REAL_COFFEE_HOST_ATTR, "dropdown");
+    applyHostShield(host);
     const shadow = attachIsolatedShadow(host);
     mountTarget.appendChild(host);
     this.host = host;
@@ -262,7 +276,10 @@ export class InlineDropdown {
       btn.addEventListener("mousedown", (event) => {
         event.preventDefault();
       });
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (event: Event) => {
+        if (event.isTrusted !== true || !this.isActivatable()) {
+          return;
+        }
         this.activateIndex(index);
       });
 
