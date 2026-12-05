@@ -29,7 +29,6 @@ import {
   type VaultItem,
   type VaultItemSummary,
   type VaultStatus,
-  type VaultTransportPreference,
 } from "../shared/types.ts";
 import { StandaloneVault } from "../vault/standaloneVault.ts";
 import { SettingsStore } from "../vault/storage.ts";
@@ -135,7 +134,7 @@ export class VaultRouter {
   private readonly now: () => number;
   private readonly pendingQuickFill = new Map<number, number>();
   private readonly pendingCaptures = new Map<number, StoredCapture>();
-  private knownTransportPreference: VaultTransportPreference = "auto";
+  private lastRouteTransport: ActiveVaultTransport | null = null;
   private readonly sendToFrame: (
     tabId: number,
     message: ContentScriptPushMessage,
@@ -160,25 +159,24 @@ export class VaultRouter {
     this.sendToFrame = options.sendToFrame ?? defaultSendToFrame;
     this.now = options.now ?? Date.now;
     this.nativeClient.onHostEvent(() => {
-      if (this.knownTransportPreference !== "wasm") {
+      if (this.lastRouteTransport === "native") {
         this.pendingCaptures.clear();
       }
     });
   }
 
-  private async loadSettings(): Promise<ExtensionSettings> {
-    const settings = await this.settingsStore.load();
-    this.knownTransportPreference = settings.transportPreference;
-    return settings;
+  private routed(route: ResolvedRoute): ResolvedRoute {
+    this.lastRouteTransport = route.transport;
+    return route;
   }
 
   private async resolveRoute(native: NativeClient = this.nativeClient): Promise<ResolvedRoute> {
-    const settings = await this.loadSettings();
+    const settings = await this.settingsStore.load();
     if (settings.transportPreference === "wasm") {
-      return { transport: "wasm", nativeAvailable: false };
+      return this.routed({ transport: "wasm", nativeAvailable: false });
     }
     if (settings.transportPreference === "native") {
-      return { transport: "native", nativeAvailable: true };
+      return this.routed({ transport: "native", nativeAvailable: true });
     }
 
     try {
@@ -186,13 +184,13 @@ export class VaultRouter {
       if (nativeStatus.status === "signedOut") {
         const standaloneStatus = await this.standaloneVault.getStatus(true);
         if (standaloneStatus.status !== "signedOut") {
-          return { transport: "wasm", nativeAvailable: true, nativeStatus };
+          return this.routed({ transport: "wasm", nativeAvailable: true, nativeStatus });
         }
       }
-      return { transport: "native", nativeAvailable: true, nativeStatus };
+      return this.routed({ transport: "native", nativeAvailable: true, nativeStatus });
     } catch (error) {
       if (error instanceof VaultError && error.code === "nativeUnavailable") {
-        return { transport: "wasm", nativeAvailable: false };
+        return this.routed({ transport: "wasm", nativeAvailable: false });
       }
       throw error;
     }
@@ -202,7 +200,7 @@ export class VaultRouter {
     if (!this.alarms) {
       return;
     }
-    const settings = await this.loadSettings();
+    const settings = await this.settingsStore.load();
     if (settings.lockTimeoutMinutes > 0) {
       await this.alarms.create(IDLE_LOCK_ALARM, {
         delayInMinutes: settings.lockTimeoutMinutes,
@@ -213,12 +211,14 @@ export class VaultRouter {
   }
 
   async getStatus(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
-    const settings = await this.loadSettings();
+    const settings = await this.settingsStore.load();
     if (settings.transportPreference === "wasm") {
+      this.routed({ transport: "wasm", nativeAvailable: false });
       const nativeAvailable = await native.isAvailable({ keepConnection: false });
       return this.standaloneVault.getStatus(nativeAvailable);
     }
     if (settings.transportPreference === "native") {
+      this.routed({ transport: "native", nativeAvailable: true });
       const raw = await native.getStatus();
       return toVaultStatus(raw, "native", true);
     }
@@ -232,12 +232,11 @@ export class VaultRouter {
   }
 
   async getSettings(): Promise<ExtensionSettings> {
-    return this.loadSettings();
+    return this.settingsStore.load();
   }
 
   async updateSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
     const next = await this.settingsStore.save(patch);
-    this.knownTransportPreference = next.transportPreference;
     await this.scheduleIdleLockIfEnabled();
     return next;
   }
@@ -249,7 +248,7 @@ export class VaultRouter {
     twoFactor?: { provider: number; token: string; remember?: boolean },
     native: NativeClient = this.nativeClient,
   ): Promise<SignInResult> {
-    const settings = await this.loadSettings();
+    const settings = await this.settingsStore.load();
     if (settings.transportPreference === "native") {
       throw new VaultError(
         "unsupported",
@@ -354,7 +353,7 @@ export class VaultRouter {
     native: NativeClient = this.nativeClient,
   ): Promise<VaultItemSummary[]> {
     const route = await this.resolveRoute(native);
-    const effectiveMode = matchMode ?? (await this.loadSettings()).defaultUriMatchMode;
+    const effectiveMode = matchMode ?? (await this.settingsStore.load()).defaultUriMatchMode;
     const items =
       route.transport === "native"
         ? await native.listItemsForUri(uri, effectiveMode)
@@ -487,7 +486,7 @@ export class VaultRouter {
     if (!this.nativeClient.isConnected()) {
       return;
     }
-    const settings = await this.loadSettings();
+    const settings = await this.settingsStore.load();
     if (settings.transportPreference === "wasm") {
       return;
     }

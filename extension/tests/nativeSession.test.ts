@@ -46,9 +46,9 @@ function loginItem(): VaultItem {
   };
 }
 
-function signedOutStandalone(): StandaloneVault {
+function standaloneVault(standaloneStatus: "signedOut" | "locked" = "signedOut"): StandaloneVault {
   const status: VaultStatus = {
-    status: "signedOut",
+    status: standaloneStatus,
     transport: "wasm",
     nativeAvailable: false,
     email: null,
@@ -68,6 +68,7 @@ function signedOutStandalone(): StandaloneVault {
 async function makeRouter(
   transport: "native" | "auto" | "wasm" = "native",
   factory = new FakeNativeHostFactory({ items: [loginItem()] }),
+  standaloneStatus: "signedOut" | "locked" = "signedOut",
 ) {
   const localStorage = new MemoryStorageArea();
   const settingsStore = new SettingsStore(localStorage);
@@ -76,7 +77,7 @@ async function makeRouter(
   const nativeClient = new NativeClient({ connectNative: factory.connect });
   const router = new VaultRouter({
     nativeClient,
-    standaloneVault: signedOutStandalone(),
+    standaloneVault: standaloneVault(standaloneStatus),
     wasmClient: {} as WasmClient,
     settingsStore,
     alarms,
@@ -91,6 +92,23 @@ async function makeRouter(
     getActiveTabId: async () => 7,
   });
   return { router, factory, nativeClient };
+}
+
+async function stashCapture(router: VaultRouter): Promise<void> {
+  const stashed = await router.handleRuntimeMessage(
+    {
+      type: "vault:stashCapture",
+      capture: { title: "GitHub", username: "octocat", password: SECRET },
+    },
+    pageSender(),
+  );
+  assert.equal(stashed.ok, true);
+}
+
+async function takeCapturedUsername(router: VaultRouter): Promise<string | null> {
+  const capture = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, pageSender());
+  assert.equal(capture.ok, true);
+  return capture.ok ? (capture.result.capture?.username ?? null) : null;
 }
 
 function framesSince(factory: FakeNativeHostFactory, start: number): NativeFrame[] {
@@ -416,4 +434,78 @@ test("in auto and native modes the native port stays open after a status read", 
     assert.equal(factory.hosts.length, 1);
     assert.equal(factory.current.port.connected, true);
   }
+});
+
+test("in auto mode without a native host a stashed capture survives the failed pings and their disconnects", async () => {
+  const factory = new FakeNativeHostFactory({ items: [loginItem()] });
+  factory.available = false;
+  const { router, nativeClient } = await makeRouter("auto", factory);
+  await stashCapture(router);
+
+  for (let read = 0; read < 2; read += 1) {
+    const status = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+    assert.equal(status.ok, true);
+    if (status.ok) {
+      assert.equal(status.result.transport, "wasm");
+      assert.equal(status.result.nativeAvailable, false);
+    }
+    await flushMicrotasks();
+  }
+  assert.equal(factory.hosts.length, 2);
+  assert.equal(nativeClient.isConnected(), false);
+  assert.equal(await takeCapturedUsername(router), "octocat");
+});
+
+test("in auto mode with native signed out and standalone signed in a capture survives host pushes and disconnects", async () => {
+  const factory = new FakeNativeHostFactory({ initialStatus: "signedOut", items: [loginItem()] });
+  const { router } = await makeRouter("auto", factory, "locked");
+  const status = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+  assert.equal(status.ok, true);
+  if (status.ok) {
+    assert.equal(status.result.transport, "wasm");
+    assert.equal(status.result.nativeAvailable, true);
+  }
+
+  await stashCapture(router);
+  factory.current.pushLocked();
+  await flushMicrotasks();
+  assert.equal(await takeCapturedUsername(router), "octocat");
+
+  await stashCapture(router);
+  factory.current.port.exit();
+  await flushMicrotasks();
+  assert.equal(await takeCapturedUsername(router), "octocat");
+});
+
+test("in auto mode with native active a locked push and a disconnect each clear pending captures", async () => {
+  const { router, factory } = await makeRouter("auto");
+  const unlocked = await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
+  assert.equal(unlocked.ok, true);
+  if (unlocked.ok) {
+    assert.equal(unlocked.result.transport, "native");
+  }
+
+  await stashCapture(router);
+  factory.current.pushLocked();
+  await flushMicrotasks();
+  assert.equal(await takeCapturedUsername(router), null);
+
+  await stashCapture(router);
+  factory.current.port.exit();
+  await flushMicrotasks();
+  assert.equal(await takeCapturedUsername(router), null);
+});
+
+test("in native mode a status read alone makes host disconnects clear pending captures", async () => {
+  const { router, factory } = await makeRouter("native");
+  const status = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+  assert.equal(status.ok, true);
+  if (status.ok) {
+    assert.equal(status.result.transport, "native");
+  }
+
+  await stashCapture(router);
+  factory.current.port.exit();
+  await flushMicrotasks();
+  assert.equal(await takeCapturedUsername(router), null);
 });
