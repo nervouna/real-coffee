@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["native"]
+native = ["dep:reqwest", "dep:rusqlite"]
+
 [dependencies]
 aes.workspace = true
 argon2.workspace = true
@@ -15,8 +19,8 @@ hmac.workspace = true
 pbkdf2.workspace = true
 psl.workspace = true
 regex.workspace = true
-reqwest.workspace = true
-rusqlite.workspace = true
+reqwest = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
@@ -29,6 +33,10 @@ zeroize.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 wiremock.workspace = true
+
+[[test]]
+name = "vaultwarden_e2e"
+required-features = ["native"]
 
 [lints]
 workspace = true

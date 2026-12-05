@@ -1,8 +1,10 @@
+#[cfg(feature = "native")]
 mod client;
 mod models;
 mod url;
 
 #[cfg(test)]
+#[cfg(feature = "native")]
 mod tests;
 
 pub use crate::model::{
@@ -10,6 +12,7 @@ pub use crate::model::{
     CipherRequest, CipherSecureNote, CipherType, Collection, Fido2Credential, Field, Folder,
     FolderRequest, Identity, Login, LoginUri, PasswordHistory, Profile, SecureNote, SyncResponse,
 };
+#[cfg(feature = "native")]
 pub use client::VaultwardenClient;
 pub use models::{
     AuthSession, DeviceType, LoginOutcome, LoginRequest, TwoFactorAuth, TwoFactorChallenge,

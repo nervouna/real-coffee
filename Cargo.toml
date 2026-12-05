@@ -4,6 +4,7 @@ members = [
     "crates/rc-core",
     "crates/rc-cli",
     "crates/rc-ffi",
+    "crates/rc-wasm",
 ]
 
 [workspace.package]

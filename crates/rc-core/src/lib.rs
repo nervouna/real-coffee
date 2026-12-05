@@ -6,6 +6,7 @@ pub mod generator;
 pub mod model;
 pub mod search;
 pub mod secret;
+#[cfg(feature = "native")]
 pub mod storage;
 pub mod totp;
 pub mod uri;
