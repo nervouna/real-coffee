@@ -42,12 +42,30 @@ public enum EntitlementInspector {
 
     public static func resolveKeychainAccessGroup(
         matchingSuffix suffix: String,
-        entitledGroups: [String]? = nil
+        entitledGroups: [String]? = nil,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
     ) -> String? {
+        #if os(iOS)
+        if let entitledGroups {
+            return entitledGroups.first { group in
+                group == suffix || group.hasSuffix(".\(suffix)")
+            }
+        }
+        guard let rawPrefix = infoDictionary?["RCAppIdentifierPrefix"] as? String else {
+            return nil
+        }
+        let prefix = rawPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefix.isEmpty, prefix != ".", !prefix.contains("$(") else {
+            return nil
+        }
+        let normalizedPrefix = prefix.hasSuffix(".") ? prefix : "\(prefix)."
+        return "\(normalizedPrefix)\(suffix)"
+        #else
         let groups = entitledGroups ?? currentKeychainAccessGroups()
         return groups.first { group in
             group == suffix || group.hasSuffix(".\(suffix)")
         }
+        #endif
     }
 
     private static func copyStringArrayEntitlement(_ key: String) -> [String]? {

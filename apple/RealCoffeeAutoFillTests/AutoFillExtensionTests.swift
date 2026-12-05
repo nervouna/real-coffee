@@ -572,4 +572,23 @@ struct AutoFillExtensionTests {
         await signedOutVm.unlockWithPassword(responder: signedOutResponder)
         #expect(signedOutVm.errorMessage == "Enter your master password.")
     }
+
+    @Test
+    func embeddedAutoFillExtensionInfoPlistConfiguresCredentialProviderAttributes() throws {
+        let plugInsURL = try #require(Bundle.main.builtInPlugInsURL)
+        let appexURL = plugInsURL.appendingPathComponent("RealCoffeeAutoFill.appex", isDirectory: true)
+        let infoPlistURL = appexURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
+        let data = try Data(contentsOf: infoPlistURL)
+        let plist = try #require(
+            PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        let nsExtension = try #require(plist["NSExtension"] as? [String: Any])
+        let attributes = try #require(nsExtension["NSExtensionAttributes"] as? [String: Any])
+        let capabilities = try #require(
+            attributes["ASCredentialProviderExtensionCapabilities"] as? [String: Any]
+        )
+        #expect(capabilities["ProvidesPasswords"] as? Bool == true)
+        #expect(capabilities["ShowsConfigurationUI"] == nil)
+        #expect(attributes["ASCredentialProviderExtensionShowsConfigurationUI"] as? Bool == false)
+    }
 }
