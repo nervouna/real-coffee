@@ -322,3 +322,153 @@ test("VaultRouter routes to native when available and auto-falls back to standal
 
   assert.ok(nativeCalls.includes("ping"));
 });
+
+test("NativeClient and VaultRouter route passkey_list, passkey_create, and passkey_assert across Native and WASM", async () => {
+  const nativeRequests: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const nativeClient = new NativeClient({
+    sendNativeMessage: async (_app, msg) => {
+      const payload = msg as { id: string; method: string; params?: Record<string, unknown> };
+      nativeRequests.push({ method: payload.method, params: payload.params });
+      if (payload.method === "ping" || payload.method === "getStatus") {
+        return {
+          id: payload.id,
+          ok: true,
+          result: {
+            status: "unlocked",
+            email: "native@example.com",
+            baseUrl: "https://native.example",
+            canUnlockWithBiometrics: true,
+            lastSyncAt: null,
+            version: "0.1.0",
+          },
+        };
+      }
+      if (payload.method === "passkey_list") {
+        return {
+          id: payload.id,
+          ok: true,
+          result: {
+            passkeys: [
+              {
+                itemId: "native-item-1",
+                itemName: "GitHub",
+                username: "octocat",
+                credentialId: "Y3JlZC0x",
+                vaultCredentialId: "cred-uuid-1",
+                rpId: "github.com",
+                rpName: "GitHub",
+                userName: "octocat",
+                userDisplayName: "Octocat",
+                creationDate: "2026-05-01T00:00:00Z",
+                discoverable: true,
+                credentialIndex: 0,
+              },
+            ],
+          },
+        };
+      }
+      if (payload.method === "passkey_create") {
+        return {
+          id: payload.id,
+          ok: true,
+          result: {
+            itemId: "native-item-2",
+            itemName: "Example",
+            id: "bmV3LWNyZWQ",
+            rawId: "bmV3LWNyZWQ",
+            clientDataJson: "Y2xpZW50",
+            authenticatorData: "YXV0aA",
+            attestationObject: "YXR0",
+            publicKeySpki: "c3BraQ",
+            algorithm: -7,
+            transports: ["internal"],
+          },
+        };
+      }
+      if (payload.method === "passkey_assert") {
+        return {
+          id: payload.id,
+          ok: true,
+          result: {
+            itemId: "native-item-1",
+            itemName: "GitHub",
+            id: "Y3JlZC0x",
+            rawId: "Y3JlZC0x",
+            clientDataJson: "Y2xpZW50LWFzc2VydA",
+            authenticatorData: "YXV0aC1hc3NlcnQ",
+            signature: "c2lnbmF0dXJl",
+            userHandle: "dXNlci0x",
+            counterUpdated: true,
+          },
+        };
+      }
+      return {
+        id: payload.id,
+        ok: false,
+        error: { code: "invalidRequest", message: "Unsupported method" },
+      };
+    },
+  });
+
+  const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
+  const localStorage = new MemoryStorageArea();
+  const sessionStorage = new MemoryStorageArea();
+  const settingsStore = new SettingsStore(localStorage);
+  const standalone = new StandaloneVault({ wasm, localStorage, sessionStorage });
+  const router = new VaultRouter({
+    nativeClient,
+    standaloneVault: standalone,
+    wasmClient: wasm,
+    settingsStore,
+    alarms: new MockAlarms(),
+  });
+
+  const listRes = await router.handleRuntimeMessage({
+    type: "vault:listPasskeysForRp",
+    rpId: "github.com",
+    allowCredentialIds: ["Y3JlZC0x"],
+  });
+  assert.equal(listRes.ok, true);
+  if (listRes.ok) {
+    assert.equal(listRes.result.passkeys.length, 1);
+    assert.equal(listRes.result.passkeys[0]?.credentialId, "Y3JlZC0x");
+  }
+
+  const createRes = await router.handleRuntimeMessage({
+    type: "vault:createPasskey",
+    request: {
+      rpId: "example.com",
+      rpName: "Example",
+      userHandle: "dXNlci0x",
+      userName: "alice@example.com",
+      challenge: "Y2hhbGxlbmdl",
+      origin: "https://example.com",
+    },
+  });
+  assert.equal(createRes.ok, true);
+  if (createRes.ok) {
+    assert.equal(createRes.result.itemId, "native-item-2");
+    assert.equal(createRes.result.algorithm, -7);
+  }
+
+  const assertRes = await router.handleRuntimeMessage({
+    type: "vault:assertPasskey",
+    request: {
+      itemId: "native-item-1",
+      credentialId: "Y3JlZC0x",
+      rpId: "github.com",
+      challenge: "Y2hhbGxlbmdl",
+      origin: "https://github.com",
+    },
+  });
+  assert.equal(assertRes.ok, true);
+  if (assertRes.ok) {
+    assert.equal(assertRes.result.signature, "c2lnbmF0dXJl");
+    assert.equal(assertRes.result.counterUpdated, true);
+  }
+
+  assert.deepEqual(
+    nativeRequests.filter((r) => r.method.startsWith("passkey_")).map((r) => r.method),
+    ["passkey_list", "passkey_create", "passkey_assert"],
+  );
+});

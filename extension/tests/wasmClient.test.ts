@@ -171,6 +171,66 @@ test("WasmClient executes real rc_wasm.wasm operations via ArrayBuffer fallback"
 
   const report = await client.analyzeVault({ items: decrypted.items });
   assert.equal(report.report.totalLogins, 1);
+
+  const createdPk = await client.createPasskey({
+    state: unlocked.state,
+    rpId: "example.com",
+    rpName: "Example",
+    userHandle: Buffer.from("wasm-user-handle").toString("base64url"),
+    userName: "alice@example.com",
+    userDisplayName: "Alice",
+    challenge: Buffer.from("wasm-create-challenge").toString("base64url"),
+    origin: "https://login.example.com",
+    pubKeyCredParams: [-7],
+    nowUnixSecs: 1770000000,
+  });
+  assert.equal(createdPk.algorithm, -7);
+  assert.equal(createdPk.id, createdPk.rawId);
+  assert.deepEqual(createdPk.transports, ["internal"]);
+  assert.ok(createdPk.cipherRequest?.name.startsWith("2."));
+
+  const pkCipher = {
+    id: "cipher-pk-1",
+    type: createdPk.cipherRequest!.type,
+    name: createdPk.cipherRequest!.name,
+    favorite: createdPk.cipherRequest!.favorite,
+    login: createdPk.cipherRequest!.login,
+    revisionDate: "2026-05-01T00:00:00Z",
+  };
+  const pkDecrypted = await client.decryptSyncPayload({
+    state: unlocked.state,
+    sync: { object: "sync", folders: [], collections: [], ciphers: [pkCipher] },
+  });
+  pkDecrypted.items[0]!.login!.fido2Credentials![0]!.counter = "2";
+
+  const listedPk = await client.listPasskeysForRp({
+    items: pkDecrypted.items,
+    rpId: "app.example.com",
+  });
+  assert.equal(listedPk.passkeys.length, 1);
+  assert.equal(listedPk.passkeys[0]?.rawId, createdPk.rawId);
+
+  const assertedPk = await client.assertPasskey({
+    state: unlocked.state,
+    items: pkDecrypted.items,
+    credentialId: createdPk.rawId,
+    rpId: "example.com",
+    challenge: Buffer.from("wasm-assert-challenge").toString("base64url"),
+    origin: "https://app.example.com",
+    existingCipher: pkCipher,
+    nowUnixSecs: 1770000060,
+  });
+  assert.equal(assertedPk.counterUpdated, true);
+  assert.equal(assertedPk.credential.counter, "3");
+  assert.equal(assertedPk.userHandle, Buffer.from("wasm-user-handle").toString("base64url"));
+
+  const verifiedPk = await client.verifyPasskeySignature({
+    publicKeyCose: createdPk.publicKeyCose,
+    authenticatorData: assertedPk.authenticatorData,
+    clientDataJson: assertedPk.clientDataJson,
+    signature: assertedPk.signature,
+  });
+  assert.equal(verifiedPk.valid, true);
 });
 
 test("WasmClient uses WebAssembly.instantiateStreaming when available and redacts secrets on error", async () => {

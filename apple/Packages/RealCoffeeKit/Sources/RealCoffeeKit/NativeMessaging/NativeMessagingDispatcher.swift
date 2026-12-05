@@ -5,10 +5,10 @@ public enum NativeMessagingErrorRedactor {
         pattern: #"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"#
     )
     private static let keyValueRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(access_token|accessToken|refresh_token|refreshToken|two_factor_token|twoFactorToken|master_password|masterPassword|user_key|userKey|password|totp|secret)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)"#
+        pattern: #"(?i)\b(access_token|accessToken|refresh_token|refreshToken|two_factor_token|twoFactorToken|master_password|masterPassword|user_key|userKey|key_value|keyValue|password|totp|secret)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)"#
     )
     private static let jsonFieldRegex = try! NSRegularExpression(
-        pattern: #"(?i)"(access_token|accessToken|refresh_token|refreshToken|two_factor_token|twoFactorToken|master_password|masterPassword|user_key|userKey|password|totp|secret)"\s*:\s*"[^"]*""#
+        pattern: #"(?i)"(access_token|accessToken|refresh_token|refreshToken|two_factor_token|twoFactorToken|master_password|masterPassword|user_key|userKey|key_value|keyValue|password|totp|secret)"\s*:\s*"[^"]*""#
     )
 
     public static func redact(_ message: String, extraSecrets: [String] = []) -> String {
@@ -269,6 +269,24 @@ public final class NativeMessagingDispatcher {
                     result: NativePassphraseGenerationResult(passphrase: passphrase)
                 )
 
+            case "passkey_list":
+                try requireUnlocked()
+                let params = try decodeRequiredParams(NativePasskeyListParams.self, from: request.params)
+                let result = try await handlePasskeyList(params)
+                return try NativeMessagingResponse.success(id: request.id, result: result)
+
+            case "passkey_create":
+                try requireUnlocked()
+                let params = try decodeRequiredParams(NativePasskeyCreateParams.self, from: request.params)
+                let result = try await handlePasskeyCreate(params)
+                return try NativeMessagingResponse.success(id: request.id, result: result)
+
+            case "passkey_assert":
+                try requireUnlocked()
+                let params = try decodeRequiredParams(NativePasskeyAssertParams.self, from: request.params)
+                let result = try await handlePasskeyAssert(params)
+                return try NativeMessagingResponse.success(id: request.id, result: result)
+
             default:
                 throw DispatchError.invalidRequest("Unknown method: \(request.method)")
             }
@@ -312,6 +330,202 @@ public final class NativeMessagingDispatcher {
             return deleted
         }
         throw DispatchError.notFound("Vault item not found.")
+    }
+
+    private func handlePasskeyList(_ params: NativePasskeyListParams) async throws -> NativePasskeyListResult {
+        let rpId = params.rpId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rpId.isEmpty else {
+            throw DispatchError.invalidRequest("RP ID is required.")
+        }
+        let allowIds = try (params.allowCredentialIds ?? []).map {
+            try decodeCredentialId($0, field: "allowCredentialIds")
+        }
+        let entries = try await store.listPasskeys(rpId: rpId, allowCredentialIds: allowIds)
+        let summaries = entries.map { entry in
+            NativePasskeySummary(
+                itemId: entry.itemId,
+                itemName: entry.itemName,
+                username: entry.username,
+                credentialId: entry.credentialIdB64,
+                vaultCredentialId: entry.credential.credentialId,
+                rpId: entry.credential.rpId,
+                rpName: entry.credential.rpName,
+                userName: entry.credential.userName,
+                userDisplayName: entry.credential.userDisplayName,
+                creationDate: entry.credential.creationDate,
+                discoverable: entry.credential.discoverable?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "false",
+                credentialIndex: entry.credentialIndex
+            )
+        }
+        return NativePasskeyListResult(passkeys: summaries)
+    }
+
+    private func handlePasskeyCreate(_ params: NativePasskeyCreateParams) async throws -> NativePasskeyCreateResult {
+        let rpId = params.rpId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rpId.isEmpty else {
+            throw DispatchError.invalidRequest("RP ID is required.")
+        }
+        let userHandleData = try decodeBase64Url(params.userHandle, field: "userHandle")
+        let clientData = try parseClientDataInput(
+            challenge: params.challenge,
+            origin: params.origin,
+            crossOrigin: params.crossOrigin ?? false,
+            clientDataJson: params.clientDataJson,
+            clientDataHash: params.clientDataHash
+        )
+        let excludeIds = try (params.excludeCredentialIds ?? []).map {
+            try decodeCredentialId($0, field: "excludeCredentialIds")
+        }
+        let targetItemId = params.targetItemId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedTargetId = (targetItemId?.isEmpty == false) ? targetItemId : nil
+        let ffiRequest = FfiCreatePasskeyRequest(
+            rpId: rpId,
+            rpName: params.rpName,
+            userHandle: userHandleData,
+            userName: params.userName ?? "",
+            userDisplayName: params.userDisplayName,
+            clientData: clientData,
+            pubKeyCredParams: params.pubKeyCredParams ?? [],
+            discoverable: params.discoverable ?? true,
+            userVerified: params.userVerified ?? true,
+            creationDate: params.creationDate,
+            targetItemId: normalizedTargetId,
+            itemName: params.itemName,
+            excludeCredentialIds: excludeIds
+        )
+        let outcome = try await store.createPasskey(ffiRequest)
+        let algorithmCode: Int64 = switch outcome.response.algorithm {
+        case .es256: -7
+        case .edDsa: -8
+        }
+        return NativePasskeyCreateResult(
+            itemId: outcome.item.id,
+            itemName: outcome.item.name,
+            id: outcome.response.credentialIdB64,
+            rawId: outcome.response.credentialIdB64,
+            clientDataJson: encodeBase64Url(outcome.response.clientDataJson),
+            authenticatorData: encodeBase64Url(outcome.response.authenticatorData),
+            attestationObject: encodeBase64Url(outcome.response.attestationObject),
+            publicKeySpki: encodeBase64Url(outcome.response.publicKeySpki),
+            algorithm: algorithmCode,
+            transports: outcome.response.transports
+        )
+    }
+
+    private func handlePasskeyAssert(_ params: NativePasskeyAssertParams) async throws -> NativePasskeyAssertResult {
+        let rpId = params.rpId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rpId.isEmpty else {
+            throw DispatchError.invalidRequest("RP ID is required.")
+        }
+        let clientData = try parseClientDataInput(
+            challenge: params.challenge,
+            origin: params.origin,
+            crossOrigin: params.crossOrigin ?? false,
+            clientDataJson: params.clientDataJson,
+            clientDataHash: params.clientDataHash
+        )
+        let itemId: String?
+        if let rawItemId = params.itemId {
+            let trimmed = rawItemId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw DispatchError.invalidRequest("Item id cannot be empty.")
+            }
+            itemId = trimmed
+        } else {
+            itemId = nil
+        }
+        let credentialId: Data? = if let rawCredId = params.credentialId {
+            try decodeCredentialId(rawCredId, field: "credentialId")
+        } else {
+            nil
+        }
+        let ffiRequest = FfiAssertPasskeyRequest(
+            itemId: itemId,
+            credentialId: credentialId,
+            rpId: rpId,
+            clientData: clientData,
+            userVerified: params.userVerified ?? true
+        )
+        let outcome = try await store.assertPasskey(ffiRequest)
+        store.recordUsage(for: outcome.item.id)
+        return NativePasskeyAssertResult(
+            itemId: outcome.item.id,
+            itemName: outcome.item.name,
+            id: outcome.response.credentialIdB64,
+            rawId: outcome.response.credentialIdB64,
+            clientDataJson: encodeBase64Url(outcome.response.clientDataJson),
+            authenticatorData: encodeBase64Url(outcome.response.authenticatorData),
+            signature: encodeBase64Url(outcome.response.signature),
+            userHandle: outcome.response.userHandle.map(encodeBase64Url),
+            counterUpdated: outcome.response.counterUpdated
+        )
+    }
+
+    private func parseClientDataInput(
+        challenge: String?,
+        origin: String?,
+        crossOrigin: Bool,
+        clientDataJson: String?,
+        clientDataHash: String?
+    ) throws -> FfiPasskeyClientDataInput {
+        if let jsonB64 = clientDataJson {
+            return .json(clientDataJson: try decodeBase64Url(jsonB64, field: "clientDataJson"))
+        }
+        if let hashB64 = clientDataHash {
+            let hashData = try decodeBase64Url(hashB64, field: "clientDataHash")
+            guard hashData.count == 32 else {
+                throw DispatchError.invalidRequest("clientDataHash must be 32 bytes.")
+            }
+            return .hash(clientDataHash: hashData)
+        }
+        guard let challengeB64 = challenge else {
+            throw DispatchError.invalidRequest("challenge, clientDataJson, or clientDataHash is required.")
+        }
+        let challengeData = try decodeBase64Url(challengeB64, field: "challenge")
+        return .challenge(challenge: challengeData, origin: origin, crossOrigin: crossOrigin)
+    }
+
+    private func decodeBase64Url(_ encoded: String, field: String) throws -> Data {
+        let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unpadded = trimmed.replacingOccurrences(of: "=", with: "")
+        guard !unpadded.isEmpty else {
+            throw DispatchError.invalidRequest("\(field) cannot be empty.")
+        }
+        var base64 = unpadded
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder == 1 {
+            throw DispatchError.invalidRequest("Invalid base64url encoding in \(field).")
+        }
+        if remainder > 0 {
+            base64.append(String(repeating: "=", count: 4 - remainder))
+        }
+        guard let data = Data(base64Encoded: base64) else {
+            throw DispatchError.invalidRequest("Invalid base64url encoding in \(field).")
+        }
+        return data
+    }
+
+    private func decodeCredentialId(_ encoded: String, field: String) throws -> Data {
+        let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw DispatchError.invalidRequest("\(field) cannot be empty.")
+        }
+        if trimmed.hasPrefix("b64.") {
+            return try decodeBase64Url(String(trimmed.dropFirst(4)), field: field)
+        }
+        if let uuid = UUID(uuidString: trimmed) {
+            return withUnsafeBytes(of: uuid.uuid) { Data($0) }
+        }
+        return try decodeBase64Url(trimmed, field: field)
+    }
+
+    private func encodeBase64Url(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 
     private func decodeOptionalParams<T: Decodable>(_ type: T.Type, from params: JSONValue?) throws -> T? {

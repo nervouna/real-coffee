@@ -360,6 +360,132 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    func listPasskeysForRp(rpId: String, allowCredentialIds: [Data]) throws -> [FfiVaultPasskeyEntry] {
+        try withLock {
+            try requireUnlocked()
+            return try findMatchingPasskeys(
+                items: storedItems,
+                rpId: rpId,
+                allowCredentialIds: allowCredentialIds
+            )
+        }
+    }
+
+    func createPasskey(request: FfiCreatePasskeyRequest) throws -> FfiCreatePasskeyOutcome {
+        try withLock {
+            try requireUnlocked()
+            if !request.excludeCredentialIds.isEmpty {
+                let excluded = try findMatchingPasskeys(
+                    items: storedItems,
+                    rpId: request.rpId,
+                    allowCredentialIds: request.excludeCredentialIds
+                )
+                if !excluded.isEmpty {
+                    throw FfiError.Conflict(message: "passkey already exists for excluded credential")
+                }
+            }
+            var effectiveRequest = request
+            if effectiveRequest.creationDate == nil {
+                effectiveRequest.creationDate = Date.now.ISO8601Format()
+            }
+            let result = try createPasskeyCredential(request: effectiveRequest)
+            if let targetItemId = effectiveRequest.targetItemId {
+                guard let idx = storedItems.firstIndex(where: { $0.id == targetItemId && $0.deletedDate == nil }) else {
+                    throw FfiError.NotFound(message: "missing item \(targetItemId)")
+                }
+                guard storedItems[idx].cipherType == .login else {
+                    throw FfiError.InvalidInput(message: "passkeys require a login item")
+                }
+                var updated = storedItems[idx]
+                var login = updated.login ?? FfiVaultLogin(
+                    username: nil,
+                    password: nil,
+                    totp: nil,
+                    uris: [],
+                    passwordRevisionDate: nil,
+                    fido2Credentials: []
+                )
+                if (login.username?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   !effectiveRequest.userName.isEmpty {
+                    login.username = effectiveRequest.userName
+                }
+                login.fido2Credentials.append(result.credential)
+                updated.login = login
+                storedItems[idx] = updated
+                return FfiCreatePasskeyOutcome(item: updated, response: result)
+            }
+
+            nextItemNumber += 1
+            let resolvedName = [
+                effectiveRequest.itemName,
+                effectiveRequest.rpName,
+                effectiveRequest.rpId,
+            ]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? effectiveRequest.rpId
+            let created = FfiVaultItem(
+                id: "item-\(nextItemNumber)",
+                organizationId: nil,
+                folderId: nil,
+                cipherType: .login,
+                name: resolvedName,
+                notes: nil,
+                favorite: false,
+                reprompt: nil,
+                fields: [],
+                login: FfiVaultLogin(
+                    username: effectiveRequest.userName.isEmpty ? nil : effectiveRequest.userName,
+                    password: nil,
+                    totp: nil,
+                    uris: [FfiVaultLoginUri(uri: "https://\(effectiveRequest.rpId)", matchType: nil)],
+                    passwordRevisionDate: nil,
+                    fido2Credentials: [result.credential]
+                ),
+                secureNote: nil,
+                card: nil,
+                identity: nil,
+                passwordHistory: [],
+                collectionIds: [],
+                revisionDate: "2026-12-05T00:00:00Z",
+                creationDate: "2026-12-05T00:00:00Z",
+                deletedDate: nil
+            )
+            storedItems.append(created)
+            return FfiCreatePasskeyOutcome(item: created, response: result)
+        }
+    }
+
+    func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
+        try withLock {
+            try requireUnlocked()
+            let allowIds = request.credentialId.map { [$0] } ?? []
+            let candidates = try findMatchingPasskeys(
+                items: storedItems,
+                rpId: request.rpId,
+                allowCredentialIds: allowIds
+            ).filter { entry in
+                if let itemId = request.itemId {
+                    return entry.itemId == itemId
+                }
+                return true
+            }
+            guard let chosen = candidates.first else {
+                throw FfiError.NotFound(message: "matching passkey not found")
+            }
+            if request.credentialId == nil && candidates.count > 1 {
+                throw FfiError.InvalidInput(message: "credential_id is required when multiple passkeys match")
+            }
+            let result = try assertPasskeyCredential(credential: chosen.credential, request: request)
+            guard let itemIdx = storedItems.firstIndex(where: { $0.id == chosen.itemId }) else {
+                throw FfiError.NotFound(message: "missing item \(chosen.itemId)")
+            }
+            if result.counterUpdated {
+                storedItems[itemIdx].login?.fido2Credentials[Int(chosen.credentialIndex)] = result.credential
+            }
+            return FfiAssertPasskeyOutcome(item: storedItems[itemIdx], response: result)
+        }
+    }
+
     private func requireUnlocked() throws {
         switch currentStatus {
         case .signedOut: throw FfiError.SignedOut

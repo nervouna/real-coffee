@@ -4,6 +4,12 @@ import {
   type KdfConfig,
   type NewApiKeyNote,
   type NewVaultItem,
+  type PasskeyAssertParams,
+  type PasskeyAssertResult,
+  type PasskeyCreateParams,
+  type PasskeyCreateResult,
+  type PasskeyListParams,
+  type PasskeySummary,
   type PassphraseOptions,
   type PasswordOptions,
   type SignInResult,
@@ -1137,5 +1143,253 @@ export class StandaloneVault {
         throw mapWasmError(err);
       });
     return res.report;
+  }
+
+  async listPasskeysForRp(params: PasskeyListParams): Promise<PasskeySummary[]> {
+    const trimmedRpId = params.rpId.trim();
+    if (!trimmedRpId) {
+      throw new VaultError("invalidRequest", "rpId is required");
+    }
+    const ctx = await this.ensureUnlocked();
+    const res = await this.wasm
+      .listPasskeysForRp({
+        items: ctx.items.map(toWasmVaultItem),
+        rpId: trimmedRpId,
+        allowCredentials: params.allowCredentialIds,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+
+    return res.passkeys.map((entry) => ({
+      itemId: entry.itemId,
+      itemName: entry.itemName,
+      username: entry.username ?? null,
+      credentialId: entry.rawId,
+      vaultCredentialId: entry.credential.credentialId ?? null,
+      rpId: entry.credential.rpId ?? null,
+      rpName: entry.credential.rpName ?? null,
+      userName: entry.credential.userName ?? null,
+      userDisplayName: entry.credential.userDisplayName ?? null,
+      creationDate: entry.credential.creationDate ?? null,
+      discoverable: entry.credential.discoverable?.toLowerCase() !== "false",
+      credentialIndex: entry.credentialIndex,
+    }));
+  }
+
+  async createPasskey(params: PasskeyCreateParams): Promise<PasskeyCreateResult> {
+    const trimmedRpId = params.rpId.trim();
+    if (!trimmedRpId) {
+      throw new VaultError("invalidRequest", "rpId is required");
+    }
+    const ctx = await this.ensureUnlocked();
+
+    const targetItemId = params.targetItemId?.trim() || null;
+    let targetItem: VaultItem | undefined;
+    let existingWire: WireCipher | undefined;
+    if (targetItemId) {
+      targetItem = ctx.items.find(
+        (entry) => entry.id === targetItemId && entry.deletedDate === null,
+      );
+      existingWire = ctx.syncPayload?.ciphers?.find((cipher) => cipher.id === targetItemId);
+      if (!targetItem || !existingWire) {
+        throw new VaultError("notFound", "Target login item not found");
+      }
+      if (targetItem.cipherType !== "login") {
+        throw new VaultError("invalidRequest", "Passkeys can only be attached to login items");
+      }
+    }
+
+    const nowUnixSecs = Math.floor(this.nowMs() / 1000);
+    const created = await this.wasm
+      .createPasskey({
+        rpId: trimmedRpId,
+        rpName: params.rpName ?? undefined,
+        userHandle: params.userHandle,
+        userName: params.userName,
+        userDisplayName: params.userDisplayName ?? undefined,
+        challenge: params.challenge ?? undefined,
+        origin: params.origin ?? undefined,
+        crossOrigin: params.crossOrigin ?? false,
+        clientDataJson: params.clientDataJson ?? undefined,
+        clientDataHash: params.clientDataHash ?? undefined,
+        pubKeyCredParams: params.pubKeyCredParams,
+        discoverable: params.discoverable ?? true,
+        userVerified: params.userVerified ?? true,
+        nowIso8601: params.creationDate ?? undefined,
+        nowUnixSecs: params.creationDate ? undefined : nowUnixSecs,
+        items: ctx.items.map(toWasmVaultItem),
+        excludeCredentials: params.excludeCredentialIds,
+        itemName: params.itemName ?? undefined,
+        targetItem: targetItem ? toWasmVaultItem(targetItem) : undefined,
+        existingCipher: existingWire,
+        state: ctx.state,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+
+    if (!created.cipherRequest) {
+      throw new VaultError("internalError", "WASM createPasskey did not return cipher request");
+    }
+
+    if (!created.cipherRequest.encryptedFor && ctx.account.userId) {
+      created.cipherRequest.encryptedFor = ctx.account.userId;
+    }
+
+    const persistedWire = targetItem
+      ? await this.withAccessToken(ctx, (http, token) =>
+          http.updateCipher(token, targetItem.id, created.cipherRequest!),
+        )
+      : await this.withAccessToken(ctx, (http, token) =>
+          http.createCipher(token, created.cipherRequest!),
+        );
+
+    const decrypted = await this.wasm
+      .decryptSyncPayload({
+        state: ctx.state,
+        sync: { object: "sync", ciphers: [persistedWire] },
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+
+    const persistedItem = decrypted.items[0] ? fromWasmVaultItem(decrypted.items[0]) : null;
+    if (!persistedItem) {
+      throw new VaultError("internalError", "Failed to decrypt passkey cipher");
+    }
+
+    const nextCiphers = targetItem
+      ? (ctx.syncPayload?.ciphers ?? []).map((cipher) =>
+          cipher.id === targetItem.id ? persistedWire : cipher,
+        )
+      : [...(ctx.syncPayload?.ciphers ?? []), persistedWire];
+    const nextSync: WireSyncResponse = {
+      ...(ctx.syncPayload ?? { object: "sync" }),
+      ciphers: nextCiphers,
+    };
+    ctx.syncPayload = nextSync;
+    ctx.items = targetItem
+      ? ctx.items.map((item) => (item.id === targetItem.id ? persistedItem : item))
+      : [...ctx.items, persistedItem];
+    await this.saveStoredCache(nextSync);
+    await this.recordUsage(persistedItem.id);
+
+    return {
+      itemId: persistedItem.id,
+      itemName: persistedItem.name,
+      id: created.id,
+      rawId: created.rawId,
+      clientDataJson: created.clientDataJson,
+      authenticatorData: created.authenticatorData,
+      attestationObject: created.attestationObject,
+      publicKeySpki: created.publicKeySpki,
+      algorithm: created.algorithm,
+      transports: created.transports,
+    };
+  }
+
+  async assertPasskey(params: PasskeyAssertParams): Promise<PasskeyAssertResult> {
+    const trimmedRpId = params.rpId.trim();
+    if (!trimmedRpId) {
+      throw new VaultError("invalidRequest", "rpId is required");
+    }
+    const ctx = await this.ensureUnlocked();
+    const wasmItems = ctx.items.map(toWasmVaultItem);
+
+    let candidateItemId = params.itemId?.trim() || null;
+    if (!candidateItemId) {
+      const listed = await this.wasm
+        .listPasskeysForRp({
+          items: wasmItems,
+          rpId: trimmedRpId,
+          allowCredentials: params.credentialId ? [params.credentialId] : undefined,
+        })
+        .catch((err: unknown) => {
+          throw mapWasmError(err);
+        });
+      if (listed.passkeys.length === 1) {
+        candidateItemId = listed.passkeys[0]!.itemId;
+      }
+    }
+
+    const matchedItem = candidateItemId
+      ? ctx.items.find((entry) => entry.id === candidateItemId && entry.deletedDate === null)
+      : undefined;
+    const existingWire = matchedItem
+      ? ctx.syncPayload?.ciphers?.find((cipher) => cipher.id === matchedItem.id)
+      : undefined;
+
+    const asserted = await this.wasm
+      .assertPasskey({
+        items: wasmItems,
+        itemId: params.itemId ?? candidateItemId ?? undefined,
+        credentialId: params.credentialId ?? undefined,
+        rpId: trimmedRpId,
+        challenge: params.challenge ?? undefined,
+        origin: params.origin ?? undefined,
+        crossOrigin: params.crossOrigin ?? false,
+        clientDataJson: params.clientDataJson ?? undefined,
+        clientDataHash: params.clientDataHash ?? undefined,
+        userVerified: params.userVerified ?? true,
+        existingCipher: existingWire,
+        state: ctx.state,
+        nowUnixSecs: Math.floor(this.nowMs() / 1000),
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+
+    let resolvedItemId = matchedItem?.id ?? "";
+    let resolvedItemName = matchedItem?.name ?? "";
+
+    if (asserted.counterUpdated && asserted.cipherRequest && existingWire) {
+      if (!asserted.cipherRequest.encryptedFor && ctx.account.userId) {
+        asserted.cipherRequest.encryptedFor = ctx.account.userId;
+      }
+      const updatedWire = await this.withAccessToken(ctx, (http, token) =>
+        http.updateCipher(token, existingWire.id, asserted.cipherRequest!),
+      );
+      const decrypted = await this.wasm
+        .decryptSyncPayload({
+          state: ctx.state,
+          sync: { object: "sync", ciphers: [updatedWire] },
+        })
+        .catch((err: unknown) => {
+          throw mapWasmError(err);
+        });
+      const persistedItem = decrypted.items[0] ? fromWasmVaultItem(decrypted.items[0]) : null;
+      if (!persistedItem) {
+        throw new VaultError("internalError", "Failed to decrypt updated passkey cipher");
+      }
+      const nextCiphers = (ctx.syncPayload?.ciphers ?? []).map((cipher) =>
+        cipher.id === existingWire.id ? updatedWire : cipher,
+      );
+      const nextSync: WireSyncResponse = {
+        ...(ctx.syncPayload ?? { object: "sync" }),
+        ciphers: nextCiphers,
+      };
+      ctx.syncPayload = nextSync;
+      ctx.items = ctx.items.map((item) => (item.id === existingWire.id ? persistedItem : item));
+      await this.saveStoredCache(nextSync);
+      resolvedItemId = persistedItem.id;
+      resolvedItemName = persistedItem.name;
+    }
+
+    if (resolvedItemId) {
+      await this.recordUsage(resolvedItemId);
+    }
+
+    return {
+      itemId: resolvedItemId,
+      itemName: resolvedItemName,
+      id: asserted.id,
+      rawId: asserted.rawId,
+      clientDataJson: asserted.clientDataJson,
+      authenticatorData: asserted.authenticatorData,
+      signature: asserted.signature,
+      userHandle: asserted.userHandle ?? null,
+      counterUpdated: asserted.counterUpdated,
+    };
   }
 }

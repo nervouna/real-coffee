@@ -524,3 +524,162 @@ public struct NativeGeneratePassphraseParams: Codable, Sendable, Equatable {
     public let capitalize: Bool?
     public let includeNumber: Bool?
 }
+
+public struct NativePasskeyListParams: Codable, Sendable, Equatable {
+    public let rpId: String
+    public let allowCredentialIds: [String]?
+}
+
+public struct NativePasskeySummary: Codable, Sendable, Equatable {
+    public let itemId: String
+    public let itemName: String
+    public let username: String?
+    public let credentialId: String
+    public let vaultCredentialId: String?
+    public let rpId: String?
+    public let rpName: String?
+    public let userName: String?
+    public let userDisplayName: String?
+    public let creationDate: String?
+    public let discoverable: Bool
+    public let credentialIndex: UInt32
+
+    public init(
+        itemId: String,
+        itemName: String,
+        username: String?,
+        credentialId: String,
+        vaultCredentialId: String?,
+        rpId: String?,
+        rpName: String?,
+        userName: String?,
+        userDisplayName: String?,
+        creationDate: String?,
+        discoverable: Bool,
+        credentialIndex: UInt32
+    ) {
+        self.itemId = itemId
+        self.itemName = itemName
+        self.username = username
+        self.credentialId = credentialId
+        self.vaultCredentialId = vaultCredentialId
+        self.rpId = rpId
+        self.rpName = rpName
+        self.userName = userName
+        self.userDisplayName = userDisplayName
+        self.creationDate = creationDate
+        self.discoverable = discoverable
+        self.credentialIndex = credentialIndex
+    }
+}
+
+public struct NativePasskeyListResult: Codable, Sendable, Equatable {
+    public let passkeys: [NativePasskeySummary]
+
+    public init(passkeys: [NativePasskeySummary]) {
+        self.passkeys = passkeys
+    }
+}
+
+public struct NativePasskeyCreateParams: Codable, Sendable, Equatable {
+    public let rpId: String
+    public let rpName: String?
+    public let userHandle: String
+    public let userName: String?
+    public let userDisplayName: String?
+    public let challenge: String?
+    public let origin: String?
+    public let crossOrigin: Bool?
+    public let clientDataJson: String?
+    public let clientDataHash: String?
+    public let pubKeyCredParams: [Int64]?
+    public let discoverable: Bool?
+    public let userVerified: Bool?
+    public let creationDate: String?
+    public let targetItemId: String?
+    public let itemName: String?
+    public let excludeCredentialIds: [String]?
+}
+
+public struct NativePasskeyCreateResult: Codable, Sendable, Equatable {
+    public let itemId: String
+    public let itemName: String
+    public let id: String
+    public let rawId: String
+    public let clientDataJson: String
+    public let authenticatorData: String
+    public let attestationObject: String
+    public let publicKeySpki: String
+    public let algorithm: Int64
+    public let transports: [String]
+
+    public init(
+        itemId: String,
+        itemName: String,
+        id: String,
+        rawId: String,
+        clientDataJson: String,
+        authenticatorData: String,
+        attestationObject: String,
+        publicKeySpki: String,
+        algorithm: Int64,
+        transports: [String]
+    ) {
+        self.itemId = itemId
+        self.itemName = itemName
+        self.id = id
+        self.rawId = rawId
+        self.clientDataJson = clientDataJson
+        self.authenticatorData = authenticatorData
+        self.attestationObject = attestationObject
+        self.publicKeySpki = publicKeySpki
+        self.algorithm = algorithm
+        self.transports = transports
+    }
+}
+
+public struct NativePasskeyAssertParams: Codable, Sendable, Equatable {
+    public let itemId: String?
+    public let credentialId: String?
+    public let rpId: String
+    public let challenge: String?
+    public let origin: String?
+    public let crossOrigin: Bool?
+    public let clientDataJson: String?
+    public let clientDataHash: String?
+    public let userVerified: Bool?
+}
+
+public struct NativePasskeyAssertResult: Codable, Sendable, Equatable {
+    public let itemId: String
+    public let itemName: String
+    public let id: String
+    public let rawId: String
+    public let clientDataJson: String
+    public let authenticatorData: String
+    public let signature: String
+    public let userHandle: String?
+    public let counterUpdated: Bool
+
+    public init(
+        itemId: String,
+        itemName: String,
+        id: String,
+        rawId: String,
+        clientDataJson: String,
+        authenticatorData: String,
+        signature: String,
+        userHandle: String?,
+        counterUpdated: Bool
+    ) {
+        self.itemId = itemId
+        self.itemName = itemName
+        self.id = id
+        self.rawId = rawId
+        self.clientDataJson = clientDataJson
+        self.authenticatorData = authenticatorData
+        self.signature = signature
+        self.userHandle = userHandle
+        self.counterUpdated = counterUpdated
+    }
+}

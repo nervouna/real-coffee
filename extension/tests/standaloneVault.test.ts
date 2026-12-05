@@ -585,3 +585,199 @@ test("StandaloneVault supports loopback HTTP, remember-device 2FA token, Argon2i
   assert.equal(searchHits.length, 1);
   assert.equal(searchHits[0]?.id, "cf-api-1");
 });
+
+test("StandaloneVault creates, attaches, lists, and asserts passkeys with server sync and persistence", async () => {
+  const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
+  const localStorage = new MemoryStorageArea();
+  const sessionStorage = new MemoryStorageArea();
+
+  const email = "passkey@example.com";
+  const masterPassword = "Passkey-Master-Password!26";
+  const kdf = { type: "pbkdf2" as const, iterations: 1000 };
+  const proof = await wasm.deriveLoginProof({ email, masterPassword, kdf });
+  const rawUserKeyBytes = new Uint8Array(64).fill(9);
+  const userKeyB64 = Buffer.from(rawUserKeyBytes).toString("base64");
+  const protectedKey = (
+    await wasm.unlockWithKeys({
+      userKey: userKeyB64,
+      wrappingKey: proof.stretchedKey,
+    })
+  ).wrappedUserKey!;
+
+  const existingLoginReq = (
+    await wasm.encryptNewItem({
+      userKey: userKeyB64,
+      item: {
+        cipherType: 1,
+        name: "Existing Site",
+        login: {
+          username: "existing@example.org",
+          password: "EXISTING_PASSWORD_1",
+          uris: [{ uri: "https://example.org", matchType: 0 }],
+        },
+      },
+    })
+  ).cipherRequest;
+
+  const ciphers: Array<Record<string, unknown>> = [
+    {
+      object: "cipher",
+      id: "cipher-existing-1",
+      type: existingLoginReq.type,
+      name: existingLoginReq.name,
+      favorite: false,
+      login: existingLoginReq.login,
+      revisionDate: "2026-05-01T00:00:00Z",
+    },
+  ];
+  let nextCreatedId = 1;
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const method = init?.method ?? "GET";
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+
+    if (url === "https://vault.pk.test/identity/accounts/prelogin") {
+      return new Response(JSON.stringify({ kdf: 0, kdfIterations: 1000 }), { status: 200 });
+    }
+    if (url === "https://vault.pk.test/identity/connect/token") {
+      return new Response(
+        JSON.stringify({
+          access_token: "pk-tok-1",
+          token_type: "Bearer",
+          expires_in: 3600,
+          refresh_token: "pk-ref-1",
+          Key: protectedKey,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === "https://vault.pk.test/api/sync" && method === "GET") {
+      return new Response(
+        JSON.stringify({
+          object: "sync",
+          profile: {
+            object: "profile",
+            id: "user-pk",
+            email,
+            kdf: 0,
+            kdfIterations: 1000,
+            key: protectedKey,
+          },
+          folders: [],
+          collections: [],
+          ciphers,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === "https://vault.pk.test/api/ciphers" && method === "POST") {
+      const reqBody = JSON.parse(bodyText) as Record<string, unknown>;
+      const id = `cipher-pk-${nextCreatedId++}`;
+      const created = {
+        object: "cipher",
+        id,
+        type: reqBody.type,
+        name: reqBody.name,
+        notes: reqBody.notes ?? null,
+        favorite: reqBody.favorite ?? false,
+        login: reqBody.login ?? null,
+        revisionDate: "2026-05-02T00:00:00Z",
+        creationDate: "2026-05-02T00:00:00Z",
+      };
+      ciphers.push(created);
+      return new Response(JSON.stringify(created), { status: 200 });
+    }
+    if (url.startsWith("https://vault.pk.test/api/ciphers/") && method === "PUT") {
+      const id = url.split("/").pop()!;
+      const reqBody = JSON.parse(bodyText) as Record<string, unknown>;
+      const idx = ciphers.findIndex((c) => c.id === id);
+      const updated = {
+        ...ciphers[idx],
+        ...reqBody,
+        id,
+        revisionDate: "2026-05-03T00:00:00Z",
+      };
+      ciphers[idx] = updated;
+      return new Response(JSON.stringify(updated), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  let nowMs = 1770000000000;
+  const vault = new StandaloneVault({
+    wasm,
+    localStorage,
+    sessionStorage,
+    fetchImpl: mockFetch,
+    nowMs: () => nowMs,
+  });
+
+  await vault.signIn({
+    baseUrl: "https://vault.pk.test",
+    email,
+    masterPassword,
+  });
+  await vault.sync();
+
+  const created = await vault.createPasskey({
+    rpId: "example.com",
+    rpName: "Example App",
+    userHandle: Buffer.from("user-handle-1").toString("base64url"),
+    userName: "alice@example.com",
+    userDisplayName: "Alice",
+    challenge: Buffer.from("create-challenge-1").toString("base64url"),
+    origin: "https://example.com",
+    pubKeyCredParams: [-7],
+    itemName: "Example Passkey",
+  });
+  assert.equal(created.itemId, "cipher-pk-1");
+  assert.equal(created.itemName, "Example Passkey");
+  assert.equal(created.algorithm, -7);
+
+  const attached = await vault.createPasskey({
+    rpId: "example.org",
+    rpName: "Existing Site",
+    userHandle: Buffer.from("user-handle-2").toString("base64url"),
+    userName: "existing@example.org",
+    challenge: Buffer.from("create-challenge-2").toString("base64url"),
+    origin: "https://example.org",
+    pubKeyCredParams: [-8],
+    targetItemId: "cipher-existing-1",
+  });
+  assert.equal(attached.itemId, "cipher-existing-1");
+  assert.equal(attached.algorithm, -8);
+
+  const existingDetail = await vault.getItem("cipher-existing-1");
+  assert.equal(existingDetail.login?.password, "EXISTING_PASSWORD_1");
+  assert.equal(existingDetail.login?.fido2Credentials?.length, 1);
+
+  await assert.rejects(
+    () =>
+      vault.createPasskey({
+        rpId: "example.com",
+        userHandle: Buffer.from("user-handle-1").toString("base64url"),
+        userName: "alice@example.com",
+        challenge: Buffer.from("create-challenge-3").toString("base64url"),
+        origin: "https://example.com",
+        excludeCredentialIds: [created.rawId],
+      }),
+    (err: unknown) => err instanceof VaultError && err.code === "conflict",
+  );
+
+  const listed = await vault.listPasskeysForRp({ rpId: "app.example.com" });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]?.credentialId, created.rawId);
+  assert.equal("keyValue" in (listed[0] as unknown as Record<string, unknown>), false);
+
+  const asserted = await vault.assertPasskey({
+    itemId: created.itemId,
+    credentialId: created.rawId,
+    rpId: "example.com",
+    challenge: Buffer.from("assert-challenge-1").toString("base64url"),
+    origin: "https://app.example.com",
+  });
+  assert.equal(asserted.id, created.rawId);
+  assert.equal(asserted.userHandle, Buffer.from("user-handle-1").toString("base64url"));
+  assert.equal(asserted.counterUpdated, false);
+});

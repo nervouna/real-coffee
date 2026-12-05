@@ -3,6 +3,11 @@ import type {
   ExtensionSettings,
   NewApiKeyNote,
   NewVaultItem,
+  PasskeyAssertParams,
+  PasskeyAssertResult,
+  PasskeyCreateParams,
+  PasskeyCreateResult,
+  PasskeySummary,
   PassphraseOptions,
   PasswordOptions,
   SignInResult,
@@ -54,6 +59,9 @@ export type RuntimeRequest =
   | { type: "vault:extractApiKeyNote"; item: VaultItem }
   | { type: "vault:createApiKeyNote"; spec: NewApiKeyNote }
   | { type: "vault:listApiKeyNotes" }
+  | { type: "vault:listPasskeysForRp"; rpId: string; allowCredentialIds?: string[] }
+  | { type: "vault:createPasskey"; request: PasskeyCreateParams }
+  | { type: "vault:assertPasskey"; request: PasskeyAssertParams }
   | { type: "vault:touchActivity" }
   | {
       type: "clipboard:copy";
@@ -87,6 +95,9 @@ export type RuntimeResultMap = {
   "vault:extractApiKeyNote": { apiKeyNote: ApiKeyNote | null };
   "vault:createApiKeyNote": { item: VaultItem };
   "vault:listApiKeyNotes": { notes: ApiKeyNote[] };
+  "vault:listPasskeysForRp": { passkeys: PasskeySummary[] };
+  "vault:createPasskey": PasskeyCreateResult;
+  "vault:assertPasskey": PasskeyAssertResult;
   "vault:touchActivity": { ok: true };
   "clipboard:copy": { copied: true; clearScheduled: boolean };
   "clipboard:clear": { cleared: boolean };

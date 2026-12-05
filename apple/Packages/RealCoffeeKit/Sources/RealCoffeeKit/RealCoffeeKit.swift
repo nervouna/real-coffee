@@ -115,6 +115,45 @@ public enum RealCoffeeCore {
         RealCoffeeKit.analyzeVault(items: items)
     }
 
+    public static func findMatchingPasskeys(
+        _ items: [FfiVaultItem],
+        rpId: String,
+        allowCredentialIds: [Data] = []
+    ) throws -> [FfiVaultPasskeyEntry] {
+        try RealCoffeeKit.findMatchingPasskeys(
+            items: items,
+            rpId: rpId,
+            allowCredentialIds: allowCredentialIds
+        )
+    }
+
+    public static func createPasskeyCredential(
+        _ request: FfiCreatePasskeyRequest
+    ) throws -> FfiCreatePasskeyResult {
+        try RealCoffeeKit.createPasskeyCredential(request: request)
+    }
+
+    public static func assertPasskeyCredential(
+        _ credential: FfiVaultFido2Credential,
+        request: FfiAssertPasskeyRequest
+    ) throws -> FfiAssertPasskeyResult {
+        try RealCoffeeKit.assertPasskeyCredential(credential: credential, request: request)
+    }
+
+    public static func verifyPasskeySignature(
+        publicKeyCose: Data,
+        authenticatorData: Data,
+        clientDataJson: Data,
+        signature: Data
+    ) throws {
+        try RealCoffeeKit.verifyPasskeySignature(
+            publicKeyCose: publicKeyCose,
+            authenticatorData: authenticatorData,
+            clientDataJson: clientDataJson,
+            signature: signature
+        )
+    }
+
     public static func openEngine(
         dbPath: String,
         baseUrl: String,

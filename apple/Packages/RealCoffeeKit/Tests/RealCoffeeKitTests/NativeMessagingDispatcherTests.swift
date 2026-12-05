@@ -454,4 +454,193 @@ struct NativeMessagingDispatcherTests {
         #expect(!wrongPassword.ok)
         #expect(wrongPassword.error?.code == .authFailed)
     }
+
+    @Test
+    @MainActor
+    func passkeyListCreateAssertAndTouchIdUnlock() async throws {
+        let harness = makeHarness()
+        defer { try? FileManager.default.removeItem(at: harness.tempDir) }
+
+        let signedOutList = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "pk-out",
+                method: "passkey_list",
+                params: .object(["rpId": .string("example.com")])
+            )
+        )
+        #expect(!signedOutList.ok)
+        #expect(signedOutList.error?.code == .notSignedIn)
+
+        harness.engine.storedItems = [
+            loginItem(
+                id: "existing-login",
+                name: "Example Login",
+                username: "existing@example.com",
+                password: "existing-password",
+                uri: "https://example.com"
+            ),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await harness.store.lock()
+
+        let lockedCreate = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "pk-locked",
+                method: "passkey_create",
+                params: .object([
+                    "rpId": .string("example.com"),
+                    "userHandle": .string("dXNlci0x"),
+                    "userName": .string("alice@example.com"),
+                    "challenge": .string("Y2hhbGxlbmdl"),
+                    "origin": .string("https://example.com"),
+                ])
+            )
+        )
+        #expect(!lockedCreate.ok)
+        #expect(lockedCreate.error?.code == .locked)
+
+        harness.biometrics.nextResult = .success(())
+        let bioUnlock = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(id: "pk-bio", method: "unlockWithBiometrics")
+        )
+        #expect(bioUnlock.ok)
+
+        let createNewResp = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "pk-create-new",
+                method: "passkey_create",
+                params: .object([
+                    "rpId": .string("example.com"),
+                    "rpName": .string("Example Corp"),
+                    "userHandle": .string("dXNlci1oYW5kbGUtMQ"),
+                    "userName": .string("alice@example.com"),
+                    "userDisplayName": .string("Alice"),
+                    "challenge": .string("cmVnLWNoYWxsZW5nZS0x"),
+                    "origin": .string("https://login.example.com"),
+                    "pubKeyCredParams": .array([.int(-7)]),
+                    "discoverable": .bool(true),
+                    "userVerified": .bool(true),
+                    "itemName": .string("Example Passkey Item"),
+                ])
+            )
+        )
+        #expect(createNewResp.ok)
+        let created = try createNewResp.decodeResult(NativePasskeyCreateResult.self)
+        #expect(created.itemName == "Example Passkey Item")
+        #expect(created.id == created.rawId)
+        #expect(created.algorithm == -7)
+        #expect(created.transports == ["internal"])
+        #expect(!created.attestationObject.isEmpty)
+        #expect(!created.publicKeySpki.isEmpty)
+
+        let excludeConflictResp = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "pk-create-conflict",
+                method: "passkey_create",
+                params: .object([
+                    "rpId": .string("example.com"),
+                    "userHandle": .string("dXNlci1oYW5kbGUtMQ"),
+                    "userName": .string("alice@example.com"),
+                    "challenge": .string("cmVnLWNoYWxsZW5nZS0y"),
+                    "origin": .string("https://example.com"),
+                    "excludeCredentialIds": .array([.string(created.rawId)]),
+                ])
+            )
+        )
+        #expect(!excludeConflictResp.ok)
+        #expect(excludeConflictResp.error?.code == .conflict)
+
+        let attachResp = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "pk-attach",
+                method: "passkey_create",
+                params: .object([
+                    "rpId": .string("example.org"),
+                    "rpName": .string("Org App"),
+                    "userHandle": .string("dXNlci1oYW5kbGUtMg"),
+                    "userName": .string("existing@example.com"),
+                    "challenge": .string("cmVnLWNoYWxsZW5nZS0z"),
+                    "origin": .string("https://example.org"),
+                    "pubKeyCredParams": .array([.int(-8)]),
+                    "targetItemId": .string("existing-login"),
+                ])
+            )
+        )
+        #expect(attachResp.ok)
+        let attached = try attachResp.decodeResult(NativePasskeyCreateResult.self)
+        #expect(attached.itemId == "existing-login")
+        #expect(attached.algorithm == -8)
+        let existingAfterAttach = harness.store.items.first(where: { $0.id == "existing-login" })
+        #expect(existingAfterAttach?.login?.password == "existing-password")
+        #expect(existingAfterAttach?.login?.fido2Credentials.count == 1)
+
+        let listResp = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "pk-list",
+                method: "passkey_list",
+                params: .object(["rpId": .string("app.example.com")])
+            )
+        )
+        #expect(listResp.ok)
+        let listed = try listResp.decodeResult(NativePasskeyListResult.self)
+        #expect(listed.passkeys.count == 1)
+        #expect(listed.passkeys[0].credentialId == created.rawId)
+        #expect(listed.passkeys[0].userName == "alice@example.com")
+        let encodedListJson = String(data: try JSONEncoder().encode(listResp), encoding: .utf8) ?? ""
+        let storedKeyValue = harness.store.items
+            .first(where: { $0.id == created.itemId })?
+            .login?.fido2Credentials.first?.keyValue ?? ""
+        #expect(!storedKeyValue.isEmpty)
+        #expect(!encodedListJson.contains(storedKeyValue))
+
+        let filteredOutList = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "pk-list-filtered",
+                method: "passkey_list",
+                params: .object([
+                    "rpId": .string("example.com"),
+                    "allowCredentialIds": .array([.string("AAAAAAAAAAAAAAAAAAAAAA")]),
+                ])
+            )
+        )
+        #expect(filteredOutList.ok)
+        let emptyList = try filteredOutList.decodeResult(NativePasskeyListResult.self)
+        #expect(emptyList.passkeys.isEmpty)
+
+        if var createdItem = harness.engine.storedItems.first(where: { $0.id == created.itemId }) {
+            createdItem.login?.fido2Credentials[0].counter = "4"
+            _ = try harness.engine.updateItem(item: createdItem)
+            _ = try await harness.store.sync()
+        }
+
+        let assertResp = await harness.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "pk-assert",
+                method: "passkey_assert",
+                params: .object([
+                    "itemId": .string(created.itemId),
+                    "credentialId": .string(created.rawId),
+                    "rpId": .string("example.com"),
+                    "challenge": .string("YXNzZXJ0LWNoYWxsZW5nZS0x"),
+                    "origin": .string("https://app.example.com"),
+                    "userVerified": .bool(true),
+                ])
+            )
+        )
+        #expect(assertResp.ok)
+        let asserted = try assertResp.decodeResult(NativePasskeyAssertResult.self)
+        #expect(asserted.itemId == created.itemId)
+        #expect(asserted.id == created.rawId)
+        #expect(asserted.counterUpdated == true)
+        #expect(!asserted.signature.isEmpty)
+        #expect(asserted.userHandle == "dXNlci1oYW5kbGUtMQ")
+
+        let storedAfterAssert = harness.store.items.first(where: { $0.id == created.itemId })
+        #expect(storedAfterAssert?.login?.fido2Credentials.first?.counter == "5")
+        #expect((harness.store.frecency[created.itemId]?.useCount ?? 0) >= 1)
+    }
 }

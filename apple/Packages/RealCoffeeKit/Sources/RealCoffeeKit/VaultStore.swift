@@ -547,6 +547,29 @@ public final class VaultStore {
         try await mutateVault { try $0.createFolder(name: name) }
     }
 
+    public func listPasskeys(
+        rpId: String,
+        allowCredentialIds: [Data] = []
+    ) async throws -> [FfiVaultPasskeyEntry] {
+        let activeEngine = try requireUnlockedEngine()
+        return try await runDetached {
+            try activeEngine.listPasskeysForRp(
+                rpId: rpId,
+                allowCredentialIds: allowCredentialIds
+            )
+        }
+    }
+
+    @discardableResult
+    public func createPasskey(_ request: FfiCreatePasskeyRequest) async throws -> FfiCreatePasskeyOutcome {
+        try await mutateVault { try $0.createPasskey(request: request) }
+    }
+
+    @discardableResult
+    public func assertPasskey(_ request: FfiAssertPasskeyRequest) async throws -> FfiAssertPasskeyOutcome {
+        try await mutateVault { try $0.assertPasskey(request: request) }
+    }
+
     private func mutateVault<T: Sendable>(
         _ operation: @escaping @Sendable (any FfiVaultEngineProtocol) throws -> T
     ) async throws -> T {
