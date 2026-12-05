@@ -9,6 +9,7 @@ use rc_core::model::{
     VaultFieldValue, VaultFolder, VaultIdentity, VaultItem, VaultLogin, VaultLoginUri,
     VaultPasswordHistory, VaultProfile, VaultSecureNote,
 };
+use rc_core::passkey::PasskeyMatch;
 use rc_core::search::{FrecencyEntry, MatchedField, SearchHit};
 use rc_core::secret::SecretString;
 use rc_core::totp::TotpCode;
@@ -1551,6 +1552,32 @@ impl From<WasmPassphraseOptions> for PassphraseOptions {
             separator: value.separator,
             capitalize: value.capitalize,
             include_number: value.include_number,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WasmVaultPasskeyEntry {
+    pub item_id: String,
+    pub item_name: String,
+    pub username: Option<String>,
+    pub credential_index: usize,
+    pub credential: WasmVaultFido2Credential,
+    pub id: String,
+    pub raw_id: String,
+}
+
+impl From<&PasskeyMatch<'_>> for WasmVaultPasskeyEntry {
+    fn from(value: &PasskeyMatch<'_>) -> Self {
+        Self {
+            item_id: value.item.id.clone(),
+            item_name: value.item.name.clone(),
+            username: value.item.login.as_ref().and_then(|l| l.username.clone()),
+            credential_index: value.credential_index,
+            credential: WasmVaultFido2Credential::from(value.credential),
+            id: value.credential_id_b64.clone(),
+            raw_id: value.credential_id_b64.clone(),
         }
     }
 }

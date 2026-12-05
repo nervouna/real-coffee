@@ -10,6 +10,13 @@ use crate::error::CoreError;
 use crate::model::{
     CipherRequest, FolderRequest, NewVaultItem, Profile, VaultFolder, VaultItem, VaultProfile,
 };
+use crate::passkey::{
+    VaultAssertPasskeyOutcome, VaultAssertPasskeySpec, VaultCreatePasskeyOutcome,
+    VaultCreatePasskeySpec, VaultPasskeyEntry, apply_asserted_passkey_to_item,
+    assert_passkey as core_assert_passkey, attach_passkey_to_item, build_login_item_for_passkey,
+    create_passkey as core_create_passkey, find_matching_passkeys, rp_id::normalize_rp_id,
+    select_passkey_in_items,
+};
 use crate::secret::{SecretBytes, SecretString};
 use crate::storage::{AccountRecord, VaultStorage};
 use crate::vault::codec::{
@@ -777,6 +784,85 @@ impl VaultEngine {
         self.storage.upsert_folder(&created)?;
         let user_key = unlocked_key(&guard)?;
         decrypt_folder(&created, user_key)
+    }
+
+    pub fn list_passkeys_for_rp(
+        &self,
+        rp_id: &str,
+        allow_credential_ids: &[Vec<u8>],
+    ) -> Result<Vec<VaultPasskeyEntry>, CoreError> {
+        let items = self.list_items()?;
+        let matches = find_matching_passkeys(&items, rp_id, allow_credential_ids)?;
+        Ok(matches
+            .into_iter()
+            .map(|matched| VaultPasskeyEntry {
+                item_id: matched.item.id.clone(),
+                item_name: matched.item.name.clone(),
+                username: matched.item.login.as_ref().and_then(|l| l.username.clone()),
+                credential_index: matched.credential_index,
+                credential: matched.credential.clone(),
+                credential_id_raw: matched.credential_id_raw,
+                credential_id_b64: matched.credential_id_b64,
+            })
+            .collect())
+    }
+
+    pub async fn create_passkey(
+        &self,
+        spec: &VaultCreatePasskeySpec,
+    ) -> Result<VaultCreatePasskeyOutcome, CoreError> {
+        let items = self.list_items()?;
+        let norm_rp_id = normalize_rp_id(&spec.request.rp_id)?;
+        if !spec.exclude_credential_ids.is_empty()
+            && !find_matching_passkeys(&items, &norm_rp_id, &spec.exclude_credential_ids)?
+                .is_empty()
+        {
+            return Err(CoreError::Conflict(
+                "passkey already exists for excluded credential".to_owned(),
+            ));
+        }
+
+        let mut request = spec.request.clone();
+        if request.creation_date.is_none() {
+            request.creation_date = Some(now_utc_iso8601());
+        }
+        let response = core_create_passkey(&request)?;
+
+        let item = if let Some(target_item_id) = spec.target_item_id.as_deref() {
+            let existing = self.get_item(target_item_id)?;
+            let updated = attach_passkey_to_item(&existing, &response, &request.user_name)?;
+            self.update_item(&updated).await?
+        } else {
+            let new_item =
+                build_login_item_for_passkey(&request, &response, spec.item_name.as_deref())?;
+            self.create_item(&new_item).await?
+        };
+
+        Ok(VaultCreatePasskeyOutcome { item, response })
+    }
+
+    pub async fn assert_passkey(
+        &self,
+        spec: &VaultAssertPasskeySpec,
+    ) -> Result<VaultAssertPasskeyOutcome, CoreError> {
+        let items = self.list_items()?;
+        let (item, cred_idx, cred) = select_passkey_in_items(
+            &items,
+            &spec.request.rp_id,
+            spec.item_id.as_deref(),
+            spec.credential_id.as_deref(),
+        )?;
+        let response = core_assert_passkey(cred, &spec.request)?;
+        let saved_item = if response.counter_updated {
+            let next_item = apply_asserted_passkey_to_item(item, cred_idx, &response)?;
+            self.update_item(&next_item).await?
+        } else {
+            item.clone()
+        };
+        Ok(VaultAssertPasskeyOutcome {
+            item: saved_item,
+            response,
+        })
     }
 
     fn signed_in_tokens(&self) -> Result<(u64, SecretString, Option<SecretString>), CoreError> {

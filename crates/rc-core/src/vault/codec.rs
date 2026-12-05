@@ -567,19 +567,11 @@ fn encrypt_login(
         None
     };
 
-    let fido2_credentials = match existing.and_then(|l| l.fido2_credentials.as_ref()) {
-        Some(existing_creds) if existing_creds.len() == login.fido2_credentials.len() => {
-            Some(existing_creds.clone())
-        }
-        _ if !login.fido2_credentials.is_empty() => {
-            let mut out = Vec::with_capacity(login.fido2_credentials.len());
-            for cred in &login.fido2_credentials {
-                out.push(encrypt_fido2_credential(cred, key)?);
-            }
-            Some(out)
-        }
-        _ => None,
-    };
+    let fido2_credentials = encrypt_fido2_credentials(
+        &login.fido2_credentials,
+        existing.and_then(|l| l.fido2_credentials.as_deref()),
+        key,
+    )?;
 
     let existing_pw_rev = existing.and_then(|l| l.password_revision_date.as_ref());
     let password_revision_date = if password_changed
@@ -606,8 +598,61 @@ fn encrypt_login(
     })
 }
 
+fn encrypt_fido2_credentials(
+    creds: &[VaultFido2Credential],
+    existing: Option<&[Fido2Credential]>,
+    key: &SymmetricKey,
+) -> Result<Option<Vec<Fido2Credential>>, CoreError> {
+    if creds.is_empty() {
+        return Ok(existing.map(|_| Vec::new()));
+    }
+    let decoded_existing: Vec<(VaultFido2Credential, &Fido2Credential)> = match existing {
+        Some(list) => {
+            let mut decoded = Vec::with_capacity(list.len());
+            for prev in list {
+                decoded.push((decrypt_fido2_credential(prev, key)?, prev));
+            }
+            decoded
+        }
+        None => Vec::new(),
+    };
+    let mut out = Vec::with_capacity(creds.len());
+    for (idx, cred) in creds.iter().enumerate() {
+        let matched = cred
+            .credential_id
+            .as_ref()
+            .and_then(|id| {
+                decoded_existing
+                    .iter()
+                    .find(|(prev, _)| prev.credential_id.as_ref() == Some(id))
+            })
+            .or_else(|| {
+                decoded_existing
+                    .get(idx)
+                    .filter(|(prev, _)| prev.credential_id == cred.credential_id)
+            });
+        match matched {
+            Some((prev_decrypted, prev_wire)) if prev_decrypted == cred => {
+                out.push((*prev_wire).clone());
+            }
+            Some((_, prev_wire)) => {
+                out.push(encrypt_fido2_credential(
+                    cred,
+                    prev_wire.extra.clone(),
+                    key,
+                )?);
+            }
+            None => {
+                out.push(encrypt_fido2_credential(cred, BTreeMap::new(), key)?);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 fn encrypt_fido2_credential(
     cred: &VaultFido2Credential,
+    extra: BTreeMap<String, serde_json::Value>,
     key: &SymmetricKey,
 ) -> Result<Fido2Credential, CoreError> {
     Ok(Fido2Credential {
@@ -624,7 +669,7 @@ fn encrypt_fido2_credential(
         user_display_name: encrypt_optional_str(cred.user_display_name.as_ref(), key)?,
         discoverable: encrypt_optional_str(cred.discoverable.as_ref(), key)?,
         creation_date: cred.creation_date.clone(),
-        extra: BTreeMap::new(),
+        extra,
     })
 }
 
