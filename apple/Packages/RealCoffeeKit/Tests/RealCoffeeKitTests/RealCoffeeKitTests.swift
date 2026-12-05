@@ -66,12 +66,12 @@ struct RealCoffeeKitTests {
         let passphrase = try RealCoffeeCore.generatePassphrase(
             FfiPassphraseOptions(
                 wordCount: 5,
-                separator: "-",
+                separator: ".",
                 capitalize: true,
                 includeNumber: true
             )
         )
-        #expect(passphrase.split(separator: "-").count == 5)
+        #expect(passphrase.split(separator: ".").count == 5)
     }
 
     @Test

@@ -395,7 +395,7 @@ fn totp_and_generators_work() {
         "generatePassphrase",
         &json!({
             "wordCount": 4,
-            "separator": "-",
+            "separator": ".",
             "capitalize": true,
             "includeNumber": true
         }),
@@ -405,7 +405,7 @@ fn totp_and_generators_work() {
         phrase["result"]["passphrase"]
             .as_str()
             .unwrap()
-            .split('-')
+            .split('.')
             .count(),
         4
     );

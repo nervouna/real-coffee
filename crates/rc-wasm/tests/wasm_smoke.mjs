@@ -266,12 +266,12 @@ assert.equal(pwResp.result.password.length, 24);
 
 const phraseResp = invoke("generatePassphrase", {
   wordCount: 5,
-  separator: "-",
+  separator: ".",
   capitalize: true,
   includeNumber: true,
 });
 assert.equal(phraseResp.ok, true);
-assert.equal(phraseResp.result.passphrase.split("-").length, 5);
+assert.equal(phraseResp.result.passphrase.split(".").length, 5);
 
 const apiKeyBuildResp = invoke("buildApiKeyItem", {
   name: "Stripe",
