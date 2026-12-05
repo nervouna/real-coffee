@@ -1,0 +1,456 @@
+import json
+import os
+import pathlib
+import plistlib
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+
+def run_git(repo: pathlib.Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def write_derived_data_entry(
+    derived_data_dir: pathlib.Path,
+    name: str,
+    workspace_path: pathlib.Path | str | None,
+    payload_bytes: int = 256,
+) -> pathlib.Path:
+    entry = derived_data_dir / name
+    entry.mkdir(parents=True, exist_ok=True)
+    if workspace_path is not None:
+        with (entry / "info.plist").open("wb") as fh:
+            plistlib.dump({"WorkspacePath": str(workspace_path)}, fh)
+    (entry / "Build").mkdir(exist_ok=True)
+    (entry / "Build" / "artifact.bin").write_bytes(b"x" * payload_bytes)
+    return entry
+
+
+class CleanupWorktreesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_obj = tempfile.TemporaryDirectory()
+        self.tmp = pathlib.Path(self.tmp_obj.name).resolve()
+        self.remote = self.tmp / "origin.git"
+        self.repo = self.tmp / "real-coffee"
+        self.worktree_dir = self.tmp / "real-coffee-worktrees"
+        self.derived_data_dir = self.tmp / "DerivedData"
+        self.worktree_dir.mkdir()
+        self.derived_data_dir.mkdir()
+
+        subprocess.run(
+            ["git", "init", "--bare", "--initial-branch=main", str(self.remote)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["git", "init", "--initial-branch=main", str(self.repo)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        run_git(self.repo, "config", "user.email", "test@example.com")
+        run_git(self.repo, "config", "user.name", "Test User")
+        run_git(self.repo, "remote", "add", "origin", str(self.remote))
+        (self.repo / "README.md").write_text("root\n", encoding="utf-8")
+        run_git(self.repo, "add", "README.md")
+        run_git(self.repo, "commit", "-m", "initial commit")
+        run_git(self.repo, "push", "-u", "origin", "main")
+
+    def tearDown(self) -> None:
+        self.tmp_obj.cleanup()
+
+    def create_worktree(self, name: str, branch: str) -> pathlib.Path:
+        wt_path = self.worktree_dir / name
+        run_git(self.repo, "worktree", "add", "-b", branch, str(wt_path), "origin/main")
+        run_git(wt_path, "config", "user.email", "test@example.com")
+        run_git(wt_path, "config", "user.name", "Test User")
+        return wt_path
+
+    def invoke_cli(self, *extra_args: str) -> dict:
+        script = SCRIPTS_DIR / "cleanup-worktrees.sh"
+        res = subprocess.run(
+            [
+                str(script),
+                "--repo",
+                str(self.repo),
+                "--worktree-dir",
+                str(self.worktree_dir),
+                "--derived-data-dir",
+                str(self.derived_data_dir),
+                "--base-ref",
+                "origin/main",
+                "--offline",
+                *extra_args,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(res.stdout)
+
+    def test_dry_run_reports_without_deleting(self) -> None:
+        merged_wt = self.create_worktree("10-merged", "10-merged")
+        (merged_wt / "merged.txt").write_text("done\n", encoding="utf-8")
+        run_git(merged_wt, "add", "merged.txt")
+        run_git(merged_wt, "commit", "-m", "merged feature")
+        run_git(self.repo, "merge", "--ff-only", "10-merged")
+        run_git(self.repo, "push", "origin", "main")
+
+        orphan_app = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffee-orphan123",
+            self.worktree_dir / "99-gone" / "apple" / "RealCoffee.xcodeproj",
+        )
+        orphan_kit = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffeeKit-orphan456",
+            self.worktree_dir / "99-gone" / "apple" / "Packages" / "RealCoffeeKit",
+        )
+
+        summary = self.invoke_cli("--dry-run")
+
+        self.assertTrue(summary["dryRun"])
+        self.assertEqual(summary["removedWorktrees"], [str(merged_wt)])
+        self.assertEqual(summary["removedBranches"], ["10-merged"])
+        self.assertEqual(
+            sorted(summary["removedDerivedData"]),
+            sorted([str(orphan_app), str(orphan_kit)]),
+        )
+        self.assertGreater(summary["reclaimedBytes"], 0)
+        self.assertTrue(merged_wt.exists())
+        self.assertTrue(orphan_app.exists())
+        self.assertTrue(orphan_kit.exists())
+        branches = run_git(self.repo, "branch", "--list", "10-merged")
+        self.assertIn("10-merged", branches)
+
+    def test_real_run_removes_merged_and_preserves_unmerged_dirty_and_main(self) -> None:
+        merged_wt = self.create_worktree("11-merged", "11-merged")
+        (merged_wt / "m.txt").write_text("m\n", encoding="utf-8")
+        run_git(merged_wt, "add", "m.txt")
+        run_git(merged_wt, "commit", "-m", "merged")
+        run_git(self.repo, "merge", "--ff-only", "11-merged")
+        run_git(self.repo, "push", "origin", "main")
+
+        unmerged_wt = self.create_worktree("12-unmerged", "12-unmerged")
+        (unmerged_wt / "u.txt").write_text("u\n", encoding="utf-8")
+        run_git(unmerged_wt, "add", "u.txt")
+        run_git(unmerged_wt, "commit", "-m", "ahead commit")
+
+        dirty_wt = self.create_worktree("13-dirty", "13-dirty")
+        (dirty_wt / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+
+        summary = self.invoke_cli()
+
+        self.assertFalse(summary["dryRun"])
+        self.assertEqual(summary["removedWorktrees"], [str(merged_wt)])
+        self.assertEqual(summary["removedBranches"], ["11-merged"])
+        self.assertFalse(merged_wt.exists())
+        self.assertEqual(run_git(self.repo, "branch", "--list", "11-merged"), "")
+
+        self.assertTrue(unmerged_wt.exists())
+        self.assertTrue(dirty_wt.exists())
+        self.assertTrue(self.repo.exists())
+        self.assertIn("12-unmerged", run_git(self.repo, "branch", "--list", "12-unmerged"))
+        self.assertIn("13-dirty", run_git(self.repo, "branch", "--list", "13-dirty"))
+        self.assertIn("main", run_git(self.repo, "branch", "--list", "main"))
+
+        skipped_by_path = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        self.assertIn(str(unmerged_wt), skipped_by_path)
+        self.assertIn(str(dirty_wt), skipped_by_path)
+
+    def test_derived_data_cleanup_scope_and_preservations(self) -> None:
+        existing_wt = self.create_worktree("14-active", "14-active")
+        (existing_wt / "a.txt").write_text("a\n", encoding="utf-8")
+        run_git(existing_wt, "add", "a.txt")
+        run_git(existing_wt, "commit", "-m", "active")
+
+        orphan_app = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffee-dead1",
+            self.worktree_dir / "88-deleted" / "apple" / "RealCoffee.xcodeproj",
+            payload_bytes=512,
+        )
+        orphan_kit = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffeeKit-dead2",
+            self.worktree_dir / "88-deleted" / "apple" / "Packages" / "RealCoffeeKit",
+            payload_bytes=512,
+        )
+        main_dd = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffee-main1",
+            self.repo / "apple" / "RealCoffee.xcodeproj",
+        )
+        existing_wt_dd = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffee-wt1",
+            existing_wt / "apple" / "RealCoffee.xcodeproj",
+        )
+        other_app_dd = write_derived_data_entry(
+            self.derived_data_dir,
+            "OtherApp-dead3",
+            self.worktree_dir / "88-deleted" / "OtherApp.xcodeproj",
+        )
+        no_plist_dd = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffee-noplist",
+            None,
+        )
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(
+            sorted(summary["removedDerivedData"]),
+            sorted([str(orphan_app), str(orphan_kit)]),
+        )
+        self.assertGreaterEqual(summary["reclaimedBytes"], 1024)
+        self.assertFalse(orphan_app.exists())
+        self.assertFalse(orphan_kit.exists())
+        self.assertTrue(main_dd.exists())
+        self.assertTrue(existing_wt_dd.exists())
+        self.assertTrue(other_app_dd.exists())
+        self.assertTrue(no_plist_dd.exists())
+
+    def test_active_process_skips_merged_worktree(self) -> None:
+        merged_wt = self.create_worktree("15-busy", "15-busy")
+        (merged_wt / "b.txt").write_text("b\n", encoding="utf-8")
+        run_git(merged_wt, "add", "b.txt")
+        run_git(merged_wt, "commit", "-m", "busy")
+        run_git(self.repo, "merge", "--ff-only", "15-busy")
+        run_git(self.repo, "push", "origin", "main")
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=str(merged_wt),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            summary = self.invoke_cli()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+        self.assertTrue(merged_wt.exists())
+        self.assertEqual(summary["removedWorktrees"], [])
+        skipped_by_path = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        self.assertIn(str(merged_wt), skipped_by_path)
+
+    def test_process_listing_failure_fails_safe(self) -> None:
+        import cleanup_worktrees
+
+        merged_wt = self.create_worktree("16-failsafe", "16-failsafe")
+        (merged_wt / "f.txt").write_text("f\n", encoding="utf-8")
+        run_git(merged_wt, "add", "f.txt")
+        run_git(merged_wt, "commit", "-m", "failsafe")
+        run_git(self.repo, "merge", "--ff-only", "16-failsafe")
+        run_git(self.repo, "push", "origin", "main")
+
+        with mock.patch.object(cleanup_worktrees, "list_active_cwds", return_value=(False, [])):
+            summary = cleanup_worktrees.cleanup(
+                repo=self.repo,
+                worktree_dir=self.worktree_dir,
+                derived_data_dir=self.derived_data_dir,
+                base_ref="origin/main",
+                dry_run=False,
+                offline=True,
+            )
+
+        self.assertTrue(merged_wt.exists())
+        self.assertEqual(summary["removedWorktrees"], [])
+        skipped_by_path = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        self.assertIn(str(merged_wt), skipped_by_path)
+
+    def test_untracked_stale_dirs_and_unpushed_repo_protection(self) -> None:
+        stale_remnant = self.worktree_dir / "17-partial-remnant"
+        stale_remnant.mkdir()
+        (stale_remnant / "leftover.txt").write_text("partial\n", encoding="utf-8")
+
+        unpushed_repo = self.worktree_dir / "18-manual-repo"
+        unpushed_repo.mkdir()
+        run_git(unpushed_repo, "init", "-b", "main")
+        run_git(unpushed_repo, "config", "user.email", "test@example.com")
+        run_git(unpushed_repo, "config", "user.name", "Test User")
+        (unpushed_repo / "work.txt").write_text("keep\n", encoding="utf-8")
+        run_git(unpushed_repo, "add", "work.txt")
+        run_git(unpushed_repo, "commit", "-m", "local work")
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedWorktrees"], [str(stale_remnant)])
+        self.assertFalse(stale_remnant.exists())
+        self.assertTrue(unpushed_repo.exists())
+        skipped_by_path = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        self.assertIn(str(unpushed_repo), skipped_by_path)
+
+    def test_squash_merged_pr_detected_online(self) -> None:
+        import cleanup_worktrees
+
+        squash_wt = self.create_worktree("19-squash", "19-squash")
+        (squash_wt / "s.txt").write_text("s\n", encoding="utf-8")
+        run_git(squash_wt, "add", "s.txt")
+        run_git(squash_wt, "commit", "-m", "squash candidate")
+        squash_head = run_git(squash_wt, "rev-parse", "HEAD")
+
+        ahead_wt = self.create_worktree("20-reused", "20-reused")
+        (ahead_wt / "r1.txt").write_text("r1\n", encoding="utf-8")
+        run_git(ahead_wt, "add", "r1.txt")
+        run_git(ahead_wt, "commit", "-m", "first")
+        old_head = run_git(ahead_wt, "rev-parse", "HEAD")
+        (ahead_wt / "r2.txt").write_text("r2\n", encoding="utf-8")
+        run_git(ahead_wt, "add", "r2.txt")
+        run_git(ahead_wt, "commit", "-m", "new unmerged commit")
+
+        def fake_gh(repo: pathlib.Path, branch: str) -> list[str]:
+            if branch == "19-squash":
+                return [squash_head]
+            if branch == "20-reused":
+                return [old_head]
+            return []
+
+        with mock.patch.object(cleanup_worktrees, "query_merged_pr_heads", side_effect=fake_gh):
+            summary = cleanup_worktrees.cleanup(
+                repo=self.repo,
+                worktree_dir=self.worktree_dir,
+                derived_data_dir=self.derived_data_dir,
+                base_ref="origin/main",
+                dry_run=False,
+                offline=False,
+            )
+
+        self.assertEqual(summary["removedWorktrees"], [str(squash_wt)])
+        self.assertEqual(summary["removedBranches"], ["19-squash"])
+        self.assertFalse(squash_wt.exists())
+        self.assertTrue(ahead_wt.exists())
+
+    def test_build_scripts_honor_cargo_target_dir(self) -> None:
+        wasm_script = (REPO_ROOT / "scripts" / "build-extension-wasm.sh").read_text(encoding="utf-8")
+        apple_script = (REPO_ROOT / "scripts" / "build-apple-rust.sh").read_text(encoding="utf-8")
+
+        self.assertIn("${CARGO_TARGET_DIR:-target}", wasm_script)
+        self.assertIn("${CARGO_TARGET_DIR:-target}", apple_script)
+        self.assertNotRegex(wasm_script, r'(?:^|[\s"=])target/')
+        self.assertNotRegex(apple_script, r'(?:^|[\s"=])target/')
+
+        sandbox = self.tmp / "build-sandbox"
+        (sandbox / "scripts").mkdir(parents=True)
+        (sandbox / "bin").mkdir()
+        shutil.copy2(REPO_ROOT / "scripts" / "build-extension-wasm.sh", sandbox / "scripts" / "build-extension-wasm.sh")
+        shutil.copy2(REPO_ROOT / "scripts" / "build-apple-rust.sh", sandbox / "scripts" / "build-apple-rust.sh")
+
+        cargo_stub = sandbox / "bin" / "cargo"
+        cargo_stub.write_text(
+            "\n".join(
+                [
+                    "#!/usr/bin/env bash",
+                    "set -euo pipefail",
+                    'target_dir="${CARGO_TARGET_DIR:-target}"',
+                    'if [[ "${1:-}" == "build" ]]; then',
+                    '    rust_target=""',
+                    '    profile="debug"',
+                    '    artifact="librc_ffi.a"',
+                    '    while [[ $# -gt 0 ]]; do',
+                    '        case "$1" in',
+                    '            --target) rust_target="$2"; shift 2 ;;',
+                    '            --release) profile="release"; shift ;;',
+                    '            rc-wasm) artifact="rc_wasm.wasm"; shift ;;',
+                    '            *) shift ;;',
+                    "        esac",
+                    "    done",
+                    '    out="${target_dir}/${rust_target}/${profile}"',
+                    '    mkdir -p "${out}"',
+                    '    printf "stub-%s" "${artifact}" > "${out}/${artifact}"',
+                    'elif [[ "${1:-}" == "run" ]]; then',
+                    '    out_dir=""',
+                    '    while [[ $# -gt 0 ]]; do',
+                    '        case "$1" in',
+                    '            --out-dir) out_dir="$2"; shift 2 ;;',
+                    '            *) shift ;;',
+                    "        esac",
+                    "    done",
+                    '    mkdir -p "${out_dir}"',
+                    '    touch "${out_dir}/rc_ffi.swift" "${out_dir}/RealCoffeeFFI.h" "${out_dir}/RealCoffeeFFI.modulemap"',
+                    "fi",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        cargo_stub.chmod(cargo_stub.stat().st_mode | stat.S_IXUSR)
+
+        uname_stub = sandbox / "bin" / "uname"
+        uname_stub.write_text("#!/usr/bin/env bash\necho Darwin\n", encoding="utf-8")
+        uname_stub.chmod(uname_stub.stat().st_mode | stat.S_IXUSR)
+
+        lipo_stub = sandbox / "bin" / "lipo"
+        lipo_stub.write_text(
+            '#!/usr/bin/env bash\nset -euo pipefail\nout=""\nin_file=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "-output" ]]; then out="$2"; shift 2; elif [[ "$1" == "-create" ]]; then shift; else if [[ -z "${in_file}" ]]; then in_file="$1"; fi; shift; fi; done\ncp "${in_file}" "${out}"\n',
+            encoding="utf-8",
+        )
+        lipo_stub.chmod(lipo_stub.stat().st_mode | stat.S_IXUSR)
+
+        xcodebuild_stub = sandbox / "bin" / "xcodebuild"
+        xcodebuild_stub.write_text(
+            '#!/usr/bin/env bash\nset -euo pipefail\nout=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "-output" ]]; then out="$2"; shift 2; else shift; fi; done\nmkdir -p "${out}"\n',
+            encoding="utf-8",
+        )
+        xcodebuild_stub.chmod(xcodebuild_stub.stat().st_mode | stat.S_IXUSR)
+
+        custom_target = self.tmp / "custom-cargo-target"
+        env = os.environ.copy()
+        env["PATH"] = f"{sandbox / 'bin'}:{env['PATH']}"
+        env["CARGO_TARGET_DIR"] = str(custom_target)
+
+        subprocess.run(
+            [str(sandbox / "scripts" / "build-extension-wasm.sh")],
+            cwd=str(sandbox),
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            (sandbox / "extension" / "wasm" / "rc_wasm.wasm").read_text(encoding="utf-8"),
+            "stub-rc_wasm.wasm",
+        )
+        self.assertFalse((sandbox / "target").exists())
+
+        subprocess.run(
+            [str(sandbox / "scripts" / "build-apple-rust.sh"), "--all"],
+            cwd=str(sandbox),
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            (sandbox / "apple" / ".rust-artifacts" / "macos" / "librc_ffi.a").read_text(encoding="utf-8"),
+            "stub-librc_ffi.a",
+        )
+        self.assertEqual(
+            (sandbox / "apple" / ".rust-artifacts" / "ios-device" / "librc_ffi.a").read_text(encoding="utf-8"),
+            "stub-librc_ffi.a",
+        )
+        self.assertTrue((sandbox / "apple" / ".rust-artifacts" / "RealCoffeeFFI.xcframework").is_dir())
+        self.assertFalse((sandbox / "target").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

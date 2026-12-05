@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import pathlib
+import plistlib
+import shutil
+import subprocess
+import sys
+
+
+PROTECTED_BRANCHES = {"main", "master"}
+
+
+def is_under(path: pathlib.Path, parent: pathlib.Path) -> bool:
+    return path != parent and path.is_relative_to(parent)
+
+
+def dir_size(path: pathlib.Path) -> int:
+    total = 0
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            total += entry.stat(follow_symlinks=False).st_size
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(pathlib.Path(entry.path))
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def run_git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def parse_worktree_list(repo: pathlib.Path) -> list[dict[str, object]]:
+    res = run_git(repo, "worktree", "list", "--porcelain")
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or "git worktree list failed")
+
+    entries: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current is not None:
+                entries.append(current)
+                current = None
+            continue
+        if line.startswith("worktree "):
+            if current is not None:
+                entries.append(current)
+            wt_raw = raw_line[len("worktree ") :]
+            current = {
+                "path": pathlib.Path(os.path.realpath(wt_raw)),
+                "head": None,
+                "branch": None,
+                "locked": False,
+                "prunable": False,
+                "bare": False,
+            }
+        elif current is not None:
+            if line.startswith("HEAD "):
+                current["head"] = line[len("HEAD ") :]
+            elif line.startswith("branch "):
+                ref = line[len("branch ") :]
+                if ref.startswith("refs/heads/"):
+                    current["branch"] = ref[len("refs/heads/") :]
+                else:
+                    current["branch"] = ref
+            elif line == "locked" or line.startswith("locked "):
+                current["locked"] = True
+            elif line == "prunable" or line.startswith("prunable "):
+                current["prunable"] = True
+            elif line == "bare":
+                current["bare"] = True
+
+    if current is not None:
+        entries.append(current)
+
+    return entries
+
+
+def list_active_cwds() -> tuple[bool, list[pathlib.Path]]:
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["lsof", "-a", "-d", "cwd", "-F", "n"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return (False, [])
+
+        if res.returncode not in (0, 1):
+            return (False, [])
+
+        cwds: list[pathlib.Path] = []
+        for line in res.stdout.splitlines():
+            if line.startswith("n") and len(line) > 1:
+                try:
+                    cwds.append(pathlib.Path(os.path.realpath(line[1:])))
+                except OSError:
+                    continue
+
+        if res.returncode == 1 and not cwds and res.stderr.strip():
+            return (False, [])
+
+        return (True, cwds)
+
+    if sys.platform.startswith("linux"):
+        try:
+            proc_entries = os.listdir("/proc")
+        except OSError:
+            return (False, [])
+
+        cwds = []
+        for name in proc_entries:
+            if not name.isdigit():
+                continue
+            try:
+                target = os.readlink(f"/proc/{name}/cwd")
+                cwds.append(pathlib.Path(os.path.realpath(target)))
+            except OSError:
+                continue
+        return (True, cwds)
+
+    return (False, [])
+
+
+def has_active_cwd(target_dir: pathlib.Path, active_cwds: list[pathlib.Path]) -> bool:
+    for cwd in active_cwds:
+        if cwd == target_dir or is_under(cwd, target_dir):
+            return True
+    return False
+
+
+def is_ancestor(repo: pathlib.Path, commit: str, ancestor_of: str) -> bool:
+    verify = run_git(repo, "rev-parse", "--verify", "--quiet", ancestor_of)
+    if verify.returncode != 0:
+        return False
+    res = run_git(repo, "merge-base", "--is-ancestor", commit, ancestor_of)
+    return res.returncode == 0
+
+
+def query_merged_pr_heads(repo: pathlib.Path, branch: str) -> list[str]:
+    try:
+        res = subprocess.run(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--state",
+                "merged",
+                "--head",
+                branch,
+                "--json",
+                "headRefOid",
+            ],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    if res.returncode != 0:
+        return []
+
+    try:
+        payload = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return []
+
+    if not isinstance(payload, list):
+        return []
+
+    heads: list[str] = []
+    for item in payload:
+        if isinstance(item, dict):
+            oid = item.get("headRefOid")
+            if isinstance(oid, str) and oid:
+                heads.append(oid)
+    return heads
+
+
+def is_worktree_merged(
+    repo: pathlib.Path,
+    wt_head: str,
+    branch: str | None,
+    base_ref: str,
+    offline: bool,
+) -> bool:
+    if is_ancestor(repo, wt_head, base_ref):
+        return True
+
+    if offline or not branch:
+        return False
+
+    for pr_head in query_merged_pr_heads(repo, branch):
+        if wt_head == pr_head or is_ancestor(repo, wt_head, pr_head):
+            return True
+
+    return False
+
+
+def find_derived_data_plist(entry: pathlib.Path) -> pathlib.Path | None:
+    lower = entry / "info.plist"
+    if lower.is_file():
+        return lower
+    upper = entry / "Info.plist"
+    if upper.is_file():
+        return upper
+    return None
+
+
+def cleanup(
+    repo: pathlib.Path,
+    worktree_dir: pathlib.Path,
+    derived_data_dir: pathlib.Path,
+    base_ref: str,
+    dry_run: bool,
+    offline: bool,
+) -> dict[str, object]:
+    repo_real = pathlib.Path(os.path.realpath(repo))
+    worktree_dir_real = pathlib.Path(os.path.realpath(worktree_dir))
+    derived_data_real = pathlib.Path(os.path.realpath(derived_data_dir))
+
+    worktrees = parse_worktree_list(repo_real)
+    if not worktrees:
+        raise RuntimeError("no git worktrees found")
+
+    main_checkout = pathlib.Path(str(worktrees[0]["path"]))
+    registered_paths = {pathlib.Path(str(entry["path"])) for entry in worktrees}
+
+    cwd_ok, active_cwds = list_active_cwds()
+
+    removed_worktrees: list[str] = []
+    removed_branches: list[str] = []
+    removed_derived_data: list[str] = []
+    skipped_worktrees: list[dict[str, str]] = []
+    reclaimed_bytes = 0
+
+    for entry in worktrees[1:]:
+        wt_path = pathlib.Path(str(entry["path"]))
+        branch = entry["branch"] if isinstance(entry["branch"], str) else None
+        wt_head = entry["head"] if isinstance(entry["head"], str) else None
+
+        if wt_path == main_checkout:
+            continue
+
+        if bool(entry["prunable"]) or not wt_path.exists():
+            continue
+
+        if not is_under(wt_path, worktree_dir_real):
+            skipped_worktrees.append({"path": str(wt_path), "reason": "outside worktree-dir"})
+            continue
+
+        if branch in PROTECTED_BRANCHES:
+            skipped_worktrees.append({"path": str(wt_path), "reason": "protected branch"})
+            continue
+
+        if bool(entry["locked"]):
+            skipped_worktrees.append({"path": str(wt_path), "reason": "locked worktree"})
+            continue
+
+        if not cwd_ok:
+            skipped_worktrees.append({"path": str(wt_path), "reason": "process check failed"})
+            continue
+
+        if has_active_cwd(wt_path, active_cwds):
+            skipped_worktrees.append({"path": str(wt_path), "reason": "active process"})
+            continue
+
+        status_res = run_git(wt_path, "status", "--porcelain")
+        if status_res.returncode != 0 or status_res.stdout.strip():
+            skipped_worktrees.append({"path": str(wt_path), "reason": "uncommitted changes"})
+            continue
+
+        if not wt_head:
+            skipped_worktrees.append({"path": str(wt_path), "reason": "missing HEAD"})
+            continue
+
+        if not is_worktree_merged(repo_real, wt_head, branch, base_ref, offline):
+            skipped_worktrees.append({"path": str(wt_path), "reason": "unmerged commits"})
+            continue
+
+        wt_size = dir_size(wt_path)
+        if dry_run:
+            removed_worktrees.append(str(wt_path))
+            reclaimed_bytes += wt_size
+            if branch and branch not in PROTECTED_BRANCHES:
+                removed_branches.append(branch)
+        else:
+            rm_res = run_git(repo_real, "worktree", "remove", "--", str(wt_path))
+            if rm_res.returncode != 0:
+                skipped_worktrees.append(
+                    {"path": str(wt_path), "reason": "git worktree remove failed"}
+                )
+                continue
+            removed_worktrees.append(str(wt_path))
+            reclaimed_bytes += wt_size
+            if branch and branch not in PROTECTED_BRANCHES:
+                br_res = run_git(repo_real, "branch", "-D", "--", branch)
+                if br_res.returncode == 0:
+                    removed_branches.append(branch)
+
+    if not dry_run:
+        run_git(repo_real, "worktree", "prune")
+
+    if worktree_dir_real.is_dir():
+        for child in sorted(worktree_dir_real.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            child_real = pathlib.Path(os.path.realpath(child))
+            if child_real in registered_paths or child_real == main_checkout:
+                continue
+            if not cwd_ok:
+                skipped_worktrees.append({"path": str(child_real), "reason": "process check failed"})
+                continue
+            if has_active_cwd(child_real, active_cwds):
+                skipped_worktrees.append({"path": str(child_real), "reason": "active process"})
+                continue
+
+            git_check = run_git(child_real, "rev-parse", "--is-inside-work-tree")
+            if git_check.returncode == 0:
+                st_res = run_git(child_real, "status", "--porcelain")
+                if st_res.returncode != 0 or st_res.stdout.strip():
+                    skipped_worktrees.append(
+                        {"path": str(child_real), "reason": "uncommitted changes"}
+                    )
+                    continue
+                unpushed = run_git(child_real, "log", "--all", "--not", "--remotes", "--oneline", "-n", "1")
+                if unpushed.returncode != 0 or unpushed.stdout.strip():
+                    skipped_worktrees.append(
+                        {"path": str(child_real), "reason": "unpushed commits"}
+                    )
+                    continue
+            elif (child_real / ".git").is_dir():
+                skipped_worktrees.append(
+                    {"path": str(child_real), "reason": "unverified git repository"}
+                )
+                continue
+
+            remnant_size = dir_size(child_real)
+            if not dry_run:
+                shutil.rmtree(child_real)
+            removed_worktrees.append(str(child_real))
+            reclaimed_bytes += remnant_size
+
+    if derived_data_real.is_dir():
+        removed_wt_paths = {pathlib.Path(p) for p in removed_worktrees}
+        for entry in sorted(derived_data_real.iterdir()):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if not (entry.name.startswith("RealCoffee-") or entry.name.startswith("RealCoffeeKit-")):
+                continue
+            plist_path = find_derived_data_plist(entry)
+            if plist_path is None:
+                continue
+            try:
+                with plist_path.open("rb") as fh:
+                    plist_data = plistlib.load(fh)
+            except Exception:
+                continue
+            if not isinstance(plist_data, dict):
+                continue
+            raw_ws = plist_data.get("WorkspacePath")
+            if not isinstance(raw_ws, str) or not raw_ws:
+                continue
+
+            ws_real = pathlib.Path(os.path.realpath(raw_ws))
+            if not is_under(ws_real, worktree_dir_real):
+                continue
+            if ws_real == main_checkout or is_under(ws_real, main_checkout):
+                continue
+
+            wt_entry_root = worktree_dir_real / ws_real.relative_to(worktree_dir_real).parts[0]
+            if dry_run:
+                ws_gone = (not ws_real.exists() and not wt_entry_root.exists()) or any(
+                    wt_entry_root == wt or ws_real == wt or is_under(ws_real, wt)
+                    for wt in removed_wt_paths
+                )
+            else:
+                ws_gone = not ws_real.exists() and not wt_entry_root.exists()
+
+            if not ws_gone:
+                continue
+
+            dd_size = dir_size(entry)
+            if not dry_run:
+                shutil.rmtree(entry)
+            removed_derived_data.append(str(entry))
+            reclaimed_bytes += dd_size
+
+    return {
+        "dryRun": dry_run,
+        "removedWorktrees": removed_worktrees,
+        "removedBranches": removed_branches,
+        "removedDerivedData": removed_derived_data,
+        "skippedWorktrees": skipped_worktrees,
+        "reclaimedBytes": reclaimed_bytes,
+    }
+
+
+def resolve_default_repo() -> pathlib.Path:
+    script_repo = pathlib.Path(__file__).resolve().parent.parent
+    try:
+        worktrees = parse_worktree_list(script_repo)
+        if worktrees:
+            return pathlib.Path(str(worktrees[0]["path"]))
+    except RuntimeError:
+        pass
+    return script_repo
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Clean up merged git worktrees and orphaned Xcode DerivedData."
+    )
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--repo")
+    parser.add_argument("--worktree-dir")
+    parser.add_argument(
+        "--derived-data-dir",
+        default="~/Library/Developer/Xcode/DerivedData",
+    )
+    parser.add_argument("--base-ref", default="origin/main")
+    parser.add_argument("--offline", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    repo = (
+        pathlib.Path(os.path.realpath(os.path.expanduser(args.repo)))
+        if args.repo
+        else resolve_default_repo()
+    )
+    worktree_dir = (
+        pathlib.Path(os.path.realpath(os.path.expanduser(args.worktree_dir)))
+        if args.worktree_dir
+        else repo.parent / f"{repo.name}-worktrees"
+    )
+    derived_data_dir = pathlib.Path(os.path.expanduser(args.derived_data_dir))
+
+    summary = cleanup(
+        repo=repo,
+        worktree_dir=worktree_dir,
+        derived_data_dir=derived_data_dir,
+        base_ref=args.base_ref,
+        dry_run=args.dry_run,
+        offline=args.offline,
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

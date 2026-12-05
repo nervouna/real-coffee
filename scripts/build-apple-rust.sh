@@ -55,6 +55,7 @@ cargo_build_target() {
 
 macos_deployment_target="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 ios_deployment_target="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+cargo_target_dir="${CARGO_TARGET_DIR:-target}"
 
 ffi_gen_dir="apple/Packages/RealCoffeeKit/Sources/RealCoffeeFFI/generated"
 swift_gen_dir="apple/Packages/RealCoffeeKit/Sources/RealCoffeeKit/generated"
@@ -69,7 +70,7 @@ xcframework_args=()
 if [[ "${target_macos}" == true ]]; then
     macos_target="aarch64-apple-darwin"
     cargo_build_target "${macos_target}" "MACOSX_DEPLOYMENT_TARGET" "${macos_deployment_target}"
-    macos_lib_src="target/${macos_target}/${profile}/librc_ffi.a"
+    macos_lib_src="${cargo_target_dir}/${macos_target}/${profile}/librc_ffi.a"
     macos_artifact_dir="apple/.rust-artifacts/macos"
     mkdir -p "${macos_artifact_dir}"
     cp "${macos_lib_src}" "${macos_artifact_dir}/librc_ffi.a"
@@ -86,9 +87,9 @@ if [[ "${target_ios}" == true ]]; then
     cargo_build_target "${ios_sim_arm_target}" "IPHONEOS_DEPLOYMENT_TARGET" "${ios_deployment_target}"
     cargo_build_target "${ios_sim_x64_target}" "IPHONEOS_DEPLOYMENT_TARGET" "${ios_deployment_target}"
 
-    ios_device_src="target/${ios_device_target}/${profile}/librc_ffi.a"
-    ios_sim_arm_src="target/${ios_sim_arm_target}/${profile}/librc_ffi.a"
-    ios_sim_x64_src="target/${ios_sim_x64_target}/${profile}/librc_ffi.a"
+    ios_device_src="${cargo_target_dir}/${ios_device_target}/${profile}/librc_ffi.a"
+    ios_sim_arm_src="${cargo_target_dir}/${ios_sim_arm_target}/${profile}/librc_ffi.a"
+    ios_sim_x64_src="${cargo_target_dir}/${ios_sim_x64_target}/${profile}/librc_ffi.a"
 
     ios_device_dir="apple/.rust-artifacts/ios-device"
     ios_sim_dir="apple/.rust-artifacts/ios-simulator"

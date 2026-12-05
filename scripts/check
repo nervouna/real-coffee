@@ -5,6 +5,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 python3 scripts/lint_no_comments.py
 python3 -m unittest discover -s scripts -p 'test_lint_*.py'
+python3 -m unittest discover -s scripts -p 'test_cleanup_*.py'
 
 if [[ -f Cargo.toml ]]; then
     cargo fmt --all -- --check

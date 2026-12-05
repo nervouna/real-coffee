@@ -2,7 +2,7 @@
 
 Cross-platform Vaultwarden client (shared Rust core + native macOS, Chrome MV3, iOS, Android shells).
 
-Developed with the `orchestrate` skill (`/Users/damao/.gemini/config/skills/orchestrate/SKILL.md`).
+Developed with the `orchestrate` skill (`/Users/damao/.agents/skills/orchestrate/SKILL.md`).
 
 ## Standing Grants (Private Repo Only)
 
@@ -33,6 +33,7 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 4. **No secret leaks**: never log plaintext passwords, keys, tokens, or vault entries; never commit credentials.
 5. **Git conventions**: branch from `origin/main` as `<N>-<slug>`, Conventional Commits in English, no attribution or co-author lines, never rebase or force-push.
 6. **Canonical identifiers**: canonical bundle/package ID is `io.damao.realcoffee` (App Group `group.io.damao.realcoffee` on iOS, `$(TeamIdentifierPrefix)io.damao.realcoffee` on macOS, Keychain suffix `io.damao.realcoffee.shared`, Native Messaging host `io.damao.realcoffee`, Android `applicationId` `io.damao.realcoffee`).
+7. **Post-merge cleanup**: after merging a PR, remove merged worktrees and orphaned Xcode `DerivedData` directories via `./scripts/cleanup-worktrees.sh` (inspect with `--dry-run` first when unsure).
 
 ## Entrypoints
 
@@ -43,6 +44,7 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 - Extension WASM build: `./scripts/build-extension-wasm.sh`
 - Extension check (typecheck, bundle, unit tests): `npm --prefix extension run check`
 - Extension zip pre-release package: `./scripts/package-extension.sh`
+- Worktree & orphaned Xcode DerivedData cleanup: `./scripts/cleanup-worktrees.sh` (`--dry-run` to preview)
 - Orchestrate gate check (no Codex Cloud on this repo): `orch.py gates --pr <N> --no-codex`
 - Human Verification & Action Queue (pinned): `#24`
 
