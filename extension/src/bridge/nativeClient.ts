@@ -182,6 +182,20 @@ export class NativeConnection {
     });
   }
 
+  releaseIfIdle(): void {
+    const port = this.port;
+    if (!port) {
+      return;
+    }
+    for (const entry of this.pending.values()) {
+      if (entry.port === port) {
+        return;
+      }
+    }
+    this.port = null;
+    port.disconnect();
+  }
+
   private ensurePort(): NativePortLike {
     if (this.port) {
       return this.port;
@@ -388,7 +402,7 @@ export class NativeClient {
     return envelope.result as TResult;
   }
 
-  async isAvailable(): Promise<boolean> {
+  async isAvailable(options: { keepConnection?: boolean } = {}): Promise<boolean> {
     try {
       await this.ping();
       return true;
@@ -397,6 +411,10 @@ export class NativeClient {
         return false;
       }
       return true;
+    } finally {
+      if (options.keepConnection === false) {
+        this.connection.releaseIfIdle();
+      }
     }
   }
 

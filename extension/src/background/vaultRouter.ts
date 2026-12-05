@@ -29,6 +29,7 @@ import {
   type VaultItem,
   type VaultItemSummary,
   type VaultStatus,
+  type VaultTransportPreference,
 } from "../shared/types.ts";
 import { StandaloneVault } from "../vault/standaloneVault.ts";
 import { SettingsStore } from "../vault/storage.ts";
@@ -134,6 +135,7 @@ export class VaultRouter {
   private readonly now: () => number;
   private readonly pendingQuickFill = new Map<number, number>();
   private readonly pendingCaptures = new Map<number, StoredCapture>();
+  private knownTransportPreference: VaultTransportPreference = "auto";
   private readonly sendToFrame: (
     tabId: number,
     message: ContentScriptPushMessage,
@@ -158,12 +160,20 @@ export class VaultRouter {
     this.sendToFrame = options.sendToFrame ?? defaultSendToFrame;
     this.now = options.now ?? Date.now;
     this.nativeClient.onHostEvent(() => {
-      this.pendingCaptures.clear();
+      if (this.knownTransportPreference !== "wasm") {
+        this.pendingCaptures.clear();
+      }
     });
   }
 
-  private async resolveRoute(native: NativeClient = this.nativeClient): Promise<ResolvedRoute> {
+  private async loadSettings(): Promise<ExtensionSettings> {
     const settings = await this.settingsStore.load();
+    this.knownTransportPreference = settings.transportPreference;
+    return settings;
+  }
+
+  private async resolveRoute(native: NativeClient = this.nativeClient): Promise<ResolvedRoute> {
+    const settings = await this.loadSettings();
     if (settings.transportPreference === "wasm") {
       return { transport: "wasm", nativeAvailable: false };
     }
@@ -192,7 +202,7 @@ export class VaultRouter {
     if (!this.alarms) {
       return;
     }
-    const settings = await this.settingsStore.load();
+    const settings = await this.loadSettings();
     if (settings.lockTimeoutMinutes > 0) {
       await this.alarms.create(IDLE_LOCK_ALARM, {
         delayInMinutes: settings.lockTimeoutMinutes,
@@ -203,9 +213,9 @@ export class VaultRouter {
   }
 
   async getStatus(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
-    const settings = await this.settingsStore.load();
+    const settings = await this.loadSettings();
     if (settings.transportPreference === "wasm") {
-      const nativeAvailable = await native.isAvailable();
+      const nativeAvailable = await native.isAvailable({ keepConnection: false });
       return this.standaloneVault.getStatus(nativeAvailable);
     }
     if (settings.transportPreference === "native") {
@@ -222,11 +232,12 @@ export class VaultRouter {
   }
 
   async getSettings(): Promise<ExtensionSettings> {
-    return this.settingsStore.load();
+    return this.loadSettings();
   }
 
   async updateSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
     const next = await this.settingsStore.save(patch);
+    this.knownTransportPreference = next.transportPreference;
     await this.scheduleIdleLockIfEnabled();
     return next;
   }
@@ -238,7 +249,7 @@ export class VaultRouter {
     twoFactor?: { provider: number; token: string; remember?: boolean },
     native: NativeClient = this.nativeClient,
   ): Promise<SignInResult> {
-    const settings = await this.settingsStore.load();
+    const settings = await this.loadSettings();
     if (settings.transportPreference === "native") {
       throw new VaultError(
         "unsupported",
@@ -343,7 +354,7 @@ export class VaultRouter {
     native: NativeClient = this.nativeClient,
   ): Promise<VaultItemSummary[]> {
     const route = await this.resolveRoute(native);
-    const effectiveMode = matchMode ?? (await this.settingsStore.load()).defaultUriMatchMode;
+    const effectiveMode = matchMode ?? (await this.loadSettings()).defaultUriMatchMode;
     const items =
       route.transport === "native"
         ? await native.listItemsForUri(uri, effectiveMode)
@@ -476,7 +487,7 @@ export class VaultRouter {
     if (!this.nativeClient.isConnected()) {
       return;
     }
-    const settings = await this.settingsStore.load();
+    const settings = await this.loadSettings();
     if (settings.transportPreference === "wasm") {
       return;
     }

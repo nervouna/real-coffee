@@ -58,7 +58,7 @@ function signedOutStandalone(): StandaloneVault {
     version: null,
   };
   return {
-    getStatus: async () => status,
+    getStatus: async (nativeAvailable = false) => ({ ...status, nativeAvailable }),
     lock: async () => {
       throw new VaultError("notSignedIn", "Not signed in");
     },
@@ -350,4 +350,70 @@ test("the idle alarm sends lock to a connected native host and never starts one"
   const wasmMark = wasm.factory.frames.length;
   await wasm.router.handleAlarm(IDLE_LOCK_ALARM);
   assert.equal(wasm.factory.frames.length, wasmMark);
+});
+
+test("in standalone mode the availability probe closes its port once every probe is answered", async () => {
+  const { router, factory, nativeClient } = await makeRouter("wasm");
+
+  const statuses = await Promise.all([
+    router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender),
+    router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender),
+  ]);
+  for (const status of statuses) {
+    assert.equal(status.ok, true);
+    if (status.ok) {
+      assert.equal(status.result.transport, "wasm");
+      assert.equal(status.result.nativeAvailable, true);
+    }
+  }
+  await flushMicrotasks();
+  assert.equal(factory.hosts.length, 1);
+  assert.equal(nativeClient.isConnected(), false);
+  assert.ok(factory.hosts.every((host) => !host.port.connected));
+});
+
+test("a pending standalone capture survives the availability probe with or without a native host", async () => {
+  for (const available of [false, true]) {
+    const factory = new FakeNativeHostFactory({ items: [loginItem()] });
+    factory.available = available;
+    const { router, nativeClient } = await makeRouter("wasm", factory);
+    const stashed = await router.handleRuntimeMessage(
+      {
+        type: "vault:stashCapture",
+        capture: { title: "GitHub", username: "octocat", password: SECRET },
+      },
+      pageSender(),
+    );
+    assert.equal(stashed.ok, true);
+
+    const status = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+    assert.equal(status.ok, true);
+    if (status.ok) {
+      assert.equal(status.result.nativeAvailable, available);
+    }
+    await flushMicrotasks();
+    assert.equal(nativeClient.isConnected(), false);
+
+    const capture = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, pageSender());
+    assert.equal(capture.ok, true);
+    if (capture.ok) {
+      assert.equal(capture.result.capture?.username, "octocat");
+      assert.equal(capture.result.capture?.password, SECRET);
+    }
+  }
+});
+
+test("in auto and native modes the native port stays open after a status read", async () => {
+  for (const transport of ["auto", "native"] as const) {
+    const { router, factory, nativeClient } = await makeRouter(transport);
+    const status = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+    assert.equal(status.ok, true);
+    if (status.ok) {
+      assert.equal(status.result.transport, "native");
+    }
+    await flushMicrotasks();
+    assert.equal(nativeClient.isConnected(), true);
+    assert.equal(factory.hosts.length, 1);
+    assert.equal(factory.current.port.connected, true);
+  }
 });
