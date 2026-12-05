@@ -1,0 +1,70 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { resolveExtensionRoot } from "./testHelpers.ts";
+
+test("esbuild output contains valid MV3 manifest, entrypoints, and rc_wasm.wasm in dist/", () => {
+  const distDir = path.join(resolveExtensionRoot(), "dist");
+  assert.equal(fs.existsSync(distDir), true);
+
+  for (const relPath of [
+    "manifest.json",
+    "background.js",
+    "popup.js",
+    "popup.html",
+    "content.js",
+    "offscreen.js",
+    "offscreen.html",
+    path.join("wasm", "rc_wasm.wasm"),
+  ]) {
+    const full = path.join(distDir, relPath);
+    assert.equal(fs.existsSync(full), true, `missing build artifact: ${relPath}`);
+    assert.ok(fs.statSync(full).size > 0, `empty build artifact: ${relPath}`);
+  }
+
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(distDir, "manifest.json"), "utf8"),
+  ) as Record<string, unknown>;
+
+  assert.equal(manifest.manifest_version, 3);
+  assert.deepEqual(manifest.permissions, [
+    "nativeMessaging",
+    "storage",
+    "alarms",
+    "activeTab",
+    "tabs",
+    "scripting",
+    "offscreen",
+    "clipboardWrite",
+  ]);
+  assert.deepEqual(manifest.content_security_policy, {
+    extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+  });
+
+  const commands = manifest.commands as Record<
+    string,
+    { suggested_key?: Record<string, string> }
+  >;
+  assert.equal(commands["quick-fill"]?.suggested_key?.default, "Ctrl+Shift+L");
+  assert.equal(commands["quick-fill"]?.suggested_key?.mac, "Command+Shift+L");
+
+  const background = manifest.background as { service_worker?: string; type?: string };
+  assert.equal(background.service_worker, "background.js");
+  assert.equal(background.type, "module");
+
+  const action = manifest.action as { default_popup?: string };
+  assert.equal(action.default_popup, "popup.html");
+
+  const contentScripts = manifest.content_scripts as Array<{ js?: string[] }>;
+  assert.ok(contentScripts[0]?.js?.includes("content.js"));
+
+  const contentJs = fs.readFileSync(path.join(distDir, "content.js"), "utf8");
+  assert.equal(/\bexport\s/.test(contentJs), false);
+
+  const wasmBytes = fs.readFileSync(path.join(distDir, "wasm", "rc_wasm.wasm"));
+  assert.equal(wasmBytes[0], 0x00);
+  assert.equal(wasmBytes[1], 0x61);
+  assert.equal(wasmBytes[2], 0x73);
+  assert.equal(wasmBytes[3], 0x6d);
+});

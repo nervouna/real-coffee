@@ -1,0 +1,117 @@
+import type {
+  ApiKeyNote,
+  ExtensionSettings,
+  NewApiKeyNote,
+  NewVaultItem,
+  PassphraseOptions,
+  PasswordOptions,
+  SignInResult,
+  SyncResult,
+  TotpCode,
+  UpdateVaultItem,
+  UriMatchMode,
+  VaultErrorPayload,
+  VaultFolder,
+  VaultItem,
+  VaultItemSummary,
+  VaultStatus,
+  WatchtowerReport,
+} from "./types.ts";
+
+export interface TwoFactorSubmitParams {
+  provider: number;
+  token: string;
+  remember?: boolean;
+}
+
+export type RuntimeRequest =
+  | { type: "vault:getStatus" }
+  | { type: "vault:getSettings" }
+  | { type: "vault:updateSettings"; settings: Partial<ExtensionSettings> }
+  | {
+      type: "vault:signIn";
+      baseUrl: string;
+      email: string;
+      masterPassword: string;
+      twoFactor?: TwoFactorSubmitParams;
+    }
+  | { type: "vault:signOut" }
+  | { type: "vault:unlockWithPassword"; masterPassword: string }
+  | { type: "vault:unlockWithBiometrics"; reason?: string }
+  | { type: "vault:lock" }
+  | { type: "vault:sync" }
+  | { type: "vault:listItemsForUri"; uri: string; matchMode?: UriMatchMode }
+  | { type: "vault:searchItems"; query: string; contextUri?: string; includeDeleted?: boolean }
+  | { type: "vault:getItem"; id: string; recordUsage?: boolean; includeDeleted?: boolean }
+  | { type: "vault:listFolders" }
+  | { type: "vault:generateTotp"; itemId?: string; secret?: string; timestampSecs?: number }
+  | { type: "vault:createItem"; item: NewVaultItem }
+  | { type: "vault:updateItem"; item: UpdateVaultItem }
+  | { type: "vault:generatePassword"; options?: PasswordOptions }
+  | { type: "vault:generatePassphrase"; options?: PassphraseOptions }
+  | { type: "vault:analyzeVault" }
+  | { type: "vault:isApiKeyNote"; item: VaultItem }
+  | { type: "vault:extractApiKeyNote"; item: VaultItem }
+  | { type: "vault:createApiKeyNote"; spec: NewApiKeyNote }
+  | { type: "vault:listApiKeyNotes" }
+  | { type: "vault:touchActivity" }
+  | {
+      type: "clipboard:copy";
+      text: string;
+      clearAfterSeconds?: number;
+      isSensitive?: boolean;
+    }
+  | { type: "clipboard:clear" };
+
+export type RuntimeResultMap = {
+  "vault:getStatus": VaultStatus;
+  "vault:getSettings": ExtensionSettings;
+  "vault:updateSettings": ExtensionSettings;
+  "vault:signIn": SignInResult;
+  "vault:signOut": VaultStatus;
+  "vault:unlockWithPassword": VaultStatus;
+  "vault:unlockWithBiometrics": VaultStatus;
+  "vault:lock": VaultStatus;
+  "vault:sync": SyncResult;
+  "vault:listItemsForUri": { items: VaultItemSummary[] };
+  "vault:searchItems": { items: VaultItemSummary[] };
+  "vault:getItem": { item: VaultItem };
+  "vault:listFolders": { folders: VaultFolder[] };
+  "vault:generateTotp": TotpCode;
+  "vault:createItem": { item: VaultItem };
+  "vault:updateItem": { item: VaultItem };
+  "vault:generatePassword": { password: string };
+  "vault:generatePassphrase": { passphrase: string };
+  "vault:analyzeVault": { report: WatchtowerReport };
+  "vault:isApiKeyNote": { isApiKeyNote: boolean };
+  "vault:extractApiKeyNote": { apiKeyNote: ApiKeyNote | null };
+  "vault:createApiKeyNote": { item: VaultItem };
+  "vault:listApiKeyNotes": { notes: ApiKeyNote[] };
+  "vault:touchActivity": { ok: true };
+  "clipboard:copy": { copied: true; clearScheduled: boolean };
+  "clipboard:clear": { cleared: boolean };
+};
+
+export type RuntimeResponse<T = unknown> =
+  | { ok: true; result: T }
+  | { ok: false; error: VaultErrorPayload };
+
+export type RuntimeResponseFor<K extends RuntimeRequest["type"]> = RuntimeResponse<
+  RuntimeResultMap[K]
+>;
+
+export type ContentScriptPushMessage =
+  | { type: "content:quickFill" }
+  | {
+      type: "content:fillCredentials";
+      itemId: string;
+      username?: string | null;
+      password?: string | null;
+      totp?: string | null;
+    }
+  | { type: "content:copyToClipboard"; text: string }
+  | { type: "content:clearClipboard" };
+
+export type OffscreenMessage =
+  | { type: "offscreen:copyToClipboard"; text: string }
+  | { type: "offscreen:clearClipboard" };

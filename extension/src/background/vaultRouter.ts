@@ -1,0 +1,541 @@
+import {
+  NativeClient,
+  toVaultStatus,
+  type NativeVaultStatusRaw,
+} from "../bridge/nativeClient.ts";
+import type {
+  RuntimeRequest,
+  RuntimeResponse,
+  RuntimeResponseFor,
+} from "../shared/messages.ts";
+import { safeErrorMessage } from "../shared/redact.ts";
+import {
+  VaultError,
+  type ActiveVaultTransport,
+  type ExtensionSettings,
+  type NewVaultItem,
+  type SignInResult,
+  type SyncResult,
+  type TotpCode,
+  type UpdateVaultItem,
+  type UriMatchMode,
+  type VaultItem,
+  type VaultItemSummary,
+  type VaultStatus,
+} from "../shared/types.ts";
+import { StandaloneVault } from "../vault/standaloneVault.ts";
+import { SettingsStore } from "../vault/storage.ts";
+import { WasmClient, fromWasmVaultItem } from "../wasm/client.ts";
+import { CLIPBOARD_CLEAR_ALARM, ClipboardService, type AlarmsLike } from "./clipboard.ts";
+
+export const IDLE_LOCK_ALARM = "rc.idle-lock";
+
+export interface VaultRouterOptions {
+  nativeClient: NativeClient;
+  standaloneVault: StandaloneVault;
+  wasmClient: WasmClient;
+  settingsStore?: SettingsStore;
+  alarms?: AlarmsLike;
+  clipboard?: ClipboardService;
+}
+
+interface ResolvedRoute {
+  transport: ActiveVaultTransport;
+  nativeAvailable: boolean;
+  nativeStatus?: NativeVaultStatusRaw;
+}
+
+function defaultAlarms(): AlarmsLike | undefined {
+  if (typeof chrome !== "undefined" && chrome.alarms) {
+    return chrome.alarms as unknown as AlarmsLike;
+  }
+  return undefined;
+}
+
+export class VaultRouter {
+  private readonly nativeClient: NativeClient;
+  private readonly standaloneVault: StandaloneVault;
+  private readonly wasmClient: WasmClient;
+  private readonly settingsStore: SettingsStore;
+  private readonly alarms: AlarmsLike | undefined;
+  private readonly clipboard: ClipboardService;
+
+  constructor(options: VaultRouterOptions) {
+    this.nativeClient = options.nativeClient;
+    this.standaloneVault = options.standaloneVault;
+    this.wasmClient = options.wasmClient;
+    this.settingsStore = options.settingsStore ?? new SettingsStore();
+    this.alarms = options.alarms ?? defaultAlarms();
+    this.clipboard =
+      options.clipboard ??
+      new ClipboardService({
+        alarms: this.alarms,
+        settingsStore: this.settingsStore,
+      });
+  }
+
+  private async resolveRoute(): Promise<ResolvedRoute> {
+    const settings = await this.settingsStore.load();
+    if (settings.transportPreference === "wasm") {
+      return { transport: "wasm", nativeAvailable: false };
+    }
+    if (settings.transportPreference === "native") {
+      return { transport: "native", nativeAvailable: true };
+    }
+
+    try {
+      const nativeStatus = await this.nativeClient.ping();
+      if (nativeStatus.status === "signedOut") {
+        const standaloneStatus = await this.standaloneVault.getStatus(true);
+        if (standaloneStatus.status !== "signedOut") {
+          return { transport: "wasm", nativeAvailable: true, nativeStatus };
+        }
+      }
+      return { transport: "native", nativeAvailable: true, nativeStatus };
+    } catch (error) {
+      if (error instanceof VaultError && error.code === "nativeUnavailable") {
+        return { transport: "wasm", nativeAvailable: false };
+      }
+      throw error;
+    }
+  }
+
+  private async scheduleIdleLockIfEnabled(): Promise<void> {
+    if (!this.alarms) {
+      return;
+    }
+    const settings = await this.settingsStore.load();
+    if (settings.lockTimeoutMinutes > 0) {
+      await this.alarms.create(IDLE_LOCK_ALARM, {
+        delayInMinutes: settings.lockTimeoutMinutes,
+      });
+    } else {
+      await this.alarms.clear(IDLE_LOCK_ALARM);
+    }
+  }
+
+  async getStatus(): Promise<VaultStatus> {
+    const settings = await this.settingsStore.load();
+    if (settings.transportPreference === "wasm") {
+      const nativeAvailable = await this.nativeClient.isAvailable();
+      return this.standaloneVault.getStatus(nativeAvailable);
+    }
+    if (settings.transportPreference === "native") {
+      const raw = await this.nativeClient.getStatus();
+      return toVaultStatus(raw, "native", true);
+    }
+
+    const route = await this.resolveRoute();
+    if (route.transport === "native") {
+      const raw = route.nativeStatus ?? (await this.nativeClient.getStatus());
+      return toVaultStatus(raw, "native", true);
+    }
+    return this.standaloneVault.getStatus(route.nativeAvailable);
+  }
+
+  async getSettings(): Promise<ExtensionSettings> {
+    return this.settingsStore.load();
+  }
+
+  async updateSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
+    const next = await this.settingsStore.save(patch);
+    await this.scheduleIdleLockIfEnabled();
+    return next;
+  }
+
+  async signIn(
+    baseUrl: string,
+    email: string,
+    masterPassword: string,
+    twoFactor?: { provider: number; token: string; remember?: boolean },
+  ): Promise<SignInResult> {
+    const settings = await this.settingsStore.load();
+    if (settings.transportPreference === "native") {
+      throw new VaultError(
+        "unsupported",
+        "Native bridge uses your Real Coffee macOS app account; switch transport to standalone to sign in here",
+      );
+    }
+    if (settings.transportPreference === "auto") {
+      try {
+        const nativeStatus = await this.nativeClient.ping();
+        if (nativeStatus.status !== "signedOut") {
+          throw new VaultError(
+            "unsupported",
+            "Native macOS bridge is already signed in; switch transport to standalone to sign in separately",
+          );
+        }
+      } catch (error) {
+        if (!(error instanceof VaultError && error.code === "nativeUnavailable")) {
+          throw error;
+        }
+      }
+    }
+
+    const result = await this.standaloneVault.signIn({
+      baseUrl,
+      email,
+      masterPassword,
+      twoFactor,
+    });
+    if (result.status === "unlocked") {
+      await this.scheduleIdleLockIfEnabled();
+    }
+    return result;
+  }
+
+  async signOut(): Promise<VaultStatus> {
+    const route = await this.resolveRoute();
+    if (route.transport === "native") {
+      throw new VaultError(
+        "unsupported",
+        "Sign out from the Real Coffee macOS app when using native bridge",
+      );
+    }
+    await this.alarms?.clear(IDLE_LOCK_ALARM);
+    return this.standaloneVault.signOut();
+  }
+
+  async unlockWithPassword(masterPassword: string): Promise<VaultStatus> {
+    const route = await this.resolveRoute();
+    if (route.transport === "native") {
+      const raw = await this.nativeClient.unlockWithPassword(masterPassword);
+      await this.scheduleIdleLockIfEnabled();
+      return toVaultStatus(raw, "native", true);
+    }
+    const status = await this.standaloneVault.unlockWithPassword(masterPassword);
+    await this.scheduleIdleLockIfEnabled();
+    return status;
+  }
+
+  async unlockWithBiometrics(reason?: string): Promise<VaultStatus> {
+    const route = await this.resolveRoute();
+    if (route.transport === "native") {
+      const raw = await this.nativeClient.unlockWithBiometrics(reason);
+      await this.scheduleIdleLockIfEnabled();
+      return toVaultStatus(raw, "native", true);
+    }
+    throw new VaultError(
+      "biometricsUnavailable",
+      "Biometric unlock requires the Real Coffee macOS desktop bridge",
+    );
+  }
+
+  async lock(): Promise<VaultStatus> {
+    const route = await this.resolveRoute();
+    await this.alarms?.clear(IDLE_LOCK_ALARM);
+    if (route.transport === "native") {
+      const raw = await this.nativeClient.lock();
+      return toVaultStatus(raw, "native", true);
+    }
+    return this.standaloneVault.lock();
+  }
+
+  async sync(): Promise<SyncResult> {
+    const route = await this.resolveRoute();
+    const res =
+      route.transport === "native"
+        ? await this.nativeClient.sync()
+        : await this.standaloneVault.sync();
+    await this.scheduleIdleLockIfEnabled();
+    return res;
+  }
+
+  async listItemsForUri(uri: string, matchMode?: UriMatchMode): Promise<VaultItemSummary[]> {
+    const route = await this.resolveRoute();
+    const effectiveMode = matchMode ?? (await this.settingsStore.load()).defaultUriMatchMode;
+    const items =
+      route.transport === "native"
+        ? await this.nativeClient.listItemsForUri(uri, effectiveMode)
+        : await this.standaloneVault.listItemsForUri(uri, effectiveMode);
+    await this.scheduleIdleLockIfEnabled();
+    return items;
+  }
+
+  async searchItems(
+    query: string,
+    contextUri?: string,
+    includeDeleted = false,
+  ): Promise<VaultItemSummary[]> {
+    const route = await this.resolveRoute();
+    const items =
+      route.transport === "native"
+        ? await this.nativeClient.searchItems(query, contextUri, includeDeleted)
+        : await this.standaloneVault.searchItems(query, contextUri, includeDeleted);
+    await this.scheduleIdleLockIfEnabled();
+    return items;
+  }
+
+  async getItem(
+    id: string,
+    options: { recordUsage?: boolean; includeDeleted?: boolean } = {},
+  ): Promise<VaultItem> {
+    const route = await this.resolveRoute();
+    const item =
+      route.transport === "native"
+        ? await this.nativeClient.getItem(id, options)
+        : await this.standaloneVault.getItem(id, options);
+    await this.scheduleIdleLockIfEnabled();
+    return item;
+  }
+
+  async generateTotp(params: {
+    itemId?: string;
+    secret?: string;
+    timestampSecs?: number;
+  }): Promise<TotpCode> {
+    const route = await this.resolveRoute();
+    const code =
+      route.transport === "native"
+        ? await this.nativeClient.generateTotp(params)
+        : await this.standaloneVault.generateTotp(params);
+    await this.scheduleIdleLockIfEnabled();
+    return code;
+  }
+
+  async createItem(item: NewVaultItem): Promise<VaultItem> {
+    const route = await this.resolveRoute();
+    const created =
+      route.transport === "native"
+        ? await this.nativeClient.createItem(item)
+        : await this.standaloneVault.createItem(item);
+    await this.scheduleIdleLockIfEnabled();
+    return created;
+  }
+
+  async updateItem(item: UpdateVaultItem): Promise<VaultItem> {
+    const route = await this.resolveRoute();
+    const updated =
+      route.transport === "native"
+        ? await this.nativeClient.updateItem(item)
+        : await this.standaloneVault.updateItem(item);
+    await this.scheduleIdleLockIfEnabled();
+    return updated;
+  }
+
+  async handleAlarm(alarmName: string): Promise<void> {
+    if (alarmName === IDLE_LOCK_ALARM) {
+      try {
+        await this.standaloneVault.lock();
+      } catch (error) {
+        if (!(error instanceof VaultError && error.code === "notSignedIn")) {
+          throw error;
+        }
+      }
+      return;
+    }
+    if (alarmName === CLIPBOARD_CLEAR_ALARM) {
+      await this.clipboard.clear();
+    }
+  }
+
+  async handleRuntimeMessage<K extends RuntimeRequest["type"]>(
+    rawMessage: Extract<RuntimeRequest, { type: K }>,
+  ): Promise<RuntimeResponseFor<K>>;
+  async handleRuntimeMessage(rawMessage: unknown): Promise<RuntimeResponse>;
+  async handleRuntimeMessage(rawMessage: unknown): Promise<RuntimeResponse> {
+    if (!rawMessage || typeof rawMessage !== "object" || !("type" in rawMessage)) {
+      return {
+        ok: false,
+        error: { code: "invalidRequest", message: "Invalid runtime message payload" },
+      };
+    }
+
+    const message = rawMessage as RuntimeRequest;
+    const extraSecrets: string[] = [];
+    if (message.type === "vault:signIn") {
+      if (typeof message.masterPassword === "string") {
+        extraSecrets.push(message.masterPassword);
+      }
+      if (message.twoFactor && typeof message.twoFactor.token === "string") {
+        extraSecrets.push(message.twoFactor.token);
+      }
+    } else if (message.type === "vault:unlockWithPassword") {
+      if (typeof message.masterPassword === "string") {
+        extraSecrets.push(message.masterPassword);
+      }
+    } else if (message.type === "vault:generateTotp" && typeof message.secret === "string") {
+      extraSecrets.push(message.secret);
+    } else if (message.type === "clipboard:copy" && typeof message.text === "string") {
+      extraSecrets.push(message.text);
+    } else if (
+      message.type === "vault:createApiKeyNote" &&
+      message.spec &&
+      typeof message.spec.credential === "string"
+    ) {
+      extraSecrets.push(message.spec.credential);
+    }
+
+    try {
+      const result = await this.dispatchMessage(message);
+      return { ok: true, result };
+    } catch (error) {
+      if (error instanceof VaultError) {
+        return { ok: false, error: error.toPayload() };
+      }
+      return {
+        ok: false,
+        error: {
+          code: "internalError",
+          message: safeErrorMessage(error, extraSecrets),
+        },
+      };
+    }
+  }
+
+  private async dispatchMessage(message: RuntimeRequest): Promise<unknown> {
+    switch (message.type) {
+      case "vault:getStatus":
+        return this.getStatus();
+      case "vault:getSettings":
+        return this.getSettings();
+      case "vault:updateSettings":
+        return this.updateSettings(message.settings);
+      case "vault:signIn":
+        if (
+          typeof message.baseUrl !== "string" ||
+          typeof message.email !== "string" ||
+          typeof message.masterPassword !== "string"
+        ) {
+          throw new VaultError("invalidRequest", "baseUrl, email, and masterPassword are required");
+        }
+        return this.signIn(
+          message.baseUrl,
+          message.email,
+          message.masterPassword,
+          message.twoFactor,
+        );
+      case "vault:signOut":
+        return this.signOut();
+      case "vault:unlockWithPassword":
+        if (typeof message.masterPassword !== "string") {
+          throw new VaultError("invalidRequest", "masterPassword is required");
+        }
+        return this.unlockWithPassword(message.masterPassword);
+      case "vault:unlockWithBiometrics":
+        return this.unlockWithBiometrics(message.reason);
+      case "vault:lock":
+        return this.lock();
+      case "vault:sync":
+        return this.sync();
+      case "vault:listItemsForUri":
+        if (typeof message.uri !== "string") {
+          throw new VaultError("invalidRequest", "uri is required");
+        }
+        return { items: await this.listItemsForUri(message.uri, message.matchMode) };
+      case "vault:searchItems":
+        if (typeof message.query !== "string") {
+          throw new VaultError("invalidRequest", "query is required");
+        }
+        return {
+          items: await this.searchItems(
+            message.query,
+            message.contextUri,
+            message.includeDeleted ?? false,
+          ),
+        };
+      case "vault:getItem":
+        if (typeof message.id !== "string") {
+          throw new VaultError("invalidRequest", "id is required");
+        }
+        return {
+          item: await this.getItem(message.id, {
+            recordUsage: message.recordUsage,
+            includeDeleted: message.includeDeleted,
+          }),
+        };
+      case "vault:listFolders": {
+        const route = await this.resolveRoute();
+        if (route.transport === "native") {
+          throw new VaultError(
+            "unsupported",
+            "Folder listing is only supported in standalone mode",
+          );
+        }
+        return { folders: await this.standaloneVault.listFolders() };
+      }
+      case "vault:generateTotp":
+        return this.generateTotp({
+          itemId: message.itemId,
+          secret: message.secret,
+          timestampSecs: message.timestampSecs,
+        });
+      case "vault:createItem":
+        return { item: await this.createItem(message.item) };
+      case "vault:updateItem":
+        return { item: await this.updateItem(message.item) };
+      case "vault:generatePassword": {
+        const route = await this.resolveRoute();
+        return route.transport === "native"
+          ? this.nativeClient.generatePassword(message.options)
+          : this.standaloneVault.generatePassword(message.options);
+      }
+      case "vault:generatePassphrase": {
+        const route = await this.resolveRoute();
+        return route.transport === "native"
+          ? this.nativeClient.generatePassphrase(message.options)
+          : this.standaloneVault.generatePassphrase(message.options);
+      }
+      case "vault:analyzeVault": {
+        const route = await this.resolveRoute();
+        if (route.transport === "native") {
+          throw new VaultError(
+            "unsupported",
+            "Watchtower analysis is only supported in standalone mode",
+          );
+        }
+        return { report: await this.standaloneVault.analyzeVault() };
+      }
+      case "vault:isApiKeyNote":
+        return { isApiKeyNote: await this.standaloneVault.isApiKeyNote(message.item) };
+      case "vault:extractApiKeyNote":
+        return { apiKeyNote: await this.standaloneVault.extractApiKeyNote(message.item) };
+      case "vault:createApiKeyNote": {
+        const built = await this.wasmClient.buildApiKeyItem(message.spec);
+        const converted = fromWasmVaultItem({ ...built.item, id: "" });
+        const item = await this.createItem({
+          organizationId: converted.organizationId,
+          folderId: converted.folderId,
+          cipherType: converted.cipherType,
+          name: converted.name,
+          notes: converted.notes,
+          favorite: converted.favorite,
+          reprompt: converted.reprompt,
+          fields: converted.fields,
+          secureNote: converted.secureNote,
+        });
+        return { item };
+      }
+      case "vault:listApiKeyNotes": {
+        const route = await this.resolveRoute();
+        if (route.transport === "native") {
+          throw new VaultError(
+            "unsupported",
+            "API key note listing is only supported in standalone mode",
+          );
+        }
+        return { notes: await this.standaloneVault.listApiKeyNotes() };
+      }
+      case "vault:touchActivity":
+        await this.scheduleIdleLockIfEnabled();
+        return { ok: true as const };
+      case "clipboard:copy":
+        if (typeof message.text !== "string") {
+          throw new VaultError("invalidRequest", "clipboard text is required");
+        }
+        return this.clipboard.copy(message.text, {
+          clearAfterSeconds: message.clearAfterSeconds,
+          isSensitive: message.isSensitive,
+        });
+      case "clipboard:clear":
+        return this.clipboard.clear();
+      default: {
+        const exhaustive: never = message;
+        throw new VaultError(
+          "invalidRequest",
+          `Unsupported runtime message: ${String((exhaustive as { type?: unknown }).type)}`,
+        );
+      }
+    }
+  }
+}

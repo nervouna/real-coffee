@@ -1,0 +1,1141 @@
+import {
+  VaultError,
+  type ApiKeyNote,
+  type KdfConfig,
+  type NewApiKeyNote,
+  type NewVaultItem,
+  type PassphraseOptions,
+  type PasswordOptions,
+  type SignInResult,
+  type SyncResult,
+  type TotpCode,
+  type UpdateVaultItem,
+  type UriMatchMode,
+  type VaultErrorCode,
+  type VaultFolder,
+  type VaultItem,
+  type VaultItemSummary,
+  type VaultLogin,
+  type VaultStatus,
+  type WatchtowerReport,
+} from "../shared/types.ts";
+import {
+  WasmClient,
+  WasmError,
+  cipherTypeToCode,
+  fromWasmTotpCode,
+  fromWasmVaultItem,
+  toWasmNewVaultItem,
+  toWasmVaultItem,
+  type WasmFrecencyEntry,
+  type WasmSearchHit,
+  type WasmVaultProfile,
+  type WasmVaultState,
+  type WireCipher,
+  type WireSyncResponse,
+} from "../wasm/client.ts";
+import {
+  VaultwardenHttpClient,
+  normalizeEmail,
+  type HttpAuthSession,
+} from "./httpClient.ts";
+import {
+  createDefaultLocalStorage,
+  createDefaultSessionStorage,
+  decryptJsonWithUserKey,
+  encryptJsonWithUserKey,
+  generateRandomBase64Key,
+  type EncryptedBlob,
+  type StorageAreaLike,
+} from "./storage.ts";
+
+const ACCOUNT_STORAGE_KEY = "rc.standalone.account.v1";
+const CACHE_STORAGE_KEY = "rc.standalone.cache.v1";
+const TOKENS_STORAGE_KEY = "rc.standalone.tokens.v1";
+const FRECENCY_STORAGE_KEY = "rc.standalone.frecency.v1";
+const REMEMBER_STORAGE_KEY = "rc.standalone.remember.v1";
+const SESSION_KEY_STORAGE_KEY = "rc.standalone.session.v1";
+
+interface StoredAccount {
+  baseUrl: string;
+  email: string;
+  userId: string | null;
+  kdf: KdfConfig;
+  encryptedUserKey: string;
+  verifier: string;
+  deviceIdentifier: string;
+  lastSyncAt: string | null;
+  lastSyncAtMs: number | null;
+}
+
+interface StoredTokens {
+  accessToken: string;
+  refreshToken: string | null;
+}
+
+interface StoredSessionMaterial {
+  wrappedUserKey: string;
+  wrappingKey: string;
+}
+
+interface UnlockedContext {
+  account: StoredAccount;
+  state: WasmVaultState;
+  items: VaultItem[];
+  folders: VaultFolder[];
+  profile: WasmVaultProfile | null;
+  syncPayload: WireSyncResponse | null;
+  tokens: StoredTokens | null;
+}
+
+export interface StandaloneSignInParams {
+  baseUrl: string;
+  email: string;
+  masterPassword: string;
+  twoFactor?: {
+    provider: number;
+    token: string;
+    remember?: boolean;
+  };
+}
+
+export interface StandaloneVaultOptions {
+  wasm: WasmClient;
+  localStorage?: StorageAreaLike;
+  sessionStorage?: StorageAreaLike;
+  fetchImpl?: typeof fetch;
+  nowMs?: () => number;
+  deviceName?: string;
+}
+
+function mapWasmError(error: unknown, extraSecrets: readonly string[] = []): VaultError {
+  if (error instanceof VaultError) {
+    return error;
+  }
+  if (error instanceof WasmError) {
+    let code: VaultErrorCode;
+    switch (error.code) {
+      case "invalid_input":
+        code = "invalidRequest";
+        break;
+      case "auth":
+      case "crypto":
+        code = "authFailed";
+        break;
+      case "vault_locked":
+        code = "locked";
+        break;
+      case "signed_out":
+        code = "notSignedIn";
+        break;
+      case "conflict":
+        code = "conflict";
+        break;
+      case "not_found":
+        code = "notFound";
+        break;
+      case "network":
+        code = "networkError";
+        break;
+      default:
+        code = "internalError";
+        break;
+    }
+    return new VaultError(code, error.message, extraSecrets);
+  }
+  const msg = error instanceof Error ? error.message : "Internal error";
+  return new VaultError("internalError", msg, extraSecrets);
+}
+
+function extractJwtSubject(jwt: string): string | null {
+  const parts = jwt.split(".");
+  const payloadPart = parts[1];
+  if (!payloadPart) {
+    return null;
+  }
+  try {
+    const padded = payloadPart.replace(/-/g, "+").replace(/_/g, "/");
+    const decoded = atob(padded.padEnd(padded.length + ((4 - (padded.length % 4)) % 4), "="));
+    const obj = JSON.parse(decoded) as Record<string, unknown>;
+    return typeof obj.sub === "string" && obj.sub.trim().length > 0 ? obj.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+function makeSummaryFromHit(hit: WasmSearchHit): VaultItemSummary {
+  const item = fromWasmVaultItem(hit.item);
+  const uris = item.login?.uris ?? [];
+  const hasTotp = Boolean(item.login?.totp && item.login.totp.trim().length > 0);
+  const username = item.login?.username ?? item.identity?.username ?? item.identity?.email ?? null;
+  return {
+    id: item.id,
+    name: item.name,
+    cipherType: item.cipherType,
+    folderId: item.folderId,
+    favorite: item.favorite,
+    reprompt: item.reprompt,
+    username,
+    uris,
+    hasTotp,
+    score: hit.score,
+    domainMatched: hit.domainMatched,
+    matchedFields: hit.matchedFields,
+  };
+}
+
+function kdfEqual(a: KdfConfig, b: KdfConfig): boolean {
+  if (a.type !== b.type || a.iterations !== b.iterations) {
+    return false;
+  }
+  if (a.type === "argon2id" && b.type === "argon2id") {
+    return a.memoryMb === b.memoryMb && a.parallelism === b.parallelism;
+  }
+  return true;
+}
+
+function mergeUpdatedItem(existing: VaultItem, update: UpdateVaultItem): VaultItem {
+  const nextName = update.name !== undefined ? update.name.trim() : existing.name;
+  if (!nextName) {
+    throw new VaultError("invalidRequest", "Item name cannot be empty");
+  }
+
+  let nextLogin: VaultLogin | null = existing.login;
+  if (update.login !== undefined) {
+    if (update.login === null) {
+      nextLogin = null;
+    } else {
+      const prev = existing.login;
+      const uris = update.login.uris
+        ? update.login.uris.map((u) => ({
+            uri: u.uri ?? null,
+            matchType: u.matchType ?? null,
+          }))
+        : (prev?.uris ?? []);
+      nextLogin = {
+        username: update.login.username !== undefined ? update.login.username : (prev?.username ?? null),
+        password: update.login.password !== undefined ? update.login.password : (prev?.password ?? null),
+        totp: update.login.totp !== undefined ? update.login.totp : (prev?.totp ?? null),
+        uris,
+        passwordRevisionDate:
+          update.login.passwordRevisionDate !== undefined
+            ? update.login.passwordRevisionDate
+            : (prev?.passwordRevisionDate ?? null),
+        fido2Credentials:
+          update.login.fido2Credentials !== undefined
+            ? update.login.fido2Credentials
+            : (prev?.fido2Credentials ?? []),
+      };
+    }
+  }
+
+  const nextFields =
+    update.fields !== undefined
+      ? update.fields.map((f) => ({
+          name: f.name ?? null,
+          fieldType: f.fieldType,
+          value: f.value ?? null,
+          linkedId: f.linkedId ?? null,
+        }))
+      : existing.fields;
+
+  const nextCard =
+    update.card !== undefined
+      ? update.card === null
+        ? null
+        : {
+            cardholderName: update.card.cardholderName ?? existing.card?.cardholderName ?? null,
+            brand: update.card.brand ?? existing.card?.brand ?? null,
+            number: update.card.number ?? existing.card?.number ?? null,
+            expMonth: update.card.expMonth ?? existing.card?.expMonth ?? null,
+            expYear: update.card.expYear ?? existing.card?.expYear ?? null,
+            code: update.card.code ?? existing.card?.code ?? null,
+          }
+      : existing.card;
+
+  const nextIdentity =
+    update.identity !== undefined
+      ? update.identity === null
+        ? null
+        : {
+            title: update.identity.title ?? existing.identity?.title ?? null,
+            firstName: update.identity.firstName ?? existing.identity?.firstName ?? null,
+            middleName: update.identity.middleName ?? existing.identity?.middleName ?? null,
+            lastName: update.identity.lastName ?? existing.identity?.lastName ?? null,
+            address1: update.identity.address1 ?? existing.identity?.address1 ?? null,
+            address2: update.identity.address2 ?? existing.identity?.address2 ?? null,
+            address3: update.identity.address3 ?? existing.identity?.address3 ?? null,
+            city: update.identity.city ?? existing.identity?.city ?? null,
+            state: update.identity.state ?? existing.identity?.state ?? null,
+            postalCode: update.identity.postalCode ?? existing.identity?.postalCode ?? null,
+            country: update.identity.country ?? existing.identity?.country ?? null,
+            company: update.identity.company ?? existing.identity?.company ?? null,
+            email: update.identity.email ?? existing.identity?.email ?? null,
+            phone: update.identity.phone ?? existing.identity?.phone ?? null,
+            ssn: update.identity.ssn ?? existing.identity?.ssn ?? null,
+            username: update.identity.username ?? existing.identity?.username ?? null,
+            passportNumber:
+              update.identity.passportNumber ?? existing.identity?.passportNumber ?? null,
+            licenseNumber:
+              update.identity.licenseNumber ?? existing.identity?.licenseNumber ?? null,
+          }
+      : existing.identity;
+
+  return {
+    ...existing,
+    name: nextName,
+    folderId: update.folderId !== undefined ? update.folderId : existing.folderId,
+    notes: update.notes !== undefined ? update.notes : existing.notes,
+    favorite: update.favorite !== undefined ? update.favorite : existing.favorite,
+    reprompt: update.reprompt !== undefined ? update.reprompt : existing.reprompt,
+    fields: nextFields,
+    login: nextLogin,
+    secureNote: update.secureNote !== undefined ? update.secureNote : existing.secureNote,
+    card: nextCard,
+    identity: nextIdentity,
+  };
+}
+
+export class StandaloneVault {
+  private readonly wasm: WasmClient;
+  private readonly localStorage: StorageAreaLike;
+  private readonly sessionStorage: StorageAreaLike;
+  private readonly fetchImpl: typeof fetch | undefined;
+  private readonly nowMs: () => number;
+  private readonly deviceName: string;
+  private unlocked: UnlockedContext | null = null;
+  private syncInFlight: Promise<SyncResult> | null = null;
+
+  constructor(options: StandaloneVaultOptions) {
+    this.wasm = options.wasm;
+    this.localStorage = options.localStorage ?? createDefaultLocalStorage();
+    this.sessionStorage = options.sessionStorage ?? createDefaultSessionStorage();
+    this.fetchImpl = options.fetchImpl;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.deviceName = options.deviceName ?? "real-coffee-chrome";
+  }
+
+  private createHttpClient(baseUrl: string): VaultwardenHttpClient {
+    return new VaultwardenHttpClient(baseUrl, { fetchImpl: this.fetchImpl });
+  }
+
+  private async loadStoredAccount(): Promise<StoredAccount | null> {
+    const res = await this.localStorage.get<Record<string, unknown>>(ACCOUNT_STORAGE_KEY);
+    const account = res[ACCOUNT_STORAGE_KEY] as StoredAccount | undefined;
+    return account ?? null;
+  }
+
+  private async saveStoredAccount(account: StoredAccount): Promise<void> {
+    await this.localStorage.set({ [ACCOUNT_STORAGE_KEY]: account });
+  }
+
+  private async loadStoredCache(): Promise<WireSyncResponse | null> {
+    const res = await this.localStorage.get<Record<string, unknown>>(CACHE_STORAGE_KEY);
+    const cache = res[CACHE_STORAGE_KEY] as WireSyncResponse | undefined;
+    return cache ?? null;
+  }
+
+  private async saveStoredCache(syncPayload: WireSyncResponse): Promise<void> {
+    await this.localStorage.set({ [CACHE_STORAGE_KEY]: syncPayload });
+  }
+
+  private async loadStoredFrecency(): Promise<Record<string, WasmFrecencyEntry>> {
+    const res = await this.localStorage.get<Record<string, unknown>>(FRECENCY_STORAGE_KEY);
+    const map = res[FRECENCY_STORAGE_KEY] as Record<string, WasmFrecencyEntry> | undefined;
+    return map ?? {};
+  }
+
+  private async recordUsage(itemId: string): Promise<void> {
+    const map = await this.loadStoredFrecency();
+    const existing = map[itemId];
+    const nowUnixSecs = Math.floor(this.nowMs() / 1000);
+    map[itemId] = {
+      useCount: (existing?.useCount ?? 0) + 1,
+      lastUsedUnixSecs: nowUnixSecs,
+    };
+    await this.localStorage.set({ [FRECENCY_STORAGE_KEY]: map });
+  }
+
+  private async loadRememberToken(accountKey: string): Promise<string | null> {
+    const res = await this.localStorage.get<Record<string, unknown>>(REMEMBER_STORAGE_KEY);
+    const map = res[REMEMBER_STORAGE_KEY] as Record<string, string> | undefined;
+    return map?.[accountKey] ?? null;
+  }
+
+  private async saveRememberToken(accountKey: string, token: string): Promise<void> {
+    const res = await this.localStorage.get<Record<string, unknown>>(REMEMBER_STORAGE_KEY);
+    const map = (res[REMEMBER_STORAGE_KEY] as Record<string, string> | undefined) ?? {};
+    map[accountKey] = token;
+    await this.localStorage.set({ [REMEMBER_STORAGE_KEY]: map });
+  }
+
+  private async saveEncryptedTokens(userKeyB64: string, tokens: StoredTokens): Promise<void> {
+    const blob = await encryptJsonWithUserKey(userKeyB64, tokens);
+    await this.localStorage.set({ [TOKENS_STORAGE_KEY]: blob });
+  }
+
+  private async loadEncryptedTokens(userKeyB64: string): Promise<StoredTokens | null> {
+    const res = await this.localStorage.get<Record<string, unknown>>(TOKENS_STORAGE_KEY);
+    const blob = res[TOKENS_STORAGE_KEY] as EncryptedBlob | undefined;
+    if (!blob) {
+      return null;
+    }
+    try {
+      return await decryptJsonWithUserKey<StoredTokens>(userKeyB64, blob);
+    } catch {
+      return null;
+    }
+  }
+
+  private async saveSessionMaterial(userKeyB64: string, verifier: string): Promise<void> {
+    const wrappingKey = generateRandomBase64Key(64);
+    const wrapped = await this.wasm.unlockWithKeys({
+      userKey: userKeyB64,
+      verifier,
+      wrappingKey,
+    });
+    if (!wrapped.wrappedUserKey) {
+      throw new VaultError("internalError", "Failed to wrap user key for session storage");
+    }
+    const material: StoredSessionMaterial = {
+      wrappedUserKey: wrapped.wrappedUserKey,
+      wrappingKey,
+    };
+    await this.sessionStorage.set({ [SESSION_KEY_STORAGE_KEY]: material });
+  }
+
+  private async tryRestoreSession(): Promise<UnlockedContext | null> {
+    if (this.unlocked) {
+      return this.unlocked;
+    }
+    const account = await this.loadStoredAccount();
+    if (!account) {
+      return null;
+    }
+    const sessionRes = await this.sessionStorage.get<Record<string, unknown>>(
+      SESSION_KEY_STORAGE_KEY,
+    );
+    const sessionMaterial = sessionRes[SESSION_KEY_STORAGE_KEY] as
+      | StoredSessionMaterial
+      | undefined;
+    if (!sessionMaterial?.wrappedUserKey || !sessionMaterial?.wrappingKey) {
+      return null;
+    }
+
+    try {
+      const unwrapped = await this.wasm.unlockWithKeys({
+        stretchedKey: sessionMaterial.wrappingKey,
+        protectedKey: sessionMaterial.wrappedUserKey,
+        verifier: account.verifier,
+      });
+      const syncPayload = await this.loadStoredCache();
+      let items: VaultItem[] = [];
+      let folders: VaultFolder[] = [];
+      let profile: WasmVaultProfile | null = null;
+      if (syncPayload) {
+        const decrypted = await this.wasm.decryptSyncPayload({
+          state: unwrapped.state,
+          sync: syncPayload,
+        });
+        items = decrypted.items.map(fromWasmVaultItem);
+        folders = decrypted.folders;
+        profile = decrypted.profile;
+      }
+      const tokens = await this.loadEncryptedTokens(unwrapped.userKey);
+      this.unlocked = {
+        account,
+        state: unwrapped.state,
+        items,
+        folders,
+        profile,
+        syncPayload,
+        tokens,
+      };
+      return this.unlocked;
+    } catch {
+      await this.sessionStorage.remove(SESSION_KEY_STORAGE_KEY);
+      return null;
+    }
+  }
+
+  private async ensureUnlocked(): Promise<UnlockedContext> {
+    const account = await this.loadStoredAccount();
+    if (!account) {
+      this.unlocked = null;
+      throw new VaultError("notSignedIn", "Account is signed out");
+    }
+    const restored = await this.tryRestoreSession();
+    if (!restored) {
+      throw new VaultError("locked", "Vault is locked");
+    }
+    return restored;
+  }
+
+  async getStatus(nativeAvailable = false): Promise<VaultStatus> {
+    const account = await this.loadStoredAccount();
+    let version: string | null = null;
+    try {
+      version = (await this.wasm.version()).version;
+    } catch {
+      version = null;
+    }
+
+    if (!account) {
+      this.unlocked = null;
+      return {
+        status: "signedOut",
+        transport: "wasm",
+        nativeAvailable,
+        email: null,
+        baseUrl: null,
+        canUnlockWithBiometrics: false,
+        lastSyncAt: null,
+        version,
+      };
+    }
+
+    const restored = await this.tryRestoreSession();
+    return {
+      status: restored ? "unlocked" : "locked",
+      transport: "wasm",
+      nativeAvailable,
+      email: account.email,
+      baseUrl: account.baseUrl,
+      canUnlockWithBiometrics: false,
+      lastSyncAt: account.lastSyncAt,
+      version,
+    };
+  }
+
+  async signIn(params: StandaloneSignInParams): Promise<SignInResult> {
+    const normalizedEmail = normalizeEmail(params.email);
+    if (!normalizedEmail) {
+      throw new VaultError("invalidRequest", "Email cannot be empty");
+    }
+    if (!params.masterPassword) {
+      throw new VaultError("invalidRequest", "Master password cannot be empty");
+    }
+
+    const http = this.createHttpClient(params.baseUrl);
+    const normalizedBaseUrl = http.getNormalizedBaseUrl();
+    const accountKey = `${normalizedBaseUrl}|${normalizedEmail}`;
+    const deviceIdentifier = crypto.randomUUID();
+
+    const preloginKdf = await http.prelogin(normalizedEmail);
+    let proof = await this.wasm
+      .deriveLoginProof({
+        email: normalizedEmail,
+        masterPassword: params.masterPassword,
+        kdf: preloginKdf,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err, [params.masterPassword]);
+      });
+
+    let effectiveTwoFactor = params.twoFactor;
+    if (!effectiveTwoFactor) {
+      const rememberedToken = await this.loadRememberToken(accountKey);
+      if (rememberedToken) {
+        effectiveTwoFactor = { provider: 5, token: rememberedToken, remember: false };
+      }
+    }
+
+    const loginOutcome = await http.login({
+      email: normalizedEmail,
+      masterPasswordHash: proof.masterPasswordHash,
+      deviceIdentifier,
+      deviceName: this.deviceName,
+      twoFactor: effectiveTwoFactor,
+    });
+
+    if (loginOutcome.kind === "twoFactorRequired") {
+      return {
+        status: "twoFactorRequired",
+        challenge: loginOutcome.challenge,
+      };
+    }
+
+    const session: HttpAuthSession = loginOutcome.session;
+    const effectiveKdf = session.kdf ?? preloginKdf;
+    if (!kdfEqual(effectiveKdf, preloginKdf)) {
+      proof = await this.wasm
+        .deriveLoginProof({
+          email: normalizedEmail,
+          masterPassword: params.masterPassword,
+          kdf: effectiveKdf,
+        })
+        .catch((err: unknown) => {
+          throw mapWasmError(err, [params.masterPassword]);
+        });
+    }
+
+    let encryptedUserKey = session.encryptedUserKey;
+    let initialSync: WireSyncResponse | null = null;
+    if (!encryptedUserKey) {
+      initialSync = await http.sync(session.accessToken);
+      encryptedUserKey = initialSync.profile?.key ?? null;
+    }
+    if (!encryptedUserKey) {
+      throw new VaultError("authFailed", "Server response missing encrypted user key");
+    }
+
+    const unlockedKeys = await this.wasm
+      .unlockWithKeys({
+        stretchedKey: proof.stretchedKey,
+        protectedKey: encryptedUserKey,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err, [params.masterPassword]);
+      });
+
+    const userId =
+      initialSync?.profile?.id ?? extractJwtSubject(session.accessToken);
+
+    let lastSyncAt: string | null = null;
+    let lastSyncAtMs: number | null = null;
+    let items: VaultItem[] = [];
+    let folders: VaultFolder[] = [];
+    let profile: WasmVaultProfile | null = null;
+
+    if (initialSync) {
+      const decrypted = await this.wasm.decryptSyncPayload({
+        state: unlockedKeys.state,
+        sync: initialSync,
+      });
+      items = decrypted.items.map(fromWasmVaultItem);
+      folders = decrypted.folders;
+      profile = decrypted.profile;
+      lastSyncAtMs = this.nowMs();
+      lastSyncAt = new Date(lastSyncAtMs).toISOString();
+      await this.saveStoredCache(initialSync);
+    }
+
+    const account: StoredAccount = {
+      baseUrl: normalizedBaseUrl,
+      email: normalizedEmail,
+      userId,
+      kdf: effectiveKdf,
+      encryptedUserKey,
+      verifier: unlockedKeys.verifier,
+      deviceIdentifier,
+      lastSyncAt,
+      lastSyncAtMs,
+    };
+
+    const tokens: StoredTokens = {
+      accessToken: session.accessToken,
+      refreshToken: session.refreshToken,
+    };
+
+    await this.saveStoredAccount(account);
+    await this.saveEncryptedTokens(unlockedKeys.userKey, tokens);
+    await this.saveSessionMaterial(unlockedKeys.userKey, unlockedKeys.verifier);
+
+    if (session.twoFactorToken && params.twoFactor?.remember) {
+      await this.saveRememberToken(accountKey, session.twoFactorToken);
+    }
+
+    this.unlocked = {
+      account,
+      state: unlockedKeys.state,
+      items,
+      folders,
+      profile,
+      syncPayload: initialSync,
+      tokens,
+    };
+
+    const vaultStatus = await this.getStatus();
+    return { status: "unlocked", vaultStatus };
+  }
+
+  async unlockWithPassword(masterPassword: string): Promise<VaultStatus> {
+    if (!masterPassword) {
+      throw new VaultError("invalidRequest", "Master password cannot be empty");
+    }
+    const account = await this.loadStoredAccount();
+    if (!account) {
+      throw new VaultError("notSignedIn", "Account is signed out");
+    }
+
+    const proof = await this.wasm
+      .deriveLoginProof({
+        email: account.email,
+        masterPassword,
+        kdf: account.kdf,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err, [masterPassword]);
+      });
+
+    const unlockedKeys = await this.wasm
+      .unlockWithKeys({
+        stretchedKey: proof.stretchedKey,
+        protectedKey: account.encryptedUserKey,
+        verifier: account.verifier,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err, [masterPassword]);
+      });
+
+    const syncPayload = await this.loadStoredCache();
+    let items: VaultItem[] = [];
+    let folders: VaultFolder[] = [];
+    let profile: WasmVaultProfile | null = null;
+    if (syncPayload) {
+      const decrypted = await this.wasm.decryptSyncPayload({
+        state: unlockedKeys.state,
+        sync: syncPayload,
+      });
+      items = decrypted.items.map(fromWasmVaultItem);
+      folders = decrypted.folders;
+      profile = decrypted.profile;
+    }
+    const tokens = await this.loadEncryptedTokens(unlockedKeys.userKey);
+    await this.saveSessionMaterial(unlockedKeys.userKey, unlockedKeys.verifier);
+
+    this.unlocked = {
+      account,
+      state: unlockedKeys.state,
+      items,
+      folders,
+      profile,
+      syncPayload,
+      tokens,
+    };
+
+    return this.getStatus();
+  }
+
+  async lock(): Promise<VaultStatus> {
+    const account = await this.loadStoredAccount();
+    this.unlocked = null;
+    await this.sessionStorage.remove(SESSION_KEY_STORAGE_KEY);
+    if (!account) {
+      throw new VaultError("notSignedIn", "Account is signed out");
+    }
+    return this.getStatus();
+  }
+
+  async signOut(): Promise<VaultStatus> {
+    this.unlocked = null;
+    await this.sessionStorage.remove(SESSION_KEY_STORAGE_KEY);
+    await this.localStorage.remove([
+      ACCOUNT_STORAGE_KEY,
+      CACHE_STORAGE_KEY,
+      TOKENS_STORAGE_KEY,
+      FRECENCY_STORAGE_KEY,
+      REMEMBER_STORAGE_KEY,
+    ]);
+    return this.getStatus();
+  }
+
+  private async withAccessToken<T>(
+    ctx: UnlockedContext,
+    fn: (http: VaultwardenHttpClient, accessToken: string) => Promise<T>,
+  ): Promise<T> {
+    if (!ctx.tokens?.accessToken) {
+      throw new VaultError("authFailed", "Missing access token; sign in required");
+    }
+    const http = this.createHttpClient(ctx.account.baseUrl);
+    try {
+      return await fn(http, ctx.tokens.accessToken);
+    } catch (error) {
+      if (
+        error instanceof VaultError &&
+        error.code === "authFailed" &&
+        ctx.tokens.refreshToken
+      ) {
+        const refreshed = await http.refreshToken(ctx.tokens.refreshToken);
+        const nextTokens: StoredTokens = {
+          accessToken: refreshed.accessToken,
+          refreshToken: refreshed.refreshToken ?? ctx.tokens.refreshToken,
+        };
+        ctx.tokens = nextTokens;
+        await this.saveEncryptedTokens(ctx.state.userKey, nextTokens);
+        return await fn(http, nextTokens.accessToken);
+      }
+      throw error;
+    }
+  }
+
+  async sync(): Promise<SyncResult> {
+    if (this.syncInFlight) {
+      return this.syncInFlight;
+    }
+    const run = this.performSync();
+    this.syncInFlight = run;
+    try {
+      return await run;
+    } finally {
+      this.syncInFlight = null;
+    }
+  }
+
+  private async performSync(): Promise<SyncResult> {
+    const ctx = await this.ensureUnlocked();
+    const syncPayload = await this.withAccessToken(ctx, (http, token) => http.sync(token));
+    const decrypted = await this.wasm
+      .decryptSyncPayload({
+        state: ctx.state,
+        sync: syncPayload,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+
+    const syncedAtMs = this.nowMs();
+    const lastSyncAt = new Date(syncedAtMs).toISOString();
+    const nextAccount: StoredAccount = {
+      ...ctx.account,
+      userId: decrypted.profile?.id ?? ctx.account.userId,
+      email: decrypted.profile?.email ? normalizeEmail(decrypted.profile.email) : ctx.account.email,
+      kdf: decrypted.profile?.kdf ?? ctx.account.kdf,
+      encryptedUserKey: syncPayload.profile?.key ?? ctx.account.encryptedUserKey,
+      lastSyncAt,
+      lastSyncAtMs: syncedAtMs,
+    };
+
+    ctx.account = nextAccount;
+    ctx.syncPayload = syncPayload;
+    ctx.items = decrypted.items.map(fromWasmVaultItem);
+    ctx.folders = decrypted.folders;
+    ctx.profile = decrypted.profile;
+
+    await this.saveStoredAccount(nextAccount);
+    await this.saveStoredCache(syncPayload);
+
+    return {
+      ciphers: syncPayload.ciphers?.length ?? 0,
+      folders: syncPayload.folders?.length ?? 0,
+      collections: syncPayload.collections?.length ?? 0,
+      syncedAtMs,
+      lastSyncAt,
+    };
+  }
+
+  async listItemsForUri(uri: string, matchMode?: UriMatchMode): Promise<VaultItemSummary[]> {
+    const trimmed = uri.trim();
+    if (!trimmed) {
+      throw new VaultError("invalidRequest", "URI is required");
+    }
+    const ctx = await this.ensureUnlocked();
+    const frecency = await this.loadStoredFrecency();
+    const res = await this.wasm
+      .searchItems({
+        items: ctx.items.map(toWasmVaultItem),
+        query: "",
+        contextUri: trimmed,
+        folders: ctx.folders,
+        frecency,
+        nowUnixSecs: Math.floor(this.nowMs() / 1000),
+        defaultUriMatchMode: matchMode ?? "baseDomain",
+        includeDeleted: false,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+    return res.hits.filter((hit) => hit.domainMatched).map(makeSummaryFromHit);
+  }
+
+  async searchItems(
+    query: string,
+    contextUri?: string,
+    includeDeleted = false,
+  ): Promise<VaultItemSummary[]> {
+    const ctx = await this.ensureUnlocked();
+    const frecency = await this.loadStoredFrecency();
+    const res = await this.wasm
+      .searchItems({
+        items: ctx.items.map(toWasmVaultItem),
+        query,
+        contextUri,
+        folders: ctx.folders,
+        frecency,
+        nowUnixSecs: Math.floor(this.nowMs() / 1000),
+        includeDeleted,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+    return res.hits.map(makeSummaryFromHit);
+  }
+
+  async getItem(
+    id: string,
+    options: { recordUsage?: boolean; includeDeleted?: boolean } = {},
+  ): Promise<VaultItem> {
+    const trimmedId = id.trim();
+    if (!trimmedId) {
+      throw new VaultError("invalidRequest", "Item id is required");
+    }
+    const ctx = await this.ensureUnlocked();
+    const includeDeleted = options.includeDeleted ?? false;
+    const item = ctx.items.find(
+      (entry) => entry.id === trimmedId && (includeDeleted || entry.deletedDate === null),
+    );
+    if (!item) {
+      throw new VaultError("notFound", "Vault item not found");
+    }
+    if (options.recordUsage) {
+      await this.recordUsage(item.id);
+    }
+
+    let totpCode: TotpCode | null = null;
+    const rawTotp = item.login?.totp?.trim();
+    if (rawTotp) {
+      try {
+        const wasmTotp = await this.wasm.generateTotp({
+          rawSecret: rawTotp,
+          timestampSecs: Math.floor(this.nowMs() / 1000),
+        });
+        totpCode = fromWasmTotpCode(wasmTotp);
+      } catch {
+        totpCode = null;
+      }
+    }
+
+    return { ...item, totpCode };
+  }
+
+  async listFolders(): Promise<VaultFolder[]> {
+    const ctx = await this.ensureUnlocked();
+    return [...ctx.folders];
+  }
+
+  async generateTotp(params: {
+    itemId?: string;
+    id?: string;
+    secret?: string;
+    timestampSecs?: number;
+  }): Promise<TotpCode> {
+    const targetId = (params.itemId ?? params.id)?.trim();
+    const timestampSecs = params.timestampSecs ?? Math.floor(this.nowMs() / 1000);
+
+    if (targetId) {
+      const ctx = await this.ensureUnlocked();
+      const item = ctx.items.find((entry) => entry.id === targetId && entry.deletedDate === null);
+      if (!item) {
+        throw new VaultError("notFound", "Vault item not found");
+      }
+      const rawSecret = item.login?.totp?.trim();
+      if (!rawSecret) {
+        throw new VaultError("notFound", "Item does not have TOTP configured");
+      }
+      const wasmTotp = await this.wasm
+        .generateTotp({ rawSecret, timestampSecs })
+        .catch((err: unknown) => {
+          throw mapWasmError(err, [rawSecret]);
+        });
+      return fromWasmTotpCode(wasmTotp);
+    }
+
+    const rawSecret = params.secret?.trim();
+    if (!rawSecret) {
+      throw new VaultError("invalidRequest", "Either itemId or secret is required");
+    }
+    const wasmTotp = await this.wasm
+      .generateTotp({ rawSecret, timestampSecs })
+      .catch((err: unknown) => {
+        throw mapWasmError(err, [rawSecret]);
+      });
+    return fromWasmTotpCode(wasmTotp);
+  }
+
+  async createItem(newItem: NewVaultItem): Promise<VaultItem> {
+    const trimmedName = newItem.name.trim();
+    if (!trimmedName) {
+      throw new VaultError("invalidRequest", "Item name cannot be empty");
+    }
+    const ctx = await this.ensureUnlocked();
+    const wasmItem = toWasmNewVaultItem({ ...newItem, name: trimmedName });
+    const encrypted = await this.wasm
+      .encryptNewItem({
+        state: ctx.state,
+        item: wasmItem,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+
+    if (!encrypted.cipherRequest.encryptedFor && ctx.account.userId) {
+      encrypted.cipherRequest.encryptedFor = ctx.account.userId;
+    }
+
+    const createdWire = await this.withAccessToken(ctx, (http, token) =>
+      http.createCipher(token, encrypted.cipherRequest),
+    );
+
+    const decrypted = await this.wasm
+      .decryptSyncPayload({
+        state: ctx.state,
+        sync: { object: "sync", ciphers: [createdWire] },
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+
+    const createdItem = decrypted.items[0] ? fromWasmVaultItem(decrypted.items[0]) : null;
+    if (!createdItem) {
+      throw new VaultError("internalError", "Failed to decrypt created cipher");
+    }
+
+    const nextCiphers = [...(ctx.syncPayload?.ciphers ?? []), createdWire];
+    const nextSync: WireSyncResponse = {
+      ...(ctx.syncPayload ?? { object: "sync" }),
+      ciphers: nextCiphers,
+    };
+    ctx.syncPayload = nextSync;
+    ctx.items = [...ctx.items, createdItem];
+    await this.saveStoredCache(nextSync);
+
+    return createdItem;
+  }
+
+  async updateItem(update: UpdateVaultItem): Promise<VaultItem> {
+    const trimmedId = update.id.trim();
+    if (!trimmedId) {
+      throw new VaultError("invalidRequest", "Item id is required");
+    }
+    const ctx = await this.ensureUnlocked();
+    const existingItem = ctx.items.find(
+      (entry) => entry.id === trimmedId && entry.deletedDate === null,
+    );
+    const existingWire: WireCipher | undefined = ctx.syncPayload?.ciphers?.find(
+      (cipher) => cipher.id === trimmedId,
+    );
+    if (!existingItem || !existingWire) {
+      throw new VaultError("notFound", "Vault item not found");
+    }
+
+    if (
+      update.revisionDate !== undefined &&
+      update.revisionDate !== existingWire.revisionDate
+    ) {
+      throw new VaultError(
+        "conflict",
+        "Cipher revision date does not match cached state; sync and retry",
+      );
+    }
+
+    const merged = mergeUpdatedItem(existingItem, update);
+    const encrypted = await this.wasm
+      .encryptUpdateItem({
+        state: ctx.state,
+        existingCipher: existingWire,
+        item: toWasmVaultItem(merged),
+        nowUnixSecs: Math.floor(this.nowMs() / 1000),
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+
+    if (!encrypted.cipherRequest.encryptedFor && ctx.account.userId) {
+      encrypted.cipherRequest.encryptedFor = ctx.account.userId;
+    }
+
+    const updatedWire = await this.withAccessToken(ctx, (http, token) =>
+      http.updateCipher(token, trimmedId, encrypted.cipherRequest),
+    );
+
+    const decrypted = await this.wasm
+      .decryptSyncPayload({
+        state: ctx.state,
+        sync: { object: "sync", ciphers: [updatedWire] },
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+
+    const updatedItem = decrypted.items[0] ? fromWasmVaultItem(decrypted.items[0]) : null;
+    if (!updatedItem) {
+      throw new VaultError("internalError", "Failed to decrypt updated cipher");
+    }
+
+    const nextCiphers = (ctx.syncPayload?.ciphers ?? []).map((cipher) =>
+      cipher.id === trimmedId ? updatedWire : cipher,
+    );
+    const nextSync: WireSyncResponse = {
+      ...(ctx.syncPayload ?? { object: "sync" }),
+      ciphers: nextCiphers,
+    };
+    ctx.syncPayload = nextSync;
+    ctx.items = ctx.items.map((item) => (item.id === trimmedId ? updatedItem : item));
+    await this.saveStoredCache(nextSync);
+
+    return updatedItem;
+  }
+
+  async generatePassword(options: PasswordOptions = {}): Promise<{ password: string }> {
+    return this.wasm.generatePassword(options).catch((err: unknown) => {
+      throw mapWasmError(err);
+    });
+  }
+
+  async generatePassphrase(options: PassphraseOptions = {}): Promise<{ passphrase: string }> {
+    return this.wasm.generatePassphrase(options).catch((err: unknown) => {
+      throw mapWasmError(err);
+    });
+  }
+
+  async isApiKeyNote(item: VaultItem): Promise<boolean> {
+    const res = await this.wasm
+      .isApiKeyNote({ item: toWasmVaultItem(item) })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+    return res.isApiKeyNote;
+  }
+
+  async extractApiKeyNote(item: VaultItem): Promise<ApiKeyNote | null> {
+    const res = await this.wasm
+      .extractApiKeyNote({ item: toWasmVaultItem(item) })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+    return res.apiKeyNote;
+  }
+
+  async listApiKeyNotes(): Promise<ApiKeyNote[]> {
+    const ctx = await this.ensureUnlocked();
+    const notes: ApiKeyNote[] = [];
+    for (const item of ctx.items) {
+      if (item.deletedDate !== null || cipherTypeToCode(item.cipherType) !== 2) {
+        continue;
+      }
+      const extracted = await this.extractApiKeyNote(item);
+      if (extracted) {
+        notes.push(extracted);
+      }
+    }
+    return notes;
+  }
+
+  async createApiKeyNote(spec: NewApiKeyNote): Promise<VaultItem> {
+    const built = await this.wasm.buildApiKeyItem(spec).catch((err: unknown) => {
+      throw mapWasmError(err, [spec.credential]);
+    });
+    const converted = fromWasmVaultItem({ ...built.item, id: "" });
+    return this.createItem({
+      organizationId: converted.organizationId,
+      folderId: converted.folderId,
+      cipherType: converted.cipherType,
+      name: converted.name,
+      notes: converted.notes,
+      favorite: converted.favorite,
+      reprompt: converted.reprompt,
+      fields: converted.fields,
+      secureNote: converted.secureNote,
+    });
+  }
+
+  async analyzeVault(): Promise<WatchtowerReport> {
+    const ctx = await this.ensureUnlocked();
+    const res = await this.wasm
+      .analyzeVault({ items: ctx.items.map(toWasmVaultItem) })
+      .catch((err: unknown) => {
+        throw mapWasmError(err);
+      });
+    return res.report;
+  }
+}

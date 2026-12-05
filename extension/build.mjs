@@ -1,0 +1,73 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+
+const extensionDir = path.dirname(fileURLToPath(import.meta.url));
+const distDir = path.join(extensionDir, "dist");
+const wasmSrc = path.join(extensionDir, "wasm", "rc_wasm.wasm");
+
+if (!fs.existsSync(wasmSrc)) {
+  throw new Error(
+    `Missing ${wasmSrc}. Run ./scripts/build-extension-wasm.sh before building the extension.`,
+  );
+}
+
+fs.rmSync(distDir, { recursive: true, force: true });
+fs.mkdirSync(path.join(distDir, "wasm"), { recursive: true });
+
+const sharedBuildOptions = {
+  bundle: true,
+  platform: "browser",
+  target: ["chrome120"],
+  sourcemap: false,
+  logLevel: "silent",
+};
+
+await Promise.all([
+  build({
+    ...sharedBuildOptions,
+    format: "esm",
+    entryPoints: [path.join(extensionDir, "src", "background", "index.ts")],
+    outfile: path.join(distDir, "background.js"),
+  }),
+  build({
+    ...sharedBuildOptions,
+    format: "esm",
+    entryPoints: [path.join(extensionDir, "src", "popup", "index.ts")],
+    outfile: path.join(distDir, "popup.js"),
+  }),
+  build({
+    ...sharedBuildOptions,
+    format: "iife",
+    entryPoints: [path.join(extensionDir, "src", "content", "index.ts")],
+    outfile: path.join(distDir, "content.js"),
+  }),
+  build({
+    ...sharedBuildOptions,
+    format: "esm",
+    entryPoints: [path.join(extensionDir, "src", "offscreen", "index.ts")],
+    outfile: path.join(distDir, "offscreen.js"),
+  }),
+]);
+
+const staticCopies = [
+  [path.join(extensionDir, "manifest.json"), path.join(distDir, "manifest.json")],
+  [
+    path.join(extensionDir, "src", "popup", "popup.html"),
+    path.join(distDir, "popup.html"),
+  ],
+  [
+    path.join(extensionDir, "src", "popup", "popup.css"),
+    path.join(distDir, "popup.css"),
+  ],
+  [
+    path.join(extensionDir, "src", "offscreen", "offscreen.html"),
+    path.join(distDir, "offscreen.html"),
+  ],
+  [wasmSrc, path.join(distDir, "wasm", "rc_wasm.wasm")],
+];
+
+for (const [src, dst] of staticCopies) {
+  fs.copyFileSync(src, dst);
+}

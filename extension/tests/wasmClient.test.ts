@@ -1,0 +1,225 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { WasmClient, WasmError } from "../src/wasm/client.ts";
+import { readBuiltWasmBytes } from "./testHelpers.ts";
+
+const PROTECTED_KEY =
+  "2.AAECAwQFBgcICQoLDA0ODw==|MmwByc6jwaa1PsI5Tyu7hdD1I2uHvAL/ia+XPKWG73ecH4pftYNprN7Twmmr1/YEg8oJZJ1WH7EY5GbnjfNEaC6LYUIdtpEdA+5U9bUe76w=|3ijlPB0xtF4+kw3FPTGfTYzIDNeM1QdNUEqPhw0k/I0=";
+
+test("WasmClient executes real rc_wasm.wasm operations via ArrayBuffer fallback", async () => {
+  const client = await WasmClient.fromBytes(readBuiltWasmBytes());
+
+  const version = await client.version();
+  assert.equal(typeof version.version, "string");
+  assert.ok(version.version.length > 0);
+
+  const proof = await client.deriveLoginProof({
+    email: "  Alice.Example@Bitwarden.COM \n",
+    masterPassword: "correct horse battery staple",
+    kdf: { type: "pbkdf2", iterations: 1000 },
+  });
+  assert.equal(
+    proof.masterPasswordHash,
+    "ZqulHWNQKRHlebn6I4uxyE5789745+hYNwO8xqaWg14=",
+  );
+
+  const wrappingBytes = new Uint8Array(64);
+  for (let i = 0; i < 64; i += 1) {
+    wrappingBytes[i] = (i + 17) & 0xff;
+  }
+  const wrappingKey = Buffer.from(wrappingBytes).toString("base64");
+
+  const unlocked = await client.unlockWithKeys({
+    stretchedKey: proof.stretchedKey,
+    protectedKey: PROTECTED_KEY,
+    wrappingKey,
+  });
+  assert.ok(unlocked.verifier.startsWith("2."));
+  assert.ok(unlocked.wrappedUserKey?.startsWith("2."));
+
+  const unwrapped = await client.unlockWithKeys({
+    stretchedKey: wrappingKey,
+    protectedKey: unlocked.wrappedUserKey,
+    verifier: unlocked.verifier,
+  });
+  assert.equal(unwrapped.userKey, unlocked.userKey);
+
+  const encryptedNew = await client.encryptNewItem({
+    state: unlocked.state,
+    item: {
+      cipherType: 1,
+      folderId: "folder-1",
+      name: "GitHub",
+      notes: "wasm client note",
+      favorite: true,
+      login: {
+        username: "octocat",
+        password: "INITIAL_PASSWORD_1",
+        totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        uris: [{ uri: "https://github.com/login", matchType: 0 }],
+      },
+    },
+  });
+  const req = encryptedNew.cipherRequest;
+  assert.equal(req.type, 1);
+  assert.notEqual(req.name, "GitHub");
+
+  const syntheticCipher = {
+    object: "cipher",
+    id: "cipher-1",
+    folderId: req.folderId ?? null,
+    type: req.type,
+    name: req.name,
+    notes: req.notes ?? null,
+    favorite: req.favorite,
+    login: {
+      ...(req.login ?? {}),
+      futureLoginField: "preserved",
+    },
+    revisionDate: "2026-05-01T00:00:00Z",
+    futureCipherField: { keep: true },
+  };
+
+  const decrypted = await client.decryptSyncPayload({
+    state: unlocked.state,
+    sync: {
+      object: "sync",
+      profile: {
+        object: "profile",
+        id: "user-1",
+        email: "alice.example@bitwarden.com",
+        kdf: 0,
+        kdfIterations: 1000,
+      },
+      folders: [],
+      collections: [],
+      ciphers: [syntheticCipher],
+    },
+  });
+  assert.equal(decrypted.items.length, 1);
+  const item = decrypted.items[0];
+  assert.ok(item);
+  assert.equal(item.name, "GitHub");
+  assert.equal(item.login?.password, "INITIAL_PASSWORD_1");
+
+  const rotated = {
+    ...item,
+    login: {
+      ...item.login!,
+      password: "ROTATED_PASSWORD_2",
+    },
+  };
+  const updated = await client.encryptUpdateItem({
+    state: unlocked.state,
+    existingCipher: syntheticCipher,
+    item: rotated,
+    nowUnixSecs: 1770000000,
+  });
+  assert.deepEqual(updated.cipherRequest.futureCipherField, { keep: true });
+  assert.equal(updated.cipherRequest.login?.futureLoginField, "preserved");
+  assert.equal(updated.cipherRequest.passwordHistory?.length, 1);
+
+  const matched = await client.matchingItems({
+    targetUri: "https://gist.github.com/octocat",
+    items: decrypted.items,
+  });
+  assert.equal(matched.items.length, 1);
+
+  const searched = await client.searchItems({
+    items: decrypted.items,
+    query: "git",
+    contextUri: "https://gist.github.com/",
+  });
+  assert.equal(searched.hits.length, 1);
+  assert.equal(searched.hits[0]?.domainMatched, true);
+
+  const totp = await client.generateTotp({
+    rawSecret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+    timestampSecs: 59,
+  });
+  assert.equal(totp.code, "287082");
+  assert.equal(totp.period, 30);
+  assert.equal(totp.remainingSecs, 1);
+
+  const pw = await client.generatePassword({
+    length: 22,
+    uppercase: { enabled: true, minCount: 2 },
+    lowercase: { enabled: true, minCount: 2 },
+    digits: { enabled: true, minCount: 2 },
+    symbols: { enabled: true, minCount: 2 },
+    excludeAmbiguous: true,
+  });
+  assert.equal(pw.password.length, 22);
+
+  const phrase = await client.generatePassphrase({
+    wordCount: 5,
+    separator: "-",
+    capitalize: true,
+    includeNumber: true,
+  });
+  assert.equal(phrase.passphrase.split("-").length, 5);
+
+  const builtApiKey = await client.buildApiKeyItem({
+    name: "Stripe",
+    credential: "sk_test_1234567890",
+  });
+  const apiItem = { ...builtApiKey.item, id: "api-1" };
+  const isApi = await client.isApiKeyNote({ item: apiItem });
+  assert.equal(isApi.isApiKeyNote, true);
+  const extracted = await client.extractApiKeyNote({ item: apiItem });
+  assert.equal(extracted.apiKeyNote?.itemId, "api-1");
+
+  const report = await client.analyzeVault({ items: decrypted.items });
+  assert.equal(report.report.totalLogins, 1);
+});
+
+test("WasmClient uses WebAssembly.instantiateStreaming when available and redacts secrets on error", async () => {
+  const bytes = readBuiltWasmBytes();
+  let streamingCalled = false;
+  const originalInstantiateStreaming = WebAssembly.instantiateStreaming;
+
+  Object.defineProperty(WebAssembly, "instantiateStreaming", {
+    configurable: true,
+    value: async (
+      source: Response | PromiseLike<Response>,
+      imports: WebAssembly.Imports,
+    ) => {
+      streamingCalled = true;
+      const resp = await source;
+      const buf = await resp.arrayBuffer();
+      return WebAssembly.instantiate(buf, imports);
+    },
+  });
+
+  try {
+    const client = await WasmClient.fromUrl("https://extension.local/wasm/rc_wasm.wasm", {
+      fetchImpl: async () =>
+        new Response(new Uint8Array(bytes), {
+          status: 200,
+          headers: { "Content-Type": "application/wasm" },
+        }),
+    });
+    assert.equal(streamingCalled, true);
+
+    const secretCanary = "CANARY_SECRET_PASSWORD_987";
+    await assert.rejects(
+      () =>
+        client.deriveLoginProof({
+          email: "alice@example.com",
+          masterPassword: secretCanary,
+          kdf: { type: "pbkdf2", iterations: 0 },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof WasmError);
+        assert.equal(err.code, "invalid_input");
+        assert.equal(err.message.includes(secretCanary), false);
+        return true;
+      },
+    );
+  } finally {
+    Object.defineProperty(WebAssembly, "instantiateStreaming", {
+      configurable: true,
+      value: originalInstantiateStreaming,
+    });
+  }
+});
