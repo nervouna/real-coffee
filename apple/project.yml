@@ -3,13 +3,13 @@ options:
   bundleIdPrefix: com.nervouna
   deploymentTarget:
     macOS: "14.0"
+    iOS: "17.0"
 packages:
   RealCoffeeKit:
     path: Packages/RealCoffeeKit
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MACOSX_DEPLOYMENT_TARGET: "14.0"
     SWIFT_STRICT_CONCURRENCY: complete
 targets:
   RealCoffee:
@@ -30,6 +30,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee
         PRODUCT_NAME: RealCoffee
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: "Real Coffee"
         INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.utilities"
@@ -54,6 +55,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.autofill
         PRODUCT_NAME: RealCoffeeAutoFill
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: RealCoffeeAutoFill/Info.plist
         CODE_SIGN_ENTITLEMENTS: RealCoffeeAutoFill/RealCoffeeAutoFill.entitlements
@@ -81,6 +83,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.native-messaging-host
         PRODUCT_NAME: RealCoffeeNativeMessagingHost
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: RealCoffeeNativeMessagingHost/Info.plist
         CREATE_INFOPLIST_SECTION_IN_BINARY: YES
@@ -124,6 +127,48 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
         MACOSX_DEPLOYMENT_TARGET: "14.0"
+  RealCoffeeiOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: RealCoffeeiOS
+        excludes:
+          - RealCoffeeiOS.entitlements
+      - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
+      - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
+      - path: RealCoffeeApp/ViewModels/ItemEditorViewModel.swift
+      - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift
+    dependencies:
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.ios
+        PRODUCT_NAME: RealCoffeeiOS
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "Real Coffee"
+        INFOPLIST_KEY_NSFaceIDUsageDescription: "Real Coffee uses Face ID to unlock your encrypted vault."
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        CODE_SIGN_ENTITLEMENTS: RealCoffeeiOS/RealCoffeeiOS.entitlements
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+  RealCoffeeiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: RealCoffeeiOSTests
+    dependencies:
+      - target: RealCoffeeiOS
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
 schemes:
   RealCoffee:
     build:
@@ -137,3 +182,11 @@ schemes:
       targets:
         - RealCoffeeAppTests
         - RealCoffeeAutoFillTests
+  RealCoffeeiOS:
+    build:
+      targets:
+        RealCoffeeiOS: all
+        RealCoffeeiOSTests: [test]
+    test:
+      targets:
+        - RealCoffeeiOSTests
