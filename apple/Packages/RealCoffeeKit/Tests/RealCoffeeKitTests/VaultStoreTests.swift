@@ -556,6 +556,7 @@ struct VaultStoreTests {
             backend: keychainBackend
         )
         let clipboard = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 30)
+        biometrics.attach(to: keychainBackend)
         return VaultStore(
             environment: environment,
             keychainStore: keychain,
@@ -636,6 +637,9 @@ struct VaultStoreTests {
         engine.storedSessionTokens = nil
         try await store.unlockWithBiometrics()
         #expect(biometrics.callCount == 1)
+        #expect(biometrics.authenticateCallCount == 0)
+        #expect(keychainBackend.authenticatedLoadReasons == [KeychainStore.userKeyUnlockReason])
+        #expect(keychainBackend.plainLoadHistory.allSatisfy { $0.account != KeychainStore.userKeyAccount })
         #expect(engine.unlockWithUserKeyCalls == [engine.storedUserKey])
         #expect(engine.attachSessionCalls.count == 1)
         #expect(store.status == .unlocked)
@@ -938,6 +942,7 @@ struct VaultStoreTests {
         )
 
         let biometrics = MockBiometricAuthenticator(available: true, nextResult: .success(()))
+        biometrics.attach(to: keychainBackend)
         let environment = AppEnvironment(
             keychainService: "io.damao.realcoffee.test",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
@@ -1052,5 +1057,278 @@ struct VaultStoreTests {
         await #expect(throws: FfiError.SignedOut) {
             try await store.unlockWithBiometrics()
         }
+    }
+
+    private func makeStoreTempDir() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    private var userKeyQuery: KeychainLookupQuery {
+        KeychainLookupQuery(
+            service: "io.damao.realcoffee.test",
+            account: KeychainStore.userKeyAccount,
+            accessGroup: nil
+        )
+    }
+
+    @Test
+    @MainActor
+    func signInSavesUserKeyWithAccessControlMatchingPasscodeFallback() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = makeStore(keychainBackend: keychainBackend, pasteboard: pasteboard, tempDir: tempDir)
+
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        #expect(
+            keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.accessControl
+                == .biometryCurrentSetOrDevicePasscode
+        )
+
+        store.allowDevicePasscodeFallback = false
+        try await store.lock()
+        try await store.unlockWithPassword("MasterPassword!2026")
+        #expect(
+            keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.accessControl
+                == .biometryCurrentSet
+        )
+    }
+
+    @Test
+    @MainActor
+    func userKeySaveFailureDoesNotBlockPasswordUnlock() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = makeStore(keychainBackend: keychainBackend, pasteboard: pasteboard, tempDir: tempDir)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await store.lock()
+        try keychainBackend.delete(userKeyQuery)
+
+        keychainBackend.saveError = KeychainStoreError.osStatus(errSecParam)
+        try await store.unlockWithPassword("MasterPassword!2026")
+        #expect(store.status == .unlocked)
+        #expect(!store.hasBiometricKeyStored)
+    }
+
+    @Test
+    @MainActor
+    func turningBiometricUnlockOffDeletesUserKeyAndOnRestoresItWhileUnlocked() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = makeStore(keychainBackend: keychainBackend, pasteboard: pasteboard, tempDir: tempDir)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        #expect(store.hasBiometricKeyStored)
+        let writesBefore = keychainBackend.writeHistory.count
+
+        store.isBiometricUnlockEnabled = false
+        #expect(!store.hasBiometricKeyStored)
+        #expect(keychainBackend.deleteHistory.contains(userKeyQuery))
+        #expect(!(try keychainBackend.exists(userKeyQuery)))
+
+        store.isBiometricUnlockEnabled = true
+        for _ in 0..<200 where !store.hasBiometricKeyStored {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(store.hasBiometricKeyStored)
+        #expect(keychainBackend.writeHistory.count == writesBefore + 1)
+        #expect(try keychainBackend.exists(userKeyQuery))
+
+        try await store.lock()
+        store.isBiometricUnlockEnabled = false
+        store.isBiometricUnlockEnabled = true
+        #expect(!store.hasBiometricKeyStored)
+        #expect(!(try keychainBackend.exists(userKeyQuery)))
+    }
+
+    @Test
+    @MainActor
+    func changingPasscodeFallbackWhileLockedDropsKeyBoundToOldPolicy() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = makeStore(keychainBackend: keychainBackend, pasteboard: pasteboard, tempDir: tempDir)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await store.lock()
+
+        store.allowDevicePasscodeFallback = false
+        #expect(!store.hasBiometricKeyStored)
+        await #expect(throws: VaultStoreError.missingBiometricKey) {
+            try await store.unlockWithBiometrics()
+        }
+    }
+
+    @Test
+    @MainActor
+    func bootstrapRemovesLegacyUnprotectedUserKey() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let keychain = KeychainStore(service: "io.damao.realcoffee.test", backend: keychainBackend)
+        let engine = MockVaultEngine()
+        engine.currentStatus = .locked
+        engine.storedProfile = FfiVaultProfile(
+            id: "user-1",
+            name: "Alice",
+            email: "alice@example.com",
+            emailVerified: true,
+            premium: false,
+            masterPasswordHint: nil,
+            culture: nil,
+            twoFactorEnabled: false,
+            securityStamp: nil,
+            kdf: nil
+        )
+        try keychain.saveAccountMetadata(
+            KeychainAccountMetadata(
+                baseUrl: "https://vault.example",
+                email: "alice@example.com",
+                deviceId: "device-1"
+            )
+        )
+        keychainBackend.seedLegacyUnprotectedItem(
+            KeychainWriteRequest(
+                service: "io.damao.realcoffee.test",
+                account: KeychainStore.userKeyAccount,
+                accessGroup: nil,
+                accessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
+                data: engine.storedUserKey
+            )
+        )
+
+        let biometrics = MockBiometricAuthenticator()
+        biometrics.attach(to: keychainBackend)
+        let store = VaultStore(
+            environment: AppEnvironment(
+                keychainService: "io.damao.realcoffee.test",
+                storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
+            ),
+            keychainStore: keychain,
+            biometricAuthenticator: biometrics,
+            clipboardService: ClipboardService(pasteboard: pasteboard),
+            engineFactory: { _, _, _, _ in engine }
+        )
+
+        try await store.bootstrap()
+        #expect(store.status == .locked)
+        #expect(!store.hasBiometricKeyStored)
+        #expect(!store.canUnlockWithBiometrics)
+        #expect(!(try keychain.hasUserKey()))
+
+        try await store.unlockWithPassword("MasterPassword!2026")
+        #expect(store.hasBiometricKeyStored)
+        #expect(
+            keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.accessControl
+                == .biometryCurrentSetOrDevicePasscode
+        )
+    }
+
+    @Test
+    @MainActor
+    func invalidatedBiometricKeyRequiresMasterPasswordThenIsResaved() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let engine = MockVaultEngine()
+        let store = makeStore(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await store.lock()
+
+        keychainBackend.invalidatedOnRead = true
+        await #expect(throws: VaultStoreError.missingBiometricKey) {
+            try await store.unlockWithBiometrics()
+        }
+        #expect(store.status == .locked)
+        #expect(!store.hasBiometricKeyStored)
+        #expect(engine.unlockWithUserKeyCalls.isEmpty)
+
+        keychainBackend.invalidatedOnRead = false
+        try await store.unlockWithPassword("MasterPassword!2026")
+        #expect(store.hasBiometricKeyStored)
+        try await store.lock()
+        try await store.unlockWithBiometrics()
+        #expect(store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func biometricUnlockMapsKeychainErrorsAndNeverEvaluatesPolicy() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let biometrics = MockBiometricAuthenticator()
+        let store = makeStore(
+            keychainBackend: keychainBackend,
+            biometrics: biometrics,
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await store.lock()
+
+        keychainBackend.authenticatedLoadError = KeychainStoreError.osStatus(errSecUserCanceled)
+        await #expect(throws: BiometricAuthError.cancelled) {
+            try await store.unlockWithBiometrics(reason: "caller supplied reason")
+        }
+        keychainBackend.authenticatedLoadError = KeychainStoreError.osStatus(errSecAuthFailed)
+        await #expect(throws: BiometricAuthError.failed("Biometric authentication failed.")) {
+            try await store.unlockWithBiometrics()
+        }
+        #expect(store.hasBiometricKeyStored)
+        #expect(store.status == .locked)
+        #expect(biometrics.authenticateCallCount == 0)
+        #expect(Set(keychainBackend.authenticatedLoadReasons) == [KeychainStore.userKeyUnlockReason])
     }
 }

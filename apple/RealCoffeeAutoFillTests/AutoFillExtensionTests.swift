@@ -2,6 +2,7 @@ import AppKit
 import AuthenticationServices
 import CryptoKit
 import Foundation
+import Security
 import RealCoffeeKit
 import Testing
 
@@ -56,6 +57,13 @@ final class AutoFillMockKeychainBackend: KeychainBackend, @unchecked Sendable {
     func delete(_ query: KeychainLookupQuery) throws {
         lock.withLock { _ = storage.removeValue(forKey: query) }
     }
+
+    var authenticationGate: (@Sendable () throws -> Void)?
+
+    func loadAuthenticated(_ query: KeychainLookupQuery, reason: String) throws -> Data? {
+        try authenticationGate?()
+        return try load(query)
+    }
 }
 
 final class AutoFillMockBiometricAuthenticator: BiometricAuthenticator, @unchecked Sendable {
@@ -75,10 +83,33 @@ final class AutoFillMockBiometricAuthenticator: BiometricAuthenticator, @uncheck
 
     func authenticate(reason: String, allowDevicePasscodeFallback: Bool) async throws {
         let result = lock.withLock {
-            callCount += 1
             return nextResult
         }
         try result.get()
+    }
+
+    func gateKeychainRead() throws {
+        let (result, delay) = lock.withLock {
+            callCount += 1
+            return (nextResult, UInt64(0))
+        }
+        if delay > 0 {
+            Thread.sleep(forTimeInterval: Double(min(delay, 200_000_000)) / 1_000_000_000)
+        }
+        switch result {
+        case .success:
+            return
+        case .failure(.cancelled), .failure(.userFallback):
+            throw KeychainStoreError.osStatus(errSecUserCanceled)
+        case .failure(.failed):
+            throw KeychainStoreError.osStatus(errSecAuthFailed)
+        case .failure(.unavailable):
+            throw KeychainStoreError.osStatus(errSecNotAvailable)
+        }
+    }
+
+    func attach(to backend: AutoFillMockKeychainBackend) {
+        backend.authenticationGate = { [self] in try gateKeychainRead() }
     }
 }
 
@@ -404,6 +435,7 @@ private struct AutoFillTestHarness {
         } else {
             engine.currentStatus = .signedOut
         }
+        biometrics.attach(to: keychainBackend)
         let store = VaultStore(
             environment: environment,
             keychainStore: keychain,
