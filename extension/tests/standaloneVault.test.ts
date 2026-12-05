@@ -583,7 +583,7 @@ test("StandaloneVault supports loopback HTTP, remember-device 2FA token, Argon2i
   assert.equal(searchHits[0]?.id, "cf-api-1");
 });
 
-test("StandaloneVault creates, attaches, lists, and asserts passkeys with server sync and persistence", async () => {
+async function signedInPasskeyVault(): Promise<StandaloneVault> {
   const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
   const localStorage = new MemoryStorageArea();
   const sessionStorage = new MemoryStorageArea();
@@ -716,6 +716,15 @@ test("StandaloneVault creates, attaches, lists, and asserts passkeys with server
     masterPassword,
   });
   await vault.sync();
+  return vault;
+}
+
+function userVerifiedFlag(authenticatorData: string): boolean {
+  return (Buffer.from(authenticatorData, "base64url")[32]! & 0x04) !== 0;
+}
+
+test("StandaloneVault creates, attaches, lists, and asserts passkeys with server sync and persistence", async () => {
+  const vault = await signedInPasskeyVault();
 
   const created = await vault.createPasskey({
     rpId: "example.com",
@@ -777,4 +786,48 @@ test("StandaloneVault creates, attaches, lists, and asserts passkeys with server
   assert.equal(asserted.id, created.rawId);
   assert.equal(asserted.userHandle, Buffer.from("user-handle-1").toString("base64url"));
   assert.equal(asserted.counterUpdated, false);
+});
+
+test("StandaloneVault signs unverified unless told otherwise and keeps reprompt items out of the passkey list", async () => {
+  const vault = await signedInPasskeyVault();
+  const created = await vault.createPasskey({
+    rpId: "example.com",
+    userHandle: Buffer.from("user-handle-uv").toString("base64url"),
+    userName: "alice@example.com",
+    challenge: Buffer.from("create-challenge-uv").toString("base64url"),
+    origin: "https://example.com",
+    pubKeyCredParams: [-7],
+    itemName: "Unverified Passkey",
+  });
+  assert.equal(userVerifiedFlag(created.authenticatorData), false);
+
+  const assertion = {
+    itemId: created.itemId,
+    credentialId: created.rawId,
+    rpId: "example.com",
+    challenge: Buffer.from("assert-challenge-uv").toString("base64url"),
+    origin: "https://example.com",
+  };
+  assert.equal(userVerifiedFlag((await vault.assertPasskey(assertion)).authenticatorData), false);
+  const verified = await vault.assertPasskey({ ...assertion, userVerified: true });
+  assert.equal(userVerifiedFlag(verified.authenticatorData), true);
+
+  await vault.updateItem({ id: created.itemId, reprompt: 1 });
+  assert.deepEqual(await vault.listPasskeysForRp({ rpId: "example.com" }), []);
+  assert.deepEqual(
+    await vault.listPasskeysForRp({ rpId: "example.com", allowCredentialIds: [created.rawId] }),
+    [],
+  );
+  await assert.rejects(
+    () =>
+      vault.createPasskey({
+        rpId: "example.com",
+        userHandle: Buffer.from("user-handle-uv").toString("base64url"),
+        userName: "alice@example.com",
+        challenge: Buffer.from("create-challenge-uv-2").toString("base64url"),
+        origin: "https://example.com",
+        excludeCredentialIds: [created.rawId],
+      }),
+    (err: unknown) => err instanceof VaultError && err.code === "conflict",
+  );
 });

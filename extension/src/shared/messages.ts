@@ -10,6 +10,7 @@ import type {
   PasskeySummary,
   PassphraseOptions,
   PasswordOptions,
+  ReleasedVaultItem,
   SignInResult,
   SyncResult,
   TotpCode,
@@ -64,11 +65,18 @@ export type RuntimeRequest =
       recordUsage?: boolean;
       includeDeleted?: boolean;
       userInitiated?: boolean;
+      masterPassword?: string;
     }
   | { type: "vault:listFolders" }
-  | { type: "vault:generateTotp"; itemId?: string; secret?: string; timestampSecs?: number }
+  | {
+      type: "vault:generateTotp";
+      itemId?: string;
+      secret?: string;
+      timestampSecs?: number;
+      masterPassword?: string;
+    }
   | { type: "vault:createItem"; item: NewVaultItem }
-  | { type: "vault:updateItem"; item: UpdateVaultItem }
+  | { type: "vault:updateItem"; item: UpdateVaultItem; masterPassword?: string }
   | { type: "vault:generatePassword"; options?: PasswordOptions }
   | { type: "vault:generatePassphrase"; options?: PassphraseOptions }
   | { type: "vault:analyzeVault" }
@@ -106,17 +114,17 @@ export type RuntimeResultMap = {
   "vault:sync": SyncResult;
   "vault:listItemsForUri": { items: VaultItemSummary[] };
   "vault:searchItems": { items: VaultItemSummary[] };
-  "vault:getItem": { item: VaultItem };
+  "vault:getItem": { item: ReleasedVaultItem };
   "vault:listFolders": { folders: VaultFolder[] };
   "vault:generateTotp": TotpCode;
-  "vault:createItem": { item: VaultItem };
-  "vault:updateItem": { item: VaultItem };
+  "vault:createItem": { item: ReleasedVaultItem };
+  "vault:updateItem": { item: ReleasedVaultItem };
   "vault:generatePassword": { password: string };
   "vault:generatePassphrase": { passphrase: string };
   "vault:analyzeVault": { report: WatchtowerReport };
   "vault:isApiKeyNote": { isApiKeyNote: boolean };
   "vault:extractApiKeyNote": { apiKeyNote: ApiKeyNote | null };
-  "vault:createApiKeyNote": { item: VaultItem };
+  "vault:createApiKeyNote": { item: ReleasedVaultItem };
   "vault:listApiKeyNotes": { notes: ApiKeyNote[] };
   "vault:listPasskeysForRp": { passkeys: PasskeySummary[] };
   "vault:createPasskey": PasskeyCreateResult;

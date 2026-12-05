@@ -206,18 +206,6 @@ test("a verified reprompt item prompts again after lock and a new unlock", async
   assert.equal(controller.getState().reprompt?.itemId, "item-1");
 });
 
-test("over the desktop bridge opening a reprompt item detail is refused", async () => {
-  const { controller, calls } = await setup({ reprompt: 1, transport: "native" });
-  await controller.openItemDetail("item-1");
-  const state = controller.getState();
-  assert.equal(state.selectedItem, null);
-  assert.equal(state.reprompt, null);
-  assert.equal(state.notice?.kind, "error");
-  assert.ok(state.notice?.message.includes("master password"));
-  assert.equal(typesOf(calls).includes("vault:getItem"), false);
-  assert.equal(typesOf(calls).includes("vault:generateTotp"), false);
-});
-
 function deferredVerifySetup() {
   const item = makeLogin("item-1", 1);
   const other = makeLogin("item-2", 1);
@@ -310,19 +298,6 @@ test("items without reprompt are filled and copied immediately", async () => {
   await controller.copyItemPassword("item-1");
   assert.equal(typesOf(calls).includes("vault:verifyMasterPassword"), false);
   assert.equal(typesOf(calls).includes("clipboard:copy"), true);
-});
-
-test("over the desktop bridge a reprompt item is refused with a visible message", async () => {
-  const { controller, calls } = await setup({ reprompt: 1, transport: "native" });
-  await controller.fillItem("item-1");
-  await controller.copyItemPassword("item-1");
-  const state = controller.getState();
-  assert.equal(state.reprompt, null);
-  assert.equal(state.notice?.kind, "error");
-  assert.ok(state.notice?.message.includes("master password"));
-  assert.equal(calls.tabMessages.length, 0);
-  assert.equal(typesOf(calls).includes("clipboard:copy"), false);
-  assert.equal(typesOf(calls).includes("vault:verifyMasterPassword"), false);
 });
 
 test("editing an item through the form keeps URI match modes, custom field types, linked ids and the folder", async () => {

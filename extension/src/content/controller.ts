@@ -1,6 +1,7 @@
 import type { ContentScriptPushMessage } from "../shared/messages.ts";
 import {
   DEFAULT_SETTINGS,
+  isRepromptSummary,
   type ExtensionSettings,
   type VaultItemSummary,
   type VaultStatus,
@@ -409,10 +410,11 @@ export class ContentController {
       recordUsage: true,
       ...(userInitiated ? { userInitiated: true } : {}),
     });
-    if (!itemRes.ok) {
-      if (itemRes.error.code === "repromptRequired") {
-        this.toast.show("This item needs your master password. Fill it from the Real Coffee toolbar popup");
+    if (!itemRes.ok || isRepromptSummary(itemRes.result.item)) {
+      if (!itemRes.ok && itemRes.error.code !== "repromptRequired") {
+        return;
       }
+      this.toast.show("This item needs your master password. Fill it from the Real Coffee toolbar popup");
       return;
     }
     await fillVaultItem(

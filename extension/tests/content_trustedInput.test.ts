@@ -733,10 +733,33 @@ test("WebAuthn bridge never answers InvalidStateError for an RP ID outside the o
   }
 });
 
-test("WebAuthn bridge reports userVerified false when the vault was already unlocked and falls back when UV is required", async () => {
+function standaloneStatus(overrides: Partial<VaultStatus> = {}): VaultStatus {
+  return makeStatus({ transport: "wasm", nativeAvailable: false, canUnlockWithBiometrics: false, ...overrides });
+}
+
+function standaloneUnlockedVault(req: RuntimeRequest): unknown {
+  if (req.type === "vault:getStatus") {
+    return { ok: true, result: standaloneStatus() };
+  }
+  return unlockedVault(req);
+}
+
+async function clickThrough(harness: BridgeHarness, actions: string[]): Promise<void> {
+  let step = 0;
+  for (let i = 0; i < 200 && step < actions.length; i += 1) {
+    const button = harness.prompt.getShadowRoot()?.querySelector(`[data-action="${actions[step]}"]`);
+    if (button) {
+      userClick(button);
+      step += 1;
+    }
+    await tick(5);
+  }
+}
+
+test("WebAuthn bridge in standalone mode reports userVerified false when the vault was already unlocked and falls back when UV is required", async () => {
   const restore = installDomGlobals();
   try {
-    const required = makeBridge(makeWindow("https://app.example.com", "app.example.com"), unlockedVault);
+    const required = makeBridge(makeWindow("https://app.example.com", "app.example.com"), standaloneUnlockedVault);
     try {
       const res = await required.send("get", getOptions("example.com", "required"));
       assert.equal(res.outcome, "fallback");
@@ -751,7 +774,7 @@ test("WebAuthn bridge reports userVerified false when the vault was already unlo
       required.destroy();
     }
 
-    const preferred = makeBridge(makeWindow("https://app.example.com", "app.example.com"), unlockedVault);
+    const preferred = makeBridge(makeWindow("https://app.example.com", "app.example.com"), standaloneUnlockedVault);
     try {
       const pending = preferred.send("get", getOptions("example.com", "preferred"));
       for (let i = 0; i < 100; i += 1) {
@@ -774,7 +797,37 @@ test("WebAuthn bridge reports userVerified false when the vault was already unlo
   }
 });
 
-test("WebAuthn bridge reports userVerified true only after an unlock performed during the ceremony", async () => {
+test("WebAuthn bridge in standalone mode reports userVerified true only after an unlock performed during the ceremony", async () => {
+  const restore = installDomGlobals();
+  try {
+    let unlocked = false;
+    const harness = makeBridge(makeWindow("https://app.example.com", "app.example.com"), (req) => {
+      if (req.type === "vault:getStatus") {
+        return { ok: true, result: standaloneStatus({ status: unlocked ? "unlocked" : "locked" }) };
+      }
+      return unlockedVault(req);
+    });
+    try {
+      const pending = harness.send("get", getOptions("example.com", "required"));
+      for (let i = 0; i < 200 && !harness.prompt.getShadowRoot()?.querySelector('[data-action="retry"]'); i += 1) {
+        await tick(5);
+      }
+      unlocked = true;
+      await clickThrough(harness, ["retry", "confirm"]);
+      await pending;
+      assert.equal(harness.requests.some((r) => r.type === "vault:unlockWithBiometrics"), false);
+      const assertReq = harness.requests.find((r) => r.type === "vault:assertPasskey");
+      assert.ok(assertReq && assertReq.type === "vault:assertPasskey");
+      assert.equal(assertReq.request.userVerified, true);
+    } finally {
+      harness.destroy();
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("WebAuthn bridge over the desktop bridge leaves user verification to the host after an unlock during the ceremony", async () => {
   const restore = installDomGlobals();
   try {
     let unlocked = false;
@@ -814,7 +867,8 @@ test("WebAuthn bridge reports userVerified true only after an unlock performed d
       );
       const assertReq = harness.requests.find((r) => r.type === "vault:assertPasskey");
       assert.ok(assertReq && assertReq.type === "vault:assertPasskey");
-      assert.equal(assertReq.request.userVerified, true);
+      assert.equal("userVerified" in assertReq.request, false);
+      assert.equal(assertReq.request.userVerification, "required");
     } finally {
       harness.destroy();
     }
