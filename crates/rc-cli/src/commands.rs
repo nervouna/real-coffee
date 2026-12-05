@@ -1,6 +1,6 @@
 use crate::args::{CliCommand, CliError, PasswordSource, TwoFactorSource, usage_text};
 use rc_core::api::{DeviceType, ServerUrl, TwoFactorAuth, VaultwardenClient};
-use rc_core::api_key::extract_api_key_note;
+use rc_core::api_key::{extract_api_key_note, is_credential_key_name};
 use rc_core::crypto::{KdfConfig, normalize_email};
 use rc_core::error::CoreError;
 use rc_core::model::{CipherType, VaultFieldValue, VaultItem};
@@ -407,19 +407,8 @@ fn run_login(
         server_url: server_url.as_str().to_owned(),
         device_identifier,
     };
-    write_config(data_dir, &cfg)?;
 
     let storage = VaultStorage::open(db_path(data_dir))?;
-    let server_changed = existing_cfg
-        .as_ref()
-        .is_some_and(|prev| prev.server_url != cfg.server_url);
-    let account_changed = storage
-        .load_account()?
-        .is_some_and(|prev| prev.email != normalized_email);
-    if server_changed || account_changed {
-        storage.clear_all()?;
-    }
-
     let client = VaultwardenClient::new(server_url)?;
     let engine = VaultEngine::new(storage, client)?;
     let device = device_info(&cfg.device_identifier);
@@ -437,6 +426,7 @@ fn run_login(
             }
             SignInOutcome::Unlocked => {}
         }
+        write_config(data_dir, &cfg)?;
         let summary = engine.sync().await?;
         engine.lock()?;
         Ok(summary)
@@ -684,7 +674,14 @@ fn format_search_item(item: &VaultItem, reveal: bool) -> SearchItemOutput {
         .iter()
         .map(|field| {
             let (kind, value) = match &field.value {
-                VaultFieldValue::Text(v) => ("text", v.clone()),
+                VaultFieldValue::Text(v) => {
+                    let secret_name = field.name.as_deref().is_some_and(is_credential_key_name);
+                    if secret_name && !reveal && v.is_some() {
+                        ("text", Some(REDACTED.to_owned()))
+                    } else {
+                        ("text", v.clone())
+                    }
+                }
                 VaultFieldValue::Hidden(v) => ("hidden", maybe_secret_str(v.as_ref(), reveal)),
                 VaultFieldValue::Boolean(v) => ("boolean", v.clone()),
                 VaultFieldValue::Linked(v) => ("linked", v.clone()),

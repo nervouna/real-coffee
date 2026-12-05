@@ -31,6 +31,7 @@ const TEST_ITEM_PW: &str = "SUPER_SECRET_ITEM_PASSWORD_9182";
 const TEST_TOTP_SEED: &str = "JBSWY3DPEHPK3PXP";
 const TEST_HIDDEN_FIELD: &str = "SECRET_HIDDEN_FIELD_7744";
 const TEST_LOGIN_NOTE: &str = "SECRET_LOGIN_NOTES_5533";
+const TEST_TEXT_FIELD_KEY: &str = "ghp_TEXT_FIELD_API_KEY_5566";
 const TEST_API_KEY: &str = "sk-live-cli-smoke-secret-99887766";
 
 struct TempCliDir {
@@ -115,6 +116,13 @@ fn make_login_cipher(user_key: &UserKey) -> TestResult<Cipher> {
             Field {
                 name: Some(enc(user_key, "Region")?),
                 value: Some(enc(user_key, "us-east-1")?),
+                field_type: 0,
+                linked_id: None,
+                extra: BTreeMap::new(),
+            },
+            Field {
+                name: Some(enc(user_key, "Deploy API Token")?),
+                value: Some(enc(user_key, TEST_TEXT_FIELD_KEY)?),
                 field_type: 0,
                 linked_id: None,
                 extra: BTreeMap::new(),
@@ -215,6 +223,7 @@ fn populate_encrypted_cache(data_dir: &Path) -> TestResult<UserKey> {
         encrypted_user_key: wrapped_user_key.clone(),
         encrypted_private_key: None,
         user_key_verifier: Some(verifier),
+        server_url: None,
     })?;
 
     let sync = SyncResponse {
@@ -731,5 +740,95 @@ fn assert_no_plaintext_secrets_in_dir(dir: &Path, secrets: &[&[u8]]) -> TestResu
             "plaintext secret leaked to data-dir disk file"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_replacement_login_keeps_the_cached_vault_and_config() -> TestResult {
+    let temp = TempCliDir::new("login-failed-replacement")?;
+    let dir_str = temp.path().to_str().ok_or("non-utf8 temp dir")?;
+    let _user_key = populate_encrypted_cache(temp.path())?;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": 5000
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "invalid_username_or_password"
+        })))
+        .mount(&server)
+        .await;
+
+    let failed = run_cli(
+        &[
+            "login",
+            "--data-dir",
+            dir_str,
+            "--server",
+            &server.uri(),
+            "--email",
+            "someone-else@example.com",
+        ],
+        &[("RC_MASTER_PASSWORD", "not-the-password")],
+        None,
+    )?;
+    assert!(!failed.status.success());
+    assert!(!temp.path().join("config.json").exists());
+
+    let still_there = run_cli(
+        &["search", "--data-dir", dir_str, "github"],
+        &[("RC_MASTER_PASSWORD", TEST_PASSWORD)],
+        None,
+    )?;
+    assert!(still_there.status.success());
+    assert_eq!(stdout_json(&still_there)?["count"], json!(1));
+    Ok(())
+}
+
+#[test]
+fn search_redacts_text_fields_named_like_credentials_unless_reveal_is_passed() -> TestResult {
+    let temp = TempCliDir::new("search-text-field")?;
+    let _user_key = populate_encrypted_cache(temp.path())?;
+    let dir_str = temp.path().to_str().ok_or("non-utf8 temp dir")?;
+
+    let redacted = run_cli(
+        &["search", "--data-dir", dir_str, "hub"],
+        &[("RC_MASTER_PASSWORD", TEST_PASSWORD)],
+        None,
+    )?;
+    assert!(redacted.status.success());
+    let redacted_text = String::from_utf8(redacted.stdout)?;
+    assert!(!redacted_text.contains(TEST_TEXT_FIELD_KEY));
+    let redacted_json: Value = serde_json::from_str(&redacted_text)?;
+    assert_eq!(
+        redacted_json["items"][0]["fields"][2]["kind"],
+        json!("text")
+    );
+    assert_eq!(
+        redacted_json["items"][0]["fields"][2]["value"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        redacted_json["items"][0]["fields"][1]["value"],
+        json!("us-east-1")
+    );
+
+    let revealed = run_cli(
+        &["search", "--data-dir", dir_str, "--reveal", "hub"],
+        &[("RC_MASTER_PASSWORD", TEST_PASSWORD)],
+        None,
+    )?;
+    assert!(revealed.status.success());
+    assert_eq!(
+        stdout_json(&revealed)?["items"][0]["fields"][2]["value"],
+        json!(TEST_TEXT_FIELD_KEY)
+    );
     Ok(())
 }
