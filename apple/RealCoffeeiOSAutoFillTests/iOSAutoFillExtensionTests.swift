@@ -152,6 +152,39 @@ final class iOSAutoFillMockCredentialIdentityStore: CredentialIdentityStoreClien
     }
 }
 
+final class iOSAutoFillCallGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isOpen = false
+    private var entered = 0
+
+    func pass() {
+        condition.lock()
+        defer { condition.unlock() }
+        entered += 1
+        condition.broadcast()
+        while !isOpen {
+            condition.wait()
+        }
+    }
+
+    func open() {
+        condition.withLock {
+            isOpen = true
+            condition.broadcast()
+        }
+    }
+
+    func waitUntilEntered() async throws {
+        for _ in 0..<2000 {
+            if condition.withLock({ entered }) > 0 {
+                return
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        throw POSIXError(.ETIMEDOUT)
+    }
+}
+
 final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private let lockState = NSLock()
     var currentStatus: FfiVaultStatus = .locked
@@ -165,6 +198,9 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     var nextItemNumber = 1
     private(set) var verifyMasterPasswordCallCount = 0
     private(set) var lastAssertPasskeyRequest: FfiAssertPasskeyRequest?
+    var profileGate: iOSAutoFillCallGate?
+    var unlockGate: iOSAutoFillCallGate?
+    var assertPasskeyGate: iOSAutoFillCallGate?
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lockState.lock()
@@ -221,6 +257,8 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     }
 
     func unlockWithUserKey(bytes: Data) throws {
+        let gate = withLock { unlockGate }
+        gate?.pass()
         try withLock {
             guard currentStatus != .signedOut else { throw FfiError.SignedOut }
             guard bytes == storedUserKey else {
@@ -272,7 +310,11 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     }
 
     func lastSyncAtMs() throws -> Int64? { withLock { storedLastSyncAtMs } }
-    func profile() throws -> FfiVaultProfile? { withLock { storedProfile } }
+    func profile() throws -> FfiVaultProfile? {
+        let gate = withLock { profileGate }
+        gate?.pass()
+        return withLock { storedProfile }
+    }
     func listItems() throws -> [FfiVaultItem] { withLock { storedItems.filter { $0.deletedDate == nil } } }
     func listDeletedItems() throws -> [FfiVaultItem] { withLock { storedItems.filter { $0.deletedDate != nil } } }
     func listAllItems() throws -> [FfiVaultItem] { withLock { storedItems } }
@@ -436,7 +478,9 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     }
 
     func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
-        try withLock {
+        let gate = withLock { assertPasskeyGate }
+        gate?.pass()
+        return try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             lastAssertPasskeyRequest = request
             let allowIds = request.credentialId.map { [$0] } ?? []
@@ -598,6 +642,63 @@ private func makeiOSAutoFillLogin(
         creationDate: nil,
         deletedDate: nil
     )
+}
+
+enum iOSAutoFillPreparationSuspension: Sendable {
+    case beforeStart
+    case bootstrap
+    case biometricUnlock
+}
+
+enum iOSAutoFillPreparationInterruption: Sendable {
+    case teardown
+    case userCancel
+    case none
+}
+
+private struct iOSAutoFillPasskeyAssertionFixture {
+    let item: FfiVaultItem
+    let request: ASPasskeyCredentialRequest
+}
+
+private func makeiOSAutoFillPasskeyAssertionFixture() throws -> iOSAutoFillPasskeyAssertionFixture {
+    let seedClientData = Data(#"{"type":"webauthn.create","challenge":"aW9zLXRlYXJkb3du","origin":"https://github.com","crossOrigin":false}"#.utf8)
+    let created = try RealCoffeeCore.createPasskeyCredential(
+        FfiCreatePasskeyRequest(
+            rpId: "github.com",
+            rpName: "GitHub",
+            userHandle: Data("user-octocat".utf8),
+            userName: "octocat",
+            userDisplayName: nil,
+            clientData: .json(clientDataJson: seedClientData),
+            pubKeyCredParams: [-7],
+            discoverable: true,
+            userVerified: true,
+            creationDate: "2026-12-05T00:00:00Z",
+            targetItemId: nil,
+            itemName: "GitHub",
+            excludeCredentialIds: []
+        )
+    )
+    var item = makeiOSAutoFillLogin(id: "gh-1", name: "GitHub", username: "octocat", uris: [("https://github.com", nil)])
+    item.login?.fido2Credentials = [created.credential]
+    let clientDataJson = Data(#"{"type":"webauthn.get","challenge":"aW9zLXRlYXJkb3duLWdldA","origin":"https://github.com","crossOrigin":false}"#.utf8)
+    let request = ASPasskeyCredentialRequest(
+        credentialIdentity: ASPasskeyCredentialIdentity(
+            relyingPartyIdentifier: "github.com",
+            userName: "octocat",
+            credentialID: created.credentialIdRaw,
+            userHandle: Data("user-octocat".utf8),
+            recordIdentifier: AutoFillCredentialMapper.passkeyRecordIdentifier(
+                itemId: "gh-1",
+                credentialIdRaw: created.credentialIdRaw
+            )
+        ),
+        clientDataHash: Data(SHA256.hash(data: clientDataJson)),
+        userVerificationPreference: .preferred,
+        supportedAlgorithms: [ASCOSEAlgorithmIdentifier]()
+    )
+    return iOSAutoFillPasskeyAssertionFixture(item: item, request: request)
 }
 
 @Suite
@@ -1316,5 +1417,129 @@ struct iOSAutoFillExtensionTests {
         #expect(harness.biometrics.authenticateCallCount == 1)
         #expect(responder.completedPasskeyAssertions.count == 3)
         #expect(try !userVerified(responder.completedPasskeyAssertions.last))
+    }
+
+    @Test(arguments: [
+        (iOSAutoFillPreparationSuspension.beforeStart, iOSAutoFillPreparationInterruption.teardown),
+        (.bootstrap, .teardown),
+        (.bootstrap, .userCancel),
+        (.bootstrap, .none),
+        (.biometricUnlock, .teardown),
+        (.biometricUnlock, .userCancel),
+        (.biometricUnlock, .none),
+    ])
+    @MainActor
+    func interruptedPasswordPreparationNeverCompletesTheRequestOniOS(
+        suspension: iOSAutoFillPreparationSuspension,
+        interruption: iOSAutoFillPreparationInterruption
+    ) async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [
+            makeiOSAutoFillLogin(
+                id: "quick-1",
+                name: "Quick Site",
+                username: "quickuser",
+                password: "QuickPassword",
+                totp: "GEZDGNBVGY3TQOJQ",
+                uris: [("https://quick.example", nil)]
+            ),
+        ]
+        let gate = iOSAutoFillCallGate()
+        defer { gate.open() }
+        switch suspension {
+        case .beforeStart:
+            break
+        case .bootstrap:
+            harness.engine.profileGate = gate
+        case .biometricUnlock:
+            harness.engine.unlockGate = gate
+        }
+
+        let responder = MockiOSExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.loadViewIfNeeded()
+        controller.prepareInterfaceToProvideCredential(
+            for: ASPasswordCredentialRequest(
+                credentialIdentity: ASPasswordCredentialIdentity(
+                    serviceIdentifier: ASCredentialServiceIdentifier(identifier: "quick.example", type: .domain),
+                    user: "quickuser",
+                    recordIdentifier: "quick-1"
+                )
+            )
+        )
+        let task = try #require(controller.prepareTask)
+        if suspension != .beforeStart {
+            try await gate.waitUntilEntered()
+        }
+        switch interruption {
+        case .teardown:
+            controller.viewDidDisappear(false)
+        case .userCancel:
+            viewModel.cancel(responder: responder)
+        case .none:
+            break
+        }
+        gate.open()
+        await task.value
+
+        switch interruption {
+        case .none:
+            #expect(responder.completedCredentials.map(\.user) == ["quickuser"])
+            #expect(responder.cancelledErrors.isEmpty)
+            #expect(harness.store.frecency["quick-1"]?.useCount == 1)
+            #expect(harness.pasteboard.string != nil)
+            #expect(harness.biometrics.callCount == 1)
+        case .teardown, .userCancel:
+            #expect(responder.completedCredentials.isEmpty)
+            #expect(harness.store.frecency["quick-1"] == nil)
+            #expect(harness.pasteboard.string == nil)
+            #expect(harness.biometrics.callCount == (suspension == .biometricUnlock ? 1 : 0))
+            #expect(viewModel.errorMessage == nil)
+            if interruption == .userCancel {
+                #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
+                #expect(!viewModel.isLoading)
+            } else {
+                #expect(responder.cancelledErrors.isEmpty)
+            }
+        }
+    }
+
+    @Test(arguments: [iOSAutoFillPreparationInterruption.teardown, .none])
+    @MainActor
+    func tearingDownTheExtensionWhilePasskeySigningIsSuspendedCompletesNoAssertionOniOS(
+        interruption: iOSAutoFillPreparationInterruption
+    ) async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let fixture = try makeiOSAutoFillPasskeyAssertionFixture()
+        harness.engine.storedItems = [fixture.item]
+        let gate = iOSAutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.assertPasskeyGate = gate
+
+        let responder = MockiOSExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.loadViewIfNeeded()
+        controller.prepareInterfaceToProvideCredential(for: fixture.request)
+        let task = try #require(controller.prepareTask)
+        try await gate.waitUntilEntered()
+        if interruption == .teardown {
+            controller.viewDidDisappear(false)
+        }
+        gate.open()
+        await task.value
+
+        #expect(harness.engine.lastAssertPasskeyRequest?.itemId == "gh-1")
+        #expect(responder.cancelledErrors.isEmpty)
+        if interruption == .teardown {
+            #expect(responder.completedPasskeyAssertions.isEmpty)
+            #expect(harness.store.frecency["gh-1"] == nil)
+        } else {
+            #expect(responder.completedPasskeyAssertions.count == 1)
+            #expect(harness.store.frecency["gh-1"]?.useCount == 1)
+        }
     }
 }
