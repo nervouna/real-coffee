@@ -91,11 +91,15 @@ async function makeRouter(options: { transport?: "wasm" | "native"; nowRef?: { m
   const items = new Map<string, VaultItem>([
     ["plain", makeItem("plain", null)],
     ["locked-down", makeItem("locked-down", 1)],
+    ["stale-summary", makeItem("stale-summary", 1)],
   ]);
   const verified: string[] = [];
   const standalone = {
     getStatus: async () => unlockedStatus(),
-    listItemsForUri: async () => Array.from(items.values()).map(summarize),
+    listItemsForUri: async () =>
+      Array.from(items.values()).map((item) =>
+        summarize(item.id === "stale-summary" ? { ...item, reprompt: null } : item),
+      ),
     getItem: async (id: string) => structuredClone(items.get(id)!),
     generateTotp: async () => ({ code: "123456", periodSeconds: 30, remainingSeconds: 10 }),
     listPasskeysForRp: async () => [],
@@ -239,6 +243,15 @@ test("content getItem, generateTotp and updateItem refuse reprompt items", async
     assert.equal(update.error.code, "repromptRequired");
   }
 
+  const stale = await router.handleRuntimeMessage(
+    { type: "vault:getItem", id: "stale-summary" },
+    page,
+  );
+  assert.equal(stale.ok, false);
+  if (!stale.ok) {
+    assert.equal(stale.error.code, "repromptRequired");
+  }
+
   const plain = await router.handleRuntimeMessage({ type: "vault:getItem", id: "plain" }, page);
   assert.equal(plain.ok, true);
 });
@@ -341,4 +354,20 @@ test("pending login captures survive navigation only for the same tab, frame and
 
   const fromPopup = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, popupSender);
   assert.equal(fromPopup.ok, false);
+});
+
+test("pending captures are dropped on lock, sign-out and the idle alarm", async () => {
+  const { router } = await makeRouter();
+  const capture = { title: "Login", username: "octocat", password: "captured-secret" };
+  const events: Array<() => Promise<unknown>> = [
+    () => router.handleRuntimeMessage({ type: "vault:lock" }, popupSender),
+    () => router.handleRuntimeMessage({ type: "vault:signOut" }, popupSender),
+    () => router.handleAlarm("rc.idle-lock"),
+  ];
+  for (const event of events) {
+    await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, contentSender());
+    await event();
+    const taken = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, contentSender());
+    assert.equal(taken.ok && taken.result.capture, null);
+  }
 });

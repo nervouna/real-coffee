@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PopupController } from "../src/popup/controller.ts";
+import { buildSaveVaultItemInput, createItemFormDraft } from "../src/popup/itemForm.ts";
 import { isOnlyTotpChanged, shouldSkipTotpTickRender } from "../src/popup/renderPolicy.ts";
 import type { RuntimeRequest } from "../src/shared/messages.ts";
 import type { VaultItem, VaultStatus } from "../src/shared/types.ts";
@@ -183,29 +184,15 @@ test("over the desktop bridge a reprompt item is refused with a visible message"
   assert.equal(typesOf(calls).includes("vault:verifyMasterPassword"), false);
 });
 
-test("editing an item keeps URI match modes, custom field types, linked ids and the folder", async () => {
+test("editing an item through the form keeps URI match modes, custom field types, linked ids and the folder", async () => {
   const { controller, calls, item } = await setup({ reprompt: null });
   controller.openEditItem(item);
 
-  await controller.saveVaultItem({
-    mode: "edit",
-    id: item.id,
-    cipherType: "login",
-    name: "Renamed",
-    username: "octocat",
-    password: "gh-secret-password",
-    totp: item.login!.totp,
-    uris: ["https://github.com/login", "https://gist.github.com", "https://new.example.com"],
-    notes: null,
-    favorite: false,
-    folderId: undefined,
-    fields: item.fields.map((f) => ({
-      name: f.name ?? "",
-      fieldType: f.fieldType,
-      value: f.value ?? "",
-      linkedId: f.linkedId,
-    })),
-  });
+  const draft = createItemFormDraft(item, "editItem", "");
+  draft.name = "Renamed";
+  draft.urisText += "\nhttps://new.example.com";
+
+  await controller.saveVaultItem(buildSaveVaultItemInput(draft, item, false));
 
   const update = calls.runtimeRequests.find(
     (r): r is Extract<RuntimeRequest, { type: "vault:updateItem" }> => r.type === "vault:updateItem",
@@ -222,6 +209,11 @@ test("editing an item keeps URI match modes, custom field types, linked ids and 
     { name: "Linked user", fieldType: "linked", value: null, linkedId: 100 },
     { name: "Pin", fieldType: "hidden", value: "1234", linkedId: null },
   ]);
+
+  const withSelector = buildSaveVaultItemInput(createItemFormDraft(item, "editItem", ""), item, true);
+  assert.equal(withSelector.folderId, "folder-9");
+  const created = buildSaveVaultItemInput(createItemFormDraft(null, "createLogin", ""), null, false);
+  assert.equal(created.folderId, null);
 });
 
 test("an explicit folder choice is still sent and create keeps its null folder", async () => {

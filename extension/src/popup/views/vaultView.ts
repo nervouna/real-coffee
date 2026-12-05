@@ -1,7 +1,8 @@
 import type { PopupController } from "../controller.ts";
 import { filterVaultItems, formatUriHost, isWebUrl } from "../format.ts";
 import type { VaultItem } from "../../shared/types.ts";
-import type { ItemFormDraft, ItemFormFieldDraft, PopupState, VaultTypeFilter } from "../types.ts";
+import { buildSaveVaultItemInput, createItemFormDraft } from "../itemForm.ts";
+import type { ItemFormFieldDraft, PopupState, VaultTypeFilter } from "../types.ts";
 import { clearEl, createTotpWidget, el } from "./dom.ts";
 
 const TYPE_FILTERS: Array<{ id: VaultTypeFilter; label: string }> = [
@@ -526,37 +527,6 @@ function renderQuickApiKeyForm(state: PopupState, controller: PopupController): 
   return el("section", { className: "panel" }, [form]);
 }
 
-function createItemFormDraft(
-  editing: VaultItem | null,
-  mode: PopupState["itemFormMode"],
-  defaultUri: string,
-): ItemFormDraft {
-  return {
-    cipherType:
-      editing?.cipherType === "secureNote" || mode === "createSecureNote" ? "secureNote" : "login",
-    name: editing?.name ?? "",
-    username: editing?.login?.username ?? "",
-    password: editing?.login?.password ?? "",
-    totp: editing?.login?.totp ?? "",
-    urisText: editing?.login
-      ? editing.login.uris
-          .map((u) => u.uri ?? "")
-          .filter(Boolean)
-          .join("\n")
-      : defaultUri,
-    notes: editing?.notes ?? "",
-    favorite: editing?.favorite ?? false,
-    folderId: editing?.folderId ?? null,
-    fields:
-      editing?.fields.map((f) => ({
-        name: f.name ?? "",
-        fieldType: f.fieldType,
-        value: f.value ?? "",
-        linkedId: f.linkedId,
-      })) ?? [],
-  };
-}
-
 function fieldTypeLabel(fieldType: ItemFormFieldDraft["fieldType"]): string {
   switch (fieldType) {
     case "text":
@@ -836,20 +806,9 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    void controller.saveVaultItem({
-      mode: isEdit ? "edit" : "create",
-      id: editing?.id,
-      cipherType: draft.cipherType,
-      name: draft.name,
-      username: draft.username || null,
-      password: draft.password || null,
-      totp: draft.totp || null,
-      uris: draft.urisText.split(/\r?\n/),
-      notes: draft.notes || null,
-      favorite: draft.favorite,
-      folderId: folderSelect ? draft.folderId : isEdit ? undefined : null,
-      fields: customFields,
-    });
+    void controller.saveVaultItem(
+      buildSaveVaultItemInput(draft, isEdit ? editing : null, folderSelect !== null),
+    );
   });
 
   return el("section", { className: "panel" }, [form]);

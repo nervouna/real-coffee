@@ -278,6 +278,7 @@ export class VaultRouter {
       );
     }
     await this.alarms?.clear(IDLE_LOCK_ALARM);
+    this.pendingCaptures.clear();
     return this.standaloneVault.signOut();
   }
 
@@ -309,6 +310,7 @@ export class VaultRouter {
   async lock(): Promise<VaultStatus> {
     const route = await this.resolveRoute();
     await this.alarms?.clear(IDLE_LOCK_ALARM);
+    this.pendingCaptures.clear();
     if (route.transport === "native") {
       const raw = await this.nativeClient.lock();
       return toVaultStatus(raw, "native", true);
@@ -420,6 +422,7 @@ export class VaultRouter {
 
   async handleAlarm(alarmName: string): Promise<void> {
     if (alarmName === IDLE_LOCK_ALARM) {
+      this.pendingCaptures.clear();
       try {
         await this.standaloneVault.lock();
       } catch (error) {
@@ -557,6 +560,7 @@ export class VaultRouter {
         ) {
           throw new VaultError("invalidRequest", "capture payload is required");
         }
+        this.pruneCaptures();
         this.pendingCaptures.set(caller.tabId, {
           frameId: caller.frameId,
           origin: caller.origin,
@@ -568,6 +572,7 @@ export class VaultRouter {
         return { stashed: true as const };
       }
       case "vault:takeCapture": {
+        this.pruneCaptures();
         const entry = this.pendingCaptures.get(caller.tabId);
         if (!entry || entry.origin !== caller.origin || entry.frameId !== caller.frameId) {
           return { capture: null };
@@ -598,6 +603,12 @@ export class VaultRouter {
       case "vault:getItem": {
         const id = await this.requireMatchingItem(caller, message.id);
         const item = await this.getItem(id, { recordUsage: message.recordUsage === true });
+        if (item.reprompt === 1) {
+          throw new VaultError(
+            "repromptRequired",
+            "This item requires your master password; fill it from the Real Coffee toolbar popup",
+          );
+        }
         return { item: await this.buildFillItem(item) };
       }
       case "vault:generateTotp": {
@@ -782,6 +793,15 @@ export class VaultRouter {
           message: safeErrorMessage(error, extraSecrets),
         },
       };
+    }
+  }
+
+  private pruneCaptures(): void {
+    const now = this.now();
+    for (const [tabId, entry] of this.pendingCaptures) {
+      if (entry.expiresAt <= now) {
+        this.pendingCaptures.delete(tabId);
+      }
     }
   }
 
