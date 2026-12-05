@@ -541,7 +541,8 @@ struct VaultStoreTests {
         keychainBackend: MockKeychainBackend = MockKeychainBackend(),
         biometrics: MockBiometricAuthenticator = MockBiometricAuthenticator(),
         pasteboard: TestPasteboard,
-        tempDir: URL
+        tempDir: URL,
+        userDefaults: UserDefaults? = nil
     ) -> VaultStore {
         let storagePaths = StoragePaths(baseDirectory: tempDir, source: .custom)
         let environment = AppEnvironment(
@@ -562,6 +563,7 @@ struct VaultStoreTests {
             keychainStore: keychain,
             biometricAuthenticator: biometrics,
             clipboardService: clipboard,
+            userDefaults: userDefaults,
             engineFactory: { _, _, _, _ in engine }
         )
     }
@@ -1224,6 +1226,75 @@ struct VaultStoreTests {
                 == .biometryCurrentSet
         )
         #expect(store.hasBiometricKeyStored)
+    }
+
+    @Test
+    @MainActor
+    func staleStoreSavesWithPersistedStricterPasscodePolicy() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        defaults.set(true, forKey: "realcoffee.biometricUnlockEnabled")
+        defaults.set(true, forKey: "realcoffee.allowDevicePasscodeFallback")
+        let keychainBackend = MockKeychainBackend()
+        let extensionStore = makeStore(
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults
+        )
+        #expect(extensionStore.allowDevicePasscodeFallback)
+        defaults.set(false, forKey: "realcoffee.allowDevicePasscodeFallback")
+
+        _ = try await extensionStore.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        await extensionStore.settleBiometricKeyOperations()
+
+        #expect(
+            keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.accessControl
+                == .biometryCurrentSet
+        )
+    }
+
+    @Test
+    @MainActor
+    func staleStoreDoesNotSaveKeyAfterBiometricsWereDisabledElsewhere() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        defaults.set(true, forKey: "realcoffee.biometricUnlockEnabled")
+        let keychainBackend = MockKeychainBackend()
+        let extensionStore = makeStore(
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults
+        )
+        #expect(extensionStore.isBiometricUnlockEnabled)
+        defaults.set(false, forKey: "realcoffee.biometricUnlockEnabled")
+
+        _ = try await extensionStore.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        await extensionStore.settleBiometricKeyOperations()
+
+        #expect(keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount) == nil)
+        #expect(!(try keychainBackend.exists(userKeyQuery)))
     }
 
     @Test

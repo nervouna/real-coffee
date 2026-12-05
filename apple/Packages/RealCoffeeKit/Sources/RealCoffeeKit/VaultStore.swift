@@ -445,9 +445,21 @@ public final class VaultStore {
         biometricKeyGeneration &+= 1
     }
 
+    private func persistedFlag(_ key: String) -> Bool? {
+        userDefaults?.object(forKey: key) as? Bool
+    }
+
+    private var effectiveBiometricUnlockEnabled: Bool {
+        isBiometricUnlockEnabled && (persistedFlag(DefaultsKey.biometricUnlockEnabled) ?? true)
+    }
+
+    private var effectivePasscodeFallback: Bool {
+        allowDevicePasscodeFallback && (persistedFlag(DefaultsKey.allowDevicePasscodeFallback) ?? true)
+    }
+
     private func enqueueBiometricKeySave(engine: any FfiVaultEngineProtocol) -> Task<Bool, Error> {
         let keychain = keychainStore
-        let passcodeFallback = allowDevicePasscodeFallback
+        let passcodeFallback = effectivePasscodeFallback
         return biometricKeyExecutor.enqueue { () -> Bool in
             do {
                 let keyBytes = try engine.exportUserKeyForKeystore()
@@ -484,7 +496,7 @@ public final class VaultStore {
 
     private func reconcileBiometricKeyAfterUnlock(engine activeEngine: any FfiVaultEngineProtocol) async {
         let generation = biometricKeyGeneration
-        let task = isBiometricUnlockEnabled
+        let task = effectiveBiometricUnlockEnabled
             ? enqueueBiometricKeySave(engine: activeEngine)
             : enqueueBiometricKeyRefresh()
         let stored = (try? await task.value) ?? false
