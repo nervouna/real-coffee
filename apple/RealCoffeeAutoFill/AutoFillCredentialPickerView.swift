@@ -1,3 +1,9 @@
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import LocalAuthentication
+import UIKit
+#endif
 import RealCoffeeKit
 import SwiftUI
 
@@ -12,7 +18,9 @@ struct AutoFillCredentialPickerView: View {
             Divider()
             contentBody
         }
+        #if os(macOS)
         .frame(minWidth: 380, idealWidth: 420, minHeight: 420, idealHeight: 480)
+        #endif
     }
 
     private var headerBar: some View {
@@ -94,7 +102,7 @@ struct AutoFillCredentialPickerView: View {
                             await viewModel.unlockWithBiometrics(responder: responder)
                         }
                     } label: {
-                        Label("Unlock with Touch ID", systemImage: "touchid")
+                        Label(biometricButtonTitle, systemImage: biometricSystemImage)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -110,6 +118,10 @@ struct AutoFillCredentialPickerView: View {
                         .foregroundStyle(.secondary)
                     SecureField("Enter master password", text: $viewModel.masterPassword)
                         .textFieldStyle(.roundedBorder)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
                         .onSubmit {
                             Task {
                                 await viewModel.unlockWithPassword(responder: responder)
@@ -144,7 +156,11 @@ struct AutoFillCredentialPickerView: View {
                     .keyboardShortcut(.defaultAction)
                 }
             }
+            #if os(macOS)
             .frame(width: 320)
+            #else
+            .frame(maxWidth: 380)
+            #endif
             .padding(20)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
         }
@@ -159,6 +175,10 @@ struct AutoFillCredentialPickerView: View {
                     .foregroundStyle(.secondary)
                 TextField("Search logins", text: $viewModel.searchQuery)
                     .textFieldStyle(.plain)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
                     .focused($isSearchFocused)
                 if !viewModel.searchQuery.isEmpty {
                     Button {
@@ -171,7 +191,7 @@ struct AutoFillCredentialPickerView: View {
                 }
             }
             .padding(10)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(searchBarBackground)
 
             Divider()
 
@@ -193,7 +213,9 @@ struct AutoFillCredentialPickerView: View {
             .background(.bar)
         }
         .onAppear {
+            #if os(macOS)
             isSearchFocused = true
+            #endif
         }
     }
 
@@ -282,7 +304,11 @@ struct AutoFillCredentialPickerView: View {
                     Image(systemName: "clock.badge.checkmark")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        #if os(macOS)
                         .help("TOTP configured")
+                        #else
+                        .accessibilityLabel("TOTP configured")
+                        #endif
                 }
 
                 Image(systemName: "arrow.right.circle")
@@ -306,5 +332,35 @@ struct AutoFillCredentialPickerView: View {
             return false
         }
         return !totp.isEmpty
+    }
+
+    private var searchBarBackground: Color {
+        #if os(macOS)
+        Color(nsColor: .controlBackgroundColor)
+        #else
+        Color(uiColor: .secondarySystemBackground)
+        #endif
+    }
+
+    private var biometricButtonTitle: String {
+        #if os(iOS)
+        let context = LAContext()
+        var error: NSError?
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        return context.biometryType == .touchID ? "Unlock with Touch ID" : "Unlock with Face ID"
+        #else
+        return "Unlock with Touch ID"
+        #endif
+    }
+
+    private var biometricSystemImage: String {
+        #if os(iOS)
+        let context = LAContext()
+        var error: NSError?
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        return context.biometryType == .touchID ? "touchid" : "faceid"
+        #else
+        return "touchid"
+        #endif
     }
 }

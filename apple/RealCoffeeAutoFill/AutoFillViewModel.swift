@@ -304,7 +304,12 @@ final class AutoFillViewModel {
         if let bioError = error as? BiometricAuthError {
             switch bioError {
             case .unavailable(let message), .failed(let message): return message
-            case .cancelled: return "Touch ID cancelled."
+            case .cancelled:
+                #if os(iOS)
+                return "Face ID cancelled."
+                #else
+                return "Touch ID cancelled."
+                #endif
             case .userFallback: return "Enter master password to unlock."
             }
         }

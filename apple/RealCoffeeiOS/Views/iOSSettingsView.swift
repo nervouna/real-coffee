@@ -7,6 +7,8 @@ struct iOSSettingsView: View {
     @Bindable var lifecycleCoordinator: iOSAppLifecycleCoordinator
     @Bindable var clipboardBanner: ClipboardBannerController
     @State private var isConfirmingSignOut = false
+    @State private var isSyncingAutoFill = false
+    @State private var autoFillSyncMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -92,6 +94,29 @@ struct iOSSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 2)
+
+                    if store.status == .unlocked {
+                        Button {
+                            Task {
+                                await syncAutoFillIdentities()
+                            }
+                        } label: {
+                            HStack {
+                                Label("Sync AutoFill Passwords", systemImage: "key.viewfinder")
+                                Spacer()
+                                if isSyncingAutoFill {
+                                    ProgressView()
+                                }
+                            }
+                        }
+                        .disabled(isSyncingAutoFill)
+                    }
+
+                    if let autoFillSyncMessage {
+                        Text(autoFillSyncMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 if store.status != .signedOut {
@@ -134,6 +159,22 @@ struct iOSSettingsView: View {
             return "PBKDF2-SHA256 (\(iterations) iterations)"
         case .argon2id(let iterations, let memoryMb, let parallelism):
             return "Argon2id (\(iterations) iter, \(memoryMb) MB, \(parallelism) threads)"
+        }
+    }
+
+    private func syncAutoFillIdentities() async {
+        isSyncingAutoFill = true
+        autoFillSyncMessage = nil
+        defer { isSyncingAutoFill = false }
+
+        do {
+            try await store.credentialIdentitySyncService.sync(
+                items: store.items,
+                frecency: store.frecency
+            )
+            autoFillSyncMessage = "AutoFill credential store synced."
+        } catch {
+            autoFillSyncMessage = error.localizedDescription
         }
     }
 }
