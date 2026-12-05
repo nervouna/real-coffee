@@ -23,14 +23,14 @@ struct RealCoffeeiOSApp: App {
             let tempRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("realcoffee-iostesthost-\(UUID().uuidString)", isDirectory: true)
             let environment = AppEnvironment(
-                keychainService: "com.nervouna.realcoffee.iostesthost",
+                keychainService: "io.damao.realcoffee.iostesthost",
                 storagePaths: StoragePaths(baseDirectory: tempRoot, source: .custom)
             )
             resolvedStore = VaultStore(
                 environment: environment,
                 keychainStore: KeychainStore(environment: environment)
             )
-            resolvedDefaults = UserDefaults(suiteName: "com.nervouna.realcoffee.iostesthost") ?? .standard
+            resolvedDefaults = UserDefaults(suiteName: "io.damao.realcoffee.iostesthost") ?? .standard
         } else if let liveStore = try? VaultStore.live() {
             resolvedStore = liveStore
             resolvedDefaults = liveStore.environment.sharedUserDefaults()

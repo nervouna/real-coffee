@@ -422,7 +422,7 @@ struct iOSTestStoreHarness {
         keychainBackend: iOSTestKeychainBackend = iOSTestKeychainBackend(),
         biometrics: iOSTestBiometricAuthenticator = iOSTestBiometricAuthenticator()
     ) -> iOSTestStoreHarness {
-        let suiteName = "com.nervouna.realcoffee.iostest.\(UUID().uuidString)"
+        let suiteName = "io.damao.realcoffee.iostest.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-iostests-\(UUID().uuidString)", isDirectory: true)
@@ -430,7 +430,7 @@ struct iOSTestStoreHarness {
         let storagePaths = StoragePaths(baseDirectory: tempDir, source: .custom)
         let environment = AppEnvironment(
             appGroupIdentifier: AppEnvironment.defaultAppGroupIdentifier,
-            keychainService: "com.nervouna.realcoffee.iostest",
+            keychainService: "io.damao.realcoffee.iostest",
             keychainAccessGroup: nil,
             storagePaths: storagePaths
         )

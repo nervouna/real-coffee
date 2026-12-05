@@ -75,7 +75,7 @@ test("NativeClient sends expected protocol frames, maps errors, and detects unav
   const status = await client.ping();
   assert.equal(status.status, "unlocked");
   assert.equal(status.canUnlockWithBiometrics, true);
-  assert.equal(requests[0]?.app, "com.nervouna.realcoffee");
+  assert.equal(requests[0]?.app, "io.damao.realcoffee");
   assert.equal(requests[0]?.payload.method, "ping");
 
   const items = await client.listItemsForUri("https://github.com");

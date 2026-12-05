@@ -11,7 +11,7 @@ import Testing
 struct ClipboardServiceTests {
     #if os(macOS)
     private func makeTestPasteboard() -> NSPasteboard {
-        NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+        NSPasteboard(name: .init(rawValue: "io.damao.realcoffee.test.\(UUID().uuidString)"))
     }
 
     @Test

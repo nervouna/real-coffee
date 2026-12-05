@@ -305,7 +305,7 @@ private struct iOSAutoFillTestHarness {
         prepopulateSignedInLocked: Bool = true,
         credentialStoreEnabled: Bool = false
     ) throws -> iOSAutoFillTestHarness {
-        let suiteName = "com.nervouna.realcoffee.ios.autofill.test.\(UUID().uuidString)"
+        let suiteName = "io.damao.realcoffee.ios.autofill.test.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-ios-autofill-tests-\(UUID().uuidString)", isDirectory: true)
@@ -315,7 +315,7 @@ private struct iOSAutoFillTestHarness {
         let biometrics = iOSAutoFillMockBiometricAuthenticator()
         let credentialStore = iOSAutoFillMockCredentialIdentityStore(isEnabled: credentialStoreEnabled)
         let environment = AppEnvironment(
-            keychainService: "com.nervouna.realcoffee.ios.autofill.test",
+            keychainService: "io.damao.realcoffee.ios.autofill.test",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
         )
         let keychain = KeychainStore(service: environment.keychainService, backend: keychainBackend)

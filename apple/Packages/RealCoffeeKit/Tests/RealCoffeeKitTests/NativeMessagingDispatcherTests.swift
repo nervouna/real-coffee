@@ -19,7 +19,7 @@ struct NativeMessagingDispatcherTests {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-nm-tests-\(UUID().uuidString)", isDirectory: true)
         let environment = AppEnvironment(
-            keychainService: "com.nervouna.realcoffee.nmtests",
+            keychainService: "io.damao.realcoffee.nmtests",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
         )
         let keychain = KeychainStore(

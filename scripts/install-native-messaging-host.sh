@@ -68,7 +68,7 @@ browser_dirs=(
     "Microsoft Edge/NativeMessagingHosts"
 )
 
-manifest_name="com.nervouna.realcoffee.json"
+manifest_name="io.damao.realcoffee.json"
 
 if [[ "${mode}" == "remove" ]]; then
     for rel_dir in "${browser_dirs[@]}"; do
@@ -127,7 +127,7 @@ if [[ -z "${host_path}" || ! -x "${host_path}" ]]; then
     exit 1
 fi
 
-manifest_json="$(python3 -c 'import json, sys; print(json.dumps({"name": "com.nervouna.realcoffee", "description": "Real Coffee Vaultwarden Native Messaging Host", "path": sys.argv[1], "type": "stdio", "allowed_origins": ["chrome-extension://" + sys.argv[2] + "/"]}, indent=2))' "${host_path}" "${extension_id}")"
+manifest_json="$(python3 -c 'import json, sys; print(json.dumps({"name": "io.damao.realcoffee", "description": "Real Coffee Vaultwarden Native Messaging Host", "path": sys.argv[1], "type": "stdio", "allowed_origins": ["chrome-extension://" + sys.argv[2] + "/"]}, indent=2))' "${host_path}" "${extension_id}")"
 
 for rel_dir in "${browser_dirs[@]}"; do
     target_dir="${app_support_dir}/${rel_dir}"

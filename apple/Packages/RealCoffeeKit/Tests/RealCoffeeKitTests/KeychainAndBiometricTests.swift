@@ -88,8 +88,8 @@ struct KeychainAndBiometricTests {
     func userKeySaveLoadDeleteUsesWhenUnlockedThisDeviceOnlyAndAccessGroup() throws {
         let backend = MockKeychainBackend()
         let store = KeychainStore(
-            service: "com.nervouna.realcoffee.test",
-            accessGroup: "T7976FL2LP.com.nervouna.realcoffee.shared",
+            service: "io.damao.realcoffee.test",
+            accessGroup: "T7976FL2LP.io.damao.realcoffee.shared",
             backend: backend
         )
         let keyBytes = Data(repeating: 0x4b, count: 64)
@@ -98,8 +98,8 @@ struct KeychainAndBiometricTests {
 
         let write = try #require(backend.lastWrite(forAccount: KeychainStore.userKeyAccount))
         #expect(write.accessible == expectedAccessible)
-        #expect(write.accessGroup == "T7976FL2LP.com.nervouna.realcoffee.shared")
-        #expect(write.service == "com.nervouna.realcoffee.test")
+        #expect(write.accessGroup == "T7976FL2LP.io.damao.realcoffee.shared")
+        #expect(write.service == "io.damao.realcoffee.test")
         #expect(try store.loadUserKey() == keyBytes)
         #expect(try store.hasUserKey())
 
@@ -111,7 +111,7 @@ struct KeychainAndBiometricTests {
     @Test
     func emptyUserKeyIsRejected() {
         let backend = MockKeychainBackend()
-        let store = KeychainStore(service: "com.nervouna.realcoffee.test", backend: backend)
+        let store = KeychainStore(service: "io.damao.realcoffee.test", backend: backend)
 
         #expect(throws: KeychainStoreError.invalidData) {
             try store.saveUserKey(Data())
@@ -123,8 +123,8 @@ struct KeychainAndBiometricTests {
     func sessionTokensAndMetadataRoundTripAndClearAll() throws {
         let backend = MockKeychainBackend()
         let store = KeychainStore(
-            service: "com.nervouna.realcoffee.test",
-            accessGroup: "T7976FL2LP.com.nervouna.realcoffee.shared",
+            service: "io.damao.realcoffee.test",
+            accessGroup: "T7976FL2LP.io.damao.realcoffee.shared",
             backend: backend
         )
 
@@ -147,8 +147,8 @@ struct KeychainAndBiometricTests {
         let metadataWrite = try #require(backend.lastWrite(forAccount: KeychainStore.accountMetadataAccount))
         #expect(tokensWrite.accessible == expectedAccessible)
         #expect(metadataWrite.accessible == expectedAccessible)
-        #expect(tokensWrite.accessGroup == "T7976FL2LP.com.nervouna.realcoffee.shared")
-        #expect(metadataWrite.accessGroup == "T7976FL2LP.com.nervouna.realcoffee.shared")
+        #expect(tokensWrite.accessGroup == "T7976FL2LP.io.damao.realcoffee.shared")
+        #expect(metadataWrite.accessGroup == "T7976FL2LP.io.damao.realcoffee.shared")
 
         #expect(!String(reflecting: tokensWrite).contains("secret-access-token-123"))
         #expect(!String(reflecting: tokensWrite).contains("secret-refresh-token-456"))
@@ -183,25 +183,25 @@ struct KeychainAndBiometricTests {
     func securityBackendBuildsWhenUnlockedThisDeviceOnlyAttributes() throws {
         let backend = SecurityKeychainBackend()
         let request = KeychainWriteRequest(
-            service: "com.nervouna.realcoffee.vault",
+            service: "io.damao.realcoffee.vault",
             account: KeychainStore.userKeyAccount,
-            accessGroup: "T7976FL2LP.com.nervouna.realcoffee.shared",
+            accessGroup: "T7976FL2LP.io.damao.realcoffee.shared",
             accessible: expectedAccessible,
             data: Data([0x01, 0x02, 0x03])
         )
 
         let addAttrs = backend.makeAddAttributes(for: request, includeDataProtection: true)
         #expect(addAttrs[kSecClass as String] as? String == (kSecClassGenericPassword as String))
-        #expect(addAttrs[kSecAttrService as String] as? String == "com.nervouna.realcoffee.vault")
+        #expect(addAttrs[kSecAttrService as String] as? String == "io.damao.realcoffee.vault")
         #expect(addAttrs[kSecAttrAccount as String] as? String == KeychainStore.userKeyAccount)
-        #expect(addAttrs[kSecAttrAccessGroup as String] as? String == "T7976FL2LP.com.nervouna.realcoffee.shared")
+        #expect(addAttrs[kSecAttrAccessGroup as String] as? String == "T7976FL2LP.io.damao.realcoffee.shared")
         #expect(addAttrs[kSecUseDataProtectionKeychain as String] as? Bool == true)
         #expect(addAttrs[kSecValueData as String] as? Data == Data([0x01, 0x02, 0x03]))
         let accessibleRef = addAttrs[kSecAttrAccessible as String] as! CFString
         #expect((accessibleRef as String) == expectedAccessible)
 
         let lookup = KeychainLookupQuery(
-            service: "com.nervouna.realcoffee.vault",
+            service: "io.damao.realcoffee.vault",
             account: KeychainStore.sessionTokensAccount,
             accessGroup: nil
         )

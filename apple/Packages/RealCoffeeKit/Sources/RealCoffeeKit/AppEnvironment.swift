@@ -123,9 +123,9 @@ public struct StoragePaths: Sendable, Equatable {
 }
 
 public struct AppEnvironment: Sendable, Equatable {
-    public static let defaultAppGroupIdentifier = "group.com.nervouna.realcoffee"
-    public static let defaultKeychainService = "com.nervouna.realcoffee.vault"
-    public static let defaultKeychainAccessGroupSuffix = "com.nervouna.realcoffee.shared"
+    public static let defaultAppGroupIdentifier = "group.io.damao.realcoffee"
+    public static let defaultKeychainService = "io.damao.realcoffee.vault"
+    public static let defaultKeychainAccessGroupSuffix = "io.damao.realcoffee.shared"
     public static let defaultApplicationSupportSubdirectory = "RealCoffee"
     public static let defaultDatabaseFilename = "vault.db"
     #if os(iOS)
