@@ -49,6 +49,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var expectedMasterPassword = "MasterPassword!2026"
     var requireTwoFactorOnFirstSignIn = false
     var signInGate: OneShotGate?
+    var unlockGate: OneShotGate?
     var nextItemNumber = 100
     var nextFolderNumber = 100
 
@@ -118,6 +119,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func unlockWithPassword(masterPassword: String) throws {
+        unlockGate?.pass()
         try withLock {
             guard currentStatus != .signedOut else {
                 throw FfiError.SignedOut
@@ -130,6 +132,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func unlockWithUserKey(bytes: Data) throws {
+        unlockGate?.pass()
         try withLock {
             unlockWithUserKeyCalls.append(bytes)
             guard currentStatus != .signedOut else {

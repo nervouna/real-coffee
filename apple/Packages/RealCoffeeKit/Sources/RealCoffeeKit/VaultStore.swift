@@ -457,11 +457,13 @@ public final class VaultStore {
         }
 
         guard epoch == sessionEpoch else {
+            try? activeEngine.lock()
             return
         }
 
         await reconcileBiometricKeyAfterUnlock(engine: activeEngine)
         guard epoch == sessionEpoch else {
+            try? activeEngine.lock()
             return
         }
 
@@ -519,6 +521,7 @@ public final class VaultStore {
         }
 
         guard epoch == sessionEpoch else {
+            try? activeEngine.lock()
             return
         }
 
@@ -732,7 +735,15 @@ public final class VaultStore {
             await applySharedSignOut()
         } else if status == .unlocked {
             try? await performLock(broadcast: false)
+        } else {
+            invalidateSessionAfterSharedLock()
         }
+    }
+
+    private func invalidateSessionAfterSharedLock() {
+        sessionEpoch &+= 1
+        advanceBiometricKeyGeneration()
+        cancelIdleAutoLockTimer()
     }
 
     private func accountNoLongerMatches(_ persisted: KeychainAccountMetadata?) -> Bool {

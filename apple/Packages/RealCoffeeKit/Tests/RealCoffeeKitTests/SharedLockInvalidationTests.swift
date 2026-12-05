@@ -1,0 +1,66 @@
+import Foundation
+import Testing
+@testable import RealCoffeeKit
+
+@Suite
+struct SharedLockInvalidationTests {
+    @MainActor
+    private func lockedPair(
+        _ fixture: SharedStoreFixture,
+        notifier: InProcessCrossProcessNotifier
+    ) async throws -> (peer: VaultStore, waiting: VaultStore, gate: OneShotGate) {
+        let peer = fixture.makeStore(engine: MockVaultEngine(), notifier: notifier)
+        try await fixture.signIn(peer)
+        try await peer.lock()
+
+        let engine = MockVaultEngine()
+        engine.currentStatus = .locked
+        let gate = OneShotGate()
+        engine.unlockGate = gate
+        let waiting = fixture.makeStore(engine: engine, notifier: notifier)
+        return (peer, waiting, gate)
+    }
+
+    @Test
+    @MainActor
+    func peerLockDiscardsPendingPasswordUnlock() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let notifier = InProcessCrossProcessNotifier()
+        let pair = try await lockedPair(fixture, notifier: notifier)
+
+        let unlock = Task { @MainActor in
+            try await pair.waiting.unlockWithPassword("MasterPassword!2026")
+        }
+        try await pair.gate.waitUntilEntered()
+        try await pair.peer.lock()
+        await pair.waiting.settleCrossProcessSignals()
+        pair.gate.open()
+        try? await unlock.value
+
+        #expect(pair.waiting.status != .unlocked)
+        #expect(pair.waiting.items.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func peerLockDiscardsPendingBiometricUnlock() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let notifier = InProcessCrossProcessNotifier()
+        let pair = try await lockedPair(fixture, notifier: notifier)
+
+        let unlock = Task { @MainActor in
+            try await pair.waiting.unlockWithBiometrics()
+        }
+        try await pair.gate.waitUntilEntered()
+        try await pair.peer.lock()
+        await pair.waiting.settleCrossProcessSignals()
+        pair.gate.open()
+        try? await unlock.value
+
+        #expect(pair.waiting.status != .unlocked)
+        #expect(pair.waiting.items.isEmpty)
+        #expect(notifier.postedCount(.lock) == 2)
+    }
+}
