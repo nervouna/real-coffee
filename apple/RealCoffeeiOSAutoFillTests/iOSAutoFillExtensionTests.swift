@@ -174,6 +174,7 @@ final class iOSAutoFillCallGate: @unchecked Sendable {
         }
     }
 
+    @MainActor
     func waitUntilEntered() async throws {
         for _ in 0..<2000 {
             if condition.withLock({ entered }) > 0 {
@@ -1419,7 +1420,7 @@ struct iOSAutoFillExtensionTests {
         #expect(try !userVerified(responder.completedPasskeyAssertions.last))
     }
 
-    @Test(arguments: [
+    @Test(.serialized, arguments: [
         (iOSAutoFillPreparationSuspension.beforeStart, iOSAutoFillPreparationInterruption.teardown),
         (.bootstrap, .teardown),
         (.bootstrap, .userCancel),
@@ -1506,7 +1507,7 @@ struct iOSAutoFillExtensionTests {
         }
     }
 
-    @Test(arguments: [iOSAutoFillPreparationInterruption.teardown, .none])
+    @Test(.serialized, arguments: [iOSAutoFillPreparationInterruption.teardown, .none])
     @MainActor
     func tearingDownTheExtensionWhilePasskeySigningIsSuspendedCompletesNoAssertionOniOS(
         interruption: iOSAutoFillPreparationInterruption
