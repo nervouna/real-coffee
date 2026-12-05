@@ -1,17 +1,14 @@
 import Foundation
 
-struct UserKeyMutationLock: Sendable {
-    static let filename = "userkey.lock"
-
-    let directory: URL
-
-    var lockFileURL: URL {
-        directory.appendingPathComponent(Self.filename, isDirectory: false)
-    }
+struct AdvisoryFileLock: Sendable {
+    let fileURL: URL
 
     func withLock<T>(_ body: () throws -> T) throws -> T {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let descriptor = open(lockFileURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let descriptor = open(fileURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
@@ -23,6 +20,20 @@ struct UserKeyMutationLock: Sendable {
         }
         defer { flock(descriptor, LOCK_UN) }
         return try body()
+    }
+}
+
+struct UserKeyMutationLock: Sendable {
+    static let filename = "userkey.lock"
+
+    let directory: URL
+
+    var lockFileURL: URL {
+        directory.appendingPathComponent(Self.filename, isDirectory: false)
+    }
+
+    func withLock<T>(_ body: () throws -> T) throws -> T {
+        try AdvisoryFileLock(fileURL: lockFileURL).withLock(body)
     }
 }
 

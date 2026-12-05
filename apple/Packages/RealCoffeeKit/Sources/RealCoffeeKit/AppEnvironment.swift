@@ -251,7 +251,8 @@ public struct AppEnvironment: Sendable, Equatable {
                 create: false
             )
         },
-        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary,
+        legacyDefaults: [UserDefaults]? = nil
     ) throws -> AppEnvironment {
         let resolvedAppGroupIdentifier: String
         if let appGroupIdentifier {
@@ -289,17 +290,35 @@ public struct AppEnvironment: Sendable, Equatable {
             storagePaths: paths,
             deviceName: deviceName
         )
-        _ = try environment.sharedUserDefaults(
+        let sharedDefaults = try environment.sharedUserDefaults(
             entitledAppGroups: entitledAppGroups,
             groupContainerURLProvider: groupContainerURLProvider,
             storageFallback: storageFallback
         )
         if case .appGroup = paths.source {
-            let legacyDirectory = try StoragePaths.applicationSupportDirectory(
-                provider: applicationSupportDirectoryProvider
+            var legacyDirectories: [URL] = []
+            var hasLegacyGroup = false
+            let entitled = entitledAppGroups ?? EntitlementInspector.currentApplicationGroups()
+            if resolvedAppGroupIdentifier != defaultAppGroupIdentifier,
+               entitled.contains(defaultAppGroupIdentifier),
+               let legacyContainer = groupContainerURLProvider(defaultAppGroupIdentifier),
+               containerAccessibilityCheck(legacyContainer) {
+                legacyDirectories.append(legacyContainer)
+                hasLegacyGroup = true
+            }
+            legacyDirectories.append(
+                try StoragePaths.applicationSupportDirectory(provider: applicationSupportDirectoryProvider)
             )
             try StorageMigration(databaseFilename: AppEnvironment.defaultDatabaseFilename)
-                .migrate(from: legacyDirectory, to: paths.baseDirectory)
+                .migrate(fromAny: legacyDirectories, to: paths.baseDirectory)
+            let preferenceSources: [UserDefaults]
+            if let legacyDefaults {
+                preferenceSources = legacyDefaults
+            } else {
+                let legacySuite = hasLegacyGroup ? UserDefaults(suiteName: defaultAppGroupIdentifier) : nil
+                preferenceSources = [legacySuite, UserDefaults.standard].compactMap { $0 }
+            }
+            LegacyPreferenceMigration.migrate(from: preferenceSources, to: sharedDefaults)
         }
         return environment
     }

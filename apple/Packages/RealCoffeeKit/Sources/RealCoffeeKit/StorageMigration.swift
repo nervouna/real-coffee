@@ -25,23 +25,62 @@ public struct StorageMigration: Sendable {
 
     @discardableResult
     public func migrate(from source: URL, to destination: URL) throws -> StorageMigrationOutcome {
-        let fileManager = FileManager.default
-        guard source.standardizedFileURL != destination.standardizedFileURL else {
-            return .notNeeded
-        }
+        try migrate(fromAny: [source], to: destination)
+    }
 
-        let sourceFiles = try storeFiles(in: source, fileManager: fileManager)
-        guard sourceFiles.contains(where: { $0.lastPathComponent == databaseFilename }) else {
+    @discardableResult
+    public func migrate(fromAny sources: [URL], to destination: URL) throws -> StorageMigrationOutcome {
+        let fileManager = FileManager.default
+        let candidates = sources.filter { $0.standardizedFileURL != destination.standardizedFileURL }
+        guard firstSourceWithStore(in: candidates, fileManager: fileManager) != nil else {
             return .notNeeded
         }
 
         try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+        let lock = AdvisoryFileLock(
+            fileURL: destination.appendingPathComponent(".storage-migration.lock", isDirectory: false)
+        )
+        return try lock.withLock {
+            try migrateLocked(candidates: candidates, to: destination, fileManager: fileManager)
+        }
+    }
+
+    private func firstSourceWithStore(in candidates: [URL], fileManager: FileManager) -> (URL, [URL])? {
+        for candidate in candidates {
+            guard let files = try? storeFiles(in: candidate, fileManager: fileManager),
+                  files.contains(where: { $0.lastPathComponent == databaseFilename })
+            else {
+                continue
+            }
+            return (candidate, files)
+        }
+        return nil
+    }
+
+    private func migrateLocked(
+        candidates: [URL],
+        to destination: URL,
+        fileManager: FileManager
+    ) throws -> StorageMigrationOutcome {
+        guard let (_, sourceFiles) = firstSourceWithStore(in: candidates, fileManager: fileManager) else {
+            return .notNeeded
+        }
         let destinationDatabase = destination.appendingPathComponent(databaseFilename, isDirectory: false)
         guard !fileManager.fileExists(atPath: destinationDatabase.path) else {
             return .destinationAlreadyPopulated
         }
 
-        let staging = destination.appendingPathComponent(".rc-migration-\(UUID().uuidString)", isDirectory: true)
+        do {
+            for orphan in try fileManager.contentsOfDirectory(at: destination, includingPropertiesForKeys: nil)
+            where orphan.lastPathComponent.hasPrefix(databaseFilename)
+                || orphan.lastPathComponent.hasPrefix(Self.stagingPrefix) {
+                try fileManager.removeItem(at: orphan)
+            }
+        } catch {
+            throw EnvironmentConfigurationError.storageMigrationFailed
+        }
+
+        let staging = destination.appendingPathComponent("\(Self.stagingPrefix)\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? fileManager.removeItem(at: staging) }
 
@@ -83,6 +122,8 @@ public struct StorageMigration: Sendable {
         return .migrated(fileCount: sourceFiles.count)
     }
 
+    private static let stagingPrefix = ".rc-migration-"
+
     private func storeFiles(in directory: URL, fileManager: FileManager) throws -> [URL] {
         guard fileManager.fileExists(atPath: directory.path) else {
             return []
@@ -113,5 +154,27 @@ public struct StorageMigration: Sendable {
             hasher.update(data: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+public enum LegacyPreferenceMigration {
+    public static let markerKey = "realcoffee.preferencesMigrated"
+    public static let keyPrefix = "realcoffee."
+
+    @discardableResult
+    public static func migrate(from legacy: [UserDefaults], to destination: UserDefaults) -> Int {
+        guard destination.object(forKey: markerKey) == nil else {
+            return 0
+        }
+        var copied = 0
+        for source in legacy where source !== destination {
+            for (key, value) in source.dictionaryRepresentation()
+            where key.hasPrefix(keyPrefix) && destination.object(forKey: key) == nil {
+                destination.set(value, forKey: key)
+                copied += 1
+            }
+        }
+        destination.set(true, forKey: markerKey)
+        return copied
     }
 }
