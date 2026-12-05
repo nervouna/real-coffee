@@ -49,6 +49,7 @@ import {
   createDefaultLocalStorage,
   createDefaultSessionStorage,
   decryptJsonWithUserKey,
+  decryptLegacyTokenBlobForMigration,
   encryptJsonWithUserKey,
   type EncryptedBlob,
   type StorageAreaLike,
@@ -428,11 +429,20 @@ export class StandaloneVault {
     if (!blob) {
       return null;
     }
+    const isLegacy = typeof blob.saltB64 !== "string" || blob.saltB64.length === 0;
+    let tokens: StoredTokens;
     try {
-      return await decryptJsonWithUserKey<StoredTokens>(userKeyB64, blob);
+      tokens = isLegacy
+        ? await decryptLegacyTokenBlobForMigration<StoredTokens>(userKeyB64, blob)
+        : await decryptJsonWithUserKey<StoredTokens>(userKeyB64, blob);
     } catch {
-      return null;
+      await this.signOut();
+      throw new VaultError("notSignedIn", "Stored session could not be read; sign in again");
     }
+    if (isLegacy) {
+      await this.saveEncryptedTokens(userKeyB64, tokens);
+    }
+    return tokens;
   }
 
   private async saveSessionMaterial(userKeyB64: string): Promise<void> {
@@ -533,6 +543,9 @@ export class StandaloneVault {
     }
 
     const restored = await this.tryRestoreSession();
+    if (!restored && !(await this.loadStoredAccount())) {
+      return this.getStatus(nativeAvailable);
+    }
     return {
       status: restored ? "unlocked" : "locked",
       transport: "wasm",

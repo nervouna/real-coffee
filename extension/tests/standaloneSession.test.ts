@@ -451,3 +451,84 @@ test("verifyMasterPassword accepts the master password and rejects others withou
   );
   assert.equal((await vault.getStatus()).status, "unlocked");
 });
+
+async function legacyBlob(userKeyB64: string, payload: unknown) {
+  const raw = base64ToBytes(userKeyB64);
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    raw.slice(0, 32),
+    { name: "AES-GCM" },
+    false,
+    ["encrypt"],
+  );
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const ct = await globalThis.crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(JSON.stringify(payload)),
+  );
+  return {
+    ivB64: Buffer.from(iv).toString("base64"),
+    ctB64: Buffer.from(new Uint8Array(ct)).toString("base64"),
+  };
+}
+
+const LEGACY_SIGN_IN = {
+  baseUrl: "https://vault.example.test",
+  email: "alice@example.com",
+  masterPassword: PASSWORD,
+};
+
+async function legacySetup(blobFor: (userKeyB64: string) => Promise<unknown>) {
+  const ctx = await setup([{ host: "vault.example.test", email: "alice@example.com" }]);
+  const { userKeyB64 } = ctx.fixtures.get("alice@example.com")!;
+  const vault = ctx.make();
+  await vault.signIn(LEGACY_SIGN_IN);
+  await ctx.localStorage.set({ [TOKENS_KEY]: await blobFor(userKeyB64) });
+  return ctx;
+}
+
+test("a legacy token blob is migrated to the HKDF format on password unlock", async () => {
+  const ctx = await legacySetup((key) =>
+    legacyBlob(key, { accessToken: "access-vault.example.test", refreshToken: "r" }),
+  );
+  const vault = ctx.make();
+  await vault.lock();
+  await vault.unlockWithPassword(PASSWORD);
+  const stored = ctx.localStorage.data.get(TOKENS_KEY) as { saltB64?: string };
+  assert.ok(stored.saltB64);
+  assert.equal((await vault.getStatus()).status, "unlocked");
+  await vault.sync();
+});
+
+test("a legacy token blob is migrated to the HKDF format on session restore", async () => {
+  const ctx = await legacySetup((key) =>
+    legacyBlob(key, { accessToken: "access-vault.example.test", refreshToken: "r" }),
+  );
+  const restarted = ctx.make();
+  assert.equal((await restarted.getStatus()).status, "unlocked");
+  const stored = ctx.localStorage.data.get(TOKENS_KEY) as { saltB64?: string };
+  assert.ok(stored.saltB64);
+  await restarted.sync();
+});
+
+test("an undecryptable legacy token blob leads to sign-in required, not an unlocked vault", async () => {
+  const ctx = await legacySetup(async () => ({ ivB64: "AAAAAAAAAAAAAAAA", ctB64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }));
+  const vault = ctx.make();
+  await vault.lock();
+  await assert.rejects(
+    () => vault.unlockWithPassword(PASSWORD),
+    (error: unknown) => error instanceof VaultError && error.code === "notSignedIn",
+  );
+  assert.equal((await vault.getStatus()).status, "signedOut");
+  assert.equal(ctx.localStorage.data.has(TOKENS_KEY), false);
+  assert.equal(ctx.localStorage.data.has(ACCOUNT_KEY), false);
+});
+
+test("an undecryptable legacy token blob found on session restore signs the account out", async () => {
+  const ctx = await legacySetup(async () => ({ ivB64: "AAAAAAAAAAAAAAAA", ctB64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }));
+  const restarted = ctx.make();
+  assert.equal((await restarted.getStatus()).status, "signedOut");
+  assert.equal(ctx.localStorage.data.has(TOKENS_KEY), false);
+});

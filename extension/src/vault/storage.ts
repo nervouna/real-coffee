@@ -320,3 +320,34 @@ export async function decryptJsonWithUserKey<T>(
   const decoded = new TextDecoder().decode(new Uint8Array(plaintext));
   return JSON.parse(decoded) as T;
 }
+
+export async function decryptLegacyTokenBlobForMigration<T>(
+  userKeyB64: string,
+  blob: { ivB64: string; ctB64: string },
+): Promise<T> {
+  const raw = base64ToBytes(userKeyB64);
+  if (raw.length < 32) {
+    raw.fill(0);
+    throw new VaultError("internalError", "Invalid user key length for token encryption");
+  }
+  const keySlice = raw.slice(0, 32);
+  raw.fill(0);
+  let cryptoKey: CryptoKey;
+  try {
+    cryptoKey = await globalThis.crypto.subtle.importKey(
+      "raw",
+      keySlice,
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"],
+    );
+  } finally {
+    keySlice.fill(0);
+  }
+  const plaintext = await globalThis.crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: base64ToBytes(blob.ivB64) },
+    cryptoKey,
+    base64ToBytes(blob.ctB64),
+  );
+  return JSON.parse(new TextDecoder().decode(new Uint8Array(plaintext))) as T;
+}
