@@ -397,6 +397,21 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    func createPasskey(request: FfiCreatePasskeyRequest) throws -> FfiCreatePasskeyOutcome {
+        throw FfiError.InvalidInput(message: "passkey not implemented in mock")
+    }
+
+    func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
+        throw FfiError.InvalidInput(message: "passkey not implemented in mock")
+    }
+
+    func listPasskeysForRp(rpId: String, allowCredentialIds: [Data]) throws -> [FfiVaultPasskeyEntry] {
+        try withLock {
+            try requireUnlocked()
+            return []
+        }
+    }
+
     private func requireUnlocked() throws {
         switch currentStatus {
         case .signedOut: throw FfiError.SignedOut

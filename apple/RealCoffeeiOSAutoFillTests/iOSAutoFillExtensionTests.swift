@@ -288,6 +288,18 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     func restoreItem(id: String) throws -> FfiVaultItem { throw FfiError.VaultLocked }
     func deleteItem(id: String) throws { throw FfiError.VaultLocked }
     func createFolder(name: String) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
+
+    func createPasskey(request: FfiCreatePasskeyRequest) throws -> FfiCreatePasskeyOutcome {
+        throw FfiError.InvalidInput(message: "passkey not implemented in mock")
+    }
+
+    func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
+        throw FfiError.InvalidInput(message: "passkey not implemented in mock")
+    }
+
+    func listPasskeysForRp(rpId: String, allowCredentialIds: [Data]) throws -> [FfiVaultPasskeyEntry] {
+        []
+    }
 }
 
 private struct iOSAutoFillTestHarness {
