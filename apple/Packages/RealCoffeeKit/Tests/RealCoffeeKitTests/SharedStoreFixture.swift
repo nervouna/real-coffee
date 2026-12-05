@@ -117,12 +117,14 @@ struct SharedStoreFixture {
     func makeStore(
         engine: MockVaultEngine = MockVaultEngine(),
         factoryGate: OneShotGate? = nil,
-        notifier: (any CrossProcessNotifying)? = nil
+        notifier: (any CrossProcessNotifying)? = nil,
+        legacyDirectories: [URL] = []
     ) -> VaultStore {
-        let environment = AppEnvironment(
+        var environment = AppEnvironment(
             keychainService: "io.damao.realcoffee.test",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
         )
+        environment.legacyStorageDirectories = legacyDirectories
         let keychain = KeychainStore(
             service: environment.keychainService,
             accessGroup: environment.keychainAccessGroup,

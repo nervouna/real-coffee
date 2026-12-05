@@ -63,4 +63,20 @@ struct SharedLockInvalidationTests {
         #expect(pair.waiting.items.isEmpty)
         #expect(notifier.postedCount(.lock) == 2)
     }
+
+    @Test
+    @MainActor
+    func ownLockSignalDoesNotInvalidateAnUnlockStartedRightAfter() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let notifier = InProcessCrossProcessNotifier()
+        let store = fixture.makeStore(engine: MockVaultEngine(), notifier: notifier)
+        try await fixture.signIn(store)
+
+        try await store.lock()
+        try await store.unlockWithPassword("MasterPassword!2026")
+        await store.settleCrossProcessSignals()
+
+        #expect(store.status == .unlocked)
+    }
 }

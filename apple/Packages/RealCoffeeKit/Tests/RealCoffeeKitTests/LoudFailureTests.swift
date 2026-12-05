@@ -127,8 +127,7 @@ struct LoudFailureTests {
         let container = scratch.appendingPathComponent("container", isDirectory: true)
         try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
-        let payload = Data("vault-bytes".utf8)
-        try payload.write(to: legacy.appendingPathComponent("vault.db"))
+        try writeSQLiteFixture(at: legacy.appendingPathComponent("vault.db"), rows: ["vault-bytes"])
 
         let environment = try AppEnvironment.live(
             appGroupIdentifier: suite,
@@ -140,8 +139,9 @@ struct LoudFailureTests {
             legacyDefaults: []
         )
 
-        #expect(try Data(contentsOf: environment.storagePaths.databaseURL) == payload)
-        #expect(!FileManager.default.fileExists(atPath: legacy.appendingPathComponent("vault.db").path))
+        #expect(try readRows(from: environment.storagePaths.databaseURL) == ["vault-bytes"])
+        #expect(FileManager.default.fileExists(atPath: legacy.appendingPathComponent("vault.db").path))
+        #expect(environment.legacyStorageDirectories == [legacy])
     }
 
     @Test
@@ -163,8 +163,8 @@ struct LoudFailureTests {
         for directory in [supportStore, oldGroup, newGroup] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
-        try Data("support".utf8).write(to: supportStore.appendingPathComponent("vault.db"))
-        try Data("old-group".utf8).write(to: oldGroup.appendingPathComponent("vault.db"))
+        try writeSQLiteFixture(at: supportStore.appendingPathComponent("vault.db"), rows: ["support"])
+        try writeSQLiteFixture(at: oldGroup.appendingPathComponent("vault.db"), rows: ["old-group"])
 
         let environment = try AppEnvironment.live(
             appGroupIdentifier: suite,
@@ -176,7 +176,7 @@ struct LoudFailureTests {
             legacyDefaults: [legacyDefaults]
         )
 
-        #expect(try Data(contentsOf: environment.storagePaths.databaseURL) == Data("old-group".utf8))
+        #expect(try readRows(from: environment.storagePaths.databaseURL) == ["old-group"])
         let shared = try environment.sharedUserDefaults(entitledAppGroups: [suite])
         #expect(shared.double(forKey: "realcoffee.idleAutoLockTimeoutSeconds") == 120.0)
         #expect(shared.object(forKey: "other.key") == nil)

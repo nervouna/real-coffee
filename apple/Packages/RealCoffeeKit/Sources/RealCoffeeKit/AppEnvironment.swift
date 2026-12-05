@@ -214,6 +214,7 @@ public struct AppEnvironment: Sendable, Equatable {
     public let keychainAccessGroup: String?
     public let storagePaths: StoragePaths
     public let deviceName: String
+    public var legacyStorageDirectories: [URL] = []
 
     public init(
         appGroupIdentifier: String = AppEnvironment.defaultAppGroupIdentifier,
@@ -319,6 +320,9 @@ public struct AppEnvironment: Sendable, Equatable {
                 preferenceSources = [legacySuite, UserDefaults.standard].compactMap { $0 }
             }
             LegacyPreferenceMigration.migrate(from: preferenceSources, to: sharedDefaults)
+            var migrated = environment
+            migrated.legacyStorageDirectories = legacyDirectories
+            return migrated
         }
         return environment
     }

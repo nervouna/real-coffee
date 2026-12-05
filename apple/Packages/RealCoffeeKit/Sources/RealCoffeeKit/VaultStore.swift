@@ -43,6 +43,7 @@ public final class VaultStore {
         static let autoCopyTotp = "realcoffee.autoCopyTotp"
         static let frecencyMap = "realcoffee.frecencyMap"
         static let biometricKeyPolicySignature = "realcoffee.biometricKeyPolicySignature"
+        static let lockSignalOrigin = "realcoffee.lockSignalOrigin"
     }
 
     public static let defaultIdleAutoLockTimeoutSeconds: TimeInterval = 300
@@ -145,6 +146,7 @@ public final class VaultStore {
     private let biometricKeyExecutor = BiometricKeyExecutor()
     @ObservationIgnored private var crossProcessObservations: [any CrossProcessObservation] = []
     @ObservationIgnored private var crossProcessSignalTail: Task<Void, Never>?
+    @ObservationIgnored private let signalOriginIdentifier = UUID().uuidString
     @ObservationIgnored private var isApplyingSharedPolicy = false
 
     private var userKeyLock: UserKeyMutationLock {
@@ -718,7 +720,18 @@ public final class VaultStore {
         }
     }
 
+    private func broadcastLock() {
+        guard let crossProcessNotifier else {
+            return
+        }
+        userDefaults?.set(signalOriginIdentifier, forKey: DefaultsKey.lockSignalOrigin)
+        crossProcessNotifier.post(.lock)
+    }
+
     private func handleLockSignal() async {
+        if userDefaults?.string(forKey: DefaultsKey.lockSignalOrigin) == signalOriginIdentifier {
+            return
+        }
         let keychain = keychainStore
         let persisted: KeychainAccountMetadata?
         let persistedReadFailed: Bool
@@ -797,7 +810,7 @@ public final class VaultStore {
 
         status = .locked
         if broadcast {
-            crossProcessNotifier?.post(.lock)
+            broadcastLock()
         }
         try await runDetached {
             try activeEngine.lock()
@@ -841,6 +854,7 @@ public final class VaultStore {
         let keychain = keychainStore
         let lock = userKeyLock
         let defaults = ThreadSafeUserDefaultsBox(userDefaults)
+        let legacyDirectories = environment.legacyStorageDirectories
         do {
             try await biometricKeyExecutor.enqueue {
                 if let activeEngine {
@@ -850,12 +864,13 @@ public final class VaultStore {
                     try keychain.clearAll()
                     defaults.remove(forKey: DefaultsKey.biometricKeyPolicySignature)
                 }
+                StorageMigration().removeLegacyStores(in: legacyDirectories)
             }.value
         } catch {
-            crossProcessNotifier?.post(.lock)
+            broadcastLock()
             throw error
         }
-        crossProcessNotifier?.post(.lock)
+        broadcastLock()
         await clearCredentialIdentities()
     }
 

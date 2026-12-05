@@ -1,5 +1,5 @@
-import CryptoKit
 import Foundation
+import SQLite3
 
 public enum StorageMigrationOutcome: Sendable, Equatable {
     case notNeeded
@@ -8,19 +8,12 @@ public enum StorageMigrationOutcome: Sendable, Equatable {
 }
 
 public struct StorageMigration: Sendable {
-    public typealias FileCopier = @Sendable (URL, URL) throws -> Void
+    public static let completionMarkerName = ".storage-migration.done"
 
     public let databaseFilename: String
-    private let copier: FileCopier
 
-    public init(
-        databaseFilename: String = AppEnvironment.defaultDatabaseFilename,
-        copier: @escaping FileCopier = { source, destination in
-            try FileManager.default.copyItem(at: source, to: destination)
-        }
-    ) {
+    public init(databaseFilename: String = AppEnvironment.defaultDatabaseFilename) {
         self.databaseFilename = databaseFilename
-        self.copier = copier
     }
 
     @discardableResult
@@ -31,8 +24,11 @@ public struct StorageMigration: Sendable {
     @discardableResult
     public func migrate(fromAny sources: [URL], to destination: URL) throws -> StorageMigrationOutcome {
         let fileManager = FileManager.default
+        let marker = destination.appendingPathComponent(Self.completionMarkerName, isDirectory: false)
         let candidates = sources.filter { $0.standardizedFileURL != destination.standardizedFileURL }
-        guard firstSourceWithStore(in: candidates, fileManager: fileManager) != nil else {
+        guard !fileManager.fileExists(atPath: marker.path),
+              firstSourceDatabase(in: candidates, fileManager: fileManager) != nil
+        else {
             return .notNeeded
         }
 
@@ -41,18 +37,28 @@ public struct StorageMigration: Sendable {
             fileURL: destination.appendingPathComponent(".storage-migration.lock", isDirectory: false)
         )
         return try lock.withLock {
-            try migrateLocked(candidates: candidates, to: destination, fileManager: fileManager)
+            try migrateLocked(candidates: candidates, to: destination, marker: marker, fileManager: fileManager)
         }
     }
 
-    private func firstSourceWithStore(in candidates: [URL], fileManager: FileManager) -> (URL, [URL])? {
-        for candidate in candidates {
-            guard let files = try? storeFiles(in: candidate, fileManager: fileManager),
-                  files.contains(where: { $0.lastPathComponent == databaseFilename })
-            else {
+    public func removeLegacyStores(in directories: [URL]) {
+        let fileManager = FileManager.default
+        for directory in directories {
+            guard let entries = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
                 continue
             }
-            return (candidate, files)
+            for entry in entries where entry.lastPathComponent.hasPrefix(databaseFilename) {
+                try? fileManager.removeItem(at: entry)
+            }
+        }
+    }
+
+    private func firstSourceDatabase(in candidates: [URL], fileManager: FileManager) -> URL? {
+        for candidate in candidates {
+            let database = candidate.appendingPathComponent(databaseFilename, isDirectory: false)
+            if fileManager.fileExists(atPath: database.path) {
+                return database
+            }
         }
         return nil
     }
@@ -60,13 +66,17 @@ public struct StorageMigration: Sendable {
     private func migrateLocked(
         candidates: [URL],
         to destination: URL,
+        marker: URL,
         fileManager: FileManager
     ) throws -> StorageMigrationOutcome {
-        guard let (_, sourceFiles) = firstSourceWithStore(in: candidates, fileManager: fileManager) else {
+        guard !fileManager.fileExists(atPath: marker.path),
+              let sourceDatabase = firstSourceDatabase(in: candidates, fileManager: fileManager)
+        else {
             return .notNeeded
         }
         let destinationDatabase = destination.appendingPathComponent(databaseFilename, isDirectory: false)
         guard !fileManager.fileExists(atPath: destinationDatabase.path) else {
+            try writeMarker(marker)
             return .destinationAlreadyPopulated
         }
 
@@ -84,76 +94,62 @@ public struct StorageMigration: Sendable {
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? fileManager.removeItem(at: staging) }
 
-        let checksums: [String: String]
+        let snapshot = staging.appendingPathComponent(databaseFilename, isDirectory: false)
         do {
-            checksums = try stage(sourceFiles, into: staging)
+            try SQLiteSnapshot.copy(from: sourceDatabase, to: snapshot)
+            try SQLiteSnapshot.verifyIntegrity(of: snapshot)
+            try fileManager.moveItem(at: snapshot, to: destinationDatabase)
+            try writeMarker(marker)
         } catch {
+            try? fileManager.removeItem(at: destinationDatabase)
             throw EnvironmentConfigurationError.storageMigrationFailed
         }
+        return .migrated(fileCount: 1)
+    }
 
-        let ordered = sourceFiles.sorted { lhs, rhs in
-            (lhs.lastPathComponent == databaseFilename ? 1 : 0) < (rhs.lastPathComponent == databaseFilename ? 1 : 0)
-        }
-        var placed: [URL] = []
-        do {
-            for file in ordered {
-                let target = destination.appendingPathComponent(file.lastPathComponent, isDirectory: false)
-                try fileManager.moveItem(
-                    at: staging.appendingPathComponent(file.lastPathComponent, isDirectory: false),
-                    to: target
-                )
-                placed.append(target)
-            }
-            for target in placed {
-                guard try Self.checksum(of: target) == checksums[target.lastPathComponent] else {
-                    throw EnvironmentConfigurationError.storageMigrationFailed
-                }
-            }
-        } catch {
-            for target in placed {
-                try? fileManager.removeItem(at: target)
-            }
-            throw EnvironmentConfigurationError.storageMigrationFailed
-        }
-
-        for file in sourceFiles {
-            try? fileManager.removeItem(at: file)
-        }
-        return .migrated(fileCount: sourceFiles.count)
+    private func writeMarker(_ marker: URL) throws {
+        try Data().write(to: marker, options: .atomic)
     }
 
     private static let stagingPrefix = ".rc-migration-"
+}
 
-    private func storeFiles(in directory: URL, fileManager: FileManager) throws -> [URL] {
-        guard fileManager.fileExists(atPath: directory.path) else {
-            return []
+enum SQLiteSnapshot {
+    static func copy(from source: URL, to destination: URL) throws {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(source.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let database = handle else {
+            sqlite3_close(handle)
+            throw EnvironmentConfigurationError.storageMigrationFailed
         }
-        return try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.hasPrefix(databaseFilename) }
+        defer { sqlite3_close(database) }
+        sqlite3_busy_timeout(database, 5000)
+        let quoted = destination.path.replacingOccurrences(of: "'", with: "''")
+        guard sqlite3_exec(database, "VACUUM INTO '\(quoted)'", nil, nil, nil) == SQLITE_OK else {
+            throw EnvironmentConfigurationError.storageMigrationFailed
+        }
     }
 
-    private func stage(_ files: [URL], into staging: URL) throws -> [String: String] {
-        var checksums: [String: String] = [:]
-        for file in files {
-            let copy = staging.appendingPathComponent(file.lastPathComponent, isDirectory: false)
-            try copier(file, copy)
-            let sourceChecksum = try Self.checksum(of: file)
-            guard try Self.checksum(of: copy) == sourceChecksum else {
-                throw EnvironmentConfigurationError.storageMigrationFailed
+    static func verifyIntegrity(of file: URL) throws {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(file.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let database = handle else {
+            sqlite3_close(handle)
+            throw EnvironmentConfigurationError.storageMigrationFailed
+        }
+        defer { sqlite3_close(database) }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, "PRAGMA integrity_check", -1, &statement, nil) == SQLITE_OK else {
+            throw EnvironmentConfigurationError.storageMigrationFailed
+        }
+        defer { sqlite3_finalize(statement) }
+        var rows: [String] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let text = sqlite3_column_text(statement, 0) {
+                rows.append(String(cString: text))
             }
-            checksums[file.lastPathComponent] = sourceChecksum
         }
-        return checksums
-    }
-
-    private static func checksum(of file: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
+        guard rows == ["ok"] else {
+            throw EnvironmentConfigurationError.storageMigrationFailed
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 
