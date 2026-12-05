@@ -300,6 +300,34 @@ class CleanupWorktreesTest(unittest.TestCase):
         skipped_by_path = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
         self.assertIn(str(unpushed_repo), skipped_by_path)
 
+    def test_untracked_dir_containing_registered_worktree_is_kept(self) -> None:
+        group = self.worktree_dir / "group"
+        group.mkdir()
+        nested = group / "feature"
+        run_git(self.repo, "worktree", "add", "-b", "feature", str(nested), "origin/main")
+        (nested / "wip.txt").write_text("wip\n", encoding="utf-8")
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedWorktrees"], [])
+        self.assertTrue(nested.exists())
+        self.assertTrue((nested / "wip.txt").exists())
+        self.assertIn("feature", run_git(self.repo, "branch", "--list", "feature"))
+        skipped_by_path = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        self.assertEqual(skipped_by_path[str(group)], "registered worktree")
+
+    def test_worktree_with_missing_metadata_is_skipped(self) -> None:
+        orphan = self.create_worktree("21-orphan", "21-orphan")
+        (orphan / "work.txt").write_text("keep\n", encoding="utf-8")
+        shutil.rmtree(self.repo / ".git" / "worktrees" / "21-orphan")
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedWorktrees"], [])
+        self.assertTrue((orphan / "work.txt").exists())
+        skipped_by_path = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        self.assertEqual(skipped_by_path[str(orphan)], "missing git metadata")
+
     def test_squash_merged_pr_detected_online(self) -> None:
         import cleanup_worktrees
 

@@ -16,6 +16,10 @@ def is_under(path: pathlib.Path, parent: pathlib.Path) -> bool:
     return path != parent and path.is_relative_to(parent)
 
 
+def overlaps_registered(path: pathlib.Path, registered: set[pathlib.Path]) -> bool:
+    return any(path == reg or is_under(path, reg) or is_under(reg, path) for reg in registered)
+
+
 def dir_size(path: pathlib.Path) -> int:
     total = 0
     stack = [path]
@@ -332,7 +336,8 @@ def cleanup(
             if child.is_symlink() or not child.is_dir():
                 continue
             child_real = pathlib.Path(os.path.realpath(child))
-            if child_real in registered_paths or child_real == main_checkout:
+            if overlaps_registered(child_real, registered_paths):
+                skipped_worktrees.append({"path": str(child_real), "reason": "registered worktree"})
                 continue
             if not cwd_ok:
                 skipped_worktrees.append({"path": str(child_real), "reason": "process check failed"})
@@ -359,6 +364,9 @@ def cleanup(
                 skipped_worktrees.append(
                     {"path": str(child_real), "reason": "unverified git repository"}
                 )
+                continue
+            elif os.path.lexists(child_real / ".git"):
+                skipped_worktrees.append({"path": str(child_real), "reason": "missing git metadata"})
                 continue
 
             remnant_size = dir_size(child_real)
