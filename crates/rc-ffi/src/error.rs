@@ -41,6 +41,9 @@ impl From<CoreError> for FfiError {
             CoreError::SignedOut => Self::SignedOut,
             CoreError::Conflict(message) => Self::Conflict { message },
             CoreError::NotFound(message) => Self::NotFound { message },
+            CoreError::InvalidMasterPassword => Self::Auth {
+                message: "invalid master password".to_owned(),
+            },
         }
     }
 }

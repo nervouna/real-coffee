@@ -140,7 +140,7 @@ public final class VaultStore {
     private var engine: (any FfiVaultEngineProtocol)?
     private var activeEngineBaseUrl: String?
     private var idleLockTask: Task<Void, Never>?
-    private var sessionEpoch: UInt64 = 0
+    public private(set) var sessionEpoch: UInt64 = 0
     private var biometricKeyGeneration: UInt64 = 0
     private let biometricKeyExecutor = BiometricKeyExecutor()
     @ObservationIgnored private var crossProcessObservations: [any CrossProcessObservation] = []
@@ -486,6 +486,17 @@ public final class VaultStore {
         applyUnlockedSnapshot(snapshot)
         await syncCredentialIdentitiesIfUnlocked()
         scheduleIdleAutoLockTimer()
+    }
+
+    public func verifyMasterPassword(_ masterPassword: String) async throws {
+        let activeEngine = try requireUnlockedEngine()
+        let epoch = sessionEpoch
+        try await runDetached {
+            try activeEngine.verifyMasterPassword(masterPassword: masterPassword)
+        }
+        guard epoch == sessionEpoch, status == .unlocked else {
+            throw FfiError.VaultLocked
+        }
     }
 
     public func unlockWithBiometrics(

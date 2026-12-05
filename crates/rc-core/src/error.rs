@@ -24,6 +24,8 @@ pub enum CoreError {
     Conflict(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("invalid master password")]
+    InvalidMasterPassword,
 }
 
 #[cfg(test)]
@@ -48,6 +50,7 @@ mod tests {
             CoreError::SignedOut,
             CoreError::Conflict("stale revision".to_owned()),
             CoreError::NotFound("missing item".to_owned()),
+            CoreError::InvalidMasterPassword,
         ];
 
         for err in cases {

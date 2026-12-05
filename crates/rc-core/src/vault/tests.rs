@@ -10,10 +10,13 @@ use crate::model::{
     VaultField, VaultIdentity, VaultLogin, VaultLoginUri,
 };
 use crate::secret::{SecretBytes, SecretString};
-use crate::storage::VaultStorage;
+use crate::storage::{AccountRecord, VaultStorage};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -589,6 +592,157 @@ async fn lock_zeroizes_and_biometric_rejects_wrong_or_tampered_keys() {
         Err(CoreError::SignedOut)
     ));
     assert!(matches!(engine.lock(), Err(CoreError::SignedOut)));
+}
+
+fn vault_file_digests(db_path: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+    let digest = |bytes: Vec<u8>| Sha256::digest(&bytes).to_vec();
+    let db = digest(std::fs::read(db_path).unwrap());
+    let wal = std::fs::read(db_path.with_extension("sqlite-wal"))
+        .ok()
+        .map(digest);
+    (db, wal)
+}
+
+fn assert_session_unchanged(
+    engine: &VaultEngine,
+    db_path: &Path,
+    files: &(Vec<u8>, Option<Vec<u8>>),
+    tokens: Option<&SessionTokens>,
+    user_key: &SecretBytes,
+) {
+    assert_eq!(engine.status(), VaultStatus::Unlocked);
+    assert_eq!(vault_file_digests(db_path), *files);
+    assert_eq!(
+        engine.export_session_for_keystore().unwrap().as_ref(),
+        tokens
+    );
+    assert_eq!(engine.export_user_key_for_keystore().unwrap(), *user_key);
+}
+
+#[tokio::test]
+async fn verify_master_password_checks_the_unlocked_session_without_changing_state() {
+    let temp = TempVaultDir::new("verify-master-password");
+    let server = MockServer::start().await;
+    let email = "Verify@Example.com";
+    let password = "verify-master-password-1";
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
+    let (pw_hash, wrapped_user_key, _) = setup_user_crypto(email, password, kdf);
+    let storage = VaultStorage::open(temp.db_path()).unwrap();
+    let engine = VaultEngine::new(storage, test_client(&server)).unwrap();
+    sign_in_with_mock(
+        &engine,
+        &server,
+        email,
+        password,
+        &pw_hash,
+        &wrapped_user_key,
+    )
+    .await;
+
+    let files = vault_file_digests(temp.db_path());
+    let tokens = engine.export_session_for_keystore().unwrap();
+    let user_key = engine.export_user_key_for_keystore().unwrap();
+
+    assert_eq!(
+        engine.verify_master_password(&SecretString::new("wrong-master-password")),
+        Err(CoreError::InvalidMasterPassword)
+    );
+    assert_session_unchanged(&engine, temp.db_path(), &files, tokens.as_ref(), &user_key);
+
+    assert_eq!(
+        engine.verify_master_password(&SecretString::new("")),
+        Err(CoreError::InvalidMasterPassword)
+    );
+    assert_session_unchanged(&engine, temp.db_path(), &files, tokens.as_ref(), &user_key);
+
+    engine
+        .verify_master_password(&SecretString::new(password))
+        .unwrap();
+    assert_session_unchanged(&engine, temp.db_path(), &files, tokens.as_ref(), &user_key);
+
+    engine.lock().unwrap();
+    for candidate in [password, "wrong-master-password"] {
+        assert_eq!(
+            engine.verify_master_password(&SecretString::new(candidate)),
+            Err(CoreError::VaultLocked)
+        );
+        assert_eq!(engine.status(), VaultStatus::Locked);
+    }
+
+    engine.sign_out().unwrap();
+    assert_eq!(
+        engine.verify_master_password(&SecretString::new(password)),
+        Err(CoreError::SignedOut)
+    );
+}
+
+#[test]
+fn invalid_master_password_error_carries_no_secret_material() {
+    let err = CoreError::InvalidMasterPassword;
+    assert_eq!(err.to_string(), "invalid master password");
+    assert_ne!(err, CoreError::VaultLocked);
+}
+
+#[test]
+fn verify_master_password_lets_a_concurrent_lock_through_and_then_reports_the_lock() {
+    let email = "slow-kdf@example.com";
+    let password = SecretString::new("slow-kdf-master-password");
+    let kdf = KdfConfig::Pbkdf2 {
+        iterations: 150_000,
+    };
+    let (_, wrapped_user_key, user_key) = setup_user_crypto(email, password.expose_secret(), kdf);
+    let storage = VaultStorage::open_in_memory().unwrap();
+    storage
+        .save_account(&AccountRecord {
+            user_id: Some("user-slow-kdf".to_owned()),
+            email: email.to_owned(),
+            kdf,
+            encrypted_user_key: wrapped_user_key,
+            encrypted_private_key: None,
+            user_key_verifier: None,
+            server_url: None,
+        })
+        .unwrap();
+    storage
+        .set_user_key_verifier(&codec::build_user_key_verifier(&user_key).unwrap())
+        .unwrap();
+    let engine = VaultEngine::new(storage, offline_client()).unwrap();
+    engine
+        .unlock_with_user_key(user_key.to_secret_bytes())
+        .unwrap();
+
+    let started = Instant::now();
+    engine.verify_master_password(&password).unwrap();
+    let kdf_time = started.elapsed();
+    let lock_delay = kdf_time / 4;
+
+    let start_line = Barrier::new(2);
+    let (verify_result, verify_time, lock_time) = std::thread::scope(|scope| {
+        let verifying = scope.spawn(|| {
+            start_line.wait();
+            let started = Instant::now();
+            let result = engine.verify_master_password(&password);
+            (result, started.elapsed())
+        });
+        start_line.wait();
+        std::thread::sleep(lock_delay);
+        let started = Instant::now();
+        engine.lock().unwrap();
+        let lock_time = started.elapsed();
+        let (verify_result, verify_time) = verifying.join().unwrap();
+        (verify_result, verify_time, lock_time)
+    });
+
+    assert_eq!(verify_result, Err(CoreError::VaultLocked));
+    assert!(
+        verify_time > lock_delay,
+        "verification returned after {verify_time:?}, before the lock at {lock_delay:?}"
+    );
+    assert!(
+        lock_time < lock_delay,
+        "lock waited {lock_time:?} for a {kdf_time:?} key derivation"
+    );
+    assert_eq!(engine.status(), VaultStatus::Locked);
 }
 
 #[tokio::test]

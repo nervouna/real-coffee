@@ -72,6 +72,7 @@ final class iOSAutoFillMockBiometricAuthenticator: BiometricAuthenticator, @unch
     var nextResult: Result<Void, BiometricAuthError>
     var delayNanoseconds: UInt64 = 0
     private(set) var callCount = 0
+    private(set) var authenticateCallCount = 0
 
     init(available: Bool = true, nextResult: Result<Void, BiometricAuthError> = .success(())) {
         self.available = available
@@ -84,6 +85,7 @@ final class iOSAutoFillMockBiometricAuthenticator: BiometricAuthenticator, @unch
 
     func authenticate(reason: String, allowDevicePasscodeFallback: Bool) async throws {
         let (result, delay) = lock.withLock {
+            authenticateCallCount += 1
             return (nextResult, delayNanoseconds)
         }
         if delay > 0 {
@@ -161,6 +163,8 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     var storedSessionTokens: FfiSessionTokens?
     var expectedMasterPassword = "MasterPassword!2026"
     var nextItemNumber = 1
+    private(set) var verifyMasterPasswordCallCount = 0
+    private(set) var lastAssertPasskeyRequest: FfiAssertPasskeyRequest?
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lockState.lock()
@@ -197,6 +201,22 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
                 throw FfiError.Auth(message: "Invalid master password")
             }
             currentStatus = .unlocked
+        }
+    }
+
+    func verifyMasterPassword(masterPassword: String) throws {
+        try withLock {
+            verifyMasterPasswordCallCount += 1
+            switch currentStatus {
+            case .signedOut:
+                throw FfiError.SignedOut
+            case .locked:
+                throw FfiError.VaultLocked
+            case .unlocked:
+                guard masterPassword == expectedMasterPassword else {
+                    throw FfiError.Auth(message: "Invalid master password")
+                }
+            }
         }
     }
 
@@ -418,6 +438,7 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
+            lastAssertPasskeyRequest = request
             let allowIds = request.credentialId.map { [$0] } ?? []
             let candidates = try RealCoffeeCore.findMatchingPasskeys(
                 storedItems,
@@ -1154,5 +1175,146 @@ struct iOSAutoFillExtensionTests {
         if #available(iOS 18.0, *) {
             #expect(responder.cancelledErrors.last?.code == ASExtensionError.matchedExcludedCredential.rawValue)
         }
+    }
+
+    @Test
+    @MainActor
+    func selectingARepromptLoginNeedsAMasterPasswordVerificationInEveryRequestOniOS() async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let bank = makeiOSAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            username: "alice",
+            password: "BankPassword",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+        harness.engine.storedItems = [bank]
+
+        let responder = MockiOSExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        let request = ASPasswordCredentialRequest(
+            credentialIdentity: ASPasswordCredentialIdentity(
+                serviceIdentifier: ASCredentialServiceIdentifier(identifier: "bank.example", type: .domain),
+                user: "alice",
+                recordIdentifier: "bank-1"
+            )
+        )
+
+        controller.prepareInterfaceToProvideCredential(for: request)
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string == nil)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        viewModel.select(bank, responder: responder)
+        #expect(responder.completedCredentials.isEmpty)
+
+        viewModel.masterPassword = "WrongPassword"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(viewModel.errorMessage == "Invalid master password")
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedCredentials.map(\.password) == ["BankPassword"])
+        #expect(viewModel.masterPasswordPrompt == nil)
+
+        controller.prepareInterfaceToProvideCredential(for: request)
+        await controller.prepareTask?.value
+        #expect(responder.completedCredentials.count == 1)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        #expect(harness.engine.verifyMasterPasswordCallCount == 2)
+    }
+
+    @Test
+    @MainActor
+    func passkeyUserVerificationFlagReflectsWhatHappenedOniOS() async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let seedClientData = Data(#"{"type":"webauthn.create","challenge":"aW9zLXV2","origin":"https://github.com","crossOrigin":false}"#.utf8)
+        let created = try RealCoffeeCore.createPasskeyCredential(
+            FfiCreatePasskeyRequest(
+                rpId: "github.com",
+                rpName: "GitHub",
+                userHandle: Data("user-octocat".utf8),
+                userName: "octocat",
+                userDisplayName: nil,
+                clientData: .json(clientDataJson: seedClientData),
+                pubKeyCredParams: [-7],
+                discoverable: true,
+                userVerified: false,
+                creationDate: "2026-12-05T00:00:00Z",
+                targetItemId: nil,
+                itemName: "GitHub",
+                excludeCredentialIds: []
+            )
+        )
+        var ghItem = makeiOSAutoFillLogin(id: "gh-1", name: "GitHub", username: "octocat", uris: [("https://github.com", nil)])
+        ghItem.login?.fido2Credentials = [created.credential]
+        harness.engine.storedItems = [ghItem]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let clientDataJson = Data(#"{"type":"webauthn.get","challenge":"aW9zLXV2LWdldA","origin":"https://github.com","crossOrigin":false}"#.utf8)
+        func request(
+            _ preference: ASAuthorizationPublicKeyCredentialUserVerificationPreference
+        ) -> ASPasskeyCredentialRequest {
+            ASPasskeyCredentialRequest(
+                credentialIdentity: ASPasskeyCredentialIdentity(
+                    relyingPartyIdentifier: "github.com",
+                    userName: "octocat",
+                    credentialID: created.credentialIdRaw,
+                    userHandle: Data("user-octocat".utf8),
+                    recordIdentifier: AutoFillCredentialMapper.passkeyRecordIdentifier(
+                        itemId: "gh-1",
+                        credentialIdRaw: created.credentialIdRaw
+                    )
+                ),
+                clientDataHash: Data(SHA256.hash(data: clientDataJson)),
+                userVerificationPreference: preference,
+                supportedAlgorithms: [ASCOSEAlgorithmIdentifier]()
+            )
+        }
+        func userVerified(_ assertion: ASPasskeyAssertionCredential?) throws -> Bool {
+            let data = try #require(assertion?.authenticatorData)
+            try RealCoffeeCore.verifyPasskeySignature(
+                publicKeyCose: created.publicKeyCose,
+                authenticatorData: data,
+                clientDataJson: clientDataJson,
+                signature: try #require(assertion?.signature)
+            )
+            return data.count > 32 && data[data.startIndex + 32] & 0x04 != 0
+        }
+
+        let responder = MockiOSExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.provideCredentialWithoutUserInteraction(for: request(.required))
+        await controller.assertionTask?.value
+        #expect(responder.completedPasskeyAssertions.isEmpty)
+        #expect(responder.cancelledErrors.last?.code == ASExtensionError.userInteractionRequired.rawValue)
+
+        controller.provideCredentialWithoutUserInteraction(for: request(.preferred))
+        await controller.assertionTask?.value
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        #expect(try !userVerified(responder.completedPasskeyAssertions.last))
+        #expect(harness.engine.lastAssertPasskeyRequest?.userVerified == false)
+
+        controller.prepareInterfaceToProvideCredential(for: request(.required))
+        await controller.prepareTask?.value
+        #expect(harness.biometrics.authenticateCallCount == 1)
+        #expect(responder.completedPasskeyAssertions.count == 2)
+        #expect(try userVerified(responder.completedPasskeyAssertions.last))
+
+        controller.prepareInterfaceToProvideCredential(for: request(.discouraged))
+        await controller.prepareTask?.value
+        #expect(harness.biometrics.authenticateCallCount == 1)
+        #expect(responder.completedPasskeyAssertions.count == 3)
+        #expect(try !userVerified(responder.completedPasskeyAssertions.last))
     }
 }

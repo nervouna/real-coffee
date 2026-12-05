@@ -38,6 +38,24 @@ struct AutoFillPasskeyRequestParameters: Sendable, Equatable {
     }
 }
 
+struct AutoFillMasterPasswordPrompt: Equatable {
+    let itemName: String
+}
+
+private struct AutoFillPasskeyAssertionTarget {
+    let entry: FfiVaultPasskeyEntry
+    let relyingParty: String
+    let clientDataHash: Data
+    let userHandleFallback: Data
+    let preference: ASAuthorizationPublicKeyCredentialUserVerificationPreference
+}
+
+private enum AutoFillSecretAction {
+    case password(itemId: String)
+    case passkeyAssertion(AutoFillPasskeyAssertionTarget)
+    case passkeyRegistration(targetItemId: String?)
+}
+
 @MainActor
 @Observable
 final class AutoFillViewModel {
@@ -56,6 +74,16 @@ final class AutoFillViewModel {
     private(set) var pendingPasskeyRegistrationRequest: ASPasskeyCredentialRequest?
     private(set) var excludedCredentialIds: [Data] = []
     private(set) var hasAttemptedAutoBiometrics: Bool = false
+    private(set) var masterPasswordPrompt: AutoFillMasterPasswordPrompt?
+    private var pendingSecretAction: AutoFillSecretAction?
+    private var requestGeneration: UInt64 = 0
+    private var promptGeneration: UInt64 = 0
+    private var verifiedWithMasterPassword = false
+    private var verifiedWithBiometrics = false
+
+    private var isUserVerified: Bool {
+        verifiedWithMasterPassword || verifiedWithBiometrics
+    }
 
     init(store: VaultStore, configurationFailure: String? = nil) {
         self.store = store
@@ -226,6 +254,7 @@ final class AutoFillViewModel {
         excludedCredentialIds: [Data]? = nil,
         responder: any CredentialProviderExtensionResponding
     ) async {
+        invalidatePendingAuthorizations()
         self.serviceIdentifiers = serviceIdentifiers
         if let configurationFailure {
             failForConfiguration(configurationFailure, responder: responder)
@@ -270,6 +299,7 @@ final class AutoFillViewModel {
         self.hasAttemptedAutoBiometrics = false
 
         if store.status == .signedOut {
+            let generation = requestGeneration
             isLoading = true
             do {
                 try await store.bootstrap()
@@ -277,13 +307,16 @@ final class AutoFillViewModel {
                 errorMessage = Self.describeError(error)
             }
             isLoading = false
+            guard generation == requestGeneration else {
+                return
+            }
         }
 
         if store.status == .locked && store.canUnlockWithBiometrics && !hasAttemptedAutoBiometrics {
             hasAttemptedAutoBiometrics = true
             await unlockWithBiometrics(responder: responder)
         } else if store.status == .unlocked {
-            await completePendingCredentialIfPresent(responder: responder, allowRepromptAutoComplete: false)
+            await completePendingCredentialIfPresent(responder: responder)
         }
     }
 
@@ -292,6 +325,7 @@ final class AutoFillViewModel {
         for credentialRequest: any ASCredentialRequest,
         responder: any CredentialProviderExtensionResponding
     ) -> Task<Void, Never>? {
+        invalidatePendingAuthorizations()
         if let configurationFailure {
             failForConfiguration(configurationFailure, responder: responder)
             return nil
@@ -347,7 +381,7 @@ final class AutoFillViewModel {
                 return nil
             }
 
-            if resolved.item.reprompt == 1 {
+            if resolved.item.reprompt == 1 || passkeyRequest.userVerificationPreference == .required {
                 responder.cancelRequest(
                     withError: NSError(
                         domain: ASExtensionErrorDomain,
@@ -385,6 +419,7 @@ final class AutoFillViewModel {
         guard store.canUnlockWithBiometrics, !isLoading else {
             return
         }
+        let generation = requestGeneration
         isLoading = true
         errorMessage = nil
         var unlocked = false
@@ -406,9 +441,11 @@ final class AutoFillViewModel {
         }
         isLoading = false
 
-        if unlocked {
-            await completePendingCredentialIfPresent(responder: responder, allowRepromptAutoComplete: true)
+        guard unlocked, generation == requestGeneration, store.status == .unlocked else {
+            return
         }
+        verifiedWithBiometrics = true
+        await completePendingCredentialIfPresent(responder: responder)
     }
 
     func unlockWithPassword(responder: any CredentialProviderExtensionResponding) async {
@@ -419,6 +456,7 @@ final class AutoFillViewModel {
         guard !isLoading else {
             return
         }
+        let generation = requestGeneration
         isLoading = true
         errorMessage = nil
         var unlocked = false
@@ -433,9 +471,47 @@ final class AutoFillViewModel {
         }
         isLoading = false
 
-        if unlocked {
-            await completePendingCredentialIfPresent(responder: responder, allowRepromptAutoComplete: true)
+        guard unlocked, generation == requestGeneration, store.status == .unlocked else {
+            return
         }
+        verifiedWithMasterPassword = true
+        await completePendingCredentialIfPresent(responder: responder)
+    }
+
+    func verifyMasterPassword(responder: any CredentialProviderExtensionResponding) async {
+        guard masterPasswordPrompt != nil, let action = pendingSecretAction, !isLoading else {
+            return
+        }
+        guard !masterPassword.isEmpty else {
+            errorMessage = "Enter your master password."
+            return
+        }
+        let generation = requestGeneration
+        let prompt = promptGeneration
+        isLoading = true
+        errorMessage = nil
+
+        do {
+            try await store.verifyMasterPassword(masterPassword)
+        } catch {
+            isLoading = false
+            if generation == requestGeneration && prompt == promptGeneration {
+                errorMessage = Self.describeError(error)
+            }
+            return
+        }
+        isLoading = false
+
+        guard generation == requestGeneration,
+              prompt == promptGeneration,
+              store.status == .unlocked
+        else {
+            return
+        }
+        verifiedWithMasterPassword = true
+        masterPassword = ""
+        clearMasterPasswordPrompt()
+        await resume(action, responder: responder)
     }
 
     func select(_ item: FfiVaultItem, responder: any CredentialProviderExtensionResponding) {
@@ -446,6 +522,11 @@ final class AutoFillViewModel {
                     code: ASExtensionError.userInteractionRequired.rawValue
                 )
             )
+            return
+        }
+
+        if item.reprompt == 1 && !verifiedWithMasterPassword {
+            requestMasterPassword(for: .password(itemId: item.id), itemName: item.name)
             return
         }
 
@@ -469,10 +550,13 @@ final class AutoFillViewModel {
             return
         }
         await performPasskeyAssertion(
-            entry: entry,
-            relyingParty: params.relyingPartyIdentifier,
-            clientDataHash: params.clientDataHash,
-            userHandleFallback: Data(),
+            AutoFillPasskeyAssertionTarget(
+                entry: entry,
+                relyingParty: params.relyingPartyIdentifier,
+                clientDataHash: params.clientDataHash,
+                userHandleFallback: Data(),
+                preference: params.userVerificationPreference
+            ),
             responder: responder
         )
     }
@@ -496,10 +580,13 @@ final class AutoFillViewModel {
             return
         }
         await performPasskeyAssertion(
-            entry: resolved.entry,
-            relyingParty: identity.relyingPartyIdentifier,
-            clientDataHash: request.clientDataHash,
-            userHandleFallback: identity.userHandle,
+            AutoFillPasskeyAssertionTarget(
+                entry: resolved.entry,
+                relyingParty: identity.relyingPartyIdentifier,
+                clientDataHash: request.clientDataHash,
+                userHandleFallback: identity.userHandle,
+                preference: request.userVerificationPreference
+            ),
             responder: responder
         )
     }
@@ -516,6 +603,7 @@ final class AutoFillViewModel {
     }
 
     func cancel(responder: any CredentialProviderExtensionResponding) {
+        invalidatePendingAuthorizations()
         responder.cancelRequest(
             withError: NSError(
                 domain: ASExtensionErrorDomain,
@@ -524,19 +612,119 @@ final class AutoFillViewModel {
         )
     }
 
+    private func invalidatePendingAuthorizations() {
+        requestGeneration &+= 1
+        verifiedWithMasterPassword = false
+        verifiedWithBiometrics = false
+        masterPassword = ""
+        clearMasterPasswordPrompt()
+    }
+
+    private func requestMasterPassword(for action: AutoFillSecretAction, itemName: String) {
+        promptGeneration &+= 1
+        pendingSecretAction = action
+        masterPassword = ""
+        masterPasswordPrompt = AutoFillMasterPasswordPrompt(itemName: itemName)
+    }
+
+    private func clearMasterPasswordPrompt() {
+        promptGeneration &+= 1
+        pendingSecretAction = nil
+        masterPasswordPrompt = nil
+    }
+
+    private func resume(
+        _ action: AutoFillSecretAction,
+        responder: any CredentialProviderExtensionResponding
+    ) async {
+        switch action {
+        case .password(let itemId):
+            guard let item = activeLoginItems.first(where: { $0.id == itemId }) else {
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.credentialIdentityNotFound.rawValue
+                    )
+                )
+                return
+            }
+            select(item, responder: responder)
+        case .passkeyAssertion(let target):
+            await performPasskeyAssertion(target, responder: responder)
+        case .passkeyRegistration(let targetItemId):
+            await registerPasskey(targetItemId: targetItemId, responder: responder)
+        }
+    }
+
+    private func authorizeSecretUse(
+        _ action: AutoFillSecretAction,
+        itemName: String,
+        reprompt: Bool,
+        preference: ASAuthorizationPublicKeyCredentialUserVerificationPreference
+    ) async -> Bool? {
+        if reprompt && !verifiedWithMasterPassword {
+            requestMasterPassword(for: action, itemName: itemName)
+            return nil
+        }
+        if isUserVerified || preference == .discouraged {
+            return isUserVerified
+        }
+        let generation = requestGeneration
+        let reason: String
+        if case .passkeyRegistration = action {
+            reason = "Verify it is you before Real Coffee saves a passkey"
+        } else {
+            reason = "Verify it is you before Real Coffee signs with a passkey"
+        }
+        let passedBiometrics = await verifyUserWithBiometrics(reason: reason)
+        guard generation == requestGeneration, store.status == .unlocked else {
+            return nil
+        }
+        if passedBiometrics {
+            verifiedWithBiometrics = true
+            return true
+        }
+        requestMasterPassword(for: action, itemName: itemName)
+        return nil
+    }
+
+    private func verifyUserWithBiometrics(reason: String) async -> Bool {
+        let authenticator = store.biometricAuthenticator
+        let allowFallback = store.allowDevicePasscodeFallback
+        guard authenticator.isBiometricAvailable(allowDevicePasscodeFallback: allowFallback) else {
+            return false
+        }
+        do {
+            try await authenticator.authenticate(reason: reason, allowDevicePasscodeFallback: allowFallback)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func requiresReprompt(itemId: String) -> Bool {
+        guard let item = store.items.first(where: { $0.id == itemId }) else {
+            return true
+        }
+        return item.reprompt == 1
+    }
+
     private func completePendingCredentialIfPresent(
-        responder: any CredentialProviderExtensionResponding,
-        allowRepromptAutoComplete: Bool
+        responder: any CredentialProviderExtensionResponding
     ) async {
         guard store.status == .unlocked else {
             return
         }
 
+        if let action = pendingSecretAction {
+            masterPassword = ""
+            clearMasterPasswordPrompt()
+            await resume(action, responder: responder)
+            return
+        }
+
         if let recordId = pendingRecordId,
            let matched = activeLoginItems.first(where: { $0.id == recordId }) {
-            if matched.reprompt == 1 && !allowRepromptAutoComplete {
-                return
-            }
             pendingRecordId = nil
             select(matched, responder: responder)
             return
@@ -563,14 +751,14 @@ final class AutoFillViewModel {
                 )
                 return
             }
-            if resolved.item.reprompt == 1 && !allowRepromptAutoComplete {
-                return
-            }
             await performPasskeyAssertion(
-                entry: resolved.entry,
-                relyingParty: passkeyIdentity.relyingPartyIdentifier,
-                clientDataHash: passkeyRequest.clientDataHash,
-                userHandleFallback: passkeyIdentity.userHandle,
+                AutoFillPasskeyAssertionTarget(
+                    entry: resolved.entry,
+                    relyingParty: passkeyIdentity.relyingPartyIdentifier,
+                    clientDataHash: passkeyRequest.clientDataHash,
+                    userHandleFallback: passkeyIdentity.userHandle,
+                    preference: passkeyRequest.userVerificationPreference
+                ),
                 responder: responder
             )
         }
@@ -594,6 +782,18 @@ final class AutoFillViewModel {
 
         let trimmedItemName = passkeyItemName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedItemName = trimmedItemName.isEmpty ? identity.relyingPartyIdentifier : trimmedItemName
+        let promptItemName = targetItemId
+            .flatMap { id in activeLoginItems.first(where: { $0.id == id })?.name }
+            ?? resolvedItemName
+
+        guard let userVerified = await authorizeSecretUse(
+            .passkeyRegistration(targetItemId: targetItemId),
+            itemName: promptItemName,
+            reprompt: false,
+            preference: request.userVerificationPreference
+        ) else {
+            return
+        }
 
         let ffiRequest = FfiCreatePasskeyRequest(
             rpId: identity.relyingPartyIdentifier,
@@ -604,7 +804,7 @@ final class AutoFillViewModel {
             clientData: .hash(clientDataHash: request.clientDataHash),
             pubKeyCredParams: request.supportedAlgorithms.map { Int64($0.rawValue) },
             discoverable: true,
-            userVerified: true,
+            userVerified: userVerified,
             creationDate: nil,
             targetItemId: targetItemId,
             itemName: targetItemId == nil ? resolvedItemName : nil,
@@ -643,10 +843,7 @@ final class AutoFillViewModel {
     }
 
     private func performPasskeyAssertion(
-        entry: FfiVaultPasskeyEntry,
-        relyingParty: String,
-        clientDataHash: Data,
-        userHandleFallback: Data,
+        _ target: AutoFillPasskeyAssertionTarget,
         responder: any CredentialProviderExtensionResponding
     ) async {
         guard !isLoading else {
@@ -656,12 +853,21 @@ final class AutoFillViewModel {
         errorMessage = nil
         defer { isLoading = false }
 
+        guard let userVerified = await authorizeSecretUse(
+            .passkeyAssertion(target),
+            itemName: target.entry.itemName,
+            reprompt: requiresReprompt(itemId: target.entry.itemId),
+            preference: target.preference
+        ) else {
+            return
+        }
+
         let ffiRequest = FfiAssertPasskeyRequest(
-            itemId: entry.itemId,
-            credentialId: entry.credentialIdRaw,
-            rpId: relyingParty,
-            clientData: .hash(clientDataHash: clientDataHash),
-            userVerified: true
+            itemId: target.entry.itemId,
+            credentialId: target.entry.credentialIdRaw,
+            rpId: target.relyingParty,
+            clientData: .hash(clientDataHash: target.clientDataHash),
+            userVerified: userVerified
         )
 
         do {
@@ -669,10 +875,10 @@ final class AutoFillViewModel {
             store.recordUsage(for: outcome.item.id)
             pendingPasskeyAssertionRequest = nil
             let credential = ASPasskeyAssertionCredential(
-                userHandle: outcome.response.userHandle ?? userHandleFallback,
-                relyingParty: relyingParty,
+                userHandle: outcome.response.userHandle ?? target.userHandleFallback,
+                relyingParty: target.relyingParty,
                 signature: outcome.response.signature,
-                clientDataHash: clientDataHash,
+                clientDataHash: target.clientDataHash,
                 authenticatorData: outcome.response.authenticatorData,
                 credentialID: outcome.response.credentialIdRaw
             )
@@ -706,7 +912,7 @@ final class AutoFillViewModel {
             credentialId: entry.credentialIdRaw,
             rpId: relyingParty,
             clientData: .hash(clientDataHash: clientDataHash),
-            userVerified: true
+            userVerified: false
         )
 
         do {
