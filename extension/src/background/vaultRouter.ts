@@ -408,7 +408,7 @@ export class VaultRouter {
 
   async hasMatchingLogin(url: string): Promise<boolean> {
     const items = await this.listItemsForUri(url);
-    return items.some((item) => item.cipherType === "login" && item.domainMatched !== false);
+    return items.some((item) => item.cipherType === "login" && item.domainMatched === true);
   }
 
   private async matchingFrameTarget(itemId: string): Promise<ClipboardFrameTarget | undefined> {
@@ -419,7 +419,7 @@ export class VaultRouter {
     const frames = await this.getFrames(tabId);
     const frameIds = await selectMatchingFrameIds(frames, async (url) => {
       const items = await this.listItemsForUri(url);
-      return items.some((item) => item.id === itemId && item.domainMatched !== false);
+      return items.some((item) => item.id === itemId && item.domainMatched === true);
     });
     return frameIds.length > 0 ? { tabId, frameIds } : undefined;
   }
@@ -430,7 +430,7 @@ export class VaultRouter {
     }
     const items = await this.listItemsForUri(caller.url);
     const hit = items.find(
-      (item) => item.id === id && item.cipherType === "login" && item.domainMatched !== false,
+      (item) => item.id === id && item.cipherType === "login" && item.domainMatched === true,
     );
     if (!hit) {
       throw new VaultError("forbidden", "Item does not match the requesting frame");
@@ -456,7 +456,14 @@ export class VaultRouter {
     }
   }
 
-  private assertPasskeyOrigin(caller: ContentCaller, origin: unknown): void {
+  private assertPasskeyOrigin(
+    caller: ContentCaller,
+    request: { origin?: string | null; clientDataJson?: string | null; clientDataHash?: string | null },
+  ): void {
+    if (request.clientDataJson != null || request.clientDataHash != null) {
+      throw new VaultError("forbidden", "client data cannot be supplied by page frames");
+    }
+    const origin = request.origin;
     if (origin !== undefined && origin !== null && origin !== caller.origin) {
       throw new VaultError("forbidden", "origin does not match the requesting frame");
     }
@@ -479,7 +486,11 @@ export class VaultRouter {
         );
       case "vault:listItemsForUri":
         assertSameOrigin(caller, message.uri, "uri");
-        return { items: await this.listItemsForUri(caller.url) };
+        return {
+          items: (await this.listItemsForUri(caller.url)).filter(
+            (item) => item.domainMatched === true,
+          ),
+        };
       case "vault:getItem": {
         const id = await this.requireMatchingItem(caller, message.id);
         const item = await this.getItem(id, { recordUsage: message.recordUsage === true });
@@ -546,14 +557,14 @@ export class VaultRouter {
           throw new VaultError("invalidRequest", "passkey creation request is required");
         }
         this.assertRpId(caller, message.request.rpId);
-        this.assertPasskeyOrigin(caller, message.request.origin);
+        this.assertPasskeyOrigin(caller, message.request);
         return this.createPasskey({ ...message.request, origin: caller.origin });
       case "vault:assertPasskey":
         if (!message.request) {
           throw new VaultError("invalidRequest", "passkey assertion request is required");
         }
         this.assertRpId(caller, message.request.rpId);
-        this.assertPasskeyOrigin(caller, message.request.origin);
+        this.assertPasskeyOrigin(caller, message.request);
         return this.assertPasskey({ ...message.request, origin: caller.origin });
       case "clipboard:copy":
         if (typeof message.text !== "string") {

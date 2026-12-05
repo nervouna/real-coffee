@@ -88,7 +88,7 @@ export function classifySender(
     if (typeof tabId !== "number" || !parsed) {
       return null;
     }
-    if (sender.origin !== undefined && sender.origin !== parsed.origin) {
+    if (sender.origin !== parsed.origin) {
       return null;
     }
     return {

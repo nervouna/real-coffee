@@ -737,6 +737,10 @@ for (const transport of ["native", "wasm"] as const) {
       { type: "vault:isApiKeyNote", item: makeFullItem("gh", "github.com") },
       { type: "vault:extractApiKeyNote", item: makeFullItem("gh", "github.com") },
       { type: "vault:listApiKeyNotes" },
+      {
+        type: "vault:createApiKeyNote",
+        spec: { name: "k", provider: "p", credential: "c" } as never,
+      },
       { type: "vault:touchActivity" },
       { type: "clipboard:clear" },
     ];
@@ -853,6 +857,16 @@ for (const transport of ["native", "wasm"] as const) {
     assert.equal(badCreate.ok, false);
     assert.equal(ctx.created.length, 0);
 
+    const noteCreate = await ctx.router.handleRuntimeMessage(
+      {
+        type: "vault:createItem",
+        item: { name: "n", cipherType: "secureNote", login: { uris: [{ uri: "https://github.com" }] } },
+      },
+      sender,
+    );
+    assert.equal(noteCreate.ok, false);
+    assert.equal(ctx.created.length, 0);
+
     const goodCreate = await ctx.router.handleRuntimeMessage(
       {
         type: "vault:createItem",
@@ -924,6 +938,15 @@ for (const transport of ["native", "wasm"] as const) {
       sender,
     );
     assert.equal(badOrigin.ok, false);
+
+    const clientData = await ctx.router.handleRuntimeMessage(
+      {
+        type: "vault:assertPasskey",
+        request: { rpId: "github.com", clientDataJson: "Zm9v" },
+      },
+      sender,
+    );
+    assert.equal(clientData.ok, false);
 
     const noOrigin = await ctx.router.handleRuntimeMessage(
       {
@@ -998,6 +1021,7 @@ test("senders that are neither extension pages nor valid content scripts are rej
     { id: EXT_ID, url: "about:blank", origin: "null", tab: { id: 1 } },
     { id: EXT_ID, url: "https://github.com/", origin: "https://evil.example", tab: { id: 1 } },
     { id: EXT_ID, url: "https://github.com/", origin: "https://github.com", tab: {} },
+    { id: EXT_ID, url: "https://github.com/", tab: { id: 1 } },
     { id: EXT_ID },
     {},
   ];

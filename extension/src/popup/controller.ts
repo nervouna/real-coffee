@@ -562,7 +562,7 @@ export class PopupController {
       const frames = await this.env.getTabFrames(tabId);
       const frameIds = await selectMatchingFrameIds(frames, async (url) => {
         const res = await this.env.sendRuntimeMessage({ type: "vault:listItemsForUri", uri: url });
-        return res.ok && res.result.items.some((entry) => entry.id === item.id);
+        return res.ok && res.result.items.some((entry) => entry.id === item.id && entry.domainMatched);
       });
       if (frameIds.length === 0) {
         this.setState({
