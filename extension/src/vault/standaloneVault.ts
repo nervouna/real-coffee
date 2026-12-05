@@ -49,8 +49,8 @@ import {
   createDefaultLocalStorage,
   createDefaultSessionStorage,
   decryptJsonWithUserKey,
+  decryptLegacyTokenBlobForMigration,
   encryptJsonWithUserKey,
-  generateRandomBase64Key,
   type EncryptedBlob,
   type StorageAreaLike,
 } from "./storage.ts";
@@ -60,7 +60,9 @@ const CACHE_STORAGE_KEY = "rc.standalone.cache.v1";
 const TOKENS_STORAGE_KEY = "rc.standalone.tokens.v1";
 const FRECENCY_STORAGE_KEY = "rc.standalone.frecency.v1";
 const REMEMBER_STORAGE_KEY = "rc.standalone.remember.v1";
-const SESSION_KEY_STORAGE_KEY = "rc.standalone.session.v1";
+const SESSION_KEY_STORAGE_KEY = "rc.standalone.session.v2";
+const LEGACY_SESSION_KEY_STORAGE_KEY = "rc.standalone.session.v1";
+const DEVICE_STORAGE_KEY = "rc.standalone.device.v1";
 
 interface StoredAccount {
   baseUrl: string;
@@ -80,8 +82,7 @@ interface StoredTokens {
 }
 
 interface StoredSessionMaterial {
-  wrappedUserKey: string;
-  wrappingKey: string;
+  userKey: string;
 }
 
 interface UnlockedContext {
@@ -311,6 +312,7 @@ export class StandaloneVault {
   private readonly deviceName: string;
   private unlocked: UnlockedContext | null = null;
   private syncInFlight: Promise<SyncResult> | null = null;
+  private deviceIdentifierPending: Promise<string> | null = null;
 
   constructor(options: StandaloneVaultOptions) {
     this.wasm = options.wasm;
@@ -362,6 +364,47 @@ export class StandaloneVault {
     await this.localStorage.set({ [FRECENCY_STORAGE_KEY]: map });
   }
 
+  private getDeviceIdentifier(): Promise<string> {
+    if (!this.deviceIdentifierPending) {
+      const pending = (async () => {
+        const res = await this.localStorage.get<Record<string, unknown>>(DEVICE_STORAGE_KEY);
+        const existing = res[DEVICE_STORAGE_KEY];
+        if (typeof existing === "string" && existing.length > 0) {
+          return existing;
+        }
+        const created = crypto.randomUUID();
+        await this.localStorage.set({ [DEVICE_STORAGE_KEY]: created });
+        return created;
+      })();
+      pending.catch(() => {
+        if (this.deviceIdentifierPending === pending) {
+          this.deviceIdentifierPending = null;
+        }
+      });
+      this.deviceIdentifierPending = pending;
+    }
+    return this.deviceIdentifierPending;
+  }
+
+  private assertCurrent(ctx: UnlockedContext): void {
+    if (this.unlocked !== ctx) {
+      throw new VaultError(
+        this.unlocked ? "conflict" : "locked",
+        "Vault session changed during the operation; result discarded",
+      );
+    }
+  }
+
+  private async commitCache(ctx: UnlockedContext, syncPayload: WireSyncResponse): Promise<void> {
+    this.assertCurrent(ctx);
+    await this.localStorage.set({ [CACHE_STORAGE_KEY]: syncPayload });
+  }
+
+  private resetSession(next: UnlockedContext | null): void {
+    this.unlocked = next;
+    this.syncInFlight = null;
+  }
+
   private async loadRememberToken(accountKey: string): Promise<string | null> {
     const res = await this.localStorage.get<Record<string, unknown>>(REMEMBER_STORAGE_KEY);
     const map = res[REMEMBER_STORAGE_KEY] as Record<string, string> | undefined;
@@ -386,27 +429,24 @@ export class StandaloneVault {
     if (!blob) {
       return null;
     }
+    const isLegacy = typeof blob.saltB64 !== "string" || blob.saltB64.length === 0;
+    let tokens: StoredTokens;
     try {
-      return await decryptJsonWithUserKey<StoredTokens>(userKeyB64, blob);
+      tokens = isLegacy
+        ? await decryptLegacyTokenBlobForMigration<StoredTokens>(userKeyB64, blob)
+        : await decryptJsonWithUserKey<StoredTokens>(userKeyB64, blob);
     } catch {
-      return null;
+      await this.signOut();
+      throw new VaultError("notSignedIn", "Stored session could not be read; sign in again");
     }
+    if (isLegacy) {
+      await this.saveEncryptedTokens(userKeyB64, tokens);
+    }
+    return tokens;
   }
 
-  private async saveSessionMaterial(userKeyB64: string, verifier: string): Promise<void> {
-    const wrappingKey = generateRandomBase64Key(64);
-    const wrapped = await this.wasm.unlockWithKeys({
-      userKey: userKeyB64,
-      verifier,
-      wrappingKey,
-    });
-    if (!wrapped.wrappedUserKey) {
-      throw new VaultError("internalError", "Failed to wrap user key for session storage");
-    }
-    const material: StoredSessionMaterial = {
-      wrappedUserKey: wrapped.wrappedUserKey,
-      wrappingKey,
-    };
+  private async saveSessionMaterial(userKeyB64: string): Promise<void> {
+    const material: StoredSessionMaterial = { userKey: userKeyB64 };
     await this.sessionStorage.set({ [SESSION_KEY_STORAGE_KEY]: material });
   }
 
@@ -424,14 +464,13 @@ export class StandaloneVault {
     const sessionMaterial = sessionRes[SESSION_KEY_STORAGE_KEY] as
       | StoredSessionMaterial
       | undefined;
-    if (!sessionMaterial?.wrappedUserKey || !sessionMaterial?.wrappingKey) {
+    if (typeof sessionMaterial?.userKey !== "string" || sessionMaterial.userKey.length === 0) {
       return null;
     }
 
     try {
       const unwrapped = await this.wasm.unlockWithKeys({
-        stretchedKey: sessionMaterial.wrappingKey,
-        protectedKey: sessionMaterial.wrappedUserKey,
+        userKey: sessionMaterial.userKey,
         verifier: account.verifier,
       });
       const syncPayload = await this.loadStoredCache();
@@ -448,6 +487,9 @@ export class StandaloneVault {
         profile = decrypted.profile;
       }
       const tokens = await this.loadEncryptedTokens(unwrapped.userKey);
+      if (this.unlocked) {
+        return this.unlocked;
+      }
       this.unlocked = {
         account,
         state: unwrapped.state,
@@ -501,6 +543,9 @@ export class StandaloneVault {
     }
 
     const restored = await this.tryRestoreSession();
+    if (!restored && !(await this.loadStoredAccount())) {
+      return this.getStatus(nativeAvailable);
+    }
     return {
       status: restored ? "unlocked" : "locked",
       transport: "wasm",
@@ -525,7 +570,7 @@ export class StandaloneVault {
     const http = this.createHttpClient(params.baseUrl);
     const normalizedBaseUrl = http.getNormalizedBaseUrl();
     const accountKey = `${normalizedBaseUrl}|${normalizedEmail}`;
-    const deviceIdentifier = crypto.randomUUID();
+    const deviceIdentifier = await this.getDeviceIdentifier();
 
     const preloginKdf = await http.prelogin(normalizedEmail);
     let proof = await this.wasm
@@ -635,13 +680,13 @@ export class StandaloneVault {
 
     await this.saveStoredAccount(account);
     await this.saveEncryptedTokens(unlockedKeys.userKey, tokens);
-    await this.saveSessionMaterial(unlockedKeys.userKey, unlockedKeys.verifier);
+    await this.saveSessionMaterial(unlockedKeys.userKey);
 
     if (session.twoFactorToken && params.twoFactor?.remember) {
       await this.saveRememberToken(accountKey, session.twoFactorToken);
     }
 
-    this.unlocked = {
+    this.resetSession({
       account,
       state: unlockedKeys.state,
       items,
@@ -649,7 +694,7 @@ export class StandaloneVault {
       profile,
       syncPayload: initialSync,
       tokens,
-    };
+    });
 
     const vaultStatus = await this.getStatus();
     return { status: "unlocked", vaultStatus };
@@ -698,9 +743,9 @@ export class StandaloneVault {
       profile = decrypted.profile;
     }
     const tokens = await this.loadEncryptedTokens(unlockedKeys.userKey);
-    await this.saveSessionMaterial(unlockedKeys.userKey, unlockedKeys.verifier);
+    await this.saveSessionMaterial(unlockedKeys.userKey);
 
-    this.unlocked = {
+    this.resetSession({
       account,
       state: unlockedKeys.state,
       items,
@@ -708,15 +753,40 @@ export class StandaloneVault {
       profile,
       syncPayload,
       tokens,
-    };
+    });
 
     return this.getStatus();
   }
 
+  async verifyMasterPassword(masterPassword: string): Promise<void> {
+    if (!masterPassword) {
+      throw new VaultError("invalidRequest", "Master password cannot be empty");
+    }
+    const ctx = await this.ensureUnlocked();
+    const proof = await this.wasm
+      .deriveLoginProof({
+        email: ctx.account.email,
+        masterPassword,
+        kdf: ctx.account.kdf,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err, [masterPassword]);
+      });
+    await this.wasm
+      .unlockWithKeys({
+        stretchedKey: proof.stretchedKey,
+        protectedKey: ctx.account.encryptedUserKey,
+        verifier: ctx.account.verifier,
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err, [masterPassword]);
+      });
+  }
+
   async lock(): Promise<VaultStatus> {
     const account = await this.loadStoredAccount();
-    this.unlocked = null;
-    await this.sessionStorage.remove(SESSION_KEY_STORAGE_KEY);
+    this.resetSession(null);
+    await this.sessionStorage.remove([SESSION_KEY_STORAGE_KEY, LEGACY_SESSION_KEY_STORAGE_KEY]);
     if (!account) {
       throw new VaultError("notSignedIn", "Account is signed out");
     }
@@ -724,8 +794,8 @@ export class StandaloneVault {
   }
 
   async signOut(): Promise<VaultStatus> {
-    this.unlocked = null;
-    await this.sessionStorage.remove(SESSION_KEY_STORAGE_KEY);
+    this.resetSession(null);
+    await this.sessionStorage.remove([SESSION_KEY_STORAGE_KEY, LEGACY_SESSION_KEY_STORAGE_KEY]);
     await this.localStorage.remove([
       ACCOUNT_STORAGE_KEY,
       CACHE_STORAGE_KEY,
@@ -757,8 +827,10 @@ export class StandaloneVault {
           accessToken: refreshed.accessToken,
           refreshToken: refreshed.refreshToken ?? ctx.tokens.refreshToken,
         };
+        const blob = await encryptJsonWithUserKey(ctx.state.userKey, nextTokens);
+        this.assertCurrent(ctx);
         ctx.tokens = nextTokens;
-        await this.saveEncryptedTokens(ctx.state.userKey, nextTokens);
+        await this.localStorage.set({ [TOKENS_STORAGE_KEY]: blob });
         return await fn(http, nextTokens.accessToken);
       }
       throw error;
@@ -774,7 +846,9 @@ export class StandaloneVault {
     try {
       return await run;
     } finally {
-      this.syncInFlight = null;
+      if (this.syncInFlight === run) {
+        this.syncInFlight = null;
+      }
     }
   }
 
@@ -802,14 +876,17 @@ export class StandaloneVault {
       lastSyncAtMs: syncedAtMs,
     };
 
+    this.assertCurrent(ctx);
     ctx.account = nextAccount;
     ctx.syncPayload = syncPayload;
     ctx.items = decrypted.items.map(fromWasmVaultItem);
     ctx.folders = decrypted.folders;
     ctx.profile = decrypted.profile;
 
-    await this.saveStoredAccount(nextAccount);
-    await this.saveStoredCache(syncPayload);
+    await this.localStorage.set({
+      [ACCOUNT_STORAGE_KEY]: nextAccount,
+      [CACHE_STORAGE_KEY]: syncPayload,
+    });
 
     return {
       ciphers: syncPayload.ciphers?.length ?? 0,
@@ -993,7 +1070,7 @@ export class StandaloneVault {
     };
     ctx.syncPayload = nextSync;
     ctx.items = [...ctx.items, createdItem];
-    await this.saveStoredCache(nextSync);
+    await this.commitCache(ctx, nextSync);
 
     return createdItem;
   }
@@ -1067,7 +1144,7 @@ export class StandaloneVault {
     };
     ctx.syncPayload = nextSync;
     ctx.items = ctx.items.map((item) => (item.id === trimmedId ? updatedItem : item));
-    await this.saveStoredCache(nextSync);
+    await this.commitCache(ctx, nextSync);
 
     return updatedItem;
   }
@@ -1272,7 +1349,7 @@ export class StandaloneVault {
     ctx.items = targetItem
       ? ctx.items.map((item) => (item.id === targetItem.id ? persistedItem : item))
       : [...ctx.items, persistedItem];
-    await this.saveStoredCache(nextSync);
+    await this.commitCache(ctx, nextSync);
     await this.recordUsage(persistedItem.id);
 
     return {
@@ -1371,7 +1448,7 @@ export class StandaloneVault {
       };
       ctx.syncPayload = nextSync;
       ctx.items = ctx.items.map((item) => (item.id === existingWire.id ? persistedItem : item));
-      await this.saveStoredCache(nextSync);
+      await this.commitCache(ctx, nextSync);
       resolvedItemId = persistedItem.id;
       resolvedItemName = persistedItem.name;
     }

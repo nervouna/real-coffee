@@ -822,3 +822,30 @@ test("WebAuthn bridge reports userVerified true only after an unlock performed d
     restore();
   }
 });
+
+test("WebAuthn bridge answers a malformed ceremony with a fallback and keeps serving later requests", async () => {
+  const restore = installDomGlobals();
+  try {
+    const harness = makeBridge(makeWindow("https://app.example.com", "app.example.com"), (req) =>
+      req.type === "vault:getStatus"
+        ? { ok: true, result: makeStatus({ status: "signedOut" }) }
+        : { ok: false, error: { code: "internal", message: "unexpected" } },
+    );
+    try {
+      const broken = await harness.send("get", undefined);
+      assert.equal(broken.outcome, "fallback");
+      assert.equal(harness.requests.length, 0);
+
+      const next = await harness.send("get", getOptions("example.com"));
+      assert.equal(next.outcome, "fallback");
+      assert.ok(harness.requests.some((r) => r.type === "vault:getStatus"));
+
+      const another = await harness.send("create", createOptions("example.com"));
+      assert.equal(another.outcome, "fallback");
+    } finally {
+      harness.destroy();
+    }
+  } finally {
+    restore();
+  }
+});

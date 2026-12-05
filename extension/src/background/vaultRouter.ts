@@ -77,6 +77,16 @@ export interface VaultRouterOptions {
 }
 
 export const QUICK_FILL_TOKEN_TTL_MS = 60_000;
+export const PENDING_CAPTURE_TTL_MS = 120_000;
+
+interface StoredCapture {
+  frameId: number;
+  origin: string;
+  title: string;
+  username: string;
+  password: string;
+  expiresAt: number;
+}
 
 interface ResolvedRoute {
   transport: ActiveVaultTransport;
@@ -123,6 +133,7 @@ export class VaultRouter {
   private readonly getActiveTabId: () => Promise<number | undefined>;
   private readonly now: () => number;
   private readonly pendingQuickFill = new Map<number, number>();
+  private readonly pendingCaptures = new Map<number, StoredCapture>();
   private readonly sendToFrame: (
     tabId: number,
     message: ContentScriptPushMessage,
@@ -267,6 +278,7 @@ export class VaultRouter {
       );
     }
     await this.alarms?.clear(IDLE_LOCK_ALARM);
+    this.pendingCaptures.clear();
     return this.standaloneVault.signOut();
   }
 
@@ -298,6 +310,7 @@ export class VaultRouter {
   async lock(): Promise<VaultStatus> {
     const route = await this.resolveRoute();
     await this.alarms?.clear(IDLE_LOCK_ALARM);
+    this.pendingCaptures.clear();
     if (route.transport === "native") {
       const raw = await this.nativeClient.lock();
       return toVaultStatus(raw, "native", true);
@@ -311,7 +324,6 @@ export class VaultRouter {
       route.transport === "native"
         ? await this.nativeClient.sync()
         : await this.standaloneVault.sync();
-    await this.scheduleIdleLockIfEnabled();
     return res;
   }
 
@@ -322,7 +334,6 @@ export class VaultRouter {
       route.transport === "native"
         ? await this.nativeClient.listItemsForUri(uri, effectiveMode)
         : await this.standaloneVault.listItemsForUri(uri, effectiveMode);
-    await this.scheduleIdleLockIfEnabled();
     return items;
   }
 
@@ -336,7 +347,6 @@ export class VaultRouter {
       route.transport === "native"
         ? await this.nativeClient.searchItems(query, contextUri, includeDeleted)
         : await this.standaloneVault.searchItems(query, contextUri, includeDeleted);
-    await this.scheduleIdleLockIfEnabled();
     return items;
   }
 
@@ -349,7 +359,6 @@ export class VaultRouter {
       route.transport === "native"
         ? await this.nativeClient.getItem(id, options)
         : await this.standaloneVault.getItem(id, options);
-    await this.scheduleIdleLockIfEnabled();
     return item;
   }
 
@@ -363,7 +372,6 @@ export class VaultRouter {
       route.transport === "native"
         ? await this.nativeClient.generateTotp(params)
         : await this.standaloneVault.generateTotp(params);
-    await this.scheduleIdleLockIfEnabled();
     return code;
   }
 
@@ -373,7 +381,6 @@ export class VaultRouter {
       route.transport === "native"
         ? await this.nativeClient.createItem(item)
         : await this.standaloneVault.createItem(item);
-    await this.scheduleIdleLockIfEnabled();
     return created;
   }
 
@@ -383,7 +390,6 @@ export class VaultRouter {
       route.transport === "native"
         ? await this.nativeClient.updateItem(item)
         : await this.standaloneVault.updateItem(item);
-    await this.scheduleIdleLockIfEnabled();
     return updated;
   }
 
@@ -393,7 +399,6 @@ export class VaultRouter {
       route.transport === "native"
         ? await this.nativeClient.listPasskeysForRp(params)
         : await this.standaloneVault.listPasskeysForRp(params);
-    await this.scheduleIdleLockIfEnabled();
     return passkeys;
   }
 
@@ -403,7 +408,6 @@ export class VaultRouter {
       route.transport === "native"
         ? await this.nativeClient.createPasskey(params)
         : await this.standaloneVault.createPasskey(params);
-    await this.scheduleIdleLockIfEnabled();
     return created;
   }
 
@@ -413,12 +417,12 @@ export class VaultRouter {
       route.transport === "native"
         ? await this.nativeClient.assertPasskey(params)
         : await this.standaloneVault.assertPasskey(params);
-    await this.scheduleIdleLockIfEnabled();
     return asserted;
   }
 
   async handleAlarm(alarmName: string): Promise<void> {
     if (alarmName === IDLE_LOCK_ALARM) {
+      this.pendingCaptures.clear();
       try {
         await this.standaloneVault.lock();
       } catch (error) {
@@ -483,6 +487,12 @@ export class VaultRouter {
     if (!hit) {
       throw new VaultError("forbidden", "Item does not match the requesting frame");
     }
+    if (hit.reprompt === 1) {
+      throw new VaultError(
+        "repromptRequired",
+        "This item requires your master password; fill it from the Real Coffee toolbar popup",
+      );
+    }
     return id;
   }
 
@@ -528,12 +538,61 @@ export class VaultRouter {
         return sanitizeStatus(await this.getStatus());
       case "vault:getSettings":
         return sanitizeSettings(await this.getSettings());
-      case "vault:unlockWithBiometrics":
+      case "vault:unlockWithBiometrics": {
+        const current = await this.getStatus();
+        if (current.status === "unlocked") {
+          return sanitizeStatus(current);
+        }
         return sanitizeStatus(
           await this.unlockWithBiometrics(
             typeof message.reason === "string" ? message.reason : undefined,
           ),
         );
+      }
+      case "vault:stashCapture": {
+        const capture = message.capture;
+        if (
+          !capture ||
+          typeof capture.password !== "string" ||
+          capture.password.length === 0 ||
+          typeof capture.username !== "string" ||
+          typeof capture.title !== "string"
+        ) {
+          throw new VaultError("invalidRequest", "capture payload is required");
+        }
+        this.pruneCaptures();
+        this.pendingCaptures.set(caller.tabId, {
+          frameId: caller.frameId,
+          origin: caller.origin,
+          title: capture.title,
+          username: capture.username,
+          password: capture.password,
+          expiresAt: this.now() + PENDING_CAPTURE_TTL_MS,
+        });
+        return { stashed: true as const };
+      }
+      case "vault:takeCapture": {
+        this.pruneCaptures();
+        const entry = this.pendingCaptures.get(caller.tabId);
+        if (!entry || entry.origin !== caller.origin || entry.frameId !== caller.frameId) {
+          return { capture: null };
+        }
+        this.pendingCaptures.delete(caller.tabId);
+        if (entry.expiresAt <= this.now()) {
+          return { capture: null };
+        }
+        return {
+          capture: {
+            origin: entry.origin,
+            title: entry.title,
+            username: entry.username,
+            password: entry.password,
+          },
+        };
+      }
+      case "vault:discardCapture":
+        this.pendingCaptures.delete(caller.tabId);
+        return { discarded: true as const };
       case "vault:listItemsForUri":
         assertSameOrigin(caller, message.uri, "uri");
         return {
@@ -544,6 +603,12 @@ export class VaultRouter {
       case "vault:getItem": {
         const id = await this.requireMatchingItem(caller, message.id);
         const item = await this.getItem(id, { recordUsage: message.recordUsage === true });
+        if (item.reprompt === 1) {
+          throw new VaultError(
+            "repromptRequired",
+            "This item requires your master password; fill it from the Real Coffee toolbar popup",
+          );
+        }
         return { item: await this.buildFillItem(item) };
       }
       case "vault:generateTotp": {
@@ -685,9 +750,16 @@ export class VaultRouter {
       if (message.twoFactor && typeof message.twoFactor.token === "string") {
         extraSecrets.push(message.twoFactor.token);
       }
-    } else if (message.type === "vault:unlockWithPassword") {
+    } else if (
+      message.type === "vault:unlockWithPassword" ||
+      message.type === "vault:verifyMasterPassword"
+    ) {
       if (typeof message.masterPassword === "string") {
         extraSecrets.push(message.masterPassword);
+      }
+    } else if (message.type === "vault:stashCapture") {
+      if (typeof message.capture?.password === "string") {
+        extraSecrets.push(message.capture.password);
       }
     } else if (message.type === "vault:generateTotp" && typeof message.secret === "string") {
       extraSecrets.push(message.secret);
@@ -706,6 +778,9 @@ export class VaultRouter {
         caller.kind === "content"
           ? await this.dispatchContentMessage(message, caller)
           : await this.dispatchMessage(message);
+      if (this.countsAsActivity(message, caller)) {
+        await this.scheduleIdleLockIfEnabled();
+      }
       return { ok: true, result };
     } catch (error) {
       if (error instanceof VaultError) {
@@ -719,6 +794,22 @@ export class VaultRouter {
         },
       };
     }
+  }
+
+  private pruneCaptures(): void {
+    const now = this.now();
+    for (const [tabId, entry] of this.pendingCaptures) {
+      if (entry.expiresAt <= now) {
+        this.pendingCaptures.delete(tabId);
+      }
+    }
+  }
+
+  private countsAsActivity(message: RuntimeRequest, caller: Caller): boolean {
+    if (caller.kind === "privileged") {
+      return message.type !== "vault:lock" && message.type !== "vault:signOut";
+    }
+    return message.type === "vault:getItem" && message.userInitiated === true;
   }
 
   private async dispatchMessage(message: RuntimeRequest): Promise<unknown> {
@@ -877,8 +968,25 @@ export class VaultRouter {
         }
         return this.assertPasskey(message.request);
       case "vault:touchActivity":
-        await this.scheduleIdleLockIfEnabled();
         return { ok: true as const };
+      case "vault:verifyMasterPassword": {
+        if (typeof message.masterPassword !== "string") {
+          throw new VaultError("invalidRequest", "masterPassword is required");
+        }
+        const route = await this.resolveRoute();
+        if (route.transport === "native") {
+          throw new VaultError(
+            "unsupported",
+            "Master password re-entry is not available over the desktop bridge yet",
+          );
+        }
+        await this.standaloneVault.verifyMasterPassword(message.masterPassword);
+        return { verified: true as const };
+      }
+      case "vault:stashCapture":
+      case "vault:takeCapture":
+      case "vault:discardCapture":
+        throw new VaultError("forbidden", "Capture messages are only available to content frames");
       case "clipboard:copy":
         if (typeof message.text !== "string") {
           throw new VaultError("invalidRequest", "clipboard text is required");

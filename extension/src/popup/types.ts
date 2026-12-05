@@ -7,6 +7,7 @@ import type {
 import type {
   ExtensionSettings,
   ExtractedApiKeyField,
+  FieldType,
   PassphraseOptions,
   PasswordOptions,
   TwoFactorChallenge,
@@ -69,6 +70,33 @@ export interface PendingSignIn {
   masterPassword: string;
 }
 
+export interface ItemFormFieldDraft {
+  name: string;
+  fieldType: FieldType;
+  value: string;
+  linkedId: number | null;
+}
+
+export interface ItemFormDraft {
+  cipherType: "login" | "secureNote";
+  name: string;
+  username: string;
+  password: string;
+  totp: string;
+  urisText: string;
+  notes: string;
+  favorite: boolean;
+  folderId: string | null;
+  fields: ItemFormFieldDraft[];
+}
+
+export interface RepromptPrompt {
+  itemId: string;
+  itemName: string;
+  busy: boolean;
+  error: string | null;
+}
+
 export interface SaveVaultItemInput {
   mode: "create" | "edit";
   id?: string;
@@ -80,12 +108,8 @@ export interface SaveVaultItemInput {
   uris: string[];
   notes: string | null;
   favorite: boolean;
-  folderId: string | null;
-  fields: Array<{
-    name: string;
-    fieldType: "text" | "hidden";
-    value: string;
-  }>;
+  folderId?: string | null;
+  fields: ItemFormFieldDraft[];
 }
 
 export interface QuickApiKeyInput {
@@ -129,6 +153,8 @@ export interface PopupState {
   revealedSecrets: string[];
   itemFormMode: ItemFormMode;
   editingItem: VaultItem | null;
+  itemFormDraft: ItemFormDraft | null;
+  reprompt: RepromptPrompt | null;
   totpByItemId: Record<string, TotpEntryState>;
   generatorMode: "password" | "passphrase";
   passwordOptions: Required<PasswordOptions>;

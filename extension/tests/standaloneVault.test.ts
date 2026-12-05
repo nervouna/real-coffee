@@ -305,7 +305,7 @@ test("StandaloneVault full lifecycle: prelogin, login, 2FA, sync, decrypt, match
 
   const sessionSerialized = JSON.stringify(Object.fromEntries(sessionStorage.data.entries()));
   assert.equal(sessionSerialized.includes(masterPassword), false);
-  assert.equal(sessionSerialized.includes(userKeyB64), false);
+  assert.equal(sessionSerialized.split(userKeyB64).length - 1, 1);
 
   const syncSummary = await vault.sync();
   assert.equal(syncSummary.ciphers, 2);

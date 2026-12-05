@@ -1,7 +1,8 @@
 import type { PopupController } from "../controller.ts";
 import { filterVaultItems, formatUriHost, isWebUrl } from "../format.ts";
 import type { VaultItem } from "../../shared/types.ts";
-import type { PopupState, VaultTypeFilter } from "../types.ts";
+import { buildSaveVaultItemInput, createItemFormDraft } from "../itemForm.ts";
+import type { ItemFormFieldDraft, PopupState, VaultTypeFilter } from "../types.ts";
 import { clearEl, createTotpWidget, el } from "./dom.ts";
 
 const TYPE_FILTERS: Array<{ id: VaultTypeFilter; label: string }> = [
@@ -192,7 +193,7 @@ function renderSecretRow(
       type: "button",
       className: "btn btn-sm",
       text: "Copy",
-      onClick: () => void controller.copyText(value, label, isSensitive),
+      onClick: () => void controller.copySelectedItemSecret(value, label, isSensitive),
     }),
   );
 
@@ -414,7 +415,7 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
             type: "button",
             className: "btn btn-sm",
             text: "Copy Notes",
-            onClick: () => void controller.copyText(item.notes ?? "", "notes", true),
+            onClick: () => void controller.copySelectedItemSecret(item.notes ?? "", "notes", true),
           }),
         ]),
       ]),
@@ -526,67 +527,96 @@ function renderQuickApiKeyForm(state: PopupState, controller: PopupController): 
   return el("section", { className: "panel" }, [form]);
 }
 
+function fieldTypeLabel(fieldType: ItemFormFieldDraft["fieldType"]): string {
+  switch (fieldType) {
+    case "text":
+      return "Text";
+    case "hidden":
+      return "Hidden";
+    case "boolean":
+      return "Boolean";
+    case "linked":
+      return "Linked";
+    default:
+      return "Other";
+  }
+}
+
 function renderItemForm(state: PopupState, controller: PopupController): HTMLElement {
   const editing: VaultItem | null = state.editingItem;
   const isEdit = state.itemFormMode === "editItem" && editing !== null;
-  let selectedType: "login" | "secureNote" =
-    editing?.cipherType === "secureNote" || state.itemFormMode === "createSecureNote"
-      ? "secureNote"
-      : "login";
-
   const defaultUri =
     !isEdit && isWebUrl(state.activeTab.url) ? (state.activeTab.url ?? "") : "";
+  const draft =
+    controller.getItemFormDraft() ?? createItemFormDraft(editing, state.itemFormMode, defaultUri);
+  controller.setItemFormDraft(draft);
 
   const nameInput = el("input", {
     id: "item-name",
     type: "text",
     className: "input",
-    value: editing?.name ?? "",
+    value: draft.name,
     placeholder: "Item name",
     attrs: { required: "true" },
+  });
+  nameInput.addEventListener("input", () => {
+    draft.name = nameInput.value;
   });
   const usernameInput = el("input", {
     id: "item-username",
     type: "text",
     className: "input",
-    value: editing?.login?.username ?? "",
+    value: draft.username,
     placeholder: "username or email",
+  });
+  usernameInput.addEventListener("input", () => {
+    draft.username = usernameInput.value;
   });
   const passwordInput = el("input", {
     id: "item-password",
     type: "password",
     className: "input mono",
-    value: editing?.login?.password ?? "",
+    value: draft.password,
     placeholder: "Password",
+  });
+  passwordInput.addEventListener("input", () => {
+    draft.password = passwordInput.value;
   });
   const totpInput = el("input", {
     id: "item-totp",
     type: "text",
     className: "input mono",
-    value: editing?.login?.totp ?? "",
+    value: draft.totp,
     placeholder: "otpauth:// or Base32 secret",
+  });
+  totpInput.addEventListener("input", () => {
+    draft.totp = totpInput.value;
   });
   const urisInput = el("textarea", {
     id: "item-uris",
     className: "input textarea",
-    value: editing?.login
-      ? editing.login.uris
-          .map((u) => u.uri ?? "")
-          .filter(Boolean)
-          .join("\n")
-      : defaultUri,
+    value: draft.urisText,
     placeholder: "https://example.com (one per line)",
+  });
+  urisInput.addEventListener("input", () => {
+    draft.urisText = urisInput.value;
   });
   const notesInput = el("textarea", {
     id: "item-notes",
     className: "input textarea",
-    value: editing?.notes ?? "",
+    value: draft.notes,
     placeholder: "Notes",
+  });
+  notesInput.addEventListener("input", () => {
+    draft.notes = notesInput.value;
   });
   const favoriteCheck = el("input", {
     id: "item-favorite",
     type: "checkbox",
-    checked: editing?.favorite ?? false,
+    checked: draft.favorite,
+  });
+  favoriteCheck.addEventListener("change", () => {
+    draft.favorite = favoriteCheck.checked;
   });
 
   const folderSelect =
@@ -595,25 +625,23 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
           el("option", { value: "", text: "No Folder" }),
           ...state.folders.map((f) => {
             const opt = el("option", { value: f.id, text: f.name });
-            if (editing?.folderId === f.id) {
+            if (draft.folderId === f.id) {
               opt.selected = true;
             }
             return opt;
           }),
         ])
       : null;
+  folderSelect?.addEventListener("change", () => {
+    draft.folderId = folderSelect.value || null;
+  });
 
-  const customFields: Array<{ name: string; fieldType: "text" | "hidden"; value: string }> =
-    editing?.fields.map((f) => ({
-      name: f.name ?? "",
-      fieldType: f.fieldType === "hidden" ? "hidden" : "text",
-      value: f.value ?? "",
-    })) ?? [];
-
+  const customFields = draft.fields;
   const fieldsContainer = el("div", { className: "stack-sm" });
   function renderFieldRows(): void {
     clearEl(fieldsContainer);
     customFields.forEach((field, idx) => {
+      const editableType = field.fieldType === "text" || field.fieldType === "hidden";
       const fName = el("input", {
         type: "text",
         className: "input input-sm",
@@ -623,23 +651,44 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
       fName.addEventListener("input", () => {
         field.name = fName.value;
       });
-      const fType = el("select", { className: "input input-sm" }, [
-        el("option", { value: "text", text: "Text" }),
-        el("option", { value: "hidden", text: "Hidden" }),
-      ]);
+      const fType = el(
+        "select",
+        { className: "input input-sm", disabled: !editableType },
+        editableType
+          ? [
+              el("option", { value: "text", text: "Text" }),
+              el("option", { value: "hidden", text: "Hidden" }),
+            ]
+          : [el("option", { value: field.fieldType, text: fieldTypeLabel(field.fieldType) })],
+      );
       fType.value = field.fieldType;
+      let valueControl: HTMLInputElement;
+      if (field.fieldType === "boolean") {
+        const checkbox = el("input", {
+          type: "checkbox",
+          className: "input input-sm",
+          checked: field.value === "true",
+        });
+        checkbox.addEventListener("change", () => {
+          field.value = checkbox.checked ? "true" : "false";
+        });
+        valueControl = checkbox;
+      } else {
+        const textControl = el("input", {
+          type: field.fieldType === "hidden" ? "password" : "text",
+          className: "input input-sm",
+          value: field.value,
+          placeholder: "Value",
+          disabled: !editableType,
+        });
+        textControl.addEventListener("input", () => {
+          field.value = textControl.value;
+        });
+        valueControl = textControl;
+      }
       fType.addEventListener("change", () => {
         field.fieldType = fType.value === "hidden" ? "hidden" : "text";
-        fVal.type = field.fieldType === "hidden" ? "password" : "text";
-      });
-      const fVal = el("input", {
-        type: field.fieldType === "hidden" ? "password" : "text",
-        className: "input input-sm",
-        value: field.value,
-        placeholder: "Value",
-      });
-      fVal.addEventListener("input", () => {
-        field.value = fVal.value;
+        valueControl.type = field.fieldType === "hidden" ? "password" : "text";
       });
       const removeBtn = el("button", {
         type: "button",
@@ -651,7 +700,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
         },
       });
       fieldsContainer.appendChild(
-        el("div", { className: "custom-field-row" }, [fName, fType, fVal, removeBtn]),
+        el("div", { className: "custom-field-row" }, [fName, fType, valueControl, removeBtn]),
       );
     });
   }
@@ -668,8 +717,9 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
         className: "btn btn-sm",
         text: "Generate",
         onClick: () => {
-          void controller.generatePassword().then((generated) => {
+          void controller.generatePasswordValue().then((generated) => {
             if (generated) {
+              draft.password = generated;
               passwordInput.value = generated;
               passwordInput.type = "text";
             }
@@ -684,7 +734,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
   ]);
 
   const syncVisibility = (): void => {
-    loginFieldsBox.style.display = selectedType === "login" ? "flex" : "none";
+    loginFieldsBox.style.display = draft.cipherType === "login" ? "flex" : "none";
   };
   syncVisibility();
 
@@ -696,9 +746,9 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
     : null;
 
   if (typeSelect) {
-    typeSelect.value = selectedType;
+    typeSelect.value = draft.cipherType;
     typeSelect.addEventListener("change", () => {
-      selectedType = typeSelect.value === "secureNote" ? "secureNote" : "login";
+      draft.cipherType = typeSelect.value === "secureNote" ? "secureNote" : "login";
       syncVisibility();
     });
   }
@@ -736,7 +786,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
         className: "btn btn-sm",
         text: "+ Add Field",
         onClick: () => {
-          customFields.push({ name: "", fieldType: "text", value: "" });
+          customFields.push({ name: "", fieldType: "text", value: "", linkedId: null });
           renderFieldRows();
         },
       }),
@@ -756,20 +806,9 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    void controller.saveVaultItem({
-      mode: isEdit ? "edit" : "create",
-      id: editing?.id,
-      cipherType: selectedType,
-      name: nameInput.value,
-      username: usernameInput.value || null,
-      password: passwordInput.value || null,
-      totp: totpInput.value || null,
-      uris: urisInput.value.split(/\r?\n/),
-      notes: notesInput.value || null,
-      favorite: favoriteCheck.checked,
-      folderId: folderSelect?.value || null,
-      fields: customFields,
-    });
+    void controller.saveVaultItem(
+      buildSaveVaultItemInput(draft, isEdit ? editing : null, folderSelect !== null),
+    );
   });
 
   return el("section", { className: "panel" }, [form]);
