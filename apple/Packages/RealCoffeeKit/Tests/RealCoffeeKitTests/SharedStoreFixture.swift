@@ -1,0 +1,162 @@
+import Foundation
+import Testing
+@testable import RealCoffeeKit
+
+final class OneShotGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isOpen = false
+    private var entered = 0
+
+    var enteredCount: Int {
+        condition.withLock { entered }
+    }
+
+    func pass() {
+        condition.lock()
+        defer { condition.unlock() }
+        entered += 1
+        condition.broadcast()
+        while !isOpen {
+            condition.wait()
+        }
+    }
+
+    func open() {
+        condition.withLock {
+            isOpen = true
+            condition.broadcast()
+        }
+    }
+
+    func waitUntilEntered() async throws {
+        for _ in 0..<2000 {
+            if enteredCount > 0 {
+                return
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        throw POSIXError(.ETIMEDOUT)
+    }
+}
+
+final class InProcessCrossProcessNotifier: CrossProcessNotifying, @unchecked Sendable {
+    private final class Observation: CrossProcessObservation, @unchecked Sendable {
+        let signal: CrossProcessSignal
+        let handler: @Sendable (UInt64?) -> Void
+        private let owner: InProcessCrossProcessNotifier
+        private let identifier = UUID()
+
+        init(
+            signal: CrossProcessSignal,
+            handler: @escaping @Sendable (UInt64?) -> Void,
+            owner: InProcessCrossProcessNotifier
+        ) {
+            self.signal = signal
+            self.handler = handler
+            self.owner = owner
+        }
+
+        var id: UUID { identifier }
+
+        func cancel() {
+            owner.remove(identifier)
+        }
+    }
+
+    private let lock = NSLock()
+    private var observations: [Observation] = []
+    private(set) var postedSignals: [CrossProcessSignal] = []
+    var deliversUnknownOrigin = false
+
+    func post(_ signal: CrossProcessSignal) {
+        post(signal, origin: 0)
+    }
+
+    func post(_ signal: CrossProcessSignal, origin: UInt64) {
+        let targets = lock.withLock { () -> [Observation] in
+            postedSignals.append(signal)
+            return observations.filter { $0.signal == signal }
+        }
+        let delivered: UInt64? = (deliversUnknownOrigin || origin == 0) ? nil : origin
+        for target in targets {
+            target.handler(delivered)
+        }
+    }
+
+    func observe(
+        _ signal: CrossProcessSignal,
+        handler: @escaping @Sendable (UInt64?) -> Void
+    ) -> any CrossProcessObservation {
+        let observation = Observation(signal: signal, handler: handler, owner: self)
+        lock.withLock { observations.append(observation) }
+        return observation
+    }
+
+    func postedCount(_ signal: CrossProcessSignal) -> Int {
+        lock.withLock { postedSignals.filter { $0 == signal }.count }
+    }
+
+    fileprivate func remove(_ identifier: UUID) {
+        lock.withLock { observations.removeAll { $0.id == identifier } }
+    }
+}
+
+@MainActor
+struct SharedStoreFixture {
+    let tempDir: URL
+    let suiteName: String
+    let defaults: UserDefaults
+    let keychainBackend = MockKeychainBackend()
+
+    init() {
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-shared-\(UUID().uuidString)", isDirectory: true)
+        suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)!
+    }
+
+    func tearDown() {
+        defaults.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: tempDir)
+    }
+
+    func makeStore(
+        engine: MockVaultEngine = MockVaultEngine(),
+        factoryGate: OneShotGate? = nil,
+        notifier: (any CrossProcessNotifying)? = nil,
+        legacyDirectories: [URL] = []
+    ) -> VaultStore {
+        var environment = AppEnvironment(
+            keychainService: "io.damao.realcoffee.test",
+            storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
+        )
+        environment.legacyStorageDirectories = legacyDirectories
+        let keychain = KeychainStore(
+            service: environment.keychainService,
+            accessGroup: environment.keychainAccessGroup,
+            backend: keychainBackend
+        )
+        let biometrics = MockBiometricAuthenticator()
+        biometrics.attach(to: keychainBackend)
+        return VaultStore(
+            environment: environment,
+            keychainStore: keychain,
+            biometricAuthenticator: biometrics,
+            userDefaults: defaults,
+            engineFactory: { _, _, _, _ in
+                factoryGate?.pass()
+                return engine
+            },
+            crossProcessNotifier: notifier
+        )
+    }
+
+    func signIn(_ store: VaultStore) async throws {
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        await store.settleBiometricKeyOperations()
+    }
+}

@@ -8,6 +8,7 @@ struct RealCoffeeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @State private var store: VaultStore
+    @State private var startupFailure: String?
     @State private var authViewModel = AuthViewModel()
     @State private var splitViewModel = VaultSplitViewModel()
     @State private var hotkeyManager: GlobalHotkeyManager
@@ -21,6 +22,7 @@ struct RealCoffeeApp: App {
 
         let resolvedStore: VaultStore
         let resolvedDefaults: UserDefaults
+        var failure: String?
         if runningTests {
             let tempRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("realcoffee-testhost-\(UUID().uuidString)", isDirectory: true)
@@ -33,37 +35,36 @@ struct RealCoffeeApp: App {
                 keychainStore: KeychainStore(environment: environment)
             )
             resolvedDefaults = UserDefaults(suiteName: "io.damao.realcoffee.testhost") ?? .standard
-        } else if let liveStore = try? VaultStore.live() {
-            resolvedStore = liveStore
-            resolvedDefaults = liveStore.environment.sharedUserDefaults()
         } else {
-            let fallbackDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-                .first?
-                .appendingPathComponent("RealCoffee", isDirectory: true)
-                ?? FileManager.default.temporaryDirectory.appendingPathComponent("RealCoffee", isDirectory: true)
-            let environment = AppEnvironment(
-                storagePaths: StoragePaths(baseDirectory: fallbackDir, source: .applicationSupport)
-            )
-            resolvedStore = VaultStore(
-                environment: environment,
-                keychainStore: KeychainStore(environment: environment)
-            )
-            resolvedDefaults = environment.sharedUserDefaults()
+            let live = VaultStore.liveOrUnavailable()
+            resolvedStore = live.store
+            resolvedDefaults = live.store.userDefaults ?? .standard
+            failure = live.configurationFailure
         }
 
+        _startupFailure = State(initialValue: failure)
         _store = State(initialValue: resolvedStore)
         _hotkeyManager = State(initialValue: GlobalHotkeyManager(userDefaults: resolvedDefaults))
     }
 
     var body: some Scene {
         Window("Real Coffee", id: "main") {
-            RootView(
-                store: store,
-                authViewModel: authViewModel,
-                splitViewModel: splitViewModel
-            )
+            Group {
+                if let startupFailure {
+                    StartupFailureView(message: startupFailure)
+                } else {
+                    RootView(
+                        store: store,
+                        authViewModel: authViewModel,
+                        splitViewModel: splitViewModel
+                    )
+                }
+            }
             .frame(minWidth: 780, minHeight: 520)
             .task {
+                guard startupFailure == nil else {
+                    return
+                }
                 if appDelegate.lifecycleCoordinator == nil {
                     appDelegate.lifecycleCoordinator = AppLifecycleCoordinator(store: store)
                 }
@@ -145,7 +146,11 @@ struct RealCoffeeApp: App {
         }
 
         Settings {
-            SettingsView(store: store, hotkeyManager: hotkeyManager)
+            if let startupFailure {
+                StartupFailureView(message: startupFailure)
+            } else {
+                SettingsView(store: store, hotkeyManager: hotkeyManager)
+            }
         }
     }
 }

@@ -228,6 +228,54 @@ final class ItemEditorViewModel {
         existingItem != nil
     }
 
+    var editFingerprint: Int {
+        var hasher = Hasher()
+        hasher.combine(cipherType.hashValue)
+        hasher.combine(name)
+        hasher.combine(folderId)
+        hasher.combine(favorite)
+        hasher.combine(notes)
+        for field in customFields {
+            hasher.combine(field.id)
+            hasher.combine(field.name)
+            hasher.combine(field.value)
+            hasher.combine(String(describing: field.fieldType))
+        }
+        hasher.combine(loginUsername)
+        hasher.combine(loginPassword)
+        hasher.combine(loginTotp)
+        for uri in loginUris {
+            hasher.combine(uri.id)
+            hasher.combine(uri.uri)
+            hasher.combine(uri.matchType)
+        }
+        hasher.combine(cardholderName)
+        hasher.combine(cardBrand)
+        hasher.combine(cardNumber)
+        hasher.combine(cardExpMonth)
+        hasher.combine(cardExpYear)
+        hasher.combine(cardCode)
+        hasher.combine(identityTitle)
+        hasher.combine(identityFirstName)
+        hasher.combine(identityMiddleName)
+        hasher.combine(identityLastName)
+        hasher.combine(identityUsername)
+        hasher.combine(identityCompany)
+        hasher.combine(identityEmail)
+        hasher.combine(identityPhone)
+        hasher.combine(identityAddress1)
+        hasher.combine(identityAddress2)
+        hasher.combine(identityAddress3)
+        hasher.combine(identityCity)
+        hasher.combine(identityState)
+        hasher.combine(identityPostalCode)
+        hasher.combine(identityCountry)
+        hasher.combine(identitySsn)
+        hasher.combine(identityPassportNumber)
+        hasher.combine(identityLicenseNumber)
+        return hasher.finalize()
+    }
+
     func addLoginUri() {
         loginUris.append(EditableLoginUri())
     }

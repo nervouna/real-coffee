@@ -24,5 +24,7 @@
 	<true/>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Unlock Real Coffee vault for browser extension autofill.</string>
+	<key>RCAllowStorageFallback</key>
+	<string>$(RC_ALLOW_STORAGE_FALLBACK)</string>
 </dict>
 </plist>

@@ -33,6 +33,7 @@ struct AppEnvironmentTests {
             appGroupIdentifier: AppEnvironment.defaultAppGroupIdentifier,
             entitledAppGroups: [],
             groupContainerURLProvider: { _ in groupDir },
+            storageFallback: .allowed,
             applicationSupportDirectoryProvider: { appSupportDir }
         )
 
@@ -50,6 +51,7 @@ struct AppEnvironmentTests {
             appGroupIdentifier: AppEnvironment.defaultAppGroupIdentifier,
             entitledAppGroups: [AppEnvironment.defaultAppGroupIdentifier],
             groupContainerURLProvider: { _ in nil },
+            storageFallback: .allowed,
             applicationSupportDirectoryProvider: { appSupportDir }
         )
 
@@ -72,6 +74,7 @@ struct AppEnvironmentTests {
                 identifier == teamGroup ? groupDir : nil
             },
             containerAccessibilityCheck: { _ in false },
+            storageFallback: .allowed,
             applicationSupportDirectoryProvider: { appSupportDir }
         )
 
@@ -87,6 +90,7 @@ struct AppEnvironmentTests {
                 identifier == teamGroup ? groupDir : nil
             },
             containerAccessibilityCheck: { _ in true },
+            storageFallback: .allowed,
             applicationSupportDirectoryProvider: { appSupportDir }
         )
 
@@ -110,6 +114,7 @@ struct AppEnvironmentTests {
             appGroupIdentifier: teamGroup,
             entitledAppGroups: [teamGroup],
             groupContainerURLProvider: { _ in writableDir },
+            storageFallback: .allowed,
             applicationSupportDirectoryProvider: { appSupportDir }
         )
         #expect(writablePaths.source == .appGroup(identifier: teamGroup))
@@ -123,6 +128,7 @@ struct AppEnvironmentTests {
             appGroupIdentifier: teamGroup,
             entitledAppGroups: [teamGroup],
             groupContainerURLProvider: { _ in blockingFile },
+            storageFallback: .allowed,
             applicationSupportDirectoryProvider: { appSupportDir }
         )
         #expect(blockedByFilePaths.source == .applicationSupport)
@@ -139,7 +145,8 @@ struct AppEnvironmentTests {
                 appGroupIdentifier: teamGroup,
                 entitledAppGroups: [teamGroup],
                 groupContainerURLProvider: { _ in readOnlyDir },
-                applicationSupportDirectoryProvider: { appSupportDir }
+                storageFallback: .allowed,
+            applicationSupportDirectoryProvider: { appSupportDir }
             )
             #expect(readOnlyPaths.source == .applicationSupport)
             #expect(readOnlyPaths.baseDirectory == appSupportDir.appendingPathComponent("RealCoffee", isDirectory: true))
@@ -211,7 +218,7 @@ struct AppEnvironmentTests {
     }
 
     @Test
-    func sharedUserDefaultsResolvesSuiteWhenEntitledAndFallsBackToStandard() {
+    func sharedUserDefaultsResolvesSuiteWhenEntitledAndFallsBackToStandard() throws {
         let suiteName = "io.damao.realcoffee.envtest.\(UUID().uuidString)"
         let expectedSuiteDefaults = UserDefaults(suiteName: suiteName)!
         defer { expectedSuiteDefaults.removePersistentDomain(forName: suiteName) }
@@ -224,15 +231,22 @@ struct AppEnvironmentTests {
             )
         )
 
-        let resolvedEntitled = env.sharedUserDefaults(entitledAppGroups: [suiteName])
+        let resolvedEntitled = try env.sharedUserDefaults(entitledAppGroups: [suiteName])
         resolvedEntitled.set("suiteValue", forKey: "testKey")
         #expect(expectedSuiteDefaults.string(forKey: "testKey") == "suiteValue")
 
-        let resolvedUnentitled = env.sharedUserDefaults(
+        let resolvedUnentitled = try env.sharedUserDefaults(
             entitledAppGroups: [],
-            groupContainerURLProvider: { _ in nil }
+            groupContainerURLProvider: { _ in nil },
+            storageFallback: .allowed
         )
         #expect(resolvedUnentitled === UserDefaults.standard)
+        #expect(throws: EnvironmentConfigurationError.sharedDefaultsUnavailable(identifier: suiteName)) {
+            try env.sharedUserDefaults(
+                entitledAppGroups: [],
+                groupContainerURLProvider: { _ in nil }
+            )
+        }
     }
 
     #if os(iOS)
@@ -248,6 +262,7 @@ struct AppEnvironmentTests {
                 identifier == AppEnvironment.defaultAppGroupIdentifier ? groupDir : nil
             },
             containerAccessibilityCheck: { _ in true },
+            storageFallback: .allowed,
             applicationSupportDirectoryProvider: { appSupportDir }
         )
         #expect(entitledPaths.source == .appGroup(identifier: AppEnvironment.defaultAppGroupIdentifier))
@@ -257,6 +272,7 @@ struct AppEnvironmentTests {
             appGroupIdentifier: AppEnvironment.defaultAppGroupIdentifier,
             entitledAppGroups: nil,
             groupContainerURLProvider: { _ in nil },
+            storageFallback: .allowed,
             applicationSupportDirectoryProvider: { appSupportDir }
         )
         #expect(fallbackPaths.source == .applicationSupport)
@@ -270,7 +286,7 @@ struct AppEnvironmentTests {
             appGroupIdentifier: suiteName,
             storagePaths: entitledPaths
         )
-        let resolvedWithContainer = env.sharedUserDefaults(
+        let resolvedWithContainer = try env.sharedUserDefaults(
             entitledAppGroups: nil,
             groupContainerURLProvider: { identifier in
                 identifier == suiteName ? groupDir : nil
@@ -279,10 +295,11 @@ struct AppEnvironmentTests {
         )
         #expect(resolvedWithContainer === suiteDefaults)
 
-        let resolvedWithoutContainer = env.sharedUserDefaults(
+        let resolvedWithoutContainer = try env.sharedUserDefaults(
             entitledAppGroups: nil,
             groupContainerURLProvider: { _ in nil },
-            userDefaultsFactory: { _ in suiteDefaults }
+            userDefaultsFactory: { _ in suiteDefaults },
+            storageFallback: .allowed
         )
         #expect(resolvedWithoutContainer === UserDefaults.standard)
     }

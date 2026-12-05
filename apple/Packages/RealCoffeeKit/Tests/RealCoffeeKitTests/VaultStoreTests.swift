@@ -48,6 +48,9 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var storedSessionTokens: FfiSessionTokens?
     var expectedMasterPassword = "MasterPassword!2026"
     var requireTwoFactorOnFirstSignIn = false
+    var signInGate: OneShotGate?
+    var unlockGate: OneShotGate?
+    var userKeyGate: OneShotGate?
     var nextItemNumber = 100
     var nextFolderNumber = 100
 
@@ -74,7 +77,8 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         twoFactorProviderOpt: FfiTwoFactorProvider?,
         remember: Bool
     ) throws -> FfiSignInOutcome {
-        try withLock {
+        signInGate?.pass()
+        return try withLock {
             if email.isEmpty || masterPassword.isEmpty {
                 throw FfiError.InvalidInput(message: "missing credentials")
             }
@@ -116,6 +120,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func unlockWithPassword(masterPassword: String) throws {
+        unlockGate?.pass()
         try withLock {
             guard currentStatus != .signedOut else {
                 throw FfiError.SignedOut
@@ -128,6 +133,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func unlockWithUserKey(bytes: Data) throws {
+        userKeyGate?.pass()
         try withLock {
             unlockWithUserKeyCalls.append(bytes)
             guard currentStatus != .signedOut else {

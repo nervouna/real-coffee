@@ -180,6 +180,27 @@ final class StructuredApiKeyEditorViewModel {
         existingItem != nil
     }
 
+    var editFingerprint: Int {
+        var hasher = Hasher()
+        hasher.combine(name)
+        hasher.combine(provider)
+        hasher.combine(env)
+        hasher.combine(apiKey)
+        hasher.combine(baseUrl)
+        hasher.combine(scopes)
+        hasher.combine(expiresAt)
+        hasher.combine(notes)
+        hasher.combine(folderId)
+        hasher.combine(favorite)
+        for field in extraFields {
+            hasher.combine(field.id)
+            hasher.combine(field.name)
+            hasher.combine(field.value)
+            hasher.combine(field.secret)
+        }
+        return hasher.finalize()
+    }
+
     init(folderId: String? = nil) {
         self.existingItem = nil
         self.existingPrimarySecretFieldName = nil

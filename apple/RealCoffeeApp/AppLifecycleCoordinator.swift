@@ -22,23 +22,86 @@ private final class NotificationObserverBag: @unchecked Sendable {
 }
 
 @MainActor
+protocol UserInputMonitoring: AnyObject {
+    func start(onInput: @escaping @MainActor () -> Void)
+    func stop()
+}
+
+private final class EventMonitorToken: @unchecked Sendable {
+    private let token: Any
+
+    init(token: Any) {
+        self.token = token
+    }
+
+    deinit {
+        NSEvent.removeMonitor(token)
+    }
+}
+
+@MainActor
+final class LocalEventUserInputMonitor: UserInputMonitoring {
+    private var token: EventMonitorToken?
+
+    func start(onInput: @escaping @MainActor () -> Void) {
+        stop()
+        let mask: NSEvent.EventTypeMask = [
+            .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .mouseMoved,
+        ]
+        let registered = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
+            MainActor.assumeIsolated {
+                onInput()
+            }
+            return event
+        }
+        token = registered.map { EventMonitorToken(token: $0) }
+    }
+
+    func stop() {
+        token = nil
+    }
+}
+
+@MainActor
 final class AppLifecycleCoordinator {
+    static let minimumActivityInterval: TimeInterval = 1
+
     private weak var store: VaultStore?
     private let workspaceNotificationCenter: NotificationCenter
     private let observerBag: NotificationObserverBag
+    private let inputMonitor: any UserInputMonitoring
+    private let dateProvider: () -> Date
+    private var lastForwardedActivity: Date?
 
     init(
         store: VaultStore,
-        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter
+        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        inputMonitor: any UserInputMonitoring = LocalEventUserInputMonitor(),
+        dateProvider: @escaping () -> Date = { .now }
     ) {
         self.store = store
         self.workspaceNotificationCenter = workspaceNotificationCenter
         self.observerBag = NotificationObserverBag(center: workspaceNotificationCenter)
+        self.inputMonitor = inputMonitor
+        self.dateProvider = dateProvider
         registerNotifications()
+        inputMonitor.start { [weak self] in
+            self?.handleUserInput()
+        }
     }
 
     func recordUserActivity() {
         store?.recordUserActivity()
+    }
+
+    func handleUserInput() {
+        let now = dateProvider()
+        if let last = lastForwardedActivity,
+           now.timeIntervalSince(last) < Self.minimumActivityInterval {
+            return
+        }
+        lastForwardedActivity = now
+        recordUserActivity()
     }
 
     func handleLockTrigger() {

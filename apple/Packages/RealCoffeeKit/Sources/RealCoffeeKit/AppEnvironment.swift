@@ -127,6 +127,7 @@ public struct StoragePaths: Sendable, Equatable {
         containerAccessibilityCheck: (URL) -> Bool = {
             StoragePaths.isContainerWritable($0)
         },
+        storageFallback: StorageFallbackPolicy = .forbidden,
         applicationSupportDirectoryProvider: () throws -> URL = {
             try FileManager.default.url(
                 for: .applicationSupportDirectory,
@@ -165,16 +166,33 @@ public struct StoragePaths: Sendable, Equatable {
             )
         }
 
-        let appSupportURL = try applicationSupportDirectoryProvider()
-        let fallbackDirectory = appSupportURL.appendingPathComponent(
-            applicationSupportSubdirectory,
-            isDirectory: true
+        guard storageFallback == .allowed else {
+            throw EnvironmentConfigurationError.appGroupContainerUnavailable(identifier: appGroupIdentifier)
+        }
+
+        let fallbackDirectory = try applicationSupportDirectory(
+            subdirectory: applicationSupportSubdirectory,
+            provider: applicationSupportDirectoryProvider
         )
         return StoragePaths(
             baseDirectory: fallbackDirectory,
             databaseFilename: databaseFilename,
             source: .applicationSupport
         )
+    }
+
+    public static func applicationSupportDirectory(
+        subdirectory: String = AppEnvironment.defaultApplicationSupportSubdirectory,
+        provider: () throws -> URL = {
+            try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: false
+            )
+        }
+    ) throws -> URL {
+        try provider().appendingPathComponent(subdirectory, isDirectory: true)
     }
 }
 
@@ -196,6 +214,7 @@ public struct AppEnvironment: Sendable, Equatable {
     public let keychainAccessGroup: String?
     public let storagePaths: StoragePaths
     public let deviceName: String
+    public var legacyStorageDirectories: [URL] = []
 
     public init(
         appGroupIdentifier: String = AppEnvironment.defaultAppGroupIdentifier,
@@ -215,7 +234,26 @@ public struct AppEnvironment: Sendable, Equatable {
         appGroupIdentifier: String? = nil,
         keychainService: String = defaultKeychainService,
         keychainAccessGroupSuffix: String = defaultKeychainAccessGroupSuffix,
-        deviceName: String = defaultDeviceName
+        deviceName: String = defaultDeviceName,
+        storageFallback: StorageFallbackPolicy = .forbidden,
+        entitledAppGroups: Set<String>? = nil,
+        entitledKeychainGroups: [String]? = nil,
+        groupContainerURLProvider: (String) -> URL? = {
+            FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
+        },
+        containerAccessibilityCheck: (URL) -> Bool = {
+            StoragePaths.isContainerWritable($0)
+        },
+        applicationSupportDirectoryProvider: () throws -> URL = {
+            try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: false
+            )
+        },
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary,
+        legacyDefaults: [UserDefaults]? = nil
     ) throws -> AppEnvironment {
         let resolvedAppGroupIdentifier: String
         if let appGroupIdentifier {
@@ -223,23 +261,70 @@ public struct AppEnvironment: Sendable, Equatable {
         } else {
             #if os(macOS)
             resolvedAppGroupIdentifier = EntitlementInspector.resolveApplicationGroup(
-                matchingSuffix: defaultAppGroupSuffix
+                matchingSuffix: defaultAppGroupSuffix,
+                entitledGroups: entitledAppGroups
             ) ?? defaultAppGroupIdentifier
             #else
             resolvedAppGroupIdentifier = defaultAppGroupIdentifier
             #endif
         }
-        let paths = try StoragePaths.resolve(appGroupIdentifier: resolvedAppGroupIdentifier)
-        let accessGroup = EntitlementInspector.resolveKeychainAccessGroup(
-            matchingSuffix: keychainAccessGroupSuffix
+        let paths = try StoragePaths.resolve(
+            appGroupIdentifier: resolvedAppGroupIdentifier,
+            entitledAppGroups: entitledAppGroups,
+            groupContainerURLProvider: groupContainerURLProvider,
+            containerAccessibilityCheck: containerAccessibilityCheck,
+            storageFallback: storageFallback,
+            applicationSupportDirectoryProvider: applicationSupportDirectoryProvider
         )
-        return AppEnvironment(
+        let accessGroup = EntitlementInspector.resolveKeychainAccessGroup(
+            matchingSuffix: keychainAccessGroupSuffix,
+            entitledGroups: entitledKeychainGroups,
+            infoDictionary: infoDictionary
+        )
+        if accessGroup == nil && storageFallback == .forbidden {
+            throw EnvironmentConfigurationError.keychainAccessGroupUnavailable
+        }
+        let environment = AppEnvironment(
             appGroupIdentifier: resolvedAppGroupIdentifier,
             keychainService: keychainService,
             keychainAccessGroup: accessGroup,
             storagePaths: paths,
             deviceName: deviceName
         )
+        let sharedDefaults = try environment.sharedUserDefaults(
+            entitledAppGroups: entitledAppGroups,
+            groupContainerURLProvider: groupContainerURLProvider,
+            storageFallback: storageFallback
+        )
+        if case .appGroup = paths.source {
+            var legacyDirectories: [URL] = []
+            var hasLegacyGroup = false
+            let entitled = entitledAppGroups ?? EntitlementInspector.currentApplicationGroups()
+            if resolvedAppGroupIdentifier != defaultAppGroupIdentifier,
+               entitled.contains(defaultAppGroupIdentifier),
+               let legacyContainer = groupContainerURLProvider(defaultAppGroupIdentifier),
+               containerAccessibilityCheck(legacyContainer) {
+                legacyDirectories.append(legacyContainer)
+                hasLegacyGroup = true
+            }
+            legacyDirectories.append(
+                try StoragePaths.applicationSupportDirectory(provider: applicationSupportDirectoryProvider)
+            )
+            try StorageMigration(databaseFilename: AppEnvironment.defaultDatabaseFilename)
+                .migrate(fromAny: legacyDirectories, to: paths.baseDirectory)
+            let preferenceSources: [UserDefaults]
+            if let legacyDefaults {
+                preferenceSources = legacyDefaults
+            } else {
+                let legacySuite = hasLegacyGroup ? UserDefaults(suiteName: defaultAppGroupIdentifier) : nil
+                preferenceSources = [legacySuite, UserDefaults.standard].compactMap { $0 }
+            }
+            LegacyPreferenceMigration.migrate(from: preferenceSources, to: sharedDefaults)
+            var migrated = environment
+            migrated.legacyStorageDirectories = legacyDirectories
+            return migrated
+        }
+        return environment
     }
 
     public func sharedUserDefaults(
@@ -247,8 +332,9 @@ public struct AppEnvironment: Sendable, Equatable {
         groupContainerURLProvider: (String) -> URL? = {
             FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
         },
-        userDefaultsFactory: (String) -> UserDefaults? = { UserDefaults(suiteName: $0) }
-    ) -> UserDefaults {
+        userDefaultsFactory: (String) -> UserDefaults? = { UserDefaults(suiteName: $0) },
+        storageFallback: StorageFallbackPolicy = .forbidden
+    ) throws -> UserDefaults {
         let shouldTryAppGroup: Bool
         if let entitledAppGroups {
             shouldTryAppGroup = entitledAppGroups.contains(appGroupIdentifier)
@@ -262,6 +348,9 @@ public struct AppEnvironment: Sendable, Equatable {
         if shouldTryAppGroup,
            let suiteDefaults = userDefaultsFactory(appGroupIdentifier) {
             return suiteDefaults
+        }
+        guard storageFallback == .allowed else {
+            throw EnvironmentConfigurationError.sharedDefaultsUnavailable(identifier: appGroupIdentifier)
         }
         return .standard
     }

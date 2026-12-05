@@ -6,6 +6,7 @@ import SwiftUI
 struct RealCoffeeiOSApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var store: VaultStore
+    @State private var startupFailure: String?
     @State private var authViewModel = AuthViewModel()
     @State private var splitViewModel = VaultSplitViewModel()
     @State private var lifecycleCoordinator: iOSAppLifecycleCoordinator
@@ -19,6 +20,7 @@ struct RealCoffeeiOSApp: App {
 
         let resolvedStore: VaultStore
         let resolvedDefaults: UserDefaults
+        var failure: String?
         if runningTests {
             let tempRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("realcoffee-iostesthost-\(UUID().uuidString)", isDirectory: true)
@@ -31,24 +33,14 @@ struct RealCoffeeiOSApp: App {
                 keychainStore: KeychainStore(environment: environment)
             )
             resolvedDefaults = UserDefaults(suiteName: "io.damao.realcoffee.iostesthost") ?? .standard
-        } else if let liveStore = try? VaultStore.live() {
-            resolvedStore = liveStore
-            resolvedDefaults = liveStore.environment.sharedUserDefaults()
         } else {
-            let fallbackDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-                .first?
-                .appendingPathComponent("RealCoffee", isDirectory: true)
-                ?? FileManager.default.temporaryDirectory.appendingPathComponent("RealCoffee", isDirectory: true)
-            let environment = AppEnvironment(
-                storagePaths: StoragePaths(baseDirectory: fallbackDir, source: .applicationSupport)
-            )
-            resolvedStore = VaultStore(
-                environment: environment,
-                keychainStore: KeychainStore(environment: environment)
-            )
-            resolvedDefaults = environment.sharedUserDefaults()
+            let live = VaultStore.liveOrUnavailable()
+            resolvedStore = live.store
+            resolvedDefaults = live.store.userDefaults ?? .standard
+            failure = live.configurationFailure
         }
 
+        _startupFailure = State(initialValue: failure)
         self.userDefaults = resolvedDefaults
         _store = State(initialValue: resolvedStore)
         _lifecycleCoordinator = State(
@@ -61,16 +53,22 @@ struct RealCoffeeiOSApp: App {
 
     var body: some Scene {
         WindowGroup {
-            iOSRootView(
-                store: store,
-                authViewModel: authViewModel,
-                splitViewModel: splitViewModel,
-                lifecycleCoordinator: lifecycleCoordinator,
-                clipboardBanner: clipboardBanner,
-                userDefaults: userDefaults
-            )
+            Group {
+                if let startupFailure {
+                    iOSStartupFailureView(message: startupFailure)
+                } else {
+                    iOSRootView(
+                        store: store,
+                        authViewModel: authViewModel,
+                        splitViewModel: splitViewModel,
+                        lifecycleCoordinator: lifecycleCoordinator,
+                        clipboardBanner: clipboardBanner,
+                        userDefaults: userDefaults
+                    )
+                }
+            }
             .task {
-                guard !isRunningUnitTests else {
+                guard !isRunningUnitTests, startupFailure == nil else {
                     return
                 }
                 authViewModel.loadRememberedAccount(from: userDefaults)

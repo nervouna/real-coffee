@@ -7,6 +7,44 @@ import Testing
 struct iOSApiKeyAndEditorTests {
     @Test
     @MainActor
+    func everyEditorFieldChangesTheEditFingerprintSoTypingCountsAsActivity() {
+        let login = ItemEditorViewModel(creating: .login)
+        var seen: Set<Int> = [login.editFingerprint]
+        let mutations: [(ItemEditorViewModel) -> Void] = [
+            { $0.name = "GitHub" },
+            { $0.notes = "note" },
+            { $0.loginUsername = "octocat" },
+            { $0.loginPassword = "hunter2" },
+            { $0.loginTotp = "JBSWY3DPEHPK3PXP" },
+            { $0.loginUris[0].uri = "https://github.com" },
+            { $0.addCustomField() },
+            { $0.favorite = true },
+            { $0.cardNumber = "4111" },
+            { $0.identityEmail = "a@example.com" },
+        ]
+        for mutate in mutations {
+            mutate(login)
+            #expect(seen.insert(login.editFingerprint).inserted)
+        }
+        #expect(login.editFingerprint == login.editFingerprint)
+
+        let apiKey = StructuredApiKeyEditorViewModel()
+        var apiSeen: Set<Int> = [apiKey.editFingerprint]
+        let apiMutations: [(StructuredApiKeyEditorViewModel) -> Void] = [
+            { $0.name = "OpenAI" },
+            { $0.provider = "OpenAI" },
+            { $0.apiKey = "sk-1" },
+            { $0.scopes = "read" },
+            { $0.addExtraField() },
+        ]
+        for mutate in apiMutations {
+            mutate(apiKey)
+            #expect(apiSeen.insert(apiKey.editFingerprint).inserted)
+        }
+    }
+
+    @Test
+    @MainActor
     func structuredApiKeyCreatesValidSecureNoteAndExportsDotEnv() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }

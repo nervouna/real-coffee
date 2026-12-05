@@ -36,7 +36,14 @@ enum ItemEditorMode: Identifiable {
 final class VaultSplitViewModel {
     var selectedSection: VaultSidebarSection = .allItems
     var selectedFolderId: String?
-    var selectedItemId: String?
+    var selectedItemId: String? {
+        didSet {
+            if oldValue != selectedItemId {
+                detailRevealEpoch &+= 1
+            }
+        }
+    }
+    private(set) var detailRevealEpoch: Int = 0
     var searchQuery: String = ""
     var searchFocusRequestToken: Int = 0
     var isNewFolderSheetPresented: Bool = false

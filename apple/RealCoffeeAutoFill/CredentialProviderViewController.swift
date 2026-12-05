@@ -41,9 +41,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private(set) var assertionTask: Task<Void, Never>?
 
     override init(nibName nibNameOrNil: NSNib.Name?, bundle nibBundleOrNil: Bundle?) {
-        let store = Self.makeLiveStore()
+        let live = VaultStore.liveOrUnavailable()
         let liveResponder = LiveExtensionResponder()
-        self.viewModel = AutoFillViewModel(store: store)
+        self.viewModel = AutoFillViewModel(
+            store: live.store,
+            configurationFailure: live.configurationFailure
+        )
         self.activeResponder = liveResponder
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
         liveResponder.controller = self
@@ -182,22 +185,5 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 responder: responder
             )
         }
-    }
-
-    private static func makeLiveStore() -> VaultStore {
-        if let liveStore = try? VaultStore.live() {
-            return liveStore
-        }
-        let fallbackDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first?
-            .appendingPathComponent(AppEnvironment.defaultApplicationSupportSubdirectory, isDirectory: true)
-            ?? FileManager.default.temporaryDirectory.appendingPathComponent("RealCoffee", isDirectory: true)
-        let environment = AppEnvironment(
-            storagePaths: StoragePaths(baseDirectory: fallbackDir, source: .applicationSupport)
-        )
-        return VaultStore(
-            environment: environment,
-            keychainStore: KeychainStore(environment: environment)
-        )
     }
 }
