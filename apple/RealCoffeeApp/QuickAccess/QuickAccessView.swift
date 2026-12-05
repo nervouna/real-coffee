@@ -46,38 +46,44 @@ struct QuickAccessView: View {
         )
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+
+            TextField("Search vault items...", text: searchTextBinding)
+                .textFieldStyle(.plain)
+                .font(.title3)
+                .focused($isSearchFocused)
+                .onAppear {
+                    isSearchFocused = true
+                }
+
+            if !viewModel.searchQuery.isEmpty {
+                Button {
+                    viewModel.updateSearchQuery("", in: store)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+    }
+
     private var unlockedContent: some View {
         let items = viewModel.searchResults(in: store)
         return VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-
-                TextField("Search vault items...", text: searchTextBinding)
-                    .textFieldStyle(.plain)
-                    .font(.title3)
-                    .focused($isSearchFocused)
-
-                if !viewModel.searchQuery.isEmpty {
-                    Button {
-                        viewModel.updateSearchQuery("", in: store)
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-
-            Divider()
-
             if let reprompt = viewModel.pendingReprompt {
                 repromptBar(reprompt)
-                Divider()
+            } else {
+                searchBar
             }
+
+            Divider()
 
             if items.isEmpty {
                 ContentUnavailableView(

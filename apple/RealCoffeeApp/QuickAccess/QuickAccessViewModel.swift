@@ -201,6 +201,9 @@ final class QuickAccessViewModel {
     }
 
     func updateSearchQuery(_ query: String, in store: VaultStore) {
+        guard pendingReprompt == nil else {
+            return
+        }
         searchQuery = query
         syncSelection(in: store, preferFirst: true)
     }

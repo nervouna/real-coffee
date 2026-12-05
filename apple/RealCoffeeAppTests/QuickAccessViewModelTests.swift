@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RealCoffeeKit
+import SwiftUI
 import Testing
 @testable import RealCoffee
 
@@ -327,6 +328,109 @@ struct QuickAccessViewModelTests {
         #expect(vm.copyUsernameOrLabel(store: harness.store))
         #expect(harness.pasteboard.string(forType: .string) == "bank-user")
         #expect(harness.engine.verifyMasterPasswordCallCount == 4)
+    }
+
+    @MainActor
+    private static func presentRepromptLogin() async throws -> (TestStoreHarness, QuickAccessViewModel) {
+        let harness = TestStoreHarness.make()
+        var bank = TestFixtures.login(id: "bank", name: "Bank", username: "bank-user", password: "bank-password-123")
+        bank.reprompt = 1
+        harness.engine.storedItems = [
+            bank,
+            TestFixtures.login(id: "github", name: "GitHub", username: "octocat", password: "gh-password-123"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let vm = QuickAccessViewModel()
+        await vm.prepareForPresentation(store: harness.store)
+        return (harness, vm)
+    }
+
+    @Test
+    @MainActor
+    func theSearchQueryRejectsEditsWhileARepromptIsPending() async throws {
+        let (harness, vm) = try await Self.presentRepromptLogin()
+        defer { harness.cleanup() }
+
+        vm.updateSearchQuery("bank", in: harness.store)
+        #expect(!vm.performPrimaryAction(store: harness.store))
+        #expect(vm.pendingReprompt?.itemId == "bank")
+        vm.updateSearchQuery("MasterPassword!2026", in: harness.store)
+        #expect(vm.searchQuery == "bank")
+        #expect(vm.selectedItemId == "bank")
+
+        vm.repromptPassword = "MasterPassword!2026"
+        #expect(await vm.submitRepromptPassword(store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == "bank-password-123")
+        vm.updateSearchQuery("git", in: harness.store)
+        #expect(vm.searchQuery == "git")
+        #expect(vm.selectedItemId == "github")
+
+        vm.updateSearchQuery("bank", in: harness.store)
+        #expect(!vm.copyPrimarySecret(store: harness.store))
+        vm.updateSearchQuery("MasterPassword!2026", in: harness.store)
+        #expect(vm.searchQuery == "bank")
+        vm.dismiss()
+        vm.updateSearchQuery("git", in: harness.store)
+        #expect(vm.searchQuery == "git")
+
+        await vm.prepareForPresentation(store: harness.store)
+        vm.updateSearchQuery("bank", in: harness.store)
+        #expect(!vm.copyPrimarySecret(store: harness.store))
+        await vm.prepareForPresentation(store: harness.store)
+        vm.updateSearchQuery("git", in: harness.store)
+        #expect(vm.searchQuery == "git")
+        #expect(vm.pendingReprompt == nil)
+    }
+
+    @Test
+    @MainActor
+    func aPendingRepromptLeavesNoPlainTextFieldInThePanel() async throws {
+        let (harness, vm) = try await Self.presentRepromptLogin()
+        defer { harness.cleanup() }
+        let hostingView = NSHostingView(rootView: QuickAccessView(store: harness.store, viewModel: vm))
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: QuickAccessPanelController.defaultPanelSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = hostingView
+
+        let beforePrompt = try await Self.renderedTextFields(in: hostingView)
+        #expect(beforePrompt.count == 1)
+        #expect(beforePrompt.allSatisfy { !($0 is NSSecureTextField) })
+
+        vm.updateSearchQuery("bank", in: harness.store)
+        #expect(!vm.performPrimaryAction(store: harness.store))
+        let whilePending = try await Self.renderedTextFields(in: hostingView)
+        #expect(whilePending.count == 1)
+        #expect(whilePending.allSatisfy { $0 is NSSecureTextField })
+
+        vm.dismiss()
+        let afterDismissal = try await Self.renderedTextFields(in: hostingView)
+        #expect(afterDismissal.count == 1)
+        #expect(afterDismissal.allSatisfy { !($0 is NSSecureTextField) })
+        withExtendedLifetime(window) {}
+    }
+
+    @MainActor
+    private static func renderedTextFields(in hostingView: NSView) async throws -> [NSTextField] {
+        try await Task.sleep(for: .milliseconds(100))
+        hostingView.layoutSubtreeIfNeeded()
+        var found: [NSTextField] = []
+        var pending: [NSView] = [hostingView]
+        while let view = pending.popLast() {
+            if let field = view as? NSTextField, field.isEditable {
+                found.append(field)
+            }
+            pending.append(contentsOf: view.subviews)
+        }
+        return found
     }
 
     @MainActor
