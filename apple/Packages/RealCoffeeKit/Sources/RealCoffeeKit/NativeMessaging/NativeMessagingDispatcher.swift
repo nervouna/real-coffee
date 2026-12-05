@@ -230,6 +230,7 @@ public final class NativeMessagingDispatcher {
                 let cipherType = try parseCipherType(params.cipherType ?? "login")
                 let newItem = try buildNewItem(params: params, trimmedName: trimmedName, cipherType: cipherType)
                 let created = try await store.createItem(newItem)
+                try requireLiveRequest()
                 return try NativeMessagingResponse.success(id: request.id, result: makeItemDetail(created))
 
             case "updateItem":
@@ -243,6 +244,7 @@ public final class NativeMessagingDispatcher {
                 let existing = try findItem(id: itemId, includeDeleted: false)
                 let updatedInput = try buildUpdatedItem(existing: existing, params: params)
                 let updated = try await store.updateItem(updatedInput)
+                try requireLiveRequest()
                 return try NativeMessagingResponse.success(id: request.id, result: makeItemDetail(updated))
 
             case "generatePassword":
@@ -317,7 +319,14 @@ public final class NativeMessagingDispatcher {
         )
     }
 
+    private func requireLiveRequest() throws {
+        if Task.isCancelled {
+            throw DispatchError.locked
+        }
+    }
+
     private func requireUnlocked() throws {
+        try requireLiveRequest()
         switch store.status {
         case .signedOut:
             throw DispatchError.notSignedIn
@@ -400,6 +409,7 @@ public final class NativeMessagingDispatcher {
             itemName: params.itemName,
             excludeCredentialIds: excludeIds
         )
+        try requireUnlocked()
         let outcome = try await store.createPasskey(ffiRequest)
         let algorithmCode: Int64 = switch outcome.response.algorithm {
         case .es256: -7
@@ -454,7 +464,9 @@ public final class NativeMessagingDispatcher {
             clientData: clientData,
             userVerified: userVerified
         )
+        try requireUnlocked()
         let outcome = try await store.assertPasskey(ffiRequest)
+        try requireLiveRequest()
         store.recordUsage(for: outcome.item.id)
         return NativePasskeyAssertResult(
             itemId: outcome.item.id,

@@ -55,6 +55,11 @@ public final class NativeMessagingFrameWriter: @unchecked Sendable {
 
 @MainActor
 public final class NativeMessagingSession {
+    private struct PendingRequest {
+        let request: NativeMessagingRequest
+        let task: Task<Void, Never>
+    }
+
     public typealias RequestHandler = @MainActor (NativeMessagingRequest) async -> NativeMessagingResponse
     public typealias Sleeper = @Sendable (Duration) async throws -> Void
 
@@ -76,7 +81,7 @@ public final class NativeMessagingSession {
     private let sleep: Sleeper
     private let handler: RequestHandler
     private let decoder = JSONDecoder()
-    private var pending: [UInt64: NativeMessagingRequest] = [:]
+    private var pending: [UInt64: PendingRequest] = [:]
     private var nextRequestToken: UInt64 = 0
     private var idleTask: Task<Void, Never>?
     private var idleToken: UInt64 = 0
@@ -185,11 +190,11 @@ public final class NativeMessagingSession {
         }
         nextRequestToken &+= 1
         let token = nextRequestToken
-        pending[token] = request
-        Task {
+        let task = Task {
             let response = await handler(request)
             complete(token, with: response)
         }
+        pending[token] = PendingRequest(request: request, task: task)
     }
 
     private func complete(_ token: UInt64, with response: NativeMessagingResponse) {
@@ -200,9 +205,10 @@ public final class NativeMessagingSession {
     }
 
     private func failPendingRequests() {
-        for (token, request) in pending where !Self.lockSafeMethods.contains(request.method) {
+        for (token, entry) in pending where !Self.lockSafeMethods.contains(entry.request.method) {
             pending.removeValue(forKey: token)
-            send(.failure(id: request.id, code: .locked, message: "Vault is locked."))
+            entry.task.cancel()
+            send(.failure(id: entry.request.id, code: .locked, message: "Vault is locked."))
         }
     }
 
