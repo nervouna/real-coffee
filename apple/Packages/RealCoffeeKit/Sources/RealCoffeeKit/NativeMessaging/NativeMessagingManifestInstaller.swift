@@ -77,8 +77,8 @@ public struct NativeMessagingManifestInstallResult: Sendable, Equatable {
 }
 
 public enum NativeMessagingManifestInstaller {
-    public static let hostName = "com.nervouna.realcoffee"
-    public static let manifestFilename = "com.nervouna.realcoffee.json"
+    public static let hostName = "io.damao.realcoffee"
+    public static let manifestFilename = "io.damao.realcoffee.json"
     public static let defaultDescription = "Real Coffee Vaultwarden Native Messaging Host"
     public static let extensionIdDefaultsKey = "realcoffee.nativeMessagingExtensionId"
 

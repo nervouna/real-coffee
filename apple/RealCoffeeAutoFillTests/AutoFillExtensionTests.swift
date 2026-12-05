@@ -196,12 +196,12 @@ private struct AutoFillTestHarness {
     static func make(prepopulateSignedInLocked: Bool = true) throws -> AutoFillTestHarness {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-autofill-tests-\(UUID().uuidString)", isDirectory: true)
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.autofill.\(UUID().uuidString)"))
+        let pasteboard = NSPasteboard(name: .init(rawValue: "io.damao.realcoffee.autofill.\(UUID().uuidString)"))
         let engine = AutoFillMockVaultEngine()
         let keychainBackend = AutoFillMockKeychainBackend()
         let biometrics = AutoFillMockBiometricAuthenticator()
         let environment = AppEnvironment(
-            keychainService: "com.nervouna.realcoffee.autofill.test",
+            keychainService: "io.damao.realcoffee.autofill.test",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
         )
         let keychain = KeychainStore(service: environment.keychainService, backend: keychainBackend)

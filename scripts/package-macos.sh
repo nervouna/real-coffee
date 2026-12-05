@@ -144,11 +144,11 @@ fi
 
 codesign --verify --strict --verbose=2 "${host_path}"
 host_entitlements="$(codesign -d --entitlements - --xml "${host_path}" 2>/dev/null || true)"
-if ! printf '%s\n' "${host_entitlements}" | grep -Fq "group.com.nervouna.realcoffee"; then
+if ! printf '%s\n' "${host_entitlements}" | grep -Fq "group.io.damao.realcoffee"; then
     printf 'error: Native Messaging host missing app group entitlement\n' >&2
     exit 1
 fi
-if ! printf '%s\n' "${host_entitlements}" | grep -Fq "com.nervouna.realcoffee.shared"; then
+if ! printf '%s\n' "${host_entitlements}" | grep -Fq "io.damao.realcoffee.shared"; then
     printf 'error: Native Messaging host missing keychain access group entitlement\n' >&2
     exit 1
 fi

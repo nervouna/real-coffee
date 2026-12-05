@@ -63,11 +63,11 @@ struct AppEnvironmentTests {
         let resolved = EntitlementInspector.resolveKeychainAccessGroup(
             matchingSuffix: AppEnvironment.defaultKeychainAccessGroupSuffix,
             entitledGroups: [
-                "T7976FL2LP.com.nervouna.other",
-                "T7976FL2LP.com.nervouna.realcoffee.shared",
+                "T7976FL2LP.io.damao.other",
+                "T7976FL2LP.io.damao.realcoffee.shared",
             ]
         )
-        #expect(resolved == "T7976FL2LP.com.nervouna.realcoffee.shared")
+        #expect(resolved == "T7976FL2LP.io.damao.realcoffee.shared")
 
         let missing = EntitlementInspector.resolveKeychainAccessGroup(
             matchingSuffix: AppEnvironment.defaultKeychainAccessGroupSuffix,
@@ -87,7 +87,7 @@ struct AppEnvironmentTests {
 
     @Test
     func sharedUserDefaultsResolvesSuiteWhenEntitledAndFallsBackToStandard() {
-        let suiteName = "com.nervouna.realcoffee.envtest.\(UUID().uuidString)"
+        let suiteName = "io.damao.realcoffee.envtest.\(UUID().uuidString)"
         let expectedSuiteDefaults = UserDefaults(suiteName: suiteName)!
         defer { expectedSuiteDefaults.removePersistentDomain(forName: suiteName) }
 
@@ -136,7 +136,7 @@ struct AppEnvironmentTests {
         #expect(fallbackPaths.source == .applicationSupport)
         #expect(fallbackPaths.baseDirectory == appSupportDir.appendingPathComponent("RealCoffee", isDirectory: true))
 
-        let suiteName = "com.nervouna.realcoffee.ios.envtest.\(UUID().uuidString)"
+        let suiteName = "io.damao.realcoffee.ios.envtest.\(UUID().uuidString)"
         let suiteDefaults = UserDefaults(suiteName: suiteName)!
         defer { suiteDefaults.removePersistentDomain(forName: suiteName) }
 

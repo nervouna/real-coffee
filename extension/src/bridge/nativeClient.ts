@@ -15,7 +15,7 @@ import {
   type VaultStatus,
 } from "../shared/types.ts";
 
-export const NATIVE_HOST_NAME = "com.nervouna.realcoffee";
+export const NATIVE_HOST_NAME = "io.damao.realcoffee";
 
 const DEFAULT_TIMEOUT_MS = 5000;
 const PING_TIMEOUT_MS = 1500;

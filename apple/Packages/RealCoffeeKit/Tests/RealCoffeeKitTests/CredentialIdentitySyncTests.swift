@@ -260,7 +260,7 @@ struct CredentialIdentitySyncTests {
         let syncService = CredentialIdentitySyncService(store: mockCredentialStore)
 
         let environment = AppEnvironment(
-            keychainService: "com.nervouna.realcoffee.test",
+            keychainService: "io.damao.realcoffee.test",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
         )
         let store = VaultStore(

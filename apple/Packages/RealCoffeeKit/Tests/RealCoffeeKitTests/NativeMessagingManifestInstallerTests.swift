@@ -33,7 +33,7 @@ struct NativeMessagingManifestInstallerTests {
             hostExecutablePath: hostPath
         )
 
-        #expect(manifest.name == "com.nervouna.realcoffee")
+        #expect(manifest.name == "io.damao.realcoffee")
         #expect(manifest.path == hostPath)
         #expect(manifest.type == "stdio")
         #expect(manifest.allowedOrigins == ["chrome-extension://\(validId)/"])
@@ -70,7 +70,7 @@ struct NativeMessagingManifestInstallerTests {
         )
         let data = try Data(contentsOf: chromeManifestURL)
         let decoded = try JSONDecoder().decode(NativeMessagingHostManifest.self, from: data)
-        #expect(decoded.name == "com.nervouna.realcoffee")
+        #expect(decoded.name == "io.damao.realcoffee")
         #expect(decoded.path == hostPath)
         #expect(decoded.allowedOrigins == ["chrome-extension://\(validId)/"])
 

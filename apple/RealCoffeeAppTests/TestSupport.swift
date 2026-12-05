@@ -411,11 +411,11 @@ struct TestStoreHarness {
     ) -> TestStoreHarness {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-apptests-\(UUID().uuidString)", isDirectory: true)
-        let pasteboard = NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.apptest.\(UUID().uuidString)"))
+        let pasteboard = NSPasteboard(name: .init(rawValue: "io.damao.realcoffee.apptest.\(UUID().uuidString)"))
         let storagePaths = StoragePaths(baseDirectory: tempDir, source: .custom)
         let environment = AppEnvironment(
             appGroupIdentifier: AppEnvironment.defaultAppGroupIdentifier,
-            keychainService: "com.nervouna.realcoffee.apptest",
+            keychainService: "io.damao.realcoffee.apptest",
             keychainAccessGroup: nil,
             storagePaths: storagePaths
         )

@@ -107,7 +107,7 @@ struct QuickAccessHotkeyTests {
     @Test
     @MainActor
     func managerPersistsCustomHotkeyAndReregistersCleanly() throws {
-        let suiteName = "com.nervouna.realcoffee.hotkeytest.\(UUID().uuidString)"
+        let suiteName = "io.damao.realcoffee.hotkeytest.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -152,7 +152,7 @@ struct QuickAccessHotkeyTests {
     @Test
     @MainActor
     func managerReportsRegistrationFailureAndRejectsInvalidHotkey() throws {
-        let suiteName = "com.nervouna.realcoffee.hotkeyfail.\(UUID().uuidString)"
+        let suiteName = "io.damao.realcoffee.hotkeyfail.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 

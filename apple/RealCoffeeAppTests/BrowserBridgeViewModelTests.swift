@@ -8,7 +8,7 @@ struct BrowserBridgeViewModelTests {
     @Test
     @MainActor
     func persistsExtensionIdAndInstallsRemovesInTempDirectory() throws {
-        let suiteName = "com.nervouna.realcoffee.bridgetests.\(UUID().uuidString)"
+        let suiteName = "io.damao.realcoffee.bridgetests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 

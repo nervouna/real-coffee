@@ -1,6 +1,6 @@
 name: RealCoffee
 options:
-  bundleIdPrefix: com.nervouna
+  bundleIdPrefix: io.damao
   deploymentTarget:
     macOS: "14.0"
     iOS: "17.0"
@@ -28,7 +28,7 @@ targets:
         codeSign: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee
         PRODUCT_NAME: RealCoffee
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: YES
@@ -53,7 +53,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.autofill
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.autofill
         PRODUCT_NAME: RealCoffeeAutoFill
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: NO
@@ -81,7 +81,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.native-messaging-host
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.native-messaging-host
         PRODUCT_NAME: RealCoffeeNativeMessagingHost
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: NO
@@ -105,7 +105,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.tests
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
         MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -123,7 +123,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.autofill.tests
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.autofill.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
         MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -144,7 +144,7 @@ targets:
         embed: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.ios
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.ios
         PRODUCT_NAME: RealCoffeeiOS
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -171,7 +171,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.ios.autofill
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.ios.autofill
         PRODUCT_NAME: RealCoffeeiOSAutoFill
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -196,7 +196,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.ios.tests
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.ios.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
@@ -216,7 +216,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nervouna.realcoffee.ios.autofill.tests
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.ios.autofill.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"

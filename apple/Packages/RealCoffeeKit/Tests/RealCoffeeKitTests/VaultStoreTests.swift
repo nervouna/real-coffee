@@ -12,7 +12,7 @@ import Testing
 @MainActor
 private func makeTestPasteboard() -> TestPasteboard {
     #if os(macOS)
-    NSPasteboard(name: .init(rawValue: "com.nervouna.realcoffee.test.\(UUID().uuidString)"))
+    NSPasteboard(name: .init(rawValue: "io.damao.realcoffee.test.\(UUID().uuidString)"))
     #elseif os(iOS)
     UIPasteboard.withUniqueName()
     #endif
@@ -420,7 +420,7 @@ struct VaultStoreTests {
         let storagePaths = StoragePaths(baseDirectory: tempDir, source: .custom)
         let environment = AppEnvironment(
             appGroupIdentifier: AppEnvironment.defaultAppGroupIdentifier,
-            keychainService: "com.nervouna.realcoffee.test",
+            keychainService: "io.damao.realcoffee.test",
             keychainAccessGroup: nil,
             storagePaths: storagePaths
         )
@@ -774,7 +774,7 @@ struct VaultStoreTests {
         defer { releaseTestPasteboard(pasteboard) }
 
         let keychainBackend = MockKeychainBackend()
-        let keychain = KeychainStore(service: "com.nervouna.realcoffee.test", backend: keychainBackend)
+        let keychain = KeychainStore(service: "io.damao.realcoffee.test", backend: keychainBackend)
         let engine = MockVaultEngine()
         engine.currentStatus = .locked
         engine.storedLastSyncAtMs = 1_765_000_000_000
@@ -813,7 +813,7 @@ struct VaultStoreTests {
 
         let biometrics = MockBiometricAuthenticator(available: true, nextResult: .success(()))
         let environment = AppEnvironment(
-            keychainService: "com.nervouna.realcoffee.test",
+            keychainService: "io.damao.realcoffee.test",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
         )
         let store = VaultStore(
@@ -842,7 +842,7 @@ struct VaultStoreTests {
     @Test
     @MainActor
     func preferencesAndFrecencyPersistAcrossInstances() {
-        let suiteName = "com.nervouna.realcoffee.test.\(UUID().uuidString)"
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -854,10 +854,10 @@ struct VaultStoreTests {
         defer { releaseTestPasteboard(pasteboard) }
 
         let environment = AppEnvironment(
-            keychainService: "com.nervouna.realcoffee.test",
+            keychainService: "io.damao.realcoffee.test",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
         )
-        let keychain = KeychainStore(service: "com.nervouna.realcoffee.test", backend: MockKeychainBackend())
+        let keychain = KeychainStore(service: "io.damao.realcoffee.test", backend: MockKeychainBackend())
 
         let store1 = VaultStore(
             environment: environment,
@@ -901,10 +901,10 @@ struct VaultStoreTests {
         defer { releaseTestPasteboard(pasteboard) }
 
         let environment = AppEnvironment(
-            keychainService: "com.nervouna.realcoffee.test",
+            keychainService: "io.damao.realcoffee.test",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
         )
-        let keychain = KeychainStore(service: "com.nervouna.realcoffee.test", backend: MockKeychainBackend())
+        let keychain = KeychainStore(service: "io.damao.realcoffee.test", backend: MockKeychainBackend())
         try keychain.saveAccountMetadata(
             KeychainAccountMetadata(
                 baseUrl: "https://vault.example",

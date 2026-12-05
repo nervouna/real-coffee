@@ -32,6 +32,7 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 3. **Vaultwarden protocol fidelity**: preserve unknown Vaultwarden JSON fields losslessly on round-trip; never mutate server contracts; never weaken crypto or skip tests.
 4. **No secret leaks**: never log plaintext passwords, keys, tokens, or vault entries; never commit credentials.
 5. **Git conventions**: branch from `origin/main` as `<N>-<slug>`, Conventional Commits in English, no attribution or co-author lines, never rebase or force-push.
+6. **Canonical identifiers**: canonical bundle/package ID is `io.damao.realcoffee` (App Group `group.io.damao.realcoffee`, Keychain suffix `io.damao.realcoffee.shared`, Native Messaging host `io.damao.realcoffee`, Android `applicationId` `io.damao.realcoffee`).
 
 ## Entrypoints
 

@@ -6,11 +6,11 @@
 	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.com.nervouna.realcoffee</string>
+		<string>group.io.damao.realcoffee</string>
 	</array>
 	<key>keychain-access-groups</key>
 	<array>
-		<string>$(AppIdentifierPrefix)com.nervouna.realcoffee.shared</string>
+		<string>$(AppIdentifierPrefix)io.damao.realcoffee.shared</string>
 	</array>
 </dict>
 </plist>
