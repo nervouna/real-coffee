@@ -642,7 +642,7 @@ struct NativeMessagingRepromptTests {
 
     @Test
     func theNewMethodsAreNotLockSafe() {
-        for method in ["verifyMasterPassword", "getItemWithMasterPassword", "getItem", "generateTotp", "updateItem"] {
+        for method: NativeMessagingMethod in [.verifyMasterPassword, .getItemWithMasterPassword, .getItem, .generateTotp, .updateItem] {
             #expect(!NativeMessagingSession.lockSafeMethods.contains(method))
         }
     }

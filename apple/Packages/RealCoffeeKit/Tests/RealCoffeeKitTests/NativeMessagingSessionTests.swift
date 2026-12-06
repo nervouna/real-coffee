@@ -151,10 +151,21 @@ func isStatusPush(_ frame: Data) -> Bool {
     return object["type"] as? String == "status"
 }
 
+struct VaultFootprint: Equatable {
+    let engineItems: [FfiVaultItem]
+    let storeItems: [FfiVaultItem]
+    let frecency: [String: FfiFrecencyEntry]
+    let masterPasswordVerifications: Int
+    let userVerifications: Int?
+    let passkeyListings: Int
+    let passkeySignatures: Int
+}
+
 @MainActor
 final class SessionHarness {
     static let masterPassword = "MasterPassword!2026"
     static let secretPassword = "session-canary-password-7f3a"
+    static let totpSeed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 
     let fixture: SharedStoreFixture
     let ownsFixture: Bool
@@ -244,7 +255,7 @@ final class SessionHarness {
             login: FfiVaultLogin(
                 username: "alice",
                 password: secretPassword,
-                totp: nil,
+                totp: totpSeed,
                 uris: [FfiVaultLoginUri(uri: "https://github.com/login", matchType: nil)],
                 passwordRevisionDate: nil,
                 fido2Credentials: []
@@ -344,7 +355,52 @@ final class SessionHarness {
     }
 
     var framesContainSecret: Bool {
-        sink.frames.contains { String(decoding: $0, as: UTF8.self).contains(Self.secretPassword) }
+        sink.frames.contains { frame in
+            let text = String(decoding: frame, as: UTF8.self)
+            return text.contains(Self.secretPassword) || text.contains(Self.totpSeed)
+        }
+    }
+
+    var footprint: VaultFootprint {
+        VaultFootprint(
+            engineItems: engine.storedItems,
+            storeItems: store.items,
+            frecency: store.frecency,
+            masterPasswordVerifications: engine.verifyMasterPasswordCallCount,
+            userVerifications: (store.biometricAuthenticator as? MockBiometricAuthenticator)?.authenticateCallCount,
+            passkeyListings: engine.listPasskeysCallCount,
+            passkeySignatures: engine.assertPasskeyCallCount
+        )
+    }
+
+    func validParams(for method: NativeMessagingMethod) async throws -> [String: JSONValue]? {
+        switch method {
+        case .ping, .getStatus, .lock, .unlockWithBiometrics, .sync, .generatePassword, .generatePassphrase:
+            return nil
+        case .unlockWithPassword, .verifyMasterPassword:
+            return ["masterPassword": .string(Self.masterPassword)]
+        case .listItemsForUri:
+            return ["uri": .string("https://github.com")]
+        case .searchItems:
+            return ["query": .string("git")]
+        case .getItem:
+            return ["id": .string("item-1"), "recordUsage": .bool(true)]
+        case .getItemWithMasterPassword:
+            return ["id": .string("item-1"), "masterPassword": .string(Self.masterPassword), "recordUsage": .bool(true)]
+        case .generateTotp:
+            return ["itemId": .string("item-1")]
+        case .createItem:
+            return ["name": .string("Saved after lock")]
+        case .updateItem:
+            return ["id": .string("item-1"), "name": .string("Renamed after lock")]
+        case .passkeyList:
+            _ = try await createPasskey()
+            return ["rpId": .string("example.com")]
+        case .passkeyCreate:
+            return Self.passkeyCreateParams(requireUserVerification: true)
+        case .passkeyAssert:
+            return Self.passkeyAssertParams(for: try await createPasskey(), requireUserVerification: true)
+        }
     }
 
     static func passkeyCreateParams(requireUserVerification: Bool) -> [String: JSONValue] {
@@ -629,6 +685,26 @@ struct NativeMessagingSessionTests {
 
     @Test
     @MainActor
+    func aPendingRequestForAnUnknownMethodIsAnsweredLockedByALock() async throws {
+        let probe = HandlerProbe(gating: ["notAMethod"])
+        let host = try await SessionHarness(handler: probe.handler)
+        try await host.start()
+        try await host.unlock()
+
+        try host.send("unknown", "notAMethod")
+        _ = try await eventually { probe.gate.waitingCount > 0 ? true : nil }
+        host.lockEvents.fire(.screenLocked)
+        try await host.waitForPushes(1)
+        #expect(try await host.response("unknown").error?.code == .locked)
+        probe.gate.open()
+        try await host.drainFrames()
+
+        #expect(host.responseCount("unknown") == 1)
+        await host.tearDown()
+    }
+
+    @Test
+    @MainActor
     func passkeyCreateAwaitingUserVerificationAcrossLockAndUnlockCreatesNoPasskey() async throws {
         let probe = HandlerProbe()
         let host = try await SessionHarness(handler: probe.handler)
@@ -720,53 +796,33 @@ struct NativeMessagingSessionTests {
         await host.tearDown()
     }
 
-    @Test(arguments: [
-        ("createItem", ["name": JSONValue.string("Saved after lock")]),
-        ("updateItem", ["id": JSONValue.string("item-1"), "name": .string("Renamed after lock")]),
-    ])
+    @Test(arguments: NativeMessagingMethod.allCases.filter { !NativeMessagingSession.lockSafeMethods.contains($0) })
     @MainActor
-    func itemMutationQueuedAcrossLockAndUnlockChangesNothing(method: String, params: [String: JSONValue]) async throws {
-        let probe = HandlerProbe(gating: [method])
+    func aRequestHeldAcrossALockAndTheNextUnlockIsAnsweredLockedAndLeavesTheStoreUntouched(
+        method: NativeMessagingMethod
+    ) async throws {
+        let probe = HandlerProbe(gating: [method.rawValue])
         let host = try await SessionHarness(handler: probe.handler)
         try await host.start()
         try await host.unlock()
+        let params = try await host.validParams(for: method)
+        let before = host.footprint
 
-        try host.send("mutation", method, params: params, userActivity: true)
+        try host.send("held", method.rawValue, params: params, userActivity: true)
         _ = try await eventually { probe.gate.waitingCount > 0 ? true : nil }
-        try await host.lockAndUnlockAgain(failing: "mutation")
+        try await host.lockAndUnlockAgain(failing: "held")
         probe.gate.open()
-        let dispatched = try await eventually { probe.dispatched("mutation") }
+        let dispatched = try await eventually { probe.dispatched("held") }
         try await host.drainFrames()
 
-        #expect(!dispatched.ok)
         #expect(dispatched.error?.code == .locked)
-        #expect(host.engine.storedItems == [SessionHarness.secretItem()])
-        #expect(host.store.items == [SessionHarness.secretItem()])
-        #expect(host.responseCount("mutation") == 1)
-        await host.tearDown()
-    }
-
-    @Test
-    @MainActor
-    func getItemQueuedAcrossLockAndUnlockReadsNoSecretAndRecordsNoUsage() async throws {
-        let probe = HandlerProbe(gating: ["getItem"])
-        let host = try await SessionHarness(handler: probe.handler)
-        try await host.start()
-        try await host.unlock()
-
-        try host.send("get", "getItem", params: ["id": .string("item-1"), "recordUsage": .bool(true)], userActivity: true)
-        _ = try await eventually { probe.gate.waitingCount > 0 ? true : nil }
-        try await host.lockAndUnlockAgain(failing: "get")
-        probe.gate.open()
-        let dispatched = try await eventually { probe.dispatched("get") }
-        try await host.drainFrames()
-
-        #expect(!dispatched.ok)
-        #expect(dispatched.error?.code == .locked)
-        #expect(!String(decoding: NativeMessagingDispatcher.encode(dispatched), as: UTF8.self).contains(SessionHarness.secretPassword))
-        #expect(host.store.frecency["item-1"] == nil)
-        #expect(host.responseCount("get") == 1)
+        #expect(dispatched.result == nil)
+        #expect(host.responseCount("held") == 1)
+        #expect(host.footprint == before)
         #expect(!host.framesContainSecret)
+
+        try host.send("fresh", method.rawValue, params: params, userActivity: true)
+        #expect(try await host.response("fresh").ok)
         await host.tearDown()
     }
 

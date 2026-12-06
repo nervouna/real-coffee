@@ -62,6 +62,8 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private(set) var signOutCallCount = 0
     private(set) var syncCallCount = 0
     private(set) var verifyMasterPasswordCallCount = 0
+    private(set) var listPasskeysCallCount = 0
+    private(set) var assertPasskeyCallCount = 0
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lockState.lock()
@@ -388,6 +390,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func listPasskeysForRp(rpId: String, allowCredentialIds: [Data]) throws -> [FfiVaultPasskeyEntry] {
         try withLock {
+            listPasskeysCallCount += 1
             try requireUnlocked()
             return try findMatchingPasskeys(
                 items: storedItems,
@@ -484,6 +487,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
         assertPasskeyGate?.pass()
         return try withLock {
+            assertPasskeyCallCount += 1
             try requireUnlocked()
             let allowIds = request.credentialId.map { [$0] } ?? []
             let candidates = try findMatchingPasskeys(

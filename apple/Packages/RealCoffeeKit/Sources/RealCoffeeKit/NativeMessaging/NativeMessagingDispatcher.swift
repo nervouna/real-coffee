@@ -129,11 +129,14 @@ public final class NativeMessagingDispatcher {
     public func dispatch(_ request: NativeMessagingRequest) async -> NativeMessagingResponse {
         var extraSecrets: [String] = []
         do {
-            switch request.method {
-            case "ping", "getStatus":
+            guard let method = NativeMessagingMethod(rawValue: request.method) else {
+                throw DispatchError.invalidRequest("Unknown method: \(request.method)")
+            }
+            switch method {
+            case .ping, .getStatus:
                 return try NativeMessagingResponse.success(id: request.id, result: currentStatusResult())
 
-            case "unlockWithBiometrics":
+            case .unlockWithBiometrics:
                 if store.status == .signedOut {
                     throw DispatchError.notSignedIn
                 }
@@ -142,7 +145,7 @@ public final class NativeMessagingDispatcher {
                 }
                 return try NativeMessagingResponse.success(id: request.id, result: currentStatusResult())
 
-            case "unlockWithPassword":
+            case .unlockWithPassword:
                 let params = try decodeRequiredParams(NativeUnlockPasswordParams.self, from: request.params)
                 extraSecrets.append(params.masterPassword)
                 guard !params.masterPassword.isEmpty else {
@@ -151,11 +154,11 @@ public final class NativeMessagingDispatcher {
                 try await store.unlockWithPassword(params.masterPassword)
                 return try NativeMessagingResponse.success(id: request.id, result: currentStatusResult())
 
-            case "lock":
+            case .lock:
                 try await store.lock()
                 return try NativeMessagingResponse.success(id: request.id, result: currentStatusResult())
 
-            case "verifyMasterPassword":
+            case .verifyMasterPassword:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativeVerifyMasterPasswordParams.self, from: request.params)
                 extraSecrets.append(params.masterPassword)
@@ -165,7 +168,7 @@ public final class NativeMessagingDispatcher {
                     result: NativeVerifyMasterPasswordResult(verified: true)
                 )
 
-            case "sync":
+            case .sync:
                 guard store.status != .signedOut else {
                     throw DispatchError.notSignedIn
                 }
@@ -179,7 +182,7 @@ public final class NativeMessagingDispatcher {
                 )
                 return try NativeMessagingResponse.success(id: request.id, result: result)
 
-            case "listItemsForUri":
+            case .listItemsForUri:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativeListItemsForUriParams.self, from: request.params)
                 let uri = params.uri.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -201,7 +204,7 @@ public final class NativeMessagingDispatcher {
                 let result = NativeItemListResult(items: hits.map(makeItemSummary))
                 return try NativeMessagingResponse.success(id: request.id, result: result)
 
-            case "searchItems":
+            case .searchItems:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativeSearchItemsParams.self, from: request.params)
                 let hits = store.search(
@@ -212,7 +215,7 @@ public final class NativeMessagingDispatcher {
                 let result = NativeItemListResult(items: hits.map(makeItemSummary))
                 return try NativeMessagingResponse.success(id: request.id, result: result)
 
-            case "getItem":
+            case .getItem:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativeGetItemParams.self, from: request.params)
                 let itemId = params.id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,7 +228,7 @@ public final class NativeMessagingDispatcher {
                 }
                 return try NativeMessagingResponse.success(id: request.id, result: itemPayload(item, proof: nil))
 
-            case "getItemWithMasterPassword":
+            case .getItemWithMasterPassword:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativeGetItemWithMasterPasswordParams.self, from: request.params)
                 extraSecrets.append(params.masterPassword)
@@ -240,7 +243,7 @@ public final class NativeMessagingDispatcher {
                 }
                 return try NativeMessagingResponse.success(id: request.id, result: itemPayload(item, proof: proof))
 
-            case "generateTotp":
+            case .generateTotp:
                 let params = try decodeRequiredParams(NativeGenerateTotpParams.self, from: request.params)
                 if let rawSecret = params.secret {
                     extraSecrets.append(rawSecret)
@@ -279,7 +282,7 @@ public final class NativeMessagingDispatcher {
                 )
                 return try NativeMessagingResponse.success(id: request.id, result: result)
 
-            case "createItem":
+            case .createItem:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativeCreateItemParams.self, from: request.params)
                 extraSecrets.append(contentsOf: collectSecrets(from: params))
@@ -293,7 +296,7 @@ public final class NativeMessagingDispatcher {
                 try requireLiveRequest()
                 return try NativeMessagingResponse.success(id: request.id, result: itemPayload(created, proof: nil))
 
-            case "updateItem":
+            case .updateItem:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativeUpdateItemParams.self, from: request.params)
                 extraSecrets.append(contentsOf: collectSecrets(from: params))
@@ -309,7 +312,7 @@ public final class NativeMessagingDispatcher {
                 try requireUnlocked()
                 return try NativeMessagingResponse.success(id: request.id, result: itemPayload(updated, proof: proof))
 
-            case "generatePassword":
+            case .generatePassword:
                 let params = try decodeOptionalParams(NativeGeneratePasswordParams.self, from: request.params)
                 let options = FfiPasswordOptions(
                     length: params?.length ?? FfiPasswordOptions.standard.length,
@@ -325,7 +328,7 @@ public final class NativeMessagingDispatcher {
                     result: NativePasswordGenerationResult(password: password)
                 )
 
-            case "generatePassphrase":
+            case .generatePassphrase:
                 let params = try decodeOptionalParams(NativeGeneratePassphraseParams.self, from: request.params)
                 let options = FfiPassphraseOptions(
                     wordCount: params?.wordCount ?? FfiPassphraseOptions.standard.wordCount,
@@ -339,26 +342,23 @@ public final class NativeMessagingDispatcher {
                     result: NativePassphraseGenerationResult(passphrase: passphrase)
                 )
 
-            case "passkey_list":
+            case .passkeyList:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativePasskeyListParams.self, from: request.params)
                 let result = try await handlePasskeyList(params)
                 return try NativeMessagingResponse.success(id: request.id, result: result)
 
-            case "passkey_create":
+            case .passkeyCreate:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativePasskeyCreateParams.self, from: request.params)
                 let result = try await handlePasskeyCreate(params)
                 return try NativeMessagingResponse.success(id: request.id, result: result)
 
-            case "passkey_assert":
+            case .passkeyAssert:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativePasskeyAssertParams.self, from: request.params)
                 let result = try await handlePasskeyAssert(params)
                 return try NativeMessagingResponse.success(id: request.id, result: result)
-
-            default:
-                throw DispatchError.invalidRequest("Unknown method: \(request.method)")
             }
         } catch {
             let mapped = mapError(error, extraSecrets: extraSecrets)
