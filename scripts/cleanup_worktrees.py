@@ -192,20 +192,10 @@ def is_ancestor(repo: pathlib.Path, commit: str, ancestor_of: str) -> bool:
     return res.returncode == 0
 
 
-def query_merged_pr_heads(repo: pathlib.Path, branch: str) -> list[str]:
+def run_gh_json_list(repo: pathlib.Path, *args: str) -> list[object]:
     try:
         res = subprocess.run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--state",
-                "merged",
-                "--head",
-                branch,
-                "--json",
-                "headRefOid",
-            ],
+            ["gh", *args],
             cwd=str(repo),
             capture_output=True,
             text=True,
@@ -223,9 +213,13 @@ def query_merged_pr_heads(repo: pathlib.Path, branch: str) -> list[str]:
     except json.JSONDecodeError:
         return []
 
-    if not isinstance(payload, list):
-        return []
+    return payload if isinstance(payload, list) else []
 
+
+def query_merged_pr_heads(repo: pathlib.Path, branch: str) -> list[str]:
+    payload = run_gh_json_list(
+        repo, "pr", "list", "--state", "merged", "--head", branch, "--json", "headRefOid"
+    )
     heads: list[str] = []
     for item in payload:
         if isinstance(item, dict):
@@ -233,6 +227,33 @@ def query_merged_pr_heads(repo: pathlib.Path, branch: str) -> list[str]:
             if isinstance(oid, str) and oid:
                 heads.append(oid)
     return heads
+
+
+def query_merged_pr_heads_for_commit(
+    repo: pathlib.Path, commit: str, base_branch: str
+) -> list[str]:
+    payload = run_gh_json_list(repo, "api", f"repos/{{owner}}/{{repo}}/commits/{commit}/pulls")
+    heads: list[str] = []
+    for item in payload:
+        if not isinstance(item, dict) or not item.get("merged_at"):
+            continue
+        base = item.get("base")
+        head = item.get("head")
+        if not isinstance(base, dict) or base.get("ref") != base_branch:
+            continue
+        if not isinstance(head, dict):
+            continue
+        sha = head.get("sha")
+        if isinstance(sha, str) and sha:
+            heads.append(sha)
+    return heads
+
+
+def base_branch_name(repo: pathlib.Path, base_ref: str) -> str:
+    name = base_ref.removeprefix("refs/remotes/").removeprefix("refs/heads/")
+    remote, sep, rest = name.partition("/")
+    remotes = run_git(repo, "remote").stdout.split()
+    return rest if sep and remote in remotes else name
 
 
 def is_worktree_merged(
@@ -245,10 +266,15 @@ def is_worktree_merged(
     if is_ancestor(repo, wt_head, base_ref):
         return True
 
-    if offline or not branch:
+    if offline:
         return False
 
-    for pr_head in query_merged_pr_heads(repo, branch):
+    pr_heads = (
+        query_merged_pr_heads(repo, branch)
+        if branch
+        else query_merged_pr_heads_for_commit(repo, wt_head, base_branch_name(repo, base_ref))
+    )
+    for pr_head in pr_heads:
         if wt_head == pr_head or is_ancestor(repo, wt_head, pr_head):
             return True
 
