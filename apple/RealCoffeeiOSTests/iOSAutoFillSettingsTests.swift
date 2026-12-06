@@ -34,7 +34,7 @@ struct iOSAutoFillSettingsTests {
         await helper.refreshStatus()
         #expect(helper.hasCheckedStatus)
         #expect(!helper.isEnabled)
-        #expect(box.fetchCount == 1)
+        #expect(box.fetchCount == 2)
 
         box.isEnabled = true
         await helper.refreshStatus()
