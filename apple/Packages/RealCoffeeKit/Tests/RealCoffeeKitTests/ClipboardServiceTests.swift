@@ -110,10 +110,11 @@ struct ClipboardServiceTests {
         defer { UIPasteboard.remove(withName: pasteboard.name) }
 
         let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.05)
-        let count = service.copySensitive("SuperSecret#2026")
+        let count = service.copySensitive("SuperSecret#2026", timeoutSeconds: 600)
         #expect(pasteboard.changeCount == count)
         #expect(pasteboard.string == "SuperSecret#2026")
 
+        service.copySensitive("SuperSecret#2026")
         _ = try await eventually { pasteboard.string == nil ? true : nil }
 
         #expect(pasteboard.items.isEmpty)
