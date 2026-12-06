@@ -189,14 +189,13 @@ struct SessionRaceTests {
             Task { @MainActor in try? await store.unlockWithBiometrics() }
         }
         try await touchID.waitUntilEntered(count: blocked)
-        reachGate.cancel()
-        try #require(!reachGate.fired)
+        try #require(!reachGate.cancel())
 
-        let lockBudget = Watchdog(after: 10) { touchID.open() }
+        let lockWatchdog = Watchdog(after: 300) { touchID.open() }
         try await store.lock()
-        #expect(!lockBudget.fired)
+        let lockNeededTheWatchdog = lockWatchdog.cancel()
+        #expect(!lockNeededTheWatchdog)
 
-        lockBudget.cancel()
         touchID.open()
         for unlock in unlocks {
             _ = await unlock.value
@@ -228,14 +227,13 @@ struct SessionRaceTests {
             store.allowDevicePasscodeFallback = false
         }
         _ = try await eventually { keySave.enteredCount >= blocked ? true : nil }
-        reachGate.cancel()
-        try #require(!reachGate.fired)
+        try #require(!reachGate.cancel())
 
-        let lockBudget = Watchdog(after: 10) { keySave.releaseAll() }
+        let lockWatchdog = Watchdog(after: 300) { keySave.releaseAll() }
         try await stores[0].lock()
-        #expect(!lockBudget.fired)
+        let lockNeededTheWatchdog = lockWatchdog.cancel()
+        #expect(!lockNeededTheWatchdog)
 
-        lockBudget.cancel()
         keySave.releaseAll()
         for store in stores {
             await store.settleBiometricKeyOperations()

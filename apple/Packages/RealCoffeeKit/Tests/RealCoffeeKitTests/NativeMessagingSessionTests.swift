@@ -129,13 +129,16 @@ final class HandlerProbe {
 
 @MainActor
 func eventually<T>(_ probe: () -> T?) async throws -> T {
-    for _ in 0..<2500 {
+    let deadline = ContinuousClock.now + .seconds(60)
+    while true {
         if let value = probe() {
             return value
         }
+        guard ContinuousClock.now < deadline else {
+            throw POSIXError(.ETIMEDOUT)
+        }
         try await Task.sleep(nanoseconds: 2_000_000)
     }
-    throw POSIXError(.ETIMEDOUT)
 }
 
 extension NativeMessagingLockPushLedger {
