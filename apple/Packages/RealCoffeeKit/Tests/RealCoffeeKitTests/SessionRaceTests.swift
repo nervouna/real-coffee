@@ -178,23 +178,25 @@ struct SessionRaceTests {
         try await store.lock()
 
         let touchID = OneShotGate()
-        let probeArmed = ContinuousClock.now
-        let watchdog = Watchdog(after: 10) { touchID.open() }
+        let reachGate = Watchdog(after: 60) { touchID.open() }
+        defer {
+            reachGate.cancel()
+            touchID.open()
+        }
         fixture.keychainBackend.authenticationGate = { touchID.pass() }
         let blocked = ProcessInfo.processInfo.activeProcessorCount
         let unlocks = (0..<blocked).map { _ in
             Task { @MainActor in try? await store.unlockWithBiometrics() }
         }
         try await touchID.waitUntilEntered(count: blocked)
-        let probeReached = ContinuousClock.now
-        let probeFiredBeforeLock = watchdog.fired
+        reachGate.cancel()
+        try #require(!reachGate.fired)
 
+        let lockBudget = Watchdog(after: 10) { touchID.open() }
         try await store.lock()
-        let probeLocked = ContinuousClock.now
-        probe148("keychainReads \(probeCores()) blocked=\(blocked) reachGate=\(probeMs(probeReached - probeArmed)) lock=\(probeMs(probeLocked - probeReached)) firedBeforeLock=\(probeFiredBeforeLock) firedAfterLock=\(watchdog.fired)")
-        #expect(!watchdog.fired)
+        #expect(!lockBudget.fired)
 
-        watchdog.cancel()
+        lockBudget.cancel()
         touchID.open()
         for unlock in unlocks {
             _ = await unlock.value
@@ -208,7 +210,6 @@ struct SessionRaceTests {
         let blocked = ProcessInfo.processInfo.activeProcessorCount
         let fixtures = (0..<blocked).map { _ in SharedStoreFixture() }
         defer { fixtures.forEach { $0.tearDown() } }
-        let probeSetup = ContinuousClock.now
         var stores: [VaultStore] = []
         for fixture in fixtures {
             let store = fixture.makeStore()
@@ -217,22 +218,24 @@ struct SessionRaceTests {
         }
 
         let keySave = ControlledSaveGate()
-        let probeArmed = ContinuousClock.now
-        let watchdog = Watchdog(after: 10) { keySave.releaseAll() }
+        let reachGate = Watchdog(after: 60) { keySave.releaseAll() }
+        defer {
+            reachGate.cancel()
+            keySave.releaseAll()
+        }
         for (fixture, store) in zip(fixtures, stores) {
             fixture.keychainBackend.saveGate = { keySave.enter($0) }
             store.allowDevicePasscodeFallback = false
         }
         _ = try await eventually { keySave.enteredCount >= blocked ? true : nil }
-        let probeReached = ContinuousClock.now
-        let probeFiredBeforeLock = watchdog.fired
+        reachGate.cancel()
+        try #require(!reachGate.fired)
 
+        let lockBudget = Watchdog(after: 10) { keySave.releaseAll() }
         try await stores[0].lock()
-        let probeLocked = ContinuousClock.now
-        probe148("keySaves \(probeCores()) blocked=\(blocked) signIns=\(probeMs(probeArmed - probeSetup)) reachGate=\(probeMs(probeReached - probeArmed)) lock=\(probeMs(probeLocked - probeReached)) firedBeforeLock=\(probeFiredBeforeLock) firedAfterLock=\(watchdog.fired)")
-        #expect(!watchdog.fired)
+        #expect(!lockBudget.fired)
 
-        watchdog.cancel()
+        lockBudget.cancel()
         keySave.releaseAll()
         for store in stores {
             await store.settleBiometricKeyOperations()
