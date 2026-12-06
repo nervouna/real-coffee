@@ -53,9 +53,12 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var userKeyGate: OneShotGate?
     var assertPasskeyGate: OneShotGate?
     var verifyGate: OneShotGate?
+    var sessionRefreshedByWrites: FfiSessionTokens?
     var nextItemNumber = 100
     var nextFolderNumber = 100
 
+    private var sessionExportHold: (gate: OneShotGate, matches: @Sendable (FfiSessionTokens?) -> Bool)?
+    private(set) var createItemCallCount = 0
     private(set) var unlockWithUserKeyCalls: [Data] = []
     private(set) var attachSessionCalls: [FfiSessionTokens] = []
     private(set) var lockCallCount = 0
@@ -188,13 +191,26 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    func holdNextSessionExport(
+        at gate: OneShotGate,
+        when matches: @escaping @Sendable (FfiSessionTokens?) -> Bool = { _ in true }
+    ) {
+        withLock { sessionExportHold = (gate, matches) }
+    }
+
     func exportSessionForKeystore() throws -> FfiSessionTokens? {
-        try withLock {
+        let (tokens, hold) = try withLock { () -> (FfiSessionTokens?, OneShotGate?) in
             guard currentStatus != .signedOut else {
                 throw FfiError.SignedOut
             }
-            return storedSessionTokens
+            guard let hold = sessionExportHold, hold.matches(storedSessionTokens) else {
+                return (storedSessionTokens, nil)
+            }
+            sessionExportHold = nil
+            return (storedSessionTokens, hold.gate)
         }
+        hold?.pass()
+        return tokens
     }
 
     func lock() throws {
@@ -307,7 +323,11 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func createItem(item: NewFfiVaultItem) throws -> FfiVaultItem {
         try withLock {
+            createItemCallCount += 1
             try requireUnlocked()
+            if let sessionRefreshedByWrites {
+                storedSessionTokens = sessionRefreshedByWrites
+            }
             nextItemNumber += 1
             let created = FfiVaultItem(
                 id: "item-\(nextItemNumber)",
