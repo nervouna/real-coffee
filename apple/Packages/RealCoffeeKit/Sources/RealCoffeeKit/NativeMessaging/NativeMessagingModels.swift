@@ -135,6 +135,28 @@ public struct NativeMessagingRequest: Codable, Sendable, Equatable {
     }
 }
 
+public enum NativeMessagingMethod: String, CaseIterable, Sendable {
+    case ping
+    case getStatus
+    case unlockWithBiometrics
+    case unlockWithPassword
+    case lock
+    case verifyMasterPassword
+    case sync
+    case listItemsForUri
+    case searchItems
+    case getItem
+    case getItemWithMasterPassword
+    case generateTotp
+    case createItem
+    case updateItem
+    case generatePassword
+    case generatePassphrase
+    case passkeyList = "passkey_list"
+    case passkeyCreate = "passkey_create"
+    case passkeyAssert = "passkey_assert"
+}
+
 public enum NativeMessagingErrorCode: String, Codable, Sendable, Equatable {
     case notSignedIn
     case locked

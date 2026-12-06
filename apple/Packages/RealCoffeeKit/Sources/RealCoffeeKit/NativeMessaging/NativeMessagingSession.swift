@@ -88,15 +88,15 @@ public final class NativeMessagingSession {
     public typealias Sleeper = @Sendable (Duration) async throws -> Void
 
     public nonisolated static let lockedStatusFrame = Data("{\"type\":\"status\",\"status\":\"locked\"}".utf8)
-    public nonisolated static let lockSafeMethods: Set<String> = [
-        "ping",
-        "getStatus",
-        "lock",
-        "unlockWithBiometrics",
-        "unlockWithPassword",
-        "sync",
-        "generatePassword",
-        "generatePassphrase",
+    public nonisolated static let lockSafeMethods: Set<NativeMessagingMethod> = [
+        .ping,
+        .getStatus,
+        .lock,
+        .unlockWithBiometrics,
+        .unlockWithPassword,
+        .sync,
+        .generatePassword,
+        .generatePassphrase,
     ]
 
     private let store: VaultStore
@@ -228,11 +228,18 @@ public final class NativeMessagingSession {
     }
 
     private func failPendingRequests() {
-        for (token, entry) in pending where !Self.lockSafeMethods.contains(entry.request.method) {
+        for (token, entry) in pending where !Self.isLockSafe(entry.request) {
             pending.removeValue(forKey: token)
             entry.task.cancel()
             send(.failure(id: entry.request.id, code: .locked, message: "Vault is locked."))
         }
+    }
+
+    private static func isLockSafe(_ request: NativeMessagingRequest) -> Bool {
+        guard let method = NativeMessagingMethod(rawValue: request.method) else {
+            return false
+        }
+        return lockSafeMethods.contains(method)
     }
 
     private func send(_ response: NativeMessagingResponse) {
