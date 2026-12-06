@@ -42,6 +42,14 @@ def write_derived_data_entry(
     return entry
 
 
+def pull(head: str, base: str = "main", merged: bool = True) -> dict:
+    return {
+        "merged_at": "2026-12-06T01:17:03Z" if merged else None,
+        "base": {"ref": base},
+        "head": {"sha": head},
+    }
+
+
 class CleanupWorktreesTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_obj = tempfile.TemporaryDirectory()
@@ -100,6 +108,44 @@ class CleanupWorktreesTest(unittest.TestCase):
             run_git(wt_path, "switch", "-c", branch)
         return wt_path
 
+    def create_detached_agent_worktree(self, agent_id: str) -> tuple[pathlib.Path, str]:
+        wt_path = self.repo / ".claude" / "worktrees" / f"agent-{agent_id}"
+        run_git(self.repo, "worktree", "add", "--detach", str(wt_path), "origin/main")
+        (wt_path / f"{agent_id}.txt").write_text("work\n", encoding="utf-8")
+        run_git(wt_path, "add", f"{agent_id}.txt")
+        run_git(wt_path, "commit", "-m", f"work {agent_id}")
+        return wt_path, run_git(wt_path, "rev-parse", "HEAD")
+
+    def gh_stub_env(self, pulls_by_commit: dict[str, list[dict]]) -> dict[str, str]:
+        bin_dir = self.tmp / "gh-bin"
+        bin_dir.mkdir(exist_ok=True)
+        data = self.tmp / "gh-pulls.json"
+        data.write_text(json.dumps(pulls_by_commit), encoding="utf-8")
+        stub = bin_dir / "gh"
+        stub.write_text(
+            "\n".join(
+                [
+                    "#!/usr/bin/env python3",
+                    "import json, sys",
+                    f"pulls = json.loads(open({str(data)!r}).read())",
+                    "args = sys.argv[1:]",
+                    "if args[:1] == ['api']:",
+                    "    sha = args[1].split('/commits/')[1].split('/')[0]",
+                    "    if sha not in pulls:",
+                    "        sys.exit('gh: No commit found for SHA: ' + sha + ' (HTTP 422)')",
+                    "    print(json.dumps(pulls[sha]))",
+                    "else:",
+                    "    print('[]')",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+        return env
+
     def merge_agent_work(self, wt_path: pathlib.Path, branch: str) -> None:
         (wt_path / f"{branch}.txt").write_text("work\n", encoding="utf-8")
         run_git(wt_path, "add", f"{branch}.txt")
@@ -118,7 +164,7 @@ class CleanupWorktreesTest(unittest.TestCase):
     def branch_exists(self, branch: str) -> bool:
         return bool(run_git(self.repo, "branch", "--list", branch))
 
-    def invoke_cli(self, *extra_args: str) -> dict:
+    def invoke_cli(self, *extra_args: str, gh_pulls: dict[str, list[dict]] | None = None) -> dict:
         script = SCRIPTS_DIR / "cleanup-worktrees.sh"
         res = subprocess.run(
             [
@@ -131,14 +177,45 @@ class CleanupWorktreesTest(unittest.TestCase):
                 str(self.derived_data_dir),
                 "--base-ref",
                 "origin/main",
-                "--offline",
+                *(() if gh_pulls is not None else ("--offline",)),
                 *extra_args,
             ],
             capture_output=True,
             text=True,
             check=True,
+            env=self.gh_stub_env(gh_pulls) if gh_pulls is not None else None,
         )
         return json.loads(res.stdout)
+
+    def test_detached_worktree_at_squash_merged_pr_head_is_removed(self) -> None:
+        wt, head = self.create_detached_agent_worktree("ddd111")
+        run_git(self.repo, "merge", "--squash", head)
+        run_git(self.repo, "commit", "-m", "squash ddd111")
+        run_git(self.repo, "push", "origin", "main")
+
+        summary = self.invoke_cli(gh_pulls={head: [pull(head)]})
+
+        self.assertEqual(summary["skippedWorktrees"], [])
+        self.assertEqual(summary["removedWorktrees"], [str(wt)])
+        self.assertFalse(wt.exists())
+
+    def test_detached_worktree_without_pr_merged_into_base_is_kept(self) -> None:
+        open_wt, open_head = self.create_detached_agent_worktree("ddd222")
+        side_wt, side_head = self.create_detached_agent_worktree("ddd333")
+        unknown_wt, _ = self.create_detached_agent_worktree("ddd444")
+
+        summary = self.invoke_cli(
+            gh_pulls={
+                open_head: [pull(open_head, merged=False)],
+                side_head: [pull(side_head, base="feature")],
+            }
+        )
+
+        self.assertEqual(summary["removedWorktrees"], [])
+        skipped_by_path = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        for wt in (open_wt, side_wt, unknown_wt):
+            self.assertEqual(skipped_by_path[str(wt)], "unmerged commits")
+            self.assertTrue(wt.exists())
 
     def test_dry_run_reports_without_deleting(self) -> None:
         merged_wt = self.create_worktree("10-merged", "10-merged")
