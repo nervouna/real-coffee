@@ -173,11 +173,13 @@ struct SessionRaceTests {
     func lockCompletesWhileMoreKeychainReadsAreBlockedThanThereAreCores() async throws {
         let fixture = SharedStoreFixture()
         defer { fixture.tearDown() }
+        let probeSetup = ContinuousClock.now
         let store = fixture.makeStore()
         try await fixture.signIn(store)
         try await store.lock()
 
         let touchID = OneShotGate()
+        let probeArmed = ContinuousClock.now
         let reachGate = Watchdog(after: 60) { touchID.open() }
         defer {
             reachGate.cancel()
@@ -189,11 +191,14 @@ struct SessionRaceTests {
             Task { @MainActor in try? await store.unlockWithBiometrics() }
         }
         try await touchID.waitUntilEntered(count: blocked)
+        let probeReached = ContinuousClock.now
         reachGate.cancel()
         try #require(!reachGate.fired)
 
         let lockBudget = Watchdog(after: 10) { touchID.open() }
         try await store.lock()
+        let probeLocked = ContinuousClock.now
+        probe148("keychainReads \(probeCores()) blocked=\(blocked) setup=\(probeMs(probeArmed - probeSetup)) reachGate=\(probeMs(probeReached - probeArmed)) lock=\(probeMs(probeLocked - probeReached)) reachGateFired=\(reachGate.fired) lockBudgetFired=\(lockBudget.fired)")
         #expect(!lockBudget.fired)
 
         lockBudget.cancel()
@@ -210,6 +215,7 @@ struct SessionRaceTests {
         let blocked = ProcessInfo.processInfo.activeProcessorCount
         let fixtures = (0..<blocked).map { _ in SharedStoreFixture() }
         defer { fixtures.forEach { $0.tearDown() } }
+        let probeSetup = ContinuousClock.now
         var stores: [VaultStore] = []
         for fixture in fixtures {
             let store = fixture.makeStore()
@@ -218,6 +224,7 @@ struct SessionRaceTests {
         }
 
         let keySave = ControlledSaveGate()
+        let probeArmed = ContinuousClock.now
         let reachGate = Watchdog(after: 60) { keySave.releaseAll() }
         defer {
             reachGate.cancel()
@@ -228,11 +235,14 @@ struct SessionRaceTests {
             store.allowDevicePasscodeFallback = false
         }
         _ = try await eventually { keySave.enteredCount >= blocked ? true : nil }
+        let probeReached = ContinuousClock.now
         reachGate.cancel()
         try #require(!reachGate.fired)
 
         let lockBudget = Watchdog(after: 10) { keySave.releaseAll() }
         try await stores[0].lock()
+        let probeLocked = ContinuousClock.now
+        probe148("keySaves \(probeCores()) blocked=\(blocked) setup=\(probeMs(probeArmed - probeSetup)) reachGate=\(probeMs(probeReached - probeArmed)) lock=\(probeMs(probeLocked - probeReached)) reachGateFired=\(reachGate.fired) lockBudgetFired=\(lockBudget.fired)")
         #expect(!lockBudget.fired)
 
         lockBudget.cancel()
