@@ -962,7 +962,7 @@ public final class NativeMessagingDispatcher {
         return FfiVaultItem(
             id: existing.id,
             organizationId: existing.organizationId,
-            folderId: params.folderId ?? existing.folderId,
+            folderId: params.folderId.applied(to: existing.folderId),
             cipherType: existing.cipherType,
             name: resolvedName,
             notes: params.notes ?? existing.notes,

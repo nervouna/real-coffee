@@ -169,10 +169,7 @@ public enum NativeMessagingManifestInstaller {
             extensionId: extensionId,
             hostExecutablePath: hostExecutablePath
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        var data = try encoder.encode(manifest)
-        data.append(0x0a)
+        let data = try encodeManifestFile(manifest)
 
         var results: [NativeMessagingManifestInstallResult] = []
         for browser in browsers where browser.verifiedBundleIdentifier != nil {
@@ -224,6 +221,52 @@ public enum NativeMessagingManifestInstaller {
             }
         }
         return removed
+    }
+
+    @discardableResult
+    public static func migrateInstalledManifests(
+        hostExecutablePath: String,
+        applicationSupportDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) throws -> [URL] {
+        let currentPath = hostExecutablePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentPath.isEmpty else {
+            throw NativeMessagingManifestError.emptyHostPath
+        }
+        let decoder = JSONDecoder()
+        var rewritten: [URL] = []
+        for browser in NativeMessagingBrowser.supported {
+            let fileURL = try manifestURL(
+                for: browser,
+                applicationSupportDirectory: applicationSupportDirectory,
+                fileManager: fileManager
+            )
+            guard let data = fileManager.contents(atPath: fileURL.path),
+                  let installed = try? decoder.decode(NativeMessagingHostManifest.self, from: data),
+                  installed.name == hostName,
+                  installed.path != currentPath
+            else {
+                continue
+            }
+            let migrated = NativeMessagingHostManifest(
+                name: installed.name,
+                description: installed.description,
+                path: currentPath,
+                type: installed.type,
+                allowedOrigins: installed.allowedOrigins
+            )
+            try encodeManifestFile(migrated).write(to: fileURL, options: [.atomic])
+            rewritten.append(fileURL)
+        }
+        return rewritten
+    }
+
+    private static func encodeManifestFile(_ manifest: NativeMessagingHostManifest) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        var data = try encoder.encode(manifest)
+        data.append(0x0a)
+        return data
     }
 
     public static func installedBrowsers(

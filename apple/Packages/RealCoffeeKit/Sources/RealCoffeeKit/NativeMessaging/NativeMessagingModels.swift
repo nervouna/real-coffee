@@ -492,7 +492,7 @@ public struct NativeCreateItemParams: Codable, Sendable, Equatable {
 public struct NativeUpdateItemParams: Codable, Sendable, Equatable {
     public let id: String
     public let name: String?
-    public let folderId: String?
+    public let folderId: NativeFieldUpdate<String>
     public let notes: String?
     public let favorite: Bool?
     public let reprompt: UInt8?

@@ -165,6 +165,166 @@ struct NativeMessagingManifestInstallerTests {
         #expect(!FileManager.default.fileExists(atPath: tempAppSupport.path))
     }
 
+    private static let currentHostPath =
+        "/Applications/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
+    private static let legacyHostPath = "/Applications/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost"
+
+    private func writeFile(_ contents: String, to url: URL) throws -> Data {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let data = Data(contents.utf8)
+        try data.write(to: url)
+        return data
+    }
+
+    @Test
+    func migrationRewritesAStaleChromeHostPathAndKeepsEveryOtherManifestField() throws {
+        let fileManager = FileManager.default
+        let tempAppSupport = fileManager.temporaryDirectory
+            .appendingPathComponent("realcoffee-migrate-stale-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: tempAppSupport) }
+
+        let chromeURL = try NativeMessagingManifestInstaller.manifestURL(
+            for: .chrome,
+            applicationSupportDirectory: tempAppSupport
+        )
+        _ = try writeFile(
+            """
+            {"name":"io.damao.realcoffee","description":"Hand edited","path":"\(Self.legacyHostPath)",\
+            "type":"stdio","allowed_origins":["chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/",\
+            "chrome-extension://ppppooooiiiiuuuuyyyyttttrrrreeee/"]}
+            """,
+            to: chromeURL
+        )
+
+        let rewritten = try NativeMessagingManifestInstaller.migrateInstalledManifests(
+            hostExecutablePath: Self.currentHostPath,
+            applicationSupportDirectory: tempAppSupport
+        )
+
+        #expect(rewritten == [chromeURL])
+        let migrated = try JSONDecoder().decode(
+            NativeMessagingHostManifest.self,
+            from: Data(contentsOf: chromeURL)
+        )
+        #expect(
+            migrated == NativeMessagingHostManifest(
+                name: "io.damao.realcoffee",
+                description: "Hand edited",
+                path: Self.currentHostPath,
+                type: "stdio",
+                allowedOrigins: [
+                    "chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/",
+                    "chrome-extension://ppppooooiiiiuuuuyyyyttttrrrreeee/",
+                ]
+            )
+        )
+        #expect(
+            try NativeMessagingManifestInstaller.migrateInstalledManifests(
+                hostExecutablePath: Self.currentHostPath,
+                applicationSupportDirectory: tempAppSupport
+            ).isEmpty
+        )
+    }
+
+    @Test
+    func migrationLeavesCurrentForeignAndUnsupportedManifestsByteIdentical() throws {
+        let fileManager = FileManager.default
+        let tempAppSupport = fileManager.temporaryDirectory
+            .appendingPathComponent("realcoffee-migrate-untouched-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: tempAppSupport) }
+
+        #expect(
+            try NativeMessagingManifestInstaller.migrateInstalledManifests(
+                hostExecutablePath: Self.currentHostPath,
+                applicationSupportDirectory: tempAppSupport
+            ).isEmpty
+        )
+        #expect(!fileManager.fileExists(atPath: tempAppSupport.path))
+
+        let chromeURL = try NativeMessagingManifestInstaller.manifestURL(
+            for: .chrome,
+            applicationSupportDirectory: tempAppSupport
+        )
+        let currentBytes = try writeFile(
+            """
+            {
+              "type" : "stdio",
+              "path" : "\(Self.currentHostPath)",
+              "name" : "io.damao.realcoffee",
+              "allowed_origins" : [ "chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/" ],
+              "description" : "Real Coffee Vaultwarden Native Messaging Host"
+            }
+            """,
+            to: chromeURL
+        )
+        let foreignURL = chromeURL.deletingLastPathComponent().appendingPathComponent("com.example.other.json")
+        let foreignBytes = try writeFile(
+            """
+            {"name":"com.example.other","description":"Other","path":"\(Self.legacyHostPath)",\
+            "type":"stdio","allowed_origins":["chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/"]}
+            """,
+            to: foreignURL
+        )
+        var unsupportedBytes: [URL: Data] = [:]
+        for browser in NativeMessagingBrowser.unsupported {
+            let url = try NativeMessagingManifestInstaller.manifestURL(
+                for: browser,
+                applicationSupportDirectory: tempAppSupport
+            )
+            unsupportedBytes[url] = try writeFile(
+                """
+                {"name":"io.damao.realcoffee","description":"Stale","path":"\(Self.legacyHostPath)",\
+                "type":"stdio","allowed_origins":["chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/"]}
+                """,
+                to: url
+            )
+        }
+
+        let rewritten = try NativeMessagingManifestInstaller.migrateInstalledManifests(
+            hostExecutablePath: Self.currentHostPath,
+            applicationSupportDirectory: tempAppSupport
+        )
+
+        #expect(rewritten.isEmpty)
+        #expect(try Data(contentsOf: chromeURL) == currentBytes)
+        #expect(try Data(contentsOf: foreignURL) == foreignBytes)
+        for (url, bytes) in unsupportedBytes {
+            #expect(try Data(contentsOf: url) == bytes)
+        }
+    }
+
+    @Test
+    func migrationLeavesAFileAtOurFilenameAloneWhenItIsNotRealCoffeesManifest() throws {
+        let fileManager = FileManager.default
+        let tempAppSupport = fileManager.temporaryDirectory
+            .appendingPathComponent("realcoffee-migrate-notours-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: tempAppSupport) }
+
+        let chromeURL = try NativeMessagingManifestInstaller.manifestURL(
+            for: .chrome,
+            applicationSupportDirectory: tempAppSupport
+        )
+        let candidates = [
+            """
+            {"name":"com.example.other","description":"Other","path":"\(Self.legacyHostPath)",\
+            "type":"stdio","allowed_origins":["chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/"]}
+            """,
+            "not json",
+        ]
+        for contents in candidates {
+            let bytes = try writeFile(contents, to: chromeURL)
+            let rewritten = try NativeMessagingManifestInstaller.migrateInstalledManifests(
+                hostExecutablePath: Self.currentHostPath,
+                applicationSupportDirectory: tempAppSupport
+            )
+            #expect(rewritten.isEmpty)
+            #expect(try Data(contentsOf: chromeURL) == bytes)
+        }
+    }
+
     @Test
     func resolveBundledHostPathPrefersHelperAppOverLegacyPath() throws {
         let fileManager = FileManager.default

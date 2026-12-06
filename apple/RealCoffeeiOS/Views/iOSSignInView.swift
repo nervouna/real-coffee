@@ -219,6 +219,8 @@ struct iOSTwoFactorChallengeSheet: View {
     @Bindable var authViewModel: AuthViewModel
     let userDefaults: UserDefaults
 
+    static let codeKeyboardType: UIKeyboardType = .numbersAndPunctuation
+
     static func shouldSubmitTwoFactorOnSubmit(isLoading: Bool) -> Bool {
         !isLoading
     }
@@ -260,7 +262,7 @@ struct iOSTwoFactorChallengeSheet: View {
                     }
 
                     TextField("Verification Code", text: $authViewModel.twoFactorCode)
-                        .keyboardType(.numberPad)
+                        .keyboardType(Self.codeKeyboardType)
                         .textContentType(.oneTimeCode)
                         .font(.system(.title3, design: .monospaced))
                         .submitLabel(.go)
