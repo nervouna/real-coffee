@@ -178,6 +178,7 @@ struct SessionRaceTests {
         try await store.lock()
 
         let touchID = OneShotGate()
+        let probeArmed = ContinuousClock.now
         let watchdog = Watchdog(after: 10) { touchID.open() }
         fixture.keychainBackend.authenticationGate = { touchID.pass() }
         let blocked = ProcessInfo.processInfo.activeProcessorCount
@@ -185,8 +186,12 @@ struct SessionRaceTests {
             Task { @MainActor in try? await store.unlockWithBiometrics() }
         }
         try await touchID.waitUntilEntered(count: blocked)
+        let probeReached = ContinuousClock.now
+        let probeFiredBeforeLock = watchdog.fired
 
         try await store.lock()
+        let probeLocked = ContinuousClock.now
+        probe148("keychainReads \(probeCores()) blocked=\(blocked) reachGate=\(probeMs(probeReached - probeArmed)) lock=\(probeMs(probeLocked - probeReached)) firedBeforeLock=\(probeFiredBeforeLock) firedAfterLock=\(watchdog.fired)")
         #expect(!watchdog.fired)
 
         watchdog.cancel()
@@ -203,6 +208,7 @@ struct SessionRaceTests {
         let blocked = ProcessInfo.processInfo.activeProcessorCount
         let fixtures = (0..<blocked).map { _ in SharedStoreFixture() }
         defer { fixtures.forEach { $0.tearDown() } }
+        let probeSetup = ContinuousClock.now
         var stores: [VaultStore] = []
         for fixture in fixtures {
             let store = fixture.makeStore()
@@ -211,14 +217,19 @@ struct SessionRaceTests {
         }
 
         let keySave = ControlledSaveGate()
+        let probeArmed = ContinuousClock.now
         let watchdog = Watchdog(after: 10) { keySave.releaseAll() }
         for (fixture, store) in zip(fixtures, stores) {
             fixture.keychainBackend.saveGate = { keySave.enter($0) }
             store.allowDevicePasscodeFallback = false
         }
         _ = try await eventually { keySave.enteredCount >= blocked ? true : nil }
+        let probeReached = ContinuousClock.now
+        let probeFiredBeforeLock = watchdog.fired
 
         try await stores[0].lock()
+        let probeLocked = ContinuousClock.now
+        probe148("keySaves \(probeCores()) blocked=\(blocked) signIns=\(probeMs(probeArmed - probeSetup)) reachGate=\(probeMs(probeReached - probeArmed)) lock=\(probeMs(probeLocked - probeReached)) firedBeforeLock=\(probeFiredBeforeLock) firedAfterLock=\(watchdog.fired)")
         #expect(!watchdog.fired)
 
         watchdog.cancel()
