@@ -262,6 +262,18 @@ struct iOSApiKeyAndEditorTests {
             expectedKey: "sk-env-1616"
         ),
         ApiKeyNoteFixture(
+            label: "hidden secret without a primary name",
+            item: apiKeyNote(
+                id: "hidden-unnamed-primary",
+                fields: [
+                    field("provider", .text, "Initech"),
+                    field("client_secret", .hidden, "cs-1818"),
+                ],
+                notes: "Rotated yearly"
+            ),
+            expectedKey: "cs-1818"
+        ),
+        ApiKeyNoteFixture(
             label: "1Password API credential",
             item: apiKeyNote(id: "one-password", fields: [
                 field("type", .text, "API Credential"),
@@ -410,7 +422,7 @@ struct iOSApiKeyAndEditorTests {
 
     @Test
     @MainActor
-    func editingNotesAroundAnUnchangedKeyLineAddsNoField() async throws {
+    func editingNotesThatStillYieldEveryDisplayedValueAddsNoField() async throws {
         let harness = try await Self.signedInHarness()
         defer { harness.cleanup() }
 
@@ -422,6 +434,7 @@ struct iOSApiKeyAndEditorTests {
                 "lines reordered and requoted",
                 "base_url=https://api.example.test/v1\n# rotate yearly\nexport OPENAI_API_KEY='sk-env-1616'"
             ),
+            ("hidden-unnamed-primary", "with a lower-ranked secret line", "Rotated yearly\naccess_key: ak-1919"),
         ]
 
         for testCase in cases {
@@ -440,6 +453,31 @@ struct iOSApiKeyAndEditorTests {
             let reparsed = StructuredApiKeyDetails.parse(from: saved, extracted: harness.store.extractApiKeyNote(saved))
             #expect(Self.slotValues(of: reparsed) == displayed, "\(label)")
         }
+    }
+
+    @Test
+    @MainActor
+    func notesThatOutrankAFieldBackedPrimaryKeepTheDisplayedKey() async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+
+        let item = try Self.fixture("hidden-unnamed-primary")
+        let editor = StructuredApiKeyEditorViewModel(
+            editing: item,
+            extracted: harness.store.extractApiKeyNote(item)
+        )
+        let displayed = Self.displayedValues(of: editor)
+        editor.notes = "Rotated yearly\ntoken: tok-pasted"
+        let saved = try #require(await editor.save(store: harness.store))
+
+        #expect(saved.notes == "Rotated yearly\ntoken: tok-pasted")
+        #expect(saved.fields == [
+            Self.field("provider", .text, "Initech"),
+            Self.field("client_secret", .hidden, "cs-1818"),
+            Self.field("api_key", .hidden, "cs-1818"),
+        ])
+        let reparsed = StructuredApiKeyDetails.parse(from: saved, extracted: harness.store.extractApiKeyNote(saved))
+        #expect(Self.slotValues(of: reparsed) == displayed)
     }
 
     @Test

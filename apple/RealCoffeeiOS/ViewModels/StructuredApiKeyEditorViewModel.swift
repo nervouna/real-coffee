@@ -181,7 +181,8 @@ final class StructuredApiKeyEditorViewModel {
     private struct SlotMaterialization {
         let slot: StructuredApiKeyDetails.Slot
         let displayed: String
-        let candidateFields: [FfiVaultField]
+        let rankedCandidates: [FfiVaultField]
+        let fallback: FfiVaultField?
     }
 
     private static let fallbackPrimaryFieldName = "api_key"
@@ -505,17 +506,20 @@ final class StructuredApiKeyEditorViewModel {
         }
 
         var materialized: [FfiVaultField] = []
-        for plan in unbackedSlotMaterializations(baseline: baseline) {
+        for plan in slotMaterializations(baseline: baseline) {
             let kept = nextFields + materialized
             func yieldsDisplayedValue(adding added: [FfiVaultField]) -> Bool {
-                let candidate = updatedItem(from: existing, trimmedName: trimmedName, fields: kept + added + addedExtras)
+                let candidate = updatedItem(
+                    from: existing,
+                    trimmedName: trimmedName,
+                    fields: kept + added + addedExtras
+                )
                 return Self.parsedValue(of: candidate, for: plan.slot) == plan.displayed
             }
             guard !yieldsDisplayedValue(adding: []) else {
                 continue
             }
-            let preferred = plan.candidateFields.dropLast().first { yieldsDisplayedValue(adding: [$0]) }
-            if let field = preferred ?? plan.candidateFields.last {
+            if let field = plan.rankedCandidates.first(where: { yieldsDisplayedValue(adding: [$0]) }) ?? plan.fallback {
                 materialized.append(field)
             }
         }
@@ -523,26 +527,33 @@ final class StructuredApiKeyEditorViewModel {
         return updatedItem(from: existing, trimmedName: trimmedName, fields: nextFields + materialized + addedExtras)
     }
 
-    private func unbackedSlotMaterializations(baseline: EditBaseline) -> [SlotMaterialization] {
+    private func slotMaterializations(baseline: EditBaseline) -> [SlotMaterialization] {
+        let key = apiKey
+        func primaryField(named name: String) -> FfiVaultField {
+            FfiVaultField(name: name, fieldType: .hidden, value: key, linkedId: nil)
+        }
+        let isPrimaryFieldBacked = baseline.slotFieldIndices[.apiKey] != nil
+        let rankedPrimaryName = isPrimaryFieldBacked ? Self.fallbackPrimaryFieldName : baseline.addedPrimaryFieldName
         let primary = SlotMaterialization(
             slot: .apiKey,
-            displayed: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            candidateFields: [baseline.addedPrimaryFieldName, Self.fallbackPrimaryFieldName].map {
-                FfiVaultField(name: $0, fieldType: .hidden, value: apiKey, linkedId: nil)
-            }
+            displayed: key.trimmingCharacters(in: .whitespacesAndNewlines),
+            rankedCandidates: [primaryField(named: rankedPrimaryName)],
+            fallback: isPrimaryFieldBacked ? nil : primaryField(named: Self.fallbackPrimaryFieldName)
         )
         let edited = editedDetails
-        let metadata = Self.addedMetadataFieldNames.map { entry in
+        let metadata = Self.addedMetadataFieldNames.compactMap { entry -> SlotMaterialization? in
+            guard baseline.slotFieldIndices[entry.slot] == nil else {
+                return nil
+            }
             let trimmed = edited.value(for: entry.slot).trimmingCharacters(in: .whitespacesAndNewlines)
             return SlotMaterialization(
                 slot: entry.slot,
                 displayed: trimmed,
-                candidateFields: [FfiVaultField(name: entry.name, fieldType: .text, value: trimmed, linkedId: nil)]
+                rankedCandidates: [],
+                fallback: FfiVaultField(name: entry.name, fieldType: .text, value: trimmed, linkedId: nil)
             )
         }
-        return ([primary] + metadata).filter {
-            baseline.slotFieldIndices[$0.slot] == nil && !$0.displayed.isEmpty
-        }
+        return ([primary] + metadata).filter { !$0.displayed.isEmpty }
     }
 
     private static func parsedValue(of item: FfiVaultItem, for slot: StructuredApiKeyDetails.Slot) -> String {
