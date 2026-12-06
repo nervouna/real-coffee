@@ -49,6 +49,37 @@ private enum DispatchError: Error {
     case notFound(String)
     case notSignedIn
     case locked
+    case repromptRequired
+}
+
+private struct MasterPasswordProof {
+    private init() {}
+
+    @MainActor
+    static func verify(_ masterPassword: String, with store: VaultStore) async throws -> MasterPasswordProof {
+        try await store.verifyMasterPassword(masterPassword)
+        return MasterPasswordProof()
+    }
+}
+
+private enum ItemPayload: Encodable {
+    case detail(NativeVaultItemDetail)
+    case redacted(NativeRepromptItemSummary)
+
+    func encode(to encoder: Encoder) throws {
+        switch self {
+        case .detail(let detail):
+            try detail.encode(to: encoder)
+        case .redacted(let summary):
+            try summary.encode(to: encoder)
+        }
+    }
+}
+
+private enum UserVerificationPolicy {
+    case required
+    case preferred
+    case discouraged
 }
 
 @MainActor
@@ -124,6 +155,16 @@ public final class NativeMessagingDispatcher {
                 try await store.lock()
                 return try NativeMessagingResponse.success(id: request.id, result: currentStatusResult())
 
+            case "verifyMasterPassword":
+                try requireUnlocked()
+                let params = try decodeRequiredParams(NativeVerifyMasterPasswordParams.self, from: request.params)
+                extraSecrets.append(params.masterPassword)
+                _ = try await verifyMasterPassword(params.masterPassword)
+                return try NativeMessagingResponse.success(
+                    id: request.id,
+                    result: NativeVerifyMasterPasswordResult(verified: true)
+                )
+
             case "sync":
                 guard store.status != .signedOut else {
                     throw DispatchError.notSignedIn
@@ -179,16 +220,33 @@ public final class NativeMessagingDispatcher {
                     throw DispatchError.invalidRequest("Item id is required.")
                 }
                 let item = try findItem(id: itemId, includeDeleted: params.includeDeleted ?? false)
+                if params.recordUsage == true && !Self.requiresReprompt(item) {
+                    store.recordUsage(for: item.id)
+                }
+                return try NativeMessagingResponse.success(id: request.id, result: itemPayload(item, proof: nil))
+
+            case "getItemWithMasterPassword":
+                try requireUnlocked()
+                let params = try decodeRequiredParams(NativeGetItemWithMasterPasswordParams.self, from: request.params)
+                extraSecrets.append(params.masterPassword)
+                let itemId = params.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !itemId.isEmpty else {
+                    throw DispatchError.invalidRequest("Item id is required.")
+                }
+                let proof = try await verifyMasterPassword(params.masterPassword)
+                let item = try findItem(id: itemId, includeDeleted: params.includeDeleted ?? false)
                 if params.recordUsage == true {
                     store.recordUsage(for: item.id)
                 }
-                let detail = makeItemDetail(item)
-                return try NativeMessagingResponse.success(id: request.id, result: detail)
+                return try NativeMessagingResponse.success(id: request.id, result: itemPayload(item, proof: proof))
 
             case "generateTotp":
                 let params = try decodeRequiredParams(NativeGenerateTotpParams.self, from: request.params)
                 if let rawSecret = params.secret {
                     extraSecrets.append(rawSecret)
+                }
+                if let masterPassword = params.masterPassword {
+                    extraSecrets.append(masterPassword)
                 }
                 let totpCode: FfiTotpCode
                 if let targetId = params.itemId ?? params.id {
@@ -197,7 +255,9 @@ public final class NativeMessagingDispatcher {
                         throw DispatchError.invalidRequest("Item id must not be empty.")
                     }
                     try requireUnlocked()
+                    let proof = try await verifyMasterPasswordIfSupplied(params.masterPassword)
                     let item = try findItem(id: trimmedId, includeDeleted: false)
+                    try requireClearance(for: item, proof: proof)
                     guard let generated = try store.totpCode(for: item, timestampSecs: params.timestampSecs) else {
                         throw DispatchError.notFound("Item does not have TOTP configured.")
                     }
@@ -231,7 +291,7 @@ public final class NativeMessagingDispatcher {
                 let newItem = try buildNewItem(params: params, trimmedName: trimmedName, cipherType: cipherType)
                 let created = try await store.createItem(newItem)
                 try requireLiveRequest()
-                return try NativeMessagingResponse.success(id: request.id, result: makeItemDetail(created))
+                return try NativeMessagingResponse.success(id: request.id, result: itemPayload(created, proof: nil))
 
             case "updateItem":
                 try requireUnlocked()
@@ -241,11 +301,13 @@ public final class NativeMessagingDispatcher {
                 guard !itemId.isEmpty else {
                     throw DispatchError.invalidRequest("Item id is required.")
                 }
+                let proof = try await verifyMasterPasswordIfSupplied(params.masterPassword)
                 let existing = try findItem(id: itemId, includeDeleted: false)
+                try requireClearance(for: existing, proof: proof)
                 let updatedInput = try buildUpdatedItem(existing: existing, params: params)
                 let updated = try await store.updateItem(updatedInput)
-                try requireLiveRequest()
-                return try NativeMessagingResponse.success(id: request.id, result: makeItemDetail(updated))
+                try requireUnlocked()
+                return try NativeMessagingResponse.success(id: request.id, result: itemPayload(updated, proof: proof))
 
             case "generatePassword":
                 let params = try decodeOptionalParams(NativeGeneratePasswordParams.self, from: request.params)
@@ -337,6 +399,63 @@ public final class NativeMessagingDispatcher {
         }
     }
 
+    private func verifyMasterPassword(_ masterPassword: String) async throws -> MasterPasswordProof {
+        guard !masterPassword.isEmpty else {
+            throw DispatchError.invalidRequest("Master password is required.")
+        }
+        let proof = try await MasterPasswordProof.verify(masterPassword, with: store)
+        try requireUnlocked()
+        return proof
+    }
+
+    private func verifyMasterPasswordIfSupplied(_ masterPassword: String?) async throws -> MasterPasswordProof? {
+        guard let masterPassword else {
+            return nil
+        }
+        return try await verifyMasterPassword(masterPassword)
+    }
+
+    private nonisolated static func requiresReprompt(_ item: FfiVaultItem) -> Bool {
+        (item.reprompt ?? 0) != 0
+    }
+
+    private func requireClearance(for item: FfiVaultItem, proof: MasterPasswordProof?) throws {
+        if Self.requiresReprompt(item) && proof == nil {
+            throw DispatchError.repromptRequired
+        }
+    }
+
+    private func itemPayload(_ item: FfiVaultItem, proof: MasterPasswordProof?) -> ItemPayload {
+        guard proof != nil || !Self.requiresReprompt(item) else {
+            return .redacted(makeRepromptSummary(item))
+        }
+        return .detail(makeItemDetail(item))
+    }
+
+    private func refuseRepromptPasskeyItem(_ itemId: String) throws {
+        try requireClearance(for: findItem(id: itemId, includeDeleted: false), proof: nil)
+    }
+
+    private func resolvePasskeyItem(itemId: String?, credentialId: Data?, rpId: String) async throws -> String {
+        if let itemId {
+            try refuseRepromptPasskeyItem(itemId)
+            return itemId
+        }
+        guard let credentialId else {
+            throw DispatchError.invalidRequest("Item id or credential id is required.")
+        }
+        let entries = try await store.listPasskeys(rpId: rpId, allowCredentialIds: [credentialId])
+        try requireUnlocked()
+        let itemIds = Set(entries.map(\.itemId))
+        guard itemIds.count == 1, let resolved = itemIds.first else {
+            throw itemIds.isEmpty
+                ? DispatchError.notFound("Matching passkey not found.")
+                : DispatchError.invalidRequest("Item id is required when several items hold the credential.")
+        }
+        try refuseRepromptPasskeyItem(resolved)
+        return resolved
+    }
+
     private func findItem(id: String, includeDeleted: Bool) throws -> FfiVaultItem {
         if let active = store.items.first(where: { $0.id == id }) {
             return active
@@ -356,7 +475,9 @@ public final class NativeMessagingDispatcher {
             try decodeCredentialId($0, field: "allowCredentialIds")
         }
         let entries = try await store.listPasskeys(rpId: rpId, allowCredentialIds: allowIds)
-        let summaries = entries.map { entry in
+        try requireUnlocked()
+        let disclosable = Set(store.items.filter { !Self.requiresReprompt($0) }.map(\.id))
+        let summaries = entries.filter { disclosable.contains($0.itemId) }.map { entry in
             NativePasskeySummary(
                 itemId: entry.itemId,
                 itemName: entry.itemName,
@@ -393,7 +514,14 @@ public final class NativeMessagingDispatcher {
         }
         let targetItemId = params.targetItemId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedTargetId = (targetItemId?.isEmpty == false) ? targetItemId : nil
-        let userVerified = try await verifyUser(ifRequired: params.requireUserVerification)
+        let policy = try userVerificationPolicy(
+            required: params.requireUserVerification,
+            preference: params.userVerification
+        )
+        if let normalizedTargetId {
+            try refuseRepromptPasskeyItem(normalizedTargetId)
+        }
+        let userVerified = try await verifyUser(policy)
         let ffiRequest = FfiCreatePasskeyRequest(
             rpId: rpId,
             rpName: params.rpName,
@@ -410,7 +538,11 @@ public final class NativeMessagingDispatcher {
             excludeCredentialIds: excludeIds
         )
         try requireUnlocked()
+        if let normalizedTargetId {
+            try refuseRepromptPasskeyItem(normalizedTargetId)
+        }
         let outcome = try await store.createPasskey(ffiRequest)
+        try requireClearance(for: outcome.item, proof: nil)
         let algorithmCode: Int64 = switch outcome.response.algorithm {
         case .es256: -7
         case .edDsa: -8
@@ -456,17 +588,24 @@ public final class NativeMessagingDispatcher {
         } else {
             nil
         }
-        let userVerified = try await verifyUser(ifRequired: params.requireUserVerification)
+        let policy = try userVerificationPolicy(
+            required: params.requireUserVerification,
+            preference: params.userVerification
+        )
+        let resolvedItemId = try await resolvePasskeyItem(itemId: itemId, credentialId: credentialId, rpId: rpId)
+        let userVerified = try await verifyUser(policy)
         let ffiRequest = FfiAssertPasskeyRequest(
-            itemId: itemId,
+            itemId: resolvedItemId,
             credentialId: credentialId,
             rpId: rpId,
             clientData: clientData,
             userVerified: userVerified
         )
         try requireUnlocked()
+        try refuseRepromptPasskeyItem(resolvedItemId)
         let outcome = try await store.assertPasskey(ffiRequest)
         try requireLiveRequest()
+        try requireClearance(for: outcome.item, proof: nil)
         store.recordUsage(for: outcome.item.id)
         return NativePasskeyAssertResult(
             itemId: outcome.item.id,
@@ -481,15 +620,49 @@ public final class NativeMessagingDispatcher {
         )
     }
 
-    private func verifyUser(ifRequired required: Bool?) async throws -> Bool {
-        guard required == true else {
-            return false
+    private func userVerificationPolicy(required: Bool?, preference: String?) throws -> UserVerificationPolicy {
+        if required == true {
+            return .required
         }
+        guard let preference else {
+            return .discouraged
+        }
+        switch preference {
+        case "required": return .required
+        case "preferred": return .preferred
+        case "discouraged": return .discouraged
+        default:
+            throw DispatchError.invalidRequest("Unsupported userVerification value.")
+        }
+    }
+
+    private func verifyUser(_ policy: UserVerificationPolicy) async throws -> Bool {
+        switch policy {
+        case .discouraged:
+            return false
+        case .required:
+            try await authenticateUser()
+            return true
+        case .preferred:
+            guard store.biometricAuthenticator.isBiometricAvailable(
+                allowDevicePasscodeFallback: store.allowDevicePasscodeFallback
+            ) else {
+                return false
+            }
+            do {
+                try await authenticateUser()
+            } catch BiometricAuthError.unavailable {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func authenticateUser() async throws {
         try await store.biometricAuthenticator.authenticate(
             reason: Self.userVerificationReason,
             allowDevicePasscodeFallback: store.allowDevicePasscodeFallback
         )
-        return true
     }
 
     private func parseClientDataInput(
@@ -578,11 +751,20 @@ public final class NativeMessagingDispatcher {
         }
     }
 
+    private func summaryUris(_ item: FfiVaultItem) -> [NativeVaultLoginUriDTO] {
+        item.login?.uris.map { NativeVaultLoginUriDTO(uri: $0.uri, matchType: $0.matchType) } ?? []
+    }
+
+    private func summaryHasTotp(_ item: FfiVaultItem) -> Bool {
+        !(item.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private func summaryUsername(_ item: FfiVaultItem) -> String? {
+        item.login?.username ?? item.identity?.username ?? item.identity?.email
+    }
+
     private func makeItemSummary(_ hit: FfiSearchHit) -> NativeVaultItemSummary {
         let item = hit.item
-        let uris = item.login?.uris.map { NativeVaultLoginUriDTO(uri: $0.uri, matchType: $0.matchType) } ?? []
-        let hasTotp = !(item.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let username = item.login?.username ?? item.identity?.username ?? item.identity?.email
         return NativeVaultItemSummary(
             id: item.id,
             name: item.name,
@@ -590,12 +772,27 @@ public final class NativeMessagingDispatcher {
             folderId: item.folderId,
             favorite: item.favorite,
             reprompt: item.reprompt,
-            username: username,
-            uris: uris,
-            hasTotp: hasTotp,
+            username: summaryUsername(item),
+            uris: summaryUris(item),
+            hasTotp: summaryHasTotp(item),
             score: hit.score,
             domainMatched: hit.domainMatched,
             matchedFields: hit.matchedFields.map(matchedFieldString)
+        )
+    }
+
+    private func makeRepromptSummary(_ item: FfiVaultItem) -> NativeRepromptItemSummary {
+        NativeRepromptItemSummary(
+            id: item.id,
+            name: item.name,
+            cipherType: cipherTypeString(item.cipherType),
+            folderId: item.folderId,
+            favorite: item.favorite,
+            reprompt: item.reprompt,
+            username: summaryUsername(item),
+            uris: summaryUris(item),
+            hasTotp: summaryHasTotp(item),
+            requiresReprompt: true
         )
     }
 
@@ -765,7 +962,7 @@ public final class NativeMessagingDispatcher {
         return FfiVaultItem(
             id: existing.id,
             organizationId: existing.organizationId,
-            folderId: params.folderId ?? existing.folderId,
+            folderId: params.folderId.applied(to: existing.folderId),
             cipherType: existing.cipherType,
             name: resolvedName,
             notes: params.notes ?? existing.notes,
@@ -942,6 +1139,7 @@ public final class NativeMessagingDispatcher {
 
     private func collectSecrets(from params: NativeUpdateItemParams) -> [String] {
         var secrets: [String] = []
+        if let masterPassword = params.masterPassword { secrets.append(masterPassword) }
         if let pwd = params.login?.password { secrets.append(pwd) }
         if let totp = params.login?.totp { secrets.append(totp) }
         if let notes = params.notes { secrets.append(notes) }
@@ -969,6 +1167,8 @@ public final class NativeMessagingDispatcher {
                 pair = (.notSignedIn, "Account is signed out.")
             case .locked:
                 pair = (.locked, "Vault is locked.")
+            case .repromptRequired:
+                pair = (.repromptRequired, "This item requires the master password.")
             }
         } else if let storeError = error as? VaultStoreError {
             switch storeError {

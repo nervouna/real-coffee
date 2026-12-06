@@ -33,9 +33,13 @@ struct NativeMessagingCodecTests {
             try writer.close()
         }
 
-        let readFirst = try NativeMessagingCodec.readFrame(from: reader)
-        let readSecond = try NativeMessagingCodec.readFrame(from: reader)
-        let readEof = try NativeMessagingCodec.readFrame(from: reader)
+        let (readFirst, readSecond, readEof) = try await BlockingWork.run {
+            (
+                try NativeMessagingCodec.readFrame(from: reader),
+                try NativeMessagingCodec.readFrame(from: reader),
+                try NativeMessagingCodec.readFrame(from: reader)
+            )
+        }
         try await writeTask.value
 
         #expect(readFirst == first)
@@ -63,8 +67,9 @@ struct NativeMessagingCodecTests {
             try writer.close()
         }
 
-        let received = try NativeMessagingCodec.readFrame(from: reader)
-        let eof = try NativeMessagingCodec.readFrame(from: reader)
+        let (received, eof) = try await BlockingWork.run {
+            (try NativeMessagingCodec.readFrame(from: reader), try NativeMessagingCodec.readFrame(from: reader))
+        }
         try await writeTask.value
 
         #expect(received == payload)

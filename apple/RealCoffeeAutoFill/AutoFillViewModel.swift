@@ -254,6 +254,9 @@ final class AutoFillViewModel {
         excludedCredentialIds: [Data]? = nil,
         responder: any CredentialProviderExtensionResponding
     ) async {
+        guard !Task.isCancelled else {
+            return
+        }
         invalidatePendingAuthorizations()
         self.serviceIdentifiers = serviceIdentifiers
         if let configurationFailure {
@@ -304,12 +307,15 @@ final class AutoFillViewModel {
             do {
                 try await store.bootstrap()
             } catch {
+                guard isLive(generation) else {
+                    return
+                }
                 errorMessage = Self.describeError(error)
             }
-            isLoading = false
-            guard generation == requestGeneration else {
+            guard isLive(generation) else {
                 return
             }
+            isLoading = false
         }
 
         if store.status == .locked && store.canUnlockWithBiometrics && !hasAttemptedAutoBiometrics {
@@ -426,10 +432,16 @@ final class AutoFillViewModel {
 
         do {
             try await store.unlockWithBiometrics(reason: "Unlock Real Coffee to autofill")
+            guard isLive(generation) else {
+                return
+            }
             masterPassword = ""
             hasAttemptedAutoBiometrics = false
             unlocked = true
         } catch let authError as BiometricAuthError {
+            guard isLive(generation) else {
+                return
+            }
             switch authError {
             case .cancelled, .userFallback:
                 errorMessage = nil
@@ -437,11 +449,14 @@ final class AutoFillViewModel {
                 errorMessage = message
             }
         } catch {
+            guard isLive(generation) else {
+                return
+            }
             errorMessage = Self.describeError(error)
         }
         isLoading = false
 
-        guard unlocked, generation == requestGeneration, store.status == .unlocked else {
+        guard unlocked, store.status == .unlocked else {
             return
         }
         verifiedWithBiometrics = true
@@ -463,15 +478,21 @@ final class AutoFillViewModel {
 
         do {
             try await store.unlockWithPassword(masterPassword)
+            guard isLive(generation) else {
+                return
+            }
             masterPassword = ""
             hasAttemptedAutoBiometrics = false
             unlocked = true
         } catch {
+            guard isLive(generation) else {
+                return
+            }
             errorMessage = Self.describeError(error)
         }
         isLoading = false
 
-        guard unlocked, generation == requestGeneration, store.status == .unlocked else {
+        guard unlocked, store.status == .unlocked else {
             return
         }
         verifiedWithMasterPassword = true
@@ -494,18 +515,21 @@ final class AutoFillViewModel {
         do {
             try await store.verifyMasterPassword(masterPassword)
         } catch {
+            guard isLive(generation) else {
+                return
+            }
             isLoading = false
-            if generation == requestGeneration && prompt == promptGeneration {
+            if prompt == promptGeneration {
                 errorMessage = Self.describeError(error)
             }
             return
         }
+        guard isLive(generation) else {
+            return
+        }
         isLoading = false
 
-        guard generation == requestGeneration,
-              prompt == promptGeneration,
-              store.status == .unlocked
-        else {
+        guard prompt == promptGeneration, store.status == .unlocked else {
             return
         }
         verifiedWithMasterPassword = true
@@ -612,8 +636,13 @@ final class AutoFillViewModel {
         )
     }
 
+    private func isLive(_ generation: UInt64) -> Bool {
+        !Task.isCancelled && generation == requestGeneration
+    }
+
     private func invalidatePendingAuthorizations() {
         requestGeneration &+= 1
+        isLoading = false
         verifiedWithMasterPassword = false
         verifiedWithBiometrics = false
         masterPassword = ""
@@ -677,7 +706,7 @@ final class AutoFillViewModel {
             reason = "Verify it is you before Real Coffee signs with a passkey"
         }
         let passedBiometrics = await verifyUserWithBiometrics(reason: reason)
-        guard generation == requestGeneration, store.status == .unlocked else {
+        guard isLive(generation), store.status == .unlocked else {
             return nil
         }
         if passedBiometrics {
@@ -776,9 +805,9 @@ final class AutoFillViewModel {
             return
         }
 
+        let generation = requestGeneration
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
 
         let trimmedItemName = passkeyItemName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedItemName = trimmedItemName.isEmpty ? identity.relyingPartyIdentifier : trimmedItemName
@@ -786,12 +815,17 @@ final class AutoFillViewModel {
             .flatMap { id in activeLoginItems.first(where: { $0.id == id })?.name }
             ?? resolvedItemName
 
-        guard let userVerified = await authorizeSecretUse(
+        let verification = await authorizeSecretUse(
             .passkeyRegistration(targetItemId: targetItemId),
             itemName: promptItemName,
             reprompt: false,
             preference: request.userVerificationPreference
-        ) else {
+        )
+        guard isLive(generation) else {
+            return
+        }
+        guard let userVerified = verification else {
+            isLoading = false
             return
         }
 
@@ -813,6 +847,10 @@ final class AutoFillViewModel {
 
         do {
             let outcome = try await store.createPasskey(ffiRequest)
+            guard isLive(generation) else {
+                return
+            }
+            isLoading = false
             store.recordUsage(for: outcome.item.id)
             pendingPasskeyRegistrationRequest = nil
             let credential = ASPasskeyRegistrationCredential(
@@ -823,6 +861,10 @@ final class AutoFillViewModel {
             )
             responder.completeRegistrationRequest(using: credential)
         } catch let ffiError as FfiError {
+            guard isLive(generation) else {
+                return
+            }
+            isLoading = false
             if case .Conflict(let message) = ffiError {
                 errorMessage = message
                 let code: Int
@@ -838,6 +880,10 @@ final class AutoFillViewModel {
             }
             errorMessage = Self.describeError(ffiError)
         } catch {
+            guard isLive(generation) else {
+                return
+            }
+            isLoading = false
             errorMessage = Self.describeError(error)
         }
     }
@@ -849,16 +895,21 @@ final class AutoFillViewModel {
         guard !isLoading else {
             return
         }
+        let generation = requestGeneration
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
 
-        guard let userVerified = await authorizeSecretUse(
+        let verification = await authorizeSecretUse(
             .passkeyAssertion(target),
             itemName: target.entry.itemName,
             reprompt: requiresReprompt(itemId: target.entry.itemId),
             preference: target.preference
-        ) else {
+        )
+        guard isLive(generation) else {
+            return
+        }
+        guard let userVerified = verification else {
+            isLoading = false
             return
         }
 
@@ -872,6 +923,10 @@ final class AutoFillViewModel {
 
         do {
             let outcome = try await store.assertPasskey(ffiRequest)
+            guard isLive(generation) else {
+                return
+            }
+            isLoading = false
             store.recordUsage(for: outcome.item.id)
             pendingPasskeyAssertionRequest = nil
             let credential = ASPasskeyAssertionCredential(
@@ -884,6 +939,10 @@ final class AutoFillViewModel {
             )
             responder.completeAssertionRequest(using: credential)
         } catch let ffiError as FfiError {
+            guard isLive(generation) else {
+                return
+            }
+            isLoading = false
             if case .NotFound = ffiError {
                 pendingPasskeyAssertionRequest = nil
                 responder.cancelRequest(
@@ -896,6 +955,10 @@ final class AutoFillViewModel {
             }
             errorMessage = Self.describeError(ffiError)
         } catch {
+            guard isLive(generation) else {
+                return
+            }
+            isLoading = false
             errorMessage = Self.describeError(error)
         }
     }

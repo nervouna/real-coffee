@@ -371,6 +371,51 @@ struct CredentialIdentitySyncTests {
         #endif
     }
 
+    #if os(macOS)
+    @Test
+    func containingAppSigningConfigurationGrantsTheEntitlementTheIdentityStoreGuardChecks() throws {
+        let appleDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let projectSpec = try String(
+            contentsOf: appleDirectory.appendingPathComponent("project.yml"),
+            encoding: .utf8
+        )
+
+        var entitlementsByTarget: [String: String] = [:]
+        var inTargets = false
+        var currentTarget: String?
+        for line in projectSpec.split(separator: "\n") {
+            if !line.hasPrefix(" ") {
+                inTargets = line == "targets:"
+                currentTarget = nil
+                continue
+            }
+            guard inTargets else {
+                continue
+            }
+            if line.hasPrefix("  "), !line.hasPrefix("   "), line.hasSuffix(":") {
+                currentTarget = String(line.dropFirst(2).dropLast())
+            } else if let currentTarget, let marker = line.range(of: "CODE_SIGN_ENTITLEMENTS:") {
+                entitlementsByTarget[currentTarget] = line[marker.upperBound...]
+                    .trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        for containingApp in ["RealCoffee", "RealCoffeeiOS"] {
+            let relativePath = try #require(entitlementsByTarget[containingApp])
+            let data = try Data(contentsOf: appleDirectory.appendingPathComponent(relativePath))
+            let entitlements = try #require(
+                PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            )
+            #expect(entitlements[SystemCredentialIdentityStore.autoFillEntitlement] as? Bool == true)
+        }
+    }
+    #endif
+
     @Test
     func passkeyCredentialIdentitiesEncodeDeterministicRecordIdentifiersAndDecodeCredentials() throws {
         let uuid = try #require(UUID(uuidString: "F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6"))

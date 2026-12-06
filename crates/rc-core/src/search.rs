@@ -212,7 +212,9 @@ fn best_token_match(
         }
     }
 
-    if let Some(notes) = item.notes.as_ref() {
+    if item.reprompt.unwrap_or(0) == 0
+        && let Some(notes) = item.notes.as_ref()
+    {
         consider(
             MatchedField::Notes,
             1,
@@ -512,5 +514,82 @@ mod tests {
             },
         );
         assert_eq!(with_deleted.len(), 2);
+    }
+
+    fn noted_item(id: &str, name: &str, reprompt: Option<u8>, notes: Option<&str>) -> VaultItem {
+        let mut item = make_item(id, name);
+        item.reprompt = reprompt;
+        item.notes = notes.map(SecretString::new);
+        item
+    }
+
+    fn search_by_query<'a>(items: &'a [VaultItem], query: &'a str) -> Vec<SearchHit<'a>> {
+        search_items(
+            items,
+            &SearchQuery {
+                query,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn reprompt_item_is_not_a_hit_when_only_its_notes_contain_the_query() {
+        for reprompt in [1, 2, u8::MAX] {
+            let items = [noted_item(
+                "r",
+                "Misc Note",
+                Some(reprompt),
+                Some("backup for stripe billing"),
+            )];
+            assert_eq!(search_by_query(&items, "stripe").len(), 0);
+        }
+    }
+
+    #[test]
+    fn reprompt_item_matched_by_name_has_the_same_score_and_fields_whatever_its_notes_contain() {
+        let weak_name = ["s", "t", "r", "i", "p", "e"].join(&"x".repeat(10));
+        for name in ["Stripe Dashboard", weak_name.as_str()] {
+            let without_notes = [noted_item("r", name, Some(1), None)];
+            let baseline = search_by_query(&without_notes, "stripe");
+            assert_eq!(baseline.len(), 1);
+            assert_eq!(baseline[0].matched_fields, vec![MatchedField::Name]);
+
+            for notes in ["unrelated text", "stripe recovery codes"] {
+                let items = [noted_item("r", name, Some(1), Some(notes))];
+                let hits = search_by_query(&items, "stripe");
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].score, baseline[0].score);
+                assert_eq!(hits[0].matched_fields, baseline[0].matched_fields);
+            }
+        }
+    }
+
+    #[test]
+    fn reprompt_item_is_not_a_hit_when_any_query_token_matches_only_its_notes() {
+        let reprompt = [noted_item("r", "GitHub", Some(1), Some("recovery codes"))];
+        assert_eq!(search_by_query(&reprompt, "github").len(), 1);
+        assert_eq!(search_by_query(&reprompt, "github recovery").len(), 0);
+        assert_eq!(search_by_query(&reprompt, "recovery github").len(), 0);
+        assert_eq!(search_by_query(&reprompt, "recovery codes").len(), 0);
+
+        let plain = [noted_item("p", "GitHub", Some(0), Some("recovery codes"))];
+        assert_eq!(search_by_query(&plain, "github recovery").len(), 1);
+        assert_eq!(search_by_query(&plain, "recovery github").len(), 1);
+    }
+
+    #[test]
+    fn item_without_reprompt_still_matches_by_notes() {
+        for reprompt in [None, Some(0)] {
+            let items = [noted_item(
+                "p",
+                "Misc Note",
+                reprompt,
+                Some("backup for stripe billing"),
+            )];
+            let hits = search_by_query(&items, "stripe");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].matched_fields, vec![MatchedField::Notes]);
+        }
     }
 }

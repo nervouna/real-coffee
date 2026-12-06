@@ -24,13 +24,18 @@ export type FakeHostHandler = (frame: NativeFrame, host: FakeVaultHost) => unkno
 export interface FakeHostConfig {
   initialStatus?: "signedOut" | "locked";
   items?: VaultItem[];
+  masterPassword?: string;
   handlers?: Record<string, FakeHostHandler>;
 }
+
+export const FAKE_HOST_MASTER_PASSWORD = "correct-master-password";
 
 const UNLOCKED_METHODS = new Set([
   "listItemsForUri",
   "searchItems",
   "getItem",
+  "getItemWithMasterPassword",
+  "verifyMasterPassword",
   "generateTotp",
   "createItem",
   "updateItem",
@@ -113,6 +118,41 @@ export function summarize(item: VaultItem): VaultItemSummary {
   };
 }
 
+function requiresReprompt(item: VaultItem): boolean {
+  return (item.reprompt ?? 0) !== 0;
+}
+
+function redact(item: VaultItem): Record<string, unknown> {
+  const summary: Record<string, unknown> = {
+    id: item.id,
+    name: item.name,
+    cipherType: item.cipherType,
+    favorite: item.favorite,
+    uris: item.login?.uris ?? [],
+    hasTotp: Boolean(item.login?.totp),
+    requiresReprompt: true,
+  };
+  if (item.folderId !== null) summary.folderId = item.folderId;
+  if (item.reprompt !== null) summary.reprompt = item.reprompt;
+  const username = item.login?.username ?? item.identity?.username ?? null;
+  if (username !== null) summary.username = username;
+  return summary;
+}
+
+function applyUpdate(existing: VaultItem, params: Record<string, unknown>): VaultItem {
+  const next: VaultItem = structuredClone(existing);
+  if (typeof params.name === "string") next.name = params.name;
+  if (params.notes !== undefined) next.notes = params.notes as string | null;
+  if (params.favorite !== undefined) next.favorite = params.favorite as boolean;
+  if (params.reprompt !== undefined) next.reprompt = params.reprompt as number | null;
+  const login = params.login as Record<string, unknown> | null | undefined;
+  if (login && next.login) {
+    if (login.username !== undefined) next.login.username = login.username as string | null;
+    if (login.password !== undefined) next.login.password = login.password as string | null;
+  }
+  return next;
+}
+
 export class FakeVaultHost {
   status: FakeHostStatus;
   holdResponses = false;
@@ -171,6 +211,44 @@ export class FakeVaultHost {
     }
   }
 
+  private verify(masterPassword: unknown): boolean {
+    if (masterPassword === undefined) {
+      return false;
+    }
+    if (typeof masterPassword !== "string" || masterPassword.length === 0) {
+      throw new FakeHostError("invalidRequest", "Master password is required.");
+    }
+    if (masterPassword !== (this.config.masterPassword ?? FAKE_HOST_MASTER_PASSWORD)) {
+      throw new FakeHostError("authFailed", "Invalid master password");
+    }
+    return true;
+  }
+
+  private find(id: unknown): VaultItem {
+    const item = (this.config.items ?? []).find((entry) => entry.id === id);
+    if (!item) {
+      throw new FakeHostError("notFound", "Vault item not found.");
+    }
+    return item;
+  }
+
+  private release(item: VaultItem, verified: boolean): unknown {
+    if (requiresReprompt(item) && !verified) {
+      return redact(item);
+    }
+    const detail = structuredClone(item);
+    if (item.login?.totp) {
+      detail.totpCode = { code: "654321", periodSeconds: 30, remainingSeconds: 10 };
+    }
+    return detail;
+  }
+
+  private clear(item: VaultItem, verified: boolean): void {
+    if (requiresReprompt(item) && !verified) {
+      throw new FakeHostError("repromptRequired", "This item requires the master password.");
+    }
+  }
+
   private async execute(frame: NativeFrame): Promise<unknown> {
     if (UNLOCKED_METHODS.has(frame.method)) {
       if (this.status === "signedOut") {
@@ -204,15 +282,38 @@ export class FakeVaultHost {
       case "listItemsForUri":
       case "searchItems":
         return { items: items.map(summarize) };
-      case "getItem": {
-        const item = items.find((entry) => entry.id === frame.params?.id);
-        if (!item) {
-          throw new FakeHostError("notFound", "Vault item not found.");
+      case "getItem":
+        return this.release(this.find(frame.params?.id), false);
+      case "getItemWithMasterPassword": {
+        if (frame.params?.masterPassword === undefined) {
+          throw new FakeHostError("invalidRequest", "Invalid parameters for request.");
         }
-        return structuredClone(item);
+        const verified = this.verify(frame.params.masterPassword);
+        return this.release(this.find(frame.params.id), verified);
       }
-      case "generateTotp":
+      case "verifyMasterPassword":
+        if (frame.params?.masterPassword === undefined) {
+          throw new FakeHostError("invalidRequest", "Invalid parameters for request.");
+        }
+        this.verify(frame.params.masterPassword);
+        return { verified: true };
+      case "generateTotp": {
+        const itemId = frame.params?.itemId ?? frame.params?.id;
+        if (itemId !== undefined) {
+          const verified = this.verify(frame.params?.masterPassword);
+          this.clear(this.find(itemId), verified);
+        }
         return { code: "123456", periodSeconds: 30, remainingSeconds: 10 };
+      }
+      case "updateItem": {
+        const params = frame.params ?? {};
+        const verified = this.verify(params.masterPassword);
+        const existing = this.find(params.id);
+        this.clear(existing, verified);
+        const updated = applyUpdate(existing, params);
+        items.splice(items.indexOf(existing), 1, updated);
+        return this.release(updated, verified);
+      }
       case "generatePassword":
         return { password: "native-generated-password" };
       default:

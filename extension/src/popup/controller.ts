@@ -1,12 +1,17 @@
 import { selectMatchingFrameIds } from "../shared/frames.ts";
+import type { RuntimeRequest, RuntimeResponse } from "../shared/messages.ts";
 import { redactSecrets, safeErrorMessage } from "../shared/redact.ts";
 import {
   DEFAULT_SETTINGS,
+  isRepromptSummary,
+  requiresReprompt,
   type ExtensionSettings,
   type NewApiKeyField,
   type PassphraseOptions,
   type PasswordOptions,
+  type ReleasedVaultItem,
   type TotpCode,
+  type VaultErrorPayload,
   type VaultItem,
   type VaultItemSummary,
 } from "../shared/types.ts";
@@ -25,6 +30,20 @@ import type {
 } from "./types.ts";
 
 export type PopupStateListener = (state: PopupState) => void;
+
+type RepromptRun = (masterPassword: string | null) => Promise<void>;
+
+interface PendingReprompt {
+  run: RepromptRun;
+  carriesPassword: boolean;
+}
+
+interface RepromptSubject {
+  id: string;
+  name: string;
+  reprompt: number | null;
+  requiresReprompt?: boolean;
+}
 
 const DEFAULT_PASSWORD_OPTIONS: Required<PasswordOptions> = {
   length: 20,
@@ -45,7 +64,7 @@ const DEFAULT_PASSPHRASE_OPTIONS: Required<PassphraseOptions> = {
 export class PopupController {
   private readonly env: PopupEnvironment;
   private readonly listeners = new Set<PopupStateListener>();
-  private pendingReprompt: (() => Promise<void>) | null = null;
+  private pendingReprompt: PendingReprompt | null = null;
   private readonly verifiedItemIds = new Set<string>();
   private state: PopupState;
 
@@ -475,13 +494,48 @@ export class PopupController {
       res.result.items
         .filter(
           (item) =>
-            item.hasTotp && (item.reprompt !== 1 || this.verifiedItemIds.has(item.id)),
+            item.hasTotp && (!requiresReprompt(item) || this.verifiedItemIds.has(item.id)),
         )
         .map((item) => this.loadTotpForItem(item.id)),
     );
   }
 
+  private overBridge(): boolean {
+    return this.state.status?.transport === "native";
+  }
+
+  private totpRequest(itemId: string): Extract<RuntimeRequest, { type: "vault:generateTotp" }> | null {
+    if (!this.overBridge()) {
+      return { type: "vault:generateTotp", itemId };
+    }
+    const selected = this.state.selectedItem;
+    if (selected?.id === itemId && requiresReprompt(selected)) {
+      const seed = selected.login?.totp;
+      return seed && this.verifiedItemIds.has(itemId)
+        ? { type: "vault:generateTotp", secret: seed }
+        : null;
+    }
+    const knownProtected = [...this.state.matches, ...this.state.searchResults].some(
+      (entry) => entry.id === itemId && requiresReprompt(entry),
+    );
+    return knownProtected ? null : { type: "vault:generateTotp", itemId };
+  }
+
+  private dropTotp(itemId: string): void {
+    if (!(itemId in this.state.totpByItemId)) {
+      return;
+    }
+    const next = { ...this.state.totpByItemId };
+    delete next[itemId];
+    this.setState({ totpByItemId: next });
+  }
+
   async loadTotpForItem(itemId: string): Promise<TotpCode | null> {
+    const request = this.totpRequest(itemId);
+    if (!request) {
+      this.dropTotp(itemId);
+      return null;
+    }
     const existing = this.state.totpByItemId[itemId];
     this.setState({
       totpByItemId: {
@@ -496,14 +550,9 @@ export class PopupController {
       },
     });
 
-    const res = await this.env.sendRuntimeMessage({
-      type: "vault:generateTotp",
-      itemId,
-    });
+    const res = await this.env.sendRuntimeMessage(request);
     if (!res.ok) {
-      const next = { ...this.state.totpByItemId };
-      delete next[itemId];
-      this.setState({ totpByItemId: next });
+      this.dropTotp(itemId);
       return null;
     }
     const entry: TotpEntryState = {
@@ -549,56 +598,77 @@ export class PopupController {
     }
   }
 
-  private async resolveRepromptSubject(
-    itemId: string,
-  ): Promise<{ id: string; name: string; reprompt: number | null } | null> {
+  private async resolveRepromptSubject(itemId: string): Promise<RepromptSubject | null> {
     const selected = this.state.selectedItem?.id === itemId ? this.state.selectedItem : null;
     const known =
       selected ??
       this.state.matches.find((entry) => entry.id === itemId) ??
       this.state.searchResults.find((entry) => entry.id === itemId);
     if (known) {
-      return { id: known.id, name: known.name, reprompt: known.reprompt };
+      return known;
     }
     const res = await this.env.sendRuntimeMessage({ type: "vault:getItem", id: itemId });
     if (!res.ok) {
       this.setNotice(this.errorNotice(res.error.message));
       return null;
     }
-    return {
-      id: res.result.item.id,
-      name: res.result.item.name,
-      reprompt: res.result.item.reprompt,
-    };
+    return res.result.item;
   }
 
-  private async guardReprompt(
-    subject: { id: string; name: string; reprompt: number | null },
-    run: () => Promise<void>,
-  ): Promise<void> {
-    if (subject.reprompt !== 1 || this.verifiedItemIds.has(subject.id)) {
-      await run();
-      return;
-    }
-    if (this.state.status?.transport === "native") {
-      this.setNotice({
-        kind: "error",
-        message:
-          "This item requires your master password, which the desktop bridge cannot verify yet. Open it in the Real Coffee app instead.",
-      });
-      return;
-    }
-    this.pendingReprompt = run;
+  private openReprompt(subject: RepromptSubject, run: RepromptRun, carriesPassword: boolean): void {
+    this.pendingReprompt = { run, carriesPassword };
     this.setState({
+      busyAction: null,
       reprompt: { itemId: subject.id, itemName: subject.name, busy: false, error: null },
       notice: null,
     });
   }
 
+  private async guardReprompt(
+    subject: RepromptSubject,
+    run: RepromptRun,
+    fetches: boolean,
+  ): Promise<void> {
+    const carriesPassword = fetches && (this.overBridge() || subject.requiresReprompt === true);
+    if (!requiresReprompt(subject) || (!carriesPassword && this.verifiedItemIds.has(subject.id))) {
+      await run(null);
+      return;
+    }
+    this.openReprompt(subject, run, carriesPassword);
+  }
+
+  private grantIsLive(grant: PendingReprompt): boolean {
+    return (
+      this.pendingReprompt === grant &&
+      this.state.reprompt !== null &&
+      this.state.status?.status === "unlocked"
+    );
+  }
+
+  private settleReprompt(itemId: string): void {
+    this.pendingReprompt = null;
+    this.verifiedItemIds.add(itemId);
+    this.setState({ reprompt: null });
+  }
+
+  private async rejectGrant(error: VaultErrorPayload, masterPassword: string): Promise<void> {
+    const prompt = this.state.reprompt;
+    if (error.code === "locked" || !prompt) {
+      this.resetRepromptSession();
+      this.setState({ busyAction: null, reprompt: null });
+      await this.refreshStatus();
+      return;
+    }
+    this.setState({
+      busyAction: null,
+      reprompt: { ...prompt, busy: false, error: redactSecrets(error.message, [masterPassword]) },
+    });
+  }
+
   async submitReprompt(masterPassword: string): Promise<void> {
     const prompt = this.state.reprompt;
-    const run = this.pendingReprompt;
-    if (!prompt || !run || prompt.busy) {
+    const pending = this.pendingReprompt;
+    if (!prompt || !pending || prompt.busy) {
       return;
     }
     if (!masterPassword) {
@@ -606,27 +676,23 @@ export class PopupController {
       return;
     }
     this.setState({ reprompt: { ...prompt, busy: true, error: null } });
+    if (pending.carriesPassword) {
+      await pending.run(masterPassword);
+      return;
+    }
     const res = await this.env.sendRuntimeMessage({
       type: "vault:verifyMasterPassword",
       masterPassword,
     });
-    if (this.pendingReprompt !== run || this.state.status?.status !== "unlocked") {
+    if (!this.grantIsLive(pending)) {
       return;
     }
     if (!res.ok) {
-      this.setState({
-        reprompt: {
-          ...prompt,
-          busy: false,
-          error: redactSecrets(res.error.message, [masterPassword]),
-        },
-      });
+      await this.rejectGrant(res.error, masterPassword);
       return;
     }
-    this.pendingReprompt = null;
-    this.verifiedItemIds.add(prompt.itemId);
-    this.setState({ reprompt: null });
-    await run();
+    this.settleReprompt(prompt.itemId);
+    await pending.run(null);
   }
 
   cancelReprompt(): void {
@@ -635,43 +701,82 @@ export class PopupController {
   }
 
   async fillItem(itemId: string): Promise<void> {
+    if (this.state.activeTab.id === null) {
+      this.setNotice({ kind: "error", message: "No active browser tab available to fill" });
+      return;
+    }
     const subject = await this.resolveRepromptSubject(itemId);
     if (!subject) {
       return;
     }
-    await this.guardReprompt(subject, () => this.performFill(itemId));
+    await this.guardReprompt(subject, (masterPassword) => this.performFill(itemId, masterPassword), true);
   }
 
-  private async fetchItemForRelease(
-    itemId: string,
-    recordUsage: boolean,
-    retry: () => Promise<void>,
+  private async acceptRelease(
+    res: RuntimeResponse<{ item: ReleasedVaultItem }>,
+    grant: PendingReprompt | null,
+    masterPassword: string | null,
+    retry: RepromptRun,
   ): Promise<VaultItem | null> {
-    const res = await this.env.sendRuntimeMessage({
-      type: "vault:getItem",
-      id: itemId,
-      recordUsage,
-    });
+    if (grant && !this.grantIsLive(grant)) {
+      this.setState({ busyAction: null });
+      return null;
+    }
     if (!res.ok) {
-      this.setState({ busyAction: null, notice: this.errorNotice(res.error.message) });
+      if (masterPassword !== null) {
+        await this.rejectGrant(res.error, masterPassword);
+      } else {
+        this.setState({ busyAction: null, notice: this.errorNotice(res.error.message) });
+      }
       return null;
     }
     const item = res.result.item;
-    if (item.reprompt === 1 && !this.verifiedItemIds.has(item.id)) {
-      this.setState({ busyAction: null });
-      await this.guardReprompt(item, retry);
+    if (isRepromptSummary(item)) {
+      if (masterPassword !== null) {
+        await this.rejectGrant(
+          { code: "repromptRequired", message: "The master password was not accepted" },
+          masterPassword,
+        );
+        return null;
+      }
+      this.openReprompt(item, retry, true);
+      return null;
+    }
+    if (masterPassword !== null) {
+      this.settleReprompt(item.id);
+      return item;
+    }
+    if (requiresReprompt(item) && !this.verifiedItemIds.has(item.id)) {
+      await this.guardReprompt(item, retry, true);
       return null;
     }
     return item;
   }
 
-  private async performFill(itemId: string): Promise<void> {
-    if (this.state.activeTab.id === null) {
-      this.setNotice({ kind: "error", message: "No active browser tab available to fill" });
-      return;
-    }
+  private async fetchItemForRelease(
+    itemId: string,
+    recordUsage: boolean,
+    retry: RepromptRun,
+    masterPassword: string | null,
+  ): Promise<VaultItem | null> {
+    const grant = masterPassword === null ? null : this.pendingReprompt;
+    const res = await this.env.sendRuntimeMessage({
+      type: "vault:getItem",
+      id: itemId,
+      recordUsage,
+      ...(masterPassword === null ? {} : { masterPassword }),
+    });
+    return this.acceptRelease(res, grant, masterPassword, retry);
+  }
+
+  private async performFill(itemId: string, masterPassword: string | null): Promise<void> {
     this.setState({ busyAction: `fill:${itemId}`, notice: null });
-    const item = await this.fetchItemForRelease(itemId, true, () => this.performFill(itemId));
+    const item = await this.fetchItemForRelease(
+      itemId,
+      true,
+      (password) => this.performFill(itemId, password),
+      masterPassword,
+    );
     if (!item) {
       return;
     }
@@ -686,8 +791,15 @@ export class PopupController {
       }
     }
 
+    const tabId = this.state.activeTab.id;
+    if (tabId === null) {
+      this.setState({
+        busyAction: null,
+        notice: { kind: "error", message: "No active browser tab available to fill" },
+      });
+      return;
+    }
     try {
-      const tabId = this.state.activeTab.id;
       const frames = await this.env.getTabFrames(tabId);
       const frameIds = await selectMatchingFrameIds(frames, async (url) => {
         const res = await this.env.sendRuntimeMessage({ type: "vault:listItemsForUri", uri: url });
@@ -777,12 +889,19 @@ export class PopupController {
     if (!subject) {
       return;
     }
-    await this.guardReprompt(subject, () => this.performCopyPassword(itemId));
+    await this.guardReprompt(
+      subject,
+      (masterPassword) => this.performCopyPassword(itemId, masterPassword),
+      true,
+    );
   }
 
-  private async performCopyPassword(itemId: string): Promise<void> {
-    const item = await this.fetchItemForRelease(itemId, true, () =>
-      this.performCopyPassword(itemId),
+  private async performCopyPassword(itemId: string, masterPassword: string | null): Promise<void> {
+    const item = await this.fetchItemForRelease(
+      itemId,
+      true,
+      (password) => this.performCopyPassword(itemId, password),
+      masterPassword,
     );
     if (!item) {
       return;
@@ -796,7 +915,11 @@ export class PopupController {
     if (!subject) {
       return;
     }
-    await this.guardReprompt(subject, () => this.performCopyTotp(itemId));
+    await this.guardReprompt(
+      subject,
+      (masterPassword) => this.performCopyTotp(itemId, masterPassword),
+      true,
+    );
   }
 
   async copySelectedItemSecret(text: string, label: string, isSensitive: boolean): Promise<void> {
@@ -805,12 +928,15 @@ export class PopupController {
       await this.copyText(text, label, isSensitive);
       return;
     }
-    await this.guardReprompt(item, () => this.copyText(text, label, true));
+    await this.guardReprompt(item, () => this.copyText(text, label, true), false);
   }
 
-  private async performCopyTotp(itemId: string): Promise<void> {
-    const item = await this.fetchItemForRelease(itemId, false, () =>
-      this.performCopyTotp(itemId),
+  private async performCopyTotp(itemId: string, masterPassword: string | null): Promise<void> {
+    const item = await this.fetchItemForRelease(
+      itemId,
+      false,
+      (password) => this.performCopyTotp(itemId, password),
+      masterPassword,
     );
     if (!item) {
       return;
@@ -819,7 +945,7 @@ export class PopupController {
     const code =
       cached && cached.code && cached.remainingSeconds > 0
         ? cached.code
-        : (await this.loadTotpForItem(itemId))?.code ?? "";
+        : (item.totpCode ?? (await this.loadTotpForItem(itemId)))?.code ?? "";
     await this.copyText(code, "TOTP code", true, itemId);
   }
 
@@ -895,9 +1021,13 @@ export class PopupController {
         if (!itemRes.ok) {
           return null;
         }
+        const item = itemRes.result.item;
+        if (isRepromptSummary(item)) {
+          return null;
+        }
         const extRes = await this.env.sendRuntimeMessage({
           type: "vault:extractApiKeyNote",
-          item: itemRes.result.item,
+          item,
         });
         if (extRes.ok && extRes.result.apiKeyNote) {
           return summary.id;
@@ -929,28 +1059,28 @@ export class PopupController {
     if (!subject) {
       return;
     }
-    await this.guardReprompt(subject, () => this.showItemDetail(itemId));
+    await this.guardReprompt(
+      subject,
+      (masterPassword) => this.showItemDetail(itemId, masterPassword),
+      true,
+    );
   }
 
-  private async showItemDetail(itemId: string): Promise<void> {
+  private async showItemDetail(itemId: string, masterPassword: string | null): Promise<void> {
     this.setState({ busyAction: `detail:${itemId}`, notice: null });
-    const res = await this.env.sendRuntimeMessage({
-      type: "vault:getItem",
-      id: itemId,
-    });
-    if (!res.ok) {
-      this.setState({
-        busyAction: null,
-        notice: this.errorNotice(res.error.message),
-      });
+    const item = await this.fetchItemForRelease(
+      itemId,
+      false,
+      (password) => this.showItemDetail(itemId, password),
+      masterPassword,
+    );
+    if (!item) {
       return;
     }
-    const item = res.result.item;
-    if (item.reprompt === 1 && !this.verifiedItemIds.has(item.id)) {
-      this.setState({ busyAction: null });
-      await this.guardReprompt(item, () => this.showItemDetail(itemId));
-      return;
-    }
+    await this.presentItemDetail(item);
+  }
+
+  private async presentItemDetail(item: VaultItem): Promise<void> {
     let apiKeyView = null;
     if (item.cipherType === "secureNote") {
       const extRes = await this.env.sendRuntimeMessage({
@@ -1034,7 +1164,7 @@ export class PopupController {
     });
   }
 
-  async saveVaultItem(input: SaveVaultItemInput): Promise<void> {
+  async saveVaultItem(input: SaveVaultItemInput, masterPassword: string | null = null): Promise<void> {
     const name = input.name.trim();
     if (!name) {
       this.setNotice({ kind: "error", message: "Item name is required" });
@@ -1089,6 +1219,7 @@ export class PopupController {
           }
         : null;
 
+    const grant = masterPassword === null ? null : this.pendingReprompt;
     const res =
       input.mode === "create"
         ? await this.env.sendRuntimeMessage({
@@ -1116,9 +1247,26 @@ export class PopupController {
               login: loginPayload,
               secureNote: input.cipherType === "secureNote" ? { noteType: 0 } : null,
             },
+            ...(masterPassword === null ? {} : { masterPassword }),
           });
 
+    if (grant && !this.grantIsLive(grant)) {
+      this.setState({ busyAction: null });
+      return;
+    }
     if (!res.ok) {
+      if (masterPassword !== null) {
+        await this.rejectGrant(res.error, masterPassword);
+        return;
+      }
+      if (res.error.code === "repromptRequired" && input.mode === "edit" && input.id) {
+        this.openReprompt(
+          { id: input.id, name: this.state.editingItem?.name ?? name, reprompt: 1 },
+          (password) => this.saveVaultItem(input, password),
+          true,
+        );
+        return;
+      }
       this.setState({
         busyAction: null,
         notice: this.errorNotice(res.error.message, secrets),
@@ -1126,6 +1274,10 @@ export class PopupController {
       return;
     }
 
+    const saved = res.result.item;
+    if (masterPassword !== null) {
+      this.settleReprompt(saved.id);
+    }
     this.setState({
       busyAction: null,
       itemFormMode: "none",
@@ -1133,11 +1285,15 @@ export class PopupController {
       editingItem: null,
       notice: {
         kind: "success",
-        message: input.mode === "create" ? `Created ${res.result.item.name}` : `Updated ${res.result.item.name}`,
+        message: input.mode === "create" ? `Created ${saved.name}` : `Updated ${saved.name}`,
       },
     });
     await Promise.all([this.runSearch(), this.refreshMatches(), this.loadApiKeyIds()]);
-    await this.openItemDetail(res.result.item.id);
+    if (masterPassword !== null && !isRepromptSummary(saved)) {
+      await this.presentItemDetail(saved);
+      return;
+    }
+    await this.openItemDetail(saved.id);
   }
 
   async saveQuickApiKey(input: QuickApiKeyInput): Promise<void> {

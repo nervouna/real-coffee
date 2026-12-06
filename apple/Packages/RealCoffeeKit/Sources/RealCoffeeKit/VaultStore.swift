@@ -276,7 +276,7 @@ public final class VaultStore {
         let deviceName = environment.deviceName
         let preloadedEngine = engine
 
-        let result = try await runDetached { () -> (
+        let result = try await runBlocking { () -> (
             engine: (any FfiVaultEngineProtocol)?,
             metadata: KeychainAccountMetadata?,
             hasUserKey: Bool,
@@ -368,7 +368,7 @@ public final class VaultStore {
         sessionEpoch &+= 1
         let epoch = sessionEpoch
 
-        let result = try await runDetached { () -> (
+        let result = try await runBlocking { () -> (
             engine: any FfiVaultEngineProtocol,
             outcome: FfiSignInOutcome,
             deviceId: String,
@@ -465,7 +465,7 @@ public final class VaultStore {
         }
         let keychain = keychainStore
 
-        let snapshot = try await runDetached { () -> UnlockedSnapshot in
+        let snapshot = try await runBlocking { () -> UnlockedSnapshot in
             try activeEngine.unlockWithPassword(masterPassword: masterPassword)
             try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
             return try Self.loadUnlockedSnapshot(from: activeEngine)
@@ -491,7 +491,7 @@ public final class VaultStore {
     public func verifyMasterPassword(_ masterPassword: String) async throws {
         let activeEngine = try requireUnlockedEngine()
         let epoch = sessionEpoch
-        try await runDetached {
+        try await runBlocking {
             try activeEngine.verifyMasterPassword(masterPassword: masterPassword)
         }
         guard epoch == sessionEpoch, status == .unlocked else {
@@ -517,7 +517,7 @@ public final class VaultStore {
         }
 
         let keychain = keychainStore
-        let hasKey = try await runDetached {
+        let hasKey = try await runBlocking {
             try keychain.hasUserKey()
         }
         guard epoch == sessionEpoch else {
@@ -530,7 +530,7 @@ public final class VaultStore {
 
         let snapshot: UnlockedSnapshot
         do {
-            snapshot = try await runDetached { () -> UnlockedSnapshot in
+            snapshot = try await runBlocking { () -> UnlockedSnapshot in
                 guard let userKeyBytes = try keychain.loadUserKey(), !userKeyBytes.isEmpty else {
                     throw VaultStoreError.missingBiometricKey
                 }
@@ -760,7 +760,7 @@ public final class VaultStore {
         let persisted: KeychainAccountMetadata?
         let persistedReadFailed: Bool
         do {
-            persisted = try await runDetached { try keychain.loadAccountMetadata() }
+            persisted = try await runBlocking { try keychain.loadAccountMetadata() }
             persistedReadFailed = false
         } catch {
             persisted = nil
@@ -836,7 +836,7 @@ public final class VaultStore {
         if broadcast {
             broadcastLock()
         }
-        try await runDetached {
+        try await runBlocking {
             try activeEngine.lock()
         }
     }
@@ -863,7 +863,7 @@ public final class VaultStore {
         let activeEngine = engine
         resetInMemorySession()
         if let activeEngine {
-            try? await runDetached { try activeEngine.lock() }
+            try? await runBlocking { try activeEngine.lock() }
         }
     }
 
@@ -913,7 +913,7 @@ public final class VaultStore {
         defer { syncInProgress = false }
 
         let keychain = keychainStore
-        let result = try await runDetached { () -> (
+        let result = try await runBlocking { () -> (
             summary: FfiSyncSummary,
             profile: FfiVaultProfile?,
             lastSyncAt: Date?,
@@ -980,7 +980,7 @@ public final class VaultStore {
         allowCredentialIds: [Data] = []
     ) async throws -> [FfiVaultPasskeyEntry] {
         let activeEngine = try requireUnlockedEngine()
-        return try await runDetached {
+        return try await runBlocking {
             try activeEngine.listPasskeysForRp(
                 rpId: rpId,
                 allowCredentialIds: allowCredentialIds
@@ -1005,7 +1005,7 @@ public final class VaultStore {
         let epoch = sessionEpoch
         let keychain = keychainStore
 
-        let result = try await runDetached { () -> (value: T, snapshot: UnlockedSnapshot) in
+        let result = try await runBlocking { () -> (value: T, snapshot: UnlockedSnapshot) in
             try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
             let value = try operation(activeEngine)
             if let refreshedTokens = try activeEngine.exportSessionForKeystore() {
@@ -1192,7 +1192,7 @@ public final class VaultStore {
         let dbPath = environment.storagePaths.databaseURL.path
         let deviceName = environment.deviceName
 
-        let resolved = try await runDetached { () -> (engine: any FfiVaultEngineProtocol, metadata: KeychainAccountMetadata) in
+        let resolved = try await runBlocking { () -> (engine: any FfiVaultEngineProtocol, metadata: KeychainAccountMetadata) in
             guard let metadata = try keychain.loadAccountMetadata() else {
                 throw FfiError.SignedOut
             }
@@ -1227,12 +1227,10 @@ public final class VaultStore {
         }
     }
 
-    private func runDetached<T: Sendable>(
+    private func runBlocking<T: Sendable>(
         _ operation: @escaping @Sendable () throws -> T
     ) async throws -> T {
-        try await Task.detached(priority: .userInitiated) {
-            try operation()
-        }.value
+        try await BlockingWork.run(operation)
     }
 
     private nonisolated static func ensureSessionAttached(

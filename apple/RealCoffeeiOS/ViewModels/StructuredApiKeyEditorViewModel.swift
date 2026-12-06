@@ -24,68 +24,83 @@ struct StructuredApiKeyDetails: Equatable, Sendable {
             .filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
     }
 
-    static func parse(from item: FfiVaultItem, extracted: FfiApiKeyNote?) -> StructuredApiKeyDetails {
-        let fields = extracted?.fields ?? []
-        var provider = ""
-        var env = ""
-        var apiKey = ""
-        var baseUrl = ""
-        var scopes = ""
-        var expiresAt = ""
-        var primaryIndex: Int?
-        var consumedIndices = Set<Int>()
+    enum Slot: Hashable, Sendable {
+        case apiKey
+        case provider
+        case env
+        case baseUrl
+        case scopes
+        case expiresAt
+    }
 
-        if let preferredIndex = fields.firstIndex(where: {
+    struct Selection: Equatable, Sendable {
+        var indices: [Slot: Int] = [:]
+        var typeMarkers: Set<Int> = []
+
+        var consumed: Set<Int> {
+            typeMarkers.union(indices.values)
+        }
+    }
+
+    func value(for slot: Slot) -> String {
+        switch slot {
+        case .apiKey: return apiKey
+        case .provider: return provider
+        case .env: return env
+        case .baseUrl: return baseUrl
+        case .scopes: return scopes
+        case .expiresAt: return expiresAt
+        }
+    }
+
+    private static func metadataSlot(forNormalizedKey norm: String) -> Slot? {
+        if providerKeys.contains(norm) { return .provider }
+        if envKeys.contains(norm) { return .env }
+        if baseUrlKeys.contains(norm) { return .baseUrl }
+        if scopesKeys.contains(norm) { return .scopes }
+        if expiresAtKeys.contains(norm) { return .expiresAt }
+        return nil
+    }
+
+    static func select(from fields: [FfiExtractedApiKeyField]) -> Selection {
+        var selection = Selection()
+        let primaryIndex = fields.firstIndex(where: {
             $0.isSecret && primaryKeyNames.contains(normalizeKey($0.name))
-        }) {
-            primaryIndex = preferredIndex
-        } else if let hiddenIndex = fields.firstIndex(where: {
+        }) ?? fields.firstIndex(where: {
             $0.isSecret && $0.source == .customFieldHidden
-        }) {
-            primaryIndex = hiddenIndex
-        } else if let anySecretIndex = fields.firstIndex(where: \.isSecret) {
-            primaryIndex = anySecretIndex
-        }
+        }) ?? fields.firstIndex(where: \.isSecret)
+        selection.indices[.apiKey] = primaryIndex
 
-        if let primaryIndex {
-            apiKey = fields[primaryIndex].value
-            consumedIndices.insert(primaryIndex)
-        }
-
-        for (index, field) in fields.enumerated() where !consumedIndices.contains(index) {
+        for (index, field) in fields.enumerated() where index != primaryIndex {
             let norm = normalizeKey(field.name)
-            if provider.isEmpty && providerKeys.contains(norm) {
-                provider = field.value
-                consumedIndices.insert(index)
-            } else if env.isEmpty && envKeys.contains(norm) {
-                env = field.value
-                consumedIndices.insert(index)
-            } else if baseUrl.isEmpty && baseUrlKeys.contains(norm) {
-                baseUrl = field.value
-                consumedIndices.insert(index)
-            } else if scopes.isEmpty && scopesKeys.contains(norm) {
-                scopes = field.value
-                consumedIndices.insert(index)
-            } else if expiresAt.isEmpty && expiresAtKeys.contains(norm) {
-                expiresAt = field.value
-                consumedIndices.insert(index)
+            if let slot = metadataSlot(forNormalizedKey: norm), selection.indices[slot] == nil {
+                selection.indices[slot] = index
             } else if norm == "type" && normalizeKey(field.value) == "apicredential" {
-                consumedIndices.insert(index)
+                selection.typeMarkers.insert(index)
             }
         }
+        return selection
+    }
 
-        let extras = fields.enumerated().compactMap { index, field in
-            consumedIndices.contains(index) ? nil : field
+    static func parse(from item: FfiVaultItem, extracted: FfiApiKeyNote?) -> StructuredApiKeyDetails {
+        let fields = extracted?.fields ?? []
+        let selection = select(from: fields)
+        let consumed = selection.consumed
+
+        func selectedValue(_ slot: Slot) -> String {
+            selection.indices[slot].map { fields[$0].value } ?? ""
         }
 
         return StructuredApiKeyDetails(
-            provider: provider,
-            env: env,
-            apiKey: apiKey,
-            baseUrl: baseUrl,
-            scopes: scopes,
-            expiresAt: expiresAt,
-            extraFields: extras
+            provider: selectedValue(.provider),
+            env: selectedValue(.env),
+            apiKey: selectedValue(.apiKey),
+            baseUrl: selectedValue(.baseUrl),
+            scopes: selectedValue(.scopes),
+            expiresAt: selectedValue(.expiresAt),
+            extraFields: fields.enumerated().compactMap { index, field in
+                consumed.contains(index) ? nil : field
+            }
         )
     }
 
@@ -155,12 +170,33 @@ struct StructuredApiKeyDetails: Equatable, Sendable {
 @MainActor
 @Observable
 final class StructuredApiKeyEditorViewModel {
-    private static let canonicalFieldKeys: Set<String> = [
-        "provider", "env", "apikey", "baseurl", "scopes", "expiresat",
+    private struct EditBaseline {
+        let details: StructuredApiKeyDetails
+        let slotFieldIndices: [StructuredApiKeyDetails.Slot: Int]
+        let addedPrimaryFieldName: String
+        let extraFieldIndices: [UUID: Int]
+        let initialExtras: [UUID: EditableApiKeyExtraField]
+    }
+
+    private struct SlotMaterialization {
+        let slot: StructuredApiKeyDetails.Slot
+        let label: String
+        let displayed: String
+        let rankedCandidates: [FfiVaultField]
+    }
+
+    private static let fallbackPrimaryFieldName = "api_key"
+
+    private static let addedMetadataFieldNames: [(slot: StructuredApiKeyDetails.Slot, name: String)] = [
+        (.provider, "provider"),
+        (.env, "env"),
+        (.baseUrl, "base_url"),
+        (.scopes, "scopes"),
+        (.expiresAt, "expires_at"),
     ]
 
     let existingItem: FfiVaultItem?
-    private let existingPrimarySecretFieldName: String?
+    private let baseline: EditBaseline?
 
     var name: String = ""
     var provider: String = ""
@@ -201,9 +237,21 @@ final class StructuredApiKeyEditorViewModel {
         return hasher.finalize()
     }
 
+    private var editedDetails: StructuredApiKeyDetails {
+        StructuredApiKeyDetails(
+            provider: provider,
+            env: env,
+            apiKey: apiKey,
+            baseUrl: baseUrl,
+            scopes: scopes,
+            expiresAt: expiresAt,
+            extraFields: []
+        )
+    }
+
     init(folderId: String? = nil) {
         self.existingItem = nil
-        self.existingPrimarySecretFieldName = nil
+        self.baseline = nil
         self.folderId = folderId
     }
 
@@ -214,6 +262,8 @@ final class StructuredApiKeyEditorViewModel {
         self.favorite = item.favorite
         self.notes = item.notes ?? ""
 
+        let candidates = extracted?.fields ?? []
+        let selection = StructuredApiKeyDetails.select(from: candidates)
         let parsed = StructuredApiKeyDetails.parse(from: item, extracted: extracted)
         self.provider = parsed.provider
         self.env = parsed.env
@@ -222,30 +272,31 @@ final class StructuredApiKeyEditorViewModel {
         self.scopes = parsed.scopes
         self.expiresAt = parsed.expiresAt
 
-        let primarySecretField = extracted?.fields.first(where: {
-            $0.isSecret && $0.source == .customFieldHidden
-        }) ?? extracted?.fields.first(where: \.isSecret)
-        self.existingPrimarySecretFieldName = primarySecretField?.name
+        let candidateFieldIndices = Self.itemFieldIndices(for: candidates, in: item.fields)
+        let slotFieldIndices = selection.indices.compactMapValues { candidateFieldIndices[$0] }
+        let slotIndices = Set(slotFieldIndices.values)
 
-        let primaryNorm = primarySecretField.map { StructuredApiKeyDetails.normalizeKey($0.name) }
-        self.extraFields = item.fields.compactMap { field in
-            let fieldName = field.name ?? ""
-            let norm = StructuredApiKeyDetails.normalizeKey(fieldName)
-            if Self.canonicalFieldKeys.contains(norm) || norm == primaryNorm {
-                return nil
-            }
-            if norm == "type" && StructuredApiKeyDetails.normalizeKey(field.value ?? "") == "apicredential" {
-                return nil
-            }
-            if field.fieldType != .text && field.fieldType != .hidden && field.fieldType != .boolean {
-                return nil
-            }
-            return EditableApiKeyExtraField(
-                name: fieldName,
+        var extras: [EditableApiKeyExtraField] = []
+        var extraFieldIndices: [UUID: Int] = [:]
+        for (index, field) in item.fields.enumerated()
+        where !slotIndices.contains(index) && Self.isEditableExtra(field) {
+            let extra = EditableApiKeyExtraField(
+                name: field.name ?? "",
                 value: field.value ?? "",
                 secret: field.fieldType == .hidden
             )
+            extras.append(extra)
+            extraFieldIndices[extra.id] = index
         }
+        self.extraFields = extras
+
+        self.baseline = EditBaseline(
+            details: parsed,
+            slotFieldIndices: slotFieldIndices,
+            addedPrimaryFieldName: selection.indices[.apiKey].map { candidates[$0].name } ?? Self.fallbackPrimaryFieldName,
+            extraFieldIndices: extraFieldIndices,
+            initialExtras: Dictionary(extras.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        )
     }
 
     func addExtraField() {
@@ -269,14 +320,23 @@ final class StructuredApiKeyEditorViewModel {
             return nil
         }
 
+        var pendingUpdate: FfiVaultItem?
+        if let existingItem, let baseline {
+            let built = buildUpdatedItem(from: existingItem, baseline: baseline, trimmedName: trimmedName)
+            if let lost = firstSlotNotYielded(by: built, baseline: baseline) {
+                errorMessage = "Another field or a notes line overrides \(lost). Rename that field or edit the notes, then save again."
+                return nil
+            }
+            pendingUpdate = built
+        }
+
         isSaving = true
         errorMessage = nil
         defer { isSaving = false }
 
         do {
-            if let existingItem {
-                let updated = buildUpdatedItem(from: existingItem, trimmedName: trimmedName)
-                return try await store.updateItem(updated)
+            if let pendingUpdate {
+                return try await store.updateItem(pendingUpdate)
             }
             let spec = buildCreateSpec(trimmedName: trimmedName)
             return try await store.createApiKeyNote(spec)
@@ -286,19 +346,58 @@ final class StructuredApiKeyEditorViewModel {
         }
     }
 
-    private func structuredPairs() -> [(name: String, value: String, secret: Bool)] {
-        [
-            ("provider", provider.trimmingCharacters(in: .whitespacesAndNewlines), false),
-            ("env", env.trimmingCharacters(in: .whitespacesAndNewlines), false),
-            ("base_url", baseUrl.trimmingCharacters(in: .whitespacesAndNewlines), false),
-            ("scopes", scopes.trimmingCharacters(in: .whitespacesAndNewlines), false),
-            ("expires_at", expiresAt.trimmingCharacters(in: .whitespacesAndNewlines), false),
-        ].filter { !$0.value.isEmpty }
+    private static func itemFieldIndices(
+        for candidates: [FfiExtractedApiKeyField],
+        in fields: [FfiVaultField]
+    ) -> [Int?] {
+        var searchStart = fields.startIndex
+        return candidates.map { candidate in
+            guard candidate.source != .notesPattern,
+                  let index = fields[searchStart...].firstIndex(where: { isSource(of: candidate, $0) })
+            else {
+                return nil
+            }
+            searchStart = index + 1
+            return index
+        }
+    }
+
+    private static func isSource(of candidate: FfiExtractedApiKeyField, _ field: FfiVaultField) -> Bool {
+        let trimmedName = (field.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (trimmedName.isEmpty ? "field" : trimmedName) == candidate.name else {
+            return false
+        }
+        switch (candidate.source, field.fieldType) {
+        case (.customFieldHidden, .hidden), (.customFieldHidden, .other):
+            return field.value == candidate.value
+        case (.customFieldText, .text):
+            return field.value?.trimmingCharacters(in: .whitespacesAndNewlines) == candidate.value
+        default:
+            return false
+        }
+    }
+
+    private static func isEditableExtra(_ field: FfiVaultField) -> Bool {
+        switch field.fieldType {
+        case .text, .hidden, .boolean:
+            let isOnePasswordTypeMarker = StructuredApiKeyDetails.normalizeKey(field.name ?? "") == "type"
+                && StructuredApiKeyDetails.normalizeKey(field.value ?? "") == "apicredential"
+            return !isOnePasswordTypeMarker
+        case .linked, .other:
+            return false
+        }
+    }
+
+    private func structuredPairs() -> [(name: String, value: String)] {
+        let edited = editedDetails
+        return Self.addedMetadataFieldNames.map { entry in
+            (name: entry.name, value: edited.value(for: entry.slot).trimmingCharacters(in: .whitespacesAndNewlines))
+        }.filter { !$0.value.isEmpty }
     }
 
     private func buildCreateSpec(trimmedName: String) -> NewFfiApiKeyNote {
         var builtExtras = structuredPairs().map {
-            NewFfiApiKeyField(name: $0.name, value: $0.value, secret: $0.secret)
+            NewFfiApiKeyField(name: $0.name, value: $0.value, secret: false)
         }
         for extra in extraFields {
             let extraName = extra.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -313,7 +412,7 @@ final class StructuredApiKeyEditorViewModel {
         return NewFfiApiKeyNote(
             name: trimmedName,
             credential: apiKey,
-            credentialFieldName: "api_key",
+            credentialFieldName: Self.fallbackPrimaryFieldName,
             extraFields: builtExtras,
             notes: trimmedNotes.isEmpty ? nil : notes,
             folderId: folderId,
@@ -321,59 +420,167 @@ final class StructuredApiKeyEditorViewModel {
         )
     }
 
-    private func buildUpdatedItem(from existing: FfiVaultItem, trimmedName: String) -> FfiVaultItem {
-        let primaryName = existingPrimarySecretFieldName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedPrimaryName = (primaryName?.isEmpty == false) ? primaryName! : "api_key"
-        let primaryNorm = StructuredApiKeyDetails.normalizeKey(resolvedPrimaryName)
-
-        var preservedFields: [FfiVaultField] = []
-        for field in existing.fields {
-            let norm = StructuredApiKeyDetails.normalizeKey(field.name ?? "")
-            let isPreservedSpecial = field.fieldType != .text && field.fieldType != .hidden && field.fieldType != .boolean
-            let isOnePasswordTypeMarker = norm == "type"
-                && StructuredApiKeyDetails.normalizeKey(field.value ?? "") == "apicredential"
-            if isPreservedSpecial || isOnePasswordTypeMarker {
-                preservedFields.append(field)
-            }
+    private func slotField(
+        _ field: FfiVaultField,
+        slot: StructuredApiKeyDetails.Slot,
+        baseline: EditBaseline
+    ) -> FfiVaultField? {
+        let edited = editedDetails.value(for: slot)
+        guard edited != baseline.details.value(for: slot) else {
+            return field
         }
+        let replacement = slot == .apiKey ? edited : edited.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !replacement.isEmpty else {
+            return nil
+        }
+        return FfiVaultField(
+            name: field.name,
+            fieldType: field.fieldType,
+            value: replacement,
+            linkedId: field.linkedId
+        )
+    }
 
-        var nextFields: [FfiVaultField] = []
-        nextFields.append(contentsOf: preservedFields)
-        nextFields.append(
-            FfiVaultField(
-                name: resolvedPrimaryName,
-                fieldType: .hidden,
-                value: apiKey,
-                linkedId: nil
-            )
+    private func extraField(
+        _ field: FfiVaultField,
+        editedAs extra: EditableApiKeyExtraField,
+        baseline: EditBaseline
+    ) -> FfiVaultField {
+        guard let initial = baseline.initialExtras[extra.id], extra != initial else {
+            return field
+        }
+        let resolvedName: String?
+        if extra.name == initial.name {
+            resolvedName = field.name
+        } else {
+            let trimmed = extra.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            resolvedName = trimmed.isEmpty ? nil : trimmed
+        }
+        let resolvedType: FfiFieldType
+        if extra.secret == initial.secret {
+            resolvedType = field.fieldType
+        } else {
+            resolvedType = extra.secret ? .hidden : .text
+        }
+        let resolvedValue = extra.value == initial.value ? field.value : (extra.value.isEmpty ? nil : extra.value)
+        return FfiVaultField(
+            name: resolvedName,
+            fieldType: resolvedType,
+            value: resolvedValue,
+            linkedId: field.linkedId
+        )
+    }
+
+    private func buildUpdatedItem(
+        from existing: FfiVaultItem,
+        baseline: EditBaseline,
+        trimmedName: String
+    ) -> FfiVaultItem {
+        let slotsByFieldIndex = Dictionary(
+            baseline.slotFieldIndices.map { ($0.value, $0.key) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let extraFieldIndices = Set(baseline.extraFieldIndices.values)
+        let editedExtrasByFieldIndex = Dictionary(
+            extraFields.compactMap { extra in baseline.extraFieldIndices[extra.id].map { ($0, extra) } },
+            uniquingKeysWith: { first, _ in first }
         )
 
-        for pair in structuredPairs() where StructuredApiKeyDetails.normalizeKey(pair.name) != primaryNorm {
-            nextFields.append(
-                FfiVaultField(
-                    name: pair.name,
-                    fieldType: pair.secret ? .hidden : .text,
-                    value: pair.value,
-                    linkedId: nil
-                )
+        var nextFields: [FfiVaultField] = []
+        for (index, field) in existing.fields.enumerated() {
+            if let slot = slotsByFieldIndex[index] {
+                if let kept = slotField(field, slot: slot, baseline: baseline) {
+                    nextFields.append(kept)
+                }
+            } else if extraFieldIndices.contains(index) {
+                if let extra = editedExtrasByFieldIndex[index] {
+                    nextFields.append(extraField(field, editedAs: extra, baseline: baseline))
+                }
+            } else {
+                nextFields.append(field)
+            }
+        }
+
+        let addedExtras: [FfiVaultField] = extraFields.compactMap { extra in
+            let extraName = extra.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard baseline.extraFieldIndices[extra.id] == nil, !extraName.isEmpty else {
+                return nil
+            }
+            return FfiVaultField(
+                name: extraName,
+                fieldType: extra.secret ? .hidden : .text,
+                value: extra.value.isEmpty ? nil : extra.value,
+                linkedId: nil
             )
         }
 
-        for extra in extraFields {
-            let extraName = extra.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !extraName.isEmpty else {
+        var fields = nextFields + addedExtras
+        var lastInsertionIndex = nextFields.count
+        for plan in slotMaterializations(baseline: baseline) {
+            func yieldsDisplayedValue(_ candidateFields: [FfiVaultField]) -> Bool {
+                let candidate = updatedItem(from: existing, trimmedName: trimmedName, fields: candidateFields)
+                return Self.parsedValue(of: candidate, for: plan.slot) == plan.displayed
+            }
+            guard !yieldsDisplayedValue(fields) else {
                 continue
             }
-            nextFields.append(
-                FfiVaultField(
-                    name: extraName,
-                    fieldType: extra.secret ? .hidden : .text,
-                    value: extra.value.isEmpty ? nil : extra.value,
-                    linkedId: nil
-                )
-            )
+            let placements = stride(from: lastInsertionIndex, through: 0, by: -1).flatMap { index in
+                plan.rankedCandidates.map { (index: index, field: $0) }
+            }
+            let winning = placements.first { placement in
+                var trial = fields
+                trial.insert(placement.field, at: placement.index)
+                return yieldsDisplayedValue(trial)
+            }
+            if let winning {
+                fields.insert(winning.field, at: winning.index)
+                lastInsertionIndex += 1
+            }
         }
 
+        return updatedItem(from: existing, trimmedName: trimmedName, fields: fields)
+    }
+
+    private func slotMaterializations(baseline: EditBaseline) -> [SlotMaterialization] {
+        let key = apiKey
+        let primaryNames = [baseline.addedPrimaryFieldName, Self.fallbackPrimaryFieldName]
+        let primary = SlotMaterialization(
+            slot: .apiKey,
+            label: Self.fallbackPrimaryFieldName,
+            displayed: key.trimmingCharacters(in: .whitespacesAndNewlines),
+            rankedCandidates: primaryNames.map { FfiVaultField(name: $0, fieldType: .hidden, value: key, linkedId: nil) }
+        )
+        let edited = editedDetails
+        let metadata = Self.addedMetadataFieldNames.map { entry in
+            let trimmed = edited.value(for: entry.slot).trimmingCharacters(in: .whitespacesAndNewlines)
+            return SlotMaterialization(
+                slot: entry.slot,
+                label: entry.name,
+                displayed: trimmed,
+                rankedCandidates: [FfiVaultField(name: entry.name, fieldType: .text, value: trimmed, linkedId: nil)]
+            )
+        }
+        return ([primary] + metadata).filter { !$0.displayed.isEmpty }
+    }
+
+    private func firstSlotNotYielded(by item: FfiVaultItem, baseline: EditBaseline) -> String? {
+        let parsed = StructuredApiKeyDetails.parse(from: item, extracted: RealCoffeeCore.extractApiKeyNote(item))
+        return slotMaterializations(baseline: baseline).first { plan in
+            parsed.value(for: plan.slot).trimmingCharacters(in: .whitespacesAndNewlines) != plan.displayed
+        }?.label
+    }
+
+    private static func parsedValue(of item: FfiVaultItem, for slot: StructuredApiKeyDetails.Slot) -> String {
+        StructuredApiKeyDetails.parse(from: item, extracted: RealCoffeeCore.extractApiKeyNote(item))
+            .value(for: slot)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func updatedItem(
+        from existing: FfiVaultItem,
+        trimmedName: String,
+        fields: [FfiVaultField]
+    ) -> FfiVaultItem {
         let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         return FfiVaultItem(
             id: existing.id,
@@ -384,7 +591,7 @@ final class StructuredApiKeyEditorViewModel {
             notes: trimmedNotes.isEmpty ? nil : notes,
             favorite: favorite,
             reprompt: existing.reprompt,
-            fields: nextFields,
+            fields: fields,
             login: existing.login,
             secureNote: existing.secureNote ?? FfiVaultSecureNote(noteType: 0),
             card: existing.card,

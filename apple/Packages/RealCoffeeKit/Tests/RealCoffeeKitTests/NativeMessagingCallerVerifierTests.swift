@@ -60,8 +60,21 @@ struct NativeMessagingCallerVerifierTests {
 
     @Test
     func readsOriginsFromEveryInstalledBrowserManifest() throws {
-        let (verifier, tempDir) = try makeVerifier(browsers: [.brave])
+        let (verifier, tempDir) = try makeVerifier()
         defer { try? FileManager.default.removeItem(at: tempDir) }
+        let source = try NativeMessagingManifestInstaller.manifestURL(
+            for: .chrome,
+            applicationSupportDirectory: tempDir
+        )
+        let target = try NativeMessagingManifestInstaller.manifestURL(
+            for: .brave,
+            applicationSupportDirectory: tempDir
+        )
+        try FileManager.default.createDirectory(
+            at: target.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.moveItem(at: source, to: target)
 
         try verifier.verify(callerOrigin: allowedOrigin)
     }

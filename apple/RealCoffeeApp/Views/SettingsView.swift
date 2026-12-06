@@ -105,6 +105,12 @@ struct SettingsView: View {
                         .multilineTextAlignment(.trailing)
                 }
 
+                LabeledContent("Supported browser") {
+                    Text(bridgeViewModel.supportedBrowserNames)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 LabeledContent("Installed browsers") {
                     Text(
                         bridgeViewModel.installedBrowsers.isEmpty

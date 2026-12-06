@@ -6,12 +6,22 @@ import { ClipboardService } from "../src/background/clipboard.ts";
 import { dispatchQuickFill } from "../src/background/quickFill.ts";
 import { isFillableFrameUrl, selectMatchingFrameIds } from "../src/shared/frames.ts";
 import type { RuntimeRequest } from "../src/shared/messages.ts";
-import { VaultError, DEFAULT_SETTINGS, type VaultItem } from "../src/shared/types.ts";
+import {
+  VaultError,
+  DEFAULT_SETTINGS,
+  isRepromptSummary,
+  type VaultItem,
+} from "../src/shared/types.ts";
 import { StandaloneVault } from "../src/vault/standaloneVault.ts";
 import { SettingsStore } from "../src/vault/storage.ts";
 import { WasmClient } from "../src/wasm/client.ts";
 import { MemoryStorageArea, MockAlarms, readBuiltWasmBytes } from "./testHelpers.ts";
-import { FakeHostError, FakeNativeHostFactory, unavailableNativeHost } from "./fakeNativeHost.ts";
+import {
+  FAKE_HOST_MASTER_PASSWORD,
+  FakeHostError,
+  FakeNativeHostFactory,
+  unavailableNativeHost,
+} from "./fakeNativeHost.ts";
 
 test("NativeClient sends expected protocol frames, maps errors, and detects unavailable host", async () => {
   const hosts = new FakeNativeHostFactory({
@@ -85,6 +95,132 @@ test("NativeClient sends expected protocol frames, maps errors, and detects unav
       assert.equal(err.code, "nativeUnavailable");
       return true;
     },
+  );
+});
+
+test("NativeClient narrows the redacted reprompt shape and sends the master password only in reprompt requests", async () => {
+  const guarded = { ...makeFullItem("guarded", "bank.example"), reprompt: 1 };
+  const hosts = new FakeNativeHostFactory({ items: [makeFullItem("plain", "github.com"), guarded] });
+  const client = new NativeClient({ connectNative: hosts.connect });
+  await client.unlockWithBiometrics();
+
+  const redacted = await client.getItem("guarded");
+  assert.deepEqual(redacted, {
+    id: "guarded",
+    name: "Item guarded",
+    cipherType: "login",
+    folderId: "folder-1",
+    favorite: false,
+    reprompt: 1,
+    username: "alice",
+    uris: [{ uri: "https://bank.example/login", matchType: null }],
+    hasTotp: true,
+    requiresReprompt: true,
+  });
+  assert.equal(isRepromptSummary(redacted), true);
+  const plain = await client.getItem("plain");
+  assert.equal(isRepromptSummary(plain), false);
+
+  const released = await client.getItemWithMasterPassword("guarded", FAKE_HOST_MASTER_PASSWORD, {
+    recordUsage: true,
+  });
+  assert.equal(isRepromptSummary(released) ? null : released.login?.password, "pw-guarded");
+
+  await assert.rejects(
+    () => client.generateTotp({ itemId: "guarded" }),
+    (err: unknown) => err instanceof VaultError && err.code === "repromptRequired",
+  );
+  const code = await client.generateTotp({ itemId: "guarded", masterPassword: FAKE_HOST_MASTER_PASSWORD });
+  assert.equal(code.code, "123456");
+  await assert.rejects(
+    () => client.updateItem({ id: "guarded", reprompt: 0 }),
+    (err: unknown) => err instanceof VaultError && err.code === "repromptRequired",
+  );
+  assert.equal(guarded.reprompt, 1);
+  assert.deepEqual(await client.verifyMasterPassword(FAKE_HOST_MASTER_PASSWORD), { verified: true });
+
+  assert.deepEqual(
+    hosts.frames
+      .filter((frame) => JSON.stringify(frame).includes(FAKE_HOST_MASTER_PASSWORD))
+      .map((frame) => [frame.method, frame.params?.masterPassword]),
+    [
+      ["getItemWithMasterPassword", FAKE_HOST_MASTER_PASSWORD],
+      ["generateTotp", FAKE_HOST_MASTER_PASSWORD],
+      ["verifyMasterPassword", FAKE_HOST_MASTER_PASSWORD],
+    ],
+  );
+
+  const canary = "CANARY_REPROMPT_PW_314";
+  const echo = (frame: { params?: Record<string, unknown> }) => {
+    throw new FakeHostError("authFailed", `Rejected ${String(frame.params?.masterPassword)}`);
+  };
+  const echoHosts = new FakeNativeHostFactory({
+    handlers: {
+      verifyMasterPassword: echo,
+      getItemWithMasterPassword: echo,
+      generateTotp: echo,
+      updateItem: echo,
+    },
+  });
+  const echoClient = new NativeClient({ connectNative: echoHosts.connect });
+  await echoClient.unlockWithBiometrics();
+  const attempts: Array<() => Promise<unknown>> = [
+    () => echoClient.verifyMasterPassword(canary),
+    () => echoClient.getItemWithMasterPassword("x", canary),
+    () => echoClient.generateTotp({ itemId: "x", masterPassword: canary }),
+    () => echoClient.updateItem({ id: "x", name: "y" }, canary),
+  ];
+  for (const attempt of attempts) {
+    await assert.rejects(attempt, (err: unknown) => {
+      assert.ok(err instanceof VaultError);
+      assert.equal(err.code, "authFailed");
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    });
+  }
+  assert.deepEqual(
+    echoHosts.frames
+      .filter((frame) => frame.method !== "unlockWithBiometrics")
+      .map((frame) => frame.params?.masterPassword),
+    [canary, canary, canary, canary],
+  );
+});
+
+test("NativeClient never asserts user verification itself and forwards the relying party preference", async () => {
+  const hosts = new FakeNativeHostFactory({
+    handlers: {
+      passkey_create: () => ({ itemId: "pk-item" }),
+      passkey_assert: () => ({ itemId: "pk-item" }),
+    },
+  });
+  const client = new NativeClient({ connectNative: hosts.connect });
+  await client.unlockWithBiometrics();
+  await client.createPasskey({
+    rpId: "example.com",
+    userHandle: "dXNlcg",
+    userName: "alice",
+    userVerified: true,
+    userVerification: "preferred",
+  });
+  await client.assertPasskey({
+    itemId: "pk-item",
+    credentialId: "Y3JlZA",
+    rpId: "example.com",
+    userVerified: true,
+    userVerification: "required",
+  });
+  await client.assertPasskey({ itemId: "pk-item", credentialId: "Y3JlZA", rpId: "example.com", userVerified: true });
+
+  const sent = hosts.frames
+    .filter((frame) => frame.method.startsWith("passkey_"))
+    .map((frame) => frame.params ?? {});
+  assert.deepEqual(
+    sent.map((params) => ["userVerified" in params, params.userVerification]),
+    [
+      [false, "preferred"],
+      [false, "required"],
+      [false, undefined],
+    ],
   );
 });
 
@@ -247,6 +383,7 @@ test("VaultRouter routes to native when available and auto-falls back to standal
 
 test("NativeClient and VaultRouter route passkey_list, passkey_create, and passkey_assert across Native and WASM", async () => {
   const hosts = new FakeNativeHostFactory({
+    items: [makeFullItem("native-item-1", "github.com")],
     handlers: {
       passkey_list: () => ({
         passkeys: [
@@ -415,6 +552,7 @@ function makeFullItem(id: string, host: string): VaultItem {
 
 function makeBackend() {
   const items = [makeFullItem("gh", "github.com"), makeFullItem("bank", "bank.example")];
+  const passkeys: Array<{ itemId: string; credentialId: string }> = [];
   const calls: string[] = [];
   const created: unknown[] = [];
   const updated: unknown[] = [];
@@ -500,9 +638,11 @@ function makeBackend() {
       record("searchItems");
       return [];
     },
-    async listPasskeysForRp() {
+    async listPasskeysForRp(params: { allowCredentialIds?: string[] }) {
       record("listPasskeysForRp");
-      return [];
+      return passkeys
+        .filter((entry) => !params.allowCredentialIds || params.allowCredentialIds.includes(entry.credentialId))
+        .map((entry) => ({ ...entry, itemName: entry.itemId, rpId: "github.com" }));
     },
     async createPasskey(request: unknown) {
       record("createPasskey");
@@ -567,7 +707,7 @@ function makeBackend() {
       return { ...status };
     },
   };
-  return { backend, calls, created, updated, listedUris, passkeyRequests };
+  return { backend, calls, created, updated, listedUris, passkeyRequests, items, passkeys };
 }
 
 type FrameTarget = { tabId: number; frameIds: number[] } | undefined;
@@ -652,7 +792,7 @@ test("RP IDs are normalized like rc-core: trailing dots, public suffixes", async
   );
   assert.equal(hostRes.ok, true);
   const bothRes = await ctx.router.handleRuntimeMessage(
-    { type: "vault:assertPasskey", request: { rpId: "github.com." } },
+    { type: "vault:assertPasskey", request: { itemId: "gh", rpId: "github.com." } },
     dottedHost,
   );
   assert.equal(bothRes.ok, true);
@@ -911,6 +1051,7 @@ for (const transport of ["native", "wasm"] as const) {
     assert.equal(res.ok, true);
     if (res.ok) {
       const item = res.result.item;
+      assert.ok(!isRepromptSummary(item));
       assert.equal(item.login?.password, "pw-gh");
       assert.equal(item.login?.username, "alice");
       assert.equal(item.notes, null);
@@ -1095,6 +1236,66 @@ for (const transport of ["native", "wasm"] as const) {
     assert.equal((ctx.passkeyRequests[0] as { origin: string }).origin, "https://login.github.com");
   });
 
+  test(`passkeys on reprompt items are refused by the router before the vault is asked to sign (${transport})`, async () => {
+    const ctx = await makeAuthzRouter(transport);
+    ctx.items.push({ ...makeFullItem("guarded", "github.com"), reprompt: 1 });
+    ctx.passkeys.push(
+      { itemId: "guarded", credentialId: "Z3VhcmRlZA" },
+      { itemId: "gh", credentialId: "Z2g" },
+      { itemId: "gh", credentialId: "c2hhcmVk" },
+      { itemId: "bank", credentialId: "c2hhcmVk" },
+    );
+    const page = contentSender("https://github.com/login");
+    const expectRefusal = async (
+      message: RuntimeRequest,
+      sender: Parameters<typeof ctx.router.handleRuntimeMessage>[1],
+      code: string,
+    ) => {
+      const res = await ctx.router.handleRuntimeMessage(message, sender);
+      assert.equal(res.ok, false, JSON.stringify(message));
+      if (!res.ok) {
+        assert.equal(res.error.code, code, JSON.stringify(message));
+      }
+    };
+    const assertion = (request: Record<string, unknown>) =>
+      ({
+        type: "vault:assertPasskey",
+        request: { rpId: "github.com", challenge: "Y2hhbGxlbmdl", ...request },
+      }) as RuntimeRequest;
+
+    await expectRefusal(
+      {
+        type: "vault:createPasskey",
+        request: { rpId: "github.com", userHandle: "dQ", userName: "n", targetItemId: "guarded" },
+      },
+      page,
+      "repromptRequired",
+    );
+    await expectRefusal(
+      {
+        type: "vault:createPasskey",
+        request: { rpId: "github.com", userHandle: "dQ", userName: "n", targetItemId: "guarded" },
+      },
+      popupSender,
+      "repromptRequired",
+    );
+    await expectRefusal(assertion({ itemId: "guarded", credentialId: "Z3VhcmRlZA" }), page, "repromptRequired");
+    await expectRefusal(assertion({ itemId: "guarded" }), popupSender, "repromptRequired");
+    await expectRefusal(assertion({ credentialId: "Z3VhcmRlZA" }), page, "repromptRequired");
+    await expectRefusal(assertion({ credentialId: "Z3VhcmRlZA" }), popupSender, "repromptRequired");
+    await expectRefusal(assertion({ credentialId: "bm9uZQ" }), popupSender, "notFound");
+    await expectRefusal(assertion({ credentialId: "c2hhcmVk" }), popupSender, "invalidRequest");
+    await expectRefusal(assertion({}), popupSender, "invalidRequest");
+    assert.deepEqual(ctx.passkeyRequests, []);
+
+    const resolved = await ctx.router.handleRuntimeMessage(assertion({ credentialId: "Z2g" }), page);
+    assert.equal(resolved.ok, true);
+    assert.deepEqual(
+      ctx.passkeyRequests.map((request) => (request as { itemId?: string }).itemId),
+      ["gh"],
+    );
+  });
+
   test(`extension page sender keeps full access (${transport})`, async () => {
     const ctx = await makeAuthzRouter(transport);
 
@@ -1104,11 +1305,10 @@ for (const transport of ["native", "wasm"] as const) {
     );
     assert.equal(item.ok, true);
     if (item.ok) {
-      assert.equal(
-        item.result.item.login?.fido2Credentials?.[0]?.keyValue,
-        "PRIVATE-KEY-MATERIAL",
-      );
-      assert.equal(item.result.item.notes, "private notes");
+      const released = item.result.item;
+      assert.ok(!isRepromptSummary(released));
+      assert.equal(released.login?.fido2Credentials?.[0]?.keyValue, "PRIVATE-KEY-MATERIAL");
+      assert.equal(released.notes, "private notes");
     }
     const status = await ctx.router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
     assert.equal(status.ok && status.result.email, "alice@example.com");

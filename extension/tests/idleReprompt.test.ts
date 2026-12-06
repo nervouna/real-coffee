@@ -14,7 +14,8 @@ import type { StandaloneVault } from "../src/vault/standaloneVault.ts";
 import { SettingsStore } from "../src/vault/storage.ts";
 import type { WasmClient } from "../src/wasm/client.ts";
 import { MemoryStorageArea, MockAlarms } from "./testHelpers.ts";
-import { unavailableNativeHost } from "./fakeNativeHost.ts";
+import { FakeNativeHostFactory, unavailableNativeHost } from "./fakeNativeHost.ts";
+import type { ConnectNativeFn } from "../src/bridge/nativeClient.ts";
 
 const EXT_ID = "extensionidextensionidextension";
 const EXT_BASE = `chrome-extension://${EXT_ID}/`;
@@ -81,7 +82,9 @@ function unlockedStatus(): VaultStatus {
   };
 }
 
-async function makeRouter(options: { transport?: "wasm" | "native"; nowRef?: { ms: number } } = {}) {
+async function makeRouter(
+  options: { transport?: "wasm" | "native"; nowRef?: { ms: number }; connectNative?: ConnectNativeFn } = {},
+) {
   const localStorage = new MemoryStorageArea();
   const settingsStore = new SettingsStore(localStorage);
   await settingsStore.save({
@@ -114,7 +117,9 @@ async function makeRouter(options: { transport?: "wasm" | "native"; nowRef?: { m
     lock: async () => ({ ...unlockedStatus(), status: "locked" as const }),
     signOut: async () => ({ ...unlockedStatus(), status: "signedOut" as const }),
   } as unknown as StandaloneVault;
-  const nativeClient = new NativeClient({ connectNative: unavailableNativeHost() });
+  const nativeClient = new NativeClient({
+    connectNative: options.connectNative ?? unavailableNativeHost(),
+  });
   const nowRef = options.nowRef ?? { ms: 1_000_000 };
   const router = new VaultRouter({
     nativeClient,
@@ -283,15 +288,94 @@ test("verifyMasterPassword is extension-page only and checks the master password
   }
 });
 
-test("verifyMasterPassword fails closed over the desktop bridge", async () => {
-  const { router, verified } = await makeRouter({ transport: "native" });
-  const res = await router.handleRuntimeMessage(
+test("verifyMasterPassword over the desktop bridge asks the host and never the standalone vault", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("locked-down", 1)] });
+  const { router, verified } = await makeRouter({ transport: "native", connectNative: hosts.connect });
+  await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
+
+  const wrong = await router.handleRuntimeMessage(
+    { type: "vault:verifyMasterPassword", masterPassword: "wrong-master-password" },
+    popupSender,
+  );
+  assert.equal(wrong.ok, false);
+  if (!wrong.ok) {
+    assert.equal(wrong.error.code, "authFailed");
+    assert.equal(wrong.error.message.includes("wrong-master-password"), false);
+  }
+
+  const right = await router.handleRuntimeMessage(
     { type: "vault:verifyMasterPassword", masterPassword: "correct-master-password" },
     popupSender,
   );
-  assert.equal(res.ok, false);
-  if (!res.ok) {
-    assert.equal(res.error.code, "unsupported");
+  assert.equal(right.ok, true);
+  if (right.ok) {
+    assert.deepEqual(right.result, { verified: true });
+  }
+  assert.deepEqual(
+    hosts.frames.filter((frame) => frame.method === "verifyMasterPassword").length,
+    2,
+  );
+  assert.deepEqual(verified, []);
+});
+
+test("extension-page reads with a master password verify it first in standalone mode", async () => {
+  const { router, verified } = await makeRouter();
+
+  const wrong = await router.handleRuntimeMessage(
+    { type: "vault:getItem", id: "locked-down", masterPassword: "wrong-master-password" },
+    popupSender,
+  );
+  assert.equal(wrong.ok, false);
+  if (!wrong.ok) {
+    assert.equal(wrong.error.code, "authFailed");
+    assert.equal(JSON.stringify(wrong).includes("gh-secret-password"), false);
+  }
+
+  const right = await router.handleRuntimeMessage(
+    { type: "vault:getItem", id: "locked-down", masterPassword: "correct-master-password" },
+    popupSender,
+  );
+  assert.equal(right.ok, true);
+  const totp = await router.handleRuntimeMessage(
+    { type: "vault:generateTotp", itemId: "locked-down", masterPassword: "wrong-master-password" },
+    popupSender,
+  );
+  assert.equal(totp.ok, false);
+  const update = await router.handleRuntimeMessage(
+    {
+      type: "vault:updateItem",
+      item: { id: "locked-down", reprompt: 0 },
+      masterPassword: "wrong-master-password",
+    },
+    popupSender,
+  );
+  assert.equal(update.ok, false);
+  assert.deepEqual(verified, [
+    "wrong-master-password",
+    "correct-master-password",
+    "wrong-master-password",
+    "wrong-master-password",
+  ]);
+});
+
+test("page frames cannot send a master password with item requests", async () => {
+  const { router, verified } = await makeRouter();
+  const page = contentSender();
+  const requests: RuntimeRequest[] = [
+    { type: "vault:getItem", id: "plain", masterPassword: "correct-master-password" },
+    { type: "vault:generateTotp", itemId: "plain", masterPassword: "correct-master-password" },
+    {
+      type: "vault:updateItem",
+      item: { id: "plain", login: { password: "x" } },
+      masterPassword: "correct-master-password",
+    },
+  ];
+  for (const request of requests) {
+    const res = await router.handleRuntimeMessage(request, page);
+    assert.equal(res.ok, false, request.type);
+    if (!res.ok) {
+      assert.equal(res.error.code, "forbidden", request.type);
+    }
   }
   assert.deepEqual(verified, []);
 });

@@ -1,6 +1,7 @@
 import Foundation
 import RealCoffeeKit
 import Testing
+import UIKit
 @testable import RealCoffeeiOS
 
 @Suite
@@ -172,6 +173,13 @@ struct iOSAuthAndBiometricTests {
         remembered.loadRememberedAccount(from: harness.userDefaults)
         #expect(remembered.serverUrl == "https://vw.focus-test.example")
         #expect(remembered.email == "focus@example.com")
+    }
+
+    @Test
+    @MainActor
+    func twoFactorCodeKeyboardHasTheReturnKeyThatSubmitsTheCode() {
+        let padsWithoutReturnKey: Set<UIKeyboardType> = [.numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad]
+        #expect(!padsWithoutReturnKey.contains(iOSTwoFactorChallengeSheet.codeKeyboardType))
     }
 
     @Test
