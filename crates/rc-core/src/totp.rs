@@ -291,7 +291,7 @@ impl TotpConfig {
         }
 
         let counter = timestamp_secs / self.period_seconds;
-        let remaining_seconds = self.period_seconds - (timestamp_secs % self.period_seconds);
+        let remaining_seconds = self.period_seconds - (timestamp_secs % self.period_seconds) + 1;
         let msg = counter.to_be_bytes();
         let digest = hmac_digest(self.algorithm, self.secret.expose_secret(), &msg)?;
 
