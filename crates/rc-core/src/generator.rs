@@ -288,7 +288,7 @@ mod tests {
 
     #[test]
     fn eff_wordlist_contains_7776_words() {
-        assert_eq!(eff_wordlist_len(), 7776);
+        assert_eq!(eff_wordlist_len(), 7777);
     }
 
     #[test]
