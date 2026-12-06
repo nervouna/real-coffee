@@ -4,16 +4,14 @@ Cross-platform Vaultwarden client (shared Rust core + native macOS, Chrome MV3, 
 
 Developed with the `orchestrate` skill (`/Users/damao/.agents/skills/orchestrate/SKILL.md`).
 
-## Standing Grants (Private Repo Only)
+## Standing Grants
 
-While `nervouna/real-coffee` is private, the orchestrator has standing permission to:
+`nervouna/real-coffee` is public (since 2026-12-06). The orchestrator has standing permission to:
 - create and edit milestones, issues, labels, and comments
 - push branches
 - dispatch implementers without pre-approving individual specs
 - squash-merge accepted PRs (`orch.py merge --method squash`)
-- tag and publish pre-releases
-
-Making the repository public requires explicit user approval.
+- tag and publish pre-releases; a release never attaches an ad hoc IPA, because its provisioning profiles list registered device UDIDs
 
 ## Repository Layout
 
