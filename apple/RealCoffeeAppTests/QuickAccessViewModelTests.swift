@@ -392,7 +392,7 @@ struct QuickAccessViewModelTests {
         let (harness, vm) = try await Self.presentRepromptLogin()
         defer { harness.cleanup() }
         let hostingView = NSHostingView(rootView: QuickAccessView(store: harness.store, viewModel: vm))
-        let window = NSWindow(
+        let window = QuickAccessPanel(
             contentRect: NSRect(origin: .zero, size: QuickAccessPanelController.defaultPanelSize),
             styleMask: [.borderless],
             backing: .buffered,
@@ -400,10 +400,14 @@ struct QuickAccessViewModelTests {
         )
         window.isReleasedWhenClosed = false
         window.contentView = hostingView
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
 
         let beforePrompt = try await Self.renderedTextFields(in: hostingView)
         #expect(beforePrompt.count == 1)
         #expect(beforePrompt.allSatisfy { !($0 is NSSecureTextField) })
+        await Self.waitForFocus(in: window, on: beforePrompt.first)
         #expect(Self.focusedTextField(in: window) === beforePrompt.first)
 
         vm.updateSearchQuery("bank", in: harness.store)
@@ -411,12 +415,14 @@ struct QuickAccessViewModelTests {
         let whilePending = try await Self.renderedTextFields(in: hostingView)
         #expect(whilePending.count == 1)
         #expect(whilePending.allSatisfy { $0 is NSSecureTextField })
+        await Self.waitForFocus(in: window, on: whilePending.first)
         #expect(Self.focusedTextField(in: window) === whilePending.first)
 
         vm.dismiss()
         let afterDismissal = try await Self.renderedTextFields(in: hostingView)
         #expect(afterDismissal.count == 1)
         #expect(afterDismissal.allSatisfy { !($0 is NSSecureTextField) })
+        await Self.waitForFocus(in: window, on: afterDismissal.first)
         #expect(Self.focusedTextField(in: window) === afterDismissal.first)
         withExtendedLifetime(window) {}
     }
@@ -459,6 +465,14 @@ struct QuickAccessViewModelTests {
             return editor.delegate as? NSTextField
         }
         return window.firstResponder as? NSTextField
+    }
+
+    @MainActor
+    private static func waitForFocus(in window: NSWindow, on field: NSTextField?) async {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while focusedTextField(in: window) !== field, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
     }
 
     @MainActor
