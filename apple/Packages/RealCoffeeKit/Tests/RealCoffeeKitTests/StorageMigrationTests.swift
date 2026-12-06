@@ -208,7 +208,7 @@ struct StorageMigrationTests {
     }
 
     @Test
-    func concurrentMigrationsMoveTheStoreExactlyOnce() throws {
+    func concurrentMigrationsMoveTheStoreExactlyOnce() async throws {
         let dirs = try makeDirectories()
         defer { try? FileManager.default.removeItem(at: dirs.root) }
         let legacy = try LiveLegacyDatabase(
@@ -219,9 +219,11 @@ struct StorageMigrationTests {
         defer { legacy.close() }
         let results = ResultsBox()
 
-        DispatchQueue.concurrentPerform(iterations: 6) { _ in
-            let outcome = try? StorageMigration().migrate(from: dirs.source, to: dirs.destination)
-            results.append(outcome)
+        try await BlockingWork.run {
+            DispatchQueue.concurrentPerform(iterations: 6) { _ in
+                let outcome = try? StorageMigration().migrate(from: dirs.source, to: dirs.destination)
+                results.append(outcome)
+            }
         }
 
         let outcomes = results.values

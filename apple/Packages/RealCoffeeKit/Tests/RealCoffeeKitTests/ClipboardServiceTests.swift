@@ -46,9 +46,8 @@ struct ClipboardServiceTests {
         service.copySensitive("EphemeralSecret")
         #expect(pasteboard.string(forType: .string) == "EphemeralSecret")
 
-        try await Task.sleep(for: .milliseconds(160))
+        _ = try await eventually { pasteboard.string(forType: .string) == nil ? true : nil }
 
-        #expect(pasteboard.string(forType: .string) == nil)
         #expect((pasteboard.types ?? []).isEmpty)
     }
 
@@ -91,14 +90,13 @@ struct ClipboardServiceTests {
         defer { pasteboard.releaseGlobally() }
 
         let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.05)
+        let copiedAt = ContinuousClock.now
         service.copySensitive("FirstSecret")
         service.copySensitive("SecondSecret", timeoutSeconds: 2.0)
-
-        try await Task.sleep(for: .milliseconds(200))
         #expect(pasteboard.string(forType: .string) == "SecondSecret")
 
-        try await Task.sleep(for: .milliseconds(2200))
-        #expect(pasteboard.string(forType: .string) == nil)
+        _ = try await eventually { pasteboard.string(forType: .string) == nil ? true : nil }
+        #expect(ContinuousClock.now - copiedAt >= .seconds(2))
     }
     #elseif os(iOS)
     private func makeTestPasteboard() -> UIPasteboard {
@@ -116,9 +114,8 @@ struct ClipboardServiceTests {
         #expect(pasteboard.changeCount == count)
         #expect(pasteboard.string == "SuperSecret#2026")
 
-        try await Task.sleep(for: .milliseconds(180))
+        _ = try await eventually { pasteboard.string == nil ? true : nil }
 
-        #expect(pasteboard.string == nil)
         #expect(pasteboard.items.isEmpty)
     }
 
@@ -160,16 +157,16 @@ struct ClipboardServiceTests {
         defer { UIPasteboard.remove(withName: pasteboard.name) }
 
         let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.05)
+        let copiedAt = ContinuousClock.now
         service.copySensitive("FirstSecret")
         let secondCount = service.copySensitive("SecondSecret", timeoutSeconds: 2.0)
 
-        try await Task.sleep(for: .milliseconds(200))
         #expect(pasteboard.string == "SecondSecret")
         #expect(!service.clearIfUnchanged(expectedChangeCount: secondCount - 1))
         #expect(pasteboard.string == "SecondSecret")
 
-        try await Task.sleep(for: .milliseconds(2200))
-        #expect(pasteboard.string == nil)
+        _ = try await eventually { pasteboard.string == nil ? true : nil }
+        #expect(ContinuousClock.now - copiedAt >= .seconds(2))
 
         let plainCount = service.copyPlain("PlainValue")
         #expect(pasteboard.string == "PlainValue")

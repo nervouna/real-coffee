@@ -28,14 +28,45 @@ final class OneShotGate: @unchecked Sendable {
         }
     }
 
-    func waitUntilEntered() async throws {
+    func waitUntilEntered(count: Int = 1) async throws {
         for _ in 0..<2000 {
-            if enteredCount > 0 {
+            if enteredCount >= count {
                 return
             }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         throw POSIXError(.ETIMEDOUT)
+    }
+}
+
+final class Watchdog: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var didFire = false
+    private var isCancelled = false
+
+    init(after interval: TimeInterval, _ release: @escaping @Sendable () -> Void) {
+        let deadline = Date(timeIntervalSinceNow: interval)
+        Thread { [self] in
+            condition.lock()
+            while !isCancelled && condition.wait(until: deadline) {}
+            let fires = !isCancelled
+            didFire = fires
+            condition.unlock()
+            if fires {
+                release()
+            }
+        }.start()
+    }
+
+    var fired: Bool {
+        condition.withLock { didFire }
+    }
+
+    func cancel() {
+        condition.withLock {
+            isCancelled = true
+            condition.broadcast()
+        }
     }
 }
 
