@@ -178,6 +178,14 @@ final class StructuredApiKeyEditorViewModel {
         let initialExtras: [UUID: EditableApiKeyExtraField]
     }
 
+    private struct SlotMaterialization {
+        let slot: StructuredApiKeyDetails.Slot
+        let displayed: String
+        let candidateFields: [FfiVaultField]
+    }
+
+    private static let fallbackPrimaryFieldName = "api_key"
+
     private static let addedMetadataFieldNames: [(slot: StructuredApiKeyDetails.Slot, name: String)] = [
         (.provider, "provider"),
         (.env, "env"),
@@ -284,7 +292,7 @@ final class StructuredApiKeyEditorViewModel {
         self.baseline = EditBaseline(
             details: parsed,
             slotFieldIndices: slotFieldIndices,
-            addedPrimaryFieldName: selection.indices[.apiKey].map { candidates[$0].name } ?? "api_key",
+            addedPrimaryFieldName: selection.indices[.apiKey].map { candidates[$0].name } ?? Self.fallbackPrimaryFieldName,
             extraFieldIndices: extraFieldIndices,
             initialExtras: Dictionary(extras.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         )
@@ -394,7 +402,7 @@ final class StructuredApiKeyEditorViewModel {
         return NewFfiApiKeyNote(
             name: trimmedName,
             credential: apiKey,
-            credentialFieldName: "api_key",
+            credentialFieldName: Self.fallbackPrimaryFieldName,
             extraFields: builtExtras,
             notes: trimmedNotes.isEmpty ? nil : notes,
             folderId: folderId,
@@ -483,42 +491,71 @@ final class StructuredApiKeyEditorViewModel {
             }
         }
 
-        if baseline.slotFieldIndices[.apiKey] == nil && apiKey != baseline.details.apiKey {
-            nextFields.append(
-                FfiVaultField(
-                    name: baseline.addedPrimaryFieldName,
-                    fieldType: .hidden,
-                    value: apiKey,
-                    linkedId: nil
-                )
-            )
-        }
-
-        let edited = editedDetails
-        for entry in Self.addedMetadataFieldNames where baseline.slotFieldIndices[entry.slot] == nil {
-            let value = edited.value(for: entry.slot)
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard value != baseline.details.value(for: entry.slot), !trimmed.isEmpty else {
-                continue
-            }
-            nextFields.append(FfiVaultField(name: entry.name, fieldType: .text, value: trimmed, linkedId: nil))
-        }
-
-        for extra in extraFields where baseline.extraFieldIndices[extra.id] == nil {
+        let addedExtras: [FfiVaultField] = extraFields.compactMap { extra in
             let extraName = extra.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !extraName.isEmpty else {
-                continue
+            guard baseline.extraFieldIndices[extra.id] == nil, !extraName.isEmpty else {
+                return nil
             }
-            nextFields.append(
-                FfiVaultField(
-                    name: extraName,
-                    fieldType: extra.secret ? .hidden : .text,
-                    value: extra.value.isEmpty ? nil : extra.value,
-                    linkedId: nil
-                )
+            return FfiVaultField(
+                name: extraName,
+                fieldType: extra.secret ? .hidden : .text,
+                value: extra.value.isEmpty ? nil : extra.value,
+                linkedId: nil
             )
         }
 
+        var materialized: [FfiVaultField] = []
+        for plan in unbackedSlotMaterializations(baseline: baseline) {
+            let kept = nextFields + materialized
+            func yieldsDisplayedValue(adding added: [FfiVaultField]) -> Bool {
+                let candidate = updatedItem(from: existing, trimmedName: trimmedName, fields: kept + added + addedExtras)
+                return Self.parsedValue(of: candidate, for: plan.slot) == plan.displayed
+            }
+            guard !yieldsDisplayedValue(adding: []) else {
+                continue
+            }
+            let preferred = plan.candidateFields.dropLast().first { yieldsDisplayedValue(adding: [$0]) }
+            if let field = preferred ?? plan.candidateFields.last {
+                materialized.append(field)
+            }
+        }
+
+        return updatedItem(from: existing, trimmedName: trimmedName, fields: nextFields + materialized + addedExtras)
+    }
+
+    private func unbackedSlotMaterializations(baseline: EditBaseline) -> [SlotMaterialization] {
+        let primary = SlotMaterialization(
+            slot: .apiKey,
+            displayed: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            candidateFields: [baseline.addedPrimaryFieldName, Self.fallbackPrimaryFieldName].map {
+                FfiVaultField(name: $0, fieldType: .hidden, value: apiKey, linkedId: nil)
+            }
+        )
+        let edited = editedDetails
+        let metadata = Self.addedMetadataFieldNames.map { entry in
+            let trimmed = edited.value(for: entry.slot).trimmingCharacters(in: .whitespacesAndNewlines)
+            return SlotMaterialization(
+                slot: entry.slot,
+                displayed: trimmed,
+                candidateFields: [FfiVaultField(name: entry.name, fieldType: .text, value: trimmed, linkedId: nil)]
+            )
+        }
+        return ([primary] + metadata).filter {
+            baseline.slotFieldIndices[$0.slot] == nil && !$0.displayed.isEmpty
+        }
+    }
+
+    private static func parsedValue(of item: FfiVaultItem, for slot: StructuredApiKeyDetails.Slot) -> String {
+        StructuredApiKeyDetails.parse(from: item, extracted: RealCoffeeCore.extractApiKeyNote(item))
+            .value(for: slot)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func updatedItem(
+        from existing: FfiVaultItem,
+        trimmedName: String,
+        fields: [FfiVaultField]
+    ) -> FfiVaultItem {
         let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         return FfiVaultItem(
             id: existing.id,
@@ -529,7 +566,7 @@ final class StructuredApiKeyEditorViewModel {
             notes: trimmedNotes.isEmpty ? nil : notes,
             favorite: favorite,
             reprompt: existing.reprompt,
-            fields: nextFields,
+            fields: fields,
             login: existing.login,
             secureNote: existing.secureNote ?? FfiVaultSecureNote(noteType: 0),
             card: existing.card,
