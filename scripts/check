@@ -7,6 +7,7 @@ app_derived_data="${repo_root}/build/DerivedData/RealCoffee"
 kit_derived_data="${repo_root}/build/DerivedData/RealCoffeeKit"
 
 python3 scripts/lint_no_comments.py
+python3 scripts/lint_forbidden.py
 python3 -m unittest discover -s scripts -p 'test_lint_*.py'
 python3 -m unittest discover -s scripts -p 'test_cleanup_*.py'
 

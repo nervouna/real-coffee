@@ -1,4 +1,10 @@
-import type { PasskeySummary, VaultErrorCode } from "../shared/types.ts";
+import {
+  requiresReprompt,
+  type ActiveVaultTransport,
+  type PasskeySummary,
+  type UserVerificationPreference,
+  type VaultErrorCode,
+} from "../shared/types.ts";
 import {
   WEBAUTHN_BRIDGE_CHANNEL,
   normalizeRpId,
@@ -21,6 +27,25 @@ export interface WebAuthnBridgeOptions {
 }
 
 const SUPPORTED_COSE_ALGORITHMS = new Set<number>([-7, -8]);
+
+type CeremonyAccess = "fallback" | "aborted" | { verified: boolean; transport: ActiveVaultTransport };
+
+type CeremonyVerification =
+  | { userVerification: UserVerificationPreference }
+  | { userVerified: boolean };
+
+function ceremonyVerification(
+  access: { verified: boolean; transport: ActiveVaultTransport },
+  requirement: UserVerificationPreference,
+): CeremonyVerification | null {
+  if (access.transport === "native") {
+    return { userVerification: requirement };
+  }
+  if (requirement === "required" && !access.verified) {
+    return null;
+  }
+  return { userVerified: access.verified };
+}
 
 function isMainToIsolatedMessage(data: unknown): data is WebAuthnMainToIsolatedMessage {
   if (!data || typeof data !== "object") {
@@ -235,7 +260,7 @@ export class WebAuthnBridge {
     mode: "create" | "get",
     rpId: string,
     signal: AbortSignal,
-  ): Promise<"unlocked" | "verified" | "fallback" | "aborted"> {
+  ): Promise<CeremonyAccess> {
     let lockErrorMessage: string | null = null;
     let sawLocked = false;
 
@@ -253,7 +278,7 @@ export class WebAuthnBridge {
         return "fallback";
       }
       if (status.status === "unlocked") {
-        return sawLocked ? "verified" : "unlocked";
+        return { verified: sawLocked, transport: status.transport };
       }
       sawLocked = true;
 
@@ -281,7 +306,7 @@ export class WebAuthnBridge {
         }
         if (unlockRes.ok) {
           if (unlockRes.result.status === "unlocked") {
-            return "verified";
+            return { verified: true, transport: unlockRes.result.transport };
           }
           lockErrorMessage = null;
           continue;
@@ -326,15 +351,15 @@ export class WebAuthnBridge {
       return this.fallbackResponse(requestId);
     }
 
-    const unlockState = await this.ensureUnlockedForCeremony("get", rpId, signal);
-    if (unlockState === "aborted") {
+    const access = await this.ensureUnlockedForCeremony("get", rpId, signal);
+    if (access === "aborted") {
       return null;
     }
-    if (unlockState === "fallback") {
+    if (access === "fallback") {
       return this.fallbackResponse(requestId);
     }
-    const userVerified = unlockState === "verified";
-    if (options.userVerification === "required" && !userVerified) {
+    const verification = ceremonyVerification(access, options.userVerification);
+    if (!verification) {
       return this.fallbackResponse(requestId);
     }
 
@@ -378,7 +403,7 @@ export class WebAuthnBridge {
         challenge: options.challenge,
         origin: originCtx.origin,
         crossOrigin: originCtx.crossOrigin,
-        userVerified,
+        ...verification,
       },
     });
     if (signal.aborted || this.destroyed) {
@@ -417,15 +442,15 @@ export class WebAuthnBridge {
       return this.fallbackResponse(requestId);
     }
 
-    const unlockState = await this.ensureUnlockedForCeremony("create", rpId, signal);
-    if (unlockState === "aborted") {
+    const access = await this.ensureUnlockedForCeremony("create", rpId, signal);
+    if (access === "aborted") {
       return null;
     }
-    if (unlockState === "fallback") {
+    if (access === "fallback") {
       return this.fallbackResponse(requestId);
     }
-    const userVerified = unlockState === "verified";
-    if (options.userVerification === "required" && !userVerified) {
+    const verification = ceremonyVerification(access, options.userVerification);
+    if (!verification) {
       return this.fallbackResponse(requestId);
     }
 
@@ -462,7 +487,7 @@ export class WebAuthnBridge {
       return null;
     }
     const existingLogins = itemsRes.ok
-      ? itemsRes.result.items.filter((item) => item.cipherType === "login")
+      ? itemsRes.result.items.filter((item) => item.cipherType === "login" && !requiresReprompt(item))
       : [];
 
     const decision = await this.withAbortCancellation(signal, () =>
@@ -494,7 +519,7 @@ export class WebAuthnBridge {
         crossOrigin: originCtx.crossOrigin,
         pubKeyCredParams: options.pubKeyCredParams,
         discoverable: options.discoverable,
-        userVerified,
+        ...verification,
         excludeCredentialIds: options.excludeCredentialIds,
         targetItemId: decision.targetItemId,
         itemName: decision.itemName,

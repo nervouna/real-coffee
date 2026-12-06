@@ -8,7 +8,7 @@ final class BiometricKeyExecutor {
         let previous = tail
         let task = Task.detached(priority: .userInitiated) { () throws -> T in
             await previous?.value
-            return try work()
+            return try await BlockingWork.run(work)
         }
         tail = Task { _ = await task.result }
         return task

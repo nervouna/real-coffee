@@ -18,6 +18,7 @@ import type {
   VaultStatus,
 } from "../src/shared/types.ts";
 import {
+  WEBAUTHN_BRIDGE_CHANNEL,
   base64UrlToArrayBuffer,
   bufferSourceToBase64Url,
   bytesToBase64Url,
@@ -335,6 +336,26 @@ test("MAIN-world interception + Shadow DOM prompt handles Touch ID unlock, passk
     };
 
     const nativeHosts = new FakeNativeHostFactory({
+      items: [
+        {
+          id: "native-pk-item",
+          organizationId: null,
+          folderId: null,
+          cipherType: "login",
+          name: "Example Corp",
+          notes: null,
+          favorite: false,
+          reprompt: null,
+          fields: [],
+          login: { username: "alice@example.com", password: null, totp: null, uris: [] },
+          secureNote: null,
+          card: null,
+          identity: null,
+          revisionDate: null,
+          creationDate: null,
+          deletedDate: null,
+        },
+      ],
       handlers: {
         passkey_list: () => ({ passkeys: [passkeySummary] }),
         passkey_assert: async (frame) => {
@@ -846,6 +867,174 @@ test("Standalone WASM locked state prompts to retry after unlock and signedOut f
       assert.equal(nativeFallbackCalls, 2);
     } finally {
       interceptor.uninstall();
+      bridge.destroy();
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("over the desktop bridge an unlocked vault asks the host to verify the user instead of falling back or asserting it", async () => {
+  const restore = installDomGlobals();
+  try {
+    const doc = new MockDocument();
+    doc.location.href = "https://app.example.com/login";
+    doc.location.origin = "https://app.example.com";
+    doc.location.hostname = "app.example.com";
+    const win = new MockWindowChannel("https://app.example.com", "app.example.com");
+    const nativeHosts = new FakeNativeHostFactory({
+      items: [
+        {
+          id: "pk-item",
+          organizationId: null,
+          folderId: null,
+          cipherType: "login",
+          name: "Example Corp",
+          notes: null,
+          favorite: false,
+          reprompt: null,
+          fields: [],
+          login: {
+            username: "alice@example.com",
+            password: null,
+            totp: null,
+            uris: [{ uri: "https://app.example.com", matchType: null }],
+          },
+          secureNote: null,
+          card: null,
+          identity: null,
+          revisionDate: null,
+          creationDate: null,
+          deletedDate: null,
+        },
+      ],
+      handlers: {
+        passkey_list: () => ({
+          passkeys: [
+            {
+              itemId: "pk-item",
+              itemName: "Example Corp",
+              username: "alice@example.com",
+              credentialId: "Y3JlZA",
+              vaultCredentialId: null,
+              rpId: "example.com",
+              rpName: "Example",
+              userName: "alice@example.com",
+              userDisplayName: "Alice",
+              creationDate: null,
+              discoverable: true,
+              credentialIndex: 0,
+            },
+          ],
+        }),
+        passkey_assert: () => ({ itemId: "pk-item", itemName: "Example Corp", id: "Y3JlZA" }),
+        passkey_create: () => ({ itemId: "pk-item", itemName: "Example Corp", id: "bmV3" }),
+      },
+    });
+    const nativeClient = new NativeClient({ connectNative: nativeHosts.connect });
+    await nativeClient.unlockWithBiometrics();
+    const settingsStore = new SettingsStore(new MemoryStorageArea());
+    await settingsStore.save({ transportPreference: "native" });
+    const extensionId = "extensionidextensionidextension";
+    const router = new VaultRouter({
+      nativeClient,
+      standaloneVault: {} as StandaloneVault,
+      wasmClient: {} as WasmClient,
+      settingsStore,
+      alarms: new MockAlarms(),
+      runtimeIdentity: { id: extensionId, baseUrl: `chrome-extension://${extensionId}/` },
+    });
+    const pageSender = {
+      id: extensionId,
+      url: "https://app.example.com/login",
+      origin: "https://app.example.com",
+      frameId: 0,
+      tab: { id: 3 },
+    };
+    const prompt = new PasskeyPrompt(doc as unknown as Document, { interactionDelayMs: 0 });
+    const bridge = new WebAuthnBridge({
+      win: win as unknown as Window,
+      doc: doc as unknown as Document,
+      prompt,
+      sendRuntimeMessage: async <K extends RuntimeRequest["type"]>(
+        request: Extract<RuntimeRequest, { type: K }>,
+      ): Promise<RuntimeResponseFor<K>> =>
+        (await router.handleRuntimeMessage(request, pageSender)) as RuntimeResponseFor<K>,
+    });
+    bridge.attach();
+    const responses: Array<{ requestId: string; outcome?: string }> = [];
+    win.addEventListener("message", (event) => {
+      const data = event.data as { direction?: string; kind?: string; requestId: string; outcome?: string };
+      if (data.direction === "to-main" && data.kind === "response") {
+        responses.push(data);
+      }
+    });
+    const outcome = async (requestId: string, confirmText: string): Promise<string | undefined> => {
+      const shadow = await waitForShadowMatch(prompt, (root) => root.textContent.includes(confirmText));
+      const confirm = shadow.querySelector('[data-action="confirm"]') as HTMLElement | null;
+      assert.ok(confirm);
+      userClick(confirm);
+      for (let i = 0; i < 40; i += 1) {
+        const found = responses.find((entry) => entry.requestId === requestId);
+        if (found) {
+          return found.outcome;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      return undefined;
+    };
+
+    try {
+      win.postMessage({
+        channel: WEBAUTHN_BRIDGE_CHANNEL,
+        direction: "to-isolated",
+        requestId: "get-required",
+        kind: "get",
+        options: {
+          rpId: "example.com",
+          challenge: "Y2hhbGxlbmdl",
+          allowCredentialIds: [],
+          userVerification: "required",
+        },
+      });
+      assert.equal(await outcome("get-required", "Choose a passkey"), "fulfilled");
+
+      win.postMessage({
+        channel: WEBAUTHN_BRIDGE_CHANNEL,
+        direction: "to-isolated",
+        requestId: "create-required",
+        kind: "create",
+        options: {
+          rpId: "example.com",
+          rpName: "Example",
+          userHandle: "dXNlcg",
+          userName: "alice@example.com",
+          userDisplayName: "Alice",
+          challenge: "Y2hhbGxlbmdl",
+          pubKeyCredParams: [-7],
+          discoverable: true,
+          userVerification: "required",
+          excludeCredentialIds: [],
+          credPropsRequested: false,
+        },
+      });
+      assert.equal(await outcome("create-required", "Save passkey to Real Coffee?"), "fulfilled");
+
+      const ceremonies = nativeHosts.frames.filter(
+        (frame) => frame.method === "passkey_assert" || frame.method === "passkey_create",
+      );
+      assert.deepEqual(
+        ceremonies.map((frame) => [
+          frame.method,
+          frame.params?.userVerification,
+          "userVerified" in (frame.params ?? {}),
+        ]),
+        [
+          ["passkey_assert", "required", false],
+          ["passkey_create", "required", false],
+        ],
+      );
+    } finally {
       bridge.destroy();
     }
   } finally {

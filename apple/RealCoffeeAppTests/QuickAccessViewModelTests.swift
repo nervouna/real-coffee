@@ -427,6 +427,38 @@ struct QuickAccessViewModelTests {
         withExtendedLifetime(window) {}
     }
 
+    @Test
+    @MainActor
+    func focusMovedOffTheSearchFieldIsNotTakenBack() async throws {
+        let (harness, vm) = try await Self.presentRepromptLogin()
+        defer { harness.cleanup() }
+        let hostingView = NSHostingView(rootView: QuickAccessView(store: harness.store, viewModel: vm))
+        let window = QuickAccessPanel(
+            contentRect: NSRect(origin: .zero, size: QuickAccessPanelController.defaultPanelSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = hostingView
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        let fields = try await Self.renderedTextFields(in: hostingView)
+        #expect(fields.count == 1)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while Self.focusedTextField(in: window) !== fields.first, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(Self.focusedTextField(in: window) === fields.first)
+
+        #expect(window.makeFirstResponder(nil))
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(Self.focusedTextField(in: window) == nil)
+        withExtendedLifetime(window) {}
+    }
+
     @MainActor
     private static func focusedTextField(in window: NSWindow) -> NSTextField? {
         if let editor = window.firstResponder as? NSText {

@@ -150,6 +150,29 @@ export interface VaultItemSummary {
   matchedFields: MatchedField[];
 }
 
+export interface RepromptItemSummary {
+  id: string;
+  name: string;
+  cipherType: CipherType;
+  folderId: string | null;
+  favorite: boolean;
+  reprompt: number | null;
+  username: string | null;
+  uris: VaultLoginUri[];
+  hasTotp: boolean;
+  requiresReprompt: true;
+}
+
+export type ReleasedVaultItem = VaultItem | RepromptItemSummary;
+
+export function isRepromptSummary(item: ReleasedVaultItem): item is RepromptItemSummary {
+  return "requiresReprompt" in item && item.requiresReprompt === true;
+}
+
+export function requiresReprompt(item: { reprompt: number | null; requiresReprompt?: boolean }): boolean {
+  return item.requiresReprompt === true || (item.reprompt ?? 0) !== 0;
+}
+
 export interface NewVaultLogin {
   username?: string | null;
   password?: string | null;
@@ -417,6 +440,8 @@ export interface PasskeyListParams {
   allowCredentialIds?: string[];
 }
 
+export type UserVerificationPreference = "required" | "preferred" | "discouraged";
+
 export interface PasskeyCreateParams {
   rpId: string;
   rpName?: string | null;
@@ -431,6 +456,7 @@ export interface PasskeyCreateParams {
   pubKeyCredParams?: number[];
   discoverable?: boolean;
   userVerified?: boolean;
+  userVerification?: UserVerificationPreference;
   creationDate?: string | null;
   targetItemId?: string | null;
   itemName?: string | null;
@@ -460,6 +486,7 @@ export interface PasskeyAssertParams {
   clientDataJson?: string | null;
   clientDataHash?: string | null;
   userVerified?: boolean;
+  userVerification?: UserVerificationPreference;
 }
 
 export interface PasskeyAssertResult {

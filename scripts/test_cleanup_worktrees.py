@@ -83,6 +83,41 @@ class CleanupWorktreesTest(unittest.TestCase):
         run_git(wt_path, "config", "user.name", "Test User")
         return wt_path
 
+    def create_agent_worktree(self, agent_id: str, branch: str | None = None) -> pathlib.Path:
+        wt_path = self.repo / ".claude" / "worktrees" / f"agent-{agent_id}"
+        run_git(
+            self.repo,
+            "worktree",
+            "add",
+            "-b",
+            f"worktree-agent-{agent_id}",
+            str(wt_path),
+            "origin/main",
+        )
+        run_git(wt_path, "config", "user.email", "test@example.com")
+        run_git(wt_path, "config", "user.name", "Test User")
+        if branch:
+            run_git(wt_path, "switch", "-c", branch)
+        return wt_path
+
+    def merge_agent_work(self, wt_path: pathlib.Path, branch: str) -> None:
+        (wt_path / f"{branch}.txt").write_text("work\n", encoding="utf-8")
+        run_git(wt_path, "add", f"{branch}.txt")
+        run_git(wt_path, "commit", "-m", f"work {branch}")
+        run_git(self.repo, "merge", "--ff-only", branch)
+        run_git(self.repo, "push", "origin", "main")
+
+    def lock_agent_worktree(self, wt_path: pathlib.Path, reason: str) -> None:
+        run_git(self.repo, "worktree", "lock", "--reason", reason, str(wt_path))
+
+    def exited_pid(self) -> int:
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=10)
+        return proc.pid
+
+    def branch_exists(self, branch: str) -> bool:
+        return bool(run_git(self.repo, "branch", "--list", branch))
+
     def invoke_cli(self, *extra_args: str) -> dict:
         script = SCRIPTS_DIR / "cleanup-worktrees.sh"
         res = subprocess.run(
@@ -174,6 +209,36 @@ class CleanupWorktreesTest(unittest.TestCase):
         skipped_by_path = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
         self.assertIn(str(unmerged_wt), skipped_by_path)
         self.assertIn(str(dirty_wt), skipped_by_path)
+
+    def test_agent_worktree_derived_data_follows_worktree_removal(self) -> None:
+        merged = self.create_agent_worktree("jjj111", "40-merged")
+        self.merge_agent_work(merged, "40-merged")
+        live = self.create_agent_worktree("jjj222", "41-live")
+        (live / "dirty.txt").write_text("wip\n", encoding="utf-8")
+        gone = self.repo / ".claude" / "worktrees" / "agent-jjj333"
+
+        removed_dd = write_derived_data_entry(
+            self.derived_data_dir, "RealCoffee-agentmerged", merged / "apple" / "RealCoffee.xcodeproj"
+        )
+        gone_dd = write_derived_data_entry(
+            self.derived_data_dir, "RealCoffeeKit-agentgone", gone / "apple" / "Packages" / "RealCoffeeKit"
+        )
+        live_dd = write_derived_data_entry(
+            self.derived_data_dir, "RealCoffee-agentlive", live / "apple" / "RealCoffee.xcodeproj"
+        )
+        main_dd = write_derived_data_entry(
+            self.derived_data_dir, "RealCoffee-mainco", self.repo / "apple" / "RealCoffee.xcodeproj"
+        )
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(
+            sorted(summary["removedDerivedData"]), sorted([str(removed_dd), str(gone_dd)])
+        )
+        self.assertFalse(removed_dd.exists())
+        self.assertFalse(gone_dd.exists())
+        self.assertTrue(live_dd.exists())
+        self.assertTrue(main_dd.exists())
 
     def test_derived_data_cleanup_scope_and_preservations(self) -> None:
         existing_wt = self.create_worktree("14-active", "14-active")
@@ -381,6 +446,153 @@ class CleanupWorktreesTest(unittest.TestCase):
         self.assertEqual(summary["removedBranches"], ["19-squash"])
         self.assertFalse(squash_wt.exists())
         self.assertTrue(ahead_wt.exists())
+
+    def test_merged_agent_worktree_is_removed_with_isolation_branch(self) -> None:
+        wt = self.create_agent_worktree("aaa111", "30-merged")
+        self.merge_agent_work(wt, "30-merged")
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedWorktrees"], [str(wt)])
+        self.assertEqual(
+            sorted(summary["removedBranches"]), ["30-merged", "worktree-agent-aaa111"]
+        )
+        self.assertFalse(wt.exists())
+        self.assertFalse(self.branch_exists("30-merged"))
+        self.assertFalse(self.branch_exists("worktree-agent-aaa111"))
+
+    def test_agent_worktree_with_uncommitted_changes_is_skipped(self) -> None:
+        wt = self.create_agent_worktree("bbb222", "31-dirty")
+        self.merge_agent_work(wt, "31-dirty")
+        (wt / "dirty.txt").write_text("wip\n", encoding="utf-8")
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedWorktrees"], [])
+        self.assertTrue(wt.exists())
+        skipped = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        self.assertEqual(skipped[str(wt)], "uncommitted changes")
+
+    def test_agent_worktree_with_active_process_is_skipped(self) -> None:
+        wt = self.create_agent_worktree("ccc333", "32-busy")
+        self.merge_agent_work(wt, "32-busy")
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=str(wt),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            summary = self.invoke_cli()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+        self.assertEqual(summary["removedWorktrees"], [])
+        self.assertTrue(wt.exists())
+        skipped = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        self.assertEqual(skipped[str(wt)], "active process")
+
+    def test_agent_worktree_locked_by_exited_pid_is_removed(self) -> None:
+        wt = self.create_agent_worktree("ddd444", "33-dead")
+        self.merge_agent_work(wt, "33-dead")
+        pid = self.exited_pid()
+        self.lock_agent_worktree(
+            wt, f"claude agent agent-ddd444 (pid {pid} start Sat Dec  5 21:44:28 2026)"
+        )
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedWorktrees"], [str(wt)])
+        self.assertFalse(wt.exists())
+        self.assertFalse(self.branch_exists("worktree-agent-ddd444"))
+
+    def test_agent_worktree_locked_by_live_pid_is_skipped(self) -> None:
+        wt = self.create_agent_worktree("eee555", "34-alive")
+        self.merge_agent_work(wt, "34-alive")
+        self.lock_agent_worktree(
+            wt, f"claude agent agent-eee555 (pid {os.getpid()} start Sat Dec  5 21:44:28 2026)"
+        )
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedWorktrees"], [])
+        self.assertTrue(wt.exists())
+        skipped = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        self.assertEqual(skipped[str(wt)], "locked worktree")
+
+    def test_agent_worktree_locked_without_pid_is_skipped(self) -> None:
+        wt = self.create_agent_worktree("fff666", "35-nopid")
+        self.merge_agent_work(wt, "35-nopid")
+        self.lock_agent_worktree(wt, "held by hand")
+        bare_wt = self.create_agent_worktree("fff777", "36-bare")
+        self.merge_agent_work(bare_wt, "36-bare")
+        run_git(self.repo, "worktree", "lock", str(bare_wt))
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedWorktrees"], [])
+        self.assertTrue(wt.exists())
+        self.assertTrue(bare_wt.exists())
+        skipped = {item["path"]: item["reason"] for item in summary["skippedWorktrees"]}
+        self.assertEqual(skipped[str(wt)], "locked worktree")
+        self.assertEqual(skipped[str(bare_wt)], "locked worktree")
+
+    def test_orphan_isolation_branch_at_ancestor_is_deleted(self) -> None:
+        run_git(self.repo, "branch", "worktree-agent-orphan1", "origin/main")
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedBranches"], ["worktree-agent-orphan1"])
+        self.assertFalse(self.branch_exists("worktree-agent-orphan1"))
+
+    def test_orphan_isolation_branch_with_unique_commits_is_kept(self) -> None:
+        run_git(self.repo, "switch", "-c", "worktree-agent-orphan2")
+        (self.repo / "unique.txt").write_text("unique\n", encoding="utf-8")
+        run_git(self.repo, "add", "unique.txt")
+        run_git(self.repo, "commit", "-m", "unique work")
+        run_git(self.repo, "switch", "main")
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedBranches"], [])
+        self.assertTrue(self.branch_exists("worktree-agent-orphan2"))
+
+    def test_isolation_branch_checked_out_by_skipped_worktree_is_kept(self) -> None:
+        wt = self.create_agent_worktree("ggg888")
+        (wt / "dirty.txt").write_text("wip\n", encoding="utf-8")
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedBranches"], [])
+        self.assertTrue(wt.exists())
+        self.assertTrue(self.branch_exists("worktree-agent-ggg888"))
+
+    def test_isolation_branch_of_registered_agent_worktree_is_kept_after_switch(self) -> None:
+        wt = self.create_agent_worktree("iii000", "38-switched")
+        (wt / "dirty.txt").write_text("wip\n", encoding="utf-8")
+
+        summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedBranches"], [])
+        self.assertTrue(self.branch_exists("worktree-agent-iii000"))
+
+    def test_dry_run_reports_agent_cleanup_without_deleting(self) -> None:
+        wt = self.create_agent_worktree("hhh999", "37-dry")
+        self.merge_agent_work(wt, "37-dry")
+        run_git(self.repo, "branch", "worktree-agent-orphan3", "origin/main")
+
+        summary = self.invoke_cli("--dry-run")
+
+        self.assertEqual(summary["removedWorktrees"], [str(wt)])
+        self.assertEqual(
+            sorted(summary["removedBranches"]),
+            ["37-dry", "worktree-agent-hhh999", "worktree-agent-orphan3"],
+        )
+        self.assertTrue(wt.exists())
+        self.assertTrue(self.branch_exists("worktree-agent-orphan3"))
+        self.assertTrue(self.branch_exists("worktree-agent-hhh999"))
 
     def test_build_scripts_honor_cargo_target_dir(self) -> None:
         wasm_script = (REPO_ROOT / "scripts" / "build-extension-wasm.sh").read_text(encoding="utf-8")

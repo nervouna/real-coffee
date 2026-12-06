@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import pathlib
+import re
+import sys
+from dataclasses import dataclass
+
+from lint_no_comments import SKIP_DIRS
+
+
+@dataclass(frozen=True)
+class Rule:
+    id: str
+    pattern: re.Pattern[str]
+    paths: tuple[str, ...]
+    excludes: tuple[str, ...]
+    message: str
+    call_arg_index: int = 0
+    call_arg_token: str | None = None
+
+
+SWIFT_TEST_TARGETS = ("apple/*Tests/**", "apple/Packages/*/Tests/**")
+
+RULES: tuple[Rule, ...] = (
+    Rule(
+        id="native-oneshot",
+        pattern=re.compile(r"\bsendNativeMessage\b"),
+        paths=("extension/src/**",),
+        excludes=(),
+        message="one-shot sendNativeMessage is banned; use the long-lived native port",
+    ),
+    Rule(
+        id="tab-send-frame",
+        pattern=re.compile(r"\btabs\.sendMessage\("),
+        paths=("extension/src/**",),
+        excludes=(),
+        message="chrome.tabs.sendMessage must pass frameId in its options argument",
+        call_arg_index=2,
+        call_arg_token="frameId",
+    ),
+    Rule(
+        id="honest-uv",
+        pattern=re.compile(r"userVerified:\s*true"),
+        paths=("apple/**/*.swift",),
+        excludes=SWIFT_TEST_TARGETS,
+        message="userVerified must come from a real verification, never a literal true",
+    ),
+    Rule(
+        id="ext-console",
+        pattern=re.compile(r"\bconsole\.\w+\s*\("),
+        paths=("extension/src/**",),
+        excludes=(),
+        message="console output is banned in extension sources",
+    ),
+    Rule(
+        id="swift-stdout",
+        pattern=re.compile(r"(?<![\w.])(?:print|debugPrint|dump|NSLog|os_log)\s*\("),
+        paths=("apple/**/*.swift",),
+        excludes=SWIFT_TEST_TARGETS,
+        message="stdout and system logging are banned in non-test Swift",
+    ),
+    Rule(
+        id="rust-stdout",
+        pattern=re.compile(r"\b(?:print|println|eprint|eprintln|dbg)!"),
+        paths=("crates/rc-core/**", "crates/rc-ffi/**", "crates/rc-wasm/**"),
+        excludes=("crates/*/tests/**",),
+        message="stdout and stderr macros are banned in rc-core, rc-ffi and rc-wasm",
+    ),
+)
+
+
+def glob_to_regex(glob: str) -> re.Pattern[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif glob.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif glob[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        else:
+            out.append(re.escape(glob[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def matches(rel: str, globs: tuple[str, ...]) -> bool:
+    return any(glob_to_regex(g).match(rel) for g in globs)
+
+
+def skip_string(text: str, i: int) -> int:
+    quote = text[i]
+    i += 1
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+        elif ch == quote:
+            return i + 1
+        elif quote == "`" and text.startswith("${", i):
+            i = skip_braces(text, i + 2)
+        else:
+            i += 1
+    return i
+
+
+def skip_braces(text: str, i: int) -> int:
+    depth = 1
+    while i < len(text):
+        ch = text[i]
+        if ch in "'\"`":
+            i = skip_string(text, i)
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return i
+
+
+def quoted_key(text: str, start: int, end: int, before: str) -> str | None:
+    if text[start] == "`":
+        return None
+    name = text[start + 1 : end - 1]
+    if not re.fullmatch(r"\w+", name):
+        return None
+    if not re.search(r"[{,]\s*\Z", before):
+        return None
+    if not re.match(r"\s*:", text[end:]):
+        return None
+    return name
+
+
+def call_arguments(text: str, open_paren: int) -> list[str]:
+    args: list[str] = [""]
+    depth = 0
+    i = open_paren
+    while i < len(text):
+        ch = text[i]
+        if ch in "'\"`":
+            end = skip_string(text, i)
+            args[-1] += quoted_key(text, i, end, args[-1]) or '""'
+            i = end
+            continue
+        if ch in "([{":
+            depth += 1
+            if depth > 1:
+                args[-1] += ch
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                break
+            args[-1] += ch
+        elif ch == "," and depth == 1:
+            args.append("")
+        else:
+            args[-1] += ch
+        i += 1
+    if not args[-1].strip():
+        args.pop()
+    return args
+
+
+def scan_text(rule: Rule, text: str) -> list[int]:
+    lines: list[int] = []
+    for match in rule.pattern.finditer(text):
+        if rule.call_arg_token is not None:
+            args = call_arguments(text, match.end() - 1)
+            if len(args) > rule.call_arg_index and re.search(
+                rf"\b{re.escape(rule.call_arg_token)}\b", args[rule.call_arg_index]
+            ):
+                continue
+        lines.append(text.count("\n", 0, match.start()) + 1)
+    return lines
+
+
+def iter_files(root: pathlib.Path):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for name in sorted(filenames):
+            path = pathlib.Path(dirpath) / name
+            yield path.relative_to(root).as_posix(), path
+
+
+def lint_root(root: pathlib.Path) -> list[tuple[str, int, str]]:
+    violations: list[tuple[str, int, str]] = []
+    for rel, path in iter_files(root):
+        applicable = [
+            rule
+            for rule in RULES
+            if matches(rel, rule.paths) and not matches(rel, rule.excludes)
+        ]
+        if not applicable:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for rule in applicable:
+            for line in scan_text(rule, text):
+                violations.append((rel, line, rule.id))
+    return sorted(violations)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", default=".")
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    messages = {rule.id: rule.message for rule in RULES}
+    violations = lint_root(pathlib.Path(args.root))
+    for rel, line, rule_id in violations:
+        print(f"{rel}:{line}: {rule_id} {messages[rule_id]}")
+    return 1 if violations else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

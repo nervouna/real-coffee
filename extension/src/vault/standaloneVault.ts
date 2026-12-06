@@ -1,5 +1,6 @@
 import {
   VaultError,
+  requiresReprompt,
   type ApiKeyNote,
   type KdfConfig,
   type NewApiKeyNote,
@@ -1230,7 +1231,7 @@ export class StandaloneVault {
     const ctx = await this.ensureUnlocked();
     const res = await this.wasm
       .listPasskeysForRp({
-        items: ctx.items.map(toWasmVaultItem),
+        items: ctx.items.filter((item) => !requiresReprompt(item)).map(toWasmVaultItem),
         rpId: trimmedRpId,
         allowCredentials: params.allowCredentialIds,
       })
@@ -1292,7 +1293,7 @@ export class StandaloneVault {
         clientDataHash: params.clientDataHash ?? undefined,
         pubKeyCredParams: params.pubKeyCredParams,
         discoverable: params.discoverable ?? true,
-        userVerified: params.userVerified ?? true,
+        userVerified: params.userVerified ?? false,
         nowIso8601: params.creationDate ?? undefined,
         nowUnixSecs: params.creationDate ? undefined : nowUnixSecs,
         items: ctx.items.map(toWasmVaultItem),
@@ -1408,7 +1409,7 @@ export class StandaloneVault {
         crossOrigin: params.crossOrigin ?? false,
         clientDataJson: params.clientDataJson ?? undefined,
         clientDataHash: params.clientDataHash ?? undefined,
-        userVerified: params.userVerified ?? true,
+        userVerified: params.userVerified ?? false,
         existingCipher: existingWire,
         state: ctx.state,
         nowUnixSecs: Math.floor(this.nowMs() / 1000),
