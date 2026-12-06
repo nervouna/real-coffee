@@ -875,9 +875,8 @@ struct VaultStoreTests {
         #expect(store.status == .unlocked)
         #expect(store.items.count == 1)
 
-        try await Task.sleep(for: .milliseconds(160))
+        _ = try await eventually { store.status == .locked ? true : nil }
 
-        #expect(store.status == .locked)
         #expect(store.items.isEmpty)
         #expect(store.watchtowerReport == nil)
     }

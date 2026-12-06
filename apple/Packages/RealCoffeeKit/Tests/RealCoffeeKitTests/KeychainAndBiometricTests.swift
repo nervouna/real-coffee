@@ -492,40 +492,46 @@ struct KeychainAndBiometricTests {
 
 final class UserKeyMutationLockTests {
     @Test
-    func secondAcquirerBlocksUntilFirstReleases() {
+    func secondAcquirerBlocksUntilFirstReleases() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-lock-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let lock = UserKeyMutationLock(directory: directory)
         let events = LockEventLog()
-        let holding = DispatchSemaphore(value: 0)
-        let release = DispatchSemaphore(value: 0)
-        let finished = DispatchGroup()
 
-        finished.enter()
-        DispatchQueue.global().async {
-            try? lock.withLock {
-                events.append("first-acquired")
-                holding.signal()
-                release.wait()
-                events.append("first-released")
+        let whileFirstHolds = try await BlockingWork.run { () -> [String] in
+            let holding = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            let finished = DispatchGroup()
+
+            finished.enter()
+            DispatchQueue.global().async {
+                try? lock.withLock {
+                    events.append("first-acquired")
+                    holding.signal()
+                    release.wait()
+                    events.append("first-released")
+                }
+                finished.leave()
             }
-            finished.leave()
-        }
-        holding.wait()
+            holding.wait()
 
-        finished.enter()
-        DispatchQueue.global().async {
-            try? lock.withLock {
-                events.append("second-acquired")
+            finished.enter()
+            DispatchQueue.global().async {
+                try? lock.withLock {
+                    events.append("second-acquired")
+                }
+                finished.leave()
             }
-            finished.leave()
-        }
-        Thread.sleep(forTimeInterval: 0.3)
-        #expect(events.snapshot == ["first-acquired"])
+            Thread.sleep(forTimeInterval: 0.3)
+            let snapshot = events.snapshot
 
-        release.signal()
-        finished.wait()
+            release.signal()
+            finished.wait()
+            return snapshot
+        }
+
+        #expect(whileFirstHolds == ["first-acquired"])
         #expect(events.snapshot == ["first-acquired", "first-released", "second-acquired"])
     }
 }
