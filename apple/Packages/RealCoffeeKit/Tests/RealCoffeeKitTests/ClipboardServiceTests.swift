@@ -110,19 +110,12 @@ struct ClipboardServiceTests {
         defer { UIPasteboard.remove(withName: pasteboard.name) }
 
         let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.05)
-        let probeStart = ContinuousClock.now
         let count = service.copySensitive("SuperSecret#2026", timeoutSeconds: 600)
-        let probeCopied = ContinuousClock.now
         #expect(pasteboard.changeCount == count)
-        let probeString = pasteboard.string
-        let probeRead = ContinuousClock.now
-        #expect(probeString == "SuperSecret#2026")
+        #expect(pasteboard.string == "SuperSecret#2026")
 
-        let probeShortStart = ContinuousClock.now
         service.copySensitive("SuperSecret#2026")
-        let probeShortCopied = ContinuousClock.now
         _ = try await eventually { pasteboard.string == nil ? true : nil }
-        probe148("clipboard.autoClear setCopy(timeout=600s)=\(probeMs(probeCopied - probeStart)) setCopyToFirstStringRead=\(probeMs(probeRead - probeStart)) stringSet=\(probeString == "SuperSecret#2026") clearCopy(timeout=50ms)=\(probeMs(probeShortCopied - probeShortStart)) clearCopyToCleared=\(probeMs(ContinuousClock.now - probeShortStart))")
 
         #expect(pasteboard.items.isEmpty)
     }
@@ -134,19 +127,14 @@ struct ClipboardServiceTests {
         defer { UIPasteboard.remove(withName: pasteboard.name) }
 
         let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.25)
-        let probeStart = ContinuousClock.now
         let capturedCount = service.copySensitive("VaultPassword")
-        let probeCopied = ContinuousClock.now
 
         pasteboard.string = "UserCopiedSomethingElse"
-        let probeUserCopied = ContinuousClock.now
         #expect(pasteboard.changeCount != capturedCount)
 
         try await Task.sleep(for: .milliseconds(400))
 
-        let probeFinal = pasteboard.string
-        probe148("clipboard.preserves timeout=250ms copy=\(probeMs(probeCopied - probeStart)) copyToUserCopy=\(probeMs(probeUserCopied - probeStart)) copyToFinalRead=\(probeMs(ContinuousClock.now - probeStart)) preserved=\(probeFinal == "UserCopiedSomethingElse")")
-        #expect(probeFinal == "UserCopiedSomethingElse")
+        #expect(pasteboard.string == "UserCopiedSomethingElse")
     }
 
     @Test
@@ -156,9 +144,7 @@ struct ClipboardServiceTests {
         defer { UIPasteboard.remove(withName: pasteboard.name) }
 
         let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0)
-        let probeStart = ContinuousClock.now
         service.copySensitive("StickySecret")
-        probe148("clipboard.zeroTimeout copy=\(probeMs(ContinuousClock.now - probeStart))")
 
         try await Task.sleep(for: .milliseconds(80))
 
@@ -174,16 +160,11 @@ struct ClipboardServiceTests {
         let service = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0.05)
         let copiedAt = ContinuousClock.now
         service.copySensitive("FirstSecret")
-        let probeSecond = ContinuousClock.now
         let secondCount = service.copySensitive("SecondSecret", timeoutSeconds: 2.0)
-        let probeSecondCopied = ContinuousClock.now
 
-        let probeString = pasteboard.string
-        let probeRead = ContinuousClock.now
-        #expect(probeString == "SecondSecret")
+        #expect(pasteboard.string == "SecondSecret")
         #expect(!service.clearIfUnchanged(expectedChangeCount: secondCount - 1))
         #expect(pasteboard.string == "SecondSecret")
-        probe148("clipboard.newCopy firstCopy(timeout=50ms)=\(probeMs(probeSecond - copiedAt)) secondCopy(timeout=2000ms)=\(probeMs(probeSecondCopied - probeSecond)) secondCopyToFirstStringRead=\(probeMs(probeRead - probeSecond)) secondCopyToLastImmediateRead=\(probeMs(ContinuousClock.now - probeSecond)) stringSet=\(probeString == "SecondSecret")")
 
         _ = try await eventually { pasteboard.string == nil ? true : nil }
         #expect(ContinuousClock.now - copiedAt >= .seconds(2))

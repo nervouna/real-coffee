@@ -191,17 +191,3 @@ struct SharedStoreFixture {
         await store.settleBiometricKeyOperations()
     }
 }
-
-func probe148(_ line: String) {
-    FileHandle.standardError.write(Data("PROBE148 \(line)\n".utf8))
-}
-
-func probeMs(_ duration: Duration) -> String {
-    let parts = duration.components
-    let milliseconds = Double(parts.seconds) * 1000 + Double(parts.attoseconds) / 1e15
-    return String(format: "%.1fms", milliseconds)
-}
-
-func probeCores() -> String {
-    "activeProcessorCount=\(ProcessInfo.processInfo.activeProcessorCount) processorCount=\(ProcessInfo.processInfo.processorCount)"
-}
