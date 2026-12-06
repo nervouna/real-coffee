@@ -4,6 +4,115 @@ import Testing
 
 @Suite
 struct SessionRaceTests {
+    private static let refreshedSession = FfiSessionTokens(
+        accessToken: "access-token-2",
+        tokenType: "Bearer",
+        refreshToken: "refresh-token-2",
+        twoFactorToken: nil
+    )
+
+    private static func newLogin() -> NewFfiVaultItem {
+        NewFfiVaultItem(
+            organizationId: nil,
+            folderId: nil,
+            cipherType: .login,
+            name: "Saved after lock",
+            notes: nil,
+            favorite: false,
+            reprompt: nil,
+            fields: [],
+            login: FfiVaultLogin(
+                username: "alice",
+                password: nil,
+                totp: nil,
+                uris: [],
+                passwordRevisionDate: nil,
+                fido2Credentials: []
+            ),
+            secureNote: nil,
+            card: nil,
+            identity: nil
+        )
+    }
+
+    @Test
+    @MainActor
+    func aWriteOvertakenByALockAndTheNextUnlockNeverReachesTheEngine() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        let store = fixture.makeStore(engine: engine)
+        try await fixture.signIn(store)
+
+        let sessionProbe = OneShotGate()
+        engine.holdNextSessionExport(at: sessionProbe)
+        let write = Task { @MainActor in
+            try await store.createItem(Self.newLogin())
+        }
+        try await sessionProbe.waitUntilEntered()
+        try await store.lock()
+        try await store.unlockWithPassword("MasterPassword!2026")
+        let notYetLoaded = SessionHarness.secretItem()
+        engine.storedItems.append(notYetLoaded)
+        sessionProbe.open()
+
+        await #expect(throws: FfiError.VaultLocked) {
+            try await write.value
+        }
+        #expect(engine.createItemCallCount == 0)
+        #expect(store.status == .unlocked)
+        #expect(!store.items.contains(notYetLoaded))
+    }
+
+    @Test
+    @MainActor
+    func signOutBetweenATokenExportAndItsSaveLeavesNoSessionTokens() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        let store = fixture.makeStore(engine: engine)
+        try await fixture.signIn(store)
+
+        engine.sessionRefreshedByWrites = Self.refreshedSession
+        let refreshedExport = OneShotGate()
+        engine.holdNextSessionExport(at: refreshedExport) { $0 == Self.refreshedSession }
+        let write = Task { @MainActor in
+            try await store.createItem(Self.newLogin())
+        }
+        try await refreshedExport.waitUntilEntered()
+        try await store.signOut()
+        refreshedExport.open()
+        _ = try? await write.value
+        await store.settleBiometricKeyOperations()
+
+        #expect(store.status == .signedOut)
+        #expect(try store.keychainStore.loadSessionTokens() == nil)
+    }
+
+    @Test
+    @MainActor
+    func aLockBetweenATokenExportAndItsSaveKeepsTheRefreshedTokens() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        let store = fixture.makeStore(engine: engine)
+        try await fixture.signIn(store)
+
+        engine.sessionRefreshedByWrites = Self.refreshedSession
+        let refreshedExport = OneShotGate()
+        engine.holdNextSessionExport(at: refreshedExport) { $0 == Self.refreshedSession }
+        let write = Task { @MainActor in
+            try await store.createItem(Self.newLogin())
+        }
+        try await refreshedExport.waitUntilEntered()
+        try await store.lock()
+        refreshedExport.open()
+        _ = try? await write.value
+
+        #expect(store.status == .locked)
+        #expect(try store.keychainStore.loadSessionTokens() == Self.refreshedSession)
+    }
+
     @Test
     @MainActor
     func signOutDuringSignInLeavesNoPersistedAccount() async throws {

@@ -119,6 +119,10 @@ public final class VaultStore {
         }
     }
 
+    public var sessionEpoch: UInt64 {
+        sessionGeneration.current
+    }
+
     public var canUnlockWithBiometrics: Bool {
         status == .locked
             && isBiometricUnlockEnabled
@@ -139,8 +143,9 @@ public final class VaultStore {
     private let engineFactory: EngineFactory
     private var engine: (any FfiVaultEngineProtocol)?
     private var activeEngineBaseUrl: String?
+    private var sessionAccount: KeychainAccountMetadata?
     private var idleLockTask: Task<Void, Never>?
-    public private(set) var sessionEpoch: UInt64 = 0
+    private let sessionGeneration = SessionGeneration()
     private var biometricKeyGeneration: UInt64 = 0
     private let biometricKeyExecutor = BiometricKeyExecutor()
     @ObservationIgnored private var crossProcessObservations: [any CrossProcessObservation] = []
@@ -268,7 +273,7 @@ public final class VaultStore {
     }
 
     public func bootstrap() async throws {
-        sessionEpoch &+= 1
+        sessionGeneration.advance()
         let epoch = sessionEpoch
         let keychain = keychainStore
         let factory = engineFactory
@@ -328,6 +333,7 @@ public final class VaultStore {
 
         engine = result.engine
         activeEngineBaseUrl = result.engine == nil ? nil : result.metadata?.baseUrl
+        sessionAccount = result.metadata
         baseUrl = result.metadata?.baseUrl
         email = result.metadata?.email
         hasBiometricKeyStored = result.hasUserKey
@@ -365,7 +371,7 @@ public final class VaultStore {
         let dbPath = environment.storagePaths.databaseURL.path
         let deviceName = environment.deviceName
 
-        sessionEpoch &+= 1
+        sessionGeneration.advance()
         let epoch = sessionEpoch
 
         let result = try await runBlocking { () -> (
@@ -401,12 +407,12 @@ public final class VaultStore {
             return result.outcome
         }
 
+        let metadata = KeychainAccountMetadata(
+            baseUrl: trimmedBaseUrl,
+            email: normalizedEmail,
+            deviceId: result.deviceId
+        )
         if case .unlocked = result.outcome {
-            let metadata = KeychainAccountMetadata(
-                baseUrl: trimmedBaseUrl,
-                email: normalizedEmail,
-                deviceId: result.deviceId
-            )
             let tokens = result.tokens
             let lock = userKeyLock
             try await biometricKeyExecutor.enqueue {
@@ -429,6 +435,7 @@ public final class VaultStore {
         engine = result.engine
         activeEngineBaseUrl = trimmedBaseUrl
         if case .unlocked = result.outcome {
+            sessionAccount = metadata
             self.baseUrl = trimmedBaseUrl
             self.email = normalizedEmail
             self.status = .unlocked
@@ -778,7 +785,7 @@ public final class VaultStore {
     }
 
     private func invalidateSessionAfterSharedLock() {
-        sessionEpoch &+= 1
+        sessionGeneration.advance()
         advanceBiometricKeyGeneration()
         cancelIdleAutoLockTimer()
     }
@@ -822,7 +829,7 @@ public final class VaultStore {
 
     private func performLock(broadcast: Bool) async throws {
         cancelIdleAutoLockTimer()
-        sessionEpoch &+= 1
+        sessionGeneration.advance()
         advanceBiometricKeyGeneration()
         trackBiometricKeyCompletion(enqueueBiometricKeyRefresh())
         clearDecryptedCollections()
@@ -844,6 +851,7 @@ public final class VaultStore {
     private func resetInMemorySession() {
         engine = nil
         activeEngineBaseUrl = nil
+        sessionAccount = nil
         status = .signedOut
         clearDecryptedCollections()
         profile = nil
@@ -858,7 +866,7 @@ public final class VaultStore {
 
     private func applySharedSignOut() async {
         cancelIdleAutoLockTimer()
-        sessionEpoch &+= 1
+        sessionGeneration.advance()
         advanceBiometricKeyGeneration()
         let activeEngine = engine
         resetInMemorySession()
@@ -869,7 +877,7 @@ public final class VaultStore {
 
     public func signOut() async throws {
         cancelIdleAutoLockTimer()
-        sessionEpoch &+= 1
+        sessionGeneration.advance()
         advanceBiometricKeyGeneration()
 
         let activeEngine = engine
@@ -912,18 +920,20 @@ public final class VaultStore {
         syncInProgress = true
         defer { syncInProgress = false }
 
+        let generation = sessionGeneration
+        let account = sessionAccount
         let keychain = keychainStore
-        let result = try await runBlocking { () -> (
+        let lock = userKeyLock
+        let result = try await runSessionBound { () -> (
             summary: FfiSyncSummary,
             profile: FfiVaultProfile?,
             lastSyncAt: Date?,
             snapshot: UnlockedSnapshot?
         ) in
             try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
+            try generation.require(epoch)
             let summary = try activeEngine.sync()
-            if let refreshedTokens = try activeEngine.exportSessionForKeystore() {
-                try keychain.saveSessionTokens(refreshedTokens)
-            }
+            try Self.saveRefreshedSession(from: activeEngine, for: account, keychain: keychain, lock: lock)
             if activeEngine.status() == .unlocked {
                 let snapshot = try Self.loadUnlockedSnapshot(from: activeEngine)
                 return (summary, snapshot.profile, snapshot.lastSyncAt, snapshot)
@@ -1003,14 +1013,16 @@ public final class VaultStore {
     ) async throws -> T {
         let activeEngine = try requireUnlockedEngine()
         let epoch = sessionEpoch
+        let generation = sessionGeneration
+        let account = sessionAccount
         let keychain = keychainStore
+        let lock = userKeyLock
 
-        let result = try await runBlocking { () -> (value: T, snapshot: UnlockedSnapshot) in
+        let result = try await runSessionBound { () -> (value: T, snapshot: UnlockedSnapshot) in
             try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
+            try generation.require(epoch)
             let value = try operation(activeEngine)
-            if let refreshedTokens = try activeEngine.exportSessionForKeystore() {
-                try keychain.saveSessionTokens(refreshedTokens)
-            }
+            try Self.saveRefreshedSession(from: activeEngine, for: account, keychain: keychain, lock: lock)
             let snapshot = try Self.loadUnlockedSnapshot(from: activeEngine)
             return (value, snapshot)
         }
@@ -1205,6 +1217,7 @@ public final class VaultStore {
 
         engine = resolved.engine
         activeEngineBaseUrl = resolved.metadata.baseUrl
+        sessionAccount = resolved.metadata
         baseUrl = resolved.metadata.baseUrl
         email = resolved.metadata.email
         if status == .signedOut {
@@ -1231,6 +1244,33 @@ public final class VaultStore {
         _ operation: @escaping @Sendable () throws -> T
     ) async throws -> T {
         try await BlockingWork.run(operation)
+    }
+
+    private func runSessionBound<T: Sendable>(
+        _ operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        do {
+            return try await runBlocking(operation)
+        } catch is SessionSuperseded {
+            throw status == .signedOut ? FfiError.SignedOut : FfiError.VaultLocked
+        }
+    }
+
+    private nonisolated static func saveRefreshedSession(
+        from engine: any FfiVaultEngineProtocol,
+        for account: KeychainAccountMetadata?,
+        keychain: KeychainStore,
+        lock: UserKeyMutationLock
+    ) throws {
+        guard let tokens = try engine.exportSessionForKeystore() else {
+            return
+        }
+        try lock.withLock {
+            guard let account, try keychain.loadAccountMetadata() == account else {
+                return
+            }
+            try keychain.saveSessionTokens(tokens)
+        }
     }
 
     private nonisolated static func ensureSessionAttached(
