@@ -520,6 +520,14 @@ struct iOSApiKeyAndEditorTests {
                 Self.field("base_url", .text, "https://api.example.test/v1"),
                 Self.field("endpoint", .text, "https://shadow.example.test"),
             ]),
+            ("one-password", "password", "token", "tok-renamed-2525", [
+                Self.field("type", .text, "API Credential"),
+                Self.field("username", .text, "svc-user"),
+                Self.field("credential", .hidden, "cred-1414"),
+                Self.field("token", .hidden, "tok-renamed-2525"),
+                Self.field("credential", .text, "cred-1414"),
+                Self.field("hostname", .text, "api.example.com"),
+            ]),
         ]
 
         for testCase in cases {
