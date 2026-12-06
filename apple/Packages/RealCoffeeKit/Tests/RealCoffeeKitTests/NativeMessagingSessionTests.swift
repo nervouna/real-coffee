@@ -887,12 +887,14 @@ struct NativeMessagingSessionTests {
         let pipe = Pipe()
         let writer = NativeMessagingFrameWriter(output: pipe.fileHandleForWriting)
         let reader = pipe.fileHandleForReading
-        let collected = Task.detached { () -> [Data] in
-            var frames: [Data] = []
-            while let frame = try NativeMessagingCodec.readFrame(from: reader) {
-                frames.append(frame)
+        let collected = Task {
+            try await BlockingWork.run { () -> [Data] in
+                var frames: [Data] = []
+                while let frame = try NativeMessagingCodec.readFrame(from: reader) {
+                    frames.append(frame)
+                }
+                return frames
             }
-            return frames
         }
 
         var expected: [Data] = []
