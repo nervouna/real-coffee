@@ -5,6 +5,7 @@ struct QuickAccessView: View {
     @Bindable var store: VaultStore
     @Bindable var viewModel: QuickAccessViewModel
     @FocusState private var focusedField: FocusTarget?
+    @State private var pendingFocus: FocusTarget?
 
     private enum FocusTarget: Hashable {
         case search
@@ -35,8 +36,10 @@ struct QuickAccessView: View {
             requestFocus(.password)
         }
         .onChange(of: focusedField) { _, newField in
-            if newField == nil {
-                requestFocus(viewModel.pendingReprompt == nil ? .search : .password)
+            let swapTarget = pendingFocus
+            pendingFocus = nil
+            if newField == nil, let swapTarget {
+                applyFocus(swapTarget)
             }
         }
         .onChange(of: store.status) { _, newStatus in
@@ -49,14 +52,30 @@ struct QuickAccessView: View {
     }
 
     private func requestFocus(_ target: FocusTarget) {
+        if focusedField != target {
+            pendingFocus = target
+        }
+        applyFocus(target)
+    }
+
+    private func applyFocus(_ target: FocusTarget) {
         Task { @MainActor in
-            switch target {
-            case .search:
-                guard store.status == .unlocked, viewModel.pendingReprompt == nil else { return }
-            case .password:
-                guard store.status == .locked || viewModel.pendingReprompt != nil else { return }
+            guard canFocus(target) else {
+                if pendingFocus == target {
+                    pendingFocus = nil
+                }
+                return
             }
             focusedField = target
+        }
+    }
+
+    private func canFocus(_ target: FocusTarget) -> Bool {
+        switch target {
+        case .search:
+            return store.status == .unlocked && viewModel.pendingReprompt == nil
+        case .password:
+            return store.status == .locked || viewModel.pendingReprompt != nil
         }
     }
 
