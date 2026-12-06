@@ -180,9 +180,9 @@ final class StructuredApiKeyEditorViewModel {
 
     private struct SlotMaterialization {
         let slot: StructuredApiKeyDetails.Slot
+        let label: String
         let displayed: String
         let rankedCandidates: [FfiVaultField]
-        let fallback: FfiVaultField?
     }
 
     private static let fallbackPrimaryFieldName = "api_key"
@@ -320,14 +320,23 @@ final class StructuredApiKeyEditorViewModel {
             return nil
         }
 
+        var pendingUpdate: FfiVaultItem?
+        if let existingItem, let baseline {
+            let built = buildUpdatedItem(from: existingItem, baseline: baseline, trimmedName: trimmedName)
+            if let lost = firstSlotNotYielded(by: built, baseline: baseline) {
+                errorMessage = "Another field or a notes line overrides \(lost). Rename that field or edit the notes, then save again."
+                return nil
+            }
+            pendingUpdate = built
+        }
+
         isSaving = true
         errorMessage = nil
         defer { isSaving = false }
 
         do {
-            if let existingItem, let baseline {
-                let updated = buildUpdatedItem(from: existingItem, baseline: baseline, trimmedName: trimmedName)
-                return try await store.updateItem(updated)
+            if let pendingUpdate {
+                return try await store.updateItem(pendingUpdate)
             }
             let spec = buildCreateSpec(trimmedName: trimmedName)
             return try await store.createApiKeyNote(spec)
@@ -505,55 +514,60 @@ final class StructuredApiKeyEditorViewModel {
             )
         }
 
-        var materialized: [FfiVaultField] = []
+        var fields = nextFields + addedExtras
+        var lastInsertionIndex = nextFields.count
         for plan in slotMaterializations(baseline: baseline) {
-            let kept = nextFields + materialized
-            func yieldsDisplayedValue(adding added: [FfiVaultField]) -> Bool {
-                let candidate = updatedItem(
-                    from: existing,
-                    trimmedName: trimmedName,
-                    fields: kept + added + addedExtras
-                )
+            func yieldsDisplayedValue(_ candidateFields: [FfiVaultField]) -> Bool {
+                let candidate = updatedItem(from: existing, trimmedName: trimmedName, fields: candidateFields)
                 return Self.parsedValue(of: candidate, for: plan.slot) == plan.displayed
             }
-            guard !yieldsDisplayedValue(adding: []) else {
+            guard !yieldsDisplayedValue(fields) else {
                 continue
             }
-            if let field = plan.rankedCandidates.first(where: { yieldsDisplayedValue(adding: [$0]) }) ?? plan.fallback {
-                materialized.append(field)
+            let placements = stride(from: lastInsertionIndex, through: 0, by: -1).flatMap { index in
+                plan.rankedCandidates.map { (index: index, field: $0) }
+            }
+            let winning = placements.first { placement in
+                var trial = fields
+                trial.insert(placement.field, at: placement.index)
+                return yieldsDisplayedValue(trial)
+            }
+            if let winning {
+                fields.insert(winning.field, at: winning.index)
+                lastInsertionIndex += 1
             }
         }
 
-        return updatedItem(from: existing, trimmedName: trimmedName, fields: nextFields + materialized + addedExtras)
+        return updatedItem(from: existing, trimmedName: trimmedName, fields: fields)
     }
 
     private func slotMaterializations(baseline: EditBaseline) -> [SlotMaterialization] {
         let key = apiKey
-        func primaryField(named name: String) -> FfiVaultField {
-            FfiVaultField(name: name, fieldType: .hidden, value: key, linkedId: nil)
-        }
-        let isPrimaryFieldBacked = baseline.slotFieldIndices[.apiKey] != nil
-        let rankedPrimaryName = isPrimaryFieldBacked ? Self.fallbackPrimaryFieldName : baseline.addedPrimaryFieldName
+        let primaryNames = [baseline.addedPrimaryFieldName, Self.fallbackPrimaryFieldName]
         let primary = SlotMaterialization(
             slot: .apiKey,
+            label: Self.fallbackPrimaryFieldName,
             displayed: key.trimmingCharacters(in: .whitespacesAndNewlines),
-            rankedCandidates: [primaryField(named: rankedPrimaryName)],
-            fallback: isPrimaryFieldBacked ? nil : primaryField(named: Self.fallbackPrimaryFieldName)
+            rankedCandidates: primaryNames.map { FfiVaultField(name: $0, fieldType: .hidden, value: key, linkedId: nil) }
         )
         let edited = editedDetails
-        let metadata = Self.addedMetadataFieldNames.compactMap { entry -> SlotMaterialization? in
-            guard baseline.slotFieldIndices[entry.slot] == nil else {
-                return nil
-            }
+        let metadata = Self.addedMetadataFieldNames.map { entry in
             let trimmed = edited.value(for: entry.slot).trimmingCharacters(in: .whitespacesAndNewlines)
             return SlotMaterialization(
                 slot: entry.slot,
+                label: entry.name,
                 displayed: trimmed,
-                rankedCandidates: [],
-                fallback: FfiVaultField(name: entry.name, fieldType: .text, value: trimmed, linkedId: nil)
+                rankedCandidates: [FfiVaultField(name: entry.name, fieldType: .text, value: trimmed, linkedId: nil)]
             )
         }
         return ([primary] + metadata).filter { !$0.displayed.isEmpty }
+    }
+
+    private func firstSlotNotYielded(by item: FfiVaultItem, baseline: EditBaseline) -> String? {
+        let parsed = StructuredApiKeyDetails.parse(from: item, extracted: RealCoffeeCore.extractApiKeyNote(item))
+        return slotMaterializations(baseline: baseline).first { plan in
+            parsed.value(for: plan.slot).trimmingCharacters(in: .whitespacesAndNewlines) != plan.displayed
+        }?.label
     }
 
     private static func parsedValue(of item: FfiVaultItem, for slot: StructuredApiKeyDetails.Slot) -> String {

@@ -274,6 +274,26 @@ struct iOSApiKeyAndEditorTests {
             expectedKey: "cs-1818"
         ),
         ApiKeyNoteFixture(
+            label: "token line in notes next to a text extra",
+            item: apiKeyNote(
+                id: "notes-token-extra",
+                fields: [
+                    field("account", .text, "acct-2020"),
+                    field("rotated", .boolean, "true"),
+                ],
+                notes: "token: tok-original-2121"
+            ),
+            expectedKey: "tok-original-2121"
+        ),
+        ApiKeyNoteFixture(
+            label: "hidden endpoint as the primary next to a base_url field",
+            item: apiKeyNote(id: "hidden-endpoint-primary", fields: [
+                field("endpoint", .hidden, "ep-secret-2424"),
+                field("base_url", .text, "https://api.example.test/v2"),
+            ]),
+            expectedKey: "ep-secret-2424"
+        ),
+        ApiKeyNoteFixture(
             label: "1Password API credential",
             item: apiKeyNote(id: "one-password", fields: [
                 field("type", .text, "API Credential"),
@@ -475,6 +495,75 @@ struct iOSApiKeyAndEditorTests {
             Self.field("provider", .text, "Initech"),
             Self.field("client_secret", .hidden, "cs-1818"),
             Self.field("api_key", .hidden, "cs-1818"),
+        ])
+        let reparsed = StructuredApiKeyDetails.parse(from: saved, extracted: harness.store.extractApiKeyNote(saved))
+        #expect(Self.slotValues(of: reparsed) == displayed)
+    }
+
+    @Test
+    @MainActor
+    func renamingAnExtraOntoASlotKeepsTheDisplayedValue() async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+
+        let cases: [(id: String, extra: String, newName: String, newValue: String, expectedFields: [FfiVaultField])] = [
+            ("notes-token-extra", "account", "token", "tok-renamed-2222", [
+                Self.field("token", .hidden, "tok-original-2121"),
+                Self.field("token", .text, "tok-renamed-2222"),
+                Self.field("rotated", .boolean, "true"),
+            ]),
+            ("notes-env-key", "region", "token", "tok-renamed-2323", [
+                Self.field("api_key", .hidden, "sk-env-1616"),
+                Self.field("token", .text, "tok-renamed-2323"),
+            ]),
+            ("notes-env-key", "region", "endpoint", "https://shadow.example.test", [
+                Self.field("base_url", .text, "https://api.example.test/v1"),
+                Self.field("endpoint", .text, "https://shadow.example.test"),
+            ]),
+        ]
+
+        for testCase in cases {
+            let label = "\(testCase.id), \(testCase.extra) renamed to \(testCase.newName)"
+            let item = try Self.fixture(testCase.id)
+            let editor = StructuredApiKeyEditorViewModel(
+                editing: item,
+                extracted: harness.store.extractApiKeyNote(item)
+            )
+            let displayed = Self.displayedValues(of: editor)
+            let extra = try #require(editor.extraFields.firstIndex(where: { $0.name == testCase.extra }), "\(label)")
+            editor.extraFields[extra].name = testCase.newName
+            editor.extraFields[extra].value = testCase.newValue
+            let saved = try #require(await editor.save(store: harness.store), "\(label)")
+
+            #expect(editor.errorMessage == nil, "\(label)")
+            #expect(saved.notes == item.notes, "\(label)")
+            #expect(saved.fields == testCase.expectedFields, "\(label)")
+            let reparsed = StructuredApiKeyDetails.parse(from: saved, extracted: harness.store.extractApiKeyNote(saved))
+            #expect(Self.slotValues(of: reparsed) == displayed, "\(label)")
+        }
+    }
+
+    @Test
+    @MainActor
+    func notesThatMoveThePrimaryKeepTheDisplayedFieldBackedMetadata() async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+
+        let item = try Self.fixture("hidden-endpoint-primary")
+        let editor = StructuredApiKeyEditorViewModel(
+            editing: item,
+            extracted: harness.store.extractApiKeyNote(item)
+        )
+        let displayed = Self.displayedValues(of: editor)
+        editor.notes = "token: tok-pasted"
+        let saved = try #require(await editor.save(store: harness.store))
+
+        #expect(editor.errorMessage == nil)
+        #expect(saved.fields == [
+            Self.field("base_url", .text, "https://api.example.test/v2"),
+            Self.field("endpoint", .hidden, "ep-secret-2424"),
+            Self.field("base_url", .text, "https://api.example.test/v2"),
+            Self.field("api_key", .hidden, "ep-secret-2424"),
         ])
         let reparsed = StructuredApiKeyDetails.parse(from: saved, extracted: harness.store.extractApiKeyNote(saved))
         #expect(Self.slotValues(of: reparsed) == displayed)
