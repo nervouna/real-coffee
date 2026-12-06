@@ -20,6 +20,10 @@ on:
       - "scripts/**"
       - ".github/workflows/apple.yml"
 
+concurrency:
+  group: apple-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   macos:
     runs-on: macos-26
@@ -36,3 +40,53 @@ jobs:
       - run: swift test --package-path apple/Packages/RealCoffeeKit
       - run: xcodegen generate --spec apple/project.yml
       - run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.6.app
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - run: ./scripts/build-apple-rust.sh --ios
+      - run: xcodegen generate --spec apple/project.yml
+      - name: Select iPhone simulator
+        id: sim
+        shell: bash
+        run: |
+          udid="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+
+          data = json.load(sys.stdin)["devices"]
+          prefix = "com.apple.CoreSimulator.SimRuntime.iOS-"
+          runtimes = sorted(
+              (rt for rt in data if rt.startswith(prefix)),
+              key=lambda rt: tuple(int(p) if p.isdigit() else 0 for p in rt.removeprefix(prefix).split("-")),
+              reverse=True,
+          )
+          candidates = [
+              dev
+              for rt in runtimes
+              for dev in data[rt]
+              if dev.get("isAvailable") and "iPhone" in dev.get("name", "")
+          ]
+          if not candidates:
+              sys.stderr.write("error: no available iPhone iOS Simulator found\n")
+              sys.exit(1)
+          chosen = next((d for d in candidates if d["name"] == "iPhone 17"), candidates[0])
+          print(chosen["udid"])
+          ')"
+          if [[ -z "${udid}" ]]; then
+            echo "error: no iPhone simulator UDID selected" >&2
+            exit 1
+          fi
+          echo "udid=${udid}" >> "$GITHUB_OUTPUT"
+      - name: Test RealCoffeeKit on iOS Simulator
+        working-directory: apple/Packages/RealCoffeeKit
+        run: xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" -derivedDataPath "${{ github.workspace }}/build/DerivedData/RealCoffeeKit" CODE_SIGNING_ALLOWED=NO
+      - name: Test RealCoffeeiOS on iOS Simulator
+        run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
