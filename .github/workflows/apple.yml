@@ -42,7 +42,7 @@ jobs:
       - run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
   ios:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode
