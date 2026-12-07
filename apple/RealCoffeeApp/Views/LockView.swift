@@ -89,12 +89,6 @@ struct LockView: View {
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: store.status) {
-            guard store.status == .locked else {
-                return
-            }
-            await authViewModel.triggerAutoBiometricUnlockIfNeeded(store: store)
-        }
         .confirmationDialog(
             "Sign out of this account?",
             isPresented: $isConfirmingSignOut,
