@@ -192,6 +192,36 @@ class VerifyReleaseTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("FAIL remote checksum on other-mac", res.stderr)
 
+    def test_zip_sidecar_swapped_for_dmg_sidecar_is_refused_before_any_remote_call(self) -> None:
+        (self.release / f"{ZIP}.sha256").write_text(sha_line(DMG, b"dmg-bytes"), encoding="utf-8")
+        (self.release / ZIP).write_bytes(b"corrupt")
+        res = self.run_script("v0.1.0", "--deliver", "other-mac")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(f"FAIL checksum of {ZIP}", res.stderr)
+        self.assertFalse(any(line.startswith(("ssh", "scp")) for line in self.log_lines()))
+
+    def test_sidecar_naming_another_file_still_checks_its_own_asset(self) -> None:
+        (self.release / f"{ZIP}.sha256").write_text(sha_line("other.bin", b"zip-bytes"), encoding="utf-8")
+        res = self.run_script("v0.1.0")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_sidecar_without_a_64_hex_digest_is_refused(self) -> None:
+        digest = hashlib.sha256(b"zip-bytes").hexdigest()
+        good = sha_line(ZIP, b"zip-bytes")
+        for content in (
+            "",
+            f"{digest[:63]}  {ZIP}\n",
+            f"{digest}0  {ZIP}\n",
+            f"{'z' * 64}  {ZIP}\n",
+            f"  {ZIP}\n",
+            f"SHA256 ({ZIP}) = {digest}\n",
+            f"not a digest\n{good}",
+        ):
+            (self.release / f"{ZIP}.sha256").write_text(content, encoding="utf-8")
+            res = self.run_script("v0.1.0", "--deliver", "other-mac")
+            self.assertNotEqual(res.returncode, 0, content)
+        self.assertFalse(any(line.startswith(("ssh", "scp")) for line in self.log_lines()))
+
     def test_deliver_requires_a_host(self) -> None:
         res = self.run_script("v0.1.0", "--deliver")
         self.assertEqual(res.returncode, 2)

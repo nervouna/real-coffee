@@ -69,9 +69,14 @@ for name in "${files[@]}"; do
 done
 printf 'ok   downloaded %s\n' "${files[*]}"
 
+expected=()
 for name in "${dmg_name}" "${zip_name}"; do
-  (cd "${work_dir}" && shasum -a 256 -c "${name}.sha256" >/dev/null 2>&1) \
-    || fail "checksum of ${name}"
+  read -r recorded _ <"${work_dir}/${name}.sha256" || true
+  [[ "${recorded:-}" =~ ^[0-9A-Fa-f]{64}$ ]] || fail "sidecar of ${name} does not hold a SHA-256 digest"
+  recorded="$(tr 'A-F' 'a-f' <<<"${recorded}")"
+  actual="$(shasum -a 256 "${work_dir}/${name}" | cut -d' ' -f1)"
+  [[ "${actual}" == "${recorded}" ]] || fail "checksum of ${name}"
+  expected+=("${recorded}")
   printf 'ok   checksum %s\n' "${name}"
 done
 
@@ -94,7 +99,15 @@ ssh -o BatchMode=yes "${host}" "mkdir -p ~/${remote_dir}" || fail "cannot create
 scp -o BatchMode=yes "${local_paths[@]}" "${host}:${remote_dir}/" || fail "copy to ${host} failed"
 printf 'ok   copied to %s:~/%s\n' "${host}" "${remote_dir}"
 
-ssh -o BatchMode=yes "${host}" \
-  "cd ~/${remote_dir} && shasum -a 256 -c '${dmg_name}.sha256' '${zip_name}.sha256'" >/dev/null 2>&1 \
+remote_out="$(ssh -o BatchMode=yes "${host}" \
+  "cd ~/${remote_dir} && shasum -a 256 '${dmg_name}' '${zip_name}'" 2>/dev/null)" \
   || fail "remote checksum on ${host}"
+remote_names=("${dmg_name}" "${zip_name}")
+[[ "$(wc -l <<<"${remote_out}" | tr -d ' ')" -eq 2 ]] || fail "remote checksum on ${host}"
+for i in 0 1; do
+  read -r remote_digest remote_name <<<"$(sed -n "$((i + 1))p" <<<"${remote_out}")"
+  remote_name="${remote_name#\*}"
+  [[ "${remote_name}" == "${remote_names[i]}" && "${remote_digest}" == "${expected[i]}" ]] \
+    || fail "remote checksum on ${host}"
+done
 printf 'ok   remote checksums on %s\n' "${host}"
