@@ -67,6 +67,7 @@ final class AppLifecycleCoordinator {
     static let minimumActivityInterval: TimeInterval = 1
 
     private(set) weak var store: VaultStore?
+    private weak var authViewModel: AuthViewModel?
     private let workspaceNotificationCenter: NotificationCenter
     private let observerBag: NotificationObserverBag
     private let applicationObserverBag: NotificationObserverBag
@@ -76,12 +77,14 @@ final class AppLifecycleCoordinator {
 
     init(
         store: VaultStore,
+        authViewModel: AuthViewModel? = nil,
         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         applicationNotificationCenter: NotificationCenter = .default,
         inputMonitor: any UserInputMonitoring = LocalEventUserInputMonitor(),
         dateProvider: @escaping () -> Date = { .now }
     ) {
         self.store = store
+        self.authViewModel = authViewModel
         self.workspaceNotificationCenter = workspaceNotificationCenter
         self.observerBag = NotificationObserverBag(center: workspaceNotificationCenter)
         self.applicationObserverBag = NotificationObserverBag(center: applicationNotificationCenter)
@@ -96,12 +99,49 @@ final class AppLifecycleCoordinator {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     await self?.store?.refreshCredentialIdentities()
+                    await self?.startAutomaticBiometricUnlock()
+                }
+            }
+        )
+        applicationObserverBag.add(
+            applicationNotificationCenter.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.authViewModel?.applicationDidResignActive()
+                }
+            }
+        )
+        applicationObserverBag.add(
+            applicationNotificationCenter.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                nonisolated(unsafe) let window = notification.object as? NSWindow
+                Task { @MainActor [weak self] in
+                    if let window, Self.isMainWindow(window) {
+                        await self?.startAutomaticBiometricUnlock()
+                    }
                 }
             }
         )
         inputMonitor.start { [weak self] in
             self?.handleUserInput()
         }
+    }
+
+    static func isMainWindow(_ window: NSWindow) -> Bool {
+        window.canBecomeMain && !(window is NSPanel) && window.title == "Real Coffee"
+    }
+
+    func startAutomaticBiometricUnlock() async {
+        guard let store, let authViewModel else {
+            return
+        }
+        await authViewModel.triggerAutoBiometricUnlockIfNeeded(store: store)
     }
 
     func recordUserActivity() {

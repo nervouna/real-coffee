@@ -66,7 +66,10 @@ struct RealCoffeeApp: App {
                     return
                 }
                 if appDelegate.lifecycleCoordinator == nil {
-                    appDelegate.lifecycleCoordinator = AppLifecycleCoordinator(store: store)
+                    appDelegate.lifecycleCoordinator = AppLifecycleCoordinator(
+                        store: store,
+                        authViewModel: authViewModel
+                    )
                 }
                 guard !isRunningUnitTests else {
                     return
@@ -95,6 +98,9 @@ struct RealCoffeeApp: App {
                 }
                 try? await store.bootstrap()
                 authViewModel.syncFromStore(store)
+                if NSApp.isActive {
+                    await appDelegate.lifecycleCoordinator?.startAutomaticBiometricUnlock()
+                }
             }
         }
         .defaultSize(width: 980, height: 640)

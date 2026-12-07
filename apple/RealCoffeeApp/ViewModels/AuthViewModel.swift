@@ -206,6 +206,10 @@ final class AuthViewModel {
         await unlockWithBiometrics(store: store)
     }
 
+    func applicationDidResignActive() {
+        hasAttemptedAutoBiometricUnlock = false
+    }
+
     static func providerDisplayName(_ provider: FfiTwoFactorProvider) -> String {
         switch provider {
         case .authenticator: return "Authenticator App"
