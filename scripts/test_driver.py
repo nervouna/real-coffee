@@ -10,7 +10,7 @@ import unittest
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 DRIVER = SCRIPTS_DIR / "driver.py"
-STALE_AGE = datetime.timedelta(hours=7)
+STALE_AGE = datetime.timedelta(minutes=91)
 FRESH_AGE = datetime.timedelta(hours=1)
 
 
@@ -66,6 +66,9 @@ class DriverTest(unittest.TestCase):
         self.checks: list[dict] = []
         self.gh_delay = 0.0
         self.issues: dict[str, dict] = {}
+        self.comment_fails = False
+        self.comments = self.tmp / "comments"
+        self.comments.mkdir()
 
     def write_gh(self) -> dict[str, str]:
         bin_dir = self.tmp / "bin"
@@ -78,6 +81,8 @@ class DriverTest(unittest.TestCase):
                     "checks": self.checks,
                     "delay": self.gh_delay,
                     "issues": self.issues,
+                    "comment_fails": self.comment_fails,
+                    "comments": str(self.comments),
                 }
             ),
             encoding="utf-8",
@@ -87,7 +92,7 @@ class DriverTest(unittest.TestCase):
             "\n".join(
                 [
                     f"#!{sys.executable}",
-                    "import json, sys, time",
+                    "import json, os, sys, time",
                     f"data = json.loads(open({str(data)!r}).read())",
                     "time.sleep(data['delay'])",
                     "args = sys.argv[1:]",
@@ -95,6 +100,11 @@ class DriverTest(unittest.TestCase):
                     "    if args[3:] != ['--json', 'body,author']:",
                     "        sys.exit('gh: unexpected ' + ' '.join(args))",
                     "    print(json.dumps(data['issues'][args[2]]))",
+                    "elif args[:3] == ['issue', 'comment', '170'] and args[3] == '--body-file' and len(args) == 5:",
+                    "    if data['comment_fails']:",
+                    "        sys.exit('gh: comment failed')",
+                    "    body = open(args[4]).read()",
+                    "    open(data['comments'] + '/' + str(os.getpid()), 'w').write(body)",
                     "elif args[:2] == ['issue', 'view']:",
                     "    if args[2] != '170':",
                     "        sys.exit('gh: wrong issue')",
@@ -207,6 +217,49 @@ class DriverTest(unittest.TestCase):
         self.assertIs(out["stale_lock_replaced"], True)
         self.assertEqual(self.read_lock()["task"], "tick")
 
+    def posted_comments(self) -> list[str]:
+        return [path.read_text(encoding="utf-8") for path in self.comments.iterdir()]
+
+    def test_replacing_a_stale_lock_posts_one_comment_with_task_and_start_but_no_token(self) -> None:
+        self.write_lock("crashed", STALE_AGE, token="secret-token-value")
+        started = self.read_lock()["started_at"]
+        code, out = self.preflight("tick")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["stale_lock"], {"task": "crashed", "started_at": started})
+        self.assertIs(out["stale_reported"], True)
+        self.assertNotIn("secret-token-value", json.dumps(out))
+        comments = self.posted_comments()
+        self.assertEqual(len(comments), 1)
+        self.assertIn("crashed", comments[0])
+        self.assertIn(started, comments[0])
+        self.assertNotIn("secret-token-value", comments[0])
+        self.assertNotIn(self.read_lock()["token"], comments[0])
+
+    def test_lock_89_minutes_old_still_stops_the_run(self) -> None:
+        self.write_lock("other", datetime.timedelta(minutes=89))
+        code, out = self.preflight("tick")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out["reason"], "locked")
+        self.assertEqual(self.read_lock()["task"], "other")
+        self.assertEqual(self.posted_comments(), [])
+
+    def test_failed_comment_post_reports_false_and_the_run_goes_on(self) -> None:
+        self.comment_fails = True
+        self.write_lock("crashed", STALE_AGE)
+        code, out = self.preflight("tick")
+        self.assertEqual(code, 0)
+        self.assertIs(out["stale_reported"], False)
+        self.assertIn("token", out)
+        self.assertEqual(self.read_lock()["task"], "tick")
+        self.assertEqual(self.posted_comments(), [])
+
+    def test_free_run_posts_nothing(self) -> None:
+        code, out = self.preflight("tick")
+        self.assertEqual(code, 0)
+        self.assertNotIn("stale_reported", out)
+        self.assertNotIn("stale_lock", out)
+        self.assertEqual(self.posted_comments(), [])
+
     def test_unreadable_lock_stops_the_run(self) -> None:
         self.write_garbage_lock()
         code, out = self.preflight("tick")
@@ -248,6 +301,7 @@ class DriverTest(unittest.TestCase):
         winners = [i for i, (code, _) in enumerate(results) if code == 0]
         self.assertEqual(len(winners), 1, results)
         self.assertEqual(self.read_lock()["task"], tasks[winners[0]])
+        self.assertEqual(len(self.posted_comments()), 1)
 
     def test_finish_from_a_different_task_keeps_the_lock(self) -> None:
         self.write_lock("tick", FRESH_AGE)
