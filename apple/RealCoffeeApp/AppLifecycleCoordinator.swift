@@ -69,6 +69,7 @@ final class AppLifecycleCoordinator {
     private(set) weak var store: VaultStore?
     private let workspaceNotificationCenter: NotificationCenter
     private let observerBag: NotificationObserverBag
+    private let applicationObserverBag: NotificationObserverBag
     private let inputMonitor: any UserInputMonitoring
     private let dateProvider: () -> Date
     private var lastForwardedActivity: Date?
@@ -76,15 +77,28 @@ final class AppLifecycleCoordinator {
     init(
         store: VaultStore,
         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        applicationNotificationCenter: NotificationCenter = .default,
         inputMonitor: any UserInputMonitoring = LocalEventUserInputMonitor(),
         dateProvider: @escaping () -> Date = { .now }
     ) {
         self.store = store
         self.workspaceNotificationCenter = workspaceNotificationCenter
         self.observerBag = NotificationObserverBag(center: workspaceNotificationCenter)
+        self.applicationObserverBag = NotificationObserverBag(center: applicationNotificationCenter)
         self.inputMonitor = inputMonitor
         self.dateProvider = dateProvider
         registerNotifications()
+        applicationObserverBag.add(
+            applicationNotificationCenter.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.store?.refreshCredentialIdentities()
+                }
+            }
+        )
         inputMonitor.start { [weak self] in
             self?.handleUserInput()
         }

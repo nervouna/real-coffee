@@ -44,6 +44,42 @@ struct AppLifecycleCoordinatorTests {
 
     @Test
     @MainActor
+    func becomingActiveRefreshesCredentialIdentitiesOnlyWhileUnlocked() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [
+            TestFixtures.login(id: "1", name: "GitHub"),
+        ]
+
+        let center = NotificationCenter()
+        let coordinator = AppLifecycleCoordinator(
+            store: harness.store,
+            workspaceNotificationCenter: NotificationCenter(),
+            applicationNotificationCenter: center
+        )
+        _ = coordinator
+
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let writesAfterSignIn = await harness.credentialIdentityStore.replacedIdentityCounts.count
+
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(100))
+        let writesAfterActive = await harness.credentialIdentityStore.replacedIdentityCounts.count
+        #expect(writesAfterActive == writesAfterSignIn + 1)
+
+        try await harness.store.lock()
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(100))
+        let writesWhileLocked = await harness.credentialIdentityStore.replacedIdentityCounts.count
+        #expect(writesWhileLocked == writesAfterActive)
+    }
+
+    @Test
+    @MainActor
     func idleTimeoutLocksAndUserActivityResetsTimer() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
