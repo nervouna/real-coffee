@@ -18,6 +18,8 @@ import cleanup_worktrees
 TRACKING_ISSUE = "170"
 PAUSED_LABEL = "paused"
 LOCK_MAX_AGE = datetime.timedelta(minutes=90)
+STALL_AGE = datetime.timedelta(minutes=90)
+PR_LIST_LIMIT = "1000"
 STATE_DIR_NAME = "real-coffee-dev"
 GH_TIMEOUT_SECONDS = 30
 SPEC_AUTHOR = "nervouna"
@@ -139,6 +141,58 @@ def main_ci(repo: pathlib.Path) -> dict[str, str | None] | None:
     }
 
 
+def worktree_created(admin_dir: pathlib.Path) -> datetime.datetime:
+    info = admin_dir.stat()
+    stamp = getattr(info, "st_birthtime", info.st_mtime)
+    return datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc)
+
+
+def pr_branches(repo: pathlib.Path) -> set[str]:
+    payload = run_gh(
+        repo, "pr", "list", "--state", "all", "--limit", PR_LIST_LIMIT, "--json", "headRefName"
+    )
+    if not isinstance(payload, list):
+        raise RuntimeError("unexpected pr list payload")
+    names = set()
+    for entry in payload:
+        if not isinstance(entry, dict) or not isinstance(entry.get("headRefName"), str):
+            raise RuntimeError("unexpected pr entry")
+        names.add(entry["headRefName"])
+    return names
+
+
+def stalled_dispatches(
+    repo: pathlib.Path, now: datetime.datetime
+) -> list[dict[str, object]] | None:
+    try:
+        worktrees = cleanup_worktrees.parse_worktree_list(repo)[1:]
+        with_pr = pr_branches(repo)
+        stalled: list[dict[str, object]] = []
+        for entry in worktrees:
+            path = pathlib.Path(str(entry["path"]))
+            branch = entry["branch"]
+            if entry["prunable"] or not path.is_dir() or branch in with_pr:
+                continue
+            git_dir = cleanup_worktrees.run_git(path, "rev-parse", "--absolute-git-dir")
+            if git_dir.returncode != 0:
+                continue
+            age = now - worktree_created(pathlib.Path(git_dir.stdout.strip()))
+            if age <= STALL_AGE:
+                continue
+            last = cleanup_worktrees.run_git(path, "log", "-1", "--format=%cI")
+            stalled.append(
+                {
+                    "path": str(path),
+                    "branch": branch,
+                    "age_minutes": int(age.total_seconds() // 60),
+                    "last_commit": last.stdout.strip() if last.returncode == 0 else None,
+                }
+            )
+        return stalled
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
 def acquire(task: str, shared: bool, now: datetime.datetime) -> dict[str, object]:
     with guarded() as path:
         held = read_lock(path)
@@ -200,6 +254,9 @@ def preflight(repo: pathlib.Path, task: str, shared: bool) -> tuple[int, dict[st
     checks = main_ci(repo)
     report["main_ci"] = checks
     report["main_red"] = bool(checks) and "failure" in checks.values()
+    stalled = stalled_dispatches(repo, datetime.datetime.now(datetime.timezone.utc))
+    report["stalled_dispatches"] = stalled
+    report["stalled"] = bool(stalled)
     return 0, report
 
 

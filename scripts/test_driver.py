@@ -67,6 +67,7 @@ class DriverTest(unittest.TestCase):
         self.gh_delay = 0.0
         self.issues: dict[str, dict] = {}
         self.comment_fails = False
+        self.prs: list[dict] | str = []
         self.comments = self.tmp / "comments"
         self.comments.mkdir()
 
@@ -82,6 +83,7 @@ class DriverTest(unittest.TestCase):
                     "delay": self.gh_delay,
                     "issues": self.issues,
                     "comment_fails": self.comment_fails,
+                    "prs": self.prs,
                     "comments": str(self.comments),
                 }
             ),
@@ -105,6 +107,12 @@ class DriverTest(unittest.TestCase):
                     "        sys.exit('gh: comment failed')",
                     "    body = open(args[4]).read()",
                     "    open(data['comments'] + '/' + str(os.getpid()), 'w').write(body)",
+                    "elif args[:2] == ['pr', 'list']:",
+                    "    if args[2:] != ['--state', 'all', '--limit', '1000', '--json', 'headRefName']:",
+                    "        sys.exit('gh: unexpected ' + ' '.join(args))",
+                    "    if isinstance(data['prs'], str):",
+                    "        sys.exit('gh: ' + data['prs'])",
+                    "    print(json.dumps(data['prs']))",
                     "elif args[:2] == ['issue', 'view']:",
                     "    if args[2] != '170':",
                     "        sys.exit('gh: wrong issue')",
@@ -391,6 +399,68 @@ class DriverTest(unittest.TestCase):
         run_git(self.repo, "switch", "-c", "feature")
         _, out = self.preflight("three")
         self.assertEqual(out["main_checkout"], "other_branch")
+
+    def add_worktree(self, branch: str, age: datetime.timedelta) -> pathlib.Path:
+        path = self.tmp / "trees" / branch
+        run_git(self.repo, "worktree", "add", "-b", branch, str(path), "main")
+        admin = pathlib.Path(run_git(path, "rev-parse", "--absolute-git-dir"))
+        stamp = (datetime.datetime.now() - age).timestamp()
+        os.utime(admin, (stamp, stamp))
+        return path
+
+    def stalled(self) -> tuple[dict, list | None]:
+        _, out = self.preflight()
+        return out, out["stalled_dispatches"]
+
+    def test_old_worktree_without_a_pr_is_stalled(self) -> None:
+        path = self.add_worktree("worktree-agent-a1", datetime.timedelta(hours=2))
+        out, listed = self.stalled()
+        self.assertIs(out["stalled"], True)
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["path"], str(path.resolve()))
+        self.assertEqual(listed[0]["branch"], "worktree-agent-a1")
+        self.assertIn(listed[0]["age_minutes"], range(119, 123))
+        self.assertEqual(listed[0]["last_commit"], run_git(path, "log", "-1", "--format=%cI"))
+
+    def test_worktree_with_a_pr_in_any_state_is_not_stalled(self) -> None:
+        for name in ("open", "closed", "merged"):
+            self.add_worktree(f"1-{name}", datetime.timedelta(hours=2))
+        self.prs = [{"headRefName": f"1-{name}"} for name in ("open", "closed", "merged")]
+        out, listed = self.stalled()
+        self.assertEqual(listed, [])
+        self.assertIs(out["stalled"], False)
+
+    def test_worktree_under_90_minutes_is_not_stalled(self) -> None:
+        self.add_worktree("2-young", datetime.timedelta(minutes=30))
+        self.add_worktree("3-edge", datetime.timedelta(minutes=89))
+        _, listed = self.stalled()
+        self.assertEqual(listed, [])
+
+    def test_worktree_past_90_minutes_is_stalled_when_only_another_branch_has_a_pr(self) -> None:
+        self.add_worktree("4-old", datetime.timedelta(minutes=91))
+        self.prs = [{"headRefName": "other"}]
+        _, listed = self.stalled()
+        self.assertEqual([entry["branch"] for entry in listed], ["4-old"])
+
+    def test_main_checkout_is_never_stalled(self) -> None:
+        stamp = (datetime.datetime.now() - datetime.timedelta(hours=5)).timestamp()
+        os.utime(self.repo / ".git", (stamp, stamp))
+        _, listed = self.stalled()
+        self.assertEqual(listed, [])
+
+    def test_gh_failure_gives_null_and_the_run_goes_on(self) -> None:
+        self.add_worktree("5-old", datetime.timedelta(hours=2))
+        self.prs = "boom"
+        code, out = self.preflight()
+        self.assertEqual(code, 0)
+        self.assertIsNone(out["stalled_dispatches"])
+        self.assertIs(out["stalled"], False)
+
+    def test_stalled_never_stops_the_run(self) -> None:
+        self.add_worktree("6-old", datetime.timedelta(hours=2))
+        code, out = self.preflight()
+        self.assertEqual(code, 0)
+        self.assertIn("token", out)
 
     def set_issue(self, number: str, body: str, author: str = "nervouna") -> None:
         self.issues[number] = {"body": body, "author": {"login": author}}
