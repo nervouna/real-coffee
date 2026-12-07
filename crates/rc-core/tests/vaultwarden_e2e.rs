@@ -637,8 +637,16 @@ async fn pbkdf2_2fa_remember_refresh_crud_and_sync_contract() -> TestResult {
     let kdf = KdfConfig::Pbkdf2 {
         iterations: 600_000,
     };
-    let password_hash =
-        register_user(&base_url, &http, &email, "E2E PBKDF2 User", &password, kdf).await?;
+    let password_hash = register_user(
+        &base_url,
+        &http,
+        &email,
+        "E2E PBKDF2 User",
+        &password,
+        kdf,
+        None,
+    )
+    .await?;
 
     let client = VaultwardenClient::new(base_url.clone())?;
     assert_eq!(client.prelogin(&email).await?, kdf);
@@ -716,6 +724,7 @@ async fn argon2id_registration_sign_in_and_sync_roundtrip() -> TestResult {
         "E2E Argon2id User",
         &password,
         kdf,
+        None,
     )
     .await?;
 

@@ -47,17 +47,17 @@ pub async fn register_user(
     name: &str,
     password: &SecretString,
     kdf: KdfConfig,
+    rsa_keypair: Option<(&str, &[u8])>,
 ) -> Result<SecretString, Box<dyn Error>> {
+    let (public_key, private_key) =
+        rsa_keypair.unwrap_or(("AAAA", b"e2e-rsa-private-key-placeholder".as_slice()));
     let master_key = derive_master_key(password, email, kdf)?;
     let password_hash = derive_master_password_hash(&master_key, password);
     let stretched = stretch_master_key(&master_key)?;
     let user_key = UserKey::generate()?;
     let wrapped_user_key = user_key.encrypt(&stretched)?.to_string();
-    let wrapped_priv_key = EncString::encrypt(
-        b"e2e-rsa-private-key-placeholder",
-        user_key.as_symmetric_key(),
-    )?
-    .to_string();
+    let wrapped_priv_key =
+        EncString::encrypt(private_key, user_key.as_symmetric_key())?.to_string();
 
     let send_verif_url = base_url.endpoint(&[
         "identity",
@@ -108,7 +108,7 @@ pub async fn register_user(
             email_verification_token: verification_token,
             user_symmetric_key: wrapped_user_key,
             user_asymmetric_keys: AsymmetricKeysRequest {
-                public_key: "AAAA".to_owned(),
+                public_key: public_key.to_owned(),
                 encrypted_private_key: wrapped_priv_key,
             },
             kdf: kdf_type,

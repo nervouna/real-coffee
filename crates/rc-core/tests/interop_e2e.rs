@@ -297,6 +297,37 @@ fn generate_ssh_key(dir: &Path) -> TestResult<Value> {
     }))
 }
 
+fn generate_account_keypair(dir: &Path) -> TestResult<(String, Vec<u8>)> {
+    let private_path = dir.join("account-private-key.der");
+    run_tool(
+        Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-outform",
+                "DER",
+                "-out",
+            ])
+            .arg(&private_path),
+    )?;
+    let public_path = dir.join("account-public-key.der");
+    run_tool(
+        Command::new("openssl")
+            .args([
+                "pkey", "-inform", "DER", "-pubout", "-outform", "DER", "-in",
+            ])
+            .arg(&private_path)
+            .arg("-out")
+            .arg(&public_path),
+    )?;
+    let private_key = std::fs::read(&private_path)?;
+    std::fs::remove_file(&private_path)?;
+    Ok((STANDARD.encode(std::fs::read(&public_path)?), private_key))
+}
+
 fn large_note() -> String {
     let line = "Interop note line — 多字节文本 ✓ Ünïcödé עברית 🔐\n";
     line.repeat(5_000 / line.len() + 1)
@@ -1083,6 +1114,7 @@ async fn official_items_read_by_rc_core(label: &'static str, kdf: KdfConfig) -> 
         now_nanos()
     );
     let password = SecretString::new(format!("Interop!{label}#Master2026"));
+    let (public_key, private_key) = generate_account_keypair(&dir)?;
     register_user(
         &base_url,
         &reqwest::Client::new(),
@@ -1090,11 +1122,16 @@ async fn official_items_read_by_rc_core(label: &'static str, kdf: KdfConfig) -> 
         &format!("Interop {label}"),
         &password,
         kdf,
+        Some((&public_key, &private_key)),
     )
     .await?;
 
     let mut cli = OfficialCli::new(dir.join("bw"))?;
-    cli.run(&["config", "server", &raw_url], None, None)?;
+    cli.run(
+        &["config", "server", &required_env("RC_INTEROP_CLI_URL")?],
+        None,
+        None,
+    )?;
     let login = cli.run(
         &["login", &email, "--passwordenv", PASSWORD_ENV],
         None,
