@@ -199,7 +199,7 @@ public final class VaultStore {
         self.clipboardService.clearTimeoutSeconds = resolvedClipboardTimeout
 
         self.isBiometricUnlockEnabled = storedBiometricEnabled ?? true
-        self.allowDevicePasscodeFallback = storedPasscodeFallback ?? true
+        self.allowDevicePasscodeFallback = storedPasscodeFallback ?? false
         self.idleAutoLockTimeoutSeconds = storedIdleTimeout ?? Self.defaultIdleAutoLockTimeoutSeconds
         self.clipboardClearTimeoutSeconds = resolvedClipboardTimeout
         self.autoCopyTotp = storedAutoCopyTotp ?? true
@@ -349,6 +349,26 @@ public final class VaultStore {
             lastSyncAt = result.lastSyncAt
             cancelIdleAutoLockTimer()
         }
+        await reconcileBiometricKeyWithStalePolicySignature()
+    }
+
+    private func reconcileBiometricKeyWithStalePolicySignature() async {
+        guard status != .signedOut,
+              hasBiometricKeyStored,
+              let recorded = userDefaults?.string(forKey: DefaultsKey.biometricKeyPolicySignature),
+              recorded != Self.policySignature(enabled: true, fallback: effectivePasscodeFallback)
+        else {
+            return
+        }
+        advanceBiometricKeyGeneration()
+        let generation = biometricKeyGeneration
+        let unlockedEngine = status == .unlocked ? engine : nil
+        if unlockedEngine == nil {
+            hasBiometricKeyStored = false
+        }
+        let task = enqueueBiometricKeyPolicyReconcile(engine: unlockedEngine)
+        let stored = (try? await task.value) ?? false
+        completeBiometricKeyOperation(generation: generation, stored: stored)
     }
 
     public func signIn(
@@ -579,7 +599,7 @@ public final class VaultStore {
     }
 
     private var effectivePasscodeFallback: Bool {
-        allowDevicePasscodeFallback && (persistedFlag(DefaultsKey.allowDevicePasscodeFallback) ?? true)
+        allowDevicePasscodeFallback && (persistedFlag(DefaultsKey.allowDevicePasscodeFallback) ?? false)
     }
 
     private func enqueueBiometricKeySave(engine: any FfiVaultEngineProtocol) -> Task<Bool, Error> {
@@ -597,7 +617,7 @@ public final class VaultStore {
                             defaults.remove(forKey: DefaultsKey.biometricKeyPolicySignature)
                             return false
                         }
-                        let persistedFallback = defaults.bool(forKey: DefaultsKey.allowDevicePasscodeFallback) ?? true
+                        let persistedFallback = defaults.bool(forKey: DefaultsKey.allowDevicePasscodeFallback) ?? false
                         let keyBytes = try engine.exportUserKeyForKeystore()
                         let usedFallback = passcodeFallback && persistedFallback
                         try keychain.saveUserKey(
@@ -693,7 +713,7 @@ public final class VaultStore {
                     defaults.remove(forKey: DefaultsKey.biometricKeyPolicySignature)
                     return false
                 }
-                let fallback = memoryFallback && (defaults.bool(forKey: DefaultsKey.allowDevicePasscodeFallback) ?? true)
+                let fallback = memoryFallback && (defaults.bool(forKey: DefaultsKey.allowDevicePasscodeFallback) ?? false)
                 let signature = Self.policySignature(enabled: true, fallback: fallback)
                 let stored = (try? keychain.hasUserKey()) ?? false
                 if stored, defaults.string(forKey: DefaultsKey.biometricKeyPolicySignature) == signature {
@@ -805,7 +825,7 @@ public final class VaultStore {
 
     private func handlePolicySignal() async {
         let enabled = persistedFlag(DefaultsKey.biometricUnlockEnabled) ?? true
-        let fallback = persistedFlag(DefaultsKey.allowDevicePasscodeFallback) ?? true
+        let fallback = persistedFlag(DefaultsKey.allowDevicePasscodeFallback) ?? false
         isApplyingSharedPolicy = true
         isBiometricUnlockEnabled = enabled
         allowDevicePasscodeFallback = fallback

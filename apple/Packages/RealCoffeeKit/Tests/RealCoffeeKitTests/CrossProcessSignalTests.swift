@@ -157,6 +157,7 @@ struct CrossProcessSignalTests {
     func policyChangeReachesOtherStoreAndKeyFollowsStricterSetting() async throws {
         let fixture = SharedStoreFixture()
         defer { fixture.tearDown() }
+        fixture.defaults.set(true, forKey: "realcoffee.allowDevicePasscodeFallback")
         let notifier = InProcessCrossProcessNotifier()
         let pair = try await makePair(fixture: fixture, notifier: notifier)
         #expect(pair.extensionStore.allowDevicePasscodeFallback)
@@ -260,6 +261,7 @@ struct CrossProcessSignalTests {
     func lockedStoresDropKeyBoundToOldPolicyWhenNobodyCanResaveIt() async throws {
         let fixture = SharedStoreFixture()
         defer { fixture.tearDown() }
+        fixture.defaults.set(true, forKey: "realcoffee.allowDevicePasscodeFallback")
         let notifier = InProcessCrossProcessNotifier()
         let pair = try await makePair(fixture: fixture, notifier: notifier)
         try await pair.app.lock()
