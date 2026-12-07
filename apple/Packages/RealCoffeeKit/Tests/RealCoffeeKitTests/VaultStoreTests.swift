@@ -1037,6 +1037,9 @@ struct VaultStoreTests {
     @Test
     @MainActor
     func bootstrapReopensLockedVaultAndUnlocksWithBiometrics() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -1073,6 +1076,7 @@ struct VaultStoreTests {
             )
         )
         try keychain.saveUserKey(engine.storedUserKey)
+        defaults.set("1:0", forKey: "realcoffee.biometricKeyPolicySignature")
         try keychain.saveSessionTokens(
             FfiSessionTokens(
                 accessToken: "token-1",
@@ -1093,6 +1097,7 @@ struct VaultStoreTests {
             keychainStore: keychain,
             biometricAuthenticator: biometrics,
             clipboardService: ClipboardService(pasteboard: pasteboard),
+            userDefaults: defaults,
             engineFactory: { _, _, _, _ in engine }
         )
 
@@ -1507,6 +1512,137 @@ struct VaultStoreTests {
             keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.accessControl
                 == .biometryCurrentSet
         )
+        #expect(defaults.string(forKey: "realcoffee.biometricKeyPolicySignature") == "1:0")
+    }
+
+    @Test
+    @MainActor
+    func bootstrapDeletesLockedKeyWithoutRecordedPolicyAndPasswordUnlockResavesBiometryOnly() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let engine = MockVaultEngine()
+        let keychainBackend = MockKeychainBackend()
+        try await seedKeySavedWithPasscodeFallback(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            defaults: defaults,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            lockAfterSignIn: true
+        )
+        defaults.removeObject(forKey: "realcoffee.allowDevicePasscodeFallback")
+        defaults.removeObject(forKey: "realcoffee.biometricKeyPolicySignature")
+
+        let store = makeStore(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults
+        )
+        try await store.bootstrap()
+        await store.settleBiometricKeyOperations()
+
+        #expect(store.status == .locked)
+        #expect(!(try keychainBackend.exists(userKeyQuery)))
+        #expect(!store.hasBiometricKeyStored)
+        #expect(!store.canUnlockWithBiometrics)
+        #expect(defaults.string(forKey: "realcoffee.biometricKeyPolicySignature") == nil)
+        await #expect(throws: VaultStoreError.missingBiometricKey) {
+            try await store.unlockWithBiometrics()
+        }
+
+        try await store.unlockWithPassword("MasterPassword!2026")
+        await store.settleBiometricKeyOperations()
+        #expect(
+            keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.accessControl
+                == .biometryCurrentSet
+        )
+        #expect(store.hasBiometricKeyStored)
+        #expect(defaults.string(forKey: "realcoffee.biometricKeyPolicySignature") == "1:0")
+
+        try await store.lock()
+        await store.settleBiometricKeyOperations()
+        let writesBefore = keychainBackend.writeHistory.count
+        let nextStore = makeStore(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults
+        )
+        try await nextStore.bootstrap()
+        await nextStore.settleBiometricKeyOperations()
+
+        #expect(nextStore.status == .locked)
+        #expect(keychainBackend.writeHistory.count == writesBefore)
+        #expect(try keychainBackend.exists(userKeyQuery))
+        #expect(nextStore.canUnlockWithBiometrics)
+    }
+
+    @Test
+    @MainActor
+    func bootstrapResavesUnlockedKeyWithoutRecordedPolicyBiometryOnlyOnce() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let engine = MockVaultEngine()
+        let keychainBackend = MockKeychainBackend()
+        try await seedKeySavedWithPasscodeFallback(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            defaults: defaults,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            lockAfterSignIn: false
+        )
+        defaults.removeObject(forKey: "realcoffee.allowDevicePasscodeFallback")
+        defaults.removeObject(forKey: "realcoffee.biometricKeyPolicySignature")
+
+        let store = makeStore(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults
+        )
+        try await store.bootstrap()
+        await store.settleBiometricKeyOperations()
+
+        #expect(store.status == .unlocked)
+        #expect(
+            keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.accessControl
+                == .biometryCurrentSet
+        )
+        #expect(try keychainBackend.exists(userKeyQuery))
+        #expect(store.hasBiometricKeyStored)
+        #expect(defaults.string(forKey: "realcoffee.biometricKeyPolicySignature") == "1:0")
+        let writesBefore = keychainBackend.writeHistory.count
+
+        let nextStore = makeStore(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults
+        )
+        try await nextStore.bootstrap()
+        await nextStore.settleBiometricKeyOperations()
+
+        #expect(keychainBackend.writeHistory.count == writesBefore)
+        #expect(try keychainBackend.exists(userKeyQuery))
+        #expect(nextStore.hasBiometricKeyStored)
         #expect(defaults.string(forKey: "realcoffee.biometricKeyPolicySignature") == "1:0")
     }
 
