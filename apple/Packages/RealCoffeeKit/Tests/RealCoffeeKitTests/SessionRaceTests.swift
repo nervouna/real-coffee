@@ -211,6 +211,7 @@ struct SessionRaceTests {
         defer { fixtures.forEach { $0.tearDown() } }
         var stores: [VaultStore] = []
         for fixture in fixtures {
+            fixture.defaults.set(true, forKey: "realcoffee.allowDevicePasscodeFallback")
             let store = fixture.makeStore()
             try await fixture.signIn(store)
             stores.append(store)
