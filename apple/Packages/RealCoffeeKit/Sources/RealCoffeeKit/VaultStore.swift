@@ -1148,6 +1148,10 @@ public final class VaultStore {
         scheduleIdleAutoLockTimer()
     }
 
+    public func refreshCredentialIdentities() async {
+        await syncCredentialIdentitiesIfUnlocked()
+    }
+
     private func syncCredentialIdentitiesIfUnlocked() async {
         guard status == .unlocked else {
             return

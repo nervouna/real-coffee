@@ -351,6 +351,57 @@ struct CredentialIdentitySyncTests {
     }
 
     @Test
+    @MainActor
+    func refreshWritesIdentitiesWhenStoreEnabledAfterUnlockAndNothingWhenLocked() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-refresh-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let engine = MockVaultEngine()
+        engine.storedItems = [
+            makeTestLogin(
+                id: "login-1",
+                name: "GitHub",
+                username: "octocat",
+                password: "pw1",
+                uris: [("https://github.com", nil)]
+            ),
+        ]
+        let keychainBackend = MockKeychainBackend()
+        let biometrics = MockBiometricAuthenticator()
+        let mockCredentialStore = MockCredentialIdentityStore(isEnabled: false)
+        biometrics.attach(to: keychainBackend)
+
+        let environment = AppEnvironment(
+            keychainService: "io.damao.realcoffee.test",
+            storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
+        )
+        let store = VaultStore(
+            environment: environment,
+            keychainStore: KeychainStore(service: environment.keychainService, backend: keychainBackend),
+            biometricAuthenticator: biometrics,
+            engineFactory: { _, _, _, _ in engine },
+            credentialIdentitySyncService: CredentialIdentitySyncService(store: mockCredentialStore)
+        )
+
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        #expect(mockCredentialStore.replaceCalls.isEmpty)
+
+        mockCredentialStore.currentState = CredentialIdentityStoreState(isEnabled: true, supportsIncrementalUpdates: false)
+        await store.refreshCredentialIdentities()
+        #expect(mockCredentialStore.replaceCalls.count == 1)
+        #expect(mockCredentialStore.storedIdentities.map(\.recordIdentifier) == ["login-1"])
+
+        try await store.lock()
+        await store.refreshCredentialIdentities()
+        #expect(mockCredentialStore.replaceCalls.count == 1)
+    }
+
+    @Test
     func liveSystemCredentialIdentityStoreUnsignedSafety() async throws {
         let items = [
             makeTestLogin(id: "live-1", name: "GitHub", uris: [("https://github.com", nil)]),
