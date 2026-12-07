@@ -73,6 +73,7 @@ final class AppLifecycleCoordinator {
     private let applicationObserverBag: NotificationObserverBag
     private let inputMonitor: any UserInputMonitoring
     private let dateProvider: () -> Date
+    private let isApplicationActive: () -> Bool
     private var lastForwardedActivity: Date?
 
     init(
@@ -81,7 +82,8 @@ final class AppLifecycleCoordinator {
         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         applicationNotificationCenter: NotificationCenter = .default,
         inputMonitor: any UserInputMonitoring = LocalEventUserInputMonitor(),
-        dateProvider: @escaping () -> Date = { .now }
+        dateProvider: @escaping () -> Date = { .now },
+        isApplicationActive: @escaping () -> Bool = { NSApp.isActive }
     ) {
         self.store = store
         self.authViewModel = authViewModel
@@ -90,6 +92,7 @@ final class AppLifecycleCoordinator {
         self.applicationObserverBag = NotificationObserverBag(center: applicationNotificationCenter)
         self.inputMonitor = inputMonitor
         self.dateProvider = dateProvider
+        self.isApplicationActive = isApplicationActive
         registerNotifications()
         applicationObserverBag.add(
             applicationNotificationCenter.addObserver(
@@ -109,7 +112,7 @@ final class AppLifecycleCoordinator {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.authViewModel?.applicationDidResignActive()
                 }
             }
@@ -138,7 +141,7 @@ final class AppLifecycleCoordinator {
     }
 
     func startAutomaticBiometricUnlock() async {
-        guard let store, let authViewModel else {
+        guard let store, let authViewModel, isApplicationActive() else {
             return
         }
         await authViewModel.triggerAutoBiometricUnlockIfNeeded(store: store)

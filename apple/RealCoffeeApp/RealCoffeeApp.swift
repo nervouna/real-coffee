@@ -98,9 +98,7 @@ struct RealCoffeeApp: App {
                 }
                 try? await store.bootstrap()
                 authViewModel.syncFromStore(store)
-                if NSApp.isActive {
-                    await appDelegate.lifecycleCoordinator?.startAutomaticBiometricUnlock()
-                }
+                await appDelegate.lifecycleCoordinator?.startAutomaticBiometricUnlock()
             }
         }
         .defaultSize(width: 980, height: 640)

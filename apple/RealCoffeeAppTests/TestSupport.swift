@@ -49,7 +49,12 @@ final class TestBiometricAuthenticator: BiometricAuthenticator, @unchecked Senda
     private let lock = NSLock()
     var available: Bool
     var nextResult: Result<Void, BiometricAuthError>
-    private(set) var callCount = 0
+    private var calls = 0
+    private var heldRead: DispatchSemaphore?
+
+    var callCount: Int {
+        lock.withLock { calls }
+    }
 
     init(
         available: Bool = true,
@@ -72,14 +77,30 @@ final class TestBiometricAuthenticator: BiometricAuthenticator, @unchecked Senda
         try result.get()
     }
 
+    func holdNextRead() {
+        lock.withLock {
+            heldRead = DispatchSemaphore(value: 0)
+        }
+    }
+
+    func releaseHeldRead(with result: Result<Void, BiometricAuthError>) {
+        let held = lock.withLock {
+            nextResult = result
+            defer { heldRead = nil }
+            return heldRead
+        }
+        held?.signal()
+    }
+
     func gateKeychainRead() throws {
-        let (result, delay) = lock.withLock {
-            callCount += 1
-            return (nextResult, UInt64(0))
+        let held = lock.withLock {
+            calls += 1
+            return heldRead
         }
-        if delay > 0 {
-            Thread.sleep(forTimeInterval: Double(min(delay, 200_000_000)) / 1_000_000_000)
+        if let held {
+            _ = held.wait(timeout: .now() + 10)
         }
+        let result = lock.withLock { nextResult }
         switch result {
         case .success:
             return
@@ -573,13 +594,33 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
     private(set) var replacedIdentityCounts: [Int] = []
     private(set) var removeAllCount = 0
+    private var holdsReplacements = false
+    private var heldReplacement: CheckedContinuation<Void, Never>?
+
+    var isHoldingReplacement: Bool {
+        heldReplacement != nil
+    }
+
+    func holdReplacements() {
+        holdsReplacements = true
+    }
+
+    func releaseReplacements() {
+        holdsReplacements = false
+        heldReplacement?.resume()
+        heldReplacement = nil
+    }
 
     func state() async -> CredentialIdentityStoreState {
         CredentialIdentityStoreState(isEnabled: true, supportsIncrementalUpdates: false)
     }
 
     func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {
-        replacedIdentityCounts.append(identities.count)
+        let count = identities.count
+        if holdsReplacements {
+            await withCheckedContinuation { heldReplacement = $0 }
+        }
+        replacedIdentityCounts.append(count)
     }
 
     func removeAllCredentialIdentities() async throws {

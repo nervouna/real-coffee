@@ -22,6 +22,7 @@ final class AuthViewModel {
     var rememberDevice: Bool = true
     private(set) var hasAttemptedAutoBiometricUnlock: Bool = false
     private(set) var biometricUnlockAttemptCount: Int = 0
+    private var isAutomaticBiometricUnlockInFlight = false
 
     func loadRememberedAccount(from defaults: UserDefaults) {
         if let savedServer = defaults.string(forKey: Self.rememberedServerUrlKey),
@@ -203,10 +204,15 @@ final class AuthViewModel {
             return
         }
         hasAttemptedAutoBiometricUnlock = true
+        isAutomaticBiometricUnlockInFlight = true
+        defer { isAutomaticBiometricUnlockInFlight = false }
         await unlockWithBiometrics(store: store)
     }
 
     func applicationDidResignActive() {
+        guard !isAutomaticBiometricUnlockInFlight else {
+            return
+        }
         hasAttemptedAutoBiometricUnlock = false
     }
 
