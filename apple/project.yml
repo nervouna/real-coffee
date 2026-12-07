@@ -13,6 +13,8 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     RC_ALLOW_STORAGE_FALLBACK: $(RC_ALLOW_STORAGE_FALLBACK_$(CODE_SIGNING_ALLOWED))
     RC_ALLOW_STORAGE_FALLBACK_NO: "YES"
+    RC_MACOS_BUNDLE_ID_ROOT: io.damao.realcoffee$(RC_MACOS_BUNDLE_ID_ROOT_SUFFIX_$(CODE_SIGNING_ALLOWED))
+    RC_MACOS_BUNDLE_ID_ROOT_SUFFIX_NO: .dev
 targets:
   RealCoffee:
     type: application
@@ -32,7 +34,7 @@ targets:
         codeSign: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee
+        PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT)
         PRODUCT_NAME: RealCoffee
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: YES
@@ -58,7 +60,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.autofill
+        PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT).autofill
         PRODUCT_NAME: RealCoffeeAutoFill
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: NO
@@ -86,7 +88,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.native-messaging-host
+        PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT).native-messaging-host
         PRODUCT_NAME: RealCoffeeNativeMessagingHost
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: NO
@@ -110,7 +112,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.tests
+        PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT).tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
         MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -128,7 +130,7 @@ targets:
       - package: RealCoffeeKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.autofill.tests
+        PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT).autofill.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
         MACOSX_DEPLOYMENT_TARGET: "14.0"

@@ -1,6 +1,7 @@
 import Foundation
 import RealCoffeeKit
 import Testing
+@testable import RealCoffee
 
 @Suite
 struct NativeMessagingHostBundleTests {
@@ -25,9 +26,21 @@ struct NativeMessagingHostBundleTests {
             isDirectory: true
         )
         let helperBundle = try #require(Bundle(url: helperAppURL))
-        #expect(helperBundle.bundleIdentifier == "io.damao.realcoffee.native-messaging-host")
+        #expect(helperBundle.bundleIdentifier == "io.damao.realcoffee.dev.native-messaging-host")
         #expect(helperBundle.infoDictionary?["CFBundlePackageType"] as? String == "APPL")
         #expect(helperBundle.infoDictionary?["LSUIElement"] as? Bool == true)
         #expect(helperBundle.executableURL?.path == resolvedPath)
+        #expect(BundledNativeMessagingHost.trustedHostPath(bundle: .main) == resolvedPath)
+    }
+
+    @Test
+    func unsignedBuildCarriesDevIdentifiers() throws {
+        #expect(Bundle.main.bundleIdentifier == "io.damao.realcoffee.dev")
+        let appexURL = try #require(Bundle.main.builtInPlugInsURL)
+            .appendingPathComponent("RealCoffeeAutoFill.appex", isDirectory: true)
+        #expect(Bundle(url: appexURL)?.bundleIdentifier == "io.damao.realcoffee.dev.autofill")
+        #expect(Bundle(for: TestBundleMarker.self).bundleIdentifier == "io.damao.realcoffee.dev.tests")
     }
 }
+
+private final class TestBundleMarker {}

@@ -90,9 +90,7 @@ struct RealCoffeeApp: App {
                         controller?.toggle()
                     }
                 }
-                if let hostPath = NativeMessagingManifestInstaller.resolveBundledHostPath() {
-                    _ = try? NativeMessagingManifestInstaller.migrateInstalledManifests(hostExecutablePath: hostPath)
-                }
+                BundledNativeMessagingHost.migrateInstalledManifests()
                 try? await store.bootstrap()
                 authViewModel.syncFromStore(store)
             }

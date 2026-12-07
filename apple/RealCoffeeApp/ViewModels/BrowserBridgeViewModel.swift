@@ -22,7 +22,7 @@ final class BrowserBridgeViewModel {
 
     init(
         userDefaults: UserDefaults? = nil,
-        hostBinaryPath: String? = NativeMessagingManifestInstaller.resolveBundledHostPath(),
+        hostBinaryPath: String? = BundledNativeMessagingHost.trustedHostPath(),
         applicationSupportDirectory: URL? = nil
     ) {
         self.userDefaults = userDefaults

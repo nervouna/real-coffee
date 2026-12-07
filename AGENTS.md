@@ -36,7 +36,7 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 2. **Vaultwarden protocol fidelity**: preserve unknown Vaultwarden JSON fields losslessly on round-trip; never mutate server contracts; never weaken crypto or skip tests.
 3. **No secret leaks**: never log plaintext passwords, keys, tokens, or vault entries; never commit credentials.
 4. **Git conventions**: branch from `origin/main` as `<N>-<slug>`, Conventional Commits in English, no attribution or co-author lines, never rebase or force-push.
-5. **Canonical identifiers**: canonical bundle/package ID is `io.damao.realcoffee` (App Group `group.io.damao.realcoffee` on iOS, `$(TeamIdentifierPrefix)io.damao.realcoffee` on macOS, Keychain suffix `io.damao.realcoffee.shared`, Native Messaging host `io.damao.realcoffee`, Android `applicationId` `io.damao.realcoffee`).
+5. **Canonical identifiers**: canonical bundle/package ID is `io.damao.realcoffee` (App Group `group.io.damao.realcoffee` on iOS, `$(TeamIdentifierPrefix)io.damao.realcoffee` on macOS, Keychain suffix `io.damao.realcoffee.shared`, Native Messaging host `io.damao.realcoffee`, Android `applicationId` `io.damao.realcoffee`). Unsigned macOS builds (`CODE_SIGNING_ALLOWED=NO`) use the root `io.damao.realcoffee.dev` for the bundle identifiers of the app, AutoFill extension, Native Messaging helper and test bundles (e.g. `io.damao.realcoffee.dev.autofill`), signed builds keep them canonical, and a signed build never trusts a `.dev` identity.
 6. **Post-merge cleanup**: after merging a PR, remove merged worktrees and orphaned Xcode `DerivedData` directories via `./scripts/cleanup-worktrees.sh` (inspect with `--dry-run` first when unsure).
 
 ## Entrypoints
