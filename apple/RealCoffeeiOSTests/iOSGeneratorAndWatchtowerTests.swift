@@ -32,13 +32,13 @@ struct iOSGeneratorAndWatchtowerTests {
 
         vm.mode = .passphrase
         vm.wordCount = 5
-        vm.separator = "-"
+        vm.separator = "."
         vm.capitalize = true
         vm.includeNumber = true
         vm.regenerate()
 
         #expect(vm.errorMessage == nil)
-        #expect(vm.generatedValue.split(separator: "-").count == 5)
+        #expect(vm.generatedValue.split(separator: ".").count == 5)
     }
 
     @Test
