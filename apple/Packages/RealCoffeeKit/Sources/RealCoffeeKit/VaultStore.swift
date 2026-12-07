@@ -363,6 +363,9 @@ public final class VaultStore {
         advanceBiometricKeyGeneration()
         let generation = biometricKeyGeneration
         let unlockedEngine = status == .unlocked ? engine : nil
+        if unlockedEngine == nil {
+            hasBiometricKeyStored = false
+        }
         let task = enqueueBiometricKeyPolicyReconcile(engine: unlockedEngine)
         let stored = (try? await task.value) ?? false
         completeBiometricKeyOperation(generation: generation, stored: stored)
