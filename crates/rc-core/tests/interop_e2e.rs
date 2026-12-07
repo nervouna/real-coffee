@@ -302,7 +302,7 @@ fn generate_ssh_key(dir: &Path) -> TestResult<Value> {
 }
 
 fn generate_account_keypair(dir: &Path) -> TestResult<(String, Vec<u8>)> {
-    let private_path = dir.join("account-private-key.der");
+    let generated_path = dir.join("account-generated-key.der");
     run_tool(
         Command::new("openssl")
             .args([
@@ -315,8 +315,19 @@ fn generate_account_keypair(dir: &Path) -> TestResult<(String, Vec<u8>)> {
                 "DER",
                 "-out",
             ])
+            .arg(&generated_path),
+    )?;
+    let private_path = dir.join("account-private-key.der");
+    run_tool(
+        Command::new("openssl")
+            .args([
+                "pkcs8", "-topk8", "-nocrypt", "-inform", "DER", "-outform", "DER", "-in",
+            ])
+            .arg(&generated_path)
+            .arg("-out")
             .arg(&private_path),
     )?;
+    std::fs::remove_file(&generated_path)?;
     let public_path = dir.join("account-public-key.der");
     run_tool(
         Command::new("openssl")
