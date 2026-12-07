@@ -93,10 +93,10 @@ class DriverTest(unittest.TestCase):
         env["XDG_STATE_HOME"] = str(self.state)
         return env
 
-    def popen(self, *args: str) -> subprocess.Popen[str]:
+    def popen(self, *args: str, env: dict[str, str] | None = None) -> subprocess.Popen[str]:
         return subprocess.Popen(
             [sys.executable, str(DRIVER), *args, "--repo", str(self.repo)],
-            env=self.write_gh(),
+            env=env if env is not None else self.write_gh(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -111,7 +111,8 @@ class DriverTest(unittest.TestCase):
         return self.invoke("preflight", "--task", task, *extra)
 
     def race(self, tasks: list[str]) -> list[tuple[int, dict]]:
-        procs = [self.popen("preflight", "--task", task) for task in tasks]
+        env = self.write_gh()
+        procs = [self.popen("preflight", "--task", task, env=env) for task in tasks]
         results = []
         for proc in procs:
             out, _ = proc.communicate(timeout=60)
@@ -270,8 +271,9 @@ class DriverTest(unittest.TestCase):
     def test_finish_racing_a_replacement_never_removes_the_new_holders_lock(self) -> None:
         self.gh_delay = 0.4
         self.write_lock("crashed", STALE_AGE)
-        taker = self.popen("preflight", "--task", "new")
-        finisher = self.popen("finish", "--task", "crashed", "--token", "t0")
+        env = self.write_gh()
+        taker = self.popen("preflight", "--task", "new", env=env)
+        finisher = self.popen("finish", "--task", "crashed", "--token", "t0", env=env)
         taker.communicate(timeout=60)
         finisher.communicate(timeout=60)
         self.assertEqual(self.read_lock()["task"], "new")
