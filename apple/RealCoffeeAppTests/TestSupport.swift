@@ -1,4 +1,5 @@
 import AppKit
+import AuthenticationServices
 import Foundation
 import Security
 import RealCoffeeKit
@@ -569,11 +570,29 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 }
 
+actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
+    private(set) var replacedIdentityCounts: [Int] = []
+    private(set) var removeAllCount = 0
+
+    func state() async -> CredentialIdentityStoreState {
+        CredentialIdentityStoreState(isEnabled: true, supportsIncrementalUpdates: false)
+    }
+
+    func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {
+        replacedIdentityCounts.append(identities.count)
+    }
+
+    func removeAllCredentialIdentities() async throws {
+        removeAllCount += 1
+    }
+}
+
 struct TestStoreHarness {
     let store: VaultStore
     let engine: TestVaultEngine
     let keychainBackend: TestKeychainBackend
     let biometrics: TestBiometricAuthenticator
+    let credentialIdentityStore: RecordingCredentialIdentityStore
     let pasteboard: NSPasteboard
     let tempDir: URL
 
@@ -600,19 +619,22 @@ struct TestStoreHarness {
         )
         let clipboard = ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0)
         biometrics.attach(to: keychainBackend)
+        let credentialIdentityStore = RecordingCredentialIdentityStore()
         let store = VaultStore(
             environment: environment,
             keychainStore: keychain,
             biometricAuthenticator: biometrics,
             clipboardService: clipboard,
             engine: engine,
-            engineFactory: { _, _, _, _ in engine }
+            engineFactory: { _, _, _, _ in engine },
+            credentialIdentitySyncService: CredentialIdentitySyncService(store: credentialIdentityStore)
         )
         return TestStoreHarness(
             store: store,
             engine: engine,
             keychainBackend: keychainBackend,
             biometrics: biometrics,
+            credentialIdentityStore: credentialIdentityStore,
             pasteboard: pasteboard,
             tempDir: tempDir
         )
