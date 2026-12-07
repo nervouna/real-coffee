@@ -297,7 +297,8 @@ export class VaultwardenHttpClient {
     }, this.timeoutMs);
 
     try {
-      const response = await this.fetchFn(url, {
+      const fetchFn = this.fetchFn;
+      const response = await fetchFn(url, {
         ...init,
         signal: controller.signal,
       });
