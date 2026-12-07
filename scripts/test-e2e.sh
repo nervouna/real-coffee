@@ -86,9 +86,14 @@ on_signal() {
 trap cleanup EXIT
 trap on_signal INT TERM
 
-reset_json="$(./scripts/vw-test.sh reset)"
-vw_url="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["url"])' "${reset_json}")"
-export RC_VW_URL="${vw_url}"
+reset_harness() {
+  local reset_json
+  reset_json="$(./scripts/vw-test.sh reset)"
+  vw_url="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["url"])' "${reset_json}")"
+  export RC_VW_URL="${vw_url}"
+}
+
+reset_harness
 
 if [[ "${run_core}" == true ]]; then
   cargo test -p rc-core --test vaultwarden_e2e -- --ignored --nocapture
@@ -100,6 +105,9 @@ if [[ "${run_extension}" == true ]]; then
 fi
 
 if [[ "${run_interop}" == true ]]; then
+  if [[ "${run_core}" == true || "${run_extension}" == true ]]; then
+    reset_harness
+  fi
   npm ci --prefix scripts/interop --ignore-scripts --no-audit --no-fund
   rm -rf "${interop_scratch}"
   mkdir -p "${interop_scratch}"
