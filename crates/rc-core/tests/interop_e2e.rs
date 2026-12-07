@@ -616,18 +616,15 @@ fn iso_ms(raw: Option<&str>) -> Value {
     let Some(seconds) = raw.get(..19) else {
         return json!(raw);
     };
-    let fraction: String = raw
+    let digits = raw
         .get(19..)
-        .unwrap_or_default()
-        .strip_prefix('.')
-        .map(|digits| {
-            digits
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .take(3)
-                .collect()
-        })
+        .and_then(|rest| rest.strip_prefix('.'))
         .unwrap_or_default();
+    let fraction: String = digits
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .take(3)
+        .collect();
     json!(format!("{seconds}.{fraction:0<3}Z"))
 }
 
@@ -1205,11 +1202,7 @@ async fn official_items_read_by_rc_core(label: &'static str, kdf: KdfConfig) -> 
     .await?;
 
     let mut cli = OfficialCli::new(dir.join("bw"))?;
-    cli.run(
-        &["config", "server", &required_env("RC_INTEROP_CLI_URL")?],
-        None,
-        None,
-    )?;
+    cli.run(&["config", "server"], None, None)?;
     let login = cli.run(
         &["login", &email, "--passwordenv", PASSWORD_ENV],
         None,

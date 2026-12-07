@@ -23,5 +23,19 @@ if [[ "${ca_cert}" != "${scratch_root}"/* || ! -f "${ca_cert}" ]]; then
   exit 2
 fi
 
+cli_url="${RC_INTEROP_CLI_URL:?bw.sh: RC_INTEROP_CLI_URL must name the TLS proxy URL}"
+if [[ "${cli_url}" != https://127.0.0.1:* ]]; then
+  printf 'bw.sh: RC_INTEROP_CLI_URL must be https://127.0.0.1:<port>\n' >&2
+  exit 2
+fi
+
+if [[ $# -ge 2 && "$1" == "config" && "$2" == "server" ]]; then
+  if [[ $# -ge 3 && "$3" != --* ]]; then
+    printf 'bw.sh: the server URL comes from RC_INTEROP_CLI_URL\n' >&2
+    exit 2
+  fi
+  set -- config server "${cli_url}" "${@:3}"
+fi
+
 NODE_EXTRA_CA_CERTS="${ca_cert}" BITWARDENCLI_APPDATA_DIR="${appdata_dir}" \
   exec node "${interop_dir}/node_modules/@bitwarden/cli/build/bw.js" "$@"
