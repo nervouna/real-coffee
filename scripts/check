@@ -5,6 +5,19 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 repo_root="$(pwd)"
 app_derived_data="${repo_root}/build/DerivedData/RealCoffee"
 kit_derived_data="${repo_root}/build/DerivedData/RealCoffeeKit"
+ios_sim_id=""
+ios_sim_state=""
+
+finish() {
+    local status=$?
+    trap - EXIT
+    if [[ -n "${ios_sim_id}" && "${ios_sim_state}" != "Booted" ]]; then
+        xcrun simctl shutdown "${ios_sim_id}" >/dev/null 2>&1 || true
+    fi
+    python3 "${repo_root}/scripts/cleanup_worktrees.py" --unregister-apps "${repo_root}/build/DerivedData" >/dev/null 2>&1 || true
+    exit "${status}"
+}
+trap finish EXIT
 
 python3 scripts/lint_no_comments.py
 python3 scripts/lint_forbidden.py
@@ -68,18 +81,10 @@ print(chosen["udid"] + " " + chosen.get("state", ""))
             ios_sim_id="${ios_sim_info%% *}"
             ios_sim_state="${ios_sim_info#* }"
         fi
-        cleanup_ios_sim() {
-            if [[ "${ios_sim_state}" != "Booted" ]]; then
-                xcrun simctl shutdown "${ios_sim_id}" >/dev/null 2>&1 || true
-            fi
-        }
-        trap cleanup_ios_sim EXIT
         (
             cd apple/Packages/RealCoffeeKit
             xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${kit_derived_data}" CODE_SIGNING_ALLOWED=NO
         )
         xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${app_derived_data}" CODE_SIGNING_ALLOWED=NO
-        cleanup_ios_sim
-        trap - EXIT
     fi
 fi
