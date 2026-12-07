@@ -24,7 +24,7 @@ REQUIRED_SECTIONS = ("Goal", "Context", "Scope", "Out of scope", "Acceptance")
 ITEM_LIMITS = {"Scope": 4, "Acceptance": 6}
 HEADING = re.compile(r"^##[ \t]+(.*?)[ \t]*$")
 TOP_ITEM = re.compile(r"^\d+[.)][ \t]")
-FENCE = re.compile(r"^[ \t]*(```|~~~)")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 class LockError(Exception):
@@ -197,11 +197,14 @@ def section_items(body: str) -> dict[str, int]:
     for line in body.splitlines():
         marker = FENCE.match(line)
         if marker:
+            run, rest = marker.group(1), marker.group(2)
             if fence is None:
-                fence = marker.group(1)
-            elif marker.group(1) == fence:
+                if run[0] != "`" or "`" not in rest:
+                    fence = run
+                continue
+            if run[0] == fence[0] and len(run) >= len(fence) and not rest.strip():
                 fence = None
-            continue
+                continue
         if fence is not None:
             continue
         heading = HEADING.match(line)

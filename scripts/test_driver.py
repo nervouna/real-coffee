@@ -431,6 +431,26 @@ class DriverTest(unittest.TestCase):
         self.spec_check()
         self.assertFalse(self.lock.exists())
 
+    def fenced_scope(self, block: str) -> dict:
+        body = spec_body(scope=1, acceptance=1).replace("1. item\n\n## Out", f"1. item\n{block}\n## Out")
+        self.set_issue("9", body)
+        return self.spec_check()[1]
+
+    def test_longer_fence_is_not_closed_by_a_shorter_inner_fence(self) -> None:
+        out = self.fenced_scope("````\n```\n1. a\n2. b\n3. c\n4. d\n5. e\n````\n")
+        self.assertEqual(out["scope_items"], 1)
+        self.assertEqual(out["reason"], "ok")
+
+    def test_tilde_fence_stays_open_past_a_backtick_fence(self) -> None:
+        out = self.fenced_scope("~~~\n```\n1. a\n2. b\n3. c\n4. d\n5. e\n~~~\n")
+        self.assertEqual(out["scope_items"], 1)
+        self.assertEqual(out["reason"], "ok")
+
+    def test_closing_fence_followed_by_text_does_not_close(self) -> None:
+        out = self.fenced_scope("```\n``` text\n1. a\n2. b\n3. c\n4. d\n5. e\n```\n")
+        self.assertEqual(out["scope_items"], 1)
+        self.assertEqual(out["reason"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
