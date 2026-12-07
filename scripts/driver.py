@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+import argparse
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import pathlib
+import subprocess
+import sys
+from collections.abc import Iterator
+
+import cleanup_worktrees
+
+TRACKING_ISSUE = "170"
+PAUSED_LABEL = "paused"
+LOCK_MAX_AGE = datetime.timedelta(hours=6)
+STATE_DIR_NAME = "real-coffee-dev"
+GH_TIMEOUT_SECONDS = 30
+
+
+class LockError(Exception):
+    pass
+
+
+def state_dir() -> pathlib.Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(pathlib.Path.home() / ".local" / "state")
+    return pathlib.Path(base) / STATE_DIR_NAME
+
+
+@contextlib.contextmanager
+def guarded() -> Iterator[pathlib.Path]:
+    directory = state_dir()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        fd = os.open(directory / "guard", os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise LockError(str(exc)) from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield directory / "lock"
+    finally:
+        os.close(fd)
+
+
+def read_lock(path: pathlib.Path) -> tuple[str, datetime.datetime] | None:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise LockError(str(exc)) from exc
+    try:
+        payload = json.loads(raw)
+        task = payload["task"]
+        started = datetime.datetime.fromisoformat(payload["started_at"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise LockError(f"unreadable lock: {exc}") from exc
+    if not isinstance(task, str) or started.tzinfo is None:
+        raise LockError("unreadable lock")
+    return task, started
+
+
+def write_lock(path: pathlib.Path, task: str) -> None:
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    temp = path.with_name(f"lock.{os.getpid()}.tmp")
+    try:
+        temp.write_text(json.dumps({"task": task, "started_at": started}), encoding="utf-8")
+        os.replace(temp, path)
+    except OSError as exc:
+        raise LockError(str(exc)) from exc
+
+
+def run_gh(repo: pathlib.Path, *args: str) -> object:
+    res = subprocess.run(
+        ["gh", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=GH_TIMEOUT_SECONDS,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or "gh failed")
+    return json.loads(res.stdout)
+
+
+def tracking_labels(repo: pathlib.Path) -> set[str]:
+    payload = run_gh(repo, "issue", "view", TRACKING_ISSUE, "--json", "labels")
+    if not isinstance(payload, dict) or not isinstance(payload.get("labels"), list):
+        raise RuntimeError("unexpected labels payload")
+    names = set()
+    for label in payload["labels"]:
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            raise RuntimeError("unexpected label entry")
+        names.add(label["name"])
+    return names
+
+
+def main_checkout_state(repo: pathlib.Path) -> str:
+    try:
+        main_path = pathlib.Path(str(cleanup_worktrees.parse_worktree_list(repo)[0]["path"]))
+    except (RuntimeError, IndexError):
+        return "dirty"
+    branch = cleanup_worktrees.run_git(main_path, "branch", "--show-current")
+    if branch.returncode != 0 or branch.stdout.strip() != "main":
+        return "other_branch"
+    status = cleanup_worktrees.run_git(main_path, "status", "--porcelain")
+    if status.returncode != 0 or status.stdout.strip():
+        return "dirty"
+    return "clean"
+
+
+def main_ci(repo: pathlib.Path) -> dict[str, str | None] | None:
+    head = cleanup_worktrees.run_git(repo, "rev-parse", "--verify", "--quiet", "origin/main")
+    if head.returncode != 0:
+        return None
+    try:
+        payload = run_gh(
+            repo,
+            "api",
+            f"repos/{{owner}}/{{repo}}/commits/{head.stdout.strip()}/check-runs?per_page=100",
+        )
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("check_runs"), list):
+        return None
+    return {
+        run["name"]: run.get("conclusion")
+        for run in payload["check_runs"]
+        if isinstance(run, dict) and isinstance(run.get("name"), str)
+    }
+
+
+def acquire(task: str, shared: bool, now: datetime.datetime) -> dict[str, object]:
+    with guarded() as path:
+        held = read_lock(path)
+        if held is not None and now - held[1] < LOCK_MAX_AGE:
+            if shared:
+                return {"go": True, "reason": "ok", "shared": True}
+            return {"go": False, "reason": "locked", "holder": held[0]}
+        write_lock(path, task)
+        outcome: dict[str, object] = {"go": True, "reason": "ok"}
+        if held is not None:
+            outcome["stale_lock_replaced"] = True
+        return outcome
+
+
+def preflight(repo: pathlib.Path, task: str, shared: bool) -> tuple[int, dict[str, object]]:
+    try:
+        paused = PAUSED_LABEL in tracking_labels(repo)
+        detail = ""
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        paused = True
+        detail = str(exc)
+    if paused:
+        return 1, {"reason": "paused", "detail": detail}
+    try:
+        outcome = acquire(task, shared, datetime.datetime.now(datetime.timezone.utc))
+    except LockError as exc:
+        return 1, {"reason": "lock_error", "detail": str(exc)}
+    if not outcome["go"]:
+        return 1, {key: value for key, value in outcome.items() if key != "go"}
+    report = {key: value for key, value in outcome.items() if key != "go"}
+    report["shared"] = bool(shared and outcome.get("shared"))
+    report["main_checkout"] = main_checkout_state(repo)
+    checks = main_ci(repo)
+    report["main_ci"] = checks
+    report["main_red"] = bool(checks) and "failure" in checks.values()
+    return 0, report
+
+
+def finish(task: str) -> tuple[int, dict[str, object]]:
+    try:
+        with guarded() as path:
+            held = read_lock(path)
+            if held is None:
+                return 1, {"reason": "no_lock"}
+            if held[0] != task:
+                return 1, {"reason": "not_holder", "holder": held[0]}
+            path.unlink()
+    except (LockError, OSError) as exc:
+        return 1, {"reason": "lock_error", "detail": str(exc)}
+    return 0, {"reason": "released"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Unattended-run preflight and finish.")
+    parser.add_argument("--repo")
+    sub = parser.add_subparsers(dest="command", required=True)
+    pre = sub.add_parser("preflight")
+    pre.add_argument("--task", required=True)
+    pre.add_argument("--shared", action="store_true")
+    fin = sub.add_parser("finish")
+    fin.add_argument("--task", required=True)
+    for child in (pre, fin):
+        child.add_argument("--repo", default=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    repo = (
+        pathlib.Path(os.path.realpath(os.path.expanduser(args.repo)))
+        if args.repo
+        else cleanup_worktrees.resolve_default_repo()
+    )
+    if args.command == "preflight":
+        code, report = preflight(repo, args.task, args.shared)
+    else:
+        code, report = finish(args.task)
+    print(json.dumps(report, indent=2))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
