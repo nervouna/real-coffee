@@ -202,6 +202,16 @@ class VerifyReleaseTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(self.log_lines(), [])
 
+    def test_asset_name_with_a_quote_is_refused_before_any_remote_call(self) -> None:
+        for path in self.release.iterdir():
+            path.unlink()
+        self.write_release(DMG, "ext'; touch pwned; '.zip")
+        res = self.run_script("v0.1.0", "--deliver", "other-mac")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("FAIL asset name", res.stderr)
+        self.assertFalse(any(line.startswith(("ssh", "scp")) for line in self.log_lines()))
+        self.assertEqual(list(self.remote.iterdir()), [])
+
     def test_verification_alone_never_uses_ssh(self) -> None:
         res = self.run_script("v0.1.0")
         self.assertEqual(res.returncode, 0, res.stderr)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo="${VERIFY_RELEASE_REPO:-nervouna/real-coffee}"
+repo="nervouna/real-coffee"
 
 usage() {
   printf 'usage: verify-release.sh <tag> [--deliver <ssh-host>]\n' >&2
@@ -60,6 +60,9 @@ dmg="${dmgs[0]}"
 zip="${zips[0]}"
 dmg_name="$(basename "${dmg}")"
 zip_name="$(basename "${zip}")"
+for name in "${dmg_name}" "${zip_name}"; do
+  [[ "${name}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || fail "asset name ${name} is not a plain file name"
+done
 files=("${dmg_name}" "${dmg_name}.sha256" "${zip_name}" "${zip_name}.sha256")
 for name in "${files[@]}"; do
   [[ -s "${work_dir}/${name}" ]] || fail "missing asset ${name}"

@@ -298,7 +298,7 @@ class CleanupWorktreesTest(unittest.TestCase):
             (sandbox / "scripts" / name).write_text(
                 f"raise SystemExit({exit_code})\n", encoding="utf-8"
             )
-        for name in ("test_lint_stub.py", "test_cleanup_stub.py", "test_driver_stub.py"):
+        for name in ("test_lint_stub.py", "test_cleanup_stub.py", "test_driver_stub.py", "test_verify_release.py"):
             (sandbox / "scripts" / name).write_text(
                 "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n",
                 encoding="utf-8",
