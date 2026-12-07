@@ -472,6 +472,23 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     }
 }
 
+private actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
+    private(set) var replacedIdentityCounts: [Int] = []
+    private(set) var removeAllCount = 0
+
+    func state() async -> CredentialIdentityStoreState {
+        CredentialIdentityStoreState(isEnabled: true, supportsIncrementalUpdates: false)
+    }
+
+    func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {
+        replacedIdentityCounts.append(identities.count)
+    }
+
+    func removeAllCredentialIdentities() async throws {
+        removeAllCount += 1
+    }
+}
+
 private struct AutoFillTestHarness {
     let store: VaultStore
     let engine: AutoFillMockVaultEngine
@@ -520,7 +537,8 @@ private struct AutoFillTestHarness {
             biometricAuthenticator: biometrics,
             clipboardService: ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0),
             engine: engine,
-            engineFactory: { _, _, _, _ in engine }
+            engineFactory: { _, _, _, _ in engine },
+            credentialIdentitySyncService: CredentialIdentitySyncService(store: RecordingCredentialIdentityStore())
         )
         return AutoFillTestHarness(
             store: store,
@@ -675,10 +693,11 @@ struct AutoFillExtensionTests {
     @Test
     @MainActor
     func misconfiguredAppGroupFailsEveryRequestWithAnErrorResult() async throws {
-        let live = VaultStore.liveOrUnavailable(storageFallback: .forbidden)
-        let failure = try #require(live.configurationFailure)
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: false)
+        defer { harness.cleanup() }
+        let failure = "App Group container is unavailable."
         let responder = MockExtensionResponder()
-        let viewModel = AutoFillViewModel(store: live.store, configurationFailure: failure)
+        let viewModel = AutoFillViewModel(store: harness.store, configurationFailure: failure)
         let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
 
         let identity = ASPasswordCredentialIdentity(
@@ -702,7 +721,7 @@ struct AutoFillExtensionTests {
             #expect(error.localizedDescription == failure)
         }
         #expect(viewModel.errorMessage == failure)
-        #expect(live.store.status == .signedOut)
+        #expect(harness.store.status == .signedOut)
     }
 
     @Test

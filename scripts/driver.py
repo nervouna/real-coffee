@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import pathlib
+import re
 import secrets
 import subprocess
 import sys
@@ -18,6 +19,12 @@ PAUSED_LABEL = "paused"
 LOCK_MAX_AGE = datetime.timedelta(hours=6)
 STATE_DIR_NAME = "real-coffee-dev"
 GH_TIMEOUT_SECONDS = 30
+SPEC_AUTHOR = "nervouna"
+REQUIRED_SECTIONS = ("Goal", "Context", "Scope", "Out of scope", "Acceptance")
+ITEM_LIMITS = {"Scope": 4, "Acceptance": 6}
+HEADING = re.compile(r"^##[ \t]+(.*?)[ \t]*$")
+TOP_ITEM = re.compile(r"^\d+[.)][ \t]")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 class LockError(Exception):
@@ -183,6 +190,67 @@ def finish(task: str, token: str) -> tuple[int, dict[str, object]]:
     return 0, {"reason": "released"}
 
 
+def section_items(body: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    current: str | None = None
+    fence: str | None = None
+    for line in body.splitlines():
+        marker = FENCE.match(line)
+        if marker:
+            run, rest = marker.group(1), marker.group(2)
+            if fence is None:
+                if run[0] != "`" or "`" not in rest:
+                    fence = run
+                continue
+            if run[0] == fence[0] and len(run) >= len(fence) and not rest.strip():
+                fence = None
+                continue
+        if fence is not None:
+            continue
+        heading = HEADING.match(line)
+        if heading:
+            current = heading.group(1).casefold()
+            counts.setdefault(current, 0)
+        elif current is not None and TOP_ITEM.match(line):
+            counts[current] += 1
+    return counts
+
+
+def spec_check(repo: pathlib.Path, issue: str) -> tuple[int, dict[str, object]]:
+    try:
+        payload = run_gh(repo, "issue", "view", issue, "--json", "body,author")
+        if not isinstance(payload, dict):
+            raise RuntimeError("unexpected issue payload")
+        body = payload["body"]
+        author = payload["author"]["login"]
+        if not isinstance(body, str) or not isinstance(author, str):
+            raise RuntimeError("unexpected issue payload")
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        return 1, {"reason": "gh_error", "detail": str(exc)}
+    counts = section_items(body)
+    report: dict[str, object] = {
+        "issue": issue,
+        "author": author,
+        "body_length": len(body),
+        "scope_items": counts.get("scope", 0),
+        "acceptance_items": counts.get("acceptance", 0),
+    }
+    missing = [name for name in REQUIRED_SECTIONS if name.casefold() not in counts]
+    over = [name for name, limit in ITEM_LIMITS.items() if counts.get(name.casefold(), 0) > limit]
+    if author != SPEC_AUTHOR:
+        report["reason"] = "wrong_author"
+    elif missing:
+        report["reason"] = "missing_section"
+    elif over:
+        report["reason"] = "oversized"
+    else:
+        report["reason"] = "ok"
+        return 0, report
+    report["missing_sections"] = missing
+    report["over_limit"] = over
+    return 1, report
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Unattended-run preflight and finish.")
     parser.add_argument("--repo")
@@ -193,7 +261,9 @@ def main(argv: list[str] | None = None) -> int:
     fin = sub.add_parser("finish")
     fin.add_argument("--task", required=True)
     fin.add_argument("--token", required=True)
-    for child in (pre, fin):
+    spec = sub.add_parser("spec-check")
+    spec.add_argument("--issue", required=True)
+    for child in (pre, fin, spec):
         child.add_argument("--repo", default=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
@@ -204,6 +274,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.command == "preflight":
         code, report = preflight(repo, args.task, args.shared)
+    elif args.command == "spec-check":
+        code, report = spec_check(repo, args.issue)
     else:
         code, report = finish(args.task, args.token)
     print(json.dumps(report, indent=2))
