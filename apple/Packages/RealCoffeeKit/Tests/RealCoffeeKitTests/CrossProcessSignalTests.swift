@@ -331,6 +331,138 @@ struct CrossProcessSignalTests {
         #expect(CrossProcessSignal.lock.notificationName() == "io.damao.realcoffee.lock")
         #expect(CrossProcessSignal.policyChanged.notificationName() == "io.damao.realcoffee.policyChanged")
     }
+
+    @Test
+    func onlyTheForbiddenStoragePolicySignalsInTheProductionNamespace() {
+        #expect(CrossProcessSignal.namespace(for: .forbidden) == "io.damao.realcoffee")
+        let unsigned = CrossProcessSignal.namespace(for: .allowed)
+        let productionNames = Set(CrossProcessSignal.allCases.map { $0.notificationName() })
+        let unsignedNames = Set(CrossProcessSignal.allCases.map { $0.notificationName(namespace: unsigned) })
+        #expect(unsigned != CrossProcessSignal.defaultNamespace)
+        #expect(productionNames.isDisjoint(with: unsignedNames))
+    }
+
+    #if os(macOS)
+    @Test
+    @MainActor
+    func liveStoresUnderTheUnsignedPolicyAskForTheUnsignedNamespace() throws {
+        var requested: [String] = []
+        _ = try VaultStore.live(storageFallback: .allowed) { namespace in
+            requested.append(namespace)
+            return InProcessCrossProcessNotifier()
+        }
+        let live = VaultStore.liveOrUnavailable(storageFallback: .allowed) { namespace in
+            requested.append(namespace)
+            return InProcessCrossProcessNotifier()
+        }
+
+        #expect(live.configurationFailure == nil)
+        #expect(requested == Array(repeating: CrossProcessSignal.namespace(for: .allowed), count: 2))
+        #expect(!requested.contains(CrossProcessSignal.defaultNamespace))
+    }
+    #endif
+
+    @Test
+    @MainActor
+    func unsignedLocksNeverReachTheInstalledAppNamespace() async throws {
+        let processes = try await SignalingProcesses.make()
+        defer { processes.tearDown() }
+
+        try await processes.unsignedApp.store.lock()
+        try await waitUntil { processes.unsignedLocks.count >= 1 }
+        try await processes.unsignedHost.store.lock()
+        try await waitUntil { processes.unsignedLocks.count >= 2 }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        await processes.installed.store.settleCrossProcessSignals()
+
+        #expect(processes.unsignedLocks.count >= 2)
+        #expect(processes.productionLocks.count == 0)
+        #expect(processes.installed.store.status == .unlocked)
+        #expect(processes.installed.engine.lockCallCount == 0)
+    }
+
+    @Test
+    @MainActor
+    func installedAppLockNeverReachesUnsignedProcesses() async throws {
+        let processes = try await SignalingProcesses.make()
+        defer { processes.tearDown() }
+
+        try await processes.installed.store.lock()
+        try await waitUntil { processes.productionLocks.count >= 1 }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        await processes.unsignedApp.store.settleCrossProcessSignals()
+        await processes.unsignedHost.store.settleCrossProcessSignals()
+
+        #expect(processes.productionLocks.count == 1)
+        #expect(processes.unsignedLocks.count == 0)
+        #expect(processes.unsignedApp.store.status == .unlocked)
+        #expect(processes.unsignedHost.store.status == .unlocked)
+        #expect(processes.unsignedApp.engine.lockCallCount == 0)
+        #expect(processes.unsignedHost.engine.lockCallCount == 0)
+    }
+
+    @MainActor
+    private func waitUntil(_ condition: @MainActor () -> Bool) async throws {
+        for _ in 0..<400 where !condition() {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+}
+
+@MainActor
+private struct SignalingProcesses {
+    struct Member {
+        let fixture: SharedStoreFixture
+        let store: VaultStore
+        let engine: MockVaultEngine
+    }
+
+    let installed: Member
+    let unsignedApp: Member
+    let unsignedHost: Member
+    let productionLocks: ReceivedCounter
+    let unsignedLocks: ReceivedCounter
+    let observations: [any CrossProcessObservation]
+
+    static func make() async throws -> SignalingProcesses {
+        let base = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let production = CrossProcessSignal.namespace(for: .forbidden, base: base)
+        let unsigned = CrossProcessSignal.namespace(for: .allowed, base: base)
+        #expect(production == base)
+        #expect(unsigned != production)
+
+        let productionLocks = ReceivedCounter()
+        let unsignedLocks = ReceivedCounter()
+        let observations = [
+            DarwinCrossProcessNotifier(namespace: production).observe(.lock) { productionLocks.increment(origin: $0) },
+            DarwinCrossProcessNotifier(namespace: unsigned).observe(.lock) { unsignedLocks.increment(origin: $0) },
+        ]
+        return SignalingProcesses(
+            installed: try await signedIn(namespace: production),
+            unsignedApp: try await signedIn(namespace: unsigned),
+            unsignedHost: try await signedIn(namespace: unsigned),
+            productionLocks: productionLocks,
+            unsignedLocks: unsignedLocks,
+            observations: observations
+        )
+    }
+
+    private static func signedIn(namespace: String) async throws -> Member {
+        let fixture = SharedStoreFixture()
+        let engine = MockVaultEngine()
+        let store = fixture.makeStore(engine: engine, notifier: DarwinCrossProcessNotifier(namespace: namespace))
+        try await fixture.signIn(store)
+        return Member(fixture: fixture, store: store, engine: engine)
+    }
+
+    func tearDown() {
+        for observation in observations {
+            observation.cancel()
+        }
+        for member in [installed, unsignedApp, unsignedHost] {
+            member.fixture.tearDown()
+        }
+    }
 }
 
 private final class ReceivedCounter: @unchecked Sendable {
