@@ -563,6 +563,7 @@ private struct iOSAutoFillTestHarness {
                 )
             )
             try keychain.saveUserKey(engine.storedUserKey)
+            defaults.set("1:0", forKey: "realcoffee.biometricKeyPolicySignature")
             try keychain.saveSessionTokens(
                 FfiSessionTokens(
                     accessToken: "access-1",

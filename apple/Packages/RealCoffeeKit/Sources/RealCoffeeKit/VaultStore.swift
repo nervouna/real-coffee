@@ -355,8 +355,8 @@ public final class VaultStore {
     private func reconcileBiometricKeyWithStalePolicySignature() async {
         guard status != .signedOut,
               hasBiometricKeyStored,
-              let recorded = userDefaults?.string(forKey: DefaultsKey.biometricKeyPolicySignature),
-              recorded != Self.policySignature(enabled: true, fallback: effectivePasscodeFallback)
+              userDefaults?.string(forKey: DefaultsKey.biometricKeyPolicySignature)
+                != Self.policySignature(enabled: true, fallback: effectivePasscodeFallback)
         else {
             return
         }

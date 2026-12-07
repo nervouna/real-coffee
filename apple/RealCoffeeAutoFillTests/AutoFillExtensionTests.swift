@@ -494,10 +494,14 @@ private struct AutoFillTestHarness {
     let engine: AutoFillMockVaultEngine
     let biometrics: AutoFillMockBiometricAuthenticator
     let pasteboard: NSPasteboard
+    let userDefaults: UserDefaults
+    let defaultsSuiteName: String
     let tempDir: URL
 
     @MainActor
     static func make(prepopulateSignedInLocked: Bool = true) throws -> AutoFillTestHarness {
+        let suiteName = "io.damao.realcoffee.autofill.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-autofill-tests-\(UUID().uuidString)", isDirectory: true)
         let pasteboard = NSPasteboard(name: .init(rawValue: "io.damao.realcoffee.autofill.\(UUID().uuidString)"))
@@ -519,6 +523,7 @@ private struct AutoFillTestHarness {
                 )
             )
             try keychain.saveUserKey(engine.storedUserKey)
+            defaults.set("1:0", forKey: "realcoffee.biometricKeyPolicySignature")
             try keychain.saveSessionTokens(
                 FfiSessionTokens(
                     accessToken: "access-1",
@@ -536,6 +541,7 @@ private struct AutoFillTestHarness {
             keychainStore: keychain,
             biometricAuthenticator: biometrics,
             clipboardService: ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0),
+            userDefaults: defaults,
             engine: engine,
             engineFactory: { _, _, _, _ in engine },
             credentialIdentitySyncService: CredentialIdentitySyncService(store: RecordingCredentialIdentityStore())
@@ -545,12 +551,15 @@ private struct AutoFillTestHarness {
             engine: engine,
             biometrics: biometrics,
             pasteboard: pasteboard,
+            userDefaults: defaults,
+            defaultsSuiteName: suiteName,
             tempDir: tempDir
         )
     }
 
     func cleanup() {
         pasteboard.releaseGlobally()
+        userDefaults.removePersistentDomain(forName: defaultsSuiteName)
         try? FileManager.default.removeItem(at: tempDir)
     }
 }
