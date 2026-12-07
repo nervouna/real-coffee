@@ -378,6 +378,9 @@ private struct VaultItemRow: View {
     }
 
     private var subtitleText: String? {
+        if VaultSplitViewModel.requiresReprompt(item), item.cipherType != .login || isApiKey {
+            return nil
+        }
         if isApiKey {
             return maskedApiKeyPreview ?? "API Credential"
         }
