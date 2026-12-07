@@ -54,6 +54,18 @@ class CleanupWorktreesTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_obj = tempfile.TemporaryDirectory()
         self.tmp = pathlib.Path(self.tmp_obj.name).resolve()
+        self.lsregister_log = self.tmp / "lsregister.log"
+        self.fake_lsregister = self.tmp / "fake-lsregister"
+        self.fake_lsregister.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" >> {str(self.lsregister_log)!r}\n'
+            'if [[ -n "${FAKE_LSREGISTER_FAIL:-}" ]]; then exit 1; fi\n',
+            encoding="utf-8",
+        )
+        self.fake_lsregister.chmod(0o755)
+        env_patch = mock.patch.dict(os.environ, {"LSREGISTER": str(self.fake_lsregister)})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.remote = self.tmp / "origin.git"
         self.repo = self.tmp / "real-coffee"
         self.worktree_dir = self.tmp / "real-coffee-worktrees"
@@ -186,6 +198,144 @@ class CleanupWorktreesTest(unittest.TestCase):
             env=self.gh_stub_env(gh_pulls) if gh_pulls is not None else None,
         )
         return json.loads(res.stdout)
+
+    def make_app(self, root: pathlib.Path, *parts: str) -> pathlib.Path:
+        app = root.joinpath(*parts)
+        (app / "Contents").mkdir(parents=True)
+        (app / "Contents" / "Info.plist").write_bytes(b"x")
+        return app
+
+    def lsregister_calls(self) -> list[str]:
+        if not self.lsregister_log.exists():
+            return []
+        return self.lsregister_log.read_text(encoding="utf-8").splitlines()
+
+    def test_derived_data_removal_unregisters_every_app_first(self) -> None:
+        orphan = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffee-dead1",
+            self.worktree_dir / "88-deleted" / "apple" / "RealCoffee.xcodeproj",
+        )
+        mac_app = self.make_app(orphan, "Build", "Products", "Debug", "RealCoffee.app")
+        ios_app = self.make_app(orphan, "Build", "Products", "Debug-iphonesimulator", "RealCoffee.app")
+        live = write_derived_data_entry(
+            self.derived_data_dir, "RealCoffee-main1", self.repo / "apple" / "RealCoffee.xcodeproj"
+        )
+        live_app = self.make_app(live, "Build", "Products", "Debug", "RealCoffee.app")
+
+        self.invoke_cli()
+
+        self.assertFalse(orphan.exists())
+        self.assertEqual(
+            sorted(self.lsregister_calls()), sorted([f"-u {mac_app}", f"-u {ios_app}"])
+        )
+        self.assertNotIn(f"-u {live_app}", self.lsregister_calls())
+
+    def test_dry_run_does_not_unregister(self) -> None:
+        orphan = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffee-dead1",
+            self.worktree_dir / "88-deleted" / "apple" / "RealCoffee.xcodeproj",
+        )
+        self.make_app(orphan, "Build", "Products", "Debug", "RealCoffee.app")
+
+        self.invoke_cli("--dry-run")
+
+        self.assertTrue(orphan.exists())
+        self.assertEqual(self.lsregister_calls(), [])
+
+    def test_lsregister_failure_does_not_block_removal(self) -> None:
+        orphan = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffee-dead1",
+            self.worktree_dir / "88-deleted" / "apple" / "RealCoffee.xcodeproj",
+        )
+        self.make_app(orphan, "Build", "Products", "Debug", "RealCoffee.app")
+
+        with mock.patch.dict(os.environ, {"FAKE_LSREGISTER_FAIL": "1"}):
+            summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedDerivedData"], [str(orphan)])
+        self.assertFalse(orphan.exists())
+        self.assertEqual(len(self.lsregister_calls()), 1)
+
+    def test_missing_lsregister_does_not_block_removal(self) -> None:
+        orphan = write_derived_data_entry(
+            self.derived_data_dir,
+            "RealCoffee-dead1",
+            self.worktree_dir / "88-deleted" / "apple" / "RealCoffee.xcodeproj",
+        )
+        self.make_app(orphan, "Build", "Products", "Debug", "RealCoffee.app")
+
+        with mock.patch.dict(os.environ, {"LSREGISTER": str(self.tmp / "absent")}):
+            summary = self.invoke_cli()
+
+        self.assertEqual(summary["removedDerivedData"], [str(orphan)])
+        self.assertFalse(orphan.exists())
+
+    def test_worktree_removal_unregisters_apps_under_its_build_directory(self) -> None:
+        (self.repo / ".git" / "info" / "exclude").write_text("build/\n", encoding="utf-8")
+        merged = self.create_worktree("50-merged", "50-merged")
+        self.merge_agent_work(merged, "50-merged")
+        built = self.make_app(merged, "build", "DerivedData", "RealCoffee", "Build", "Products", "Debug", "RealCoffee.app")
+        kept = self.create_worktree("51-live", "51-live")
+        (kept / "dirty.txt").write_text("wip\n", encoding="utf-8")
+        kept_app = self.make_app(kept, "build", "DerivedData", "RealCoffee", "Build", "Products", "Debug", "RealCoffee.app")
+
+        self.invoke_cli()
+
+        self.assertFalse(merged.exists())
+        self.assertEqual(self.lsregister_calls(), [f"-u {built}"])
+        self.assertTrue(kept_app.exists())
+
+    def check_sandbox(self, lint_exit: int) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+        sandbox = self.tmp / "check-sandbox"
+        (sandbox / "scripts").mkdir(parents=True)
+        for name in ("check", "cleanup_worktrees.py"):
+            shutil.copy2(REPO_ROOT / "scripts" / name, sandbox / "scripts" / name)
+        for name in ("lint_no_comments.py", "lint_forbidden.py"):
+            exit_code = lint_exit if name == "lint_no_comments.py" else 0
+            (sandbox / "scripts" / name).write_text(
+                f"raise SystemExit({exit_code})\n", encoding="utf-8"
+            )
+        for name in ("test_lint_stub.py", "test_cleanup_stub.py", "test_driver_stub.py"):
+            (sandbox / "scripts" / name).write_text(
+                "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n",
+                encoding="utf-8",
+            )
+        app = self.make_app(
+            sandbox, "build", "DerivedData", "RealCoffee", "Build", "Products", "Debug", "RealCoffee.app"
+        )
+        kit_app = self.make_app(
+            sandbox, "build", "DerivedData", "RealCoffeeKit", "Build", "Products", "Debug-iphonesimulator", "Runner.app"
+        )
+        return sandbox, app, kit_app
+
+    def test_check_unregisters_built_apps_on_success(self) -> None:
+        sandbox, app, kit_app = self.check_sandbox(lint_exit=0)
+
+        res = subprocess.run(
+            [str(sandbox / "scripts" / "check")], capture_output=True, text=True, check=False
+        )
+
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            sorted(self.lsregister_calls()),
+            sorted([f"-u {os.path.realpath(app)}", f"-u {os.path.realpath(kit_app)}"]),
+        )
+
+    def test_check_unregisters_built_apps_on_failure(self) -> None:
+        sandbox, app, kit_app = self.check_sandbox(lint_exit=1)
+
+        res = subprocess.run(
+            [str(sandbox / "scripts" / "check")], capture_output=True, text=True, check=False
+        )
+
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(
+            sorted(self.lsregister_calls()),
+            sorted([f"-u {os.path.realpath(app)}", f"-u {os.path.realpath(kit_app)}"]),
+        )
 
     def test_detached_worktree_at_squash_merged_pr_head_is_removed(self) -> None:
         wt, head = self.create_detached_agent_worktree("ddd111")

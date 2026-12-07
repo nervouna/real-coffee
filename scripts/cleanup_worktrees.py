@@ -23,6 +23,42 @@ def overlaps_registered(path: pathlib.Path, registered: set[pathlib.Path]) -> bo
     return any(path == reg or is_under(path, reg) or is_under(reg, path) for reg in registered)
 
 
+DEFAULT_LSREGISTER = (
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+    "LaunchServices.framework/Support/lsregister"
+)
+
+
+def find_apps(root: pathlib.Path) -> list[pathlib.Path]:
+    apps: list[pathlib.Path] = []
+    for current, dirs, _files in os.walk(root, followlinks=False):
+        for name in dirs:
+            if name.endswith(".app"):
+                apps.append(pathlib.Path(current) / name)
+    return sorted(apps)
+
+
+def unregister_apps(root: pathlib.Path) -> list[str]:
+    lsregister = os.environ.get("LSREGISTER", DEFAULT_LSREGISTER)
+    if not os.path.isfile(lsregister) or not root.is_dir():
+        return []
+    unregistered: list[str] = []
+    for app in find_apps(root):
+        try:
+            res = subprocess.run(
+                [lsregister, "-u", str(app)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode == 0:
+            unregistered.append(str(app))
+    return unregistered
+
+
 def dir_size(path: pathlib.Path) -> int:
     total = 0
     stack = [path]
@@ -418,6 +454,7 @@ def cleanup(
             if branch and branch not in PROTECTED_BRANCHES:
                 removed_branches.append(branch)
         else:
+            unregister_apps(wt_path / "build" / "DerivedData")
             if stale_lock:
                 unlock_res = run_git(repo_real, "worktree", "unlock", str(wt_path))
                 if unlock_res.returncode != 0:
@@ -491,6 +528,7 @@ def cleanup(
 
             remnant_size = dir_size(child_real)
             if not dry_run:
+                unregister_apps(child_real / "build" / "DerivedData")
                 shutil.rmtree(child_real)
             removed_worktrees.append(str(child_real))
             reclaimed_bytes += remnant_size
@@ -542,6 +580,7 @@ def cleanup(
 
             dd_size = dir_size(entry)
             if not dry_run:
+                unregister_apps(entry)
                 shutil.rmtree(entry)
             removed_derived_data.append(str(entry))
             reclaimed_bytes += dd_size
@@ -580,8 +619,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--base-ref", default="origin/main")
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--unregister-apps", metavar="DIR")
 
     args = parser.parse_args(argv)
+
+    if args.unregister_apps:
+        unregister_apps(pathlib.Path(os.path.realpath(os.path.expanduser(args.unregister_apps))))
+        return 0
 
     repo = (
         pathlib.Path(os.path.realpath(os.path.expanduser(args.repo)))
