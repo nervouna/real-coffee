@@ -94,6 +94,8 @@ final class InProcessCrossProcessNotifier: CrossProcessNotifying, @unchecked Sen
 
     private let lock = NSLock()
     private var observations: [Observation] = []
+    private var isHoldingDeliveries = false
+    private var heldDeliveries: [(target: Observation, origin: UInt64?)] = []
     private(set) var postedSignals: [CrossProcessSignal] = []
     var deliversUnknownOrigin = false
 
@@ -102,13 +104,33 @@ final class InProcessCrossProcessNotifier: CrossProcessNotifying, @unchecked Sen
     }
 
     func post(_ signal: CrossProcessSignal, origin: UInt64) {
+        let delivered: UInt64? = (deliversUnknownOrigin || origin == 0) ? nil : origin
         let targets = lock.withLock { () -> [Observation] in
             postedSignals.append(signal)
-            return observations.filter { $0.signal == signal }
+            let matching = observations.filter { $0.signal == signal }
+            guard !isHoldingDeliveries else {
+                heldDeliveries += matching.map { (target: $0, origin: delivered) }
+                return []
+            }
+            return matching
         }
-        let delivered: UInt64? = (deliversUnknownOrigin || origin == 0) ? nil : origin
         for target in targets {
             target.handler(delivered)
+        }
+    }
+
+    func holdDeliveries() {
+        lock.withLock { isHoldingDeliveries = true }
+    }
+
+    func releaseHeldDeliveries() {
+        let held = lock.withLock { () -> [(target: Observation, origin: UInt64?)] in
+            isHoldingDeliveries = false
+            defer { heldDeliveries = [] }
+            return heldDeliveries
+        }
+        for delivery in held {
+            delivery.target.handler(delivery.origin)
         }
     }
 

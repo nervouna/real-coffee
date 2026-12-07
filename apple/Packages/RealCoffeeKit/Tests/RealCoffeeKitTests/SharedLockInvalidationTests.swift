@@ -71,12 +71,22 @@ struct SharedLockInvalidationTests {
         let fixture = SharedStoreFixture()
         defer { fixture.tearDown() }
         let notifier = InProcessCrossProcessNotifier()
-        let store = fixture.makeStore(engine: MockVaultEngine(), notifier: notifier)
+        let engine = MockVaultEngine()
+        let gate = OneShotGate()
+        engine.unlockGate = gate
+        let store = fixture.makeStore(engine: engine, notifier: notifier)
         try await fixture.signIn(store)
 
+        notifier.holdDeliveries()
         try await store.lock()
-        try await store.unlockWithPassword("MasterPassword!2026")
+        let unlock = Task { @MainActor in
+            try await store.unlockWithPassword("MasterPassword!2026")
+        }
+        try await gate.waitUntilEntered()
+        notifier.releaseHeldDeliveries()
         await store.settleCrossProcessSignals()
+        gate.open()
+        try await unlock.value
 
         #expect(store.status == .unlocked)
     }
