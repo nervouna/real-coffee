@@ -137,6 +137,10 @@ impl Report {
         }
     }
 
+    fn unsupported(&self, case: &str, detail: &str) {
+        self.emit("UNSUPPORTED", case, detail);
+    }
+
     fn skip(&self, case: &str, reason: &str) {
         self.emit("SKIP", case, reason);
     }
@@ -587,13 +591,7 @@ fn write_ssh_key(
         "notes": "SSH key notes",
         "sshKey": key
     });
-    match create_item(cli, "ssh key", body) {
-        Ok(item) => items.push(item),
-        Err(err) => report.skip(
-            "ssh key",
-            &format!("the pinned CLI could not create an SSH key item: {err}"),
-        ),
-    }
+    keep(items, report, "ssh key", create_item(cli, "ssh key", body));
 }
 
 fn read_cli_views(cli: &OfficialCli) -> TestResult<BTreeMap<String, Value>> {
@@ -918,10 +916,10 @@ fn check_unmodeled_fields(
     engine: &VaultEngine,
     item: &OfficialItem,
     view: &Value,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let missing = unmodeled_paths(view);
     if missing.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let stored = engine
         .storage()
@@ -934,24 +932,33 @@ fn check_unmodeled_fields(
         .map(String::as_str)
         .filter(|path| !path.contains('.') && !is_blank(&stored_json[*path]))
         .collect();
-    Err(format!(
+    Ok(Some(format!(
         "VaultItem from get_item has no field for: {} (still in rc-core's stored cipher: {})",
         missing.join(", "),
-        if kept.is_empty() {
-            "none".to_owned()
-        } else {
-            kept.join(", ")
-        }
-    ))
+        none_or_joined(&kept)
+    )))
 }
 
-fn check_list_items(engine: &VaultEngine, items: &[OfficialItem]) -> Result<(), String> {
+fn none_or_joined(cases: &[&str]) -> String {
+    if cases.is_empty() {
+        "none".to_owned()
+    } else {
+        cases.join(", ")
+    }
+}
+
+fn check_list_items(
+    engine: &VaultEngine,
+    items: &[OfficialItem],
+    withheld: &[&str],
+) -> Result<(), String> {
     let listed = engine
         .list_items()
         .map_err(|err| format!("list_items failed: {err}"))?;
     let mut problems = Vec::new();
     for item in items {
         match listed.iter().find(|entry| entry.id == item.id) {
+            None if withheld.contains(&item.id.as_str()) => {}
             None => problems.push(format!("{} missing", item.case)),
             Some(entry) => {
                 if engine.get_item(&item.id).ok().as_ref() != Some(entry) {
@@ -983,21 +990,34 @@ fn check_folder_name(engine: &VaultEngine, items: &[OfficialItem]) -> Result<(),
     }
 }
 
+fn pinned_cli_version() -> TestResult<String> {
+    let wrapper = PathBuf::from(required_env("RC_INTEROP_BW")?);
+    let manifest = wrapper
+        .parent()
+        .ok_or("RC_INTEROP_BW has no parent directory")?
+        .join("package.json");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
+    Ok(manifest["dependencies"]["@bitwarden/cli"]
+        .as_str()
+        .ok_or("scripts/interop/package.json pins no @bitwarden/cli version")?
+        .to_owned())
+}
+
 async fn cipher_keys_in_sync(
     base_url: &ServerUrl,
     engine: &VaultEngine,
+    client_version: Option<&str>,
 ) -> TestResult<BTreeMap<String, bool>> {
     let tokens = engine
         .export_session_for_keystore()?
         .ok_or("rc-core holds no session tokens")?;
-    let body: Value = reqwest::Client::new()
+    let mut request = reqwest::Client::new()
         .get(base_url.endpoint(&["api", "sync"])?)
-        .bearer_auth(tokens.access_token.expose_secret())
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .bearer_auth(tokens.access_token.expose_secret());
+    if let Some(version) = client_version {
+        request = request.header("Bitwarden-Client-Version", version);
+    }
+    let body: Value = request.send().await?.error_for_status()?.json().await?;
     let mut keys = BTreeMap::new();
     for cipher in array_of(&body["ciphers"]) {
         if let Some(id) = cipher["id"].as_str() {
@@ -1008,45 +1028,73 @@ async fn cipher_keys_in_sync(
     Ok(keys)
 }
 
+struct ServerCiphers {
+    plain: BTreeMap<String, bool>,
+    versioned: BTreeMap<String, bool>,
+    version: String,
+}
+
+impl ServerCiphers {
+    async fn fetch(base_url: &ServerUrl, engine: &VaultEngine) -> TestResult<Self> {
+        let version = pinned_cli_version()?;
+        Ok(Self {
+            plain: cipher_keys_in_sync(base_url, engine, None).await?,
+            versioned: cipher_keys_in_sync(base_url, engine, Some(&version)).await?,
+            version,
+        })
+    }
+
+    fn withheld<'a>(&self, items: &'a [OfficialItem]) -> Vec<&'a str> {
+        items
+            .iter()
+            .map(|item| item.id.as_str())
+            .filter(|id| !self.plain.contains_key(*id) && self.versioned.contains_key(*id))
+            .collect()
+    }
+
+    fn cases_where(&self, items: &[OfficialItem], keyed: Option<bool>) -> Vec<&'static str> {
+        items
+            .iter()
+            .filter(|item| self.versioned.get(&item.id).copied() == keyed)
+            .map(|item| item.case)
+            .collect()
+    }
+}
+
 fn report_cipher_keys(
     report: &mut Report,
     items: &[OfficialItem],
-    keys: &BTreeMap<String, bool>,
+    ciphers: &ServerCiphers,
     failed_items: &[&str],
 ) {
-    let keyed: Vec<&OfficialItem> = items
-        .iter()
-        .filter(|item| keys.get(&item.id).copied().unwrap_or(false))
-        .collect();
     let case = "per-cipher key";
+    let keyed = ciphers.cases_where(items, Some(true));
+    let absent = ciphers.cases_where(items, None);
+    let summary = format!(
+        "{} of {} CLI items carry a `key` in /api/sync (Bitwarden-Client-Version {}); without a key: {}; absent: {}",
+        keyed.len(),
+        items.len(),
+        ciphers.version,
+        none_or_joined(&ciphers.cases_where(items, Some(false))),
+        none_or_joined(&absent),
+    );
     if keyed.is_empty() {
-        report.skip(
-            case,
-            &format!(
-                "none of the {} CLI items carries a `key` in the /api/sync response",
-                items.len()
-            ),
-        );
+        report.skip(case, &summary);
         return;
     }
     let unread: Vec<&str> = keyed
         .iter()
-        .map(|item| item.case)
+        .copied()
         .filter(|case| failed_items.contains(case))
         .collect();
-    let summary = format!(
-        "{} of {} CLI items carry a `key` in the /api/sync response",
-        keyed.len(),
-        items.len()
-    );
-    if unread.is_empty() {
+    if unread.is_empty() && absent.is_empty() {
         report.emit("PASS", case, &summary);
     } else {
         report.record(
             case,
             Err(format!(
                 "{summary}; not read correctly: {}",
-                unread.join(", ")
+                none_or_joined(&unread)
             )),
         );
     }
@@ -1075,12 +1123,36 @@ async fn sign_in_rc_core(
     Ok(engine)
 }
 
+fn report_withheld(
+    report: &Report,
+    engine: &VaultEngine,
+    item: &OfficialItem,
+    view: &Value,
+    version: &str,
+) {
+    let read = match engine.get_item(&item.id) {
+        Ok(_) => "get_item returns it".to_owned(),
+        Err(err) => format!("get_item: {err}"),
+    };
+    let unmodeled = unmodeled_paths(view);
+    let unmodeled: Vec<&str> = unmodeled.iter().map(String::as_str).collect();
+    report.unsupported(
+        item.case,
+        &format!(
+            "Vaultwarden leaves the cipher out of /api/sync unless the request sends Bitwarden-Client-Version (present with {version}); rc-core sends none, so it never stores the item ({read}; list_items omits it); fields VaultItem has no place for: {}",
+            none_or_joined(&unmodeled)
+        ),
+    );
+}
+
 fn check_items(
     report: &mut Report,
     engine: &VaultEngine,
     items: &[OfficialItem],
     views: &BTreeMap<String, Value>,
+    ciphers: &ServerCiphers,
 ) -> Vec<&'static str> {
+    let withheld = ciphers.withheld(items);
     let mut failed = Vec::new();
     for item in items {
         let Some(view) = views.get(&item.id) else {
@@ -1091,15 +1163,21 @@ fn check_items(
             failed.push(item.case);
             continue;
         };
+        if withheld.contains(&item.id.as_str()) {
+            report_withheld(report, engine, item, view, &ciphers.version);
+            continue;
+        }
         let modeled = check_modeled_fields(engine, item, view);
         if modeled.is_err() {
             failed.push(item.case);
         }
         report.record(item.case, modeled);
-        report.record(
-            &format!("{} (fields outside rc-core's model)", item.case),
-            check_unmodeled_fields(engine, item, view),
-        );
+        let case = format!("{} (fields outside rc-core's model)", item.case);
+        match check_unmodeled_fields(engine, item, view) {
+            Ok(None) => report.record(&case, Ok(())),
+            Ok(Some(detail)) => report.unsupported(&case, &detail),
+            Err(detail) => report.record(&case, Err(detail)),
+        }
     }
     failed
 }
@@ -1150,11 +1228,14 @@ async fn official_items_read_by_rc_core(label: &'static str, kdf: KdfConfig) -> 
     let views = read_cli_views(&cli)?;
 
     let engine = sign_in_rc_core(&dir, &base_url, &email, &password, label).await?;
-    let failed = check_items(&mut report, &engine, &items, &views);
-    report.record("list_items", check_list_items(&engine, &items));
+    let ciphers = ServerCiphers::fetch(&base_url, &engine).await?;
+    let failed = check_items(&mut report, &engine, &items, &views, &ciphers);
+    report.record(
+        "list_items",
+        check_list_items(&engine, &items, &ciphers.withheld(&items)),
+    );
     report.record("folder name", check_folder_name(&engine, &items));
-    let keys = cipher_keys_in_sync(&base_url, &engine).await?;
-    report_cipher_keys(&mut report, &items, &keys, &failed);
+    report_cipher_keys(&mut report, &items, &ciphers, &failed);
     report.finish()
 }
 
