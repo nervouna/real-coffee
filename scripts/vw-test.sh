@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RC_VW_CONTAINER="${RC_VW_CONTAINER:-real-coffee-vw-test}"
-RC_VW_PORT="${RC_VW_PORT:-18080}"
-RC_VW_IMAGE="${RC_VW_IMAGE:-vaultwarden/server:latest}"
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+ROOT_DIGEST="$(printf '%s' "${REPO_ROOT}" | shasum -a 256)"
+ROOT_DIGEST="${ROOT_DIGEST%% *}"
+
+RC_VW_CONTAINER="${RC_VW_CONTAINER:-real-coffee-vw-${ROOT_DIGEST:0:8}}"
+RC_VW_PORT="${RC_VW_PORT:-$((20000 + 16#${ROOT_DIGEST:8:8} % 10000))}"
+RC_VW_IMAGE="${RC_VW_IMAGE:-vaultwarden/server:latest}"
+
 DATA_DIR="${REPO_ROOT}/.local-test/vw-data-${RC_VW_CONTAINER}"
 URL="http://127.0.0.1:${RC_VW_PORT}"
 
