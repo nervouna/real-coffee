@@ -21,6 +21,21 @@ def run_git(repo: pathlib.Path, *args: str) -> str:
     return res.stdout.strip()
 
 
+def spec_body(scope: int, acceptance: int, invariants: bool = False) -> str:
+    def items(count: int) -> str:
+        return "\n".join(["1. item"] + [f"{n}. item" for n in range(2, count + 1)])
+
+    parts = ["## Goal\n\ng\n", "## Context\n\n- c\n"]
+    if invariants:
+        parts.append("## Invariants\n\n1. i\n")
+    parts += [
+        f"## Scope\n\n{items(scope)}\n",
+        "## Out of scope\n\n- None\n",
+        f"## Acceptance\n\n{items(acceptance)}\n",
+    ]
+    return "\n".join(parts)
+
+
 class DriverTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_obj = tempfile.TemporaryDirectory()
@@ -50,6 +65,7 @@ class DriverTest(unittest.TestCase):
         self.labels: list[str] | str = []
         self.checks: list[dict] = []
         self.gh_delay = 0.0
+        self.issues: dict[str, dict] = {}
 
     def write_gh(self) -> dict[str, str]:
         bin_dir = self.tmp / "bin"
@@ -57,7 +73,12 @@ class DriverTest(unittest.TestCase):
         data = self.tmp / "gh.json"
         data.write_text(
             json.dumps(
-                {"labels": self.labels, "checks": self.checks, "delay": self.gh_delay}
+                {
+                    "labels": self.labels,
+                    "checks": self.checks,
+                    "delay": self.gh_delay,
+                    "issues": self.issues,
+                }
             ),
             encoding="utf-8",
         )
@@ -70,7 +91,11 @@ class DriverTest(unittest.TestCase):
                     f"data = json.loads(open({str(data)!r}).read())",
                     "time.sleep(data['delay'])",
                     "args = sys.argv[1:]",
-                    "if args[:2] == ['issue', 'view']:",
+                    "if args[:2] == ['issue', 'view'] and args[2] in data['issues']:",
+                    "    if args[3:] != ['--json', 'body,author']:",
+                    "        sys.exit('gh: unexpected ' + ' '.join(args))",
+                    "    print(json.dumps(data['issues'][args[2]]))",
+                    "elif args[:2] == ['issue', 'view']:",
                     "    if args[2] != '170':",
                     "        sys.exit('gh: wrong issue')",
                     "    if isinstance(data['labels'], str):",
@@ -310,6 +335,101 @@ class DriverTest(unittest.TestCase):
         run_git(self.repo, "switch", "-c", "feature")
         _, out = self.preflight("three")
         self.assertEqual(out["main_checkout"], "other_branch")
+
+    def set_issue(self, number: str, body: str, author: str = "nervouna") -> None:
+        self.issues[number] = {"body": body, "author": {"login": author}}
+
+    def spec_check(self, number: str = "9") -> tuple[int, dict]:
+        return self.invoke("spec-check", "--issue", number)
+
+    def test_spec_within_limits_passes_with_counts(self) -> None:
+        body = spec_body(scope=4, acceptance=6)
+        self.set_issue("9", body)
+        code, out = self.spec_check()
+        self.assertEqual(code, 0)
+        self.assertEqual(out["scope_items"], 4)
+        self.assertEqual(out["acceptance_items"], 6)
+        self.assertEqual(out["body_length"], len(body))
+        self.assertEqual(out["reason"], "ok")
+
+    def test_scope_over_limit_fails_naming_scope(self) -> None:
+        self.set_issue("9", spec_body(scope=5, acceptance=1))
+        code, out = self.spec_check()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out["reason"], "oversized")
+        self.assertEqual(out["over_limit"], ["Scope"])
+        self.assertEqual(out["scope_items"], 5)
+
+    def test_acceptance_over_limit_fails_naming_acceptance(self) -> None:
+        self.set_issue("9", spec_body(scope=1, acceptance=7))
+        code, out = self.spec_check()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out["over_limit"], ["Acceptance"])
+
+    def test_both_over_limit_are_named(self) -> None:
+        self.set_issue("9", spec_body(scope=5, acceptance=7))
+        code, out = self.spec_check()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out["over_limit"], ["Scope", "Acceptance"])
+
+    def test_missing_required_section_fails_naming_it(self) -> None:
+        body = spec_body(scope=1, acceptance=1).replace("## Out of scope\n\n- None\n\n", "")
+        self.set_issue("9", body)
+        code, out = self.spec_check()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out["reason"], "missing_section")
+        self.assertEqual(out["missing_sections"], ["Out of scope"])
+
+    def test_invariants_section_is_optional(self) -> None:
+        body = spec_body(scope=1, acceptance=1, invariants=True)
+        self.set_issue("9", body)
+        code, _ = self.spec_check()
+        self.assertEqual(code, 0)
+
+    def test_other_author_fails(self) -> None:
+        self.set_issue("9", spec_body(scope=1, acceptance=1), author="someone-else")
+        code, out = self.spec_check()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out["reason"], "wrong_author")
+        self.assertEqual(out["author"], "someone-else")
+
+    def test_nested_items_do_not_count(self) -> None:
+        body = spec_body(scope=1, acceptance=1).replace(
+            "1. item\n\n## Out",
+            "1. item\n   1. nested\n   2. nested\n   - bullet\n\n## Out",
+        )
+        self.set_issue("9", body)
+        code, out = self.spec_check()
+        self.assertEqual(code, 0)
+        self.assertEqual(out["scope_items"], 1)
+
+    def test_numbered_lines_and_headings_in_code_fences_do_not_count(self) -> None:
+        fence = "```\n1. a\n2. b\n3. c\n4. d\n5. e\n## Acceptance\n```\n"
+        body = spec_body(scope=1, acceptance=1).replace("1. item\n\n## Out", f"1. item\n{fence}\n## Out")
+        self.set_issue("9", body)
+        code, out = self.spec_check()
+        self.assertEqual(code, 0)
+        self.assertEqual(out["scope_items"], 1)
+        self.assertEqual(out["acceptance_items"], 1)
+
+    def test_item_count_stops_at_the_next_heading(self) -> None:
+        body = spec_body(scope=2, acceptance=1).replace(
+            "## Out of scope\n\n- None", "## Out of scope\n\n1. a\n2. b\n3. c\n4. d\n5. e"
+        )
+        self.set_issue("9", body)
+        code, out = self.spec_check()
+        self.assertEqual(code, 0)
+        self.assertEqual(out["scope_items"], 2)
+
+    def test_gh_failure_fails_closed(self) -> None:
+        code, out = self.spec_check("404")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out["reason"], "gh_error")
+
+    def test_spec_check_does_not_touch_the_lock(self) -> None:
+        self.set_issue("9", spec_body(scope=1, acceptance=1))
+        self.spec_check()
+        self.assertFalse(self.lock.exists())
 
 
 if __name__ == "__main__":
