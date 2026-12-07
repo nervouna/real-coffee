@@ -66,7 +66,7 @@ final class LocalEventUserInputMonitor: UserInputMonitoring {
 final class AppLifecycleCoordinator {
     static let minimumActivityInterval: TimeInterval = 1
 
-    private weak var store: VaultStore?
+    private(set) weak var store: VaultStore?
     private let workspaceNotificationCenter: NotificationCenter
     private let observerBag: NotificationObserverBag
     private let inputMonitor: any UserInputMonitoring
@@ -139,7 +139,14 @@ final class AppLifecycleCoordinator {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private(set) static weak var running: AppDelegate?
+
     var lifecycleCoordinator: AppLifecycleCoordinator?
+
+    override init() {
+        super.init()
+        Self.running = self
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
