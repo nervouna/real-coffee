@@ -77,6 +77,8 @@ class DriverTest(unittest.TestCase):
                     "        sys.exit('gh: ' + data['labels'])",
                     "    print(json.dumps({'labels': [{'name': n} for n in data['labels']]}))",
                     "elif args[:1] == ['api']:",
+                    "    if args[1] != 'repos/{owner}/{repo}/commits/main/check-runs?per_page=100':",
+                    "        sys.exit('gh: unexpected api path ' + args[1])",
                     "    print(json.dumps({'check_runs': data['checks']}))",
                     "else:",
                     "    sys.exit('gh: unexpected ' + ' '.join(args))",
@@ -116,11 +118,11 @@ class DriverTest(unittest.TestCase):
             results.append((proc.returncode, json.loads(out)))
         return results
 
-    def write_lock(self, task: str, age: datetime.timedelta) -> None:
+    def write_lock(self, task: str, age: datetime.timedelta, token: str = "t0") -> None:
         self.lock.parent.mkdir(parents=True, exist_ok=True)
         started = datetime.datetime.now(datetime.timezone.utc) - age
         self.lock.write_text(
-            json.dumps({"task": task, "started_at": started.isoformat()}),
+            json.dumps({"task": task, "token": token, "started_at": started.isoformat()}),
             encoding="utf-8",
         )
 
@@ -223,23 +225,45 @@ class DriverTest(unittest.TestCase):
 
     def test_finish_from_a_different_task_keeps_the_lock(self) -> None:
         self.write_lock("tick", FRESH_AGE)
-        code, _ = self.invoke("finish", "--task", "other")
+        code, _ = self.invoke("finish", "--task", "other", "--token", "t0")
         self.assertNotEqual(code, 0)
         self.assertEqual(self.read_lock()["task"], "tick")
 
     def test_finish_from_the_holder_removes_the_lock(self) -> None:
         self.write_lock("tick", FRESH_AGE)
-        code, _ = self.invoke("finish", "--task", "tick")
+        code, _ = self.invoke("finish", "--task", "tick", "--token", "t0")
         self.assertEqual(code, 0)
         self.assertFalse(self.lock.exists())
 
+    def test_finish_with_an_earlier_token_of_the_same_task_keeps_the_replacement(self) -> None:
+        self.write_lock("tick", STALE_AGE, token="old")
+        code, out = self.preflight("tick")
+        self.assertEqual(code, 0)
+        self.assertNotEqual(out["token"], "old")
+        code, _ = self.invoke("finish", "--task", "tick", "--token", "old")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.read_lock()["token"], out["token"])
+        code, _ = self.invoke("finish", "--task", "tick", "--token", out["token"])
+        self.assertEqual(code, 0)
+        self.assertFalse(self.lock.exists())
+
+    def test_lock_without_a_token_is_unreadable(self) -> None:
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        started = datetime.datetime.now(datetime.timezone.utc) - FRESH_AGE
+        self.lock.write_text(
+            json.dumps({"task": "tick", "started_at": started.isoformat()}), encoding="utf-8"
+        )
+        code, out = self.preflight("other")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out["reason"], "lock_error")
+
     def test_finish_without_a_lock_exits_non_zero(self) -> None:
-        code, _ = self.invoke("finish", "--task", "tick")
+        code, _ = self.invoke("finish", "--task", "tick", "--token", "t0")
         self.assertNotEqual(code, 0)
 
     def test_finish_with_an_unreadable_lock_keeps_it(self) -> None:
         self.write_garbage_lock()
-        code, _ = self.invoke("finish", "--task", "tick")
+        code, _ = self.invoke("finish", "--task", "tick", "--token", "t0")
         self.assertNotEqual(code, 0)
         self.assertTrue(self.lock.exists())
 
@@ -247,7 +271,7 @@ class DriverTest(unittest.TestCase):
         self.gh_delay = 0.4
         self.write_lock("crashed", STALE_AGE)
         taker = self.popen("preflight", "--task", "new")
-        finisher = self.popen("finish", "--task", "crashed")
+        finisher = self.popen("finish", "--task", "crashed", "--token", "t0")
         taker.communicate(timeout=60)
         finisher.communicate(timeout=60)
         self.assertEqual(self.read_lock()["task"], "new")
@@ -261,6 +285,13 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIs(out["main_red"], True)
         self.assertEqual(out["main_ci"], {"macos": "success", "ios": "failure"})
+
+    def test_main_ci_is_read_for_the_branch_on_github_not_a_local_ref(self) -> None:
+        run_git(self.repo, "update-ref", "-d", "refs/remotes/origin/main")
+        self.checks = [{"name": "check", "conclusion": "failure"}]
+        _, out = self.preflight()
+        self.assertEqual(out["main_ci"], {"check": "failure"})
+        self.assertIs(out["main_red"], True)
 
     def test_green_checks_on_main_are_not_red(self) -> None:
         self.checks = [{"name": "macos", "conclusion": "success"}]

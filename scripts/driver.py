@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import pathlib
+import secrets
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -43,7 +44,7 @@ def guarded() -> Iterator[pathlib.Path]:
         os.close(fd)
 
 
-def read_lock(path: pathlib.Path) -> tuple[str, datetime.datetime] | None:
+def read_lock(path: pathlib.Path) -> tuple[str, str, datetime.datetime] | None:
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -53,22 +54,27 @@ def read_lock(path: pathlib.Path) -> tuple[str, datetime.datetime] | None:
     try:
         payload = json.loads(raw)
         task = payload["task"]
+        token = payload["token"]
         started = datetime.datetime.fromisoformat(payload["started_at"])
     except (ValueError, KeyError, TypeError) as exc:
         raise LockError(f"unreadable lock: {exc}") from exc
-    if not isinstance(task, str) or started.tzinfo is None:
+    if not isinstance(task, str) or not isinstance(token, str) or not token or started.tzinfo is None:
         raise LockError("unreadable lock")
-    return task, started
+    return task, token, started
 
 
-def write_lock(path: pathlib.Path, task: str) -> None:
+def write_lock(path: pathlib.Path, task: str) -> str:
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    token = secrets.token_hex(16)
     temp = path.with_name(f"lock.{os.getpid()}.tmp")
     try:
-        temp.write_text(json.dumps({"task": task, "started_at": started}), encoding="utf-8")
+        temp.write_text(
+            json.dumps({"task": task, "token": token, "started_at": started}), encoding="utf-8"
+        )
         os.replace(temp, path)
     except OSError as exc:
         raise LockError(str(exc)) from exc
+    return token
 
 
 def run_gh(repo: pathlib.Path, *args: str) -> object:
@@ -112,15 +118,8 @@ def main_checkout_state(repo: pathlib.Path) -> str:
 
 
 def main_ci(repo: pathlib.Path) -> dict[str, str | None] | None:
-    head = cleanup_worktrees.run_git(repo, "rev-parse", "--verify", "--quiet", "origin/main")
-    if head.returncode != 0:
-        return None
     try:
-        payload = run_gh(
-            repo,
-            "api",
-            f"repos/{{owner}}/{{repo}}/commits/{head.stdout.strip()}/check-runs?per_page=100",
-        )
+        payload = run_gh(repo, "api", "repos/{owner}/{repo}/commits/main/check-runs?per_page=100")
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
         return None
     if not isinstance(payload, dict) or not isinstance(payload.get("check_runs"), list):
@@ -135,12 +134,12 @@ def main_ci(repo: pathlib.Path) -> dict[str, str | None] | None:
 def acquire(task: str, shared: bool, now: datetime.datetime) -> dict[str, object]:
     with guarded() as path:
         held = read_lock(path)
-        if held is not None and now - held[1] < LOCK_MAX_AGE:
+        if held is not None and now - held[2] < LOCK_MAX_AGE:
             if shared:
                 return {"go": True, "reason": "ok", "shared": True}
             return {"go": False, "reason": "locked", "holder": held[0]}
-        write_lock(path, task)
-        outcome: dict[str, object] = {"go": True, "reason": "ok"}
+        token = write_lock(path, task)
+        outcome: dict[str, object] = {"go": True, "reason": "ok", "token": token}
         if held is not None:
             outcome["stale_lock_replaced"] = True
         return outcome
@@ -170,13 +169,13 @@ def preflight(repo: pathlib.Path, task: str, shared: bool) -> tuple[int, dict[st
     return 0, report
 
 
-def finish(task: str) -> tuple[int, dict[str, object]]:
+def finish(task: str, token: str) -> tuple[int, dict[str, object]]:
     try:
         with guarded() as path:
             held = read_lock(path)
             if held is None:
                 return 1, {"reason": "no_lock"}
-            if held[0] != task:
+            if held[0] != task or not secrets.compare_digest(held[1], token):
                 return 1, {"reason": "not_holder", "holder": held[0]}
             path.unlink()
     except (LockError, OSError) as exc:
@@ -193,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     pre.add_argument("--shared", action="store_true")
     fin = sub.add_parser("finish")
     fin.add_argument("--task", required=True)
+    fin.add_argument("--token", required=True)
     for child in (pre, fin):
         child.add_argument("--repo", default=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -205,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "preflight":
         code, report = preflight(repo, args.task, args.shared)
     else:
-        code, report = finish(args.task)
+        code, report = finish(args.task, args.token)
     print(json.dumps(report, indent=2))
     return code
 
