@@ -107,12 +107,22 @@ struct SharedLockInvalidationTests {
         defer { fixture.tearDown() }
         let notifier = InProcessCrossProcessNotifier()
         notifier.deliversUnknownOrigin = true
-        let store = fixture.makeStore(engine: MockVaultEngine(), notifier: notifier)
+        let engine = MockVaultEngine()
+        let gate = OneShotGate()
+        engine.unlockGate = gate
+        let store = fixture.makeStore(engine: engine, notifier: notifier)
         try await fixture.signIn(store)
-
         try await store.lock()
-        try await store.unlockWithPassword("MasterPassword!2026")
         await store.settleCrossProcessSignals()
+
+        let unlock = Task { @MainActor in
+            try await store.unlockWithPassword("MasterPassword!2026")
+        }
+        try await gate.waitUntilEntered()
+        notifier.post(.lock, origin: 42)
+        await store.settleCrossProcessSignals()
+        gate.open()
+        try await unlock.value
 
         #expect(store.status != .unlocked)
     }
