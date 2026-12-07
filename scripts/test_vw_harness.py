@@ -1,6 +1,9 @@
 import json
 import os
+import shutil
+import stat
 import subprocess
+import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
@@ -10,11 +13,92 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "vw-test.sh"
 
 
+def harness_env(**overrides):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RC_VW_")}
+    env.update(overrides)
+    return env
+
+
+class WorktreeDerivationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        stub_dir = self.tmp / "bin"
+        stub_dir.mkdir()
+        stub = stub_dir / "container"
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+        self.stub_dir = stub_dir
+
+    def checkout(self, name):
+        root = self.tmp / name
+        (root / "scripts").mkdir(parents=True)
+        shutil.copy(SCRIPT_PATH, root / "scripts" / "vw-test.sh")
+        return root
+
+    def status(self, root, **overrides):
+        env = harness_env(**overrides)
+        env["PATH"] = f"{self.stub_dir}:{env['PATH']}"
+        res = subprocess.run(
+            [str(root / "scripts" / "vw-test.sh"), "status"],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        data = json.loads(res.stdout.strip())
+        return data["container"], int(data["url"].rsplit(":", 1)[1])
+
+    def test_different_checkouts_get_different_name_and_port(self):
+        first = self.status(self.checkout("one"))
+        second = self.status(self.checkout("two"))
+        self.assertNotEqual(first[0], second[0])
+        self.assertNotEqual(first[1], second[1])
+
+    def test_same_checkout_is_stable(self):
+        root = self.checkout("one")
+        self.assertEqual(self.status(root), self.status(root))
+
+    def test_default_is_not_the_shared_legacy_pair(self):
+        name, port = self.status(self.checkout("one"))
+        self.assertNotEqual(name, "real-coffee-vw-test")
+        self.assertTrue(name.startswith("real-coffee-vw-"))
+        self.assertNotEqual(port, 18080)
+
+    def test_port_stays_in_the_derived_range(self):
+        for index in range(20):
+            _, port = self.status(self.checkout(f"wt{index}"))
+            self.assertGreaterEqual(port, 20000)
+            self.assertLess(port, 30000)
+
+    def test_explicit_container_wins_and_port_still_derived(self):
+        root = self.checkout("one")
+        derived = self.status(root)
+        name, port = self.status(root, RC_VW_CONTAINER="custom-vw")
+        self.assertEqual(name, "custom-vw")
+        self.assertEqual(port, derived[1])
+
+    def test_explicit_port_wins_and_name_still_derived(self):
+        root = self.checkout("one")
+        derived = self.status(root)
+        name, port = self.status(root, RC_VW_PORT="18080")
+        self.assertEqual(port, 18080)
+        self.assertEqual(name, derived[0])
+
+
 class VaultwardenHarnessTests(unittest.TestCase):
     def setUp(self):
-        self.container_name = os.environ.get("RC_VW_CONTAINER", "real-coffee-vw-test")
-        self.port = os.environ.get("RC_VW_PORT", "18080")
-        self.expected_url = f"http://127.0.0.1:{self.port}"
+        status = json.loads(
+            subprocess.run(
+                [str(SCRIPT_PATH), "status"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        )
+        self.container_name = status["container"]
+        self.expected_url = status["url"]
 
     def tearDown(self):
         if SCRIPT_PATH.exists():
