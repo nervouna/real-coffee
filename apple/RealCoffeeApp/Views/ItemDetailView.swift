@@ -7,81 +7,23 @@ struct ItemDetailView: View {
     let item: FfiVaultItem
     @State private var isConfirmingPermanentDelete = false
 
-    private var isInTrash: Bool {
-        item.deletedDate != nil
-    }
-
-    private var folderName: String? {
-        guard let folderId = item.folderId else {
-            return nil
-        }
-        return store.folders.first(where: { $0.id == folderId })?.name
-    }
-
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                header
-
-                if let apiKeyNote = store.extractApiKeyNote(item) {
-                    ApiKeyDetailSection(
-                        store: store,
-                        item: item,
-                        apiKeyNote: apiKeyNote
-                    )
-                }
-
-                switch item.cipherType {
-                case .login:
-                    if let login = item.login {
-                        LoginDetailSection(
-                            store: store,
-                            splitViewModel: splitViewModel,
-                            item: item,
-                            login: login,
-                            isInTrash: isInTrash
-                        )
-                    }
-                case .card:
-                    if let card = item.card {
-                        CardDetailSection(store: store, item: item, card: card)
-                    }
-                case .identity:
-                    if let identity = item.identity {
-                        IdentityDetailSection(store: store, item: item, identity: identity)
-                    }
-                case .secureNote, .sshKey, .other:
-                    EmptyView()
-                }
-
-                if !item.fields.isEmpty && !store.isApiKeyNote(item) {
-                    customFieldsSection
-                }
-
-                if let notes = item.notes, !notes.isEmpty {
-                    GroupBox("Notes") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(notes)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            HStack {
-                                Spacer()
-                                CopyButton {
-                                    _ = store.copySensitive(notes, forItemId: item.id)
-                                }
-                            }
-                        }
-                        .padding(6)
-                    }
-                }
-
-                if !item.passwordHistory.isEmpty {
-                    passwordHistorySection
-                }
-
-                metadataSection
+        Group {
+            if let revealed = splitViewModel.revealedItem(item, store: store) {
+                RevealedItemDetailView(
+                    store: store,
+                    splitViewModel: splitViewModel,
+                    item: revealed,
+                    isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                )
+            } else {
+                RepromptGateView(
+                    store: store,
+                    splitViewModel: splitViewModel,
+                    item: item,
+                    isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                )
             }
-            .padding(24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .confirmationDialog(
@@ -99,8 +41,77 @@ struct ItemDetailView: View {
             Text("This item will be permanently removed and cannot be recovered.")
         }
     }
+}
 
-    private var header: some View {
+private struct RepromptGateView: View {
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let item: FfiVaultItem
+    @Binding var isConfirmingPermanentDelete: Bool
+    @FocusState private var isPasswordFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            ItemDetailHeader(
+                store: store,
+                splitViewModel: splitViewModel,
+                item: item,
+                isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+            )
+
+            GroupBox("Master Password Required") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        SecureField("Master Password", text: $splitViewModel.repromptPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .focused($isPasswordFocused)
+                            .onSubmit(submit)
+                            .disabled(splitViewModel.isVerifyingReprompt)
+                        Button("Unlock", action: submit)
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(splitViewModel.isVerifyingReprompt || splitViewModel.repromptPassword.isEmpty)
+                    }
+                    if let message = splitViewModel.repromptErrorMessage {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(6)
+            }
+        }
+        .padding(24)
+        .onAppear {
+            isPasswordFocused = true
+        }
+    }
+
+    private func submit() {
+        Task {
+            await splitViewModel.submitRepromptPassword(for: item, store: store)
+        }
+    }
+}
+
+private struct ItemDetailHeader: View {
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let item: FfiVaultItem
+    @Binding var isConfirmingPermanentDelete: Bool
+
+    private var isInTrash: Bool {
+        item.deletedDate != nil
+    }
+
+    private var folderName: String? {
+        guard let folderId = item.folderId else {
+            return nil
+        }
+        return store.folders.first(where: { $0.id == folderId })?.name
+    }
+
+    var body: some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(item.name)
@@ -144,8 +155,9 @@ struct ItemDetailView: View {
                     .help(item.favorite ? "Remove from Favorites" : "Add to Favorites")
 
                     Button("Edit") {
-                        splitViewModel.presentedEditorMode = .edit(item)
+                        splitViewModel.beginEditing(item, store: store)
                     }
+                    .disabled(!splitViewModel.canEdit(item, store: store))
 
                     Button(role: .destructive) {
                         Task {
@@ -184,6 +196,90 @@ struct ItemDetailView: View {
         case .other(let code): return "Type \(code)"
         }
     }
+}
+
+private struct RevealedItemDetailView: View {
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let item: FfiVaultItem
+    @Binding var isConfirmingPermanentDelete: Bool
+
+    private var isInTrash: Bool {
+        item.deletedDate != nil
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                ItemDetailHeader(
+                    store: store,
+                    splitViewModel: splitViewModel,
+                    item: item,
+                    isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                )
+
+                if let apiKeyNote = store.extractApiKeyNote(item) {
+                    ApiKeyDetailSection(
+                        store: store,
+                        splitViewModel: splitViewModel,
+                        item: item,
+                        apiKeyNote: apiKeyNote
+                    )
+                }
+
+                switch item.cipherType {
+                case .login:
+                    if let login = item.login {
+                        LoginDetailSection(
+                            store: store,
+                            splitViewModel: splitViewModel,
+                            item: item,
+                            login: login,
+                            isInTrash: isInTrash
+                        )
+                    }
+                case .card:
+                    if let card = item.card {
+                        CardDetailSection(store: store, splitViewModel: splitViewModel, item: item, card: card)
+                    }
+                case .identity:
+                    if let identity = item.identity {
+                        IdentityDetailSection(store: store, splitViewModel: splitViewModel, item: item, identity: identity)
+                    }
+                case .secureNote, .sshKey, .other:
+                    EmptyView()
+                }
+
+                if !item.fields.isEmpty && !store.isApiKeyNote(item) {
+                    customFieldsSection
+                }
+
+                if let notes = item.notes, !notes.isEmpty {
+                    GroupBox("Notes") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(notes)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            HStack {
+                                Spacer()
+                                CopyButton {
+                                    _ = splitViewModel.copySecret(notes, of: item, store: store)
+                                }
+                            }
+                        }
+                        .padding(6)
+                    }
+                }
+
+                if !item.passwordHistory.isEmpty {
+                    passwordHistorySection
+                }
+
+                metadataSection
+            }
+            .padding(24)
+        }
+    }
 
     private var customFieldsSection: some View {
         GroupBox("Custom Fields") {
@@ -194,7 +290,7 @@ struct ItemDetailView: View {
                         value: field.value ?? "",
                         isSecret: field.fieldType == .hidden,
                         onCopy: { value in
-                            _ = store.copySensitive(value, forItemId: item.id)
+                            _ = splitViewModel.copySecret(value, of: item, store: store)
                         }
                     )
                 }
@@ -212,7 +308,7 @@ struct ItemDetailView: View {
                         value: entry.password ?? "",
                         isSecret: true,
                         onCopy: { value in
-                            _ = store.copySensitive(value, forItemId: item.id)
+                            _ = splitViewModel.copySecret(value, of: item, store: store)
                         }
                     )
                 }
@@ -271,7 +367,7 @@ private struct LoginDetailSection: View {
                         value: username,
                         isSecret: false,
                         onCopy: { value in
-                            _ = store.copySensitive(value, forItemId: item.id)
+                            _ = splitViewModel.copySecret(value, of: item, store: store)
                         }
                     )
                 }
@@ -284,7 +380,7 @@ private struct LoginDetailSection: View {
                             isSecret: true,
                             monospace: true,
                             onCopy: { value in
-                                _ = store.copySensitive(value, forItemId: item.id)
+                                _ = splitViewModel.copySecret(value, of: item, store: store)
                             }
                         )
                         HStack {
@@ -296,7 +392,7 @@ private struct LoginDetailSection: View {
 
                 if let totp = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines), !totp.isEmpty {
                     Divider()
-                    TotpCodeView(store: store, item: item)
+                    TotpCodeView(store: store, splitViewModel: splitViewModel, item: item)
                 }
             }
             .padding(6)
@@ -365,7 +461,7 @@ private struct LoginDetailSection: View {
                                     .help("Open URL")
                                 }
                                 CopyButton {
-                                    _ = store.copySensitive(uri, forItemId: item.id)
+                                    _ = splitViewModel.copySecret(uri, of: item, store: store)
                                 }
                             }
                         }
@@ -421,6 +517,7 @@ private struct PasskeyDetailRow: View {
 
 private struct ApiKeyDetailSection: View {
     @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
     let apiKeyNote: FfiApiKeyNote
 
@@ -431,7 +528,7 @@ private struct ApiKeyDetailSection: View {
                     ApiKeyFieldRow(
                         field: field,
                         onCopy: {
-                            _ = store.copySensitive(field.value, forItemId: item.id)
+                            _ = splitViewModel.copySecret(field.value, of: item, store: store)
                         }
                     )
                 }
@@ -499,6 +596,7 @@ private struct ApiKeyFieldRow: View {
 
 private struct CardDetailSection: View {
     @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
     let card: FfiVaultCard
 
@@ -507,28 +605,28 @@ private struct CardDetailSection: View {
             VStack(spacing: 10) {
                 if let name = card.cardholderName, !name.isEmpty {
                     DetailFieldRow(label: "Cardholder", value: name, isSecret: false) {
-                        _ = store.copySensitive($0, forItemId: item.id)
+                        _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
                 }
                 if let brand = card.brand, !brand.isEmpty {
                     DetailFieldRow(label: "Brand", value: brand, isSecret: false) {
-                        _ = store.copySensitive($0, forItemId: item.id)
+                        _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
                 }
                 if let number = card.number, !number.isEmpty {
                     DetailFieldRow(label: "Number", value: number, isSecret: true, monospace: true) {
-                        _ = store.copySensitive($0, forItemId: item.id)
+                        _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
                 }
                 let expiration = [card.expMonth, card.expYear].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
                 if !expiration.isEmpty {
                     DetailFieldRow(label: "Expiration", value: expiration, isSecret: false) {
-                        _ = store.copySensitive($0, forItemId: item.id)
+                        _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
                 }
                 if let code = card.code, !code.isEmpty {
                     DetailFieldRow(label: "Security Code", value: code, isSecret: true, monospace: true) {
-                        _ = store.copySensitive($0, forItemId: item.id)
+                        _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
                 }
             }
@@ -539,6 +637,7 @@ private struct CardDetailSection: View {
 
 private struct IdentityDetailSection: View {
     @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
     let identity: FfiVaultIdentity
 
@@ -573,7 +672,7 @@ private struct IdentityDetailSection: View {
                             isSecret: row.2,
                             monospace: row.2
                         ) { copied in
-                            _ = store.copySensitive(copied, forItemId: item.id)
+                            _ = splitViewModel.copySecret(copied, of: item, store: store)
                         }
                     }
                 }
@@ -585,12 +684,13 @@ private struct IdentityDetailSection: View {
 
 private struct TotpCodeView: View {
     @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1.0)) { context in
             let timestamp = UInt64(max(0, context.date.timeIntervalSince1970))
-            if let totp = try? store.totpCode(for: item, timestampSecs: timestamp) {
+            if let totp = splitViewModel.totpCode(for: item, store: store, timestampSecs: timestamp) {
                 let progress = totp.periodSeconds > 0
                     ? Double(totp.remainingSeconds) / Double(totp.periodSeconds)
                     : 0
@@ -622,7 +722,7 @@ private struct TotpCodeView: View {
                     .frame(width: 28, height: 28)
 
                     CopyButton {
-                        _ = try? store.copyTotp(for: item, timestampSecs: timestamp)
+                        splitViewModel.copyTotp(of: item, store: store, timestampSecs: timestamp)
                     }
                 }
             } else {

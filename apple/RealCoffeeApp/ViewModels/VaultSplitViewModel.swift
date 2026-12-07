@@ -40,6 +40,7 @@ final class VaultSplitViewModel {
         didSet {
             if oldValue != selectedItemId {
                 detailRevealEpoch &+= 1
+                clearReprompt()
             }
         }
     }
@@ -52,6 +53,120 @@ final class VaultSplitViewModel {
     var isNewApiKeySheetPresented: Bool = false
     var presentedEditorMode: ItemEditorMode?
     var errorMessage: String?
+    var repromptPassword: String = ""
+    private(set) var repromptErrorMessage: String?
+    private(set) var isVerifyingReprompt: Bool = false
+    private var repromptVerification: RepromptVerification?
+
+    private struct RepromptVerification: Equatable {
+        let itemId: String
+        let detailRevealEpoch: Int
+        let sessionEpoch: UInt64
+    }
+
+    static func requiresReprompt(_ item: FfiVaultItem) -> Bool {
+        (item.reprompt ?? 0) != 0
+    }
+
+    func isRevealed(_ item: FfiVaultItem, store: VaultStore) -> Bool {
+        guard Self.requiresReprompt(item) else {
+            return true
+        }
+        guard store.status == .unlocked, item.id == selectedItemId else {
+            return false
+        }
+        return repromptVerification == currentVerification(for: item.id, store: store)
+    }
+
+    func revealedItem(_ item: FfiVaultItem, store: VaultStore) -> FfiVaultItem? {
+        isRevealed(item, store: store) ? item : nil
+    }
+
+    @discardableResult
+    func copySecret(_ value: String, of item: FfiVaultItem, store: VaultStore) -> Bool {
+        guard isRevealed(item, store: store) else {
+            return false
+        }
+        _ = store.copySensitive(value, forItemId: item.id)
+        return true
+    }
+
+    func totpCode(for item: FfiVaultItem, store: VaultStore, timestampSecs: UInt64) -> FfiTotpCode? {
+        guard isRevealed(item, store: store) else {
+            return nil
+        }
+        return try? store.totpCode(for: item, timestampSecs: timestampSecs)
+    }
+
+    @discardableResult
+    func copyTotp(of item: FfiVaultItem, store: VaultStore, timestampSecs: UInt64) -> Bool {
+        guard isRevealed(item, store: store) else {
+            return false
+        }
+        return (try? store.copyTotp(for: item, timestampSecs: timestampSecs)) != nil
+    }
+
+    func canEdit(_ item: FfiVaultItem, store: VaultStore) -> Bool {
+        item.deletedDate == nil && isRevealed(item, store: store)
+    }
+
+    @discardableResult
+    func beginEditing(_ item: FfiVaultItem, store: VaultStore) -> Bool {
+        guard canEdit(item, store: store) else {
+            return false
+        }
+        presentedEditorMode = .edit(item)
+        return true
+    }
+
+    @discardableResult
+    func submitRepromptPassword(for item: FfiVaultItem, store: VaultStore) async -> Bool {
+        guard Self.requiresReprompt(item), item.id == selectedItemId, !isVerifyingReprompt else {
+            return false
+        }
+        let password = repromptPassword
+        repromptPassword = ""
+        guard !password.isEmpty else {
+            repromptErrorMessage = "Enter your master password."
+            return false
+        }
+        let pending = currentVerification(for: item.id, store: store)
+        isVerifyingReprompt = true
+        repromptErrorMessage = nil
+        defer { isVerifyingReprompt = false }
+
+        do {
+            try await store.verifyMasterPassword(password)
+        } catch {
+            if pending == currentVerification(for: item.id, store: store) {
+                repromptErrorMessage = AuthViewModel.describeError(error)
+            }
+            return false
+        }
+
+        guard store.status == .unlocked,
+              item.id == selectedItemId,
+              pending == currentVerification(for: item.id, store: store)
+        else {
+            return false
+        }
+        repromptVerification = pending
+        return true
+    }
+
+    private func currentVerification(for itemId: String, store: VaultStore) -> RepromptVerification {
+        RepromptVerification(
+            itemId: itemId,
+            detailRevealEpoch: detailRevealEpoch,
+            sessionEpoch: store.sessionEpoch
+        )
+    }
+
+    private func clearReprompt() {
+        repromptVerification = nil
+        repromptPassword = ""
+        repromptErrorMessage = nil
+    }
 
     func requestSearchFocus() {
         searchFocusRequestToken &+= 1
