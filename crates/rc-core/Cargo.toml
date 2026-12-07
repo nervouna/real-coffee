@@ -42,5 +42,9 @@ wiremock.workspace = true
 name = "vaultwarden_e2e"
 required-features = ["native"]
 
+[[test]]
+name = "interop_e2e"
+required-features = ["native"]
+
 [lints]
 workspace = true

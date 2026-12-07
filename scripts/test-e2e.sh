@@ -5,10 +5,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 run_core=true
 run_extension=true
+run_interop=true
 
 if [[ $# -gt 0 ]]; then
   run_core=false
   run_extension=false
+  run_interop=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --core)
@@ -19,16 +21,23 @@ if [[ $# -gt 0 ]]; then
         run_extension=true
         shift
         ;;
+      --interop)
+        run_interop=true
+        shift
+        ;;
       *)
-        printf 'usage: %s [--core] [--extension]\n' "$0" >&2
+        printf 'usage: %s [--core] [--extension] [--interop]\n' "$0" >&2
         exit 2
         ;;
     esac
   done
 fi
 
+interop_scratch="$(pwd -P)/.local-test/interop"
+
 cleanup() {
   ./scripts/vw-test.sh down >/dev/null 2>&1 || true
+  rm -rf "${interop_scratch}"
 }
 
 on_signal() {
@@ -51,4 +60,12 @@ fi
 if [[ "${run_extension}" == true ]]; then
   ./scripts/build-extension-wasm.sh
   node --test extension/tests/e2e/vaultwarden_wasm_e2e.ts
+fi
+
+if [[ "${run_interop}" == true ]]; then
+  npm ci --prefix scripts/interop --ignore-scripts --no-audit --no-fund
+  rm -rf "${interop_scratch}"
+  mkdir -p "${interop_scratch}"
+  RC_INTEROP_BW="$(pwd -P)/scripts/interop/bw.sh" RC_INTEROP_SCRATCH="${interop_scratch}" \
+    cargo test -p rc-core --test interop_e2e -- --ignored --nocapture --test-threads=1
 fi
