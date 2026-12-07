@@ -10,13 +10,14 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterator
 
 import cleanup_worktrees
 
 TRACKING_ISSUE = "170"
 PAUSED_LABEL = "paused"
-LOCK_MAX_AGE = datetime.timedelta(hours=6)
+LOCK_MAX_AGE = datetime.timedelta(minutes=90)
 STATE_DIR_NAME = "real-coffee-dev"
 GH_TIMEOUT_SECONDS = 30
 SPEC_AUTHOR = "nervouna"
@@ -149,7 +150,30 @@ def acquire(task: str, shared: bool, now: datetime.datetime) -> dict[str, object
         outcome: dict[str, object] = {"go": True, "reason": "ok", "token": token}
         if held is not None:
             outcome["stale_lock_replaced"] = True
+            outcome["stale_lock"] = {"task": held[0], "started_at": held[2].isoformat()}
         return outcome
+
+
+def report_stale_lock(repo: pathlib.Path, stale: dict[str, str]) -> bool:
+    body = (
+        f"Replaced a stale run lock: task `{stale['task']}` started at {stale['started_at']} "
+        f"and held it for more than {int(LOCK_MAX_AGE.total_seconds() // 60)} minutes."
+    )
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            body_file = pathlib.Path(directory) / "comment.md"
+            body_file.write_text(body, encoding="utf-8")
+            res = subprocess.run(
+                ["gh", "issue", "comment", TRACKING_ISSUE, "--body-file", str(body_file)],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=GH_TIMEOUT_SECONDS,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0
 
 
 def preflight(repo: pathlib.Path, task: str, shared: bool) -> tuple[int, dict[str, object]]:
@@ -169,6 +193,9 @@ def preflight(repo: pathlib.Path, task: str, shared: bool) -> tuple[int, dict[st
         return 1, {key: value for key, value in outcome.items() if key != "go"}
     report = {key: value for key, value in outcome.items() if key != "go"}
     report["shared"] = bool(shared and outcome.get("shared"))
+    stale = outcome.get("stale_lock")
+    if isinstance(stale, dict):
+        report["stale_reported"] = report_stale_lock(repo, stale)
     report["main_checkout"] = main_checkout_state(repo)
     checks = main_ci(repo)
     report["main_ci"] = checks
