@@ -217,14 +217,16 @@ struct LoudFailureTests {
     @Test
     @MainActor
     func unavailableStoreReportsConfigurationFailureAndIsInert() async throws {
-        let live = VaultStore.liveOrUnavailable(
-            storageFallback: .forbidden,
-            crossProcessNotifier: InProcessCrossProcessNotifier()
-        )
+        var requestedNamespaces: [String] = []
+        let live = VaultStore.liveOrUnavailable(storageFallback: .forbidden) { namespace in
+            requestedNamespaces.append(namespace)
+            return InProcessCrossProcessNotifier()
+        }
         let failure = try #require(live.configurationFailure)
         #expect(failure.contains("signed build"))
         #expect(live.store.status == .signedOut)
         #expect(live.store.environment.storagePaths.source == .custom)
+        #expect(requestedNamespaces.isEmpty)
     }
 
     #if os(macOS)

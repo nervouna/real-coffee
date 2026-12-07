@@ -7,6 +7,13 @@ public enum CrossProcessSignal: String, Sendable, CaseIterable {
 
     public static let defaultNamespace = "io.damao.realcoffee"
 
+    public static func namespace(
+        for storageFallback: StorageFallbackPolicy,
+        base: String = defaultNamespace
+    ) -> String {
+        storageFallback == .forbidden ? base : "\(base).unsigned"
+    }
+
     public func notificationName(namespace: String = CrossProcessSignal.defaultNamespace) -> String {
         "\(namespace).\(rawValue)"
     }
@@ -53,7 +60,7 @@ public final class DarwinCrossProcessNotifier: CrossProcessNotifying, @unchecked
     private let lock = NSLock()
     private var postTokens: [String: Int32] = [:]
 
-    public init(namespace: String = CrossProcessSignal.defaultNamespace) {
+    public init(namespace: String) {
         self.namespace = namespace
     }
 

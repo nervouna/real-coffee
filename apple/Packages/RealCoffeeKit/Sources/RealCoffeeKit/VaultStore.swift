@@ -226,7 +226,7 @@ public final class VaultStore {
     public static func live(
         deviceName: String = AppEnvironment.defaultDeviceName,
         storageFallback: StorageFallbackPolicy = .bundleDefault,
-        crossProcessNotifier: any CrossProcessNotifying = DarwinCrossProcessNotifier()
+        makeCrossProcessNotifier: (String) -> any CrossProcessNotifying = { DarwinCrossProcessNotifier(namespace: $0) }
     ) throws -> VaultStore {
         let environment = try AppEnvironment.live(
             deviceName: deviceName,
@@ -240,20 +240,20 @@ public final class VaultStore {
             biometricAuthenticator: LocalAuthenticationBiometricAuthenticator(),
             clipboardService: ClipboardService(),
             userDefaults: defaults,
-            crossProcessNotifier: crossProcessNotifier
+            crossProcessNotifier: makeCrossProcessNotifier(CrossProcessSignal.namespace(for: storageFallback))
         )
     }
 
     public static func liveOrUnavailable(
         deviceName: String = AppEnvironment.defaultDeviceName,
         storageFallback: StorageFallbackPolicy = .bundleDefault,
-        crossProcessNotifier: any CrossProcessNotifying = DarwinCrossProcessNotifier()
+        makeCrossProcessNotifier: (String) -> any CrossProcessNotifying = { DarwinCrossProcessNotifier(namespace: $0) }
     ) -> LiveVaultStore {
         do {
             let store = try live(
                 deviceName: deviceName,
                 storageFallback: storageFallback,
-                crossProcessNotifier: crossProcessNotifier
+                makeCrossProcessNotifier: makeCrossProcessNotifier
             )
             return LiveVaultStore(store: store, configurationFailure: nil)
         } catch {

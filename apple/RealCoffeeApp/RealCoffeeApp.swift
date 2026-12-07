@@ -90,7 +90,9 @@ struct RealCoffeeApp: App {
                         controller?.toggle()
                     }
                 }
-                BundledNativeMessagingHost.migrateInstalledManifests()
+                LaunchManifestMigration.run(policy: StorageFallbackPolicy.bundleDefault) {
+                    BundledNativeMessagingHost.migrateInstalledManifests()
+                }
                 try? await store.bootstrap()
                 authViewModel.syncFromStore(store)
             }
