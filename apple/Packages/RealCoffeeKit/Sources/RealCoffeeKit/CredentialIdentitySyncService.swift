@@ -271,7 +271,52 @@ public enum AutoFillCredentialMapper {
     ) -> [any ASCredentialIdentity] {
         let passwords: [any ASCredentialIdentity] = credentialIdentities(from: items, frecency: frecency)
         let passkeys: [any ASCredentialIdentity] = passkeyCredentialIdentities(from: items, frecency: frecency)
-        return passwords + passkeys
+        var identities = passwords + passkeys
+        if #available(macOS 15.0, iOS 18.0, *) {
+            identities += oneTimeCodeCredentialIdentities(from: items, frecency: frecency)
+        }
+        return identities
+    }
+
+    @available(macOS 15.0, iOS 18.0, *)
+    public static func oneTimeCodeCredentialIdentities(
+        from items: [FfiVaultItem],
+        frecency: [String: FfiFrecencyEntry] = [:]
+    ) -> [ASOneTimeCodeCredentialIdentity] {
+        var identities: [ASOneTimeCodeCredentialIdentity] = []
+
+        for item in items where item.deletedDate == nil && item.cipherType == .login {
+            guard let login = item.login,
+                  let totp = login.totp,
+                  !totp.isEmpty
+            else {
+                continue
+            }
+
+            let username = login.username ?? ""
+            let label = username.isEmpty ? item.name : username
+            let rank = computeRank(for: item, frecency: frecency)
+            var seenServices = Set<String>()
+
+            for loginUri in login.uris {
+                guard let sid = serviceIdentifier(for: loginUri) else {
+                    continue
+                }
+                let dedupKey = "\(sid.type.rawValue):\(sid.identifier)"
+                guard seenServices.insert(dedupKey).inserted else {
+                    continue
+                }
+                let identity = ASOneTimeCodeCredentialIdentity(
+                    serviceIdentifier: sid,
+                    label: label,
+                    recordIdentifier: item.id
+                )
+                identity.rank = rank
+                identities.append(identity)
+            }
+        }
+
+        return identities
     }
 
     public static func passkeyRecordIdentifier(itemId: String, credentialIdRaw: Data) -> String {
