@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+import os
+import signal
+import subprocess
+import sys
+import time
+
+KILL_GRACE_SECONDS = 10
+POLL_INTERVAL_SECONDS = 0.1
+FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+USAGE = "usage: deadline <seconds> -- <command> [args...]\n"
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def install_recording(received):
+    def handler(signum, _frame):
+        if not received:
+            received.append(signum)
+
+    for sig in FORWARDED_SIGNALS:
+        signal.signal(sig, handler)
+
+
+def wait_until(pgid, proc, deadline):
+    while True:
+        proc.poll()
+        if not group_alive(pgid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+
+def send_to_group(pgid, signum):
+    try:
+        os.killpg(pgid, signum)
+    except OSError:
+        pass
+
+
+def stop_group(pgid, proc, signum):
+    send_to_group(pgid, signum)
+    term_deadline = time.monotonic() + KILL_GRACE_SECONDS
+    if not wait_until(pgid, proc, term_deadline):
+        send_to_group(pgid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + KILL_GRACE_SECONDS
+        wait_until(pgid, proc, kill_deadline)
+    proc.poll()
+
+
+def run(seconds, command):
+    received = []
+    install_recording(received)
+    proc = subprocess.Popen(command, start_new_session=True)
+    pgid = proc.pid
+    deadline = time.monotonic() + seconds
+
+    while True:
+        code = proc.poll()
+        if received:
+            stop_group(pgid, proc, received[0])
+            return 128 + received[0]
+        if code is not None:
+            return code
+        if time.monotonic() >= deadline:
+            stop_group(pgid, proc, signal.SIGTERM)
+            return 124
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] != "--":
+        sys.stderr.write(USAGE)
+        return 2
+    try:
+        seconds = float(argv[0])
+    except ValueError:
+        sys.stderr.write(USAGE)
+        return 2
+    command = argv[2:]
+    if not command:
+        sys.stderr.write(USAGE)
+        return 2
+    return run(seconds, command)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
