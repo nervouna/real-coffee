@@ -2,6 +2,7 @@
 set -euo pipefail
 
 repo="nervouna/real-coffee"
+scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   printf 'usage: verify-release.sh <tag> [--deliver <ssh-host>]\n' >&2
@@ -36,6 +37,15 @@ if [[ -n "${host}" ]]; then
   [[ "${host}" =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]] || fail "ssh host ${host} is not a plain host alias"
 fi
 
+team_ids="$(sed -n 's/^team_id="\${DEVELOPMENT_TEAM:-\([A-Z0-9]\{10\}\)}"$/\1/p' \
+  "${scripts_dir}/package-macos.sh" 2>/dev/null)" || fail "team ID cannot be read from package-macos.sh"
+[[ "${team_ids}" =~ ^[A-Z0-9]{10}$ ]] || fail "team ID cannot be read from package-macos.sh"
+team_id="${team_ids}"
+developer_id="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
+developer_id+=" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+developer_id+=" and certificate leaf[subject.OU] = \"${team_id}\""
+app_requirement="identifier \"io.damao.realcoffee\" and ${developer_id}"
+
 assets="$(gh release view "${tag}" --repo "${repo}" --json assets --jq '.assets[].name')" \
   || fail "release ${tag} cannot be read"
 if grep -qi '\.ipa$' <<<"${assets}"; then
@@ -44,7 +54,19 @@ fi
 printf 'ok   no IPA asset\n'
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/verify-release.XXXXXX")"
-trap 'rm -rf "${work_dir}"' EXIT
+mount_dir="${work_dir}/mount"
+attached=""
+cleanup() {
+  local status=$?
+  if [[ -n "${attached}" ]]; then
+    hdiutil detach "${mount_dir}" -quiet >/dev/null 2>&1 \
+      || hdiutil detach "${mount_dir}" -force -quiet >/dev/null 2>&1 \
+      || { printf 'FAIL detach %s\n' "${mount_dir}" >&2; exit 1; }
+  fi
+  rm -rf "${work_dir}"
+  exit "${status}"
+}
+trap cleanup EXIT
 
 gh release download "${tag}" --repo "${repo}" --dir "${work_dir}" \
   --pattern '*.dmg' --pattern '*.zip' --pattern '*.sha256' \
@@ -86,6 +108,30 @@ printf 'ok   stapler validate %s\n' "${dmg_name}"
 spctl -a -t open --context context:primary-signature "${dmg}" >/dev/null 2>&1 \
   || fail "spctl assessment of ${dmg_name}"
 printf 'ok   spctl accepted %s\n' "${dmg_name}"
+
+codesign --verify -R="${developer_id}" "${dmg}" >/dev/null 2>&1 \
+  || fail "codesign team ${team_id} ${dmg_name}"
+printf 'ok   codesign team %s %s\n' "${team_id}" "${dmg_name}"
+
+mkdir "${mount_dir}"
+attached=1
+hdiutil attach -nobrowse -readonly -mountpoint "${mount_dir}" "${dmg}" >/dev/null 2>&1 || {
+  mount_dev="$(stat -f %d "${mount_dir}" 2>/dev/null)" || mount_dev=""
+  work_dev="$(stat -f %d "${work_dir}" 2>/dev/null)" || work_dev=""
+  if [[ -n "${mount_dev}" && "${mount_dev}" == "${work_dev}" ]]; then
+    attached=""
+  fi
+  fail "mount ${dmg_name}"
+}
+app="${mount_dir}/RealCoffee.app"
+[[ -d "${app}" && ! -L "${app}" ]] || fail "RealCoffee.app missing from ${dmg_name}"
+codesign --verify --deep --strict -R="${app_requirement}" "${app}" >/dev/null 2>&1 \
+  || fail "codesign team ${team_id} RealCoffee.app"
+printf 'ok   codesign team %s RealCoffee.app\n' "${team_id}"
+hdiutil detach "${mount_dir}" -quiet >/dev/null 2>&1 \
+  || hdiutil detach "${mount_dir}" -force -quiet >/dev/null 2>&1 \
+  || fail "detach ${dmg_name}"
+attached=""
 
 [[ -n "${host}" ]] || exit 0
 
