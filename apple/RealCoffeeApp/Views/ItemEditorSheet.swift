@@ -253,13 +253,19 @@ struct ItemEditorSheet: View {
                 }
                 .help("Generate Password")
             }
-            TextField("TOTP Secret or otpauth:// URI", text: $viewModel.loginTotp)
+            TextField(text: $viewModel.loginTotp) {
+                Text(verbatim: "TOTP Secret or otpauth:// URI")
+            }
         }
 
         Section("Websites") {
             ForEach($viewModel.loginUris) { $entry in
                 HStack {
-                    TextField("https://example.com", text: $entry.uri)
+                    TextField(text: $entry.uri, prompt: Text(verbatim: "https://example.com")) {
+                        Text("Website")
+                    }
+                    .labelsHidden()
+                    .accessibilityLabel("Website")
                     Button(role: .destructive) {
                         viewModel.removeLoginUri(id: entry.id)
                     } label: {
