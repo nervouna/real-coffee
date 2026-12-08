@@ -219,10 +219,10 @@ struct iOSItemDetailView: View {
 
             Section("Details") {
                 if let revisionDate = item.revisionDate {
-                    LabeledContent("Updated", value: revisionDate)
+                    LabeledContent("Updated", value: vaultDateDisplayText(revisionDate))
                 }
                 if let creationDate = item.creationDate {
-                    LabeledContent("Created", value: creationDate)
+                    LabeledContent("Created", value: vaultDateDisplayText(creationDate))
                 }
                 if let deletedDate = item.deletedDate {
                     LabeledContent("Deleted", value: deletedDate)
@@ -461,7 +461,7 @@ private struct iOSPasskeyDetailRow: View {
                         .textSelection(.enabled)
                 }
                 if let creationDate = passkey.creationDate, !creationDate.isEmpty {
-                    Text("Created: \(creationDate)")
+                    Text("Created: \(vaultDateDisplayText(creationDate))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
