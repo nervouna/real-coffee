@@ -1,12 +1,26 @@
 import hashlib
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 SCRIPT = SCRIPTS_DIR / "verify-release.sh"
+TEAM_ID = re.search(
+    r'^team_id="\$\{DEVELOPMENT_TEAM:-([A-Z0-9]{10})\}"$',
+    (SCRIPTS_DIR / "package-macos.sh").read_text(encoding="utf-8"),
+    re.MULTILINE,
+).group(1)
+DEVELOPER_ID = (
+    "anchor apple generic"
+    " and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
+    " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+    f' and certificate leaf[subject.OU] = "{TEAM_ID}"'
+)
+APP_REQUIREMENT = f'identifier "io.damao.realcoffee" and {DEVELOPER_ID}'
 
 DMG = "RealCoffee-0.1.0-macos-arm64.dmg"
 ZIP = "real-coffee-extension-0.1.0.zip"
@@ -36,6 +50,43 @@ echo "xcrun $*" >> "$FAKE_LOG"
 FAKE_SPCTL = """#!/usr/bin/env bash
 echo "spctl $*" >> "$FAKE_LOG"
 [[ -z "${FAKE_SPCTL_FAIL:-}" ]]
+"""
+
+FAKE_CODESIGN = """#!/usr/bin/env bash
+printf 'codesign' >> "$FAKE_LOG"
+printf '\\x1f%s' "$@" >> "$FAKE_LOG"
+printf '\\n' >> "$FAKE_LOG"
+target="${@: -1}"
+case "$target" in
+  *.dmg) [[ -z "${FAKE_CODESIGN_DMG_FAIL:-}" ]] ;;
+  *.app) [[ -z "${FAKE_CODESIGN_APP_FAIL:-}" && -d "$target" ]] ;;
+  *) exit 1 ;;
+esac
+"""
+
+FAKE_HDIUTIL = """#!/usr/bin/env bash
+printf 'hdiutil' >> "$FAKE_LOG"
+printf '\\x1f%s' "$@" >> "$FAKE_LOG"
+printf '\\n' >> "$FAKE_LOG"
+if [[ "$1" == attach ]]; then
+  [[ -z "${FAKE_ATTACH_FAIL:-}" ]] || exit 1
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == -mountpoint ]]; then mountpoint="$2"; fi
+    shift
+  done
+  [[ -d "$mountpoint" ]] || exit 1
+  echo "$mountpoint" >> "$FAKE_MOUNTS"
+  [[ -n "${FAKE_NO_APP:-}" ]] || mkdir "$mountpoint/RealCoffee.app"
+  exit 0
+fi
+if [[ "$1" == detach ]]; then
+  grep -qxF "$2" "$FAKE_MOUNTS" || exit 1
+  grep -vxF "$2" "$FAKE_MOUNTS" > "$FAKE_MOUNTS.new" || true
+  mv "$FAKE_MOUNTS.new" "$FAKE_MOUNTS"
+  rm -rf "$2/RealCoffee.app"
+  exit 0
+fi
+exit 1
 """
 
 FAKE_SSH = """#!/usr/bin/env bash
@@ -78,6 +129,8 @@ class VerifyReleaseTest(unittest.TestCase):
             ("gh", FAKE_GH),
             ("xcrun", FAKE_XCRUN),
             ("spctl", FAKE_SPCTL),
+            ("codesign", FAKE_CODESIGN),
+            ("hdiutil", FAKE_HDIUTIL),
             ("ssh", FAKE_SSH),
             ("scp", FAKE_SCP),
         ):
@@ -91,6 +144,8 @@ class VerifyReleaseTest(unittest.TestCase):
         self.log = self.tmp / "log"
         self.log.write_text("")
         self.assets = self.tmp / "assets"
+        self.mounts = self.tmp / "mounts"
+        self.mounts.write_text("")
         self.write_release(DMG, ZIP)
         self.env = {
             "PATH": f"{self.bin}:{os.environ['PATH']}",
@@ -100,6 +155,7 @@ class VerifyReleaseTest(unittest.TestCase):
             "FAKE_ASSETS": str(self.assets),
             "FAKE_RELEASE": str(self.release),
             "FAKE_REMOTE": str(self.remote),
+            "FAKE_MOUNTS": str(self.mounts),
         }
 
     def write_release(self, dmg: str, zip_name: str, extra: tuple[str, ...] = ()) -> None:
@@ -123,6 +179,26 @@ class VerifyReleaseTest(unittest.TestCase):
     def log_lines(self) -> list[str]:
         return self.log.read_text().splitlines()
 
+    def calls(self, tool: str) -> list[list[str]]:
+        return [
+            line.split("\x1f")[1:]
+            for line in self.log_lines()
+            if line.split("\x1f")[0] == tool
+        ]
+
+    def assert_nothing_delivered(self, res: subprocess.CompletedProcess) -> None:
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any(line.startswith(("ssh", "scp")) for line in self.log_lines()))
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+    def assert_detached(self) -> None:
+        attaches = [call for call in self.calls("hdiutil") if call[0] == "attach"]
+        self.assertEqual(len(attaches), 1)
+        mountpoint = attaches[0][attaches[0].index("-mountpoint") + 1]
+        self.assertIn(["detach", mountpoint], [call[:2] for call in self.calls("hdiutil")])
+        self.assertEqual(self.mounts.read_text(), "")
+        self.assertEqual(list(self.tmp.glob("verify-release.*")), [])
+
     def test_passes_every_check_and_prints_one_line_each(self) -> None:
         res = self.run_script("v0.1.0")
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -137,6 +213,66 @@ class VerifyReleaseTest(unittest.TestCase):
             )
         )
         self.assertEqual(list(self.tmp.glob("verify-release.*")), [])
+
+    def test_dmg_and_app_are_pinned_to_the_project_team(self) -> None:
+        res = self.run_script("v0.1.0", "--deliver", "other-mac", DEVELOPMENT_TEAM="XXXXXXXXXX")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        dmg_call, app_call = self.calls("codesign")
+        self.assertEqual(dmg_call[:2], ["--verify", f"-R={DEVELOPER_ID}"])
+        self.assertTrue(dmg_call[-1].endswith(f"/{DMG}"))
+        self.assertEqual(app_call[:4], ["--verify", "--deep", "--strict", f"-R={APP_REQUIREMENT}"])
+        self.assertTrue(app_call[-1].endswith("/RealCoffee.app"))
+        attach = self.calls("hdiutil")[0]
+        self.assertEqual(attach[:4], ["attach", "-nobrowse", "-readonly", "-mountpoint"])
+        self.assertEqual(app_call[-1], f"{attach[4]}/RealCoffee.app")
+        self.assertIn(f"ok   codesign team {TEAM_ID} {DMG}", res.stdout)
+        self.assertIn(f"ok   codesign team {TEAM_ID} RealCoffee.app", res.stdout)
+        tools = [re.split("[ \x1f]", line, maxsplit=1)[0] for line in self.log_lines()]
+        first_remote = min(tools.index("ssh"), tools.index("scp"))
+        self.assertTrue(all(i < first_remote for i, t in enumerate(tools) if t in ("codesign", "hdiutil")))
+        self.assert_detached()
+
+    def test_dmg_failing_the_team_requirement_is_refused(self) -> None:
+        res = self.run_script("v0.1.0", "--deliver", "other-mac", FAKE_CODESIGN_DMG_FAIL="1")
+        self.assert_nothing_delivered(res)
+        self.assertIn(f"FAIL codesign team {TEAM_ID} {DMG}", res.stderr)
+        self.assertEqual(self.calls("hdiutil"), [])
+
+    def test_app_failing_the_team_requirement_is_refused_and_the_image_detached(self) -> None:
+        res = self.run_script("v0.1.0", "--deliver", "other-mac", FAKE_CODESIGN_APP_FAIL="1")
+        self.assert_nothing_delivered(res)
+        self.assertIn(f"FAIL codesign team {TEAM_ID} RealCoffee.app", res.stderr)
+        self.assert_detached()
+
+    def test_mount_failure_is_refused(self) -> None:
+        res = self.run_script("v0.1.0", "--deliver", "other-mac", FAKE_ATTACH_FAIL="1")
+        self.assert_nothing_delivered(res)
+        self.assertIn(f"FAIL mount {DMG}", res.stderr)
+        self.assertEqual(len(self.calls("codesign")), 1)
+        self.assertEqual(list(self.tmp.glob("verify-release.*")), [])
+
+    def test_image_without_the_app_is_refused_and_detached(self) -> None:
+        res = self.run_script("v0.1.0", "--deliver", "other-mac", FAKE_NO_APP="1")
+        self.assert_nothing_delivered(res)
+        self.assertIn(f"FAIL RealCoffee.app missing from {DMG}", res.stderr)
+        self.assertEqual(len(self.calls("codesign")), 1)
+        self.assert_detached()
+
+    def test_unreadable_team_id_is_refused_before_any_download(self) -> None:
+        scripts = self.tmp / "scripts"
+        scripts.mkdir()
+        shutil.copy2(SCRIPT, scripts / "verify-release.sh")
+        (scripts / "package-macos.sh").write_text('team_id="${DEVELOPMENT_TEAM:-}"\n', encoding="utf-8")
+        res = subprocess.run(
+            [str(scripts / "verify-release.sh"), "v0.1.0", "--deliver", "other-mac"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            cwd=self.tmp,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("FAIL team ID", res.stderr)
+        self.assertEqual(self.log_lines(), [])
 
     def test_tampered_dmg_fails_checksum(self) -> None:
         (self.release / DMG).write_bytes(b"tampered")
