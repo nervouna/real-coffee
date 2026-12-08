@@ -163,6 +163,21 @@ public enum AutoFillCredentialMapper {
         return ASCredentialServiceIdentifier(identifier: rawHost, type: .domain)
     }
 
+    public static func serviceIdentifier(
+        _ candidate: ASCredentialServiceIdentifier,
+        matches item: FfiVaultItem
+    ) -> Bool {
+        guard let login = item.login else {
+            return false
+        }
+        return login.uris.contains { loginUri in
+            guard let registered = serviceIdentifier(for: loginUri) else {
+                return false
+            }
+            return registered.type == candidate.type && registered.identifier == candidate.identifier
+        }
+    }
+
     public static func credentialIdentities(
         from items: [FfiVaultItem],
         frecency: [String: FfiFrecencyEntry] = [:]
