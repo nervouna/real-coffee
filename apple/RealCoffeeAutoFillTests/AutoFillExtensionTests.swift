@@ -2181,4 +2181,345 @@ struct AutoFillExtensionTests {
         #expect(responder.completedCredentials.map(\.password) == ["PlainPassword"])
         #expect(responder.completedOneTimeCodes.count == 1)
     }
+
+    @Test
+    @MainActor
+    func aPasswordIdentityForAServiceTheItemNoLongerHasIsNotFoundWithoutInteraction() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [
+            makeAutoFillLogin(
+                id: "gh-1",
+                name: "GitHub",
+                password: "MovedPassword",
+                totp: "GEZDGNBVGY3TQOJQ",
+                uris: [("https://new.example", nil)]
+            ),
+            makeAutoFillLogin(
+                id: "bank-1",
+                name: "Bank",
+                password: "BankPassword",
+                uris: [("https://new-bank.example", nil)],
+                reprompt: 1
+            ),
+        ]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        let staleServices: [(ASCredentialServiceIdentifier, String)] = [
+            (ASCredentialServiceIdentifier(identifier: "old.example", type: .domain), "gh-1"),
+            (ASCredentialServiceIdentifier(identifier: "https://new.example", type: .URL), "gh-1"),
+            (ASCredentialServiceIdentifier(identifier: "old-bank.example", type: .domain), "bank-1"),
+        ]
+        for (service, recordIdentifier) in staleServices {
+            controller.provideCredentialWithoutUserInteraction(
+                for: ASPasswordCredentialRequest(
+                    credentialIdentity: ASPasswordCredentialIdentity(
+                        serviceIdentifier: service,
+                        user: "octocat",
+                        recordIdentifier: recordIdentifier
+                    )
+                )
+            )
+        }
+
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == Array(
+            repeating: ASExtensionError.credentialIdentityNotFound.rawValue,
+            count: 3
+        ))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(harness.store.frecency["gh-1"] == nil)
+
+        controller.provideCredentialWithoutUserInteraction(
+            for: ASPasswordCredentialRequest(
+                credentialIdentity: ASPasswordCredentialIdentity(
+                    serviceIdentifier: ASCredentialServiceIdentifier(identifier: "new.example", type: .domain),
+                    user: "octocat",
+                    recordIdentifier: "gh-1"
+                )
+            )
+        )
+        #expect(responder.completedCredentials.map(\.password) == ["MovedPassword"])
+    }
+
+    @Test
+    @MainActor
+    func aPasswordIdentityForAServiceTheItemNoLongerHasIsNotFoundAfterUnlock() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [
+            makeAutoFillLogin(
+                id: "gh-1",
+                name: "GitHub",
+                password: "MovedPassword",
+                totp: "GEZDGNBVGY3TQOJQ",
+                uris: [("https://new.example", nil)]
+            ),
+        ]
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.prepareInterfaceToProvideCredential(
+            for: ASPasswordCredentialRequest(
+                credentialIdentity: ASPasswordCredentialIdentity(
+                    serviceIdentifier: ASCredentialServiceIdentifier(identifier: "old.example", type: .domain),
+                    user: "octocat",
+                    recordIdentifier: "gh-1"
+                )
+            )
+        )
+        await controller.prepareTask?.value
+
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.credentialIdentityNotFound.rawValue])
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(viewModel.pendingRecordId == nil)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(harness.store.frecency["gh-1"] == nil)
+    }
+
+    @Test
+    @MainActor
+    func aSyncThatMovesARepromptLoginWhileItsRecordRequestIsPendingReleasesNoPassword() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let bank = makeAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            username: "alice",
+            password: "BankPassword",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+        harness.engine.storedItems = [bank]
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.prepareInterfaceToProvideCredential(
+            for: ASPasswordCredentialRequest(
+                credentialIdentity: ASPasswordCredentialIdentity(
+                    serviceIdentifier: ASCredentialServiceIdentifier(identifier: "bank.example", type: .domain),
+                    user: "alice",
+                    recordIdentifier: "bank-1"
+                )
+            )
+        )
+        await controller.prepareTask?.value
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        var moved = bank
+        moved.login?.uris = [FfiVaultLoginUri(uri: "https://other-bank.example", matchType: nil)]
+        harness.engine.storedItems = [moved]
+        try await harness.store.sync()
+        #expect(harness.store.items.first?.login?.uris.first?.uri == "https://other-bank.example")
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.credentialIdentityNotFound.rawValue])
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+
+        await viewModel.prepare(
+            serviceIdentifiers: [ASCredentialServiceIdentifier(identifier: "unrelated.example", type: .domain)],
+            responder: responder
+        )
+        viewModel.select(moved, responder: responder)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedCredentials.map(\.password) == ["BankPassword"])
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func aOneTimeCodeIdentityForAServiceTheItemNoLongerHasIsNotFoundWithoutInteraction() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let github = makeAutoFillLogin(
+            id: "gh-1",
+            name: "GitHub",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://new.example", nil)]
+        )
+        harness.engine.storedItems = [
+            github,
+            makeAutoFillLogin(
+                id: "bank-1",
+                name: "Bank",
+                totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                uris: [("https://new-bank.example", nil)],
+                reprompt: 1
+            ),
+        ]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.provideCredentialWithoutUserInteraction(
+            for: makeOneTimeCodeRequest(recordIdentifier: "gh-1", host: "old.example")
+        )
+        controller.provideCredentialWithoutUserInteraction(
+            for: makeOneTimeCodeRequest(recordIdentifier: "bank-1", host: "old-bank.example")
+        )
+
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == Array(
+            repeating: ASExtensionError.credentialIdentityNotFound.rawValue,
+            count: 2
+        ))
+        #expect(harness.store.frecency["gh-1"] == nil)
+
+        controller.provideCredentialWithoutUserInteraction(
+            for: makeOneTimeCodeRequest(recordIdentifier: "gh-1", host: "new.example")
+        )
+        let expected = try #require(try harness.store.totpCode(for: github, timestampSecs: oneTimeCodeTimestamp))
+        #expect(responder.completedOneTimeCodes == [expected.code])
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func aOneTimeCodeIdentityForAServiceTheItemNoLongerHasIsNotFoundAfterUnlock() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [
+            makeAutoFillLogin(
+                id: "gh-1",
+                name: "GitHub",
+                totp: "GEZDGNBVGY3TQOJQ",
+                uris: [("https://new.example", nil)]
+            ),
+        ]
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.prepareInterfaceToProvideCredential(
+            for: makeOneTimeCodeRequest(recordIdentifier: "gh-1", host: "old.example")
+        )
+        await controller.prepareTask?.value
+
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.credentialIdentityNotFound.rawValue])
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(harness.store.frecency["gh-1"] == nil)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func aSyncThatMovesARepromptLoginWhileItsOneTimeCodeRequestIsPendingReleasesNoCode() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let bank = makeAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            username: "alice",
+            totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+        harness.engine.storedItems = [bank]
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.prepareInterfaceToProvideCredential(for: makeOneTimeCodeRequest(recordIdentifier: "bank-1"))
+        await controller.prepareTask?.value
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        var moved = bank
+        moved.login?.uris = [FfiVaultLoginUri(uri: "https://other-bank.example", matchType: nil)]
+        harness.engine.storedItems = [moved]
+        try await harness.store.sync()
+        #expect(harness.store.items.first?.login?.uris.first?.uri == "https://other-bank.example")
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.credentialIdentityNotFound.rawValue])
+
+        controller.prepareOneTimeCodeCredentialList(
+            for: [ASCredentialServiceIdentifier(identifier: "unrelated.example", type: .domain)]
+        )
+        await controller.prepareTask?.value
+        viewModel.select(moved, responder: responder)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        let expected = try #require(try harness.store.totpCode(for: moved, timestampSecs: oneTimeCodeTimestamp))
+        #expect(responder.completedOneTimeCodes == [expected.code])
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    @available(macOS 15.0, *)
+    func everyIdentityTheMapperRegistersForAnItemMatchesThatItem() throws {
+        let items = [
+            makeAutoFillLogin(
+                id: "web",
+                name: "Web",
+                totp: "GEZDGNBVGY3TQOJQ",
+                uris: [
+                    ("https://Example.COM/login", nil),
+                    ("example.org", 0),
+                    ("https://trailing.example./path", nil),
+                    ("https://sub.example.net/path", 1),
+                    ("http://plain.example", 1),
+                    ("https://starts.example/path", 2),
+                    ("https://exact.example/a?b=1", 3),
+                    ("https://Example.COM/other", nil),
+                    ("androidapp://com.example.android", nil),
+                    ("^https://regex.example", 4),
+                    ("https://never.example", 5),
+                    ("   ", nil),
+                ]
+            ),
+            makeAutoFillLogin(
+                id: "hosts",
+                name: "Hosts",
+                password: "HostPassword",
+                uris: [
+                    ("http://host.example:8080/path", nil),
+                    ("192.168.1.10", nil),
+                    ("https://[::1]:8443", nil),
+                    ("2001:db8::1", nil),
+                    ("wss://socket.example", nil),
+                    ("iosapp://com.example.mobilebank", nil),
+                ]
+            ),
+        ]
+        let passwordIdentities = AutoFillCredentialMapper.credentialIdentities(from: items)
+            .map { (service: $0.serviceIdentifier, recordIdentifier: $0.recordIdentifier) }
+        let oneTimeCodeIdentities = AutoFillCredentialMapper.oneTimeCodeCredentialIdentities(from: items)
+            .map { (service: $0.serviceIdentifier, recordIdentifier: $0.recordIdentifier) }
+        let registered = passwordIdentities + oneTimeCodeIdentities
+
+        #expect(passwordIdentities.count == 13)
+        #expect(oneTimeCodeIdentities.count == 7)
+        #expect(Set(registered.map(\.service.type)) == [.domain, .URL])
+        for identity in registered {
+            let item = try #require(items.first { $0.id == identity.recordIdentifier })
+            let other = try #require(items.first { $0.id != identity.recordIdentifier })
+            #expect(AutoFillCredentialMapper.serviceIdentifier(identity.service, matches: item))
+            #expect(!AutoFillCredentialMapper.serviceIdentifier(identity.service, matches: other))
+        }
+    }
 }
