@@ -283,4 +283,60 @@ struct AutomaticBiometricUnlockTests {
         #expect(harness.store.status == .unlocked)
         #expect(harness.biometrics.callCount == 2)
     }
+
+    @Test
+    @MainActor
+    func cancelledManualAttemptSuppressesTheNextAutomaticPrompt() async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+        let auth = AuthViewModel()
+        let applicationCenter = NotificationCenter()
+        let coordinator = Self.coordinator(
+            store: harness.store,
+            auth: auth,
+            applicationCenter: applicationCenter
+        )
+        _ = coordinator
+        let main = Self.window(titled: "Real Coffee")
+        try await harness.store.lock()
+
+        harness.biometrics.holdNextRead()
+        let store = harness.store
+        let manual = Task { @MainActor in
+            await auth.unlockWithBiometrics(store: store)
+        }
+        try await Self.waitUntil { harness.biometrics.callCount == 1 }
+        applicationCenter.post(name: NSApplication.didResignActiveNotification, object: nil)
+        harness.biometrics.releaseHeldRead(with: .failure(.cancelled))
+        await manual.value
+
+        applicationCenter.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        applicationCenter.post(name: NSWindow.didBecomeKeyNotification, object: main)
+        try await Self.settle()
+        #expect(harness.biometrics.callCount == 1)
+        #expect(auth.biometricUnlockAttemptCount == 1)
+        #expect(harness.store.status == .locked)
+
+        applicationCenter.post(name: NSApplication.didResignActiveNotification, object: nil)
+        applicationCenter.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await Self.waitUntil { harness.biometrics.callCount == 2 && !auth.isLoading }
+    }
+
+    @Test
+    @MainActor
+    func manualClickAfterACancelledManualAttemptStillPrompts() async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+        let auth = AuthViewModel()
+        try await harness.store.lock()
+
+        await auth.unlockWithBiometrics(store: harness.store)
+        #expect(harness.store.status == .locked)
+        #expect(harness.biometrics.callCount == 1)
+
+        harness.biometrics.nextResult = .success(())
+        await auth.unlockWithBiometrics(store: harness.store)
+        #expect(harness.store.status == .unlocked)
+        #expect(harness.biometrics.callCount == 2)
+    }
 }

@@ -22,7 +22,7 @@ final class AuthViewModel {
     var rememberDevice: Bool = true
     private(set) var hasAttemptedAutoBiometricUnlock: Bool = false
     private(set) var biometricUnlockAttemptCount: Int = 0
-    private var isAutomaticBiometricUnlockInFlight = false
+    private var isBiometricUnlockInFlight = false
 
     func loadRememberedAccount(from defaults: UserDefaults) {
         if let savedServer = defaults.string(forKey: Self.rememberedServerUrlKey),
@@ -177,7 +177,11 @@ final class AuthViewModel {
         isLoading = true
         errorMessage = nil
         biometricUnlockAttemptCount += 1
-        defer { isLoading = false }
+        isBiometricUnlockInFlight = true
+        defer {
+            isLoading = false
+            isBiometricUnlockInFlight = false
+        }
 
         do {
             try await store.unlockWithBiometrics(reason: "Unlock your Real Coffee vault")
@@ -190,8 +194,10 @@ final class AuthViewModel {
             case .unavailable(let message), .failed(let message):
                 errorMessage = message
             }
+            hasAttemptedAutoBiometricUnlock = true
         } catch {
             errorMessage = Self.describeError(error)
+            hasAttemptedAutoBiometricUnlock = true
         }
     }
 
@@ -204,13 +210,11 @@ final class AuthViewModel {
             return
         }
         hasAttemptedAutoBiometricUnlock = true
-        isAutomaticBiometricUnlockInFlight = true
-        defer { isAutomaticBiometricUnlockInFlight = false }
         await unlockWithBiometrics(store: store)
     }
 
     func applicationDidResignActive() {
-        guard !isAutomaticBiometricUnlockInFlight else {
+        guard !isBiometricUnlockInFlight else {
             return
         }
         hasAttemptedAutoBiometricUnlock = false
