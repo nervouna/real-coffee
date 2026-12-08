@@ -24,6 +24,7 @@ python3 scripts/lint_forbidden.py
 python3 -m unittest discover -s scripts -p 'test_lint_*.py'
 python3 -m unittest discover -s scripts -p 'test_cleanup_*.py'
 python3 -m unittest discover -s scripts -p 'test_driver*.py'
+python3 -m unittest discover -s scripts -p 'test_deadline.py'
 python3 -m unittest discover -s scripts -p 'test_verify_release.py'
 
 if [[ -f Cargo.toml ]]; then

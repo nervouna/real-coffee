@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+import os
+import signal
+import subprocess
+import sys
+import time
+
+KILL_GRACE_SECONDS = 10
+POLL_INTERVAL_SECONDS = 0.1
+USAGE = "usage: deadline <seconds> -- <command> [args...]\n"
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def install_forwarding(pgid):
+    def handler(signum, _frame):
+        try:
+            os.killpg(pgid, signum)
+        except OSError:
+            pass
+        sys.exit(128 + signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, handler)
+
+
+def run(seconds, command):
+    proc = subprocess.Popen(command, start_new_session=True)
+    pgid = os.getpgid(proc.pid)
+    install_forwarding(pgid)
+
+    try:
+        return proc.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        pass
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+
+    grace_deadline = time.monotonic() + KILL_GRACE_SECONDS
+    while time.monotonic() < grace_deadline and group_alive(pgid):
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+    if group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        while group_alive(pgid):
+            time.sleep(POLL_INTERVAL_SECONDS)
+
+    proc.wait()
+    return 124
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] != "--":
+        sys.stderr.write(USAGE)
+        return 2
+    try:
+        seconds = float(argv[0])
+    except ValueError:
+        sys.stderr.write(USAGE)
+        return 2
+    command = argv[2:]
+    if not command:
+        sys.stderr.write(USAGE)
+        return 2
+    return run(seconds, command)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

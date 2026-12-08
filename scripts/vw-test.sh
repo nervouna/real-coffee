@@ -14,6 +14,11 @@ RC_VW_IMAGE="${RC_VW_IMAGE:-vaultwarden/server:latest}"
 DATA_DIR="${REPO_ROOT}/.local-test/vw-data-${RC_VW_CONTAINER}"
 URL="http://127.0.0.1:${RC_VW_PORT}"
 
+DEADLINE="${SCRIPT_DIR}/deadline"
+VW_START_DEADLINE_SECONDS="${RC_VW_START_DEADLINE_SECONDS:-300}"
+VW_ALIVE_DEADLINE_SECONDS="${RC_VW_ALIVE_DEADLINE_SECONDS:-60}"
+VW_STOP_DEADLINE_SECONDS="${RC_VW_STOP_DEADLINE_SECONDS:-30}"
+
 container_exists() {
   container ls --all -q | grep -Fxq "${RC_VW_CONTAINER}"
 }
@@ -42,10 +47,10 @@ print_status_stopped_json() {
 
 remove_container() {
   if container_running; then
-    container stop "${RC_VW_CONTAINER}" >/dev/null 2>&1 || true
+    "${DEADLINE}" "${VW_STOP_DEADLINE_SECONDS}" -- container stop "${RC_VW_CONTAINER}" >/dev/null 2>&1 || true
   fi
   if container_exists; then
-    container delete --force "${RC_VW_CONTAINER}" >/dev/null 2>&1 || true
+    "${DEADLINE}" "${VW_STOP_DEADLINE_SECONDS}" -- container delete --force "${RC_VW_CONTAINER}" >/dev/null 2>&1 || true
   fi
 }
 
@@ -65,7 +70,7 @@ cmd_up() {
   rm -rf "${DATA_DIR}"
   mkdir -p "${DATA_DIR}"
 
-  container run \
+  "${DEADLINE}" "${VW_START_DEADLINE_SECONDS}" -- container run \
     -d \
     --progress none \
     --name "${RC_VW_CONTAINER}" \
@@ -77,22 +82,23 @@ cmd_up() {
     -e "ROCKET_PORT=80" \
     "${RC_VW_IMAGE}" >/dev/null
 
-  local elapsed=0
-  while (( elapsed < 60 )); do
-    if is_alive; then
-      print_running_json
-      return 0
-    fi
-    sleep 1
-    elapsed=$((elapsed + 1))
-    if ! container_running; then
-      container logs "${RC_VW_CONTAINER}" >&2 || true
-      return 1
-    fi
-  done
+  if "${DEADLINE}" "${VW_ALIVE_DEADLINE_SECONDS}" -- bash -c '
+    url="$1"
+    container_name="$2"
+    until [[ "$(curl -sS --max-time 2 -o /dev/null -w "%{http_code}" "${url}/alive" 2>/dev/null)" == "200" ]]; do
+      if ! container ls -q | grep -Fxq "${container_name}"; then
+        exit 1
+      fi
+      sleep 1
+    done
+  ' bash "${URL}" "${RC_VW_CONTAINER}"; then
+    print_running_json
+    return 0
+  fi
+  local alive_status=$?
 
   container logs "${RC_VW_CONTAINER}" >&2 || true
-  return 1
+  return "${alive_status}"
 }
 
 cmd_status() {
