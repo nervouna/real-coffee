@@ -821,7 +821,7 @@ async fn setup_synced_engine(
 }
 
 #[tokio::test]
-async fn sync_lists_ssh_key_ciphers_with_name_notes_and_type_though_fields_are_unmodeled() {
+async fn sync_decrypts_ssh_key_private_public_and_fingerprint_and_keeps_unknown_fields_stored() {
     let server = MockServer::start().await;
     let (engine, user_key) =
         setup_synced_engine(&server, "ssh-interop@example.com", "pw-ssh-interop").await;
@@ -842,7 +842,8 @@ async fn sync_lists_ssh_key_ciphers_with_name_notes_and_type_though_fields_are_u
             "sshKey": {
                 "privateKey": enc(&user_key, "PLAINTEXT_SSH_PRIVATE_KEY_2"),
                 "publicKey": encrypted_public_key.clone(),
-                "keyFingerprint": enc(&user_key, "SHA256:abc")
+                "keyFingerprint": enc(&user_key, "SHA256:abc"),
+                "futureSshKeyProp": "ssh-kept"
             }
         }],
         "domains": null,
@@ -868,6 +869,16 @@ async fn sync_lists_ssh_key_ciphers_with_name_notes_and_type_though_fields_are_u
     assert!(item.secure_note.is_none());
     assert!(item.card.is_none());
     assert!(item.identity.is_none());
+    let ssh_key = item.ssh_key.as_ref().expect("ssh key should be modeled");
+    assert_eq!(
+        ssh_key
+            .private_key
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("PLAINTEXT_SSH_PRIVATE_KEY_2")
+    );
+    assert_eq!(ssh_key.public_key.as_deref(), Some("ssh-ed25519 BBBB"));
+    assert_eq!(ssh_key.key_fingerprint.as_deref(), Some("SHA256:abc"));
 
     let listed = engine.list_items().unwrap();
     assert!(listed.iter().any(|entry| entry.id == "cipher-ssh-1"));
@@ -879,9 +890,92 @@ async fn sync_lists_ssh_key_ciphers_with_name_notes_and_type_though_fields_are_u
         .unwrap()
         .unwrap();
     assert_eq!(
-        stored.extra.get("sshKey").and_then(|v| v.get("publicKey")),
-        Some(&json!(encrypted_public_key))
+        stored.ssh_key.as_ref().and_then(|s| s.public_key.clone()),
+        Some(encrypted_public_key)
     );
+    assert_eq!(
+        stored
+            .ssh_key
+            .as_ref()
+            .and_then(|s| s.extra.get("futureSshKeyProp").cloned()),
+        Some(json!("ssh-kept"))
+    );
+    assert!(!stored.extra.contains_key("sshKey"));
+}
+
+#[tokio::test]
+async fn update_item_carries_stored_ssh_key_forward_unchanged_when_item_ssh_key_is_none() {
+    let server = MockServer::start().await;
+    let (engine, user_key) =
+        setup_synced_engine(&server, "ssh-update@example.com", "pw-ssh-update").await;
+
+    let stored_ssh_key_json = json!({
+        "privateKey": enc(&user_key, "PLAINTEXT_SSH_PRIVATE_KEY_3"),
+        "publicKey": enc(&user_key, "ssh-ed25519 CCCC"),
+        "keyFingerprint": enc(&user_key, "SHA256:def"),
+        "futureSshKeyProp": "ssh-kept-on-update"
+    });
+    let sync_json = json!({
+        "object": "sync",
+        "folders": [],
+        "collections": [],
+        "ciphers": [{
+            "object": "cipher",
+            "id": "cipher-ssh-2",
+            "type": 5,
+            "name": enc(&user_key, "Deploy Key 2"),
+            "favorite": false,
+            "revisionDate": "2026-02-03T00:00:00Z",
+            "sshKey": stored_ssh_key_json.clone()
+        }],
+        "domains": null,
+        "sends": [],
+        "policies": []
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_json))
+        .expect(1)
+        .mount(&server)
+        .await;
+    engine.sync().await.unwrap();
+
+    let mut item = engine.get_item("cipher-ssh-2").unwrap();
+    assert!(item.ssh_key.is_some());
+    item.name = "Renamed Deploy Key".to_owned();
+    item.ssh_key = None;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/cipher-ssh-2"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["sshKey"], stored_ssh_key_json);
+
+            let mut resp = body;
+            resp["id"] = json!("cipher-ssh-2");
+            resp["object"] = json!("cipher");
+            resp["revisionDate"] = json!("2026-02-04T00:00:00Z");
+            ResponseTemplate::new(200).set_body_json(resp)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let updated = engine.update_item(&item).await.unwrap();
+    assert_eq!(updated.name, "Renamed Deploy Key");
+    let ssh_key = updated
+        .ssh_key
+        .as_ref()
+        .expect("ssh key should survive update");
+    assert_eq!(
+        ssh_key
+            .private_key
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("PLAINTEXT_SSH_PRIVATE_KEY_3")
+    );
+    assert_eq!(ssh_key.public_key.as_deref(), Some("ssh-ed25519 CCCC"));
+    assert_eq!(ssh_key.key_fingerprint.as_deref(), Some("SHA256:def"));
 }
 
 #[tokio::test]
@@ -1140,6 +1234,7 @@ fn decrypt_cipher_supports_per_cipher_wrapped_key() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         key: Some(wrapped_cipher_key),
         attachments: None,
         collection_ids: None,

@@ -182,6 +182,13 @@ pub struct VaultIdentity {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultSshKey {
+    pub private_key: Option<SecretString>,
+    pub public_key: Option<String>,
+    pub key_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VaultPasswordHistory {
     pub password: Option<SecretString>,
     pub last_used_date: Option<String>,
@@ -202,6 +209,7 @@ pub struct VaultItem {
     pub secure_note: Option<VaultSecureNote>,
     pub card: Option<VaultCard>,
     pub identity: Option<VaultIdentity>,
+    pub ssh_key: Option<VaultSshKey>,
     pub password_history: Vec<VaultPasswordHistory>,
     pub collection_ids: Vec<String>,
     pub revision_date: Option<String>,

@@ -181,6 +181,8 @@ pub struct Cipher {
     #[serde(default)]
     pub identity: Option<Identity>,
     #[serde(default)]
+    pub ssh_key: Option<SshKey>,
+    #[serde(default)]
     pub key: Option<String>,
     #[serde(default)]
     pub attachments: Option<Vec<Value>>,
@@ -229,6 +231,8 @@ pub struct CipherRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<Identity>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_key: Option<SshKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password_history: Option<Vec<PasswordHistory>>,
@@ -256,6 +260,7 @@ impl CipherRequest {
             secure_note: None,
             card: None,
             identity: None,
+            ssh_key: None,
             key: None,
             password_history: None,
             last_known_revision_date: None,
@@ -420,6 +425,19 @@ pub struct Identity {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SshKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fingerprint: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PasswordHistory {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
@@ -435,3 +453,4 @@ pub type CipherLoginUri = LoginUri;
 pub type CipherSecureNote = SecureNote;
 pub type CipherCard = Card;
 pub type CipherIdentity = Identity;
+pub type CipherSshKey = SshKey;
