@@ -1152,11 +1152,25 @@ public final class VaultStore {
         await syncCredentialIdentitiesIfUnlocked()
     }
 
+    public func reloadItemsFromSharedStorage() throws {
+        let activeEngine = try requireUnlockedEngine()
+        let allItems = try activeEngine.listAllItems()
+        items = allItems.filter { $0.deletedDate == nil }
+        deletedItems = allItems.filter { $0.deletedDate != nil }
+    }
+
     private func syncCredentialIdentitiesIfUnlocked() async {
-        guard status == .unlocked else {
+        guard status == .unlocked, let activeEngine = engine else {
             return
         }
-        try? await credentialIdentitySyncService.sync(items: items, frecency: frecency)
+        let generation = sessionGeneration
+        let epoch = sessionEpoch
+        try? await credentialIdentitySyncService.sync(frecency: frecency, loadingItems: {
+            try await BlockingWork.run {
+                try generation.require(epoch)
+                return try activeEngine.listAllItems().filter { $0.deletedDate == nil }
+            }
+        })
     }
 
     private func clearCredentialIdentities() async {
