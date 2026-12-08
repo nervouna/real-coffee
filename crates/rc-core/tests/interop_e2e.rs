@@ -5,13 +5,15 @@ use base64::engine::general_purpose::STANDARD;
 use rc_core::api::{DeviceType, ServerUrl, VaultwardenClient};
 use rc_core::crypto::KdfConfig;
 use rc_core::model::{
-    VaultCard, VaultField, VaultFieldValue, VaultIdentity, VaultItem, VaultLogin, VaultSshKey,
+    NewVaultItem, VaultCard, VaultField, VaultFieldValue, VaultIdentity, VaultItem, VaultLogin,
+    VaultLoginUri, VaultSshKey,
 };
 use rc_core::secret::SecretString;
 use rc_core::storage::VaultStorage;
 use rc_core::vault::{DeviceInfo, SignInOutcome, VaultEngine};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::error::Error;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -105,6 +107,26 @@ const IDENTITY_KEYS: &[&str] = &[
     "licenseNumber",
 ];
 const SSH_KEY_KEYS: &[&str] = &["privateKey", "publicKey", "keyFingerprint"];
+
+const RC_LOGIN_PASSWORD: &str = "Interop-RC-Created-Login-Password-1";
+const RC_LOGIN_TOTP: &str =
+    "otpauth://totp/Interop:rc-created%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Interop";
+const SECURE_NOTE_FIELD_NAME: &str = "Secret field";
+const SECURE_NOTE_FIELD_INITIAL: &str = "secret-field-initial";
+const LOGIN_EDIT_NAME: &str = "Interop login — edited by rc-core";
+const LOGIN_EDIT_NOTES: &str = "Login notes edited by rc-core";
+const LOGIN_EDIT_PASSWORD: &str = "Interop-RC-Edited-Login-Password-3";
+const SECURE_NOTE_EDIT_NAME: &str = "Interop secure note — edited by rc-core";
+const SECURE_NOTE_EDIT_NOTES: &str = "Secure note body edited by rc-core";
+const SECURE_NOTE_EDIT_FIELD_VALUE: &str = "secret-field-edited-by-rc-core";
+const CARD_EDIT_NAME: &str = "Interop card — edited by rc-core";
+const CARD_EDIT_NOTES: &str = "Card notes edited by rc-core";
+const CARD_EDIT_NUMBER: &str = "4222222222222";
+const IDENTITY_EDIT_NAME: &str = "Interop identity — edited by rc-core";
+const IDENTITY_EDIT_NOTES: &str = "Identity notes edited by rc-core";
+const IDENTITY_EDIT_SSN: &str = "111-11-1111";
+const SSH_EDIT_NAME: &str = "Interop SSH key — edited by rc-core";
+const SSH_EDIT_NOTES: &str = "SSH key notes edited by rc-core";
 
 struct Report {
     label: &'static str,
@@ -437,6 +459,18 @@ fn identity_body() -> Value {
             "passportNumber": "X0000000",
             "licenseNumber": "L-0000000"
         }
+    })
+}
+
+fn secure_note_with_field_body(name: &str, notes: &str) -> Value {
+    json!({
+        "type": 2,
+        "name": name,
+        "notes": notes,
+        "secureNote": { "type": 0 },
+        "fields": [
+            { "name": SECURE_NOTE_FIELD_NAME, "value": SECURE_NOTE_FIELD_INITIAL, "type": 1 }
+        ]
     })
 }
 
@@ -1255,6 +1289,556 @@ async fn official_items_read_by_rc_core(label: &'static str, kdf: KdfConfig) -> 
     report_cipher_keys(&mut report, &items, &ciphers, &failed);
     report_sync_header_effect(&mut report, &ciphers);
     report.finish()
+}
+
+struct RcItem {
+    case: &'static str,
+    id: String,
+    requested: Value,
+}
+
+fn rc_login_new_item() -> (NewVaultItem, Value) {
+    let name = "RC login — 创建 데이터 🔐";
+    let login = VaultLogin {
+        username: Some("rc-core-user@example.com".to_owned()),
+        password: Some(SecretString::new(RC_LOGIN_PASSWORD)),
+        totp: Some(SecretString::new(RC_LOGIN_TOTP)),
+        uris: vec![VaultLoginUri {
+            uri: Some("https://rc-created.example.com/login".to_owned()),
+            match_type: Some(0),
+        }],
+        password_revision_date: None,
+        fido2_credentials: Vec::new(),
+    };
+    let mut item = NewVaultItem::login(name, login);
+    item.notes = Some(SecretString::new("RC-created login notes ✓"));
+    let requested = json!({
+        "type": 1,
+        "name": name,
+        "notes": "RC-created login notes ✓",
+        "login": {
+            "username": "rc-core-user@example.com",
+            "password": RC_LOGIN_PASSWORD,
+            "totp": RC_LOGIN_TOTP,
+            "uris": [ { "uri": "https://rc-created.example.com/login", "match": 0 } ]
+        }
+    });
+    (item, requested)
+}
+
+fn rc_secure_note_new_item() -> (NewVaultItem, Value) {
+    let name = "RC secure note — 创建";
+    let notes = "RC-created secure note body ✓";
+    let item = NewVaultItem::secure_note(name, Some(SecretString::new(notes)));
+    let requested = json!({
+        "type": 2,
+        "name": name,
+        "notes": notes,
+        "secureNote": { "type": 0 }
+    });
+    (item, requested)
+}
+
+fn rc_card_new_item() -> (NewVaultItem, Value) {
+    let name = "RC card";
+    let card = VaultCard {
+        cardholder_name: Some("Bob Example".to_owned()),
+        brand: Some("Visa".to_owned()),
+        number: Some(SecretString::new("4222000022220000")),
+        exp_month: Some("11".to_owned()),
+        exp_year: Some("2031".to_owned()),
+        code: Some(SecretString::new("456")),
+    };
+    let item = NewVaultItem::card(name, card);
+    let requested = json!({
+        "type": 3,
+        "name": name,
+        "card": {
+            "cardholderName": "Bob Example",
+            "brand": "Visa",
+            "number": "4222000022220000",
+            "expMonth": "11",
+            "expYear": "2031",
+            "code": "456"
+        }
+    });
+    (item, requested)
+}
+
+fn rc_identity_new_item() -> (NewVaultItem, Value) {
+    let name = "RC identity";
+    let identity = VaultIdentity {
+        title: Some("Mx".to_owned()),
+        first_name: Some("Bob".to_owned()),
+        middle_name: Some("C".to_owned()),
+        last_name: Some("Example".to_owned()),
+        address1: Some("2 Example Avenue".to_owned()),
+        address2: Some("Unit 5".to_owned()),
+        address3: Some("Floor 1".to_owned()),
+        city: Some("Example Town".to_owned()),
+        state: Some("EX".to_owned()),
+        postal_code: Some("54321".to_owned()),
+        country: Some("DE".to_owned()),
+        company: Some("RC Example Corp".to_owned()),
+        email: Some("bob@example.com".to_owned()),
+        phone: Some("+49 30 000 0000".to_owned()),
+        ssn: Some(SecretString::new("999-99-9999")),
+        username: Some("bob-identity".to_owned()),
+        passport_number: Some(SecretString::new("Y1111111")),
+        license_number: Some(SecretString::new("L-1111111")),
+    };
+    let item = NewVaultItem::identity(name, identity);
+    let requested = json!({
+        "type": 4,
+        "name": name,
+        "identity": {
+            "title": "Mx",
+            "firstName": "Bob",
+            "middleName": "C",
+            "lastName": "Example",
+            "address1": "2 Example Avenue",
+            "address2": "Unit 5",
+            "address3": "Floor 1",
+            "city": "Example Town",
+            "state": "EX",
+            "postalCode": "54321",
+            "country": "DE",
+            "company": "RC Example Corp",
+            "email": "bob@example.com",
+            "phone": "+49 30 000 0000",
+            "ssn": "999-99-9999",
+            "username": "bob-identity",
+            "passportNumber": "Y1111111",
+            "licenseNumber": "L-1111111"
+        }
+    });
+    (item, requested)
+}
+
+async fn create_core_kinds_via_rc_core(engine: &VaultEngine, report: &mut Report) -> Vec<RcItem> {
+    let mut items = Vec::new();
+    let builders: [(&'static str, fn() -> (NewVaultItem, Value)); 4] = [
+        ("scope 1 login", rc_login_new_item),
+        ("scope 1 secure note", rc_secure_note_new_item),
+        ("scope 1 card", rc_card_new_item),
+        ("scope 1 identity", rc_identity_new_item),
+    ];
+    for (case, build) in builders {
+        let (new_item, requested) = build();
+        match engine.create_item(&new_item).await {
+            Ok(created) => items.push(RcItem {
+                case,
+                id: created.id,
+                requested,
+            }),
+            Err(err) => report.record(
+                case,
+                Err(format!("rc-core could not create the item: {err}")),
+            ),
+        }
+    }
+    items
+}
+
+fn check_scope1(report: &mut Report, items: &[RcItem], views: &BTreeMap<String, Value>) {
+    for item in items {
+        let Some(view) = views.get(&item.id) else {
+            report.record(
+                item.case,
+                Err("bw list items did not return the item rc-core created".to_owned()),
+            );
+            continue;
+        };
+        let mut diff = Vec::new();
+        unwritten_paths(&item.requested, view, "", &mut diff);
+        let outcome = if diff.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the CLI's view differs from what rc-core wrote at: {}",
+                diff.join(", ")
+            ))
+        };
+        report.record(item.case, outcome);
+    }
+}
+
+fn write_items_for_rc_edit(
+    cli: &OfficialCli,
+    dir: &Path,
+    report: &mut Report,
+) -> Vec<OfficialItem> {
+    let mut items = Vec::new();
+    keep(
+        &mut items,
+        report,
+        "scope 2 login",
+        create_item(cli, "scope 2 login", login_body()),
+    );
+    keep(
+        &mut items,
+        report,
+        "scope 2 secure note",
+        create_item(
+            cli,
+            "scope 2 secure note",
+            secure_note_with_field_body(
+                "Interop secure note for rc-core to edit",
+                "Secure note body before rc-core's edit",
+            ),
+        ),
+    );
+    keep(
+        &mut items,
+        report,
+        "scope 2 card",
+        create_item(cli, "scope 2 card", card_body()),
+    );
+    keep(
+        &mut items,
+        report,
+        "scope 2 identity",
+        create_item(cli, "scope 2 identity", identity_body()),
+    );
+    match generate_ssh_key(dir) {
+        Ok(key) => {
+            let body = json!({
+                "type": 5,
+                "name": "Interop SSH key for rc-core to edit",
+                "notes": "SSH key notes before rc-core's edit",
+                "sshKey": key
+            });
+            keep(
+                &mut items,
+                report,
+                "scope 2 ssh key",
+                create_item(cli, "scope 2 ssh key", body),
+            );
+        }
+        Err(err) => report.record("scope 2 ssh key", Err(format!("ssh-keygen failed: {err}"))),
+    }
+    items
+}
+
+async fn apply_login_edit(engine: &VaultEngine, item: &mut OfficialItem) -> TestResult {
+    let mut existing = engine
+        .get_item(&item.id)
+        .map_err(|err| format!("get_item failed: {err}"))?;
+    existing.name = LOGIN_EDIT_NAME.to_owned();
+    existing.notes = Some(SecretString::new(LOGIN_EDIT_NOTES));
+    let login = existing
+        .login
+        .as_mut()
+        .ok_or("rc-core read no login payload to edit")?;
+    login.password = Some(SecretString::new(LOGIN_EDIT_PASSWORD));
+    engine
+        .update_item(&existing)
+        .await
+        .map_err(|err| format!("update_item failed: {err}"))?;
+    item.requested["name"] = json!(LOGIN_EDIT_NAME);
+    item.requested["notes"] = json!(LOGIN_EDIT_NOTES);
+    item.requested["login"]["password"] = json!(LOGIN_EDIT_PASSWORD);
+    item.requested["passwordHistory"] = json!([{ "password": INITIAL_PASSWORD }]);
+    Ok(())
+}
+
+async fn apply_secure_note_edit(engine: &VaultEngine, item: &mut OfficialItem) -> TestResult {
+    let mut existing = engine
+        .get_item(&item.id)
+        .map_err(|err| format!("get_item failed: {err}"))?;
+    existing.name = SECURE_NOTE_EDIT_NAME.to_owned();
+    existing.notes = Some(SecretString::new(SECURE_NOTE_EDIT_NOTES));
+    let field = existing
+        .fields
+        .first_mut()
+        .ok_or("rc-core read no custom field to edit")?;
+    field.value = VaultFieldValue::Hidden(Some(SecretString::new(SECURE_NOTE_EDIT_FIELD_VALUE)));
+    engine
+        .update_item(&existing)
+        .await
+        .map_err(|err| format!("update_item failed: {err}"))?;
+    item.requested["name"] = json!(SECURE_NOTE_EDIT_NAME);
+    item.requested["notes"] = json!(SECURE_NOTE_EDIT_NOTES);
+    item.requested["fields"][0]["value"] = json!(SECURE_NOTE_EDIT_FIELD_VALUE);
+    Ok(())
+}
+
+async fn apply_card_edit(engine: &VaultEngine, item: &mut OfficialItem) -> TestResult {
+    let mut existing = engine
+        .get_item(&item.id)
+        .map_err(|err| format!("get_item failed: {err}"))?;
+    existing.name = CARD_EDIT_NAME.to_owned();
+    existing.notes = Some(SecretString::new(CARD_EDIT_NOTES));
+    let card = existing
+        .card
+        .as_mut()
+        .ok_or("rc-core read no card payload to edit")?;
+    card.number = Some(SecretString::new(CARD_EDIT_NUMBER));
+    engine
+        .update_item(&existing)
+        .await
+        .map_err(|err| format!("update_item failed: {err}"))?;
+    item.requested["name"] = json!(CARD_EDIT_NAME);
+    item.requested["notes"] = json!(CARD_EDIT_NOTES);
+    item.requested["card"]["number"] = json!(CARD_EDIT_NUMBER);
+    Ok(())
+}
+
+async fn apply_identity_edit(engine: &VaultEngine, item: &mut OfficialItem) -> TestResult {
+    let mut existing = engine
+        .get_item(&item.id)
+        .map_err(|err| format!("get_item failed: {err}"))?;
+    existing.name = IDENTITY_EDIT_NAME.to_owned();
+    existing.notes = Some(SecretString::new(IDENTITY_EDIT_NOTES));
+    let identity = existing
+        .identity
+        .as_mut()
+        .ok_or("rc-core read no identity payload to edit")?;
+    identity.ssn = Some(SecretString::new(IDENTITY_EDIT_SSN));
+    engine
+        .update_item(&existing)
+        .await
+        .map_err(|err| format!("update_item failed: {err}"))?;
+    item.requested["name"] = json!(IDENTITY_EDIT_NAME);
+    item.requested["notes"] = json!(IDENTITY_EDIT_NOTES);
+    item.requested["identity"]["ssn"] = json!(IDENTITY_EDIT_SSN);
+    Ok(())
+}
+
+async fn apply_ssh_key_edit(engine: &VaultEngine, item: &mut OfficialItem) -> TestResult {
+    let mut existing = engine
+        .get_item(&item.id)
+        .map_err(|err| format!("get_item failed: {err}"))?;
+    existing.name = SSH_EDIT_NAME.to_owned();
+    existing.notes = Some(SecretString::new(SSH_EDIT_NOTES));
+    engine
+        .update_item(&existing)
+        .await
+        .map_err(|err| format!("update_item failed: {err}"))?;
+    item.requested["name"] = json!(SSH_EDIT_NAME);
+    item.requested["notes"] = json!(SSH_EDIT_NOTES);
+    Ok(())
+}
+
+async fn apply_scope2_edits(
+    engine: &VaultEngine,
+    items: &mut [OfficialItem],
+    report: &mut Report,
+) -> HashSet<&'static str> {
+    let mut failed = HashSet::new();
+    for item in items.iter_mut() {
+        let outcome = match item.case {
+            "scope 2 login" => apply_login_edit(engine, item).await,
+            "scope 2 secure note" => apply_secure_note_edit(engine, item).await,
+            "scope 2 card" => apply_card_edit(engine, item).await,
+            "scope 2 identity" => apply_identity_edit(engine, item).await,
+            "scope 2 ssh key" => apply_ssh_key_edit(engine, item).await,
+            other => Err(format!("no rc-core edit is defined for case {other}").into()),
+        };
+        if let Err(err) = outcome {
+            report.record(
+                item.case,
+                Err(format!("rc-core could not edit the item: {err}")),
+            );
+            failed.insert(item.case);
+        }
+    }
+    failed
+}
+
+fn check_scope2(
+    report: &mut Report,
+    items: &[OfficialItem],
+    views: &BTreeMap<String, Value>,
+    failed_edits: &HashSet<&'static str>,
+) {
+    for item in items {
+        if failed_edits.contains(item.case) {
+            continue;
+        }
+        let Some(view) = views.get(&item.id) else {
+            report.record(
+                item.case,
+                Err("bw list items did not return the item after rc-core's edit".to_owned()),
+            );
+            continue;
+        };
+        let mut diff = Vec::new();
+        unwritten_paths(&item.requested, view, "", &mut diff);
+        let outcome = if diff.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the CLI's view after rc-core's edit differs at: {}",
+                diff.join(", ")
+            ))
+        };
+        report.record(item.case, outcome);
+    }
+}
+
+fn find_cipher(sync_body: &Value, id: &str) -> Option<Value> {
+    array_of(&sync_body["ciphers"])
+        .iter()
+        .find(|cipher| cipher["id"].as_str() == Some(id))
+        .cloned()
+}
+
+fn raw_cipher_exclude(case: &str) -> Vec<&'static str> {
+    let mut excluded = vec!["revisionDate", "name", "notes"];
+    if case.contains("login") {
+        excluded.extend(["login", "passwordHistory"]);
+    }
+    if case.contains("secure note") {
+        excluded.push("fields");
+    }
+    if case.contains("card") {
+        excluded.push("card");
+    }
+    if case.contains("identity") {
+        excluded.push("identity");
+    }
+    excluded
+}
+
+fn raw_cipher_diff(before: &Value, after: &Value, excluded: &[&str]) -> Vec<String> {
+    let (Some(before_map), Some(after_map)) = (before.as_object(), after.as_object()) else {
+        return vec!["raw cipher is not a JSON object".to_owned()];
+    };
+    let mut keys: Vec<&String> = before_map.keys().chain(after_map.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut out = Vec::new();
+    for key in keys {
+        if excluded.contains(&key.as_str()) {
+            continue;
+        }
+        let before_value = before_map.get(key).unwrap_or(&Value::Null);
+        let after_value = after_map.get(key).unwrap_or(&Value::Null);
+        if before_value != after_value {
+            out.push(key.clone());
+        }
+    }
+    out
+}
+
+fn check_scope3(
+    report: &mut Report,
+    items: &[OfficialItem],
+    before: &BTreeMap<String, Value>,
+    after_sync: &Value,
+    failed_edits: &HashSet<&'static str>,
+) {
+    for item in items {
+        if failed_edits.contains(item.case) {
+            continue;
+        }
+        let case = format!(
+            "{} (raw cipher fields outside rc-core's model)",
+            item.case.replacen("scope 2", "scope 3", 1)
+        );
+        let Some(before_cipher) = before.get(&item.id) else {
+            report.record(
+                &case,
+                Err("no raw cipher captured before the edit".to_owned()),
+            );
+            continue;
+        };
+        let Some(after_cipher) = find_cipher(after_sync, &item.id) else {
+            report.record(&case, Err("no raw cipher found after the edit".to_owned()));
+            continue;
+        };
+        let excluded = raw_cipher_exclude(item.case);
+        let diff = raw_cipher_diff(before_cipher, &after_cipher, &excluded);
+        let outcome = if diff.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the raw cipher changed outside the edited fields at: {}",
+                diff.join(", ")
+            ))
+        };
+        report.record(&case, outcome);
+    }
+}
+
+async fn rc_core_items_read_by_official_cli() -> TestResult {
+    let label = "rc-writes";
+    let raw_url = vaultwarden_url();
+    let base_url = ServerUrl::parse_loopback_http(&raw_url)?;
+    let dir = fresh_scratch_dir(label)?;
+    let email = format!(
+        "interop-{label}-{}-{}@example.com",
+        std::process::id(),
+        now_nanos()
+    );
+    let password = SecretString::new(format!("Interop!{label}#Master2026"));
+    let (public_key, private_key) = generate_account_keypair(&dir)?;
+    register_user(
+        &base_url,
+        &reqwest::Client::new(),
+        &email,
+        &format!("Interop {label}"),
+        &password,
+        KdfConfig::Pbkdf2 {
+            iterations: 600_000,
+        },
+        Some((&public_key, &private_key)),
+    )
+    .await?;
+
+    let mut cli = OfficialCli::new(dir.join("bw"))?;
+    cli.run(&["config", "server"], None, None)?;
+    let login = cli.run(
+        &["login", &email, "--passwordenv", PASSWORD_ENV],
+        None,
+        Some(&password),
+    )?;
+    cli.session = Some(SecretString::new(
+        login["raw"]
+            .as_str()
+            .ok_or("bw login returned no session key")?,
+    ));
+
+    let mut report = Report::new(label);
+    let engine = sign_in_rc_core(&dir, &base_url, &email, &password, label).await?;
+
+    let scope1_items = create_core_kinds_via_rc_core(&engine, &mut report).await;
+    cli.run(&["sync"], None, None)?;
+    let views_after_create = read_cli_views(&cli)?;
+    check_scope1(&mut report, &scope1_items, &views_after_create);
+
+    let mut scope2_items = write_items_for_rc_edit(&cli, &dir, &mut report);
+    engine.sync().await?;
+
+    let version = pinned_cli_version()?;
+    let sync_before = sync_json(&base_url, &engine, Some(&version)).await?;
+    let mut before_raw = BTreeMap::new();
+    for item in &scope2_items {
+        if let Some(cipher) = find_cipher(&sync_before, &item.id) {
+            before_raw.insert(item.id.clone(), cipher);
+        }
+    }
+
+    let failed_edits = apply_scope2_edits(&engine, &mut scope2_items, &mut report).await;
+    let sync_after = sync_json(&base_url, &engine, Some(&version)).await?;
+    let views_after_edit = read_cli_views(&cli)?;
+    check_scope2(&mut report, &scope2_items, &views_after_edit, &failed_edits);
+    check_scope3(
+        &mut report,
+        &scope2_items,
+        &before_raw,
+        &sync_after,
+        &failed_edits,
+    );
+
+    report.finish()
+}
+
+#[tokio::test]
+#[ignore = "requires the local Vaultwarden harness and the pinned Bitwarden CLI; run ./scripts/test-e2e.sh --interop"]
+async fn rc_core_writes_are_read_by_official_cli() -> TestResult {
+    rc_core_items_read_by_official_cli().await
 }
 
 #[tokio::test]
