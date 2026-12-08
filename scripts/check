@@ -7,6 +7,12 @@ app_derived_data="${repo_root}/build/DerivedData/RealCoffee"
 kit_derived_data="${repo_root}/build/DerivedData/RealCoffeeKit"
 ios_sim_id=""
 ios_sim_state=""
+test_default_execution_time_allowance_seconds="${RC_TEST_DEFAULT_EXECUTION_TIME_ALLOWANCE_SECONDS:-60}"
+test_maximum_execution_time_allowance_seconds="${RC_TEST_MAXIMUM_EXECUTION_TIME_ALLOWANCE_SECONDS:-180}"
+macos_scheme_test_deadline_seconds="${RC_MACOS_SCHEME_TEST_DEADLINE_SECONDS:-1800}"
+kit_scheme_test_deadline_seconds="${RC_KIT_SCHEME_TEST_DEADLINE_SECONDS:-1800}"
+ios_scheme_test_deadline_seconds="${RC_IOS_SCHEME_TEST_DEADLINE_SECONDS:-1800}"
+deadline="${repo_root}/scripts/deadline"
 
 finish() {
     local status=$?
@@ -48,7 +54,7 @@ if [[ "$(uname -s)" == "Darwin" && -f apple/Packages/RealCoffeeKit/Package.swift
     swift test --package-path apple/Packages/RealCoffeeKit
     if [[ -f apple/project.yml ]]; then
         xcodegen generate --spec apple/project.yml
-        xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath "${app_derived_data}" CODE_SIGNING_ALLOWED=NO
+        "${deadline}" "${macos_scheme_test_deadline_seconds}" -- xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath "${app_derived_data}" -test-timeouts-enabled YES -default-test-execution-time-allowance "${test_default_execution_time_allowance_seconds}" -maximum-test-execution-time-allowance "${test_maximum_execution_time_allowance_seconds}" CODE_SIGNING_ALLOWED=NO
         if [[ -n "${SIMQ_DEVICE:-}" ]]; then
             ios_sim_id="${SIMQ_DEVICE}"
             ios_sim_state="Booted"
@@ -85,8 +91,8 @@ print(chosen["udid"] + " " + chosen.get("state", ""))
         fi
         (
             cd apple/Packages/RealCoffeeKit
-            xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${kit_derived_data}" CODE_SIGNING_ALLOWED=NO
+            "${deadline}" "${kit_scheme_test_deadline_seconds}" -- xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${kit_derived_data}" -test-timeouts-enabled YES -default-test-execution-time-allowance "${test_default_execution_time_allowance_seconds}" -maximum-test-execution-time-allowance "${test_maximum_execution_time_allowance_seconds}" CODE_SIGNING_ALLOWED=NO
         )
-        xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${app_derived_data}" CODE_SIGNING_ALLOWED=NO
+        "${deadline}" "${ios_scheme_test_deadline_seconds}" -- xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${app_derived_data}" -test-timeouts-enabled YES -default-test-execution-time-allowance "${test_default_execution_time_allowance_seconds}" -maximum-test-execution-time-allowance "${test_maximum_execution_time_allowance_seconds}" CODE_SIGNING_ALLOWED=NO
     fi
 fi
