@@ -8,12 +8,16 @@ final class BrowserBridgeViewModel {
     var extensionId: String {
         didSet {
             userDefaults?.set(extensionId, forKey: NativeMessagingManifestInstaller.extensionIdDefaultsKey)
+            if !trimmedExtensionId.isEmpty {
+                installWasAttemptedWithEmptyId = false
+            }
         }
     }
 
     var statusMessage: String?
     var errorMessage: String?
     private(set) var installedBrowsers: [NativeMessagingBrowser] = []
+    private var installWasAttemptedWithEmptyId = false
 
     let supportedBrowserNames = NativeMessagingBrowser.supported.map(\.displayName).joined(separator: ", ")
     let hostBinaryPath: String?
@@ -40,6 +44,16 @@ final class BrowserBridgeViewModel {
         NativeMessagingManifestInstaller.isValidExtensionId(trimmedExtensionId)
     }
 
+    var idValidationMessage: String? {
+        if !trimmedExtensionId.isEmpty && !isExtensionIdValid {
+            return "Chrome extension IDs must be 32 lowercase characters from a-p."
+        }
+        if trimmedExtensionId.isEmpty && installWasAttemptedWithEmptyId {
+            return "Enter a valid 32-character Chrome extension ID using letters a-p."
+        }
+        return nil
+    }
+
     func refreshStatus() {
         installedBrowsers = (try? NativeMessagingManifestInstaller.installedBrowsers(
             applicationSupportDirectory: applicationSupportDirectory
@@ -50,14 +64,15 @@ final class BrowserBridgeViewModel {
         statusMessage = nil
         errorMessage = nil
 
-        guard let hostBinaryPath, !hostBinaryPath.isEmpty else {
-            errorMessage = "Bundled RealCoffeeNativeMessagingHost helper was not found."
+        let candidateId = trimmedExtensionId
+        installWasAttemptedWithEmptyId = candidateId.isEmpty
+
+        guard NativeMessagingManifestInstaller.isValidExtensionId(candidateId) else {
             return
         }
 
-        let candidateId = trimmedExtensionId
-        guard NativeMessagingManifestInstaller.isValidExtensionId(candidateId) else {
-            errorMessage = "Enter a valid 32-character Chrome extension ID using letters a-p."
+        guard let hostBinaryPath, !hostBinaryPath.isEmpty else {
+            errorMessage = "Bundled RealCoffeeNativeMessagingHost helper was not found."
             return
         }
 
