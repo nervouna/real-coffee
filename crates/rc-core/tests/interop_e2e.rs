@@ -1131,36 +1131,12 @@ async fn sign_in_rc_core(
     Ok(engine)
 }
 
-fn report_withheld(
-    report: &Report,
-    engine: &VaultEngine,
-    item: &OfficialItem,
-    view: &Value,
-    version: &str,
-) {
-    let read = match engine.get_item(&item.id) {
-        Ok(_) => "get_item returns it".to_owned(),
-        Err(err) => format!("get_item: {err}"),
-    };
-    let unmodeled = unmodeled_paths(view);
-    let unmodeled: Vec<&str> = unmodeled.iter().map(String::as_str).collect();
-    report.unsupported(
-        item.case,
-        &format!(
-            "Vaultwarden leaves the cipher out of /api/sync unless the request sends Bitwarden-Client-Version (present with {version}); rc-core sends none, so it never stores the item ({read}; list_items omits it); fields VaultItem has no place for: {}",
-            none_or_joined(&unmodeled)
-        ),
-    );
-}
-
 fn check_items(
     report: &mut Report,
     engine: &VaultEngine,
     items: &[OfficialItem],
     views: &BTreeMap<String, Value>,
-    ciphers: &ServerCiphers,
 ) -> Vec<&'static str> {
-    let withheld = ciphers.withheld(items);
     let mut failed = Vec::new();
     for item in items {
         let Some(view) = views.get(&item.id) else {
@@ -1171,10 +1147,6 @@ fn check_items(
             failed.push(item.case);
             continue;
         };
-        if withheld.contains(&item.id.as_str()) {
-            report_withheld(report, engine, item, view, &ciphers.version);
-            continue;
-        }
         let modeled = check_modeled_fields(engine, item, view);
         if modeled.is_err() {
             failed.push(item.case);
@@ -1233,7 +1205,7 @@ async fn official_items_read_by_rc_core(label: &'static str, kdf: KdfConfig) -> 
 
     let engine = sign_in_rc_core(&dir, &base_url, &email, &password, label).await?;
     let ciphers = ServerCiphers::fetch(&base_url, &engine).await?;
-    let failed = check_items(&mut report, &engine, &items, &views, &ciphers);
+    let failed = check_items(&mut report, &engine, &items, &views);
     report.record(
         "list_items",
         check_list_items(&engine, &items, &ciphers.withheld(&items)),

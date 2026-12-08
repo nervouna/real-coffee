@@ -7,6 +7,7 @@ use crate::error::CoreError;
 use crate::model::{Cipher, CipherRequest, Folder, FolderRequest, SyncResponse};
 use crate::secret::SecretString;
 use reqwest::StatusCode;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,8 @@ use std::time::Duration;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const USER_AGENT: &str = concat!("real-coffee/", env!("CARGO_PKG_VERSION"));
+pub(crate) const BITWARDEN_CLIENT_VERSION: &str = "2026.11.1";
+const CLIENT_VERSION_HEADER: &str = "bitwarden-client-version";
 
 #[derive(Clone)]
 pub struct VaultwardenClient {
@@ -34,10 +37,16 @@ impl fmt::Debug for VaultwardenClient {
 
 impl VaultwardenClient {
     pub fn new(base_url: ServerUrl) -> Result<Self, CoreError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(CLIENT_VERSION_HEADER),
+            HeaderValue::from_static(BITWARDEN_CLIENT_VERSION),
+        );
         let http = reqwest::Client::builder()
             .redirect(Policy::none())
             .timeout(DEFAULT_TIMEOUT)
             .user_agent(USER_AGENT)
+            .default_headers(headers)
             .build()
             .map_err(|err| CoreError::Network(format!("failed to build HTTP client: {err}")))?;
         Ok(Self { base_url, http })

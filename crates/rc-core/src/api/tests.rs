@@ -1,8 +1,10 @@
+use super::client::BITWARDEN_CLIENT_VERSION;
 use super::*;
 use crate::crypto::KdfConfig;
 use crate::error::CoreError;
 use crate::secret::SecretString;
-use serde_json::json;
+use serde_json::{Value, json};
+use std::path::Path;
 use wiremock::matchers::{body_json, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -372,6 +374,7 @@ async fn sync_parses_vault_and_preserves_unknown_fields_on_roundtrip() {
     Mock::given(method("GET"))
         .and(path("/api/sync"))
         .and(header("authorization", "Bearer bearer-access-token"))
+        .and(header("bitwarden-client-version", BITWARDEN_CLIENT_VERSION))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "object": "sync",
             "profile": {
@@ -421,6 +424,68 @@ async fn sync_parses_vault_and_preserves_unknown_fields_on_roundtrip() {
     assert_eq!(
         roundtrip["ciphers"][0]["login"]["futureLoginMeta"],
         json!("kept")
+    );
+}
+
+#[tokio::test]
+async fn sync_lists_ssh_key_ciphers_and_preserves_their_unknown_fields() {
+    let server = MockServer::start().await;
+    let client = start_client(&server);
+    let token = SecretString::new("bearer-access-token");
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("bitwarden-client-version", BITWARDEN_CLIENT_VERSION))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "sync",
+            "ciphers": [{
+                "object": "cipher",
+                "id": "cipher-ssh-1",
+                "type": 5,
+                "name": "2.ssh-key-name",
+                "notes": "2.ssh-key-notes",
+                "favorite": false,
+                "sshKey": {
+                    "privateKey": "2.ssh-private",
+                    "publicKey": "2.ssh-public",
+                    "keyFingerprint": "2.ssh-fingerprint"
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let sync_resp = client.sync(&token).await.unwrap();
+    assert_eq!(sync_resp.ciphers.len(), 1);
+    let cipher = &sync_resp.ciphers[0];
+    assert_eq!(cipher.cipher_type, CipherType::SSH_KEY);
+    assert_eq!(cipher.name, "2.ssh-key-name");
+    assert_eq!(cipher.notes.as_deref(), Some("2.ssh-key-notes"));
+
+    let roundtrip = serde_json::to_value(&sync_resp).unwrap();
+    assert_eq!(
+        roundtrip["ciphers"][0]["sshKey"],
+        json!({
+            "privateKey": "2.ssh-private",
+            "publicKey": "2.ssh-public",
+            "keyFingerprint": "2.ssh-fingerprint"
+        })
+    );
+}
+
+#[test]
+fn client_version_matches_the_pinned_interop_cli_version() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/interop/package.json");
+    let contents = std::fs::read_to_string(&manifest)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", manifest.display()));
+    let parsed: Value = serde_json::from_str(&contents).unwrap();
+    let pinned = parsed["dependencies"]["@bitwarden/cli"]
+        .as_str()
+        .expect("scripts/interop/package.json pins no @bitwarden/cli version");
+    assert_eq!(
+        pinned, BITWARDEN_CLIENT_VERSION,
+        "BITWARDEN_CLIENT_VERSION in crates/rc-core/src/api/client.rs must match the pinned @bitwarden/cli version"
     );
 }
 
