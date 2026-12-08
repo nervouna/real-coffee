@@ -11,6 +11,7 @@ final class MockExtensionResponder: CredentialProviderExtensionResponding {
     private(set) var completedCredentials: [ASPasswordCredential] = []
     private(set) var completedPasskeyAssertions: [ASPasskeyAssertionCredential] = []
     private(set) var completedPasskeyRegistrations: [ASPasskeyRegistrationCredential] = []
+    private(set) var completedOneTimeCodes: [String] = []
     private(set) var cancelledErrors: [NSError] = []
     private(set) var extensionConfigurationCompletedCount = 0
 
@@ -24,6 +25,11 @@ final class MockExtensionResponder: CredentialProviderExtensionResponding {
 
     func completeRegistrationRequest(using credential: ASPasskeyRegistrationCredential) {
         completedPasskeyRegistrations.append(credential)
+    }
+
+    @available(macOS 15.0, *)
+    func completeOneTimeCodeRequest(using credential: ASOneTimeCodeCredential) {
+        completedOneTimeCodes.append(credential.code)
     }
 
     func cancelRequest(withError error: Error) {
@@ -694,6 +700,30 @@ private func makeAutoFillPasskeyFixture(
         created: created,
         clientDataJson: clientDataJson,
         clientDataHash: Data(SHA256.hash(data: clientDataJson))
+    )
+}
+
+private let oneTimeCodeTimestamp: UInt64 = 1_765_000_000
+
+@available(macOS 15.0, *)
+private func makeOneTimeCodeRequest(
+    recordIdentifier: String?,
+    host: String = "bank.example"
+) -> ASOneTimeCodeCredentialRequest {
+    ASOneTimeCodeCredentialRequest(
+        credentialIdentity: ASOneTimeCodeCredentialIdentity(
+            serviceIdentifier: ASCredentialServiceIdentifier(identifier: host, type: .domain),
+            label: "alice",
+            recordIdentifier: recordIdentifier
+        )
+    )
+}
+
+@MainActor
+private func makeFixedClockViewModel(store: VaultStore) -> AutoFillViewModel {
+    AutoFillViewModel(
+        store: store,
+        now: { Date(timeIntervalSince1970: TimeInterval(oneTimeCodeTimestamp)) }
     )
 }
 
@@ -1889,5 +1919,266 @@ struct AutoFillExtensionTests {
         #expect(responder.completedCredentials.isEmpty)
         #expect(harness.store.frecency["gh-1"] == nil)
         #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func anUnlockedLoginWithoutRepromptGetsTheCurrentCodeWithoutInteraction() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let github = makeAutoFillLogin(
+            id: "gh-1",
+            name: "GitHub",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://github.com", nil)]
+        )
+        harness.engine.storedItems = [github]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.provideCredentialWithoutUserInteraction(
+            for: makeOneTimeCodeRequest(recordIdentifier: "gh-1", host: "github.com")
+        )
+
+        let expected = try #require(try harness.store.totpCode(for: github, timestampSecs: oneTimeCodeTimestamp))
+        #expect(responder.completedOneTimeCodes == [expected.code])
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func aOneTimeCodePassesOnlyTheUnlockAndRepromptGatesOfAPassword() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let github = makeAutoFillLogin(
+            id: "gh-1",
+            name: "GitHub",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://github.com", nil)]
+        )
+        let bank = makeAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            username: "alice",
+            password: "BankPassword",
+            totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+        harness.engine.storedItems = [github, bank]
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        try await harness.store.bootstrap()
+        #expect(harness.store.status == .locked)
+        controller.provideCredentialWithoutUserInteraction(
+            for: makeOneTimeCodeRequest(recordIdentifier: "gh-1", host: "github.com")
+        )
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userInteractionRequired.rawValue])
+
+        try await harness.store.unlockWithBiometrics()
+        controller.provideCredentialWithoutUserInteraction(for: makeOneTimeCodeRequest(recordIdentifier: "bank-1"))
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.last?.code == ASExtensionError.userInteractionRequired.rawValue)
+        #expect(viewModel.masterPasswordPrompt == nil)
+
+        controller.prepareInterfaceToProvideCredential(for: makeOneTimeCodeRequest(recordIdentifier: "bank-1"))
+        await controller.prepareTask?.value
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        viewModel.masterPassword = "WrongPassword"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.errorMessage == "Invalid master password")
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        let expected = try #require(try harness.store.totpCode(for: bank, timestampSecs: oneTimeCodeTimestamp))
+        #expect(responder.completedOneTimeCodes == [expected.code])
+        #expect(viewModel.masterPasswordPrompt == nil)
+
+        controller.prepareInterfaceToProvideCredential(for: makeOneTimeCodeRequest(recordIdentifier: "bank-1"))
+        await controller.prepareTask?.value
+        #expect(responder.completedOneTimeCodes.count == 1)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        #expect(harness.engine.verifyMasterPasswordCallCount == 2)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func aLockWhileAOneTimeCodeRequestIsPendingReleasesNoCode() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let github = makeAutoFillLogin(
+            id: "gh-1",
+            name: "GitHub",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://github.com", nil)]
+        )
+        let bank = makeAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            username: "alice",
+            totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+        harness.engine.storedItems = [github, bank]
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.prepareInterfaceToProvideCredential(for: makeOneTimeCodeRequest(recordIdentifier: "bank-1"))
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .unlocked)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.verifyGate = gate
+        viewModel.masterPassword = "MasterPassword!2026"
+        let verifying = Task { await viewModel.verifyMasterPassword(responder: responder) }
+        try await gate.waitUntilEntered()
+        try await harness.store.lock()
+        gate.open()
+        await verifying.value
+        harness.engine.verifyGate = nil
+        #expect(harness.store.status == .locked)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+
+        await viewModel.unlockWithBiometrics(responder: responder)
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        controller.prepareOneTimeCodeCredentialList(
+            for: [ASCredentialServiceIdentifier(identifier: "github.com", type: .domain)]
+        )
+        await controller.prepareTask?.value
+        #expect(viewModel.matchedItems.map(\.id) == ["gh-1"])
+        try await harness.store.lock()
+        viewModel.select(github, responder: responder)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.last?.code == ASExtensionError.userInteractionRequired.rawValue)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func aOneTimeCodeRequestForNoItemWithATotpSecretIsNotFound() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [
+            makeAutoFillLogin(
+                id: "gh-1",
+                name: "GitHub",
+                totp: "GEZDGNBVGY3TQOJQ",
+                uris: [("https://github.com", nil)]
+            ),
+            makeAutoFillLogin(id: "plain-1", name: "Plain", uris: [("https://github.com", nil)]),
+        ]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        let recordIdentifiers: [String?] = ["missing", "plain-1", nil]
+        for recordIdentifier in recordIdentifiers {
+            let request = makeOneTimeCodeRequest(recordIdentifier: recordIdentifier, host: "github.com")
+            controller.provideCredentialWithoutUserInteraction(for: request)
+            controller.prepareInterfaceToProvideCredential(for: request)
+            await controller.prepareTask?.value
+        }
+
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == Array(
+            repeating: ASExtensionError.credentialIdentityNotFound.rawValue,
+            count: 6
+        ))
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func theOneTimeCodeListShowsOnlyLoginsWithATotpSecretAndChoosingOneFillsItsCode() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let github = makeAutoFillLogin(
+            id: "gh-1",
+            name: "GitHub",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://github.com", nil)]
+        )
+        let plain = makeAutoFillLogin(
+            id: "plain-1",
+            name: "Plain",
+            password: "PlainPassword",
+            uris: [("https://github.com", nil)]
+        )
+        let bank = makeAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+        harness.engine.storedItems = [github, plain, bank]
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.prepareOneTimeCodeCredentialList(
+            for: [ASCredentialServiceIdentifier(identifier: "github.com", type: .domain)]
+        )
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .unlocked)
+        #expect(Set(viewModel.activeLoginItems.map(\.id)) == ["gh-1", "bank-1"])
+        #expect(viewModel.matchedItems.map(\.id) == ["gh-1"])
+        #expect(viewModel.otherItems.map(\.id) == ["bank-1"])
+        viewModel.searchQuery = "Plain"
+        #expect(viewModel.searchResultItems.isEmpty)
+        viewModel.searchQuery = ""
+
+        viewModel.select(bank, responder: responder)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        viewModel.select(github, responder: responder)
+        let expected = try #require(try harness.store.totpCode(for: github, timestampSecs: oneTimeCodeTimestamp))
+        #expect(responder.completedOneTimeCodes == [expected.code])
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+
+        controller.provideCredentialWithoutUserInteraction(
+            for: ASPasswordCredentialRequest(
+                credentialIdentity: ASPasswordCredentialIdentity(
+                    serviceIdentifier: ASCredentialServiceIdentifier(identifier: "github.com", type: .domain),
+                    user: "octocat",
+                    recordIdentifier: "plain-1"
+                )
+            )
+        )
+        #expect(responder.completedCredentials.map(\.password) == ["PlainPassword"])
+        #expect(responder.completedOneTimeCodes.count == 1)
     }
 }
