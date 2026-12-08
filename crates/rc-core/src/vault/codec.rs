@@ -3,8 +3,9 @@ use crate::error::CoreError;
 use crate::model::{
     Card, Cipher, CipherRequest, CipherType, Fido2Credential, Field, FieldType, Folder,
     FolderRequest, Identity, Login, LoginUri, NewVaultItem, PasswordHistory, Profile, SecureNote,
-    VaultCard, VaultFido2Credential, VaultField, VaultFieldValue, VaultFolder, VaultIdentity,
-    VaultItem, VaultLogin, VaultLoginUri, VaultPasswordHistory, VaultProfile, VaultSecureNote,
+    SshKey, VaultCard, VaultFido2Credential, VaultField, VaultFieldValue, VaultFolder,
+    VaultIdentity, VaultItem, VaultLogin, VaultLoginUri, VaultPasswordHistory, VaultProfile,
+    VaultSecureNote, VaultSshKey,
 };
 use crate::secret::SecretString;
 #[cfg(feature = "native")]
@@ -127,6 +128,11 @@ pub fn decrypt_cipher(cipher: &Cipher, user_key: &UserKey) -> Result<VaultItem, 
         .as_ref()
         .map(|i| decrypt_identity(i, key))
         .transpose()?;
+    let ssh_key = cipher
+        .ssh_key
+        .as_ref()
+        .map(|s| decrypt_ssh_key(s, key))
+        .transpose()?;
     let password_history = decrypt_password_history(cipher.password_history.as_deref(), key)?;
 
     Ok(VaultItem {
@@ -143,6 +149,7 @@ pub fn decrypt_cipher(cipher: &Cipher, user_key: &UserKey) -> Result<VaultItem, 
         secure_note,
         card,
         identity,
+        ssh_key,
         password_history,
         collection_ids: cipher.collection_ids.clone().unwrap_or_default(),
         revision_date: cipher.revision_date.clone(),
@@ -286,6 +293,14 @@ fn decrypt_identity(identity: &Identity, key: &SymmetricKey) -> Result<VaultIden
     })
 }
 
+fn decrypt_ssh_key(ssh_key: &SshKey, key: &SymmetricKey) -> Result<VaultSshKey, CoreError> {
+    Ok(VaultSshKey {
+        private_key: decrypt_optional_secret(ssh_key.private_key.as_ref(), key)?,
+        public_key: decrypt_optional_string(ssh_key.public_key.as_ref(), key)?,
+        key_fingerprint: decrypt_optional_string(ssh_key.key_fingerprint.as_ref(), key)?,
+    })
+}
+
 fn decrypt_password_history(
     history: Option<&[PasswordHistory]>,
     key: &SymmetricKey,
@@ -363,6 +378,7 @@ fn build_cipher_request(
         .transpose()?;
     if let Some(prev) = existing {
         req.key.clone_from(&prev.key);
+        req.ssh_key.clone_from(&prev.ssh_key);
         req.password_history =
             build_updated_password_history(prev, existing_login, password_changed);
         req.last_known_revision_date = revision_override.or_else(|| prev.revision_date.clone());
@@ -864,6 +880,49 @@ mod tests {
             json!("2026-02-02T02:40:00Z")
         );
         assert_eq!(req_json["passwordHistory"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn decrypt_cipher_decodes_ssh_key_and_wire_round_trip_keeps_unknown_fields() {
+        let user_key = UserKey::generate().unwrap();
+        let sk = user_key.as_symmetric_key();
+        let encrypt = |text: &str| EncString::encrypt(text.as_bytes(), sk).unwrap().to_string();
+
+        let raw_cipher: Cipher = serde_json::from_value(json!({
+            "object": "cipher",
+            "id": "c-ssh",
+            "type": 5,
+            "name": encrypt("Deploy Key"),
+            "favorite": false,
+            "revisionDate": "2026-01-01T00:00:00Z",
+            "sshKey": {
+                "privateKey": encrypt("PLAINTEXT_SSH_PRIVATE_KEY"),
+                "publicKey": encrypt("ssh-ed25519 AAAA"),
+                "keyFingerprint": encrypt("SHA256:abc"),
+                "futureSshKeyProp": "ssh-kept"
+            }
+        }))
+        .unwrap();
+
+        let item = decrypt_cipher(&raw_cipher, &user_key).unwrap();
+        let ssh_key = item.ssh_key.as_ref().unwrap();
+        assert_eq!(
+            ssh_key
+                .private_key
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("PLAINTEXT_SSH_PRIVATE_KEY")
+        );
+        assert_eq!(ssh_key.public_key.as_deref(), Some("ssh-ed25519 AAAA"));
+        assert_eq!(ssh_key.key_fingerprint.as_deref(), Some("SHA256:abc"));
+
+        let round_tripped: Cipher =
+            serde_json::from_value(serde_json::to_value(&raw_cipher).unwrap()).unwrap();
+        assert_eq!(round_tripped, raw_cipher);
+        assert_eq!(
+            serde_json::to_value(&raw_cipher).unwrap()["sshKey"]["futureSshKeyProp"],
+            json!("ssh-kept")
+        );
     }
 
     fn passkey_json(

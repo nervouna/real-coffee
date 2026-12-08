@@ -8,7 +8,7 @@ use rc_core::error::CoreError;
 use rc_core::model::{
     CipherType, NewVaultItem, VaultCard, VaultFido2Credential, VaultField, VaultFieldValue,
     VaultFolder, VaultIdentity, VaultItem, VaultLogin, VaultLoginUri, VaultPasswordHistory,
-    VaultProfile, VaultSecureNote,
+    VaultProfile, VaultSecureNote, VaultSshKey,
 };
 use rc_core::secret::SecretString;
 use rc_core::vault::{SignInOutcome, SyncSummary, VaultStatus};
@@ -83,6 +83,7 @@ fn make_login_ffi_item(id: &str, name: &str, uri: &str, pw: &str) -> FfiVaultIte
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         password_history: Vec::new(),
         collection_ids: Vec::new(),
         revision_date: None,
@@ -168,6 +169,11 @@ fn sample_full_core_item() -> VaultItem {
             username: Some("alice".to_owned()),
             passport_number: Some(SecretString::new("P-987654")),
             license_number: Some(SecretString::new("L-555444")),
+        }),
+        ssh_key: Some(VaultSshKey {
+            private_key: Some(SecretString::new("SUPER_SECRET_SSH_PRIVATE_KEY")),
+            public_key: Some("ssh-ed25519 AAAA".to_owned()),
+            key_fingerprint: Some("SHA256:abc".to_owned()),
         }),
         password_history: vec![VaultPasswordHistory {
             password: Some(SecretString::new("SUPER_SECRET_OLD_PW")),
@@ -342,6 +348,7 @@ fn ffi_vault_item_roundtrip_and_debug_redaction() {
         "P-987654",
         "L-555444",
         "SUPER_SECRET_OLD_PW",
+        "SUPER_SECRET_SSH_PRIVATE_KEY",
     ] {
         assert!(!item_debug.contains(secret));
     }
@@ -551,6 +558,7 @@ fn pure_api_key_uri_search_and_watchtower_functions_work() {
         secure_note: new_api_note.secure_note,
         card: new_api_note.card,
         identity: new_api_note.identity,
+        ssh_key: None,
         password_history: Vec::new(),
         collection_ids: Vec::new(),
         revision_date: None,

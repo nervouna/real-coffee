@@ -307,6 +307,11 @@ fn domain_models_redact_all_sensitive_fields_in_debug() {
             license_number: Some(SecretString::new("SECRET_LICENSE_777")),
             ..VaultIdentity::default()
         }),
+        ssh_key: Some(VaultSshKey {
+            private_key: Some(SecretString::new("SECRET_SSH_PRIVATE_KEY")),
+            public_key: Some("ssh-ed25519 AAAA".to_owned()),
+            key_fingerprint: Some("SHA256:abc".to_owned()),
+        }),
         password_history: vec![VaultPasswordHistory {
             password: Some(SecretString::new("SECRET_OLD_PASSWORD")),
             last_used_date: Some("2026-01-01T00:00:00Z".to_owned()),
@@ -331,6 +336,7 @@ fn domain_models_redact_all_sensitive_fields_in_debug() {
         "SECRET_PASSPORT_XYZ",
         "SECRET_LICENSE_777",
         "SECRET_OLD_PASSWORD",
+        "SECRET_SSH_PRIVATE_KEY",
     ] {
         assert!(!debug.contains(leaked), "Debug leaked secret: {leaked}");
     }

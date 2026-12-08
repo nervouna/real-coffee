@@ -7,7 +7,7 @@ use rc_core::generator::{CharClassRule, PassphraseOptions, PasswordOptions};
 use rc_core::model::{
     CipherType, FieldType, NewVaultItem, VaultCard, VaultFido2Credential, VaultField,
     VaultFieldValue, VaultFolder, VaultIdentity, VaultItem, VaultLogin, VaultLoginUri,
-    VaultPasswordHistory, VaultProfile, VaultSecureNote,
+    VaultPasswordHistory, VaultProfile, VaultSecureNote, VaultSshKey,
 };
 use rc_core::passkey::PasskeyMatch;
 use rc_core::search::{FrecencyEntry, MatchedField, SearchHit};
@@ -584,6 +584,50 @@ impl From<WasmVaultIdentity> for VaultIdentity {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WasmVaultSshKey {
+    #[serde(default)]
+    pub private_key: Option<String>,
+    #[serde(default)]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub key_fingerprint: Option<String>,
+}
+
+impl fmt::Debug for WasmVaultSshKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WasmVaultSshKey")
+            .field("private_key", &redacted_opt(self.private_key.as_ref()))
+            .field("public_key", &self.public_key)
+            .field("key_fingerprint", &self.key_fingerprint)
+            .finish()
+    }
+}
+
+impl From<&VaultSshKey> for WasmVaultSshKey {
+    fn from(value: &VaultSshKey) -> Self {
+        Self {
+            private_key: value
+                .private_key
+                .as_ref()
+                .map(|s| s.expose_secret().to_owned()),
+            public_key: value.public_key.clone(),
+            key_fingerprint: value.key_fingerprint.clone(),
+        }
+    }
+}
+
+impl From<WasmVaultSshKey> for VaultSshKey {
+    fn from(value: WasmVaultSshKey) -> Self {
+        Self {
+            private_key: value.private_key.map(SecretString::from),
+            public_key: value.public_key,
+            key_fingerprint: value.key_fingerprint,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WasmVaultPasswordHistory {
     #[serde(default)]
     pub password: Option<String>,
@@ -649,6 +693,8 @@ pub struct WasmVaultItem {
     #[serde(default)]
     pub identity: Option<WasmVaultIdentity>,
     #[serde(default)]
+    pub ssh_key: Option<WasmVaultSshKey>,
+    #[serde(default)]
     pub password_history: Vec<WasmVaultPasswordHistory>,
     #[serde(default)]
     pub collection_ids: Vec<String>,
@@ -676,6 +722,7 @@ impl fmt::Debug for WasmVaultItem {
             .field("secure_note", &self.secure_note)
             .field("card", &self.card)
             .field("identity", &self.identity)
+            .field("ssh_key", &self.ssh_key)
             .field("password_history", &self.password_history)
             .field("collection_ids", &self.collection_ids)
             .field("revision_date", &self.revision_date)
@@ -701,6 +748,7 @@ impl From<&VaultItem> for WasmVaultItem {
             secure_note: value.secure_note.as_ref().map(WasmVaultSecureNote::from),
             card: value.card.as_ref().map(WasmVaultCard::from),
             identity: value.identity.as_ref().map(WasmVaultIdentity::from),
+            ssh_key: value.ssh_key.as_ref().map(WasmVaultSshKey::from),
             password_history: value
                 .password_history
                 .iter()
@@ -730,6 +778,7 @@ impl From<WasmVaultItem> for VaultItem {
             secure_note: value.secure_note.map(VaultSecureNote::from),
             card: value.card.map(VaultCard::from),
             identity: value.identity.map(VaultIdentity::from),
+            ssh_key: value.ssh_key.map(VaultSshKey::from),
             password_history: value
                 .password_history
                 .into_iter()

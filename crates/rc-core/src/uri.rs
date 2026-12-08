@@ -331,6 +331,7 @@ mod tests {
             secure_note: None,
             card: None,
             identity: None,
+            ssh_key: None,
             password_history: Vec::new(),
             collection_ids: Vec::new(),
             revision_date: None,

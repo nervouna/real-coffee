@@ -120,6 +120,7 @@ fn sample_sync(key: &UserKey, cipher_id: &str, folder_id: &str) -> SyncResponse 
             secure_note: None,
             card: None,
             identity: None,
+            ssh_key: None,
             key: None,
             attachments: None,
             collection_ids: None,
