@@ -77,6 +77,7 @@ if [[ "$1" == attach ]]; then
   [[ -d "$mountpoint" ]] || exit 1
   echo "$mountpoint" >> "$FAKE_MOUNTS"
   [[ -n "${FAKE_NO_APP:-}" ]] || mkdir "$mountpoint/RealCoffee.app"
+  [[ -z "${FAKE_ATTACH_FAIL_MOUNTED:-}" ]] || exit 1
   exit 0
 fi
 if [[ "$1" == detach ]]; then
@@ -88,6 +89,16 @@ if [[ "$1" == detach ]]; then
   exit 0
 fi
 exit 1
+"""
+
+FAKE_STAT = """#!/usr/bin/env bash
+printf 'stat' >> "$FAKE_LOG"
+printf '\\x1f%s' "$@" >> "$FAKE_LOG"
+printf '\\n' >> "$FAKE_LOG"
+[[ -z "${FAKE_STAT_FAIL:-}" ]] || exit 1
+[[ -z "${FAKE_STAT_EMPTY:-}" ]] || exit 0
+[[ "$1 $2" == "-f %d" && $# -eq 3 && -e "$3" ]] || exit 1
+if grep -qxF "$3" "$FAKE_MOUNTS"; then echo 2; else echo 1; fi
 """
 
 FAKE_SSH = """#!/usr/bin/env bash
@@ -132,6 +143,7 @@ class VerifyReleaseTest(unittest.TestCase):
             ("spctl", FAKE_SPCTL),
             ("codesign", FAKE_CODESIGN),
             ("hdiutil", FAKE_HDIUTIL),
+            ("stat", FAKE_STAT),
             ("ssh", FAKE_SSH),
             ("scp", FAKE_SCP),
         ):
@@ -245,12 +257,57 @@ class VerifyReleaseTest(unittest.TestCase):
         self.assertIn(f"FAIL codesign team {TEAM_ID} RealCoffee.app", res.stderr)
         self.assert_detached()
 
-    def test_mount_failure_is_refused(self) -> None:
+    def attach_mountpoint(self) -> pathlib.Path:
+        attaches = [call for call in self.calls("hdiutil") if call[0] == "attach"]
+        self.assertEqual(len(attaches), 1)
+        return pathlib.Path(attaches[0][attaches[0].index("-mountpoint") + 1])
+
+    def detaches(self) -> list[list[str]]:
+        return [call for call in self.calls("hdiutil") if call[0] == "detach"]
+
+    def test_mount_failure_with_nothing_mounted_removes_the_work_directory(self) -> None:
         res = self.run_script("v0.1.0", "--deliver", "other-mac", FAKE_ATTACH_FAIL="1")
         self.assert_nothing_delivered(res)
         self.assertIn(f"FAIL mount {DMG}", res.stderr)
         self.assertEqual(len(self.calls("codesign")), 1)
+        mountpoint = self.attach_mountpoint()
+        self.assertEqual(
+            self.calls("stat"),
+            [["-f", "%d", str(mountpoint)], ["-f", "%d", str(mountpoint.parent)]],
+        )
+        self.assertEqual(self.detaches(), [])
         self.assertEqual(list(self.tmp.glob("verify-release.*")), [])
+
+    def test_mount_failure_with_the_image_mounted_keeps_the_work_directory_when_detach_fails(self) -> None:
+        res = self.run_script(
+            "v0.1.0", "--deliver", "other-mac", FAKE_ATTACH_FAIL_MOUNTED="1", FAKE_DETACH_FAIL="1"
+        )
+        self.assert_nothing_delivered(res)
+        self.assertIn(f"FAIL mount {DMG}", res.stderr)
+        self.assertIn("FAIL detach", res.stderr)
+        mountpoint = self.attach_mountpoint()
+        self.assertEqual(len(self.calls("stat")), 2)
+        self.assertEqual(
+            [call[:3] for call in self.detaches()],
+            [["detach", str(mountpoint), "-quiet"], ["detach", str(mountpoint), "-force"]],
+        )
+        self.assertEqual(self.mounts.read_text(), f"{mountpoint}\n")
+        self.assertTrue((mountpoint / "RealCoffee.app").is_dir())
+        self.assertEqual(list(self.tmp.glob("verify-release.*")), [mountpoint.parent])
+
+    def test_mount_failure_with_an_unreadable_device_is_treated_as_mounted(self) -> None:
+        for env in ({"FAKE_STAT_FAIL": "1"}, {"FAKE_STAT_EMPTY": "1"}):
+            with self.subTest(**env):
+                self.log.write_text("")
+                res = self.run_script("v0.1.0", "--deliver", "other-mac", FAKE_ATTACH_FAIL="1", **env)
+                self.assert_nothing_delivered(res)
+                self.assertIn(f"FAIL mount {DMG}", res.stderr)
+                mountpoint = self.attach_mountpoint()
+                self.assertTrue(self.calls("stat"))
+                self.assertIn(["detach", str(mountpoint)], [call[:2] for call in self.detaches()])
+                self.assertIn("FAIL detach", res.stderr)
+                self.assertEqual(list(self.tmp.glob("verify-release.*")), [mountpoint.parent])
+                shutil.rmtree(mountpoint.parent)
 
     def test_failed_detach_keeps_the_work_directory(self) -> None:
         res = self.run_script("v0.1.0", "--deliver", "other-mac", FAKE_DETACH_FAIL="1")
