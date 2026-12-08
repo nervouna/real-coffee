@@ -127,7 +127,7 @@ class DeadlineTests(unittest.TestCase):
             script = (
                 "trap '' TERM; "
                 'echo $$ > "${CHILD_PID_FILE}"; '
-                "while :; do sleep 1; done"
+                "sleep 30"
             )
             wrapper = start_wrapper(script, child_pid_file)
             try:
