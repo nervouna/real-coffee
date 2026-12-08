@@ -1,4 +1,5 @@
 import os
+import signal
 import subprocess
 import tempfile
 import time
@@ -17,6 +18,26 @@ def pid_alive(pid):
     except PermissionError:
         return True
     return True
+
+
+def wait_for_file(path, limit_seconds):
+    stop = time.monotonic() + limit_seconds
+    while time.monotonic() < stop:
+        if path.exists() and path.read_text().strip():
+            return int(path.read_text().strip())
+        time.sleep(0.05)
+    raise AssertionError(f"{path} was not written within {limit_seconds}s")
+
+
+def start_wrapper(script, child_pid_file):
+    env = dict(os.environ)
+    env["CHILD_PID_FILE"] = str(child_pid_file)
+    return subprocess.Popen(
+        [str(SCRIPT_PATH), "60", "--", "sh", "-c", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+    )
 
 
 class DeadlineTests(unittest.TestCase):
@@ -98,6 +119,52 @@ class DeadlineTests(unittest.TestCase):
 
             child_pid = int(child_pid_file.read_text().strip())
             time.sleep(0.5)
+            self.assertFalse(pid_alive(child_pid))
+
+    def test_sigterm_to_wrapper_escalates_when_child_ignores_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child_pid_file = Path(tmp) / "child.pid"
+            script = (
+                "trap '' TERM; "
+                'echo $$ > "${CHILD_PID_FILE}"; '
+                "while :; do sleep 1; done"
+            )
+            wrapper = start_wrapper(script, child_pid_file)
+            try:
+                child_pid = wait_for_file(child_pid_file, 10)
+                start = time.monotonic()
+                wrapper.send_signal(signal.SIGTERM)
+                code = wrapper.wait(timeout=30)
+                elapsed = time.monotonic() - start
+            finally:
+                if wrapper.poll() is None:
+                    wrapper.kill()
+                    wrapper.wait(timeout=10)
+
+            self.assertEqual(code, 143)
+            self.assertGreater(elapsed, 9)
+            self.assertLess(elapsed, 22)
+            time.sleep(0.5)
+            self.assertFalse(pid_alive(child_pid))
+
+    def test_sigterm_to_wrapper_returns_promptly_when_child_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child_pid_file = Path(tmp) / "child.pid"
+            script = 'echo $$ > "${CHILD_PID_FILE}"; exec sleep 30'
+            wrapper = start_wrapper(script, child_pid_file)
+            try:
+                child_pid = wait_for_file(child_pid_file, 10)
+                start = time.monotonic()
+                wrapper.send_signal(signal.SIGTERM)
+                code = wrapper.wait(timeout=30)
+                elapsed = time.monotonic() - start
+            finally:
+                if wrapper.poll() is None:
+                    wrapper.kill()
+                    wrapper.wait(timeout=10)
+
+            self.assertEqual(code, 143)
+            self.assertLess(elapsed, 3)
             self.assertFalse(pid_alive(child_pid))
 
 

@@ -7,6 +7,7 @@ import time
 
 KILL_GRACE_SECONDS = 10
 POLL_INTERVAL_SECONDS = 0.1
+FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 USAGE = "usage: deadline <seconds> -- <command> [args...]\n"
 
 
@@ -18,15 +19,12 @@ def group_alive(pgid):
     return True
 
 
-def install_forwarding(pgid):
+def install_recording(received):
     def handler(signum, _frame):
-        try:
-            os.killpg(pgid, signum)
-        except OSError:
-            pass
-        sys.exit(128 + signum)
+        if not received:
+            received.append(signum)
 
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for sig in FORWARDED_SIGNALS:
         signal.signal(sig, handler)
 
 
@@ -40,32 +38,41 @@ def wait_until(pgid, proc, deadline):
         time.sleep(POLL_INTERVAL_SECONDS)
 
 
-def run(seconds, command):
-    proc = subprocess.Popen(command, start_new_session=True)
-    pgid = os.getpgid(proc.pid)
-    install_forwarding(pgid)
-
+def send_to_group(pgid, signum):
     try:
-        return proc.wait(timeout=seconds)
-    except subprocess.TimeoutExpired:
-        pass
-
-    try:
-        os.killpg(pgid, signal.SIGTERM)
+        os.killpg(pgid, signum)
     except OSError:
         pass
 
+
+def stop_group(pgid, proc, signum):
+    send_to_group(pgid, signum)
     term_deadline = time.monotonic() + KILL_GRACE_SECONDS
     if not wait_until(pgid, proc, term_deadline):
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
+        send_to_group(pgid, signal.SIGKILL)
         kill_deadline = time.monotonic() + KILL_GRACE_SECONDS
         wait_until(pgid, proc, kill_deadline)
-
     proc.poll()
-    return 124
+
+
+def run(seconds, command):
+    received = []
+    install_recording(received)
+    proc = subprocess.Popen(command, start_new_session=True)
+    pgid = proc.pid
+    deadline = time.monotonic() + seconds
+
+    while True:
+        code = proc.poll()
+        if received:
+            stop_group(pgid, proc, received[0])
+            return 128 + received[0]
+        if code is not None:
+            return code
+        if time.monotonic() >= deadline:
+            stop_group(pgid, proc, signal.SIGTERM)
+            return 124
+        time.sleep(POLL_INTERVAL_SECONDS)
 
 
 def main(argv):
