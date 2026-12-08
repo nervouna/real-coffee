@@ -104,10 +104,10 @@ struct GeneratorView: View {
                         get: { Double(viewModel.length) },
                         set: { viewModel.length = Int($0.rounded()) }
                     ),
-                    in: 8...64,
+                    in: Double(GeneratorViewModel.lengthRange.lowerBound)...Double(GeneratorViewModel.lengthRange.upperBound),
                     step: 1
                 )
-                Stepper("", value: $viewModel.length, in: 8...128)
+                Stepper("", value: $viewModel.length, in: GeneratorViewModel.lengthRange)
                     .labelsHidden()
             }
             .onChange(of: viewModel.length) { _, _ in viewModel.regenerate() }
@@ -115,22 +115,26 @@ struct GeneratorView: View {
             classRow(
                 title: "Uppercase (A-Z)",
                 enabled: $viewModel.includeUppercase,
-                minCount: $viewModel.minUppercase
+                minCount: $viewModel.minUppercase,
+                range: viewModel.minimumRange(for: .uppercase)
             )
             classRow(
                 title: "Lowercase (a-z)",
                 enabled: $viewModel.includeLowercase,
-                minCount: $viewModel.minLowercase
+                minCount: $viewModel.minLowercase,
+                range: viewModel.minimumRange(for: .lowercase)
             )
             classRow(
                 title: "Digits (0-9)",
                 enabled: $viewModel.includeDigits,
-                minCount: $viewModel.minDigits
+                minCount: $viewModel.minDigits,
+                range: viewModel.minimumRange(for: .digits)
             )
             classRow(
                 title: "Symbols (!@#$%^&*)",
                 enabled: $viewModel.includeSymbols,
-                minCount: $viewModel.minSymbols
+                minCount: $viewModel.minSymbols,
+                range: viewModel.minimumRange(for: .symbols)
             )
 
             Toggle("Exclude ambiguous characters (0, O, 1, l, I)", isOn: $viewModel.excludeAmbiguous)
@@ -142,14 +146,15 @@ struct GeneratorView: View {
     private func classRow(
         title: String,
         enabled: Binding<Bool>,
-        minCount: Binding<Int>
+        minCount: Binding<Int>,
+        range: ClosedRange<Int>
     ) -> some View {
         HStack {
             Toggle(title, isOn: enabled)
                 .onChange(of: enabled.wrappedValue) { _, _ in viewModel.regenerate() }
             Spacer()
             if enabled.wrappedValue {
-                Stepper("Min \(minCount.wrappedValue)", value: minCount, in: 0...8)
+                Stepper("Min \(minCount.wrappedValue)", value: minCount, in: range)
                     .monospacedDigit()
                     .onChange(of: minCount.wrappedValue) { _, _ in viewModel.regenerate() }
             }
@@ -165,10 +170,10 @@ struct GeneratorView: View {
                         get: { Double(viewModel.wordCount) },
                         set: { viewModel.wordCount = Int($0.rounded()) }
                     ),
-                    in: 3...16,
+                    in: Double(GeneratorViewModel.wordCountRange.lowerBound)...Double(GeneratorViewModel.wordCountRange.upperBound),
                     step: 1
                 )
-                Stepper("", value: $viewModel.wordCount, in: 3...20)
+                Stepper("", value: $viewModel.wordCount, in: GeneratorViewModel.wordCountRange)
                     .labelsHidden()
             }
             .onChange(of: viewModel.wordCount) { _, _ in viewModel.regenerate() }
