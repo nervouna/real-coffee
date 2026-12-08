@@ -24,6 +24,11 @@ private final class LiveExtensionResponder: CredentialProviderExtensionRespondin
         controller?.extensionContext.completeRegistrationRequest(using: credential, completionHandler: nil)
     }
 
+    @available(iOS 18.0, *)
+    func completeOneTimeCodeRequest(using credential: ASOneTimeCodeCredential) {
+        controller?.extensionContext.completeOneTimeCodeRequest(using: credential, completionHandler: nil)
+    }
+
     func cancelRequest(withError error: Error) {
         controller?.extensionContext.cancelRequest(withError: error)
     }

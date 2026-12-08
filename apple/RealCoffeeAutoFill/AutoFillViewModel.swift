@@ -8,6 +8,8 @@ protocol CredentialProviderExtensionResponding: AnyObject {
     func completeRequest(withSelectedCredential credential: ASPasswordCredential)
     func completeAssertionRequest(using credential: ASPasskeyAssertionCredential)
     func completeRegistrationRequest(using credential: ASPasskeyRegistrationCredential)
+    @available(macOS 15.0, iOS 18.0, *)
+    func completeOneTimeCodeRequest(using credential: ASOneTimeCodeCredential)
     func cancelRequest(withError error: Error)
     func completeExtensionConfigurationRequest()
 }
@@ -50,8 +52,14 @@ private struct AutoFillPasskeyAssertionTarget {
     let preference: ASAuthorizationPublicKeyCredentialUserVerificationPreference
 }
 
+enum AutoFillOneTimeCodeTarget: Equatable {
+    case list
+    case record(String?)
+}
+
 private enum AutoFillSecretAction {
     case password(itemId: String)
+    case oneTimeCode(itemId: String)
     case passkeyAssertion(AutoFillPasskeyAssertionTarget)
     case passkeyRegistration(targetItemId: String?)
 }
@@ -75,6 +83,8 @@ final class AutoFillViewModel {
     private(set) var excludedCredentialIds: [Data] = []
     private(set) var hasAttemptedAutoBiometrics: Bool = false
     private(set) var masterPasswordPrompt: AutoFillMasterPasswordPrompt?
+    private(set) var oneTimeCodeTarget: AutoFillOneTimeCodeTarget?
+    private let now: @MainActor () -> Date
     private var pendingSecretAction: AutoFillSecretAction?
     private var requestGeneration: UInt64 = 0
     private var promptGeneration: UInt64 = 0
@@ -85,10 +95,15 @@ final class AutoFillViewModel {
         verifiedWithMasterPassword || verifiedWithBiometrics
     }
 
-    init(store: VaultStore, configurationFailure: String? = nil) {
+    init(
+        store: VaultStore,
+        configurationFailure: String? = nil,
+        now: @escaping @MainActor () -> Date = { Date.now }
+    ) {
         self.store = store
         self.configurationFailure = configurationFailure
         self.errorMessage = configurationFailure
+        self.now = now
     }
 
     private func failForConfiguration(
@@ -154,11 +169,25 @@ final class AutoFillViewModel {
         return nil
     }
 
+    var isOneTimeCodeMode: Bool {
+        oneTimeCodeTarget != nil
+    }
+
     var activeLoginItems: [FfiVaultItem] {
+        isOneTimeCodeMode ? oneTimeCodeItems : unlockedLoginItems
+    }
+
+    private var unlockedLoginItems: [FfiVaultItem] {
         guard store.status == .unlocked else {
             return []
         }
         return store.items.filter { $0.deletedDate == nil && $0.cipherType == .login }
+    }
+
+    private var oneTimeCodeItems: [FfiVaultItem] {
+        unlockedLoginItems.filter { item in
+            !(item.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
     }
 
     var matchingPasskeys: [FfiVaultPasskeyEntry] {
@@ -252,12 +281,14 @@ final class AutoFillViewModel {
         passkeyAssertionRequest: ASPasskeyCredentialRequest? = nil,
         passkeyRegistrationRequest: ASPasskeyCredentialRequest? = nil,
         excludedCredentialIds: [Data]? = nil,
+        oneTimeCodeTarget: AutoFillOneTimeCodeTarget? = nil,
         responder: any CredentialProviderExtensionResponding
     ) async {
         guard !Task.isCancelled else {
             return
         }
         invalidatePendingAuthorizations()
+        self.oneTimeCodeTarget = oneTimeCodeTarget
         self.serviceIdentifiers = serviceIdentifiers
         if let configurationFailure {
             failForConfiguration(configurationFailure, responder: responder)
@@ -332,6 +363,7 @@ final class AutoFillViewModel {
         responder: any CredentialProviderExtensionResponding
     ) -> Task<Void, Never>? {
         invalidatePendingAuthorizations()
+        oneTimeCodeTarget = nil
         if let configurationFailure {
             failForConfiguration(configurationFailure, responder: responder)
             return nil
@@ -371,6 +403,35 @@ final class AutoFillViewModel {
             }
 
             select(item, responder: responder)
+            return nil
+        }
+
+        if #available(macOS 15.0, iOS 18.0, *),
+           credentialRequest.type == .oneTimeCode,
+           let oneTimeCodeIdentity = credentialRequest.credentialIdentity as? ASOneTimeCodeCredentialIdentity {
+            guard let recordId = oneTimeCodeIdentity.recordIdentifier,
+                  let item = oneTimeCodeItems.first(where: { $0.id == recordId })
+            else {
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.credentialIdentityNotFound.rawValue
+                    )
+                )
+                return nil
+            }
+
+            if item.reprompt == 1 {
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.userInteractionRequired.rawValue
+                    )
+                )
+                return nil
+            }
+
+            provideOneTimeCode(itemId: item.id, responder: responder)
             return nil
         }
 
@@ -539,6 +600,10 @@ final class AutoFillViewModel {
     }
 
     func select(_ item: FfiVaultItem, responder: any CredentialProviderExtensionResponding) {
+        if isOneTimeCodeMode {
+            provideOneTimeCode(itemId: item.id, responder: responder)
+            return
+        }
         guard store.status == .unlocked, let login = item.login else {
             responder.cancelRequest(
                 withError: NSError(
@@ -564,6 +629,50 @@ final class AutoFillViewModel {
             password: login.password ?? ""
         )
         responder.completeRequest(withSelectedCredential: credential)
+    }
+
+    private func provideOneTimeCode(
+        itemId: String,
+        responder: any CredentialProviderExtensionResponding
+    ) {
+        guard store.status == .unlocked else {
+            responder.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.userInteractionRequired.rawValue
+                )
+            )
+            return
+        }
+        guard #available(macOS 15.0, iOS 18.0, *),
+              let item = oneTimeCodeItems.first(where: { $0.id == itemId })
+        else {
+            responder.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.credentialIdentityNotFound.rawValue
+                )
+            )
+            return
+        }
+
+        if item.reprompt == 1 && !verifiedWithMasterPassword {
+            requestMasterPassword(for: .oneTimeCode(itemId: item.id), itemName: item.name)
+            return
+        }
+
+        let timestamp = UInt64(max(0, now().timeIntervalSince1970))
+        guard let code = (try? store.totpCode(for: item, timestampSecs: timestamp)) ?? nil else {
+            responder.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.failed.rawValue
+                )
+            )
+            return
+        }
+        store.recordUsage(for: item.id)
+        responder.completeOneTimeCodeRequest(using: ASOneTimeCodeCredential(code: code.code))
     }
 
     func selectPasskey(
@@ -678,6 +787,8 @@ final class AutoFillViewModel {
                 return
             }
             select(item, responder: responder)
+        case .oneTimeCode(let itemId):
+            provideOneTimeCode(itemId: itemId, responder: responder)
         case .passkeyAssertion(let target):
             await performPasskeyAssertion(target, responder: responder)
         case .passkeyRegistration(let targetItemId):
@@ -749,6 +860,21 @@ final class AutoFillViewModel {
             masterPassword = ""
             clearMasterPasswordPrompt()
             await resume(action, responder: responder)
+            return
+        }
+
+        if case .record(let recordId) = oneTimeCodeTarget {
+            oneTimeCodeTarget = .list
+            guard let recordId else {
+                responder.cancelRequest(
+                    withError: NSError(
+                        domain: ASExtensionErrorDomain,
+                        code: ASExtensionError.credentialIdentityNotFound.rawValue
+                    )
+                )
+                return
+            }
+            provideOneTimeCode(itemId: recordId, responder: responder)
             return
         }
 
