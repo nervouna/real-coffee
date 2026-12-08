@@ -1754,8 +1754,11 @@ fn subtree_key_path_diff(
             }
         }
     }
-    for path in after_paths.keys() {
-        if !before_paths.contains_key(path) && !allowed_additions.contains(&path.as_str()) {
+    for (path, is_null) in &after_paths {
+        if before_paths.contains_key(path) || *is_null {
+            continue;
+        }
+        if !allowed_additions.contains(&path.as_str()) {
             out.push(format!("{path} (appeared only after the edit)"));
         }
     }
