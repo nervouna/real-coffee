@@ -301,22 +301,25 @@ struct CrossProcessSignalTests {
         #expect(userKeyWrites(fixture).last?.accessControl == .biometryCurrentSet)
     }
 
-    @Test
+    @Test(.timeLimit(.minutes(1)))
     func darwinNotifierDeliversPostedSignalsToObserversOfTheSameName() async throws {
         let namespace = "io.damao.realcoffee.test.\(UUID().uuidString)"
         let notifier = DarwinCrossProcessNotifier(namespace: namespace)
         let received = ReceivedCounter()
+        let delivery = AsyncStream.makeStream(of: UInt64?.self)
         let observation = await MainActor.run {
-            notifier.observe(.lock) { received.increment(origin: $0) }
+            notifier.observe(.lock) { origin in
+                received.increment(origin: origin)
+                delivery.continuation.yield(origin)
+            }
         }
         let unrelated = await MainActor.run {
             notifier.observe(.policyChanged) { _ in received.incrementUnrelated() }
         }
 
         notifier.post(.lock, origin: 0xABCDEF)
-        for _ in 0..<400 where received.count == 0 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        var deliveryIterator = delivery.stream.makeAsyncIterator()
+        _ = await deliveryIterator.next()
         #expect(received.count == 1)
         #expect(received.lastOrigin == 0xABCDEF)
         #expect(received.unrelatedCount == 0)
