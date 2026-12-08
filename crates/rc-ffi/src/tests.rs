@@ -169,6 +169,7 @@ fn sample_full_core_item() -> VaultItem {
             passport_number: Some(SecretString::new("P-987654")),
             license_number: Some(SecretString::new("L-555444")),
         }),
+        ssh_key: None,
         password_history: vec![VaultPasswordHistory {
             password: Some(SecretString::new("SUPER_SECRET_OLD_PW")),
             last_used_date: Some("2025-12-01T00:00:00Z".to_owned()),

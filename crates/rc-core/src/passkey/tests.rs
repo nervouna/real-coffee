@@ -66,6 +66,7 @@ fn login_item_with_passkeys(
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         password_history: Vec::new(),
         collection_ids: Vec::new(),
         revision_date: Some("2026-05-01T00:00:00Z".to_owned()),

@@ -53,11 +53,6 @@ impl VaultwardenClient {
     }
 
     #[must_use]
-    pub fn with_http_client(base_url: ServerUrl, http: reqwest::Client) -> Self {
-        Self { base_url, http }
-    }
-
-    #[must_use]
     pub fn base_url(&self) -> &ServerUrl {
         &self.base_url
     }

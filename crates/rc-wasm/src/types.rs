@@ -730,6 +730,7 @@ impl From<WasmVaultItem> for VaultItem {
             secure_note: value.secure_note.map(VaultSecureNote::from),
             card: value.card.map(VaultCard::from),
             identity: value.identity.map(VaultIdentity::from),
+            ssh_key: None,
             password_history: value
                 .password_history
                 .into_iter()

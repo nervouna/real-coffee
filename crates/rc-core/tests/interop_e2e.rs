@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use rc_core::api::{DeviceType, ServerUrl, VaultwardenClient};
 use rc_core::crypto::KdfConfig;
 use rc_core::model::{
-    VaultCard, VaultField, VaultFieldValue, VaultIdentity, VaultItem, VaultLogin,
+    VaultCard, VaultField, VaultFieldValue, VaultIdentity, VaultItem, VaultLogin, VaultSshKey,
 };
 use rc_core::secret::SecretString;
 use rc_core::storage::VaultStorage;
@@ -56,6 +56,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "secureNote",
     "card",
     "identity",
+    "sshKey",
     "collectionIds",
     "revisionDate",
     "creationDate",
@@ -103,6 +104,7 @@ const IDENTITY_KEYS: &[&str] = &[
     "passportNumber",
     "licenseNumber",
 ];
+const SSH_KEY_KEYS: &[&str] = &["privateKey", "publicKey", "keyFingerprint"];
 
 struct Report {
     label: &'static str,
@@ -685,6 +687,7 @@ fn cli_canonical(view: &Value) -> Value {
         "secureNote": pick(&view["secureNote"], SECURE_NOTE_KEYS),
         "card": pick(&view["card"], CARD_KEYS),
         "identity": pick(&view["identity"], IDENTITY_KEYS),
+        "sshKey": pick(&view["sshKey"], SSH_KEY_KEYS),
         "passwordHistory": array_of(&view["passwordHistory"]).iter().map(|entry| json!({
             "password": entry["password"],
             "lastUsedDate": iso_ms(entry["lastUsedDate"].as_str()),
@@ -756,6 +759,14 @@ fn rc_identity(identity: &VaultIdentity) -> Value {
     })
 }
 
+fn rc_ssh_key(ssh_key: &VaultSshKey) -> Value {
+    json!({
+        "privateKey": exposed(ssh_key.private_key.as_ref()),
+        "publicKey": ssh_key.public_key,
+        "keyFingerprint": ssh_key.key_fingerprint,
+    })
+}
+
 fn rc_canonical(item: &VaultItem) -> Value {
     json!({
         "type": item.cipher_type.0,
@@ -771,6 +782,7 @@ fn rc_canonical(item: &VaultItem) -> Value {
         "secureNote": item.secure_note.as_ref().map(|note| json!({ "type": note.note_type })),
         "card": item.card.as_ref().map(rc_card),
         "identity": item.identity.as_ref().map(rc_identity),
+        "sshKey": item.ssh_key.as_ref().map(rc_ssh_key),
         "passwordHistory": item.password_history.iter().map(|entry| json!({
             "password": exposed(entry.password.as_ref()),
             "lastUsedDate": iso_ms(entry.last_used_date.as_deref()),
@@ -884,6 +896,7 @@ fn unmodeled_paths(view: &Value) -> Vec<String> {
     );
     unknown_keys(&view["card"], CARD_KEYS, "card", &mut out);
     unknown_keys(&view["identity"], IDENTITY_KEYS, "identity", &mut out);
+    unknown_keys(&view["sshKey"], SSH_KEY_KEYS, "sshKey", &mut out);
     out
 }
 
@@ -1006,11 +1019,11 @@ fn pinned_cli_version() -> TestResult<String> {
         .to_owned())
 }
 
-async fn cipher_keys_in_sync(
+async fn sync_json(
     base_url: &ServerUrl,
     engine: &VaultEngine,
     client_version: Option<&str>,
-) -> TestResult<BTreeMap<String, bool>> {
+) -> TestResult<Value> {
     let tokens = engine
         .export_session_for_keystore()?
         .ok_or("rc-core holds no session tokens")?;
@@ -1020,7 +1033,10 @@ async fn cipher_keys_in_sync(
     if let Some(version) = client_version {
         request = request.header("Bitwarden-Client-Version", version);
     }
-    let body: Value = request.send().await?.error_for_status()?.json().await?;
+    Ok(request.send().await?.error_for_status()?.json().await?)
+}
+
+fn cipher_keys_from_sync(body: &Value) -> BTreeMap<String, bool> {
     let mut keys = BTreeMap::new();
     for cipher in array_of(&body["ciphers"]) {
         if let Some(id) = cipher["id"].as_str() {
@@ -1028,20 +1044,50 @@ async fn cipher_keys_in_sync(
             keys.insert(id.to_owned(), keyed);
         }
     }
-    Ok(keys)
+    keys
+}
+
+fn top_level_sync_diff_excluding_ciphers(
+    without_header: &Value,
+    with_header: &Value,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let (Some(without_map), Some(with_map)) =
+        (without_header.as_object(), with_header.as_object())
+    {
+        let mut keys: Vec<&String> = without_map.keys().chain(with_map.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            if key == "ciphers" {
+                continue;
+            }
+            let left = without_map.get(key).unwrap_or(&Value::Null);
+            let right = with_map.get(key).unwrap_or(&Value::Null);
+            if left != right {
+                out.push(key.clone());
+            }
+        }
+    }
+    out
 }
 
 struct ServerCiphers {
     versioned: BTreeMap<String, bool>,
     version: String,
+    header_effect: Vec<String>,
 }
 
 impl ServerCiphers {
     async fn fetch(base_url: &ServerUrl, engine: &VaultEngine) -> TestResult<Self> {
         let version = pinned_cli_version()?;
+        let with_header = sync_json(base_url, engine, Some(&version)).await?;
+        let without_header = sync_json(base_url, engine, None).await?;
+        let header_effect = top_level_sync_diff_excluding_ciphers(&without_header, &with_header);
         Ok(Self {
-            versioned: cipher_keys_in_sync(base_url, engine, Some(&version)).await?,
+            versioned: cipher_keys_from_sync(&with_header),
             version,
+            header_effect,
         })
     }
 
@@ -1052,6 +1098,19 @@ impl ServerCiphers {
             .map(|item| item.case)
             .collect()
     }
+}
+
+fn report_sync_header_effect(report: &mut Report, ciphers: &ServerCiphers) {
+    let keys: Vec<&str> = ciphers.header_effect.iter().map(String::as_str).collect();
+    report.emit(
+        "INFO",
+        "client-version header effect",
+        &format!(
+            "top-level /api/sync keys differing between the request without Bitwarden-Client-Version and the one with {}, other than ciphers: {}",
+            ciphers.version,
+            none_or_joined(&keys),
+        ),
+    );
 }
 
 fn report_cipher_keys(
@@ -1194,6 +1253,7 @@ async fn official_items_read_by_rc_core(label: &'static str, kdf: KdfConfig) -> 
     report.record("list_items", check_list_items(&engine, &items));
     report.record("folder name", check_folder_name(&engine, &items));
     report_cipher_keys(&mut report, &items, &ciphers, &failed);
+    report_sync_header_effect(&mut report, &ciphers);
     report.finish()
 }
 
