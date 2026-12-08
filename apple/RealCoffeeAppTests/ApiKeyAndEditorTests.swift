@@ -231,4 +231,91 @@ struct ApiKeyAndEditorTests {
         #expect(updated.login?.totp == "GEZDGNBVGY3TQOJQ")
         #expect(updated.login?.fido2Credentials == [passkeyTwo])
     }
+
+    @Test
+    @MainActor
+    func newItemRepromptToggleBuildsOneWhenOnAndNilWhenOff() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let on = ItemEditorViewModel(creating: .login)
+        #expect(!on.reprompt)
+        on.name = "Guarded"
+        on.reprompt = true
+        let createdOn = try #require(await on.save(store: harness.store))
+        #expect(createdOn.reprompt == 1)
+
+        let off = ItemEditorViewModel(creating: .login)
+        off.name = "Open"
+        let createdOff = try #require(await off.save(store: harness.store))
+        #expect(createdOff.reprompt == nil)
+    }
+
+    @Test
+    @MainActor
+    func editedItemRepromptToggleWritesZeroWhenTurnedOff() async throws {
+        let updated = try await saveEdited(reprompt: 1) { editor in
+            #expect(editor.reprompt)
+            editor.reprompt = false
+        }
+        #expect(updated.reprompt == 0)
+    }
+
+    @Test
+    @MainActor
+    func editedItemRepromptToggleWritesOneWhenTurnedOn() async throws {
+        let updated = try await saveEdited(reprompt: 0) { editor in
+            #expect(!editor.reprompt)
+            editor.reprompt = true
+        }
+        #expect(updated.reprompt == 1)
+    }
+
+    @Test(arguments: [UInt8?.none, UInt8?.some(2)])
+    @MainActor
+    func editedItemWithUntouchedRepromptToggleKeepsStoredValue(stored: UInt8?) async throws {
+        let updated = try await saveEdited(reprompt: stored) { editor in
+            editor.name = "Renamed"
+        }
+        #expect(updated.name == "Renamed")
+        #expect(updated.reprompt == stored)
+    }
+
+    @Test
+    @MainActor
+    func repromptToggleChangesEditFingerprint() {
+        var item = TestFixtures.login(id: "fp-1", name: "Fingerprint")
+        item.reprompt = 1
+        let editor = ItemEditorViewModel(editing: item)
+        let initial = editor.editFingerprint
+        editor.reprompt = false
+        #expect(editor.editFingerprint != initial)
+        editor.reprompt = true
+        #expect(editor.editFingerprint == initial)
+    }
+
+    @MainActor
+    private func saveEdited(
+        reprompt: UInt8?,
+        change: (ItemEditorViewModel) -> Void
+    ) async throws -> FfiVaultItem {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        var existing = TestFixtures.login(id: "reprompt-1", name: "Guarded")
+        existing.reprompt = reprompt
+        harness.engine.storedItems = [existing]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let editor = ItemEditorViewModel(editing: existing)
+        change(editor)
+        return try #require(await editor.save(store: harness.store))
+    }
 }

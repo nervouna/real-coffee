@@ -122,6 +122,7 @@ final class ItemEditorViewModel {
     var name: String = ""
     var folderId: String?
     var favorite: Bool = false
+    var reprompt: Bool = false
     var notes: String = ""
     var customFields: [EditableCustomField] = []
 
@@ -174,6 +175,7 @@ final class ItemEditorViewModel {
         self.name = item.name
         self.folderId = item.folderId
         self.favorite = item.favorite
+        self.reprompt = (item.reprompt ?? 0) != 0
         self.notes = item.notes ?? ""
         self.customFields = item.fields.map {
             EditableCustomField(
@@ -234,6 +236,7 @@ final class ItemEditorViewModel {
         hasher.combine(name)
         hasher.combine(folderId)
         hasher.combine(favorite)
+        hasher.combine(reprompt)
         hasher.combine(notes)
         for field in customFields {
             hasher.combine(field.id)
@@ -397,7 +400,7 @@ final class ItemEditorViewModel {
             name: trimmedName,
             notes: normalizedOptional(notes),
             favorite: favorite,
-            reprompt: nil,
+            reprompt: reprompt ? 1 : nil,
             fields: buildCustomFields(),
             login: cipherType == .login ? buildLoginPayload(existing: nil) : nil,
             secureNote: cipherType == .secureNote ? FfiVaultSecureNote(noteType: 0) : nil,
@@ -415,7 +418,7 @@ final class ItemEditorViewModel {
             name: trimmedName,
             notes: normalizedOptional(notes),
             favorite: favorite,
-            reprompt: existing.reprompt,
+            reprompt: reprompt == ((existing.reprompt ?? 0) != 0) ? existing.reprompt : (reprompt ? 1 : 0),
             fields: buildCustomFields(),
             login: existing.cipherType == .login ? buildLoginPayload(existing: existing.login) : existing.login,
             secureNote: existing.cipherType == .secureNote ? (existing.secureNote ?? FfiVaultSecureNote(noteType: 0)) : existing.secureNote,
