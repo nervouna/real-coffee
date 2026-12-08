@@ -379,6 +379,7 @@ public enum AutoFillCredentialMapper {
 
 public actor CredentialIdentitySyncService {
     private let store: any CredentialIdentityStoreClient
+    private var lastRequest: Task<Void, Never>?
 
     public init(store: any CredentialIdentityStoreClient = SystemCredentialIdentityStore()) {
         self.store = store
@@ -392,19 +393,36 @@ public actor CredentialIdentitySyncService {
         items: [FfiVaultItem],
         frecency: [String: FfiFrecencyEntry] = [:]
     ) async throws {
-        let currentState = await store.state()
-        guard currentState.isEnabled else {
-            return
+        try await inRequestOrder { store in
+            guard await store.state().isEnabled else {
+                return
+            }
+            let identities = AutoFillCredentialMapper.allCredentialIdentities(from: items, frecency: frecency)
+            try await store.replaceCredentialIdentities(identities)
         }
-        let identities = AutoFillCredentialMapper.allCredentialIdentities(from: items, frecency: frecency)
-        try await store.replaceCredentialIdentities(identities)
     }
 
     public func clearAll() async throws {
-        let currentState = await store.state()
-        guard currentState.isEnabled else {
-            return
+        try await inRequestOrder { store in
+            guard await store.state().isEnabled else {
+                return
+            }
+            try await store.removeAllCredentialIdentities()
         }
-        try await store.removeAllCredentialIdentities()
+    }
+
+    private func inRequestOrder(
+        _ operation: @escaping @Sendable (any CredentialIdentityStoreClient) async throws -> Void
+    ) async throws {
+        let previous = lastRequest
+        let store = store
+        let request = Task {
+            await previous?.value
+            try await operation(store)
+        }
+        lastRequest = Task {
+            _ = await request.result
+        }
+        try await request.value
     }
 }

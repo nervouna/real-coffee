@@ -46,6 +46,73 @@ final class MockCredentialIdentityStore: CredentialIdentityStoreClient, @uncheck
     }
 }
 
+actor HeldStateCredentialIdentityStore: CredentialIdentityStoreClient {
+    enum Write: Equatable {
+        case replace([String])
+        case removeAll
+    }
+
+    private(set) var writes: [Write] = []
+    private var holdsNextState = false
+    private var heldState: CheckedContinuation<Void, Never>?
+
+    var isHoldingState: Bool {
+        heldState != nil
+    }
+
+    var storedRecordIdentifiers: [String] {
+        var stored: [String] = []
+        for write in writes {
+            switch write {
+            case let .replace(identifiers):
+                stored = identifiers
+            case .removeAll:
+                stored = []
+            }
+        }
+        return stored
+    }
+
+    func holdNextState() {
+        holdsNextState = true
+    }
+
+    func releaseState() {
+        heldState?.resume()
+        heldState = nil
+    }
+
+    func state() async -> CredentialIdentityStoreState {
+        if holdsNextState {
+            holdsNextState = false
+            await withCheckedContinuation { heldState = $0 }
+        }
+        return CredentialIdentityStoreState(isEnabled: true, supportsIncrementalUpdates: false)
+    }
+
+    func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {
+        writes.append(.replace(identities.compactMap(\.recordIdentifier)))
+    }
+
+    func removeAllCredentialIdentities() async throws {
+        writes.append(.removeAll)
+    }
+}
+
+private func waitUntil(
+    within limit: Duration = .seconds(10),
+    _ condition: () async -> Bool
+) async throws -> Bool {
+    let deadline = ContinuousClock.now + limit
+    while !(await condition()) {
+        guard ContinuousClock.now < deadline else {
+            return false
+        }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    return true
+}
+
 private func makeTestLogin(
     id: String,
     name: String,
@@ -261,6 +328,45 @@ struct CredentialIdentitySyncTests {
         try await service.clearAll()
         #expect(mockStore.removeAllCallCount == 1)
         #expect(mockStore.storedIdentities.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func clearAllLeavesNoIdentitiesFromASyncRequestedBeforeIt() async throws {
+        let identityStore = HeldStateCredentialIdentityStore()
+        let service = CredentialIdentitySyncService(store: identityStore)
+        let items = [makeTestLogin(id: "before-sign-out", name: "GitHub", uris: [("https://github.com", nil)])]
+        await identityStore.holdNextState()
+
+        let olderSync = Task { try await service.sync(items: items) }
+        #expect(try await waitUntil { await identityStore.isHoldingState })
+        let signOut = Task { try await service.clearAll() }
+        _ = try await waitUntil(within: .milliseconds(500)) { await !identityStore.writes.isEmpty }
+        await identityStore.releaseState()
+        try await olderSync.value
+        try await signOut.value
+
+        #expect(await identityStore.writes == [.replace(["before-sign-out"]), .removeAll])
+        #expect(await identityStore.storedRecordIdentifiers.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func laterSyncIdentitiesWinOverAnEarlierSync() async throws {
+        let identityStore = HeldStateCredentialIdentityStore()
+        let service = CredentialIdentitySyncService(store: identityStore)
+        let olderItems = [makeTestLogin(id: "older", name: "GitHub", uris: [("https://github.com", nil)])]
+        let newerItems = [makeTestLogin(id: "newer", name: "GitLab", uris: [("https://gitlab.com", nil)])]
+        await identityStore.holdNextState()
+
+        let activationRefresh = Task { try await service.sync(items: olderItems) }
+        #expect(try await waitUntil { await identityStore.isHoldingState })
+        let syncAfterEdit = Task { try await service.sync(items: newerItems) }
+        _ = try await waitUntil(within: .milliseconds(500)) { await !identityStore.writes.isEmpty }
+        await identityStore.releaseState()
+        try await activationRefresh.value
+        try await syncAfterEdit.value
+
+        #expect(await identityStore.writes == [.replace(["older"]), .replace(["newer"])])
+        #expect(await identityStore.storedRecordIdentifiers == ["newer"])
     }
 
     @Test
