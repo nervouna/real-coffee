@@ -963,10 +963,15 @@ fn verify_reopen_and_unlock_flows(
 
 #[test]
 fn ffi_passkey_standalone_roundtrip_and_redaction() {
+    let user_handle = b"FFI_SECRET_USER_HANDLE".to_vec();
+    let user_handle_debug = format!("{user_handle:?}");
+    let user_handle_needle = user_handle_debug
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let req = FfiCreatePasskeyRequest {
         rp_id: "example.com".to_owned(),
         rp_name: Some("Example".to_owned()),
-        user_handle: b"FFI_SECRET_USER_HANDLE".to_vec(),
+        user_handle,
         user_name: "alice@example.com".to_owned(),
         user_display_name: Some("Alice".to_owned()),
         client_data: FfiPasskeyClientDataInput::Challenge {
@@ -982,7 +987,7 @@ fn ffi_passkey_standalone_roundtrip_and_redaction() {
         item_name: Some("Example FFI Passkey".to_owned()),
         exclude_credential_ids: Vec::new(),
     };
-    assert!(!format!("{req:?}").contains("20, 70"));
+    assert!(!format!("{req:?}").contains(user_handle_needle));
 
     let standalone = create_passkey_credential(req).unwrap();
     assert_eq!(standalone.algorithm, FfiPasskeyAlgorithm::Es256);
@@ -1005,7 +1010,7 @@ fn ffi_passkey_standalone_roundtrip_and_redaction() {
         },
     )
     .unwrap();
-    assert!(!format!("{asserted_standalone:?}").contains("70, 70"));
+    assert!(!format!("{asserted_standalone:?}").contains(user_handle_needle));
     verify_passkey_signature(
         standalone.public_key_cose.clone(),
         asserted_standalone.authenticator_data.clone(),
