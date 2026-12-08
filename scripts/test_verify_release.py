@@ -80,6 +80,7 @@ if [[ "$1" == attach ]]; then
   exit 0
 fi
 if [[ "$1" == detach ]]; then
+  [[ -z "${FAKE_DETACH_FAIL:-}" ]] || exit 1
   grep -qxF "$2" "$FAKE_MOUNTS" || exit 1
   grep -vxF "$2" "$FAKE_MOUNTS" > "$FAKE_MOUNTS.new" || true
   mv "$FAKE_MOUNTS.new" "$FAKE_MOUNTS"
@@ -250,6 +251,17 @@ class VerifyReleaseTest(unittest.TestCase):
         self.assertIn(f"FAIL mount {DMG}", res.stderr)
         self.assertEqual(len(self.calls("codesign")), 1)
         self.assertEqual(list(self.tmp.glob("verify-release.*")), [])
+
+    def test_failed_detach_keeps_the_work_directory(self) -> None:
+        res = self.run_script("v0.1.0", "--deliver", "other-mac", FAKE_DETACH_FAIL="1")
+        self.assert_nothing_delivered(res)
+        self.assertIn("FAIL detach", res.stderr)
+        attaches = [call for call in self.calls("hdiutil") if call[0] == "attach"]
+        self.assertEqual(len(attaches), 1)
+        mountpoint = pathlib.Path(attaches[0][attaches[0].index("-mountpoint") + 1])
+        self.assertEqual(self.mounts.read_text(), f"{mountpoint}\n")
+        self.assertTrue((mountpoint / "RealCoffee.app").is_dir())
+        self.assertEqual(list(self.tmp.glob("verify-release.*")), [mountpoint.parent])
 
     def test_image_without_the_app_is_refused_and_detached(self) -> None:
         res = self.run_script("v0.1.0", "--deliver", "other-mac", FAKE_NO_APP="1")

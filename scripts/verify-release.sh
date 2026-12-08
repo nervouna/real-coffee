@@ -116,7 +116,11 @@ printf 'ok   codesign team %s %s\n' "${team_id}" "${dmg_name}"
 mkdir "${mount_dir}"
 attached=1
 hdiutil attach -nobrowse -readonly -mountpoint "${mount_dir}" "${dmg}" >/dev/null 2>&1 || {
-  attached=""
+  mount_dev="$(stat -f %d "${mount_dir}" 2>/dev/null)" || mount_dev=""
+  work_dev="$(stat -f %d "${work_dir}" 2>/dev/null)" || work_dev=""
+  if [[ -n "${mount_dev}" && "${mount_dev}" == "${work_dev}" ]]; then
+    attached=""
+  fi
   fail "mount ${dmg_name}"
 }
 app="${mount_dir}/RealCoffee.app"
@@ -124,10 +128,10 @@ app="${mount_dir}/RealCoffee.app"
 codesign --verify --deep --strict -R="${app_requirement}" "${app}" >/dev/null 2>&1 \
   || fail "codesign team ${team_id} RealCoffee.app"
 printf 'ok   codesign team %s RealCoffee.app\n' "${team_id}"
-attached=""
 hdiutil detach "${mount_dir}" -quiet >/dev/null 2>&1 \
   || hdiutil detach "${mount_dir}" -force -quiet >/dev/null 2>&1 \
   || fail "detach ${dmg_name}"
+attached=""
 
 [[ -n "${host}" ]] || exit 0
 
