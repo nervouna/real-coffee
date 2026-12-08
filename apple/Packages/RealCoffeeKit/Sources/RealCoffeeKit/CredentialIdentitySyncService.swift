@@ -462,6 +462,20 @@ public actor CredentialIdentitySyncService {
         }
     }
 
+    public func sync(
+        frecency: [String: FfiFrecencyEntry] = [:],
+        loadingItems loadItems: @escaping @Sendable () async throws -> [FfiVaultItem]
+    ) async throws {
+        try await inRequestOrder { store in
+            guard await store.state().isEnabled else {
+                return
+            }
+            let items = try await loadItems()
+            let identities = AutoFillCredentialMapper.allCredentialIdentities(from: items, frecency: frecency)
+            try await store.replaceCredentialIdentities(identities)
+        }
+    }
+
     public func clearAll() async throws {
         try await inRequestOrder { store in
             guard await store.state().isEnabled else {

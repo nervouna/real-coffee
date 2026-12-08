@@ -185,9 +185,20 @@ final class AutoFillViewModel {
     }
 
     private var oneTimeCodeItems: [FfiVaultItem] {
-        unlockedLoginItems.filter { item in
-            !(item.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        unlockedLoginItems.filter(Self.hasOneTimeCode)
+    }
+
+    private static func hasOneTimeCode(_ item: FfiVaultItem) -> Bool {
+        !(item.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private func currentLoginItem(id: String) -> FfiVaultItem? {
+        do {
+            try store.reloadItemsFromSharedStorage()
+        } catch {
+            return nil
         }
+        return unlockedLoginItems.first { $0.id == id }
     }
 
     var matchingPasskeys: [FfiVaultPasskeyEntry] {
@@ -381,7 +392,8 @@ final class AutoFillViewModel {
         if credentialRequest.type == .password,
            let passwordIdentity = credentialRequest.credentialIdentity as? ASPasswordCredentialIdentity {
             guard let recordId = passwordIdentity.recordIdentifier,
-                  let item = activeLoginItems.first(where: { $0.id == recordId }),
+                  let item = currentLoginItem(id: recordId),
+                  let login = item.login,
                   Self.isItem(item, boundTo: [passwordIdentity.serviceIdentifier])
             else {
                 responder.cancelRequest(
@@ -403,7 +415,7 @@ final class AutoFillViewModel {
                 return nil
             }
 
-            select(item, responder: responder)
+            releasePassword(of: item, login: login, responder: responder)
             return nil
         }
 
@@ -411,7 +423,8 @@ final class AutoFillViewModel {
            credentialRequest.type == .oneTimeCode,
            let oneTimeCodeIdentity = credentialRequest.credentialIdentity as? ASOneTimeCodeCredentialIdentity {
             guard let recordId = oneTimeCodeIdentity.recordIdentifier,
-                  let item = oneTimeCodeItems.first(where: { $0.id == recordId }),
+                  let item = currentLoginItem(id: recordId),
+                  Self.hasOneTimeCode(item),
                   Self.isItem(item, boundTo: [oneTimeCodeIdentity.serviceIdentifier])
             else {
                 responder.cancelRequest(
@@ -433,7 +446,7 @@ final class AutoFillViewModel {
                 return nil
             }
 
-            provideOneTimeCode(itemId: item.id, boundTo: nil, responder: responder)
+            releaseOneTimeCode(of: item, responder: responder)
             return nil
         }
 
@@ -606,15 +619,15 @@ final class AutoFillViewModel {
             provideOneTimeCode(itemId: item.id, boundTo: nil, responder: responder)
             return
         }
-        select(item, boundTo: nil, responder: responder)
+        select(itemId: item.id, boundTo: nil, responder: responder)
     }
 
     private func select(
-        _ item: FfiVaultItem,
+        itemId: String,
         boundTo services: [ASCredentialServiceIdentifier]?,
         responder: any CredentialProviderExtensionResponding
     ) {
-        guard store.status == .unlocked, let login = item.login else {
+        guard store.status == .unlocked else {
             responder.cancelRequest(
                 withError: NSError(
                     domain: ASExtensionErrorDomain,
@@ -624,11 +637,21 @@ final class AutoFillViewModel {
             return
         }
 
-        guard Self.isItem(item, boundTo: services) else {
+        guard let item = currentLoginItem(id: itemId), Self.isItem(item, boundTo: services) else {
             responder.cancelRequest(
                 withError: NSError(
                     domain: ASExtensionErrorDomain,
                     code: ASExtensionError.credentialIdentityNotFound.rawValue
+                )
+            )
+            return
+        }
+
+        guard let login = item.login else {
+            responder.cancelRequest(
+                withError: NSError(
+                    domain: ASExtensionErrorDomain,
+                    code: ASExtensionError.userInteractionRequired.rawValue
                 )
             )
             return
@@ -639,6 +662,14 @@ final class AutoFillViewModel {
             return
         }
 
+        releasePassword(of: item, login: login, responder: responder)
+    }
+
+    private func releasePassword(
+        of item: FfiVaultItem,
+        login: FfiVaultLogin,
+        responder: any CredentialProviderExtensionResponding
+    ) {
         let copiedTotp = (try? store.copyTotpIfEnabled(for: item)) ?? nil
         if copiedTotp == nil {
             store.recordUsage(for: item.id)
@@ -666,7 +697,8 @@ final class AutoFillViewModel {
             return
         }
         guard #available(macOS 15.0, iOS 18.0, *),
-              let item = oneTimeCodeItems.first(where: { $0.id == itemId }),
+              let item = currentLoginItem(id: itemId),
+              Self.hasOneTimeCode(item),
               Self.isItem(item, boundTo: services)
         else {
             responder.cancelRequest(
@@ -683,6 +715,14 @@ final class AutoFillViewModel {
             return
         }
 
+        releaseOneTimeCode(of: item, responder: responder)
+    }
+
+    @available(macOS 15.0, iOS 18.0, *)
+    private func releaseOneTimeCode(
+        of item: FfiVaultItem,
+        responder: any CredentialProviderExtensionResponding
+    ) {
         let timestamp = UInt64(max(0, now().timeIntervalSince1970))
         guard let code = (try? store.totpCode(for: item, timestampSecs: timestamp)) ?? nil else {
             responder.cancelRequest(
@@ -799,16 +839,7 @@ final class AutoFillViewModel {
     ) async {
         switch action {
         case .password(let itemId, let services):
-            guard let item = activeLoginItems.first(where: { $0.id == itemId }) else {
-                responder.cancelRequest(
-                    withError: NSError(
-                        domain: ASExtensionErrorDomain,
-                        code: ASExtensionError.credentialIdentityNotFound.rawValue
-                    )
-                )
-                return
-            }
-            select(item, boundTo: services, responder: responder)
+            select(itemId: itemId, boundTo: services, responder: responder)
         case .oneTimeCode(let itemId, let services):
             provideOneTimeCode(itemId: itemId, boundTo: services, responder: responder)
         case .passkeyAssertion(let target):
@@ -913,7 +944,7 @@ final class AutoFillViewModel {
         if let recordId = pendingRecordId,
            let matched = activeLoginItems.first(where: { $0.id == recordId }) {
             pendingRecordId = nil
-            select(matched, boundTo: serviceIdentifiers, responder: responder)
+            select(itemId: matched.id, boundTo: serviceIdentifiers, responder: responder)
             return
         }
 

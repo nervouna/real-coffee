@@ -180,6 +180,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     var publicKeyCoseByCredentialId: [Data: Data] = [:]
     var verifyGate: AutoFillCallGate?
     var profileGate: AutoFillCallGate?
+    var itemReadFailure: FfiError?
     private(set) var verifyMasterPasswordCallCount = 0
     private(set) var lastCreatePasskeyRequest: FfiCreatePasskeyRequest?
     private(set) var lastAssertPasskeyRequest: FfiAssertPasskeyRequest?
@@ -285,7 +286,14 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     }
     func listItems() throws -> [FfiVaultItem] { withLock { storedItems.filter { $0.deletedDate == nil } } }
     func listDeletedItems() throws -> [FfiVaultItem] { withLock { storedItems.filter { $0.deletedDate != nil } } }
-    func listAllItems() throws -> [FfiVaultItem] { withLock { storedItems } }
+    func listAllItems() throws -> [FfiVaultItem] {
+        try withLock {
+            if let itemReadFailure {
+                throw itemReadFailure
+            }
+            return storedItems
+        }
+    }
     func getItem(id: String) throws -> FfiVaultItem {
         try withLock {
             guard let item = storedItems.first(where: { $0.id == id }) else {
@@ -480,6 +488,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
 
 private actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
     private(set) var replacedIdentityCounts: [Int] = []
+    private(set) var replacedServices: [Set<String>] = []
     private(set) var removeAllCount = 0
 
     func state() async -> CredentialIdentityStoreState {
@@ -488,6 +497,7 @@ private actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
 
     func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {
         replacedIdentityCounts.append(identities.count)
+        replacedServices.append(Set(identities.map { "\($0.serviceIdentifier.type.rawValue):\($0.serviceIdentifier.identifier)" }))
     }
 
     func removeAllCredentialIdentities() async throws {
@@ -498,6 +508,9 @@ private actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
 private struct AutoFillTestHarness {
     let store: VaultStore
     let engine: AutoFillMockVaultEngine
+    let environment: AppEnvironment
+    let keychain: KeychainStore
+    let identityStore: RecordingCredentialIdentityStore
     let biometrics: AutoFillMockBiometricAuthenticator
     let pasteboard: NSPasteboard
     let userDefaults: UserDefaults
@@ -542,6 +555,7 @@ private struct AutoFillTestHarness {
             engine.currentStatus = .signedOut
         }
         biometrics.attach(to: keychainBackend)
+        let identityStore = RecordingCredentialIdentityStore()
         let store = VaultStore(
             environment: environment,
             keychainStore: keychain,
@@ -550,17 +564,35 @@ private struct AutoFillTestHarness {
             userDefaults: defaults,
             engine: engine,
             engineFactory: { _, _, _, _ in engine },
-            credentialIdentitySyncService: CredentialIdentitySyncService(store: RecordingCredentialIdentityStore())
+            credentialIdentitySyncService: CredentialIdentitySyncService(store: identityStore)
         )
         return AutoFillTestHarness(
             store: store,
             engine: engine,
+            environment: environment,
+            keychain: keychain,
+            identityStore: identityStore,
             biometrics: biometrics,
             pasteboard: pasteboard,
             userDefaults: defaults,
             defaultsSuiteName: suiteName,
             tempDir: tempDir
         )
+    }
+
+    @MainActor
+    func makeStoreOnSameStorage() async throws -> VaultStore {
+        let other = VaultStore(
+            environment: environment,
+            keychainStore: keychain,
+            biometricAuthenticator: AutoFillMockBiometricAuthenticator(),
+            clipboardService: ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0),
+            engine: engine,
+            engineFactory: { [engine] _, _, _, _ in engine },
+            credentialIdentitySyncService: CredentialIdentitySyncService(store: RecordingCredentialIdentityStore())
+        )
+        try await other.bootstrap()
+        return other
     }
 
     func cleanup() {
@@ -2521,5 +2553,157 @@ struct AutoFillExtensionTests {
             #expect(AutoFillCredentialMapper.serviceIdentifier(identity.service, matches: item))
             #expect(!AutoFillCredentialMapper.serviceIdentifier(identity.service, matches: other))
         }
+    }
+
+    @MainActor
+    private func makeStoreWithTwoGitHubServices(
+        harness: AutoFillTestHarness,
+        reprompt: UInt8? = nil
+    ) async throws -> VaultStore {
+        harness.engine.storedItems = [
+            makeAutoFillLogin(
+                id: "gh-1",
+                name: "GitHub",
+                password: "GitHubPassword",
+                totp: "GEZDGNBVGY3TQOJQ",
+                uris: [("https://old.example", nil), ("https://new.example", nil)],
+                reprompt: reprompt
+            ),
+        ]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+        return try await harness.makeStoreOnSameStorage()
+    }
+
+    @MainActor
+    private func removeOldService(in app: VaultStore) async throws {
+        var edited = try #require(app.items.first { $0.id == "gh-1" })
+        edited.login?.uris = [FfiVaultLoginUri(uri: "https://new.example", matchType: nil)]
+        try await app.updateItem(edited)
+    }
+
+    private func passwordRequest(host: String) -> ASPasswordCredentialRequest {
+        ASPasswordCredentialRequest(
+            credentialIdentity: ASPasswordCredentialIdentity(
+                serviceIdentifier: ASCredentialServiceIdentifier(identifier: host, type: .domain),
+                user: "octocat",
+                recordIdentifier: "gh-1"
+            )
+        )
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func aRecordRequestForAServiceAnotherStoreRemovedIsNotFoundWithoutInteraction() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let app = try await makeStoreWithTwoGitHubServices(harness: harness)
+        try await removeOldService(in: app)
+        #expect(harness.store.items.first?.login?.uris.count == 2)
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.provideCredentialWithoutUserInteraction(for: passwordRequest(host: "old.example"))
+        controller.provideCredentialWithoutUserInteraction(
+            for: makeOneTimeCodeRequest(recordIdentifier: "gh-1", host: "old.example")
+        )
+
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == Array(
+            repeating: ASExtensionError.credentialIdentityNotFound.rawValue,
+            count: 2
+        ))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(harness.store.frecency["gh-1"] == nil)
+
+        controller.provideCredentialWithoutUserInteraction(for: passwordRequest(host: "new.example"))
+        #expect(responder.completedCredentials.map(\.password) == ["GitHubPassword"])
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func aRecordRequestForAServiceAnotherStoreRemovedIsNotFoundWhenThePromptOrUnlockedStoreAnswers() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let app = try await makeStoreWithTwoGitHubServices(harness: harness, reprompt: 1)
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.prepareInterfaceToProvideCredential(for: passwordRequest(host: "old.example"))
+        await controller.prepareTask?.value
+        #expect(viewModel.masterPasswordPrompt?.itemName == "GitHub")
+
+        try await removeOldService(in: app)
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.credentialIdentityNotFound.rawValue])
+
+        controller.prepareInterfaceToProvideCredential(for: passwordRequest(host: "old.example"))
+        await controller.prepareTask?.value
+        controller.prepareInterfaceToProvideCredential(
+            for: makeOneTimeCodeRequest(recordIdentifier: "gh-1", host: "old.example")
+        )
+        await controller.prepareTask?.value
+
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == Array(
+            repeating: ASExtensionError.credentialIdentityNotFound.rawValue,
+            count: 3
+        ))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    @MainActor
+    func anIdentitySyncAfterAnotherStoreRemovedAServiceDoesNotRegisterIt() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let app = try await makeStoreWithTwoGitHubServices(harness: harness)
+        try await removeOldService(in: app)
+        let before = await harness.identityStore.replacedServices.count
+
+        await harness.store.refreshCredentialIdentities()
+
+        let replaced = await harness.identityStore.replacedServices
+        #expect(replaced.count == before + 1)
+        let registered = try #require(replaced.last)
+        #expect(registered.contains { $0.contains("new.example") })
+        #expect(!registered.contains { $0.contains("old.example") })
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func aRecordRequestIsNotFoundAndNoIdentitySyncRunsWhenTheItemCannotBeReRead() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        _ = try await makeStoreWithTwoGitHubServices(harness: harness)
+        harness.engine.itemReadFailure = .Storage(message: "disk I/O error")
+        let before = await harness.identityStore.replacedServices.count
+
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.provideCredentialWithoutUserInteraction(for: passwordRequest(host: "new.example"))
+        controller.provideCredentialWithoutUserInteraction(
+            for: makeOneTimeCodeRequest(recordIdentifier: "gh-1", host: "new.example")
+        )
+        await harness.store.refreshCredentialIdentities()
+
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == Array(
+            repeating: ASExtensionError.credentialIdentityNotFound.rawValue,
+            count: 2
+        ))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(await harness.identityStore.replacedServices.count == before)
     }
 }
