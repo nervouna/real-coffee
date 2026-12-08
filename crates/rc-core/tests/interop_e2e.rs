@@ -1686,24 +1686,113 @@ fn find_cipher(sync_body: &Value, id: &str) -> Option<Value> {
         .cloned()
 }
 
-fn raw_cipher_exclude(case: &str) -> Vec<&'static str> {
-    let mut excluded = vec!["revisionDate", "name", "notes"];
+const ALWAYS_SKIPPED_CIPHER_KEYS: &[&str] = &["revisionDate", "name", "notes"];
+const LOGIN_ALLOWED_ADDITIONS: &[&str] = &["login.passwordRevisionDate"];
+
+fn raw_cipher_subtrees(case: &str) -> Vec<&'static str> {
+    let mut subtrees = Vec::new();
     if case.contains("login") {
-        excluded.extend(["login", "passwordHistory"]);
+        subtrees.extend(["login", "passwordHistory"]);
     }
     if case.contains("secure note") {
-        excluded.push("fields");
+        subtrees.push("fields");
     }
     if case.contains("card") {
-        excluded.push("card");
+        subtrees.push("card");
     }
     if case.contains("identity") {
-        excluded.push("identity");
+        subtrees.push("identity");
     }
-    excluded
+    subtrees
 }
 
-fn raw_cipher_diff(before: &Value, after: &Value, excluded: &[&str]) -> Vec<String> {
+fn leaf_paths(value: &Value, prefix: &str, out: &mut BTreeMap<String, bool>) {
+    match value {
+        Value::Null => {
+            out.insert(prefix.to_owned(), true);
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                out.insert(prefix.to_owned(), true);
+            }
+            for (key, val) in map {
+                leaf_paths(val, &format!("{prefix}.{key}"), out);
+            }
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                out.insert(prefix.to_owned(), true);
+            }
+            for (index, val) in items.iter().enumerate() {
+                leaf_paths(val, &format!("{prefix}[{index}]"), out);
+            }
+        }
+        _ => {
+            out.insert(prefix.to_owned(), false);
+        }
+    }
+}
+
+fn subtree_key_path_diff(
+    label: &str,
+    before: &Value,
+    after: &Value,
+    allowed_additions: &[&str],
+) -> Vec<String> {
+    let mut before_paths = BTreeMap::new();
+    let mut after_paths = BTreeMap::new();
+    leaf_paths(before, label, &mut before_paths);
+    leaf_paths(after, label, &mut after_paths);
+    let mut out = Vec::new();
+    for (path, was_null) in &before_paths {
+        match after_paths.get(path) {
+            None => out.push(format!("{path} (present before the edit, missing after)")),
+            Some(is_null) => {
+                if !was_null && *is_null {
+                    out.push(format!("{path} (non-null before the edit, null after)"));
+                }
+            }
+        }
+    }
+    for path in after_paths.keys() {
+        if !before_paths.contains_key(path) && !allowed_additions.contains(&path.as_str()) {
+            out.push(format!("{path} (appeared only after the edit)"));
+        }
+    }
+    out
+}
+
+fn password_history_diff(before: &Value, after: &Value) -> Vec<String> {
+    let empty = Vec::new();
+    let before_arr = before.as_array().unwrap_or(&empty);
+    let after_arr = after.as_array().unwrap_or(&empty);
+    if after_arr.len() < before_arr.len() {
+        return vec![format!(
+            "passwordHistory (length shrank from {} to {})",
+            before_arr.len(),
+            after_arr.len()
+        )];
+    }
+    if after_arr.len() > before_arr.len() + 1 {
+        return vec![format!(
+            "passwordHistory (length grew from {} to {}, more than the one new entry the password edit allows)",
+            before_arr.len(),
+            after_arr.len()
+        )];
+    }
+    let mut out = Vec::new();
+    for index in 0..before_arr.len() {
+        out.extend(subtree_key_path_diff(
+            &format!("passwordHistory[{index}]"),
+            &before_arr[index],
+            &after_arr[index],
+            &[],
+        ));
+    }
+    out
+}
+
+fn raw_cipher_diff(before: &Value, after: &Value, subtrees: &[&str]) -> Vec<String> {
     let (Some(before_map), Some(after_map)) = (before.as_object(), after.as_object()) else {
         return vec!["raw cipher is not a JSON object".to_owned()];
     };
@@ -1712,7 +1801,7 @@ fn raw_cipher_diff(before: &Value, after: &Value, excluded: &[&str]) -> Vec<Stri
     keys.dedup();
     let mut out = Vec::new();
     for key in keys {
-        if excluded.contains(&key.as_str()) {
+        if ALWAYS_SKIPPED_CIPHER_KEYS.contains(&key.as_str()) || subtrees.contains(&key.as_str()) {
             continue;
         }
         let before_value = before_map.get(key).unwrap_or(&Value::Null);
@@ -1720,6 +1809,21 @@ fn raw_cipher_diff(before: &Value, after: &Value, excluded: &[&str]) -> Vec<Stri
         if before_value != after_value {
             out.push(key.clone());
         }
+    }
+    for &subtree in subtrees {
+        let before_value = before_map.get(subtree).cloned().unwrap_or(Value::Null);
+        let after_value = after_map.get(subtree).cloned().unwrap_or(Value::Null);
+        let diff = if subtree == "passwordHistory" {
+            password_history_diff(&before_value, &after_value)
+        } else {
+            let allowed: &[&str] = if subtree == "login" {
+                LOGIN_ALLOWED_ADDITIONS
+            } else {
+                &[]
+            };
+            subtree_key_path_diff(subtree, &before_value, &after_value, allowed)
+        };
+        out.extend(diff);
     }
     out
 }
@@ -1750,8 +1854,8 @@ fn check_scope3(
             report.record(&case, Err("no raw cipher found after the edit".to_owned()));
             continue;
         };
-        let excluded = raw_cipher_exclude(item.case);
-        let diff = raw_cipher_diff(before_cipher, &after_cipher, &excluded);
+        let subtrees = raw_cipher_subtrees(item.case);
+        let diff = raw_cipher_diff(before_cipher, &after_cipher, &subtrees);
         let outcome = if diff.is_empty() {
             Ok(())
         } else {
