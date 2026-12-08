@@ -1415,9 +1415,11 @@ fn rc_identity_new_item() -> (NewVaultItem, Value) {
     (item, requested)
 }
 
+type RcNewItemBuilder = fn() -> (NewVaultItem, Value);
+
 async fn create_core_kinds_via_rc_core(engine: &VaultEngine, report: &mut Report) -> Vec<RcItem> {
     let mut items = Vec::new();
-    let builders: [(&'static str, fn() -> (NewVaultItem, Value)); 4] = [
+    let builders: [(&'static str, RcNewItemBuilder); 4] = [
         ("scope 1 login", rc_login_new_item),
         ("scope 1 secure note", rc_secure_note_new_item),
         ("scope 1 card", rc_card_new_item),
@@ -1524,7 +1526,7 @@ async fn apply_login_edit(engine: &VaultEngine, item: &mut OfficialItem) -> Test
     let mut existing = engine
         .get_item(&item.id)
         .map_err(|err| format!("get_item failed: {err}"))?;
-    existing.name = LOGIN_EDIT_NAME.to_owned();
+    LOGIN_EDIT_NAME.clone_into(&mut existing.name);
     existing.notes = Some(SecretString::new(LOGIN_EDIT_NOTES));
     let login = existing
         .login
@@ -1546,7 +1548,7 @@ async fn apply_secure_note_edit(engine: &VaultEngine, item: &mut OfficialItem) -
     let mut existing = engine
         .get_item(&item.id)
         .map_err(|err| format!("get_item failed: {err}"))?;
-    existing.name = SECURE_NOTE_EDIT_NAME.to_owned();
+    SECURE_NOTE_EDIT_NAME.clone_into(&mut existing.name);
     existing.notes = Some(SecretString::new(SECURE_NOTE_EDIT_NOTES));
     let field = existing
         .fields
@@ -1567,7 +1569,7 @@ async fn apply_card_edit(engine: &VaultEngine, item: &mut OfficialItem) -> TestR
     let mut existing = engine
         .get_item(&item.id)
         .map_err(|err| format!("get_item failed: {err}"))?;
-    existing.name = CARD_EDIT_NAME.to_owned();
+    CARD_EDIT_NAME.clone_into(&mut existing.name);
     existing.notes = Some(SecretString::new(CARD_EDIT_NOTES));
     let card = existing
         .card
@@ -1588,7 +1590,7 @@ async fn apply_identity_edit(engine: &VaultEngine, item: &mut OfficialItem) -> T
     let mut existing = engine
         .get_item(&item.id)
         .map_err(|err| format!("get_item failed: {err}"))?;
-    existing.name = IDENTITY_EDIT_NAME.to_owned();
+    IDENTITY_EDIT_NAME.clone_into(&mut existing.name);
     existing.notes = Some(SecretString::new(IDENTITY_EDIT_NOTES));
     let identity = existing
         .identity
@@ -1609,7 +1611,7 @@ async fn apply_ssh_key_edit(engine: &VaultEngine, item: &mut OfficialItem) -> Te
     let mut existing = engine
         .get_item(&item.id)
         .map_err(|err| format!("get_item failed: {err}"))?;
-    existing.name = SSH_EDIT_NAME.to_owned();
+    SSH_EDIT_NAME.clone_into(&mut existing.name);
     existing.notes = Some(SecretString::new(SSH_EDIT_NOTES));
     engine
         .update_item(&existing)
