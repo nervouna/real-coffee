@@ -685,6 +685,105 @@ struct CredentialIdentitySyncTests {
     }
 
     @Test
+    @available(macOS 15.0, iOS 18.0, *)
+    func loginWithTotpYieldsOneOneTimeCodeIdentityPerDistinctServiceIdentifier() {
+        let totpItem = makeTestLogin(
+            id: "totp-1",
+            name: "GitHub",
+            username: "octocat",
+            totp: "otpauth://totp/GitHub?secret=JBSWY3DPEHPK3PXP",
+            uris: [
+                ("https://github.com", nil),
+                ("https://gist.github.com/login", nil),
+                ("https://github.com/sessions", nil),
+                ("androidapp://com.github", nil),
+            ],
+            favorite: true
+        )
+        let frecency = ["totp-1": FfiFrecencyEntry(useCount: 4, lastUsedUnixSecs: 1_765_000_000)]
+
+        let identities = AutoFillCredentialMapper.oneTimeCodeCredentialIdentities(
+            from: [totpItem],
+            frecency: frecency
+        )
+
+        #expect(identities.map(\.serviceIdentifier.identifier) == ["github.com", "gist.github.com"])
+        #expect(identities.allSatisfy { $0.recordIdentifier == "totp-1" })
+        #expect(identities.allSatisfy { $0.label == "octocat" })
+        #expect(identities.allSatisfy { $0.rank == 10_004 })
+
+        let passwords = AutoFillCredentialMapper.credentialIdentities(from: [totpItem], frecency: frecency)
+        #expect(passwords.map(\.serviceIdentifier.identifier) == identities.map(\.serviceIdentifier.identifier))
+        #expect(passwords.map(\.rank) == identities.map(\.rank))
+    }
+
+    @Test
+    @available(macOS 15.0, iOS 18.0, *)
+    func oneTimeCodeIdentityLabelFallsBackToItemNameAndSkipsItemsWithoutTotp() {
+        let noUsername = makeTestLogin(
+            id: "totp-2",
+            name: "Work VPN",
+            username: nil,
+            totp: "JBSWY3DPEHPK3PXP",
+            uris: [("https://vpn.example.com", nil)]
+        )
+        let emptyUsername = makeTestLogin(
+            id: "totp-3",
+            name: "Bank",
+            username: "",
+            totp: "JBSWY3DPEHPK3PXP",
+            uris: [("https://bank.example", nil)]
+        )
+        let noTotp = makeTestLogin(id: "plain", name: "Plain", uris: [("https://plain.example", nil)])
+        let emptyTotp = makeTestLogin(id: "empty", name: "Empty", totp: "", uris: [("https://empty.example", nil)])
+        let noUris = makeTestLogin(id: "no-uri", name: "No URI", totp: "JBSWY3DPEHPK3PXP", uris: [])
+        let deleted = makeTestLogin(
+            id: "deleted",
+            name: "Deleted",
+            totp: "JBSWY3DPEHPK3PXP",
+            uris: [("https://deleted.example", nil)],
+            deletedDate: "2026-12-01T00:00:00Z"
+        )
+
+        let identities = AutoFillCredentialMapper.oneTimeCodeCredentialIdentities(
+            from: [noUsername, emptyUsername, noTotp, emptyTotp, noUris, deleted]
+        )
+
+        #expect(identities.map(\.recordIdentifier) == ["totp-2", "totp-3"])
+        #expect(identities.map(\.label) == ["Work VPN", "Bank"])
+        #expect(identities.allSatisfy { $0.rank == 0 })
+    }
+
+    @Test
+    @available(macOS 15.0, iOS 18.0, *)
+    func syncStoresOneTimeCodeIdentitiesAlongsidePasswordAndPasskeyIdentitiesAndDropsThemWithTheItem() async throws {
+        let totpItem = makeTestLogin(
+            id: "totp-1",
+            name: "GitHub",
+            username: "octocat",
+            totp: "JBSWY3DPEHPK3PXP",
+            uris: [("https://github.com", nil)],
+            fido2Credentials: [makeTestFido2Credential(credentialId: "b64.AQID", rpId: "github.com")]
+        )
+        let plainItem = makeTestLogin(id: "plain", name: "Plain", uris: [("https://plain.example", nil)])
+        let mockStore = MockCredentialIdentityStore(isEnabled: true)
+        let service = CredentialIdentitySyncService(store: mockStore)
+
+        try await service.sync(items: [totpItem, plainItem])
+
+        let stored = mockStore.storedIdentities
+        #expect(stored.compactMap { $0 as? ASPasswordCredentialIdentity }.map(\.recordIdentifier) == ["totp-1", "plain"])
+        #expect(stored.compactMap { $0 as? ASPasskeyCredentialIdentity }.count == 1)
+        #expect(stored.compactMap { $0 as? ASOneTimeCodeCredentialIdentity }.map(\.recordIdentifier) == ["totp-1"])
+        #expect(mockStore.replaceCalls.count == 1)
+
+        try await service.sync(items: [plainItem])
+
+        #expect(mockStore.storedIdentities.compactMap { $0 as? ASOneTimeCodeCredentialIdentity }.isEmpty)
+        #expect(mockStore.replaceCalls.count == 2)
+    }
+
+    @Test
     @MainActor
     func credentialIdentitySyncServiceRegistersAndUpdatesPasskeysAlongsidePasswords() async throws {
         let tempDir = FileManager.default.temporaryDirectory
