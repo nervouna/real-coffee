@@ -209,6 +209,14 @@ export class VaultRouter {
     }
   }
 
+  private async syncAfterUnlock(): Promise<void> {
+    try {
+      await this.standaloneVault.sync();
+    } catch {
+      return;
+    }
+  }
+
   private async scheduleIdleLockIfEnabled(): Promise<void> {
     if (!this.alarms) {
       return;
@@ -291,6 +299,7 @@ export class VaultRouter {
       twoFactor,
     });
     if (result.status === "unlocked") {
+      await this.syncAfterUnlock();
       await this.scheduleIdleLockIfEnabled();
     }
     return result;
@@ -320,6 +329,7 @@ export class VaultRouter {
       return toVaultStatus(raw, "native", true);
     }
     const status = await this.standaloneVault.unlockWithPassword(masterPassword);
+    await this.syncAfterUnlock();
     await this.scheduleIdleLockIfEnabled();
     return status;
   }
