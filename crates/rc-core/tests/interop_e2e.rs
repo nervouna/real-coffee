@@ -955,18 +955,13 @@ fn none_or_joined(cases: &[&str]) -> String {
     }
 }
 
-fn check_list_items(
-    engine: &VaultEngine,
-    items: &[OfficialItem],
-    withheld: &[&str],
-) -> Result<(), String> {
+fn check_list_items(engine: &VaultEngine, items: &[OfficialItem]) -> Result<(), String> {
     let listed = engine
         .list_items()
         .map_err(|err| format!("list_items failed: {err}"))?;
     let mut problems = Vec::new();
     for item in items {
         match listed.iter().find(|entry| entry.id == item.id) {
-            None if withheld.contains(&item.id.as_str()) => {}
             None => problems.push(format!("{} missing", item.case)),
             Some(entry) => {
                 if engine.get_item(&item.id).ok().as_ref() != Some(entry) {
@@ -1037,7 +1032,6 @@ async fn cipher_keys_in_sync(
 }
 
 struct ServerCiphers {
-    plain: BTreeMap<String, bool>,
     versioned: BTreeMap<String, bool>,
     version: String,
 }
@@ -1046,18 +1040,9 @@ impl ServerCiphers {
     async fn fetch(base_url: &ServerUrl, engine: &VaultEngine) -> TestResult<Self> {
         let version = pinned_cli_version()?;
         Ok(Self {
-            plain: cipher_keys_in_sync(base_url, engine, None).await?,
             versioned: cipher_keys_in_sync(base_url, engine, Some(&version)).await?,
             version,
         })
-    }
-
-    fn withheld<'a>(&self, items: &'a [OfficialItem]) -> Vec<&'a str> {
-        items
-            .iter()
-            .map(|item| item.id.as_str())
-            .filter(|id| !self.plain.contains_key(*id) && self.versioned.contains_key(*id))
-            .collect()
     }
 
     fn cases_where(&self, items: &[OfficialItem], keyed: Option<bool>) -> Vec<&'static str> {
@@ -1131,36 +1116,12 @@ async fn sign_in_rc_core(
     Ok(engine)
 }
 
-fn report_withheld(
-    report: &Report,
-    engine: &VaultEngine,
-    item: &OfficialItem,
-    view: &Value,
-    version: &str,
-) {
-    let read = match engine.get_item(&item.id) {
-        Ok(_) => "get_item returns it".to_owned(),
-        Err(err) => format!("get_item: {err}"),
-    };
-    let unmodeled = unmodeled_paths(view);
-    let unmodeled: Vec<&str> = unmodeled.iter().map(String::as_str).collect();
-    report.unsupported(
-        item.case,
-        &format!(
-            "Vaultwarden leaves the cipher out of /api/sync unless the request sends Bitwarden-Client-Version (present with {version}); rc-core sends none, so it never stores the item ({read}; list_items omits it); fields VaultItem has no place for: {}",
-            none_or_joined(&unmodeled)
-        ),
-    );
-}
-
 fn check_items(
     report: &mut Report,
     engine: &VaultEngine,
     items: &[OfficialItem],
     views: &BTreeMap<String, Value>,
-    ciphers: &ServerCiphers,
 ) -> Vec<&'static str> {
-    let withheld = ciphers.withheld(items);
     let mut failed = Vec::new();
     for item in items {
         let Some(view) = views.get(&item.id) else {
@@ -1171,10 +1132,6 @@ fn check_items(
             failed.push(item.case);
             continue;
         };
-        if withheld.contains(&item.id.as_str()) {
-            report_withheld(report, engine, item, view, &ciphers.version);
-            continue;
-        }
         let modeled = check_modeled_fields(engine, item, view);
         if modeled.is_err() {
             failed.push(item.case);
@@ -1233,11 +1190,8 @@ async fn official_items_read_by_rc_core(label: &'static str, kdf: KdfConfig) -> 
 
     let engine = sign_in_rc_core(&dir, &base_url, &email, &password, label).await?;
     let ciphers = ServerCiphers::fetch(&base_url, &engine).await?;
-    let failed = check_items(&mut report, &engine, &items, &views, &ciphers);
-    report.record(
-        "list_items",
-        check_list_items(&engine, &items, &ciphers.withheld(&items)),
-    );
+    let failed = check_items(&mut report, &engine, &items, &views);
+    report.record("list_items", check_list_items(&engine, &items));
     report.record("folder name", check_folder_name(&engine, &items));
     report_cipher_keys(&mut report, &items, &ciphers, &failed);
     report.finish()

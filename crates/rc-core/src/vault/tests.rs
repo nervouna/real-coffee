@@ -821,6 +821,70 @@ async fn setup_synced_engine(
 }
 
 #[tokio::test]
+async fn sync_lists_ssh_key_ciphers_with_name_notes_and_type_though_fields_are_unmodeled() {
+    let server = MockServer::start().await;
+    let (engine, user_key) =
+        setup_synced_engine(&server, "ssh-interop@example.com", "pw-ssh-interop").await;
+
+    let encrypted_public_key = enc(&user_key, "ssh-ed25519 BBBB");
+    let sync_json = json!({
+        "object": "sync",
+        "folders": [],
+        "collections": [],
+        "ciphers": [{
+            "object": "cipher",
+            "id": "cipher-ssh-1",
+            "type": 5,
+            "name": enc(&user_key, "Deploy Key"),
+            "notes": enc(&user_key, "PLAINTEXT_SSH_NOTE"),
+            "favorite": false,
+            "revisionDate": "2026-02-02T00:00:00Z",
+            "sshKey": {
+                "privateKey": enc(&user_key, "PLAINTEXT_SSH_PRIVATE_KEY_2"),
+                "publicKey": encrypted_public_key.clone(),
+                "keyFingerprint": enc(&user_key, "SHA256:abc")
+            }
+        }],
+        "domains": null,
+        "sends": [],
+        "policies": []
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_json))
+        .expect(1)
+        .mount(&server)
+        .await;
+    engine.sync().await.unwrap();
+
+    let item = engine.get_item("cipher-ssh-1").unwrap();
+    assert_eq!(item.cipher_type, CipherType::SSH_KEY);
+    assert_eq!(item.name, "Deploy Key");
+    assert_eq!(
+        item.notes.as_ref().map(SecretString::expose_secret),
+        Some("PLAINTEXT_SSH_NOTE")
+    );
+    assert!(item.login.is_none());
+    assert!(item.secure_note.is_none());
+    assert!(item.card.is_none());
+    assert!(item.identity.is_none());
+
+    let listed = engine.list_items().unwrap();
+    assert!(listed.iter().any(|entry| entry.id == "cipher-ssh-1"));
+    assert_eq!(engine.get_item("cipher-ssh-1").unwrap(), item);
+
+    let stored = engine
+        .storage()
+        .get_cipher("cipher-ssh-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.extra.get("sshKey").and_then(|v| v.get("publicKey")),
+        Some(&json!(encrypted_public_key))
+    );
+}
+
+#[tokio::test]
 async fn create_folder_and_create_soft_delete_and_restore_item() {
     let server = MockServer::start().await;
     let (engine, user_key) = setup_synced_engine(&server, "crud1@example.com", "pw-123").await;
