@@ -8,7 +8,7 @@ protocol CredentialProviderExtensionResponding: AnyObject {
     func completeRequest(withSelectedCredential credential: ASPasswordCredential)
     func completeAssertionRequest(using credential: ASPasskeyAssertionCredential)
     func completeRegistrationRequest(using credential: ASPasskeyRegistrationCredential)
-    @available(macOS 15.0, *)
+    @available(macOS 15.0, iOS 18.0, *)
     func completeOneTimeCodeRequest(using credential: ASOneTimeCodeCredential)
     func cancelRequest(withError error: Error)
     func completeExtensionConfigurationRequest()
@@ -406,7 +406,7 @@ final class AutoFillViewModel {
             return nil
         }
 
-        if #available(macOS 15.0, *),
+        if #available(macOS 15.0, iOS 18.0, *),
            credentialRequest.type == .oneTimeCode,
            let oneTimeCodeIdentity = credentialRequest.credentialIdentity as? ASOneTimeCodeCredentialIdentity {
             guard let recordId = oneTimeCodeIdentity.recordIdentifier,
@@ -644,7 +644,7 @@ final class AutoFillViewModel {
             )
             return
         }
-        guard #available(macOS 15.0, *),
+        guard #available(macOS 15.0, iOS 18.0, *),
               let item = oneTimeCodeItems.first(where: { $0.id == itemId })
         else {
             responder.cancelRequest(

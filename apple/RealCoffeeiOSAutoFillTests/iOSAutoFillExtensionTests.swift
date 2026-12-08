@@ -11,6 +11,7 @@ final class MockiOSExtensionResponder: CredentialProviderExtensionResponding {
     private(set) var completedCredentials: [ASPasswordCredential] = []
     private(set) var completedPasskeyAssertions: [ASPasskeyAssertionCredential] = []
     private(set) var completedPasskeyRegistrations: [ASPasskeyRegistrationCredential] = []
+    private(set) var completedOneTimeCodes: [String] = []
     private(set) var cancelledErrors: [NSError] = []
     private(set) var extensionConfigurationCompletedCount = 0
 
@@ -24,6 +25,11 @@ final class MockiOSExtensionResponder: CredentialProviderExtensionResponding {
 
     func completeRegistrationRequest(using credential: ASPasskeyRegistrationCredential) {
         completedPasskeyRegistrations.append(credential)
+    }
+
+    @available(iOS 18.0, *)
+    func completeOneTimeCodeRequest(using credential: ASOneTimeCodeCredential) {
+        completedOneTimeCodes.append(credential.code)
     }
 
     func cancelRequest(withError error: Error) {
