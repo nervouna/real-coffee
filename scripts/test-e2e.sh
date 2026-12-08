@@ -64,6 +64,7 @@ start_proxy() {
     "${interop_tls}/cert.pem" "${interop_tls}/key.pem" "${vw_url}" "${proxy_port}" &
   proxy_pid=$!
   local proxy_url="https://127.0.0.1:${proxy_port}"
+  local proxy_status
   if "${DEADLINE}" "${PROXY_READY_DEADLINE_SECONDS}" -- bash -c '
     proxy_url="$1"
     cert="$2"
@@ -78,8 +79,9 @@ start_proxy() {
     export RC_INTEROP_CLI_URL="${proxy_url}"
     export RC_INTEROP_CA_CERT="${interop_tls}/cert.pem"
     return 0
+  else
+    proxy_status=$?
   fi
-  local proxy_status=$?
   printf 'test-e2e.sh: the TLS proxy did not answer at %s\n' "${proxy_url}" >&2
   return "${proxy_status}"
 }

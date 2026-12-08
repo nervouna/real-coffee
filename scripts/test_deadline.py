@@ -25,6 +25,7 @@ class DeadlineTests(unittest.TestCase):
             [str(SCRIPT_PATH), "30", "--", "sh", "-c", "exit 3"],
             capture_output=True,
             text=True,
+            timeout=15,
         )
         self.assertEqual(res.returncode, 3)
 
@@ -33,6 +34,7 @@ class DeadlineTests(unittest.TestCase):
             [str(SCRIPT_PATH), "30", "sleep", "1"],
             capture_output=True,
             text=True,
+            timeout=15,
         )
         self.assertEqual(res.returncode, 2)
 
@@ -56,6 +58,7 @@ class DeadlineTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=25,
             )
             elapsed = time.monotonic() - start
 
@@ -85,6 +88,7 @@ class DeadlineTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=30,
             )
             elapsed = time.monotonic() - start
 

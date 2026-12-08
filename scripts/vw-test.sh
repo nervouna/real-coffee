@@ -82,6 +82,7 @@ cmd_up() {
     -e "ROCKET_PORT=80" \
     "${RC_VW_IMAGE}" >/dev/null
 
+  local alive_status
   if "${DEADLINE}" "${VW_ALIVE_DEADLINE_SECONDS}" -- bash -c '
     url="$1"
     container_name="$2"
@@ -94,8 +95,9 @@ cmd_up() {
   ' bash "${URL}" "${RC_VW_CONTAINER}"; then
     print_running_json
     return 0
+  else
+    alive_status=$?
   fi
-  local alive_status=$?
 
   container logs "${RC_VW_CONTAINER}" >&2 || true
   return "${alive_status}"
