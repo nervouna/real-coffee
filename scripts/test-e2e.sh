@@ -2,6 +2,15 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+repo_root="$(pwd)"
+
+DEADLINE="${repo_root}/scripts/deadline"
+PROXY_READY_DEADLINE_SECONDS="${RC_PROXY_READY_DEADLINE_SECONDS:-15}"
+CORE_E2E_DEADLINE_SECONDS="${RC_CORE_E2E_DEADLINE_SECONDS:-1800}"
+EXTENSION_E2E_DEADLINE_SECONDS="${RC_EXTENSION_E2E_DEADLINE_SECONDS:-900}"
+INTEROP_E2E_DEADLINE_SECONDS="${RC_INTEROP_E2E_DEADLINE_SECONDS:-1800}"
+PROXY_RUN_DEADLINE_SECONDS="${RC_PROXY_RUN_DEADLINE_SECONDS:-$((INTEROP_E2E_DEADLINE_SECONDS + PROXY_READY_DEADLINE_SECONDS + 60))}"
+NPM_CI_DEADLINE_SECONDS="${RC_NPM_CI_DEADLINE_SECONDS:-300}"
 
 run_core=true
 run_extension=true
@@ -51,24 +60,30 @@ start_proxy() {
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
     -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" \
     -keyout "${interop_tls}/key.pem" -out "${interop_tls}/cert.pem" >/dev/null 2>&1
-  node scripts/interop/tls-proxy.mjs "${interop_tls}/cert.pem" "${interop_tls}/key.pem" \
-    "${vw_url}" "${proxy_port}" &
+  "${DEADLINE}" "${PROXY_RUN_DEADLINE_SECONDS}" -- node scripts/interop/tls-proxy.mjs \
+    "${interop_tls}/cert.pem" "${interop_tls}/key.pem" "${vw_url}" "${proxy_port}" &
   proxy_pid=$!
   local proxy_url="https://127.0.0.1:${proxy_port}"
-  local attempt
-  for attempt in $(seq 1 50); do
-    if curl -sS --max-time 2 --cacert "${interop_tls}/cert.pem" -o /dev/null "${proxy_url}/alive" 2>/dev/null; then
-      export RC_INTEROP_CLI_URL="${proxy_url}"
-      export RC_INTEROP_CA_CERT="${interop_tls}/cert.pem"
-      return 0
-    fi
-    if ! kill -0 "${proxy_pid}" 2>/dev/null; then
-      break
-    fi
-    sleep 0.2
-  done
-  printf 'test-e2e.sh: the TLS proxy did not answer at %s (attempts: %s)\n' "${proxy_url}" "${attempt}" >&2
-  return 1
+  local proxy_status
+  if "${DEADLINE}" "${PROXY_READY_DEADLINE_SECONDS}" -- bash -c '
+    proxy_url="$1"
+    cert="$2"
+    pid="$3"
+    until [[ "$(curl -sS --max-time 2 --cacert "${cert}" -o /dev/null -w "%{http_code}" "${proxy_url}/alive" 2>/dev/null)" == "200" ]]; do
+      if ! kill -0 "${pid}" 2>/dev/null; then
+        exit 1
+      fi
+      sleep 0.2
+    done
+  ' bash "${proxy_url}" "${interop_tls}/cert.pem" "${proxy_pid}"; then
+    export RC_INTEROP_CLI_URL="${proxy_url}"
+    export RC_INTEROP_CA_CERT="${interop_tls}/cert.pem"
+    return 0
+  else
+    proxy_status=$?
+  fi
+  printf 'test-e2e.sh: the TLS proxy did not answer at %s\n' "${proxy_url}" >&2
+  return "${proxy_status}"
 }
 
 cleanup() {
@@ -96,22 +111,22 @@ reset_harness() {
 reset_harness
 
 if [[ "${run_core}" == true ]]; then
-  cargo test -p rc-core --test vaultwarden_e2e -- --ignored --nocapture
+  "${DEADLINE}" "${CORE_E2E_DEADLINE_SECONDS}" -- cargo test -p rc-core --test vaultwarden_e2e -- --ignored --nocapture
 fi
 
 if [[ "${run_extension}" == true ]]; then
   ./scripts/build-extension-wasm.sh
-  node --test extension/tests/e2e/vaultwarden_wasm_e2e.ts
+  "${DEADLINE}" "${EXTENSION_E2E_DEADLINE_SECONDS}" -- node --test extension/tests/e2e/vaultwarden_wasm_e2e.ts
 fi
 
 if [[ "${run_interop}" == true ]]; then
   if [[ "${run_core}" == true || "${run_extension}" == true ]]; then
     reset_harness
   fi
-  npm ci --prefix scripts/interop --ignore-scripts --no-audit --no-fund
+  "${DEADLINE}" "${NPM_CI_DEADLINE_SECONDS}" -- npm ci --prefix scripts/interop --ignore-scripts --no-audit --no-fund
   rm -rf "${interop_scratch}"
   mkdir -p "${interop_scratch}"
   start_proxy
   RC_INTEROP_BW="$(pwd -P)/scripts/interop/bw.sh" RC_INTEROP_SCRATCH="${interop_scratch}" \
-    cargo test -p rc-core --test interop_e2e -- --ignored --nocapture --test-threads=1
+    "${DEADLINE}" "${INTEROP_E2E_DEADLINE_SECONDS}" -- cargo test -p rc-core --test interop_e2e -- --ignored --nocapture --test-threads=1
 fi
