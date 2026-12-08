@@ -188,14 +188,14 @@ struct MainVaultView: View {
 
             let displayed = splitViewModel.filteredItems(in: store)
             if splitViewModel.selectedSection == .watchtower && splitViewModel.searchQuery.isEmpty {
-                ContentUnavailableView(
-                    "Watchtower Audit",
+                ContentColumnPlaceholder(
+                    title: "Watchtower Audit",
                     systemImage: "shield.checkerboard",
                     description: Text("Inspect findings in the detail pane and click any login to jump to it.")
                 )
             } else if displayed.isEmpty {
-                ContentUnavailableView(
-                    splitViewModel.searchQuery.isEmpty ? "No Items" : "No Matches",
+                ContentColumnPlaceholder(
+                    title: splitViewModel.searchQuery.isEmpty ? "No Items" : "No Matches",
                     systemImage: splitViewModel.searchQuery.isEmpty ? "tray" : "magnifyingglass",
                     description: Text(
                         splitViewModel.searchQuery.isEmpty
@@ -302,6 +302,17 @@ struct MainVaultView: View {
         }
         .padding(20)
         .frame(width: 320)
+    }
+}
+
+struct ContentColumnPlaceholder: View {
+    let title: String
+    let systemImage: String
+    let description: Text
+
+    var body: some View {
+        ContentUnavailableView(title, systemImage: systemImage, description: description)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
