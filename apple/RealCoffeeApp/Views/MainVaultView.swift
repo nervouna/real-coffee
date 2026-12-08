@@ -20,20 +20,30 @@ struct MainVaultView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
-                    Button("New Login") {
+                    Button {
                         splitViewModel.presentedEditorMode = .create(.login)
+                    } label: {
+                        Label("Login", systemImage: "person.badge.key")
                     }
-                    Button("New API Key") {
+                    Button {
                         splitViewModel.isNewApiKeySheetPresented = true
+                    } label: {
+                        Label("API Key", systemImage: "key.horizontal")
                     }
-                    Button("New Card") {
+                    Button {
                         splitViewModel.presentedEditorMode = .create(.card)
+                    } label: {
+                        Label("Card", systemImage: "creditcard")
                     }
-                    Button("New Identity") {
+                    Button {
                         splitViewModel.presentedEditorMode = .create(.identity)
+                    } label: {
+                        Label("Identity", systemImage: "person.text.rectangle")
                     }
-                    Button("New Secure Note") {
+                    Button {
                         splitViewModel.presentedEditorMode = .create(.secureNote)
+                    } label: {
+                        Label("Secure Note", systemImage: "note.text")
                     }
                 } label: {
                     Label("New Item", systemImage: "plus")
