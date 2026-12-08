@@ -343,6 +343,114 @@ class CleanupWorktreesTest(unittest.TestCase):
             sorted([f"-u {os.path.realpath(app)}", f"-u {os.path.realpath(kit_app)}"]),
         )
 
+    def apple_check_sandbox(
+        self,
+        xcodebuild_sleep_scheme: str | None = None,
+        xcodebuild_sleep_seconds: float = 30,
+    ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path]:
+        sandbox, _app, _kit_app = self.check_sandbox(lint_exit=0)
+        bin_dir = self.tmp / "apple-check-bin"
+        bin_dir.mkdir()
+
+        uname_stub = bin_dir / "uname"
+        uname_stub.write_text("#!/usr/bin/env bash\necho Darwin\n", encoding="utf-8")
+        uname_stub.chmod(uname_stub.stat().st_mode | stat.S_IXUSR)
+
+        swift_stub = bin_dir / "swift"
+        swift_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        swift_stub.chmod(swift_stub.stat().st_mode | stat.S_IXUSR)
+
+        xcodegen_stub = bin_dir / "xcodegen"
+        xcodegen_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        xcodegen_stub.chmod(xcodegen_stub.stat().st_mode | stat.S_IXUSR)
+
+        xcodebuild_log = self.tmp / "xcodebuild-invocations.log"
+        xcodebuild_stub = bin_dir / "xcodebuild"
+        xcodebuild_stub.write_text(
+            "\n".join(
+                [
+                    "#!/usr/bin/env bash",
+                    'printf \'%s\\n\' "$@" >> "${XCODEBUILD_LOG}"',
+                    "printf -- '---\\n' >> \"${XCODEBUILD_LOG}\"",
+                    'scheme=""',
+                    'prev=""',
+                    'for arg in "$@"; do',
+                    '    if [[ "${prev}" == "-scheme" ]]; then',
+                    '        scheme="${arg}"',
+                    "    fi",
+                    '    prev="${arg}"',
+                    "done",
+                    'if [[ -n "${XCODEBUILD_SLEEP_SCHEME:-}" && "${scheme}" == "${XCODEBUILD_SLEEP_SCHEME}" ]]; then',
+                    '    sleep "${XCODEBUILD_SLEEP_SECONDS:-30}"',
+                    "fi",
+                    "exit 0",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        xcodebuild_stub.chmod(xcodebuild_stub.stat().st_mode | stat.S_IXUSR)
+
+        build_apple_rust_stub = sandbox / "scripts" / "build-apple-rust.sh"
+        build_apple_rust_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        build_apple_rust_stub.chmod(build_apple_rust_stub.stat().st_mode | stat.S_IXUSR)
+
+        shutil.copy2(REPO_ROOT / "scripts" / "deadline", sandbox / "scripts" / "deadline")
+        (sandbox / "scripts" / "deadline").chmod((sandbox / "scripts" / "deadline").stat().st_mode | stat.S_IXUSR)
+
+        (sandbox / "apple" / "Packages" / "RealCoffeeKit").mkdir(parents=True)
+        (sandbox / "apple" / "Packages" / "RealCoffeeKit" / "Package.swift").write_text("", encoding="utf-8")
+        (sandbox / "apple" / "project.yml").write_text("", encoding="utf-8")
+
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+        env["SIMQ_DEVICE"] = "00000000-0000-0000-0000-000000000000"
+        env["XCODEBUILD_LOG"] = str(xcodebuild_log)
+        if xcodebuild_sleep_scheme is not None:
+            env["XCODEBUILD_SLEEP_SCHEME"] = xcodebuild_sleep_scheme
+            env["XCODEBUILD_SLEEP_SECONDS"] = str(xcodebuild_sleep_seconds)
+
+        res = subprocess.run(
+            [str(sandbox / "scripts" / "check")],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        return res, xcodebuild_log
+
+    def test_check_apple_xcodebuild_test_invocations_carry_timeout_flags(self) -> None:
+        res, xcodebuild_log = self.apple_check_sandbox()
+
+        self.assertEqual(res.returncode, 0, res.stderr)
+        invocations = xcodebuild_log.read_text(encoding="utf-8").split("---\n")
+        invocations = [inv for inv in invocations if inv.strip()]
+        self.assertEqual(len(invocations), 3, res.stderr)
+        for invocation in invocations:
+            args = invocation.splitlines()
+            self.assertIn("-test-timeouts-enabled", args)
+            self.assertEqual(args[args.index("-test-timeouts-enabled") + 1], "YES")
+            self.assertIn("-default-test-execution-time-allowance", args)
+            self.assertIn("-maximum-test-execution-time-allowance", args)
+
+    def test_check_macos_scheme_xcodebuild_test_is_bounded_by_its_deadline(self) -> None:
+        with mock.patch.dict(os.environ, {"RC_MACOS_SCHEME_TEST_DEADLINE_SECONDS": "1"}):
+            res, _xcodebuild_log = self.apple_check_sandbox(xcodebuild_sleep_scheme="RealCoffee")
+
+        self.assertEqual(res.returncode, 124, res.stderr)
+
+    def test_check_kit_scheme_xcodebuild_test_is_bounded_by_its_deadline(self) -> None:
+        with mock.patch.dict(os.environ, {"RC_KIT_SCHEME_TEST_DEADLINE_SECONDS": "1"}):
+            res, _xcodebuild_log = self.apple_check_sandbox(xcodebuild_sleep_scheme="RealCoffeeKit")
+
+        self.assertEqual(res.returncode, 124, res.stderr)
+
+    def test_check_ios_scheme_xcodebuild_test_is_bounded_by_its_deadline(self) -> None:
+        with mock.patch.dict(os.environ, {"RC_IOS_SCHEME_TEST_DEADLINE_SECONDS": "1"}):
+            res, _xcodebuild_log = self.apple_check_sandbox(xcodebuild_sleep_scheme="RealCoffeeiOS")
+
+        self.assertEqual(res.returncode, 124, res.stderr)
+
     def test_detached_worktree_at_squash_merged_pr_head_is_removed(self) -> None:
         wt, head = self.create_detached_agent_worktree("ddd111")
         run_git(self.repo, "merge", "--squash", head)
