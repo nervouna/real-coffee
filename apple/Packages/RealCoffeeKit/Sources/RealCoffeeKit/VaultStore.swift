@@ -42,6 +42,7 @@ public final class VaultStore {
         static let clipboardClearTimeoutSeconds = "realcoffee.clipboardClearTimeoutSeconds"
         static let autoCopyTotp = "realcoffee.autoCopyTotp"
         static let frecencyMap = "realcoffee.frecencyMap"
+        static let legacyItemUseCounts = "realcoffee.itemUseCounts"
         static let biometricKeyPolicySignature = "realcoffee.biometricKeyPolicySignature"
     }
 
@@ -56,7 +57,6 @@ public final class VaultStore {
     public private(set) var syncInProgress: Bool = false
     public private(set) var watchtowerReport: FfiWatchtowerReport?
     public private(set) var frecency: [String: FfiFrecencyEntry] = [:]
-    public private(set) var itemUseCounts: [String: Int] = [:]
     public private(set) var baseUrl: String?
     public private(set) var email: String?
     public private(set) var hasBiometricKeyStored: Bool = false
@@ -182,7 +182,7 @@ public final class VaultStore {
         self.keychainStore = keychainStore
         self.biometricAuthenticator = biometricAuthenticator
         self.userDefaults = userDefaults
-        self.itemUseCounts = userDefaults.map { ItemUsageStore(userDefaults: $0).counts } ?? [:]
+        userDefaults?.removeObject(forKey: DefaultsKey.legacyItemUseCounts)
         self.engine = engine
         self.engineFactory = engineFactory
         self.credentialIdentitySyncService = credentialIdentitySyncService
@@ -884,10 +884,6 @@ public final class VaultStore {
         email = nil
         hasBiometricKeyStored = false
         userDefaults?.removeObject(forKey: DefaultsKey.frecencyMap)
-        if let userDefaults {
-            ItemUsageStore(userDefaults: userDefaults).clear()
-        }
-        itemUseCounts = [:]
     }
 
     private func applySharedSignOut() async {
@@ -1083,16 +1079,6 @@ public final class VaultStore {
         return RealCoffeeCore.searchItemsWithOptions(sourceItems, options: options)
     }
 
-    private func recordItemUse(_ itemId: String) {
-        if let userDefaults {
-            let usage = ItemUsageStore(userDefaults: userDefaults)
-            usage.recordUse(itemId: itemId)
-            itemUseCounts = usage.counts
-        } else {
-            itemUseCounts[itemId, default: 0] &+= 1
-        }
-    }
-
     public func recordUsage(for itemId: String, at date: Date = .now) {
         let existing = frecency[itemId]
         let nextCount = (existing?.useCount ?? 0) &+ 1
@@ -1119,7 +1105,6 @@ public final class VaultStore {
     @discardableResult
     public func copySensitive(_ value: String, forItemId itemId: String? = nil) -> Int {
         if let itemId {
-            recordItemUse(itemId)
             recordUsage(for: itemId)
         } else {
             recordUserActivity()

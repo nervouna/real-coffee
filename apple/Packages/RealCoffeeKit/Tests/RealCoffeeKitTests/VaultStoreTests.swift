@@ -785,9 +785,16 @@ struct VaultStoreTests {
         #expect(engine.signOutCallCount == 1)
     }
 
+    @MainActor
+    private func mostUsedOrder(_ store: VaultStore) -> [String] {
+        VaultItemSort(key: .mostUsed, ascending: false)
+            .sorted(store.items, usageCounts: store.frecency.mapValues { Int($0.useCount) })
+            .map(\.id)
+    }
+
     @Test
     @MainActor
-    func copiesAndSignOutDriveTheItemUseCounts() async throws {
+    func copiesAndFillsEachRaiseAnItemInMostUsedOrderAndSignOutEmptiesTheCounts() async throws {
         let tempDir = makeStoreTempDir()
         let pasteboard = makeTestPasteboard()
         defer {
@@ -798,41 +805,37 @@ struct VaultStoreTests {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let engine = MockVaultEngine()
-        let alpha = makeLoginItem(
-            id: "alpha", name: "Alpha", username: "a", password: "p1",
-            totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-        )
-        let beta = makeLoginItem(id: "beta", name: "Beta", username: "b", password: "p2")
-        engine.storedItems = [alpha, beta]
+        engine.storedItems = [
+            makeLoginItem(id: "alpha", name: "Alpha", username: "a", password: "p1"),
+            makeLoginItem(id: "beta", name: "Beta", username: "b", password: "p2"),
+            makeLoginItem(id: "gamma", name: "Gamma", username: "g", password: "p3"),
+        ]
         let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir, userDefaults: defaults)
         _ = try await store.signIn(
             baseUrl: "https://vault.example",
             email: "alice@example.com",
             masterPassword: "MasterPassword!2026"
         )
+        #expect(mostUsedOrder(store) == ["alpha", "beta", "gamma"])
 
         _ = store.copySensitive("secret")
-        #expect(store.itemUseCounts.isEmpty)
+        #expect(store.frecency.isEmpty)
 
-        _ = store.copySensitive("p1", forItemId: "alpha")
-        #expect(store.itemUseCounts == ["alpha": 1])
+        _ = store.copySensitive("p3", forItemId: "gamma")
+        #expect(mostUsedOrder(store) == ["gamma", "alpha", "beta"])
 
-        _ = try store.copyTotp(for: alpha, timestampSecs: 59)
-        #expect(store.itemUseCounts == ["alpha": 2])
-
-        _ = try store.copyTotp(for: beta, timestampSecs: 59)
-        #expect(store.itemUseCounts == ["alpha": 2])
-        #expect(ItemUsageStore(userDefaults: defaults).counts == ["alpha": 2])
+        store.recordUsage(for: "beta")
+        store.recordUsage(for: "beta")
+        #expect(mostUsedOrder(store) == ["beta", "gamma", "alpha"])
 
         try await store.signOut()
-        #expect(store.itemUseCounts.isEmpty)
-        #expect(ItemUsageStore(userDefaults: defaults).count(for: "alpha") == 0)
-        #expect(defaults.object(forKey: ItemUsageStore.defaultsKey) == nil)
+        #expect(store.frecency.isEmpty)
+        #expect(defaults.object(forKey: "realcoffee.frecencyMap") == nil)
     }
 
     @Test
     @MainActor
-    func itemUseCountsSurviveRelaunchAndLockButNotSharedSignOut() async throws {
+    func launchRemovesTheLegacyItemUseCountsKeyAndUseCountsSurviveRelaunchAndLock() async throws {
         let tempDir = makeStoreTempDir()
         let pasteboard = makeTestPasteboard()
         defer {
@@ -842,9 +845,11 @@ struct VaultStoreTests {
         let suite = "io.damao.realcoffee.tests.usage.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["alpha": 7], forKey: "realcoffee.itemUseCounts")
         let engine = MockVaultEngine()
         engine.storedItems = [makeLoginItem(id: "alpha", name: "Alpha", username: "a", password: "p1")]
         let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir, userDefaults: defaults)
+        #expect(defaults.object(forKey: "realcoffee.itemUseCounts") == nil)
         _ = try await store.signIn(
             baseUrl: "https://vault.example",
             email: "alice@example.com",
@@ -852,10 +857,10 @@ struct VaultStoreTests {
         )
         _ = store.copySensitive("p1", forItemId: "alpha")
         try await store.lock()
-        #expect(store.itemUseCounts == ["alpha": 1])
+        #expect(store.frecency["alpha"]?.useCount == 1)
 
         let relaunched = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir, userDefaults: defaults)
-        #expect(relaunched.itemUseCounts == ["alpha": 1])
+        #expect(relaunched.frecency["alpha"]?.useCount == 1)
     }
 
     @Test
