@@ -48,7 +48,6 @@ struct iOSItemDetailView: View {
     let item: FfiVaultItem
     @State private var isConfirmingPermanentDelete = false
     @State private var isEditingStandardItem = false
-    @State private var isEditingApiKey = false
 
     private var isInTrash: Bool {
         item.deletedDate != nil
@@ -265,24 +264,13 @@ struct iOSItemDetailView: View {
                     .accessibilityLabel(item.favorite ? "Remove from Favorites" : "Add to Favorites")
 
                     Button("Edit") {
-                        if store.isApiKeyNote(item) {
-                            isEditingApiKey = true
-                        } else {
-                            isEditingStandardItem = true
-                        }
+                        isEditingStandardItem = true
                     }
                 }
             }
         }
         .sheet(isPresented: $isEditingStandardItem) {
             iOSItemEditorSheet(store: store, mode: .edit(item))
-        }
-        .sheet(isPresented: $isEditingApiKey) {
-            iOSApiKeyEditorSheet(
-                store: store,
-                existingItem: item,
-                extracted: store.extractApiKeyNote(item)
-            )
         }
         .confirmationDialog(
             "Permanently delete \"\(item.name)\"?",

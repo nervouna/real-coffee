@@ -50,7 +50,6 @@ final class VaultSplitViewModel {
     var isNewFolderSheetPresented: Bool = false
     var newFolderName: String = ""
     var isGeneratorPresented: Bool = false
-    var isNewApiKeySheetPresented: Bool = false
     var presentedEditorMode: ItemEditorMode?
     var errorMessage: String?
     var repromptPassword: String = ""

@@ -87,36 +87,24 @@ struct RealCoffeeKitTests {
     }
 
     @Test
-    func apiKeyNoteBuildAndExtract() throws {
-        let newNote = try RealCoffeeCore.buildApiKeyItem(
-            NewFfiApiKeyNote(
-                name: "OpenAI",
-                credential: "sk-proj-1234567890abcdef",
-                credentialFieldName: nil,
-                extraFields: [
-                    NewFfiApiKeyField(name: "org", value: "org-123", secret: false),
-                ],
-                notes: "Production token",
-                folderId: nil,
-                favorite: true
-            )
-        )
-        #expect(newNote.cipherType == .secureNote)
-
+    func apiKeyNoteExtract() {
         let item = FfiVaultItem(
             id: "note-1",
-            organizationId: newNote.organizationId,
-            folderId: newNote.folderId,
-            cipherType: newNote.cipherType,
-            name: newNote.name,
-            notes: newNote.notes,
-            favorite: newNote.favorite,
-            reprompt: newNote.reprompt,
-            fields: newNote.fields,
-            login: newNote.login,
-            secureNote: newNote.secureNote,
-            card: newNote.card,
-            identity: newNote.identity,
+            organizationId: nil,
+            folderId: nil,
+            cipherType: .secureNote,
+            name: "OpenAI",
+            notes: "Production token",
+            favorite: true,
+            reprompt: nil,
+            fields: [
+                FfiVaultField(name: "API Key", fieldType: .hidden, value: "sk-proj-1234567890abcdef", linkedId: nil),
+                FfiVaultField(name: "org", fieldType: .text, value: "org-123", linkedId: nil),
+            ],
+            login: nil,
+            secureNote: FfiVaultSecureNote(noteType: 0),
+            card: nil,
+            identity: nil,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,

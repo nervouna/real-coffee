@@ -1045,7 +1045,7 @@ struct VaultStoreTests {
 
     @Test
     @MainActor
-    func apiKeyNoteCreationExtractionAndCrudLifecycle() async throws {
+    func apiKeyNoteExtractionAndCrudLifecycle() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -1064,17 +1064,23 @@ struct VaultStoreTests {
         let folder = try await store.createFolder(name: "Cloud")
         #expect(store.folders.map(\.name) == ["Cloud"])
 
-        let createdApiItem = try await store.createApiKeyNote(
-            NewFfiApiKeyNote(
-                name: "OpenAI",
-                credential: "sk-proj-1234567890abcdef",
-                credentialFieldName: nil,
-                extraFields: [
-                    NewFfiApiKeyField(name: "org", value: "org-123", secret: false),
-                ],
-                notes: "Production API token",
+        let createdApiItem = try await store.createItem(
+            NewFfiVaultItem(
+                organizationId: nil,
                 folderId: folder.id,
-                favorite: true
+                cipherType: .secureNote,
+                name: "OpenAI",
+                notes: "Production API token",
+                favorite: true,
+                reprompt: nil,
+                fields: [
+                    FfiVaultField(name: "API Key", fieldType: .hidden, value: "sk-proj-1234567890abcdef", linkedId: nil),
+                    FfiVaultField(name: "org", fieldType: .text, value: "org-123", linkedId: nil),
+                ],
+                login: nil,
+                secureNote: FfiVaultSecureNote(noteType: 0),
+                card: nil,
+                identity: nil
             )
         )
         #expect(createdApiItem.cipherType == .secureNote)

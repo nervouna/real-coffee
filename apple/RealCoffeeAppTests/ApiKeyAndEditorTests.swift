@@ -7,9 +7,22 @@ import Testing
 struct ApiKeyAndEditorTests {
     @Test
     @MainActor
-    func apiKeyFormCreatesStandardVaultwardenSecureNote() async throws {
+    func extractsSecureNoteWithHiddenFieldsAsApiKeyNote() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
+
+        let note = TestFixtures.secureNote(
+            id: "api-fixture",
+            name: "Anthropic Production",
+            notes: "Production cluster",
+            fields: [
+                FfiVaultField(name: "API Key", fieldType: .hidden, value: "sk-ant-1234567890abcdef", linkedId: nil),
+                FfiVaultField(name: "org_id", fieldType: .text, value: "org-42", linkedId: nil),
+                FfiVaultField(name: "webhook_secret", fieldType: .hidden, value: "whsec_abcdef1234", linkedId: nil),
+            ],
+            favorite: true
+        )
+        harness.engine.storedItems = [note]
 
         _ = try await harness.store.signIn(
             baseUrl: "https://vault.example",
@@ -17,18 +30,7 @@ struct ApiKeyAndEditorTests {
             masterPassword: "MasterPassword!2026"
         )
 
-        let form = ApiKeyNoteFormViewModel()
-        form.name = "Anthropic Production"
-        form.credentialFieldName = "API Key"
-        form.credential = "sk-ant-1234567890abcdef"
-        form.extraFields = [
-            EditableApiKeyExtraField(name: "org_id", value: "org-42", secret: false),
-            EditableApiKeyExtraField(name: "webhook_secret", value: "whsec_abcdef1234", secret: true),
-        ]
-        form.notes = "Production cluster"
-        form.favorite = true
-
-        let created = try #require(await form.save(store: harness.store))
+        let created = try #require(harness.store.items.first)
         #expect(created.cipherType == .secureNote)
         #expect(harness.store.isApiKeyNote(created))
 

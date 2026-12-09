@@ -1061,12 +1061,6 @@ public final class VaultStore {
         return result.value
     }
 
-    @discardableResult
-    public func createApiKeyNote(_ spec: NewFfiApiKeyNote) async throws -> FfiVaultItem {
-        let newItem = try RealCoffeeCore.buildApiKeyItem(spec)
-        return try await createItem(newItem)
-    }
-
     public func isApiKeyNote(_ item: FfiVaultItem) -> Bool {
         RealCoffeeCore.isApiKeyNote(item)
     }
