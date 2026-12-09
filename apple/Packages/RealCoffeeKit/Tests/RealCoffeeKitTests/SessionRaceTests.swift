@@ -66,6 +66,36 @@ struct SessionRaceTests {
 
     @Test
     @MainActor
+    func aWritePastTheSwiftCheckAndOvertakenByALockAndTheNextUnlockIsRefusedByTheEngine() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        let store = fixture.makeStore(engine: engine)
+        try await fixture.signIn(store)
+        let itemsBefore = engine.storedItems
+
+        let engineCall = OneShotGate()
+        engine.createItemGate = engineCall
+        let write = Task { @MainActor in
+            try await store.createItem(Self.newLogin())
+        }
+        try await engineCall.waitUntilEntered()
+        try await store.lock()
+        try await store.unlockWithPassword("MasterPassword!2026")
+        let notYetLoaded = SessionHarness.secretItem()
+        engine.storedItems.append(notYetLoaded)
+        engineCall.open()
+
+        await #expect(throws: FfiError.VaultLocked) {
+            try await write.value
+        }
+        #expect(engine.storedItems == itemsBefore + [notYetLoaded])
+        #expect(store.status == .unlocked)
+        #expect(!store.items.contains(notYetLoaded))
+    }
+
+    @Test
+    @MainActor
     func signOutBetweenATokenExportAndItsSaveLeavesNoSessionTokens() async throws {
         let fixture = SharedStoreFixture()
         defer { fixture.tearDown() }
