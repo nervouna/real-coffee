@@ -3,6 +3,23 @@ import RealCoffeeKit
 import Testing
 @testable import RealCoffee
 
+final class ChangeFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func fire() {
+        lock.lock()
+        defer { lock.unlock() }
+        value = true
+    }
+}
+
 @Suite
 struct VaultSplitViewModelTests {
     @Test
@@ -417,6 +434,33 @@ struct VaultSplitViewModelTests {
         harness.store.recordUsage(for: "b")
         harness.store.recordUsage(for: "b")
         vm.refreshUsageSnapshot(in: harness.store)
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["b", "a"])
+    }
+
+    @Test
+    @MainActor
+    func refreshingTheUsageSnapshotInvalidatesReadersOfTheFilteredList() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let vm = try await signedInViewModel(harness, defaults)
+
+        vm.refreshUsageSnapshot(in: harness.store)
+        harness.store.recordUsage(for: "b")
+        harness.store.recordUsage(for: "b")
+
+        let changed = ChangeFlag()
+        let first = withObservationTracking {
+            vm.filteredItems(in: harness.store).map(\.id)
+        } onChange: {
+            changed.fire()
+        }
+        #expect(first == ["a", "b"])
+        #expect(!changed.isSet)
+
+        vm.refreshUsageSnapshot(in: harness.store)
+        #expect(changed.isSet)
         #expect(vm.filteredItems(in: harness.store).map(\.id) == ["b", "a"])
     }
 

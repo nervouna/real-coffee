@@ -40,6 +40,7 @@ final class VaultSplitViewModel {
         didSet { usageSnapshot = nil }
     }
     @ObservationIgnored private var usageSnapshot: [String: Int]?
+    private var usageSnapshotRevision: Int = 0
     var selectedItemId: String? {
         didSet {
             if oldValue != selectedItemId {
@@ -200,6 +201,7 @@ final class VaultSplitViewModel {
 
     func refreshUsageSnapshot(in store: VaultStore) {
         usageSnapshot = store.frecency.mapValues { Int($0.useCount) }
+        usageSnapshotRevision &+= 1
     }
 
     private func usageCounts(in store: VaultStore) -> [String: Int] {
@@ -210,6 +212,7 @@ final class VaultSplitViewModel {
     }
 
     func filteredItems(in store: VaultStore) -> [FfiVaultItem] {
+        _ = usageSnapshotRevision
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedQuery.isEmpty {
             let source = selectedSection == .trash ? store.deletedItems : store.items
