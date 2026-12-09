@@ -136,8 +136,24 @@ enum SessionState {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionEpoch(u64);
+
+impl From<u64> for SessionEpoch {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl From<SessionEpoch> for u64 {
+    fn from(value: SessionEpoch) -> Self {
+        value.0
+    }
+}
+
 struct InnerState {
     epoch: u64,
+    session_epoch: u64,
     session: SessionState,
 }
 
@@ -170,6 +186,7 @@ impl VaultEngine {
             client,
             state: RwLock::new(InnerState {
                 epoch: 0,
+                session_epoch: 0,
                 session: initial_session,
             }),
             write_generation: AtomicU64::new(0),
@@ -196,6 +213,10 @@ impl VaultEngine {
             SessionState::Locked { .. } => VaultStatus::Locked,
             SessionState::Unlocked { .. } => VaultStatus::Unlocked,
         }
+    }
+
+    pub fn session_epoch(&self) -> Result<SessionEpoch, CoreError> {
+        Ok(SessionEpoch(self.read_state()?.session_epoch))
     }
 
     fn read_state(&self) -> Result<RwLockReadGuard<'_, InnerState>, CoreError> {
@@ -359,6 +380,7 @@ impl VaultEngine {
         )?;
         self.record_local_write();
         guard.epoch = guard.epoch.wrapping_add(1);
+        guard.session_epoch = guard.session_epoch.wrapping_add(1);
         guard.session = SessionState::Unlocked {
             account,
             auth: Some(auth),
@@ -489,6 +511,7 @@ impl VaultEngine {
 
     pub fn lock(&self) -> Result<(), CoreError> {
         let mut guard = self.write_state()?;
+        guard.session_epoch = guard.session_epoch.wrapping_add(1);
         let prev = std::mem::replace(&mut guard.session, SessionState::SignedOut);
         match prev {
             SessionState::Unlocked {
@@ -511,6 +534,7 @@ impl VaultEngine {
     pub fn sign_out(&self) -> Result<(), CoreError> {
         let mut guard = self.write_state()?;
         guard.epoch = guard.epoch.wrapping_add(1);
+        guard.session_epoch = guard.session_epoch.wrapping_add(1);
         let prev = std::mem::replace(&mut guard.session, SessionState::SignedOut);
         drop(prev);
         self.storage.clear_all()?;
@@ -636,10 +660,14 @@ impl VaultEngine {
         decrypt_folder(&folder, user_key)
     }
 
-    pub async fn create_item(&self, item: &NewVaultItem) -> Result<VaultItem, CoreError> {
+    pub async fn create_item(
+        &self,
+        item: &NewVaultItem,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<VaultItem, CoreError> {
         let (epoch, access_token, refresh_token, request) = {
             let guard = self.read_state()?;
-            let user_key = unlocked_key(&guard)?;
+            let user_key = unlocked_key_expecting(&guard, expected_epoch)?;
             let (access_token, refresh_token) = unlocked_tokens(&guard)?;
             let mut req = encrypt_new_item(item, user_key)?;
             if req.encrypted_for.is_none() {
@@ -667,10 +695,14 @@ impl VaultEngine {
         decrypt_cipher(&created, user_key)
     }
 
-    pub async fn update_item(&self, item: &VaultItem) -> Result<VaultItem, CoreError> {
+    pub async fn update_item(
+        &self,
+        item: &VaultItem,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<VaultItem, CoreError> {
         let (epoch, access_token, refresh_token, request) = {
             let guard = self.read_state()?;
-            let user_key = unlocked_key(&guard)?;
+            let user_key = unlocked_key_expecting(&guard, expected_epoch)?;
             let (access_token, refresh_token) = unlocked_tokens(&guard)?;
             let existing = self
                 .storage
@@ -716,10 +748,14 @@ impl VaultEngine {
         decrypt_cipher(&updated, user_key)
     }
 
-    pub async fn soft_delete_item(&self, item_id: &str) -> Result<(), CoreError> {
+    pub async fn soft_delete_item(
+        &self,
+        item_id: &str,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<(), CoreError> {
         let (epoch, access_token, refresh_token) = {
             let guard = self.read_state()?;
-            let _ = unlocked_key(&guard)?;
+            let _ = unlocked_key_expecting(&guard, expected_epoch)?;
             let (access_token, refresh_token) = unlocked_tokens(&guard)?;
             if self.storage.get_cipher(item_id)?.is_none() {
                 return Err(CoreError::NotFound(format!("cipher {item_id} not found")));
@@ -746,10 +782,14 @@ impl VaultEngine {
         Ok(())
     }
 
-    pub async fn restore_item(&self, item_id: &str) -> Result<VaultItem, CoreError> {
+    pub async fn restore_item(
+        &self,
+        item_id: &str,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<VaultItem, CoreError> {
         let (epoch, access_token, refresh_token) = {
             let guard = self.read_state()?;
-            let _ = unlocked_key(&guard)?;
+            let _ = unlocked_key_expecting(&guard, expected_epoch)?;
             let (access_token, refresh_token) = unlocked_tokens(&guard)?;
             if self.storage.get_cipher(item_id)?.is_none() {
                 return Err(CoreError::NotFound(format!("cipher {item_id} not found")));
@@ -786,10 +826,14 @@ impl VaultEngine {
         decrypt_cipher(&cipher, user_key)
     }
 
-    pub async fn delete_item(&self, item_id: &str) -> Result<(), CoreError> {
+    pub async fn delete_item(
+        &self,
+        item_id: &str,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<(), CoreError> {
         let (epoch, access_token, refresh_token) = {
             let guard = self.read_state()?;
-            let _ = unlocked_key(&guard)?;
+            let _ = unlocked_key_expecting(&guard, expected_epoch)?;
             let (access_token, refresh_token) = unlocked_tokens(&guard)?;
             if self.storage.get_cipher(item_id)?.is_none() {
                 return Err(CoreError::NotFound(format!("cipher {item_id} not found")));
@@ -815,10 +859,14 @@ impl VaultEngine {
         Ok(())
     }
 
-    pub async fn create_folder(&self, name: &str) -> Result<VaultFolder, CoreError> {
+    pub async fn create_folder(
+        &self,
+        name: &str,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<VaultFolder, CoreError> {
         let (epoch, access_token, refresh_token, request) = {
             let guard = self.read_state()?;
-            let user_key = unlocked_key(&guard)?;
+            let user_key = unlocked_key_expecting(&guard, expected_epoch)?;
             let (access_token, refresh_token) = unlocked_tokens(&guard)?;
             let req: FolderRequest = encrypt_folder_request(name, user_key)?;
             (guard.epoch, access_token, refresh_token, req)
@@ -867,6 +915,7 @@ impl VaultEngine {
     pub async fn create_passkey(
         &self,
         spec: &VaultCreatePasskeySpec,
+        expected_epoch: Option<SessionEpoch>,
     ) -> Result<VaultCreatePasskeyOutcome, CoreError> {
         let mut items = self.list_items()?;
         let norm_rp_id = normalize_rp_id(&spec.request.rp_id)?;
@@ -893,11 +942,11 @@ impl VaultEngine {
         let item = if let Some(target_item_id) = spec.target_item_id.as_deref() {
             let existing = self.get_item(target_item_id)?;
             let updated = attach_passkey_to_item(&existing, &response, &request.user_name)?;
-            self.update_item(&updated).await?
+            self.update_item(&updated, expected_epoch).await?
         } else {
             let new_item =
                 build_login_item_for_passkey(&request, &response, spec.item_name.as_deref())?;
-            self.create_item(&new_item).await?
+            self.create_item(&new_item, expected_epoch).await?
         };
 
         Ok(VaultCreatePasskeyOutcome { item, response })
@@ -906,6 +955,7 @@ impl VaultEngine {
     pub async fn assert_passkey(
         &self,
         spec: &VaultAssertPasskeySpec,
+        expected_epoch: Option<SessionEpoch>,
     ) -> Result<VaultAssertPasskeyOutcome, CoreError> {
         let items = self.list_items()?;
         let (item, cred_idx, cred) = select_passkey_in_items(
@@ -917,7 +967,7 @@ impl VaultEngine {
         let response = core_assert_passkey(cred, &spec.request)?;
         let saved_item = if response.counter_updated {
             let next_item = apply_asserted_passkey_to_item(item, cred_idx, &response)?;
-            self.update_item(&next_item).await?
+            self.update_item(&next_item, expected_epoch).await?
         } else {
             item.clone()
         };
@@ -992,6 +1042,19 @@ fn unlocked_key(guard: &InnerState) -> Result<&UserKey, CoreError> {
         SessionState::SignedOut => Err(CoreError::SignedOut),
         SessionState::Locked { .. } => Err(CoreError::VaultLocked),
         SessionState::Unlocked { user_key, .. } => Ok(user_key),
+    }
+}
+
+fn unlocked_key_expecting(
+    guard: &InnerState,
+    expected_epoch: Option<SessionEpoch>,
+) -> Result<&UserKey, CoreError> {
+    let user_key = unlocked_key(guard)?;
+    match expected_epoch {
+        Some(SessionEpoch(expected)) if expected != guard.session_epoch => {
+            Err(CoreError::VaultLocked)
+        }
+        _ => Ok(user_key),
     }
 }
 

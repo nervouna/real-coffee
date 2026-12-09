@@ -1427,7 +1427,7 @@ async fn create_core_kinds_via_rc_core(engine: &VaultEngine, report: &mut Report
     ];
     for (case, build) in builders {
         let (new_item, requested) = build();
-        match engine.create_item(&new_item).await {
+        match engine.create_item(&new_item, None).await {
             Ok(created) => items.push(RcItem {
                 case,
                 id: created.id,
@@ -1534,7 +1534,7 @@ async fn apply_login_edit(engine: &VaultEngine, item: &mut OfficialItem) -> Test
         .ok_or("rc-core read no login payload to edit")?;
     login.password = Some(SecretString::new(LOGIN_EDIT_PASSWORD));
     engine
-        .update_item(&existing)
+        .update_item(&existing, None)
         .await
         .map_err(|err| format!("update_item failed: {err}"))?;
     item.requested["name"] = json!(LOGIN_EDIT_NAME);
@@ -1556,7 +1556,7 @@ async fn apply_secure_note_edit(engine: &VaultEngine, item: &mut OfficialItem) -
         .ok_or("rc-core read no custom field to edit")?;
     field.value = VaultFieldValue::Hidden(Some(SecretString::new(SECURE_NOTE_EDIT_FIELD_VALUE)));
     engine
-        .update_item(&existing)
+        .update_item(&existing, None)
         .await
         .map_err(|err| format!("update_item failed: {err}"))?;
     item.requested["name"] = json!(SECURE_NOTE_EDIT_NAME);
@@ -1577,7 +1577,7 @@ async fn apply_card_edit(engine: &VaultEngine, item: &mut OfficialItem) -> TestR
         .ok_or("rc-core read no card payload to edit")?;
     card.number = Some(SecretString::new(CARD_EDIT_NUMBER));
     engine
-        .update_item(&existing)
+        .update_item(&existing, None)
         .await
         .map_err(|err| format!("update_item failed: {err}"))?;
     item.requested["name"] = json!(CARD_EDIT_NAME);
@@ -1598,7 +1598,7 @@ async fn apply_identity_edit(engine: &VaultEngine, item: &mut OfficialItem) -> T
         .ok_or("rc-core read no identity payload to edit")?;
     identity.ssn = Some(SecretString::new(IDENTITY_EDIT_SSN));
     engine
-        .update_item(&existing)
+        .update_item(&existing, None)
         .await
         .map_err(|err| format!("update_item failed: {err}"))?;
     item.requested["name"] = json!(IDENTITY_EDIT_NAME);
@@ -1614,7 +1614,7 @@ async fn apply_ssh_key_edit(engine: &VaultEngine, item: &mut OfficialItem) -> Te
     SSH_EDIT_NAME.clone_into(&mut existing.name);
     existing.notes = Some(SecretString::new(SSH_EDIT_NOTES));
     engine
-        .update_item(&existing)
+        .update_item(&existing, None)
         .await
         .map_err(|err| format!("update_item failed: {err}"))?;
     item.requested["name"] = json!(SSH_EDIT_NAME);

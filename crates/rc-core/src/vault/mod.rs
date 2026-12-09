@@ -7,7 +7,9 @@ mod engine;
 mod tests;
 
 #[cfg(feature = "native")]
-pub use engine::{DeviceInfo, SessionTokens, SignInOutcome, SyncSummary, VaultEngine, VaultStatus};
+pub use engine::{
+    DeviceInfo, SessionEpoch, SessionTokens, SignInOutcome, SyncSummary, VaultEngine, VaultStatus,
+};
 #[cfg(feature = "native")]
 pub type VaultService = VaultEngine;
 
