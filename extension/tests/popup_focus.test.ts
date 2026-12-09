@@ -6,6 +6,7 @@ import type { VaultItem, VaultStatus } from "../src/shared/types.ts";
 import {
   MockDocument,
   MockElement,
+  MockEvent,
   MockHTMLInputElement,
   installDomGlobals,
 } from "./content/domShim.ts";
@@ -118,13 +119,16 @@ test("TOTP ticks on the Settings tab keep the focused input and never rebuild th
     }
 
     assert.equal(h.controller.getState().totpByItemId[loginItem.id]?.remainingSeconds, 10);
-    assert.equal(field(h.root, "set-server"), input);
+    assert.ok(field(h.root, "set-server") === input, "the input was replaced");
     assert.ok(input.isConnected);
-    assert.equal(h.doc.activeElement, input);
+    assert.ok(h.doc.activeElement === input, "focus is not on the expected input");
     assert.equal(input.value, "https://typed.example");
     assert.equal(input.selectionStart, 7);
     assert.equal(input.selectionEnd, 7);
-    assert.deepEqual([...h.root.childNodes], before);
+    assert.ok(
+      h.root.childNodes.length === before.length && h.root.childNodes.every((node, i) => node === before[i]),
+      "the root was rebuilt",
+    );
   } finally {
     h.teardown();
   }
@@ -173,7 +177,7 @@ for (const scenario of noticeCases) {
 
       assert.ok(h.root.querySelector(".notice"), "notice not rendered");
       const after = field(h.root, scenario.fieldId);
-      assert.equal(h.doc.activeElement, after);
+      assert.ok(h.doc.activeElement === after, "focus is not on the expected input");
       assert.equal(after.value, "typed value");
       assert.equal(after.selectionStart, 2);
       assert.equal(after.selectionEnd, 5);
@@ -200,6 +204,27 @@ test("every input, select and textarea in the item form has an id", async () => 
       controls.filter((node) => node.id === "").map((node) => node.tagName),
       [],
     );
+  } finally {
+    h.teardown();
+  }
+});
+
+test("a value the controller normalizes on change replaces the typed value and keeps focus", async () => {
+  const h = mount(unlockedStatus);
+  try {
+    await settle();
+    await h.controller.setActiveViewTab("generator");
+    await settle();
+
+    const input = field(h.root, "gen-length");
+    typeInto(input, "256", 3);
+    input.dispatchEvent(new MockEvent("change", { bubbles: true }));
+    await settle();
+
+    assert.equal(h.controller.getState().passwordOptions.length, 128);
+    const rendered = field(h.root, "gen-length");
+    assert.equal(rendered.value, "128");
+    assert.ok(h.doc.activeElement === rendered, "focus is not on the expected input");
   } finally {
     h.teardown();
   }

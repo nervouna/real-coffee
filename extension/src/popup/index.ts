@@ -46,11 +46,23 @@ function renderPopup(
   clearEl(root);
   buildPopup(root, state, controller);
   restoreFocus(root, focus);
+  recordRenderedValues(root);
+}
+
+const renderedValues = new WeakMap<Element, string>();
+
+function recordRenderedValues(root: HTMLElement): void {
+  for (const tag of ["input", "textarea"]) {
+    for (const node of Array.from(root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(tag))) {
+      renderedValues.set(node, node.value);
+    }
+  }
 }
 
 interface FocusSnapshot {
   id: string;
   value: string;
+  renderedValue: string | undefined;
   start: number | null;
   end: number | null;
   direction: "forward" | "backward" | "none" | null;
@@ -83,6 +95,7 @@ function captureFocus(root: HTMLElement): FocusSnapshot | null {
   return {
     id: active.id,
     value: active.value,
+    renderedValue: renderedValues.get(active),
     start: active.selectionStart ?? null,
     end: active.selectionEnd ?? null,
     direction: active.selectionDirection ?? null,
@@ -97,10 +110,17 @@ function restoreFocus(root: HTMLElement, snapshot: FocusSnapshot | null): void {
   if (!target || target.disabled) {
     return;
   }
-  if (target.value !== snapshot.value) {
+  const stateChangedValue =
+    snapshot.renderedValue !== undefined &&
+    target.value !== snapshot.renderedValue &&
+    target.value !== snapshot.value;
+  if (!stateChangedValue && target.value !== snapshot.value) {
     target.value = snapshot.value;
   }
   target.focus();
+  if (stateChangedValue) {
+    return;
+  }
   if (snapshot.start !== null && snapshot.end !== null) {
     target.setSelectionRange(snapshot.start, snapshot.end, snapshot.direction ?? undefined);
   }

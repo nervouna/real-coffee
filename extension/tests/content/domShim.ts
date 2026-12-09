@@ -180,6 +180,10 @@ export class MockNode {
     return false;
   }
 
+  get firstChild(): MockNode | null {
+    return this.childNodes[0] ?? null;
+  }
+
   appendChild<T extends MockNode>(child: T): T {
     if (child.parentNode) {
       child.parentNode.removeChild(child);
