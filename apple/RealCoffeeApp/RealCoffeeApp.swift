@@ -110,12 +110,6 @@ struct RealCoffeeApp: App {
                 }
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled(store.status != .unlocked)
-
-                Button("New API Key") {
-                    splitViewModel.isNewApiKeySheetPresented = true
-                }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-                .disabled(store.status != .unlocked)
             }
 
             CommandGroup(after: .textEditing) {

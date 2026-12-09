@@ -26,11 +26,6 @@ struct MainVaultView: View {
                         Label("Login", systemImage: "person.badge.key")
                     }
                     Button {
-                        splitViewModel.isNewApiKeySheetPresented = true
-                    } label: {
-                        Label("API Key", systemImage: "key.horizontal")
-                    }
-                    Button {
                         splitViewModel.presentedEditorMode = .create(.card)
                     } label: {
                         Label("Card", systemImage: "creditcard")
@@ -81,14 +76,6 @@ struct MainVaultView: View {
         }
         .sheet(isPresented: $splitViewModel.isGeneratorPresented) {
             GeneratorView(store: store)
-        }
-        .sheet(isPresented: $splitViewModel.isNewApiKeySheetPresented) {
-            ApiKeyEditorSheet(
-                store: store,
-                initialFolderId: activeFolderId
-            ) { created in
-                splitViewModel.selectedItemId = created.id
-            }
         }
         .sheet(item: $splitViewModel.presentedEditorMode) { mode in
             ItemEditorSheet(

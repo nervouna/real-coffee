@@ -44,7 +44,6 @@ struct iOSRootView: View {
             } else {
                 splitViewModel.selectedItemId = nil
                 splitViewModel.presentedEditorMode = nil
-                splitViewModel.isNewApiKeySheetPresented = false
                 clipboardBanner.dismiss()
             }
         }

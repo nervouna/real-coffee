@@ -107,10 +107,6 @@ public enum RealCoffeeCore {
         RealCoffeeKit.extractApiKeyNote(item: item)
     }
 
-    public static func buildApiKeyItem(_ spec: NewFfiApiKeyNote) throws -> NewFfiVaultItem {
-        try RealCoffeeKit.buildApiKeyItem(spec: spec)
-    }
-
     public static func analyzeVault(_ items: [FfiVaultItem]) -> FfiWatchtowerReport {
         RealCoffeeKit.analyzeVault(items: items)
     }

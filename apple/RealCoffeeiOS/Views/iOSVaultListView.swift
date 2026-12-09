@@ -141,14 +141,6 @@ struct iOSVaultListView: View {
                     }
                 }
             }
-            .sheet(isPresented: $splitViewModel.isNewApiKeySheetPresented) {
-                iOSApiKeyEditorSheet(
-                    store: store,
-                    initialFolderId: splitViewModel.selectedFolderId
-                ) { created in
-                    splitViewModel.selectedItemId = created.id
-                }
-            }
             .sheet(item: $splitViewModel.presentedEditorMode) { mode in
                 iOSItemEditorSheet(
                     store: store,
@@ -234,11 +226,6 @@ struct iOSVaultListView: View {
                 splitViewModel.presentedEditorMode = .create(.login)
             } label: {
                 Label("New Login", systemImage: "person.badge.key")
-            }
-            Button {
-                splitViewModel.isNewApiKeySheetPresented = true
-            } label: {
-                Label("New API Key", systemImage: "key.horizontal")
             }
             Button {
                 splitViewModel.presentedEditorMode = .create(.card)

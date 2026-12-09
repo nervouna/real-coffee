@@ -22,7 +22,6 @@ struct RootView: View {
             if newStatus != .unlocked {
                 splitViewModel.selectedItemId = nil
                 splitViewModel.presentedEditorMode = nil
-                splitViewModel.isNewApiKeySheetPresented = false
             }
         }
     }
