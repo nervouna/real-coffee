@@ -1,6 +1,5 @@
 use crate::args::{CliCommand, CliError, PasswordSource, TwoFactorSource, usage_text};
 use rc_core::api::{DeviceType, ServerUrl, TwoFactorAuth, VaultwardenClient};
-use rc_core::api_key::{extract_api_key_note, is_credential_key_name};
 use rc_core::crypto::{KdfConfig, normalize_email};
 use rc_core::error::CoreError;
 use rc_core::model::{CipherType, VaultFieldValue, VaultItem};
@@ -78,7 +77,6 @@ struct SearchItemOutput {
     totp: Option<String>,
     notes: Option<String>,
     fields: Vec<FieldOutput>,
-    api_key_fields: Vec<ApiKeyFieldOutput>,
     card: Option<CardOutput>,
     identity: Option<IdentityOutput>,
 }
@@ -88,13 +86,6 @@ struct FieldOutput {
     name: Option<String>,
     kind: &'static str,
     value: Option<String>,
-}
-
-#[derive(Serialize)]
-struct ApiKeyFieldOutput {
-    name: String,
-    secret: bool,
-    value: String,
 }
 
 #[derive(Serialize)]
@@ -658,6 +649,69 @@ fn maybe_secret_str(secret: Option<&SecretString>, reveal: bool) -> Option<Strin
     })
 }
 
+const CREDENTIAL_KEY_EXACT: &[&str] = &[
+    "credential",
+    "apikey",
+    "apitoken",
+    "secretkey",
+    "accesskey",
+    "accesstoken",
+    "authtoken",
+    "bearertoken",
+    "clientsecret",
+    "privatekey",
+    "signingsecret",
+    "webhooksecret",
+    "token",
+    "secret",
+    "key",
+    "pat",
+    "personalaccesstoken",
+    "password",
+    "passwd",
+    "secretaccesskey",
+    "refreshkey",
+    "refreshtoken",
+    "encryptionkey",
+];
+
+const CREDENTIAL_KEY_SUFFIXES: &[&str] = &[
+    "apikey",
+    "apitoken",
+    "secretkey",
+    "accesstoken",
+    "authtoken",
+    "bearertoken",
+    "clientsecret",
+    "privatekey",
+    "signingsecret",
+    "webhooksecret",
+    "token",
+    "secret",
+    "credential",
+];
+
+fn normalize_key_name(name: &str) -> String {
+    name.trim()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_credential_field_name(name: &str) -> bool {
+    let norm = normalize_key_name(name);
+    if norm.is_empty() {
+        return false;
+    }
+    if CREDENTIAL_KEY_EXACT.contains(&norm.as_str()) {
+        return true;
+    }
+    CREDENTIAL_KEY_SUFFIXES
+        .iter()
+        .any(|suffix| norm.ends_with(suffix))
+}
+
 fn format_search_item(item: &VaultItem, reveal: bool) -> SearchItemOutput {
     let login = item.login.as_ref();
     let username = login.and_then(|l| l.username.clone());
@@ -675,7 +729,7 @@ fn format_search_item(item: &VaultItem, reveal: bool) -> SearchItemOutput {
         .map(|field| {
             let (kind, value) = match &field.value {
                 VaultFieldValue::Text(v) => {
-                    let secret_name = field.name.as_deref().is_some_and(is_credential_key_name);
+                    let secret_name = field.name.as_deref().is_some_and(is_credential_field_name);
                     if secret_name && !reveal && v.is_some() {
                         ("text", Some(REDACTED.to_owned()))
                     } else {
@@ -696,21 +750,6 @@ fn format_search_item(item: &VaultItem, reveal: bool) -> SearchItemOutput {
             }
         })
         .collect();
-
-    let api_key_fields = extract_api_key_note(item).map_or_else(Vec::new, |ak| {
-        ak.fields
-            .into_iter()
-            .map(|f| ApiKeyFieldOutput {
-                name: f.name,
-                secret: f.is_secret,
-                value: if f.is_secret && !reveal {
-                    REDACTED.to_owned()
-                } else {
-                    f.value.expose_secret().to_owned()
-                },
-            })
-            .collect()
-    });
 
     let card = item.card.as_ref().map(|c| CardOutput {
         cardholder_name: c.cardholder_name.clone(),
@@ -744,7 +783,6 @@ fn format_search_item(item: &VaultItem, reveal: bool) -> SearchItemOutput {
         totp,
         notes,
         fields,
-        api_key_fields,
         card,
         identity,
     }
