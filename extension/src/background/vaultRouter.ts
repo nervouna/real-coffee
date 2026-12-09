@@ -925,9 +925,6 @@ export class VaultRouter {
     if (message.type === "clipboard:copy") {
       addSecret(message.text);
     }
-    if (message.type === "vault:createApiKeyNote") {
-      addSecret(message.spec?.credential);
-    }
 
     const activity = this.countsAsActivity(message, caller);
     const native = activity ? this.nativeClient.withUserActivity() : this.nativeClient;
@@ -1091,39 +1088,6 @@ export class VaultRouter {
           );
         }
         return { report: await this.standaloneVault.analyzeVault() };
-      }
-      case "vault:isApiKeyNote":
-        return { isApiKeyNote: await this.standaloneVault.isApiKeyNote(message.item) };
-      case "vault:extractApiKeyNote":
-        return { apiKeyNote: await this.standaloneVault.extractApiKeyNote(message.item) };
-      case "vault:createApiKeyNote": {
-        const built = await this.wasmClient.buildApiKeyItem(message.spec);
-        const converted = fromWasmVaultItem({ ...built.item, id: "" });
-        const item = await this.createItem(
-          {
-            organizationId: converted.organizationId,
-            folderId: converted.folderId,
-            cipherType: converted.cipherType,
-            name: converted.name,
-            notes: converted.notes,
-            favorite: converted.favorite,
-            reprompt: converted.reprompt,
-            fields: converted.fields,
-            secureNote: converted.secureNote,
-          },
-          native,
-        );
-        return { item };
-      }
-      case "vault:listApiKeyNotes": {
-        const route = await this.resolveRoute(native);
-        if (route.transport === "native") {
-          throw new VaultError(
-            "unsupported",
-            "API key note listing is only supported in standalone mode",
-          );
-        }
-        return { notes: await this.standaloneVault.listApiKeyNotes() };
       }
       case "vault:listPasskeysForRp":
         if (typeof message.rpId !== "string" || !message.rpId.trim()) {

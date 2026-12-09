@@ -159,16 +159,6 @@ test("WasmClient executes real rc_wasm.wasm operations via ArrayBuffer fallback"
   });
   assert.equal(phrase.passphrase.split(".").length, 5);
 
-  const builtApiKey = await client.buildApiKeyItem({
-    name: "Stripe",
-    credential: "sk_test_1234567890",
-  });
-  const apiItem = { ...builtApiKey.item, id: "api-1" };
-  const isApi = await client.isApiKeyNote({ item: apiItem });
-  assert.equal(isApi.isApiKeyNote, true);
-  const extracted = await client.extractApiKeyNote({ item: apiItem });
-  assert.equal(extracted.apiKeyNote?.itemId, "api-1");
-
   const report = await client.analyzeVault({ items: decrypted.items });
   assert.equal(report.report.totalLogins, 1);
 

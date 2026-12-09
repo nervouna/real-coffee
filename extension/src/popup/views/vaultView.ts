@@ -8,14 +8,10 @@ import { clearEl, createTotpWidget, el } from "./dom.ts";
 const TYPE_FILTERS: Array<{ id: VaultTypeFilter; label: string }> = [
   { id: "all", label: "All" },
   { id: "login", label: "Login" },
-  { id: "apiKey", label: "API-Key" },
   { id: "secureNote", label: "Secure Note" },
 ];
 
 export function renderVaultView(state: PopupState, controller: PopupController): HTMLElement {
-  if (state.itemFormMode === "createApiKey") {
-    return renderQuickApiKeyForm(state, controller);
-  }
   if (state.itemFormMode !== "none") {
     return renderItemForm(state, controller);
   }
@@ -31,12 +27,10 @@ export function renderVaultItemsListInto(
   controller: PopupController,
 ): void {
   clearEl(container);
-  const apiKeySet = new Set(state.apiKeyItemIds);
   const filtered = filterVaultItems(
     state.searchResults,
     state.typeFilter,
     state.folderFilter,
-    apiKeySet,
   );
 
   if (state.searchLoading) {
@@ -60,11 +54,9 @@ export function renderVaultItemsListInto(
     const typeLabel =
       item.cipherType === "login"
         ? "Login"
-        : apiKeySet.has(item.id)
-          ? "API-Key"
-          : item.cipherType === "secureNote"
-            ? "Note"
-            : item.cipherType;
+        : item.cipherType === "secureNote"
+          ? "Note"
+          : item.cipherType;
 
     const subtitle =
       item.username ??
@@ -96,7 +88,7 @@ function renderVaultList(state: PopupState, controller: PopupController): HTMLEl
     type: "search",
     className: "input",
     value: state.searchQuery,
-    placeholder: "Search logins, API keys, notes...",
+    placeholder: "Search logins, notes...",
   });
   searchInput.addEventListener("input", () => {
     void controller.setSearchQuery(searchInput.value);
@@ -110,12 +102,6 @@ function renderVaultList(state: PopupState, controller: PopupController): HTMLEl
         className: "btn btn-primary btn-sm",
         text: "+ Item",
         onClick: () => controller.openCreateItem("createLogin"),
-      }),
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "+ API Key",
-        onClick: () => controller.openCreateItem("createApiKey"),
       }),
     ]),
   ]);
@@ -208,7 +194,6 @@ function renderSecretRow(
 
 function renderItemDetail(state: PopupState, controller: PopupController): HTMLElement {
   const item = state.selectedItem!;
-  const apiView = state.selectedItemApiKey;
   const revealedSet = new Set(state.revealedSecrets);
 
   const head = el("div", { className: "section-header" }, [
@@ -243,61 +228,7 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
 
   const blocks: HTMLElement[] = [head, title];
 
-  if (apiView) {
-    blocks.push(el("span", { className: "chip", text: "API-Key Secure Note" }));
-    if (apiView.providerBaseUrl) {
-      blocks.push(
-        renderSecretRow(
-          "Provider / Base URL",
-          "api:provider",
-          apiView.providerBaseUrl,
-          apiView.providerBaseUrl,
-          state,
-          controller,
-          false,
-        ),
-      );
-    }
-    if (apiView.primarySecret) {
-      blocks.push(
-        renderSecretRow(
-          apiView.primarySecret.name || "API Key",
-          "api:primary",
-          apiView.primarySecret.value,
-          apiView.primarySecret.maskedValue || "••••••••••••",
-          state,
-          controller,
-          true,
-        ),
-      );
-    }
-    if (apiView.header) {
-      blocks.push(
-        renderSecretRow(
-          "Header",
-          "api:header",
-          apiView.header,
-          apiView.header,
-          state,
-          controller,
-          false,
-        ),
-      );
-    }
-    apiView.extraFields.forEach((field, idx) => {
-      blocks.push(
-        renderSecretRow(
-          field.name,
-          `api:extra:${idx}`,
-          field.value,
-          field.maskedValue || "••••••••",
-          state,
-          controller,
-          field.isSecret,
-        ),
-      );
-    });
-  } else if (item.login) {
+  if (item.login) {
     if (item.login.username) {
       blocks.push(
         renderSecretRow(
@@ -386,7 +317,7 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
     }
   }
 
-  if (!apiView && item.fields.length > 0) {
+  if (item.fields.length > 0) {
     item.fields.forEach((field, idx) => {
       const val = field.value ?? "";
       const isHidden = field.fieldType === "hidden";
@@ -423,108 +354,6 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
   }
 
   return el("section", { className: "panel" }, blocks);
-}
-
-function renderQuickApiKeyForm(state: PopupState, controller: PopupController): HTMLElement {
-  const nameInput = el("input", {
-    id: "apikey-name",
-    type: "text",
-    className: "input",
-    placeholder: "e.g. OpenAI Production",
-    attrs: { required: "true" },
-  });
-  const providerInput = el("input", {
-    id: "apikey-provider",
-    type: "text",
-    className: "input",
-    placeholder: "https://api.openai.com/v1",
-  });
-  const keyInput = el("input", {
-    id: "apikey-secret",
-    type: "password",
-    className: "input mono",
-    placeholder: "sk-...",
-    attrs: { required: "true" },
-  });
-  const headerInput = el("input", {
-    id: "apikey-header",
-    type: "text",
-    className: "input mono",
-    placeholder: "Authorization: Bearer",
-  });
-  const notesInput = el("textarea", {
-    id: "apikey-notes",
-    className: "input textarea",
-    placeholder: "Environment, scope, or rotation notes",
-  });
-  const favoriteCheck = el("input", {
-    id: "apikey-favorite",
-    type: "checkbox",
-    checked: false,
-  });
-
-  const folderSelect =
-    !state.foldersUnsupported && state.folders.length > 0
-      ? el("select", { id: "apikey-folder", className: "input" }, [
-          el("option", { value: "", text: "No Folder" }),
-          ...state.folders.map((f) => el("option", { value: f.id, text: f.name })),
-        ])
-      : null;
-
-  const form = el("form", { className: "form-stack" }, [
-    el("div", { className: "section-header" }, [
-      el("h2", { className: "panel-title", text: "New API-Key Note" }),
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Cancel",
-        onClick: () => controller.cancelItemForm(),
-      }),
-    ]),
-    el("label", { className: "field-label", text: "Name", attrs: { for: "apikey-name" } }),
-    nameInput,
-    el("label", {
-      className: "field-label",
-      text: "Provider / Base URL",
-      attrs: { for: "apikey-provider" },
-    }),
-    providerInput,
-    el("label", { className: "field-label", text: "API Key", attrs: { for: "apikey-secret" } }),
-    keyInput,
-    el("label", { className: "field-label", text: "Header", attrs: { for: "apikey-header" } }),
-    headerInput,
-    folderSelect
-      ? el("label", { className: "field-label", text: "Folder", attrs: { for: "apikey-folder" } })
-      : null,
-    folderSelect,
-    el("label", { className: "field-label", text: "Notes", attrs: { for: "apikey-notes" } }),
-    notesInput,
-    el("label", { className: "checkbox-row", attrs: { for: "apikey-favorite" } }, [
-      favoriteCheck,
-      el("span", { text: "Favorite" }),
-    ]),
-    el("button", {
-      type: "submit",
-      className: "btn btn-primary btn-block",
-      text: state.busyAction === "createApiKey" ? "Saving..." : "Save API Key",
-      disabled: state.busyAction === "createApiKey",
-    }),
-  ]);
-
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void controller.saveQuickApiKey({
-      name: nameInput.value,
-      providerBaseUrl: providerInput.value,
-      apiKey: keyInput.value,
-      header: headerInput.value,
-      notes: notesInput.value,
-      favorite: favoriteCheck.checked,
-      folderId: folderSelect?.value || null,
-    });
-  });
-
-  return el("section", { className: "panel" }, [form]);
 }
 
 function fieldTypeLabel(fieldType: ItemFormFieldDraft["fieldType"]): string {

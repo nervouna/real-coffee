@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PopupController } from "../src/popup/controller.ts";
-import {
-  extractApiKeyView,
-  formatTotpCode,
-  formatTotpCountdown,
-} from "../src/popup/format.ts";
+import { formatTotpCode, formatTotpCountdown } from "../src/popup/format.ts";
 import type { VaultItem } from "../src/shared/types.ts";
 import { createMockPopupEnv, makeSummary } from "./popup/mockEnv.ts";
 
@@ -26,34 +22,6 @@ const loginItem: VaultItem = {
     uris: [{ uri: "https://github.com/login", matchType: 0 }],
   },
   secureNote: null,
-  card: null,
-  identity: null,
-  revisionDate: null,
-  creationDate: null,
-  deletedDate: null,
-};
-
-const apiKeyItem: VaultItem = {
-  id: "note-api-1",
-  organizationId: null,
-  folderId: null,
-  cipherType: "secureNote",
-  name: "OpenAI Production",
-  notes: "Org key for backend",
-  favorite: false,
-  reprompt: null,
-  fields: [
-    { name: "API Key", fieldType: "hidden", value: "sk-live-secret-9999", linkedId: null },
-    {
-      name: "Provider / Base URL",
-      fieldType: "text",
-      value: "https://api.openai.com/v1",
-      linkedId: null,
-    },
-    { name: "Header", fieldType: "text", value: "Authorization: Bearer", linkedId: null },
-  ],
-  login: null,
-  secureNote: { noteType: 0 },
   card: null,
   identity: null,
   revisionDate: null,
@@ -103,7 +71,7 @@ test("tab matches load active tab items, fill credentials + auto-copy TOTP, and 
     },
     preferences: { autoCopyTotp: true },
     activeTab: { id: 77, url: "https://github.com/login", title: "Sign in to GitHub" },
-    items: [loginItem, apiKeyItem],
+    items: [loginItem, plainNoteItem],
     matches: [makeSummary(loginItem, true)],
     onMessage: async (req) => {
       if (req.type === "vault:generateTotp") {
@@ -162,7 +130,7 @@ test("tab matches load active tab items, fill credentials + auto-copy TOTP, and 
   assert.ok(pwCopy);
 });
 
-test("vault search, Native-mode API-Key filter fallback, item CRUD, and API-Key note extraction/creation", async () => {
+test("vault search, type filter, and item CRUD", async () => {
   const mock = createMockPopupEnv({
     status: {
       status: "unlocked",
@@ -174,73 +142,20 @@ test("vault search, Native-mode API-Key filter fallback, item CRUD, and API-Key 
       lastSyncAt: null,
       version: "0.1.0",
     },
-    items: [loginItem, apiKeyItem, plainNoteItem],
+    items: [loginItem, plainNoteItem],
     foldersUnsupported: true,
-    apiKeyListUnsupported: true,
   });
 
   const controller = new PopupController(mock.env);
   await controller.initialize();
 
   assert.equal(controller.getState().foldersUnsupported, true);
-  assert.equal(controller.getState().apiKeyListUnsupported, true);
 
-  await controller.setTypeFilter("apiKey");
-  assert.deepEqual(controller.getState().apiKeyItemIds, ["note-api-1"]);
+  controller.setTypeFilter("secureNote");
+  assert.equal(controller.getState().typeFilter, "secureNote");
 
-  await controller.openItemDetail("note-api-1");
-  const apiView = controller.getState().selectedItemApiKey;
-  assert.ok(apiView);
-  assert.equal(apiView.providerBaseUrl, "https://api.openai.com/v1");
-  assert.equal(apiView.header, "Authorization: Bearer");
-  assert.equal(apiView.primarySecret?.value, "sk-live-secret-9999");
-
-  await controller.saveQuickApiKey({
-    name: "Anthropic",
-    providerBaseUrl: "https://api.anthropic.com",
-    apiKey: "sk-ant-123456",
-    header: "x-api-key",
-    notes: "Staging",
-    favorite: true,
-    folderId: null,
-  });
-  assert.equal(
-    mock.calls.runtimeRequests.some((r) => r.type === "vault:createApiKeyNote"),
-    true,
-  );
-  assert.equal(controller.getState().selectedItem?.name, "Anthropic");
-
-  const extracted = extractApiKeyView(apiKeyItem, {
-    itemId: apiKeyItem.id,
-    name: apiKeyItem.name,
-    fields: [
-      {
-        name: "API Key",
-        value: "sk-live-secret-9999",
-        maskedValue: "sk-l••••9999",
-        source: "customFieldHidden",
-        isSecret: true,
-      },
-      {
-        name: "Provider / Base URL",
-        value: "https://api.openai.com/v1",
-        maskedValue: "https://api.openai.com/v1",
-        source: "customFieldText",
-        isSecret: false,
-      },
-      {
-        name: "Header",
-        value: "Authorization: Bearer",
-        maskedValue: "Authorization: Bearer",
-        source: "customFieldText",
-        isSecret: false,
-      },
-    ],
-  });
-  assert.ok(extracted);
-  assert.equal(extracted.providerBaseUrl, "https://api.openai.com/v1");
-  assert.equal(extracted.header, "Authorization: Bearer");
-  assert.equal(extracted.primarySecret?.maskedValue, "sk-l••••9999");
+  await controller.openItemDetail("note-plain-1");
+  assert.equal(controller.getState().selectedItem?.name, "SSH Recovery Instructions");
 
   await controller.saveVaultItem({
     mode: "create",

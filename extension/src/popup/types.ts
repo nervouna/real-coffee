@@ -6,7 +6,6 @@ import type {
 } from "../shared/messages.ts";
 import type {
   ExtensionSettings,
-  ExtractedApiKeyField,
   FieldType,
   PassphraseOptions,
   PasswordOptions,
@@ -20,7 +19,7 @@ import type {
 
 export type PopupTab = "matches" | "vault" | "generator" | "watchtower" | "settings";
 
-export type VaultTypeFilter = "all" | "login" | "apiKey" | "secureNote";
+export type VaultTypeFilter = "all" | "login" | "secureNote";
 
 export type AuthStep = "credentials" | "twoFactor";
 
@@ -28,7 +27,6 @@ export type ItemFormMode =
   | "none"
   | "createLogin"
   | "createSecureNote"
-  | "createApiKey"
   | "editItem";
 
 export interface PopupNotice {
@@ -46,16 +44,6 @@ export interface TotpEntryState {
 
 export interface PopupPreferences {
   autoCopyTotp: boolean;
-}
-
-export interface ApiKeyViewData {
-  itemId: string;
-  name: string;
-  providerBaseUrl: string | null;
-  header: string | null;
-  primarySecret: ExtractedApiKeyField | null;
-  extraFields: ExtractedApiKeyField[];
-  notes: string | null;
 }
 
 export interface ActiveTabInfo {
@@ -112,16 +100,6 @@ export interface SaveVaultItemInput {
   fields: ItemFormFieldDraft[];
 }
 
-export interface QuickApiKeyInput {
-  name: string;
-  providerBaseUrl: string;
-  apiKey: string;
-  header: string;
-  notes: string;
-  favorite: boolean;
-  folderId: string | null;
-}
-
 export interface PopupState {
   loading: boolean;
   busyAction: string | null;
@@ -146,10 +124,7 @@ export interface PopupState {
   foldersUnsupported: boolean;
   searchResults: VaultItemSummary[];
   searchLoading: boolean;
-  apiKeyItemIds: string[];
-  apiKeyListUnsupported: boolean;
   selectedItem: VaultItem | null;
-  selectedItemApiKey: ApiKeyViewData | null;
   revealedSecrets: string[];
   itemFormMode: ItemFormMode;
   editingItem: VaultItem | null;

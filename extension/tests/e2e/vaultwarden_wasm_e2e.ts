@@ -176,19 +176,20 @@ test("extension WASM + StandaloneVault + VaultwardenHttpClient live Vaultwarden 
   assert.equal(createdLogin.name, "Example Cloud WASM");
   assert.equal(createdLogin.login?.password, "INITIAL_WASM_PASS_!23");
 
-  const createdApiKey = await vault.createApiKeyNote({
+  const createdNote = await vault.createItem({
+    cipherType: "secureNote",
     name: "Anthropic WASM Key",
-    credential: "sk-ant-wasm-e2e-secret-999",
-    credentialFieldName: "API Key",
-    extraFields: [
-      { name: "signing_secret", value: "whsec_wasm_888", secret: true },
-      { name: "org_id", value: "org_wasm_123", secret: false },
-    ],
-    notes: "E2E_WASM_API_KEY_NOTE",
+    notes: "E2E_WASM_SECURE_NOTE",
     favorite: false,
+    fields: [
+      { name: "API Key", fieldType: "hidden", value: "sk-ant-wasm-e2e-secret-999" },
+      { name: "signing_secret", fieldType: "hidden", value: "whsec_wasm_888" },
+      { name: "org_id", fieldType: "text", value: "org_wasm_123" },
+    ],
+    secureNote: { noteType: 0 },
   });
-  assert.ok(createdApiKey.id.length > 0);
-  assert.equal(createdApiKey.cipherType, "secureNote");
+  assert.ok(createdNote.id.length > 0);
+  assert.equal(createdNote.cipherType, "secureNote");
 
   const afterCreateSync = await vault.sync();
   assert.equal(afterCreateSync.ciphers, 2);
@@ -233,25 +234,21 @@ test("extension WASM + StandaloneVault + VaultwardenHttpClient live Vaultwarden 
 
   const searchHits = await freshVault.searchItems("Anthropic");
   assert.equal(searchHits.length, 1);
-  assert.equal(searchHits[0]?.id, createdApiKey.id);
+  assert.equal(searchHits[0]?.id, createdNote.id);
 
-  const loadedApi = await freshVault.getItem(createdApiKey.id);
-  assert.equal(loadedApi.notes, "E2E_WASM_API_KEY_NOTE");
-  assert.equal(await freshVault.isApiKeyNote(loadedApi), true);
-  const extractedApi = await freshVault.extractApiKeyNote(loadedApi);
-  assert.ok(extractedApi, "expected extracted API key note");
-  assert.equal(extractedApi.name, "Anthropic WASM Key");
-  assert.equal(extractedApi.fields.length, 3);
-  assert.equal(extractedApi.fields[0]?.name, "API Key");
-  assert.equal(extractedApi.fields[0]?.value, "sk-ant-wasm-e2e-secret-999");
-  assert.equal(extractedApi.fields[1]?.name, "signing_secret");
-  assert.equal(extractedApi.fields[1]?.value, "whsec_wasm_888");
-  assert.equal(extractedApi.fields[2]?.name, "org_id");
-  assert.equal(extractedApi.fields[2]?.value, "org_wasm_123");
-
-  const apiNotes = await freshVault.listApiKeyNotes();
-  assert.equal(apiNotes.length, 1);
-  assert.equal(apiNotes[0]?.itemId, createdApiKey.id);
+  const loadedNote = await freshVault.getItem(createdNote.id);
+  assert.equal(loadedNote.notes, "E2E_WASM_SECURE_NOTE");
+  assert.equal(loadedNote.name, "Anthropic WASM Key");
+  assert.equal(loadedNote.fields.length, 3);
+  assert.equal(loadedNote.fields[0]?.name, "API Key");
+  assert.equal(loadedNote.fields[0]?.fieldType, "hidden");
+  assert.equal(loadedNote.fields[0]?.value, "sk-ant-wasm-e2e-secret-999");
+  assert.equal(loadedNote.fields[1]?.name, "signing_secret");
+  assert.equal(loadedNote.fields[1]?.fieldType, "hidden");
+  assert.equal(loadedNote.fields[1]?.value, "whsec_wasm_888");
+  assert.equal(loadedNote.fields[2]?.name, "org_id");
+  assert.equal(loadedNote.fields[2]?.fieldType, "text");
+  assert.equal(loadedNote.fields[2]?.value, "org_wasm_123");
 
   const directProof = await wasm.deriveLoginProof({ email, masterPassword, kdf });
   const directLogin = await http.login({
@@ -362,9 +359,8 @@ test("extension WASM + StandaloneVault + VaultwardenHttpClient live Vaultwarden 
 
   const afterUnlockLogin = await freshVault.getItem(createdLogin.id);
   assert.equal(afterUnlockLogin.login?.password, "ROTATED_WASM_PASS_456!");
-  const afterUnlockApiNotes = await freshVault.listApiKeyNotes();
-  assert.equal(afterUnlockApiNotes.length, 1);
-  assert.equal(afterUnlockApiNotes[0]?.fields[0]?.value, "sk-ant-wasm-e2e-secret-999");
+  const afterUnlockNote = await freshVault.getItem(createdNote.id);
+  assert.equal(afterUnlockNote.fields[0]?.value, "sk-ant-wasm-e2e-secret-999");
 
   const persistedLocalJson = JSON.stringify(Object.fromEntries(freshLocal.data.entries()));
   for (const secret of [
@@ -375,7 +371,7 @@ test("extension WASM + StandaloneVault + VaultwardenHttpClient live Vaultwarden 
     "987654-PIN",
     "sk-ant-wasm-e2e-secret-999",
     "whsec_wasm_888",
-    "E2E_WASM_API_KEY_NOTE",
+    "E2E_WASM_SECURE_NOTE",
     LOGIN_TOTP_SEED,
   ]) {
     assert.equal(

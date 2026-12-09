@@ -1,10 +1,8 @@
 import { redactSecrets, safeErrorMessage } from "../shared/redact.ts";
 import type {
-  ApiKeyNote,
   CipherType,
   FieldType,
   MatchedField,
-  NewApiKeyNote,
   NewVaultItem,
   PassphraseOptions,
   PasswordOptions,
@@ -806,23 +804,6 @@ export class WasmClient {
 
   generatePassphrase(params: PassphraseOptions = {}): Promise<{ passphrase: string }> {
     return this.invoke("generatePassphrase", params);
-  }
-
-  isApiKeyNote(params: { item: WasmVaultItem }): Promise<{ isApiKeyNote: boolean }> {
-    return this.invoke("isApiKeyNote", params);
-  }
-
-  extractApiKeyNote(params: { item: WasmVaultItem }): Promise<{ apiKeyNote: ApiKeyNote | null }> {
-    return this.invoke("extractApiKeyNote", params);
-  }
-
-  buildApiKeyItem(params: NewApiKeyNote): Promise<{ item: WasmNewVaultItem }> {
-    const secrets = [
-      params.credential,
-      params.notes ?? "",
-      ...(params.extraFields ?? []).map((f) => f.value),
-    ].filter((v) => v.length > 0);
-    return this.invoke("buildApiKeyItem", params, secrets);
   }
 
   analyzeVault(params: { items: WasmVaultItem[] }): Promise<{ report: WatchtowerReport }> {

@@ -59,15 +59,15 @@ test("StandaloneVault full lifecycle: prelogin, login, 2FA, sync, decrypt, match
     })
   ).cipherRequest;
 
-  const encryptedApiNoteReq = (
+  const encryptedNoteReq = (
     await wasm.encryptNewItem({
       userKey: userKeyB64,
-      item: (
-        await wasm.buildApiKeyItem({
-          name: "OpenAI",
-          credential: "sk-proj-secret123456",
-        })
-      ).item,
+      item: {
+        cipherType: 2,
+        name: "OpenAI",
+        fields: [{ name: "token", fieldType: 1, value: "sk-proj-secret123456" }],
+        secureNote: { noteType: 0 },
+      },
     })
   ).cipherRequest;
 
@@ -90,14 +90,14 @@ test("StandaloneVault full lifecycle: prelogin, login, 2FA, sync, decrypt, match
     },
     {
       object: "cipher",
-      id: "cipher-api",
+      id: "cipher-note",
       folderId: null,
-      type: encryptedApiNoteReq.type,
-      name: encryptedApiNoteReq.name,
-      notes: encryptedApiNoteReq.notes,
-      favorite: encryptedApiNoteReq.favorite,
-      fields: encryptedApiNoteReq.fields,
-      secureNote: encryptedApiNoteReq.secureNote,
+      type: encryptedNoteReq.type,
+      name: encryptedNoteReq.name,
+      notes: encryptedNoteReq.notes,
+      favorite: encryptedNoteReq.favorite,
+      fields: encryptedNoteReq.fields,
+      secureNote: encryptedNoteReq.secureNote,
       revisionDate: "2026-05-01T00:00:00Z",
     },
   ];
@@ -363,10 +363,6 @@ test("StandaloneVault full lifecycle: prelogin, login, 2FA, sync, decrypt, match
   );
   assert.equal((lastUpdatedBody.passwordHistory as unknown[]).length, 1);
 
-  const apiNotes = await vault.listApiKeyNotes();
-  assert.equal(apiNotes.length, 1);
-  assert.equal(apiNotes[0]?.itemId, "cipher-api");
-
   const report = await vault.analyzeVault();
   assert.equal(report.totalLogins, 2);
 
@@ -568,15 +564,15 @@ test("StandaloneVault supports loopback HTTP, remember-device 2FA token, Argon2i
   });
   assert.equal(rawTotp.code, "287082");
 
-  const apiItem = await vault.createApiKeyNote({
+  const noteItem = await vault.createItem({
+    cipherType: "secureNote",
     name: "Cloudflare",
-    credential: "cf_secret_1234567890",
+    fields: [{ name: "token", fieldType: "hidden", value: "cf_secret_1234567890" }],
+    secureNote: { noteType: 0 },
   });
-  assert.equal(apiItem.id, "cf-api-1");
-  assert.equal(apiItem.cipherType, "secureNote");
-  assert.equal(await vault.isApiKeyNote(apiItem), true);
-  const extracted = await vault.extractApiKeyNote(apiItem);
-  assert.equal(extracted?.fields[0]?.maskedValue, "cf_s••••7890");
+  assert.equal(noteItem.id, "cf-api-1");
+  assert.equal(noteItem.cipherType, "secureNote");
+  assert.equal(noteItem.fields[0]?.value, "cf_secret_1234567890");
 
   const searchHits = await vault.searchItems("cloud");
   assert.equal(searchHits.length, 1);
