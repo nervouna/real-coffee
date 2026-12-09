@@ -312,6 +312,7 @@ final class VaultSplitViewModel {
 
     private func selectItemInAllItems(id: String, in store: VaultStore) {
         selectedSection = .allItems
+        selectedFolderId = nil
         searchQuery = ""
         selectedItemId = id
         store.recordUserActivity()
