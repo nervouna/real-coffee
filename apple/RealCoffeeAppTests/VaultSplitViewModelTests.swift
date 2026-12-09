@@ -104,6 +104,33 @@ struct VaultSplitViewModelTests {
 
     @Test
     @MainActor
+    func mostUsedCountsFillsRecordedAsUsage() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        harness.engine.storedItems = [
+            TestFixtures.login(id: "a", name: "Alpha"),
+            TestFixtures.login(id: "b", name: "Bravo"),
+            TestFixtures.login(id: "c", name: "Charlie"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let vm = VaultSplitViewModel(userDefaults: defaults)
+        vm.selectedSection = .allItems
+        harness.store.recordUsage(for: "c")
+        harness.store.recordUsage(for: "c")
+        harness.store.recordUsage(for: "b")
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["c", "b", "a"])
+    }
+
+    @Test
+    @MainActor
     func selectingNameOnAFreshViewModelListsAToZAndTheOrderPickerStillReversesIt() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
