@@ -180,6 +180,8 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     var publicKeyCoseByCredentialId: [Data: Data] = [:]
     var verifyGate: AutoFillCallGate?
     var profileGate: AutoFillCallGate?
+    var createPasskeyGate: AutoFillCallGate?
+    var deleteFailure: FfiError?
     var itemReadFailure: FfiError?
     private(set) var verifyMasterPasswordCallCount = 0
     private(set) var lastCreatePasskeyRequest: FfiCreatePasskeyRequest?
@@ -353,7 +355,18 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
 
     func softDeleteItem(id: String) throws { throw FfiError.VaultLocked }
     func restoreItem(id: String) throws -> FfiVaultItem { throw FfiError.VaultLocked }
-    func deleteItem(id: String) throws { throw FfiError.VaultLocked }
+    func deleteItem(id: String) throws {
+        try withLock {
+            if let deleteFailure {
+                throw deleteFailure
+            }
+            guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
+            guard storedItems.contains(where: { $0.id == id }) else {
+                throw FfiError.NotFound(message: "missing")
+            }
+            storedItems.removeAll { $0.id == id }
+        }
+    }
     func createFolder(name: String) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
 
     func listPasskeysForRp(rpId: String, allowCredentialIds: [Data]) throws -> [FfiVaultPasskeyEntry] {
@@ -368,6 +381,16 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     }
 
     func createPasskey(request: FfiCreatePasskeyRequest) throws -> FfiCreatePasskeyOutcome {
+        let outcome = try commitPasskey(request: request)
+        let gate = withLock { createPasskeyGate }
+        gate?.pass()
+        try withLock {
+            guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
+        }
+        return outcome
+    }
+
+    private func commitPasskey(request: FfiCreatePasskeyRequest) throws -> FfiCreatePasskeyOutcome {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             lastCreatePasskeyRequest = request
@@ -489,6 +512,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
 private actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
     private(set) var replacedIdentityCounts: [Int] = []
     private(set) var replacedServices: [Set<String>] = []
+    private(set) var replacedPasskeyCredentialIds: [Set<Data>] = []
     private(set) var removeAllCount = 0
 
     func state() async -> CredentialIdentityStoreState {
@@ -498,6 +522,7 @@ private actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
     func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {
         replacedIdentityCounts.append(identities.count)
         replacedServices.append(Set(identities.map { "\($0.serviceIdentifier.type.rawValue):\($0.serviceIdentifier.identifier)" }))
+        replacedPasskeyCredentialIds.append(Set(identities.compactMap { ($0 as? ASPasskeyCredentialIdentity)?.credentialID }))
     }
 
     func removeAllCredentialIdentities() async throws {
@@ -581,12 +606,13 @@ private struct AutoFillTestHarness {
     }
 
     @MainActor
-    func makeStoreOnSameStorage() async throws -> VaultStore {
+    func makeStoreOnSameStorage(sharingDefaults: Bool = false) async throws -> VaultStore {
         let other = VaultStore(
             environment: environment,
             keychainStore: keychain,
             biometricAuthenticator: AutoFillMockBiometricAuthenticator(),
             clipboardService: ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0),
+            userDefaults: sharingDefaults ? userDefaults : nil,
             engine: engine,
             engineFactory: { [engine] _, _, _, _ in engine },
             credentialIdentitySyncService: CredentialIdentitySyncService(store: RecordingCredentialIdentityStore())
@@ -757,6 +783,73 @@ private func makeFixedClockViewModel(store: VaultStore) -> AutoFillViewModel {
         store: store,
         now: { Date(timeIntervalSince1970: TimeInterval(oneTimeCodeTimestamp)) }
     )
+}
+
+private let orphanRpId = "orphan.example"
+private let orphanUserHandle = Data("orphan-handle".utf8)
+private let orphanClientDataHash = Data(SHA256.hash(data: Data(#"{"type":"webauthn.create","challenge":"b3JwaGFu","origin":"https://orphan.example","crossOrigin":false}"#.utf8)))
+private let orphanService = ASCredentialServiceIdentifier(identifier: orphanRpId, type: .domain)
+
+enum AutoFillRegistrationEnding: String, CaseIterable, Sendable {
+    case userCancel
+    case newRequest
+    case taskCancel
+}
+
+private func orphanRegistrationRequest() -> ASPasskeyCredentialRequest {
+    ASPasskeyCredentialRequest(
+        credentialIdentity: ASPasskeyCredentialIdentity(
+            relyingPartyIdentifier: orphanRpId,
+            userName: "alice",
+            credentialID: Data(),
+            userHandle: orphanUserHandle,
+            recordIdentifier: nil
+        ),
+        clientDataHash: orphanClientDataHash,
+        userVerificationPreference: .discouraged,
+        supportedAlgorithms: [.ES256]
+    )
+}
+
+private func orphanAssertionParameters() -> AutoFillPasskeyRequestParameters {
+    AutoFillPasskeyRequestParameters(
+        relyingPartyIdentifier: orphanRpId,
+        clientDataHash: orphanClientDataHash,
+        userVerificationPreference: .discouraged,
+        allowedCredentials: []
+    )
+}
+
+private func orphanPasskeys(in engine: AutoFillMockVaultEngine) throws -> [FfiVaultPasskeyEntry] {
+    try RealCoffeeCore.findMatchingPasskeys(engine.storedItems, rpId: orphanRpId, allowCredentialIds: [])
+}
+
+@MainActor
+private func unlockedRegistration(
+    _ harness: AutoFillTestHarness,
+    existingItem: FfiVaultItem? = nil
+) async throws -> (viewModel: AutoFillViewModel, responder: MockExtensionResponder, gate: AutoFillCallGate, task: Task<Void, Never>) {
+    harness.engine.storedItems = existingItem.map { [$0] } ?? []
+    try await harness.store.bootstrap()
+    try await harness.store.unlockWithBiometrics()
+    let responder = MockExtensionResponder()
+    let viewModel = AutoFillViewModel(store: harness.store)
+    await viewModel.prepare(
+        serviceIdentifiers: [orphanService],
+        passkeyRegistrationRequest: orphanRegistrationRequest(),
+        responder: responder
+    )
+    let gate = AutoFillCallGate()
+    harness.engine.createPasskeyGate = gate
+    let task = Task { @MainActor in
+        if let existingItem {
+            await viewModel.registerPasskey(onExistingItem: existingItem, responder: responder)
+        } else {
+            await viewModel.registerPasskeyAsNewLogin(responder: responder)
+        }
+    }
+    try await gate.waitUntilEntered()
+    return (viewModel, responder, gate, task)
 }
 
 @Suite
@@ -2705,5 +2798,222 @@ struct AutoFillExtensionTests {
         ))
         #expect(harness.pasteboard.string(forType: .string) == nil)
         #expect(await harness.identityStore.replacedServices.count == before)
+    }
+
+    @Test(arguments: AutoFillRegistrationEnding.allCases)
+    @MainActor
+    func aRegistrationThatEndsWhileCreatingThePasskeyLeavesNoPasskeyInTheVault(_ ending: AutoFillRegistrationEnding) async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let run = try await unlockedRegistration(harness)
+        defer { run.gate.open() }
+
+        switch ending {
+        case .userCancel:
+            run.viewModel.cancel(responder: run.responder)
+        case .newRequest:
+            await run.viewModel.prepare(
+                serviceIdentifiers: [ASCredentialServiceIdentifier(identifier: "other.example", type: .domain)],
+                responder: run.responder
+            )
+        case .taskCancel:
+            run.task.cancel()
+        }
+        run.gate.open()
+        await run.task.value
+
+        #expect(try orphanPasskeys(in: harness.engine).isEmpty)
+        #expect(harness.engine.storedItems.isEmpty)
+        #expect(run.responder.completedPasskeyRegistrations.isEmpty)
+        let expectedCancels = ending == .userCancel ? [ASExtensionError.userCanceled.rawValue] : []
+        #expect(run.responder.cancelledErrors.map(\.code) == expectedCancels)
+        let lastIdentities = try #require(await harness.identityStore.replacedPasskeyCredentialIds.last)
+        #expect(lastIdentities.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func aPasskeyStillBeingRegisteredIsNotOfferedByAnotherProcess() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let run = try await unlockedRegistration(harness)
+        defer { run.gate.open() }
+
+        let otherStore = try await harness.makeStoreOnSameStorage(sharingDefaults: true)
+        #expect(otherStore.status == .unlocked)
+        #expect(try orphanPasskeys(in: harness.engine).count == 1)
+        let otherResponder = MockExtensionResponder()
+        let otherViewModel = AutoFillViewModel(store: otherStore)
+        await otherViewModel.prepare(
+            serviceIdentifiers: [orphanService],
+            passkeyParameters: orphanAssertionParameters(),
+            responder: otherResponder
+        )
+        #expect(otherViewModel.matchingPasskeys.isEmpty)
+
+        run.gate.open()
+        await run.task.value
+        #expect(run.responder.completedPasskeyRegistrations.count == 1)
+        await otherViewModel.prepare(
+            serviceIdentifiers: [orphanService],
+            passkeyParameters: orphanAssertionParameters(),
+            responder: otherResponder
+        )
+        try otherStore.reloadItemsFromSharedStorage()
+        #expect(otherViewModel.matchingPasskeys.count == 1)
+    }
+
+    @Test
+    @MainActor
+    func cancellingAPasskeyAttachedToAnExistingLoginKeepsTheLoginWithoutThePasskey() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let existing = makeAutoFillLogin(
+            id: "orphan-login",
+            name: "Orphan Example",
+            username: "alice",
+            password: "Password!1",
+            uris: [("https://orphan.example", nil)]
+        )
+        let run = try await unlockedRegistration(harness, existingItem: existing)
+        defer { run.gate.open() }
+
+        run.viewModel.cancel(responder: run.responder)
+        run.gate.open()
+        await run.task.value
+
+        #expect(try orphanPasskeys(in: harness.engine).isEmpty)
+        let kept = try #require(harness.engine.storedItems.first { $0.id == "orphan-login" })
+        #expect(kept.login?.password == "Password!1")
+        #expect(kept.login?.fido2Credentials.isEmpty == true)
+        #expect(run.responder.completedPasskeyRegistrations.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func aVaultLockWhileCreatingThePasskeyNeverCompletesOrOffersIt() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let run = try await unlockedRegistration(harness)
+        defer { run.gate.open() }
+
+        try await harness.store.lock()
+        run.gate.open()
+        await run.task.value
+
+        #expect(run.responder.completedPasskeyRegistrations.isEmpty)
+        #expect(run.viewModel.errorMessage != nil)
+        let orphan = try #require(try orphanPasskeys(in: harness.engine).first)
+
+        try await harness.store.unlockWithBiometrics()
+        let identitiesAfterUnlock = try #require(await harness.identityStore.replacedPasskeyCredentialIds.last)
+        #expect(!identitiesAfterUnlock.contains(orphan.credentialIdRaw))
+        await run.viewModel.prepare(
+            serviceIdentifiers: [orphanService],
+            passkeyParameters: orphanAssertionParameters(),
+            responder: run.responder
+        )
+        #expect(run.viewModel.matchingPasskeys.isEmpty)
+
+        try await harness.store.sync()
+        #expect(try orphanPasskeys(in: harness.engine).isEmpty)
+        #expect(run.responder.completedPasskeyRegistrations.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func aFailedCleanupIsReportedAndTheOrphanIsNotOfferedUntilItIsGone() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let run = try await unlockedRegistration(harness)
+        defer { run.gate.open() }
+        harness.engine.deleteFailure = .Network(message: "offline")
+
+        run.viewModel.cancel(responder: run.responder)
+        run.gate.open()
+        await run.task.value
+
+        #expect(run.responder.completedPasskeyRegistrations.isEmpty)
+        #expect(run.viewModel.errorMessage?.contains("offline") == true)
+        let orphan = try #require(try orphanPasskeys(in: harness.engine).first)
+        let identitiesAfterCancel = try #require(await harness.identityStore.replacedPasskeyCredentialIds.last)
+        #expect(!identitiesAfterCancel.contains(orphan.credentialIdRaw))
+
+        await run.viewModel.prepare(
+            serviceIdentifiers: [orphanService],
+            passkeyParameters: orphanAssertionParameters(),
+            responder: run.responder
+        )
+        #expect(run.viewModel.matchingPasskeys.isEmpty)
+
+        let staleIdentityRequest = ASPasskeyCredentialRequest(
+            credentialIdentity: ASPasskeyCredentialIdentity(
+                relyingPartyIdentifier: orphanRpId,
+                userName: "alice",
+                credentialID: orphan.credentialIdRaw,
+                userHandle: orphanUserHandle,
+                recordIdentifier: AutoFillCredentialMapper.passkeyRecordIdentifier(
+                    itemId: orphan.itemId,
+                    credentialIdRaw: orphan.credentialIdRaw
+                )
+            ),
+            clientDataHash: orphanClientDataHash,
+            userVerificationPreference: .discouraged,
+            supportedAlgorithms: [.ES256]
+        )
+        await run.viewModel.prepare(
+            serviceIdentifiers: [orphanService],
+            passkeyAssertionRequest: staleIdentityRequest,
+            responder: run.responder
+        )
+        #expect(run.responder.completedPasskeyAssertions.isEmpty)
+        #expect(run.responder.cancelledErrors.last?.code == ASExtensionError.credentialIdentityNotFound.rawValue)
+
+        try await harness.store.sync()
+        #expect(try orphanPasskeys(in: harness.engine).count == 1)
+        await run.viewModel.prepare(
+            serviceIdentifiers: [orphanService],
+            passkeyParameters: orphanAssertionParameters(),
+            responder: run.responder
+        )
+        #expect(run.viewModel.matchingPasskeys.isEmpty)
+
+        harness.engine.deleteFailure = nil
+        try await harness.store.sync()
+        #expect(try orphanPasskeys(in: harness.engine).isEmpty)
+        #expect(run.responder.completedPasskeyRegistrations.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func settlementDeletesAnOrphanThatTheInMemorySnapshotPredates() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let run = try await unlockedRegistration(harness)
+        defer { run.gate.open() }
+        harness.engine.deleteFailure = .Network(message: "offline")
+        run.viewModel.cancel(responder: run.responder)
+        run.gate.open()
+        await run.task.value
+        let orphanItems = harness.engine.storedItems
+        #expect(try orphanPasskeys(in: harness.engine).count == 1)
+        let pendingKeys = {
+            harness.userDefaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("realcoffee.pendingPasskeyRegistration.") }
+        }
+        #expect(pendingKeys().count == 1)
+
+        harness.engine.deleteFailure = nil
+        harness.engine.storedItems = []
+        let snapshotGate = AutoFillCallGate()
+        defer { snapshotGate.open() }
+        harness.engine.profileGate = snapshotGate
+        let sync = Task { @MainActor in try await harness.store.sync() }
+        try await snapshotGate.waitUntilEntered()
+        harness.engine.storedItems = orphanItems
+        snapshotGate.open()
+        try await sync.value
+
+        #expect(try orphanPasskeys(in: harness.engine).isEmpty)
+        #expect(pendingKeys().isEmpty)
     }
 }

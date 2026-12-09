@@ -884,6 +884,7 @@ public final class VaultStore {
         email = nil
         hasBiometricKeyStored = false
         userDefaults?.removeObject(forKey: DefaultsKey.frecencyMap)
+        PasskeyRegistrationLedger(defaults: userDefaults).removeAll()
     }
 
     private func applySharedSignOut() async {
@@ -975,6 +976,7 @@ public final class VaultStore {
             applyUnlockedSnapshot(snapshot)
             await syncCredentialIdentitiesIfUnlocked()
             recordUserActivity()
+            await settleAbandonedPasskeyRegistrations()
         }
         return result.summary
     }
@@ -1028,6 +1030,105 @@ public final class VaultStore {
     @discardableResult
     public func assertPasskey(_ request: FfiAssertPasskeyRequest) async throws -> FfiAssertPasskeyOutcome {
         try await mutateVault { try $0.assertPasskey(request: request) }
+    }
+
+    public func beginPasskeyRegistration(
+        userHandle: Data,
+        attachesToExistingItem: Bool,
+        now: Date = .now
+    ) -> PasskeyRegistrationTicket {
+        let creation = PasskeyRegistrationLedger.creationDate(for: now)
+        let ticket = PasskeyRegistrationTicket(
+            creationDate: creation.text,
+            fingerprint: PasskeyRegistrationLedger.fingerprint(userHandle: userHandle, creationDate: creation.date),
+            attachesToExistingItem: attachesToExistingItem
+        )
+        passkeyRegistrationLedger.insert(
+            PasskeyRegistrationRecord(
+                fingerprint: ticket.fingerprint,
+                attachesToExistingItem: attachesToExistingItem,
+                startedAtUnixSecs: Int64(now.timeIntervalSince1970),
+                abandoned: false,
+                credentialKey: nil
+            )
+        )
+        return ticket
+    }
+
+    public func endPasskeyRegistration(_ ticket: PasskeyRegistrationTicket) {
+        passkeyRegistrationLedger.remove(fingerprint: ticket.fingerprint)
+    }
+
+    public func abandonPasskeyRegistration(
+        _ ticket: PasskeyRegistrationTicket,
+        createdCredentialId: Data? = nil
+    ) async -> PasskeyRegistrationCleanup {
+        passkeyRegistrationLedger.markAbandoned(fingerprint: ticket.fingerprint, credentialIdRaw: createdCredentialId)
+        let keys = passkeyRegistrationLedger.record(fingerprint: ticket.fingerprint)?.keys
+            ?? [ticket.fingerprint]
+        let outcome = await removeRegisteredPasskey(
+            keys: keys,
+            attachesToExistingItem: ticket.attachesToExistingItem
+        )
+        if case .removed = outcome {
+            passkeyRegistrationLedger.remove(fingerprint: ticket.fingerprint)
+        }
+        await syncCredentialIdentitiesIfUnlocked()
+        return outcome
+    }
+
+    public func withoutQuarantinedPasskeys(_ items: [FfiVaultItem]) -> [FfiVaultItem] {
+        PasskeyRegistrationLedger.withoutCredentials(matching: quarantinedPasskeyFingerprints, in: items)
+    }
+
+    private var passkeyRegistrationLedger: PasskeyRegistrationLedger {
+        PasskeyRegistrationLedger(defaults: userDefaults)
+    }
+
+    private var quarantinedPasskeyFingerprints: Set<String> {
+        passkeyRegistrationLedger.hiddenKeys
+    }
+
+    private func removeRegisteredPasskey(
+        keys fingerprints: Set<String>,
+        attachesToExistingItem: Bool
+    ) async -> PasskeyRegistrationCleanup {
+        do {
+            try reloadItemsFromSharedStorage()
+            let owners = (items + deletedItems).filter { item in
+                item.login?.fido2Credentials.contains { PasskeyRegistrationLedger.matches($0, in: fingerprints) } ?? false
+            }
+            guard !owners.isEmpty else {
+                return .notFound
+            }
+            for owner in owners {
+                if attachesToExistingItem {
+                    var stripped = owner
+                    stripped.login?.fido2Credentials.removeAll { PasskeyRegistrationLedger.matches($0, in: fingerprints) }
+                    try await updateItem(stripped)
+                } else {
+                    try await deleteItem(id: owner.id)
+                }
+            }
+            return .removed
+        } catch {
+            return .failed(error)
+        }
+    }
+
+    private func settleAbandonedPasskeyRegistrations() async {
+        for record in passkeyRegistrationLedger.settleable(now: .now) {
+            let outcome = await removeRegisteredPasskey(
+                keys: record.keys,
+                attachesToExistingItem: record.attachesToExistingItem
+            )
+            switch outcome {
+            case .removed, .notFound:
+                passkeyRegistrationLedger.remove(fingerprint: record.fingerprint)
+            case .failed:
+                continue
+            }
+        }
     }
 
     private func mutateVault<T: Sendable>(
@@ -1153,10 +1254,12 @@ public final class VaultStore {
         }
         let generation = sessionGeneration
         let epoch = sessionEpoch
+        let hidden = quarantinedPasskeyFingerprints
         try? await credentialIdentitySyncService.sync(frecency: frecency, loadingItems: {
             try await BlockingWork.run {
                 try generation.require(epoch)
-                return try activeEngine.listAllItems().filter { $0.deletedDate == nil }
+                let live = try activeEngine.listAllItems().filter { $0.deletedDate == nil }
+                return PasskeyRegistrationLedger.withoutCredentials(matching: hidden, in: live)
             }
         })
     }
