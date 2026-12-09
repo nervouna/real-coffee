@@ -71,11 +71,44 @@ struct VaultSplitViewModelTests {
 
     @Test
     @MainActor
+    func mostUsedDefaultRaisesCopiedItems() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        harness.engine.storedItems = [
+            TestFixtures.login(id: "a", name: "Alpha"),
+            TestFixtures.login(id: "b", name: "Bravo"),
+            TestFixtures.login(id: "c", name: "Charlie"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let vm = VaultSplitViewModel(userDefaults: defaults)
+        vm.selectedSection = .allItems
+        #expect(vm.itemListSort == VaultItemSort(key: .mostUsed, ascending: false))
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["a", "b", "c"])
+
+        _ = harness.store.copySensitive("x", forItemId: "c")
+        _ = harness.store.copySensitive("x", forItemId: "c")
+        _ = harness.store.copySensitive("x", forItemId: "b")
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["c", "b", "a"])
+
+        vm.itemListSort = VaultItemSort(key: .mostUsed, ascending: true)
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["a", "b", "c"])
+    }
+
+    @Test
+    @MainActor
     func newViewModelOnTheSameDefaultsStartsWithTheSavedSort() {
         let (defaults, suite) = isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        #expect(VaultSplitViewModel(userDefaults: defaults).itemListSort == VaultItemSort(key: .name, ascending: true))
+        #expect(VaultSplitViewModel(userDefaults: defaults).itemListSort == VaultItemSort(key: .mostUsed, ascending: false))
 
         let first = VaultSplitViewModel(userDefaults: defaults)
         first.itemListSort = VaultItemSort(key: .created, ascending: false)
@@ -86,7 +119,7 @@ struct VaultSplitViewModelTests {
 
     @Test
     @MainActor
-    func undecodableSavedSortFallsBackToNameAscending() {
+    func undecodableSavedSortFallsBackToMostUsedDescending() {
         let (defaults, suite) = isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(Data("not json".utf8), forKey: VaultSplitViewModel.itemListSortKey)

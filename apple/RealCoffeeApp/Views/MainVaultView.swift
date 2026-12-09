@@ -242,6 +242,7 @@ struct MainVaultView: View {
     private var sortMenu: some View {
         Menu {
             Picker("Sort By", selection: $splitViewModel.itemListSort.key) {
+                Text("Most Used").tag(VaultItemSort.Key.mostUsed)
                 Text("Name").tag(VaultItemSort.Key.name)
                 Text("Date Modified").tag(VaultItemSort.Key.modified)
                 Text("Date Created").tag(VaultItemSort.Key.created)
