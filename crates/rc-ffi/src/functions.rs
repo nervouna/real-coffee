@@ -1,12 +1,10 @@
 use crate::error::FfiError;
 use crate::types::{
-    FfiApiKeyNote, FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCreatePasskeyRequest,
+    FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCreatePasskeyRequest,
     FfiCreatePasskeyResult, FfiFrecencyEntry, FfiPassphraseOptions, FfiPasswordAssessment,
     FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiTotpCode, FfiUriMatchMode,
     FfiVaultFido2Credential, FfiVaultItem, FfiVaultPasskeyEntry, FfiWatchtowerReport,
-    NewFfiApiKeyNote, NewFfiVaultItem,
 };
-use rc_core::api_key::NewApiKeyNote;
 use rc_core::generator::{PassphraseOptions, PasswordOptions};
 use rc_core::model::{VaultFido2Credential, VaultFolder, VaultItem};
 use rc_core::passkey::{AssertPasskeyRequest, CreatePasskeyRequest};
@@ -133,29 +131,6 @@ pub fn matching_items_with_mode(
 #[must_use]
 pub fn uris_match(stored_uri: String, target_uri: String, mode: FfiUriMatchMode) -> bool {
     rc_core::uri::uris_match(&stored_uri, &target_uri, UriMatchMode::from(mode))
-}
-
-#[uniffi::export]
-#[must_use]
-pub fn is_api_key_note(item: FfiVaultItem) -> bool {
-    let core_item = VaultItem::from(item);
-    rc_core::api_key::is_api_key_note(&core_item)
-}
-
-#[uniffi::export]
-#[must_use]
-pub fn extract_api_key_note(item: FfiVaultItem) -> Option<FfiApiKeyNote> {
-    let core_item = VaultItem::from(item);
-    rc_core::api_key::extract_api_key_note(&core_item)
-        .as_ref()
-        .map(FfiApiKeyNote::from)
-}
-
-#[uniffi::export]
-pub fn build_api_key_item(spec: NewFfiApiKeyNote) -> Result<NewFfiVaultItem, FfiError> {
-    let core_spec = NewApiKeyNote::from(spec);
-    let built = rc_core::api_key::build_api_key_item(core_spec)?;
-    Ok(NewFfiVaultItem::from(&built))
 }
 
 #[uniffi::export]

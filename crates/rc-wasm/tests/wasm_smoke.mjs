@@ -273,19 +273,6 @@ const phraseResp = invoke("generatePassphrase", {
 assert.equal(phraseResp.ok, true);
 assert.equal(phraseResp.result.passphrase.split(".").length, 5);
 
-const apiKeyBuildResp = invoke("buildApiKeyItem", {
-  name: "Stripe",
-  credential: "sk_test_1234567890",
-});
-assert.equal(apiKeyBuildResp.ok, true);
-const apiKeyItem = { ...apiKeyBuildResp.result.item, id: "api-1" };
-const isApiResp = invoke("isApiKeyNote", { item: apiKeyItem });
-assert.equal(isApiResp.ok, true);
-assert.equal(isApiResp.result.isApiKeyNote, true);
-const extractedApiResp = invoke("extractApiKeyNote", { item: apiKeyItem });
-assert.equal(extractedApiResp.ok, true);
-assert.equal(extractedApiResp.result.apiKeyNote.itemId, "api-1");
-
 const watchtowerResp = invoke("analyzeVault", {
   items: syncResp.result.items,
 });
