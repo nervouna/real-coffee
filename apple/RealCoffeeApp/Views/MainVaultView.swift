@@ -14,6 +14,9 @@ struct MainVaultView: View {
         } detail: {
             detailColumn
         }
+        .onAppear {
+            splitViewModel.refreshUsageSnapshot(in: store)
+        }
         .onChange(of: splitViewModel.searchFocusRequestToken) { _, _ in
             isSearchFocused = true
         }
