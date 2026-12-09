@@ -3,6 +3,23 @@ import RealCoffeeKit
 import Testing
 @testable import RealCoffee
 
+final class ChangeFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func fire() {
+        lock.lock()
+        defer { lock.unlock() }
+        value = true
+    }
+}
+
 @Suite
 struct VaultSplitViewModelTests {
     @Test
@@ -96,6 +113,7 @@ struct VaultSplitViewModelTests {
         _ = harness.store.copySensitive("x", forItemId: "c")
         _ = harness.store.copySensitive("x", forItemId: "c")
         _ = harness.store.copySensitive("x", forItemId: "b")
+        vm.refreshUsageSnapshot(in: harness.store)
         #expect(vm.filteredItems(in: harness.store).map(\.id) == ["c", "b", "a"])
 
         vm.itemListSort = VaultItemSort(key: .mostUsed, ascending: true)
@@ -347,5 +365,135 @@ struct VaultSplitViewModelTests {
         await vm.deletePermanently(id: "login-1", store: harness.store)
         #expect(harness.store.items.isEmpty)
         #expect(harness.store.deletedItems.isEmpty)
+    }
+
+    @MainActor
+    private func signedInViewModel(
+        _ harness: TestStoreHarness,
+        _ defaults: UserDefaults
+    ) async throws -> VaultSplitViewModel {
+        harness.engine.storedItems = [
+            TestFixtures.login(id: "a", name: "Alpha"),
+            TestFixtures.login(id: "b", name: "Bravo"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let vm = VaultSplitViewModel(userDefaults: defaults)
+        vm.selectedSection = .allItems
+        return vm
+    }
+
+    @Test
+    @MainActor
+    func mostUsedListKeepsItsOrderWhileUsesAreRecordedUntilTheListIsOpenedAgain() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let vm = try await signedInViewModel(harness, defaults)
+
+        vm.refreshUsageSnapshot(in: harness.store)
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["a", "b"])
+
+        harness.store.recordUsage(for: "b")
+        harness.store.recordUsage(for: "b")
+        _ = harness.store.copySensitive("x", forItemId: "b")
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["a", "b"])
+
+        vm.selectedSection = .logins
+        vm.selectedSection = .allItems
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["b", "a"])
+    }
+
+    @Test
+    @MainActor
+    func mostUsedListTakesANewSnapshotOnFolderSortKeyAndOpenChanges() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let vm = try await signedInViewModel(harness, defaults)
+
+        vm.refreshUsageSnapshot(in: harness.store)
+        harness.store.recordUsage(for: "b")
+        vm.selectedFolderId = "folder-1"
+        vm.selectedFolderId = nil
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["b", "a"])
+
+        harness.store.recordUsage(for: "a")
+        harness.store.recordUsage(for: "a")
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["b", "a"])
+        vm.sortKeySelection = .name
+        vm.sortKeySelection = .mostUsed
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["a", "b"])
+
+        harness.store.recordUsage(for: "b")
+        harness.store.recordUsage(for: "b")
+        harness.store.recordUsage(for: "b")
+        vm.refreshUsageSnapshot(in: harness.store)
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["b", "a"])
+    }
+
+    @Test
+    @MainActor
+    func refreshingTheUsageSnapshotInvalidatesReadersOfTheFilteredList() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let vm = try await signedInViewModel(harness, defaults)
+
+        vm.refreshUsageSnapshot(in: harness.store)
+        harness.store.recordUsage(for: "b")
+        harness.store.recordUsage(for: "b")
+
+        let changed = ChangeFlag()
+        let first = withObservationTracking {
+            vm.filteredItems(in: harness.store).map(\.id)
+        } onChange: {
+            changed.fire()
+        }
+        #expect(first == ["a", "b"])
+        #expect(!changed.isSet)
+
+        vm.refreshUsageSnapshot(in: harness.store)
+        #expect(changed.isSet)
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["b", "a"])
+    }
+
+    @Test
+    @MainActor
+    func itemAddedAfterTheSnapshotStillAppearsInMostUsed() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let vm = try await signedInViewModel(harness, defaults)
+
+        vm.refreshUsageSnapshot(in: harness.store)
+        harness.store.recordUsage(for: "a")
+        _ = try await harness.store.createItem(
+            NewFfiVaultItem(
+                organizationId: nil,
+                folderId: nil,
+                cipherType: .secureNote,
+                name: "Zulu",
+                notes: nil,
+                favorite: false,
+                reprompt: nil,
+                fields: [],
+                login: nil,
+                secureNote: FfiVaultSecureNote(noteType: 0),
+                card: nil,
+                identity: nil
+            )
+        )
+        let ids = vm.filteredItems(in: harness.store).map(\.id)
+        #expect(ids.count == 3)
+        #expect(ids.first == "a")
+        #expect(ids.last != "a")
     }
 }

@@ -33,8 +33,14 @@ enum ItemEditorMode: Identifiable {
 @MainActor
 @Observable
 final class VaultSplitViewModel {
-    var selectedSection: VaultSidebarSection = .allItems
-    var selectedFolderId: String?
+    var selectedSection: VaultSidebarSection = .allItems {
+        didSet { usageSnapshot = nil }
+    }
+    var selectedFolderId: String? {
+        didSet { usageSnapshot = nil }
+    }
+    @ObservationIgnored private var usageSnapshot: [String: Int]?
+    private var usageSnapshotRevision: Int = 0
     var selectedItemId: String? {
         didSet {
             if oldValue != selectedItemId {
@@ -59,6 +65,7 @@ final class VaultSplitViewModel {
     static let itemListSortKey = "itemListSort"
     var itemListSort: VaultItemSort {
         didSet {
+            usageSnapshot = nil
             if oldValue != itemListSort,
                let data = try? JSONEncoder().encode(itemListSort) {
                 userDefaults.set(data, forKey: Self.itemListSortKey)
@@ -192,13 +199,26 @@ final class VaultSplitViewModel {
         searchFocusRequestToken &+= 1
     }
 
+    func refreshUsageSnapshot(in store: VaultStore) {
+        usageSnapshot = store.frecency.mapValues { Int($0.useCount) }
+        usageSnapshotRevision &+= 1
+    }
+
+    private func usageCounts(in store: VaultStore) -> [String: Int] {
+        if let usageSnapshot { return usageSnapshot }
+        let counts = store.frecency.mapValues { Int($0.useCount) }
+        usageSnapshot = counts
+        return counts
+    }
+
     func filteredItems(in store: VaultStore) -> [FfiVaultItem] {
+        _ = usageSnapshotRevision
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedQuery.isEmpty {
             let source = selectedSection == .trash ? store.deletedItems : store.items
             return itemListSort.sorted(
                 source.filter { matchesSection($0, section: selectedSection, store: store) },
-                usageCounts: store.frecency.mapValues { Int($0.useCount) }
+                usageCounts: usageCounts(in: store)
             )
         }
         let hits = store.search(
