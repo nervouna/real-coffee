@@ -193,6 +193,8 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         return try body()
     }
 
+    func sessionEpoch() throws -> UInt64 { 0 }
+
     func status() -> FfiVaultStatus { withLock { currentStatus } }
 
     func signIn(
@@ -313,7 +315,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
             return folder
         }
     }
-    func createItem(item: NewFfiVaultItem) throws -> FfiVaultItem {
+    func createItem(item: NewFfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             nextItemNumber += 1
@@ -342,7 +344,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         }
     }
 
-    func updateItem(item: FfiVaultItem) throws -> FfiVaultItem {
+    func updateItem(item: FfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             guard let index = storedItems.firstIndex(where: { $0.id == item.id }) else {
@@ -353,9 +355,9 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         }
     }
 
-    func softDeleteItem(id: String) throws { throw FfiError.VaultLocked }
-    func restoreItem(id: String) throws -> FfiVaultItem { throw FfiError.VaultLocked }
-    func deleteItem(id: String) throws {
+    func softDeleteItem(id: String, expectedEpoch: UInt64?) throws { throw FfiError.VaultLocked }
+    func restoreItem(id: String, expectedEpoch: UInt64?) throws -> FfiVaultItem { throw FfiError.VaultLocked }
+    func deleteItem(id: String, expectedEpoch: UInt64?) throws {
         try withLock {
             if let deleteFailure {
                 throw deleteFailure
@@ -367,7 +369,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
             storedItems.removeAll { $0.id == id }
         }
     }
-    func createFolder(name: String) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
+    func createFolder(name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
 
     func listPasskeysForRp(rpId: String, allowCredentialIds: [Data]) throws -> [FfiVaultPasskeyEntry] {
         try withLock {
@@ -380,7 +382,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         }
     }
 
-    func createPasskey(request: FfiCreatePasskeyRequest) throws -> FfiCreatePasskeyOutcome {
+    func createPasskey(request: FfiCreatePasskeyRequest, expectedEpoch: UInt64?) throws -> FfiCreatePasskeyOutcome {
         let outcome = try commitPasskey(request: request)
         let gate = withLock { createPasskeyGate }
         gate?.pass()
@@ -476,7 +478,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         }
     }
 
-    func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
+    func assertPasskey(request: FfiAssertPasskeyRequest, expectedEpoch: UInt64?) throws -> FfiAssertPasskeyOutcome {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             lastAssertPasskeyRequest = request
