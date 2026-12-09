@@ -268,38 +268,6 @@ export type SignInResult =
   | { status: "unlocked"; vaultStatus: VaultStatus }
   | { status: "twoFactorRequired"; challenge: TwoFactorChallenge };
 
-export type ApiKeyFieldSource = "customFieldHidden" | "customFieldText" | "notesPattern";
-
-export interface ExtractedApiKeyField {
-  name: string;
-  value: string;
-  maskedValue: string;
-  source: ApiKeyFieldSource;
-  isSecret: boolean;
-}
-
-export interface ApiKeyNote {
-  itemId: string;
-  name: string;
-  fields: ExtractedApiKeyField[];
-}
-
-export interface NewApiKeyField {
-  name: string;
-  value: string;
-  secret?: boolean;
-}
-
-export interface NewApiKeyNote {
-  name: string;
-  credential: string;
-  credentialFieldName?: string | null;
-  extraFields?: NewApiKeyField[];
-  notes?: string | null;
-  folderId?: string | null;
-  favorite?: boolean;
-}
-
 export type PasswordStrength = "veryWeak" | "weak" | "fair" | "strong" | "veryStrong";
 
 export type WeakPasswordReason =

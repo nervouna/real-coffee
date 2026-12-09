@@ -6,7 +6,6 @@ import type {
 } from "../../src/shared/messages.ts";
 import {
   DEFAULT_SETTINGS,
-  type ApiKeyNote,
   type ExtensionSettings,
   type TotpCode,
   type VaultFolder,
@@ -29,8 +28,6 @@ export interface MockEnvConfig {
   items?: VaultItem[];
   folders?: VaultFolder[];
   foldersUnsupported?: boolean;
-  apiKeyNotes?: ApiKeyNote[];
-  apiKeyListUnsupported?: boolean;
   watchtowerReport?: WatchtowerReport;
   watchtowerUnsupported?: boolean;
   onMessage?: (
@@ -272,84 +269,6 @@ export function createMockPopupEnv(config: MockEnvConfig): {
           };
           items.set(updated.id, updated);
           return { ok: true, result: { item: structuredClone(updated) } } as RuntimeResponseFor<K>;
-        }
-        case "vault:createApiKeyNote": {
-          const id = `apikey-${items.size + 1}`;
-          const created: VaultItem = {
-            id,
-            organizationId: null,
-            folderId: req.spec.folderId ?? null,
-            cipherType: "secureNote",
-            name: req.spec.name,
-            notes: req.spec.notes ?? null,
-            favorite: req.spec.favorite ?? false,
-            reprompt: null,
-            fields: [
-              {
-                name: req.spec.credentialFieldName ?? "API Key",
-                fieldType: "hidden",
-                value: req.spec.credential,
-                linkedId: null,
-              },
-              ...(req.spec.extraFields ?? []).map((f) => ({
-                name: f.name,
-                fieldType: f.secret ? ("hidden" as const) : ("text" as const),
-                value: f.value,
-                linkedId: null,
-              })),
-            ],
-            login: null,
-            secureNote: { noteType: 0 },
-            card: null,
-            identity: null,
-            revisionDate: "2026-12-05T10:00:00Z",
-            creationDate: "2026-12-05T10:00:00Z",
-            deletedDate: null,
-          };
-          items.set(id, created);
-          return { ok: true, result: { item: structuredClone(created) } } as RuntimeResponseFor<K>;
-        }
-        case "vault:listApiKeyNotes":
-          if (config.apiKeyListUnsupported) {
-            return {
-              ok: false,
-              error: {
-                code: "unsupported",
-                message: "API key note listing is only supported in standalone mode",
-              },
-            } as RuntimeResponseFor<K>;
-          }
-          return {
-            ok: true,
-            result: { notes: structuredClone(config.apiKeyNotes ?? []) },
-          } as RuntimeResponseFor<K>;
-        case "vault:extractApiKeyNote": {
-          const match = (config.apiKeyNotes ?? []).find((n) => n.itemId === req.item.id);
-          if (match) {
-            return {
-              ok: true,
-              result: { apiKeyNote: structuredClone(match) },
-            } as RuntimeResponseFor<K>;
-          }
-          if (req.item.cipherType === "secureNote" && req.item.fields.length > 0) {
-            return {
-              ok: true,
-              result: {
-                apiKeyNote: {
-                  itemId: req.item.id,
-                  name: req.item.name,
-                  fields: req.item.fields.map((f) => ({
-                    name: f.name ?? "API Key",
-                    value: f.value ?? "",
-                    maskedValue: "sk_t••••6789",
-                    source: f.fieldType === "hidden" ? "customFieldHidden" : "customFieldText",
-                    isSecret: f.fieldType === "hidden",
-                  })),
-                },
-              },
-            } as RuntimeResponseFor<K>;
-          }
-          return { ok: true, result: { apiKeyNote: null } } as RuntimeResponseFor<K>;
         }
         case "vault:generatePassword":
           return {

@@ -1,7 +1,5 @@
 import type {
-  ApiKeyNote,
   ExtensionSettings,
-  NewApiKeyNote,
   NewVaultItem,
   PasskeyAssertParams,
   PasskeyAssertResult,
@@ -80,10 +78,6 @@ export type RuntimeRequest =
   | { type: "vault:generatePassword"; options?: PasswordOptions }
   | { type: "vault:generatePassphrase"; options?: PassphraseOptions }
   | { type: "vault:analyzeVault" }
-  | { type: "vault:isApiKeyNote"; item: VaultItem }
-  | { type: "vault:extractApiKeyNote"; item: VaultItem }
-  | { type: "vault:createApiKeyNote"; spec: NewApiKeyNote }
-  | { type: "vault:listApiKeyNotes" }
   | { type: "vault:listPasskeysForRp"; rpId: string; allowCredentialIds?: string[] }
   | { type: "vault:createPasskey"; request: PasskeyCreateParams }
   | { type: "vault:assertPasskey"; request: PasskeyAssertParams }
@@ -122,10 +116,6 @@ export type RuntimeResultMap = {
   "vault:generatePassword": { password: string };
   "vault:generatePassphrase": { passphrase: string };
   "vault:analyzeVault": { report: WatchtowerReport };
-  "vault:isApiKeyNote": { isApiKeyNote: boolean };
-  "vault:extractApiKeyNote": { apiKeyNote: ApiKeyNote | null };
-  "vault:createApiKeyNote": { item: ReleasedVaultItem };
-  "vault:listApiKeyNotes": { notes: ApiKeyNote[] };
   "vault:listPasskeysForRp": { passkeys: PasskeySummary[] };
   "vault:createPasskey": PasskeyCreateResult;
   "vault:assertPasskey": PasskeyAssertResult;

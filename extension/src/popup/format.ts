@@ -1,12 +1,10 @@
 import type {
   ActiveVaultTransport,
-  ApiKeyNote,
-  ExtractedApiKeyField,
   VaultItem,
   VaultItemSummary,
   WeakPasswordReason,
 } from "../shared/types.ts";
-import type { ApiKeyViewData, VaultTypeFilter } from "./types.ts";
+import type { VaultTypeFilter } from "./types.ts";
 
 export function formatTransportLabel(transport: ActiveVaultTransport): string {
   return transport === "native" ? "Desktop Bridge (Touch ID)" : "Standalone WASM";
@@ -73,74 +71,10 @@ export function isWebUrl(url: string | null | undefined): boolean {
   }
 }
 
-function normalizeFieldKey(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9]/g, "");
-}
-
-function isProviderFieldName(name: string): boolean {
-  const norm = normalizeFieldKey(name);
-  return (
-    norm === "provider" ||
-    norm === "baseurl" ||
-    norm === "providerbaseurl" ||
-    norm === "endpoint" ||
-    norm === "apiurl" ||
-    norm === "url"
-  );
-}
-
-function isHeaderFieldName(name: string): boolean {
-  const norm = normalizeFieldKey(name);
-  return norm === "header" || norm === "authheader" || norm === "httpheader";
-}
-
-export function extractApiKeyView(
-  item: VaultItem,
-  apiKeyNote: ApiKeyNote | null,
-): ApiKeyViewData | null {
-  if (!apiKeyNote) {
-    return null;
-  }
-  const primarySecret =
-    apiKeyNote.fields.find((f) => f.isSecret && f.source === "customFieldHidden") ??
-    apiKeyNote.fields.find((f) => f.isSecret) ??
-    null;
-
-  let providerBaseUrl: string | null = null;
-  let header: string | null = null;
-  const extraFields: ExtractedApiKeyField[] = [];
-
-  for (const field of apiKeyNote.fields) {
-    if (primarySecret && field === primarySecret) {
-      continue;
-    }
-    if (!providerBaseUrl && !field.isSecret && isProviderFieldName(field.name)) {
-      providerBaseUrl = field.value;
-      continue;
-    }
-    if (!header && !field.isSecret && isHeaderFieldName(field.name)) {
-      header = field.value;
-      continue;
-    }
-    extraFields.push(field);
-  }
-
-  return {
-    itemId: item.id,
-    name: item.name,
-    providerBaseUrl,
-    header,
-    primarySecret,
-    extraFields,
-    notes: item.notes,
-  };
-}
-
 export function filterVaultItems(
   items: readonly VaultItemSummary[],
   typeFilter: VaultTypeFilter,
   folderFilter: string | null,
-  apiKeyItemIds: ReadonlySet<string>,
 ): VaultItemSummary[] {
   return items.filter((item) => {
     if (folderFilter !== null && item.folderId !== folderFilter) {
@@ -151,9 +85,6 @@ export function filterVaultItems(
     }
     if (typeFilter === "login") {
       return item.cipherType === "login";
-    }
-    if (typeFilter === "apiKey") {
-      return item.cipherType === "secureNote" && apiKeyItemIds.has(item.id);
     }
     if (typeFilter === "secureNote") {
       return item.cipherType === "secureNote";

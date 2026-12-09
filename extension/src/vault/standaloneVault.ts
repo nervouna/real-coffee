@@ -1,9 +1,7 @@
 import {
   VaultError,
   requiresReprompt,
-  type ApiKeyNote,
   type KdfConfig,
-  type NewApiKeyNote,
   type NewVaultItem,
   type PasskeyAssertParams,
   type PasskeyAssertResult,
@@ -1159,57 +1157,6 @@ export class StandaloneVault {
   async generatePassphrase(options: PassphraseOptions = {}): Promise<{ passphrase: string }> {
     return this.wasm.generatePassphrase(options).catch((err: unknown) => {
       throw mapWasmError(err);
-    });
-  }
-
-  async isApiKeyNote(item: VaultItem): Promise<boolean> {
-    const res = await this.wasm
-      .isApiKeyNote({ item: toWasmVaultItem(item) })
-      .catch((err: unknown) => {
-        throw mapWasmError(err);
-      });
-    return res.isApiKeyNote;
-  }
-
-  async extractApiKeyNote(item: VaultItem): Promise<ApiKeyNote | null> {
-    const res = await this.wasm
-      .extractApiKeyNote({ item: toWasmVaultItem(item) })
-      .catch((err: unknown) => {
-        throw mapWasmError(err);
-      });
-    return res.apiKeyNote;
-  }
-
-  async listApiKeyNotes(): Promise<ApiKeyNote[]> {
-    const ctx = await this.ensureUnlocked();
-    const notes: ApiKeyNote[] = [];
-    for (const item of ctx.items) {
-      if (item.deletedDate !== null || cipherTypeToCode(item.cipherType) !== 2) {
-        continue;
-      }
-      const extracted = await this.extractApiKeyNote(item);
-      if (extracted) {
-        notes.push(extracted);
-      }
-    }
-    return notes;
-  }
-
-  async createApiKeyNote(spec: NewApiKeyNote): Promise<VaultItem> {
-    const built = await this.wasm.buildApiKeyItem(spec).catch((err: unknown) => {
-      throw mapWasmError(err, [spec.credential]);
-    });
-    const converted = fromWasmVaultItem({ ...built.item, id: "" });
-    return this.createItem({
-      organizationId: converted.organizationId,
-      folderId: converted.folderId,
-      cipherType: converted.cipherType,
-      name: converted.name,
-      notes: converted.notes,
-      favorite: converted.favorite,
-      reprompt: converted.reprompt,
-      fields: converted.fields,
-      secureNote: converted.secureNote,
     });
   }
 

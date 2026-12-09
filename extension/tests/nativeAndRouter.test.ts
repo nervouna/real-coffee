@@ -686,18 +686,6 @@ function makeBackend() {
       record("analyzeVault");
       return {};
     },
-    async listApiKeyNotes() {
-      record("listApiKeyNotes");
-      return [];
-    },
-    async isApiKeyNote() {
-      record("isApiKeyNote");
-      return false;
-    },
-    async extractApiKeyNote() {
-      record("extractApiKeyNote");
-      return null;
-    },
     async signIn() {
       record("signIn");
       return { status: "unlocked" };
@@ -1010,13 +998,6 @@ for (const transport of ["native", "wasm"] as const) {
       { type: "vault:generatePassword" },
       { type: "vault:generatePassphrase" },
       { type: "vault:analyzeVault" },
-      { type: "vault:isApiKeyNote", item: makeFullItem("gh", "github.com") },
-      { type: "vault:extractApiKeyNote", item: makeFullItem("gh", "github.com") },
-      { type: "vault:listApiKeyNotes" },
-      {
-        type: "vault:createApiKeyNote",
-        spec: { name: "k", provider: "p", credential: "c" } as never,
-      },
       { type: "vault:touchActivity" },
       { type: "clipboard:clear" },
     ];

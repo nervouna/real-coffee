@@ -6,7 +6,6 @@ import {
   isRepromptSummary,
   requiresReprompt,
   type ExtensionSettings,
-  type NewApiKeyField,
   type PassphraseOptions,
   type PasswordOptions,
   type ReleasedVaultItem,
@@ -15,7 +14,7 @@ import {
   type VaultItem,
   type VaultItemSummary,
 } from "../shared/types.ts";
-import { extractApiKeyView, isWebUrl } from "./format.ts";
+import { isWebUrl } from "./format.ts";
 import type {
   ItemFormDraft,
   ItemFormMode,
@@ -23,7 +22,6 @@ import type {
   PopupNotice,
   PopupState,
   PopupTab,
-  QuickApiKeyInput,
   SaveVaultItemInput,
   TotpEntryState,
   VaultTypeFilter,
@@ -94,10 +92,7 @@ export class PopupController {
       foldersUnsupported: false,
       searchResults: [],
       searchLoading: false,
-      apiKeyItemIds: [],
-      apiKeyListUnsupported: false,
       selectedItem: null,
-      selectedItemApiKey: null,
       revealedSecrets: [],
       itemFormMode: "none",
       editingItem: null,
@@ -203,7 +198,6 @@ export class PopupController {
     await Promise.all([
       this.refreshMatches(),
       this.loadFolders(),
-      this.loadApiKeyIds(),
       this.runSearch(),
     ]);
   }
@@ -404,7 +398,6 @@ export class PopupController {
       matches: [],
       searchResults: [],
       selectedItem: null,
-      selectedItemApiKey: null,
       revealedSecrets: [],
       itemFormMode: "none",
       editingItem: null,
@@ -435,7 +428,6 @@ export class PopupController {
       matches: [],
       searchResults: [],
       selectedItem: null,
-      selectedItemApiKey: null,
       revealedSecrets: [],
       itemFormMode: "none",
       editingItem: null,
@@ -961,21 +953,6 @@ export class PopupController {
     this.setState({ folders: res.result.folders, foldersUnsupported: false });
   }
 
-  private async loadApiKeyIds(): Promise<void> {
-    const res = await this.env.sendRuntimeMessage({ type: "vault:listApiKeyNotes" });
-    if (!res.ok) {
-      if (res.error.code === "unsupported") {
-        this.setState({ apiKeyListUnsupported: true });
-        return;
-      }
-      return;
-    }
-    this.setState({
-      apiKeyListUnsupported: false,
-      apiKeyItemIds: res.result.notes.map((note) => note.itemId),
-    });
-  }
-
   async setSearchQuery(query: string): Promise<void> {
     this.setState({ searchQuery: query });
     await this.runSearch();
@@ -999,55 +976,10 @@ export class PopupController {
       searchLoading: false,
       searchResults: res.result.items,
     });
-    if (this.state.typeFilter === "apiKey" && this.state.apiKeyListUnsupported) {
-      await this.detectApiKeysFromSummaries(res.result.items);
-    }
   }
 
-  private async detectApiKeysFromSummaries(summaries: readonly VaultItemSummary[]): Promise<void> {
-    const known = new Set(this.state.apiKeyItemIds);
-    const noteCandidates = summaries.filter(
-      (item) => item.cipherType === "secureNote" && !known.has(item.id),
-    );
-    if (noteCandidates.length === 0) {
-      return;
-    }
-    const detected = await Promise.all(
-      noteCandidates.map(async (summary) => {
-        const itemRes = await this.env.sendRuntimeMessage({
-          type: "vault:getItem",
-          id: summary.id,
-        });
-        if (!itemRes.ok) {
-          return null;
-        }
-        const item = itemRes.result.item;
-        if (isRepromptSummary(item)) {
-          return null;
-        }
-        const extRes = await this.env.sendRuntimeMessage({
-          type: "vault:extractApiKeyNote",
-          item,
-        });
-        if (extRes.ok && extRes.result.apiKeyNote) {
-          return summary.id;
-        }
-        return null;
-      }),
-    );
-    for (const id of detected) {
-      if (id) {
-        known.add(id);
-      }
-    }
-    this.setState({ apiKeyItemIds: Array.from(known) });
-  }
-
-  async setTypeFilter(typeFilter: VaultTypeFilter): Promise<void> {
+  setTypeFilter(typeFilter: VaultTypeFilter): void {
     this.setState({ typeFilter });
-    if (typeFilter === "apiKey" && this.state.apiKeyListUnsupported) {
-      await this.detectApiKeysFromSummaries(this.state.searchResults);
-    }
   }
 
   setFolderFilter(folderId: string | null): void {
@@ -1081,24 +1013,9 @@ export class PopupController {
   }
 
   private async presentItemDetail(item: VaultItem): Promise<void> {
-    let apiKeyView = null;
-    if (item.cipherType === "secureNote") {
-      const extRes = await this.env.sendRuntimeMessage({
-        type: "vault:extractApiKeyNote",
-        item,
-      });
-      if (extRes.ok && extRes.result.apiKeyNote) {
-        apiKeyView = extractApiKeyView(item, extRes.result.apiKeyNote);
-        if (!this.state.apiKeyItemIds.includes(item.id)) {
-          this.setState({ apiKeyItemIds: [...this.state.apiKeyItemIds, item.id] });
-        }
-      }
-    }
-
     this.setState({
       busyAction: null,
       selectedItem: item,
-      selectedItemApiKey: apiKeyView,
       revealedSecrets: [],
       itemFormMode: "none",
       editingItem: null,
@@ -1112,7 +1029,6 @@ export class PopupController {
   closeItemDetail(): void {
     this.setState({
       selectedItem: null,
-      selectedItemApiKey: null,
       revealedSecrets: [],
     });
   }
@@ -1141,7 +1057,6 @@ export class PopupController {
       itemFormDraft: null,
       editingItem: null,
       selectedItem: null,
-      selectedItemApiKey: null,
       notice: null,
     });
   }
@@ -1288,70 +1203,12 @@ export class PopupController {
         message: input.mode === "create" ? `Created ${saved.name}` : `Updated ${saved.name}`,
       },
     });
-    await Promise.all([this.runSearch(), this.refreshMatches(), this.loadApiKeyIds()]);
+    await Promise.all([this.runSearch(), this.refreshMatches()]);
     if (masterPassword !== null && !isRepromptSummary(saved)) {
       await this.presentItemDetail(saved);
       return;
     }
     await this.openItemDetail(saved.id);
-  }
-
-  async saveQuickApiKey(input: QuickApiKeyInput): Promise<void> {
-    const name = input.name.trim();
-    const apiKey = input.apiKey.trim();
-    if (!name || !apiKey) {
-      this.setNotice({ kind: "error", message: "Name and API Key are required" });
-      return;
-    }
-
-    const extraFields: NewApiKeyField[] = [];
-    if (input.providerBaseUrl.trim()) {
-      extraFields.push({
-        name: "Provider / Base URL",
-        value: input.providerBaseUrl.trim(),
-        secret: false,
-      });
-    }
-    if (input.header.trim()) {
-      extraFields.push({
-        name: "Header",
-        value: input.header.trim(),
-        secret: false,
-      });
-    }
-
-    this.setState({ busyAction: "createApiKey", notice: null });
-    const res = await this.env.sendRuntimeMessage({
-      type: "vault:createApiKeyNote",
-      spec: {
-        name,
-        credential: apiKey,
-        credentialFieldName: "API Key",
-        extraFields,
-        notes: input.notes.trim() || null,
-        favorite: input.favorite,
-        folderId: input.folderId,
-      },
-    });
-
-    if (!res.ok) {
-      this.setState({
-        busyAction: null,
-        notice: this.errorNotice(res.error.message, [apiKey]),
-      });
-      return;
-    }
-
-    const knownIds = new Set(this.state.apiKeyItemIds);
-    knownIds.add(res.result.item.id);
-    this.setState({
-      busyAction: null,
-      itemFormMode: "none",
-      apiKeyItemIds: Array.from(knownIds),
-      notice: { kind: "success", message: `Saved API Key ${res.result.item.name}` },
-    });
-    await this.runSearch();
-    await this.openItemDetail(res.result.item.id);
   }
 
   setGeneratorMode(mode: "password" | "passphrase"): void {

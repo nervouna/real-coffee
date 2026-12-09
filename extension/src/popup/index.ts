@@ -33,8 +33,7 @@ function isVaultSearchOnlyChanged(prev: PopupState | null, next: PopupState): bo
       prev.searchResults !== next.searchResults ||
       prev.searchLoading !== next.searchLoading ||
       prev.typeFilter !== next.typeFilter ||
-      prev.folderFilter !== next.folderFilter ||
-      prev.apiKeyItemIds !== next.apiKeyItemIds)
+      prev.folderFilter !== next.folderFilter)
   );
 }
 
@@ -125,7 +124,7 @@ export function mountPopup(root: HTMLElement): () => void {
       if (container) {
         renderVaultItemsListInto(container, state, controller);
         const chipBtns = root.querySelectorAll<HTMLButtonElement>(".filter-chips .chip-btn");
-        const order = ["all", "login", "apiKey", "secureNote"];
+        const order = ["all", "login", "secureNote"];
         chipBtns.forEach((btn, idx) => {
           btn.className = order[idx] === state.typeFilter ? "chip-btn is-active" : "chip-btn";
         });
