@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { PopupController } from "../src/popup/controller.ts";
 import { buildSaveVaultItemInput, createItemFormDraft } from "../src/popup/itemForm.ts";
-import { isOnlyTotpChanged, shouldSkipTotpTickRender } from "../src/popup/renderPolicy.ts";
+import { isOnlyTotpChanged, isTotpTick } from "../src/popup/renderPolicy.ts";
 import type { RuntimeRequest } from "../src/shared/messages.ts";
 import type { VaultItem, VaultStatus } from "../src/shared/types.ts";
 import { createMockPopupEnv, makeSummary } from "./popup/mockEnv.ts";
@@ -411,22 +411,29 @@ test("item form drafts survive state updates and are dropped on cancel, save and
   assert.equal(controller.getItemFormDraft(), null);
 });
 
-test("the one-second TOTP tick never re-renders an open form or reprompt", async () => {
+test("a first TOTP load renders, the one-second ticks after it never do, even over a form or reprompt", async () => {
   const { controller, item } = await setup({ reprompt: 1 });
   const before = controller.getState();
   await controller.loadTotpForItem("item-1");
-  const afterTotp = controller.getState();
-  assert.equal(isOnlyTotpChanged(before, afterTotp), true);
-  assert.equal(shouldSkipTotpTickRender(afterTotp, false), false);
-  assert.equal(shouldSkipTotpTickRender(afterTotp, true), true);
+  const afterLoad = controller.getState();
+  assert.equal(isOnlyTotpChanged(before, afterLoad), true);
+  assert.equal(isTotpTick(before, afterLoad), false);
+
+  await controller.tickTotp();
+  const afterTick = controller.getState();
+  assert.equal(isTotpTick(afterLoad, afterTick), true);
 
   controller.openEditItem(item);
-  assert.equal(shouldSkipTotpTickRender(controller.getState(), false), true);
+  const withForm = controller.getState();
+  await controller.tickTotp();
+  assert.equal(isTotpTick(withForm, controller.getState()), true);
   controller.cancelItemForm();
 
   await controller.fillItem("item-1");
   assert.ok(controller.getState().reprompt);
-  assert.equal(shouldSkipTotpTickRender(controller.getState(), false), true);
+  const withReprompt = controller.getState();
+  await controller.tickTotp();
+  assert.equal(isTotpTick(withReprompt, controller.getState()), true);
 });
 
 async function staleSummarySetup() {

@@ -511,12 +511,22 @@ export class MockHTMLInputElement extends MockHTMLElement {
   disabled = false;
   readOnly = false;
 
+  selectionStart: number | null = 0;
+  selectionEnd: number | null = 0;
+
   get value(): string {
     return this.internalValue;
   }
 
   set value(val: string) {
     this.internalValue = String(val);
+    this.selectionStart = this.internalValue.length;
+    this.selectionEnd = this.internalValue.length;
+  }
+
+  setSelectionRange(start: number, end: number): void {
+    this.selectionStart = Math.min(start, this.internalValue.length);
+    this.selectionEnd = Math.min(end, this.internalValue.length);
   }
 
   get type(): string {
@@ -569,6 +579,11 @@ export class MockHTMLInputElement extends MockHTMLElement {
     }
     return null;
   }
+}
+
+export class MockHTMLSelectElement extends MockHTMLElement {
+  value = "";
+  disabled = false;
 }
 
 export class MockHTMLButtonElement extends MockHTMLElement {
@@ -683,8 +698,11 @@ export class MockDocument extends MockNode {
 
   createElement(tagName: string): MockElement {
     const lower = tagName.toLowerCase();
-    if (lower === "input") {
-      return new MockHTMLInputElement("input", this);
+    if (lower === "input" || lower === "textarea") {
+      return new MockHTMLInputElement(lower, this);
+    }
+    if (lower === "select") {
+      return new MockHTMLSelectElement("select", this);
     }
     if (lower === "form") {
       return new MockHTMLFormElement("form", this);
@@ -693,6 +711,12 @@ export class MockDocument extends MockNode {
       return new MockHTMLButtonElement("button", this);
     }
     return new MockHTMLElement(lower, this);
+  }
+
+  createTextNode(data: string): MockTextNode {
+    const node = new MockTextNode(data);
+    node.ownerDocument = this;
+    return node;
   }
 
   querySelectorAll(selector: string): MockElement[] {

@@ -3,7 +3,7 @@ import { PopupController } from "./controller.ts";
 import type { PopupState } from "./types.ts";
 import { renderAuthView } from "./views/authView.ts";
 import { clearEl, el, updateTotpWidgetsInDom } from "./views/dom.ts";
-import { isOnlyTotpChanged, shouldSkipTotpTickRender } from "./renderPolicy.ts";
+import { isTotpTick } from "./renderPolicy.ts";
 import { renderGeneratorView } from "./views/generatorView.ts";
 import { renderHeader, renderTabBar } from "./views/headerView.ts";
 import { renderMatchesView } from "./views/matchesView.ts";
@@ -42,7 +42,75 @@ function renderPopup(
   state: PopupState,
   controller: PopupController,
 ): void {
+  const focus = captureFocus(root);
   clearEl(root);
+  buildPopup(root, state, controller);
+  restoreFocus(root, focus);
+}
+
+interface FocusSnapshot {
+  id: string;
+  value: string;
+  start: number | null;
+  end: number | null;
+  direction: "forward" | "backward" | "none" | null;
+}
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "file",
+  "image",
+  "range",
+  "color",
+]);
+
+function captureFocus(root: HTMLElement): FocusSnapshot | null {
+  const active = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
+  if (!active || !active.id || !root.contains(active)) {
+    return null;
+  }
+  const tag = active.tagName;
+  if (tag !== "INPUT" && tag !== "TEXTAREA") {
+    return null;
+  }
+  if (tag === "INPUT" && NON_TEXT_INPUT_TYPES.has((active as HTMLInputElement).type)) {
+    return null;
+  }
+  return {
+    id: active.id,
+    value: active.value,
+    start: active.selectionStart ?? null,
+    end: active.selectionEnd ?? null,
+    direction: active.selectionDirection ?? null,
+  };
+}
+
+function restoreFocus(root: HTMLElement, snapshot: FocusSnapshot | null): void {
+  if (!snapshot) {
+    return;
+  }
+  const target = root.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${snapshot.id}`);
+  if (!target || target.disabled) {
+    return;
+  }
+  if (target.value !== snapshot.value) {
+    target.value = snapshot.value;
+  }
+  target.focus();
+  if (snapshot.start !== null && snapshot.end !== null) {
+    target.setSelectionRange(snapshot.start, snapshot.end, snapshot.direction ?? undefined);
+  }
+}
+
+function buildPopup(
+  root: HTMLElement,
+  state: PopupState,
+  controller: PopupController,
+): void {
   root.appendChild(renderHeader(state, controller));
 
   if (state.notice) {
@@ -106,17 +174,17 @@ function renderPopup(
   root.appendChild(body);
 }
 
-export function mountPopup(root: HTMLElement): () => void {
-  const controller = new PopupController(createChromePopupEnvironment());
+export function mountPopup(
+  root: HTMLElement,
+  controller: PopupController = new PopupController(createChromePopupEnvironment()),
+): () => void {
   let prevState: PopupState | null = null;
 
   const unsubscribe = controller.subscribe((state) => {
-    if (isOnlyTotpChanged(prevState, state)) {
-      const updated = updateTotpWidgetsInDom(root, state.totpByItemId);
-      if (shouldSkipTotpTickRender(state, updated)) {
-        prevState = state;
-        return;
-      }
+    if (isTotpTick(prevState, state)) {
+      updateTotpWidgetsInDom(root, state.totpByItemId);
+      prevState = state;
+      return;
     }
 
     if (isVaultSearchOnlyChanged(prevState, state)) {

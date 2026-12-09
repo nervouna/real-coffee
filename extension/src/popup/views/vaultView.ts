@@ -472,6 +472,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
     customFields.forEach((field, idx) => {
       const editableType = field.fieldType === "text" || field.fieldType === "hidden";
       const fName = el("input", {
+        id: `item-field-${idx}-name`,
         type: "text",
         className: "input input-sm",
         value: field.name,
@@ -482,7 +483,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
       });
       const fType = el(
         "select",
-        { className: "input input-sm", disabled: !editableType },
+        { id: `item-field-${idx}-type`, className: "input input-sm", disabled: !editableType },
         editableType
           ? [
               el("option", { value: "text", text: "Text" }),
@@ -494,6 +495,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
       let valueControl: HTMLInputElement;
       if (field.fieldType === "boolean") {
         const checkbox = el("input", {
+          id: `item-field-${idx}-value`,
           type: "checkbox",
           className: "input input-sm",
           checked: field.value === "true",
@@ -504,6 +506,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
         valueControl = checkbox;
       } else {
         const textControl = el("input", {
+          id: `item-field-${idx}-value`,
           type: field.fieldType === "hidden" ? "password" : "text",
           className: "input input-sm",
           value: field.value,
