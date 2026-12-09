@@ -1057,7 +1057,10 @@ public final class VaultStore {
 
     public func endPasskeyRegistration(_ ticket: PasskeyRegistrationTicket) {
         passkeyRegistrationLedger.remove(fingerprint: ticket.fingerprint)
-        Task { await syncCredentialIdentitiesIfUnlocked() }
+    }
+
+    public func refreshCredentialIdentities() async {
+        await syncCredentialIdentitiesIfUnlocked()
     }
 
     public func abandonPasskeyRegistration(

@@ -1083,6 +1083,7 @@ final class AutoFillViewModel {
             attestationObject: outcome.response.attestationObject
         )
         responder.completeRegistrationRequest(using: credential)
+        await store.refreshCredentialIdentities()
     }
 
     private func abandonPasskeyRegistration(
