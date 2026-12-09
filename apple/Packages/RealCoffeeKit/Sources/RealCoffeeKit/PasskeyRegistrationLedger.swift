@@ -26,50 +26,68 @@ struct PasskeyRegistrationRecord: Codable, Equatable {
 }
 
 struct PasskeyRegistrationLedger {
-    static let defaultsKey = "realcoffee.pendingPasskeyRegistrations"
+    static let legacyDefaultsKey = "realcoffee.pendingPasskeyRegistrations"
+    static let recordKeyPrefix = "realcoffee.pendingPasskeyRegistration."
     static let inFlightLimitSecs: Int64 = 600
 
     let defaults: UserDefaults?
 
-    var records: [PasskeyRegistrationRecord] {
-        guard let data = defaults?.data(forKey: Self.defaultsKey),
-              let decoded = try? JSONDecoder().decode([PasskeyRegistrationRecord].self, from: data)
-        else {
-            return []
-        }
-        return decoded
+    static func recordKey(fingerprint: String) -> String {
+        recordKeyPrefix + fingerprint
     }
 
-    func save(_ records: [PasskeyRegistrationRecord]) {
+    var records: [PasskeyRegistrationRecord] {
         guard let defaults else {
-            return
+            return []
         }
-        if records.isEmpty {
-            defaults.removeObject(forKey: Self.defaultsKey)
-        } else if let data = try? JSONEncoder().encode(records) {
-            defaults.set(data, forKey: Self.defaultsKey)
+        if defaults.object(forKey: Self.legacyDefaultsKey) != nil {
+            defaults.removeObject(forKey: Self.legacyDefaultsKey)
         }
+        return defaults.dictionaryRepresentation()
+            .filter { $0.key.hasPrefix(Self.recordKeyPrefix) }
+            .compactMap { entry in
+                (entry.value as? Data).flatMap { try? JSONDecoder().decode(PasskeyRegistrationRecord.self, from: $0) }
+            }
+            .sorted { ($0.startedAtUnixSecs, $0.fingerprint) < ($1.startedAtUnixSecs, $1.fingerprint) }
+    }
+
+    func record(fingerprint: String) -> PasskeyRegistrationRecord? {
+        guard let data = defaults?.data(forKey: Self.recordKey(fingerprint: fingerprint)) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(PasskeyRegistrationRecord.self, from: data)
     }
 
     func insert(_ record: PasskeyRegistrationRecord) {
-        save(records.filter { $0.fingerprint != record.fingerprint } + [record])
+        guard let defaults, let data = try? JSONEncoder().encode(record) else {
+            return
+        }
+        defaults.set(data, forKey: Self.recordKey(fingerprint: record.fingerprint))
     }
 
     func remove(fingerprint: String) {
-        save(records.filter { $0.fingerprint != fingerprint })
+        defaults?.removeObject(forKey: Self.recordKey(fingerprint: fingerprint))
+    }
+
+    func removeAll() {
+        guard let defaults else {
+            return
+        }
+        defaults.removeObject(forKey: Self.legacyDefaultsKey)
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(Self.recordKeyPrefix) {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     func markAbandoned(fingerprint: String, credentialIdRaw: Data?) {
-        save(records.map { record in
-            var updated = record
-            if record.fingerprint == fingerprint {
-                updated.abandoned = true
-                if let credentialIdRaw {
-                    updated.credentialKey = Self.credentialKey(credentialIdRaw)
-                }
-            }
-            return updated
-        })
+        guard var updated = record(fingerprint: fingerprint) else {
+            return
+        }
+        updated.abandoned = true
+        if let credentialIdRaw {
+            updated.credentialKey = Self.credentialKey(credentialIdRaw)
+        }
+        insert(updated)
     }
 
     var hiddenKeys: Set<String> {

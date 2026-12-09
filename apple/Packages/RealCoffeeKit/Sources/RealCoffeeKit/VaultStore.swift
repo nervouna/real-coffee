@@ -884,7 +884,7 @@ public final class VaultStore {
         email = nil
         hasBiometricKeyStored = false
         userDefaults?.removeObject(forKey: DefaultsKey.frecencyMap)
-        userDefaults?.removeObject(forKey: PasskeyRegistrationLedger.defaultsKey)
+        PasskeyRegistrationLedger(defaults: userDefaults).removeAll()
     }
 
     private func applySharedSignOut() async {
@@ -1064,7 +1064,7 @@ public final class VaultStore {
         createdCredentialId: Data? = nil
     ) async -> PasskeyRegistrationCleanup {
         passkeyRegistrationLedger.markAbandoned(fingerprint: ticket.fingerprint, credentialIdRaw: createdCredentialId)
-        let keys = passkeyRegistrationLedger.records.first { $0.fingerprint == ticket.fingerprint }?.keys
+        let keys = passkeyRegistrationLedger.record(fingerprint: ticket.fingerprint)?.keys
             ?? [ticket.fingerprint]
         let outcome = await removeRegisteredPasskey(
             keys: keys,
