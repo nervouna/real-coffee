@@ -21,6 +21,11 @@ private struct StoredFrecencyEntry: Codable {
     let lastUsedUnixSecs: Int64
 }
 
+private struct CapturedEngine: Sendable {
+    let engine: any FfiVaultEngineProtocol
+    let engineSessionEpoch: UInt64
+}
+
 private struct UnlockedSnapshot: Sendable {
     let items: [FfiVaultItem]
     let deletedItems: [FfiVaultItem]
@@ -983,30 +988,30 @@ public final class VaultStore {
 
     @discardableResult
     public func createItem(_ item: NewFfiVaultItem) async throws -> FfiVaultItem {
-        try await mutateVault { try $0.createItem(item: item, expectedEpoch: nil) }
+        try await mutateVault { try $0.engine.createItem(item: item, expectedEpoch: $0.engineSessionEpoch) }
     }
 
     @discardableResult
     public func updateItem(_ item: FfiVaultItem) async throws -> FfiVaultItem {
-        try await mutateVault { try $0.updateItem(item: item, expectedEpoch: nil) }
+        try await mutateVault { try $0.engine.updateItem(item: item, expectedEpoch: $0.engineSessionEpoch) }
     }
 
     public func softDeleteItem(id: String) async throws {
-        try await mutateVault { try $0.softDeleteItem(id: id, expectedEpoch: nil) }
+        try await mutateVault { try $0.engine.softDeleteItem(id: id, expectedEpoch: $0.engineSessionEpoch) }
     }
 
     @discardableResult
     public func restoreItem(id: String) async throws -> FfiVaultItem {
-        try await mutateVault { try $0.restoreItem(id: id, expectedEpoch: nil) }
+        try await mutateVault { try $0.engine.restoreItem(id: id, expectedEpoch: $0.engineSessionEpoch) }
     }
 
     public func deleteItem(id: String) async throws {
-        try await mutateVault { try $0.deleteItem(id: id, expectedEpoch: nil) }
+        try await mutateVault { try $0.engine.deleteItem(id: id, expectedEpoch: $0.engineSessionEpoch) }
     }
 
     @discardableResult
     public func createFolder(name: String) async throws -> FfiVaultFolder {
-        try await mutateVault { try $0.createFolder(name: name, expectedEpoch: nil) }
+        try await mutateVault { try $0.engine.createFolder(name: name, expectedEpoch: $0.engineSessionEpoch) }
     }
 
     public func listPasskeys(
@@ -1024,12 +1029,12 @@ public final class VaultStore {
 
     @discardableResult
     public func createPasskey(_ request: FfiCreatePasskeyRequest) async throws -> FfiCreatePasskeyOutcome {
-        try await mutateVault { try $0.createPasskey(request: request, expectedEpoch: nil) }
+        try await mutateVault { try $0.engine.createPasskey(request: request, expectedEpoch: $0.engineSessionEpoch) }
     }
 
     @discardableResult
     public func assertPasskey(_ request: FfiAssertPasskeyRequest) async throws -> FfiAssertPasskeyOutcome {
-        try await mutateVault { try $0.assertPasskey(request: request, expectedEpoch: nil) }
+        try await mutateVault { try $0.engine.assertPasskey(request: request, expectedEpoch: $0.engineSessionEpoch) }
     }
 
     public func beginPasskeyRegistration(
@@ -1132,9 +1137,10 @@ public final class VaultStore {
     }
 
     private func mutateVault<T: Sendable>(
-        _ operation: @escaping @Sendable (any FfiVaultEngineProtocol) throws -> T
+        _ operation: @escaping @Sendable (CapturedEngine) throws -> T
     ) async throws -> T {
         let activeEngine = try requireUnlockedEngine()
+        let captured = CapturedEngine(engine: activeEngine, engineSessionEpoch: try activeEngine.sessionEpoch())
         let epoch = sessionEpoch
         let generation = sessionGeneration
         let account = sessionAccount
@@ -1144,7 +1150,7 @@ public final class VaultStore {
         let result = try await runSessionBound { () -> (value: T, snapshot: UnlockedSnapshot) in
             try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
             try generation.require(epoch)
-            let value = try operation(activeEngine)
+            let value = try operation(captured)
             try Self.saveRefreshedSession(from: activeEngine, for: account, keychain: keychain, lock: lock)
             let snapshot = try Self.loadUnlockedSnapshot(from: activeEngine)
             return (value, snapshot)

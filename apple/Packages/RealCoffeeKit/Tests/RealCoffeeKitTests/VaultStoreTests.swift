@@ -52,11 +52,13 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var unlockGate: OneShotGate?
     var userKeyGate: OneShotGate?
     var assertPasskeyGate: OneShotGate?
+    var createItemGate: OneShotGate?
     var verifyGate: OneShotGate?
     var sessionRefreshedByWrites: FfiSessionTokens?
     var nextItemNumber = 100
     var nextFolderNumber = 100
 
+    private var engineSessionEpoch: UInt64 = 0
     private var sessionExportHold: (gate: OneShotGate, matches: @Sendable (FfiSessionTokens?) -> Bool)?
     private(set) var createItemCallCount = 0
     private(set) var unlockWithUserKeyCalls: [Data] = []
@@ -74,7 +76,9 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         return try body()
     }
 
-    func sessionEpoch() throws -> UInt64 { 0 }
+    func sessionEpoch() throws -> UInt64 {
+        withLock { engineSessionEpoch }
+    }
 
     func status() -> FfiVaultStatus {
         withLock { currentStatus }
@@ -221,6 +225,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 throw FfiError.SignedOut
             }
             lockCallCount += 1
+            engineSessionEpoch &+= 1
             currentStatus = .locked
         }
     }
@@ -228,6 +233,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func signOut() throws {
         withLock {
             signOutCallCount += 1
+            engineSessionEpoch &+= 1
             currentStatus = .signedOut
             storedProfile = nil
             storedLastSyncAtMs = nil
@@ -324,9 +330,11 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func createItem(item: NewFfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
-        try withLock {
+        createItemGate?.pass()
+        return try withLock {
             createItemCallCount += 1
             try requireUnlocked()
+            try requireSessionEpoch(expectedEpoch)
             if let sessionRefreshedByWrites {
                 storedSessionTokens = sessionRefreshedByWrites
             }
@@ -359,6 +367,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func updateItem(item: FfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         try withLock {
             try requireUnlocked()
+            try requireSessionEpoch(expectedEpoch)
             guard let index = storedItems.firstIndex(where: { $0.id == item.id }) else {
                 throw FfiError.NotFound(message: "missing item \(item.id)")
             }
@@ -370,6 +379,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func softDeleteItem(id: String, expectedEpoch: UInt64?) throws {
         try withLock {
             try requireUnlocked()
+            try requireSessionEpoch(expectedEpoch)
             guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
                 throw FfiError.NotFound(message: "missing item \(id)")
             }
@@ -380,6 +390,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func restoreItem(id: String, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         try withLock {
             try requireUnlocked()
+            try requireSessionEpoch(expectedEpoch)
             guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
                 throw FfiError.NotFound(message: "missing item \(id)")
             }
@@ -391,6 +402,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func deleteItem(id: String, expectedEpoch: UInt64?) throws {
         try withLock {
             try requireUnlocked()
+            try requireSessionEpoch(expectedEpoch)
             storedItems.removeAll { $0.id == id }
         }
     }
@@ -398,6 +410,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func createFolder(name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder {
         try withLock {
             try requireUnlocked()
+            try requireSessionEpoch(expectedEpoch)
             nextFolderNumber += 1
             let folder = FfiVaultFolder(
                 id: "folder-\(nextFolderNumber)",
@@ -425,6 +438,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func createPasskey(request: FfiCreatePasskeyRequest, expectedEpoch: UInt64?) throws -> FfiCreatePasskeyOutcome {
         try withLock {
             try requireUnlocked()
+            try requireSessionEpoch(expectedEpoch)
             if !request.excludeCredentialIds.isEmpty {
                 let excluded = try findMatchingPasskeys(
                     items: storedItems,
@@ -533,9 +547,16 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 throw FfiError.NotFound(message: "missing item \(chosen.itemId)")
             }
             if result.counterUpdated {
+                try requireSessionEpoch(expectedEpoch)
                 storedItems[itemIdx].login?.fido2Credentials[Int(chosen.credentialIndex)] = result.credential
             }
             return FfiAssertPasskeyOutcome(item: storedItems[itemIdx], response: result)
+        }
+    }
+
+    private func requireSessionEpoch(_ expectedEpoch: UInt64?) throws {
+        if let expectedEpoch, expectedEpoch != engineSessionEpoch {
+            throw FfiError.VaultLocked
         }
     }
 
