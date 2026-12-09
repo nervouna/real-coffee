@@ -41,7 +41,7 @@ struct GeneratorView: View {
                 HStack(alignment: .center, spacing: 10) {
                     Text(viewModel.displayValue)
                         .font(.system(.title3, design: .monospaced))
-                        .lineLimit(3)
+                        .lineLimit(3, reservesSpace: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     Button {
@@ -77,12 +77,11 @@ struct GeneratorView: View {
                     .foregroundStyle(.red)
             }
 
-            GroupBox {
-                if viewModel.mode == .password {
-                    passwordControls
-                } else {
-                    passphraseControls
-                }
+            ZStack(alignment: .top) {
+                passwordControls
+                    .modifier(ModeVisibility(isActive: viewModel.mode == .password))
+                passphraseControls
+                    .modifier(ModeVisibility(isActive: viewModel.mode == .passphrase))
             }
 
             HStack {
@@ -109,50 +108,48 @@ struct GeneratorView: View {
     }
 
     private var passwordControls: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Length: \(viewModel.length)")
-                Slider(
-                    value: Binding(
-                        get: { Double(viewModel.length) },
-                        set: { viewModel.length = Int($0.rounded()) }
-                    ),
-                    in: Double(GeneratorViewModel.lengthRange.lowerBound)...Double(GeneratorViewModel.lengthRange.upperBound)
-                )
-                Stepper("", value: $viewModel.length, in: GeneratorViewModel.lengthRange)
-                    .labelsHidden()
-            }
+        controlGroup {
+            sliderRow(
+                title: "Length",
+                value: $viewModel.length,
+                range: GeneratorViewModel.lengthRange
+            )
             .onChange(of: viewModel.length) { _, _ in viewModel.regenerate() }
 
+            Divider()
             classRow(
                 title: "Uppercase (A-Z)",
                 enabled: $viewModel.includeUppercase,
                 minCount: $viewModel.minUppercase,
                 range: viewModel.minimumRange(for: .uppercase)
             )
+            Divider()
             classRow(
                 title: "Lowercase (a-z)",
                 enabled: $viewModel.includeLowercase,
                 minCount: $viewModel.minLowercase,
                 range: viewModel.minimumRange(for: .lowercase)
             )
+            Divider()
             classRow(
                 title: "Digits (0-9)",
                 enabled: $viewModel.includeDigits,
                 minCount: $viewModel.minDigits,
                 range: viewModel.minimumRange(for: .digits)
             )
+            Divider()
             classRow(
                 title: "Symbols (!@#$%^&*)",
                 enabled: $viewModel.includeSymbols,
                 minCount: $viewModel.minSymbols,
                 range: viewModel.minimumRange(for: .symbols)
             )
-
-            Toggle("Exclude ambiguous characters (0, O, 1, l, I)", isOn: $viewModel.excludeAmbiguous)
-                .onChange(of: viewModel.excludeAmbiguous) { _, _ in viewModel.regenerate() }
+            Divider()
+            row {
+                Toggle("Exclude ambiguous characters (0, O, 1, l, I)", isOn: $viewModel.excludeAmbiguous)
+                    .onChange(of: viewModel.excludeAmbiguous) { _, _ in viewModel.regenerate() }
+            }
         }
-        .padding(6)
     }
 
     private func classRow(
@@ -161,49 +158,97 @@ struct GeneratorView: View {
         minCount: Binding<Int>,
         range: ClosedRange<Int>
     ) -> some View {
-        HStack {
+        row {
             Toggle(title, isOn: enabled)
                 .onChange(of: enabled.wrappedValue) { _, _ in viewModel.regenerate() }
             Spacer()
-            if enabled.wrappedValue {
-                Stepper("Min \(minCount.wrappedValue)", value: minCount, in: range)
-                    .monospacedDigit()
-                    .onChange(of: minCount.wrappedValue) { _, _ in viewModel.regenerate() }
-            }
+            Stepper("Min \(minCount.wrappedValue)", value: minCount, in: range)
+                .monospacedDigit()
+                .disabled(!enabled.wrappedValue)
+                .onChange(of: minCount.wrappedValue) { _, _ in viewModel.regenerate() }
         }
     }
 
+    private func sliderRow(title: String, value: Binding<Int>, range: ClosedRange<Int>) -> some View {
+        row {
+            Text(title)
+            Spacer()
+            Slider(
+                value: Binding(
+                    get: { Double(value.wrappedValue) },
+                    set: { value.wrappedValue = Int($0.rounded()) }
+                ),
+                in: Double(range.lowerBound)...Double(range.upperBound)
+            )
+            .labelsHidden()
+            .frame(width: 160)
+            Text("\(value.wrappedValue)")
+                .monospacedDigit()
+                .frame(width: 30, alignment: .trailing)
+            Stepper("", value: value, in: range)
+                .labelsHidden()
+        }
+    }
+
+    private func row(@ViewBuilder content: () -> some View) -> some View {
+        HStack(spacing: 8, content: content)
+            .frame(minHeight: 22)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+    }
+
+    private func controlGroup(@ViewBuilder content: () -> some View) -> some View {
+        VStack(spacing: 0, content: content)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+            )
+    }
+
     private var passphraseControls: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Words: \(viewModel.wordCount)")
-                Slider(
-                    value: Binding(
-                        get: { Double(viewModel.wordCount) },
-                        set: { viewModel.wordCount = Int($0.rounded()) }
-                    ),
-                    in: Double(GeneratorViewModel.wordCountRange.lowerBound)...Double(GeneratorViewModel.wordCountRange.upperBound)
-                )
-                Stepper("", value: $viewModel.wordCount, in: GeneratorViewModel.wordCountRange)
-                    .labelsHidden()
-            }
+        controlGroup {
+            sliderRow(
+                title: "Words",
+                value: $viewModel.wordCount,
+                range: GeneratorViewModel.wordCountRange
+            )
             .onChange(of: viewModel.wordCount) { _, _ in viewModel.regenerate() }
 
-            Picker("Separator", selection: $viewModel.separator) {
-                Text("Hyphen (-)").tag("-")
-                Text("Period (.)").tag(".")
-                Text("Underscore (_)").tag("_")
-                Text("Space ( )").tag(" ")
+            Divider()
+            row {
+                Picker("Separator", selection: $viewModel.separator) {
+                    Text("Hyphen (-)").tag("-")
+                    Text("Period (.)").tag(".")
+                    Text("Underscore (_)").tag("_")
+                    Text("Space ( )").tag(" ")
+                }
+                .onChange(of: viewModel.separator) { _, _ in viewModel.regenerate() }
             }
-            .onChange(of: viewModel.separator) { _, _ in viewModel.regenerate() }
-
-            Toggle("Capitalize words", isOn: $viewModel.capitalize)
-                .onChange(of: viewModel.capitalize) { _, _ in viewModel.regenerate() }
-
-            Toggle("Include a number", isOn: $viewModel.includeNumber)
-                .onChange(of: viewModel.includeNumber) { _, _ in viewModel.regenerate() }
+            Divider()
+            row {
+                Toggle("Capitalize words", isOn: $viewModel.capitalize)
+                    .onChange(of: viewModel.capitalize) { _, _ in viewModel.regenerate() }
+                Spacer()
+            }
+            Divider()
+            row {
+                Toggle("Include a number", isOn: $viewModel.includeNumber)
+                    .onChange(of: viewModel.includeNumber) { _, _ in viewModel.regenerate() }
+                Spacer()
+            }
         }
-        .padding(6)
+    }
+}
+
+private struct ModeVisibility: ViewModifier {
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(isActive ? 1 : 0)
+            .disabled(!isActive)
+            .accessibilityHidden(!isActive)
     }
 }
 
