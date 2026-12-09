@@ -67,6 +67,11 @@ final class VaultSplitViewModel {
         }
     }
 
+    var sortKeySelection: VaultItemSort.Key {
+        get { itemListSort.key }
+        set { itemListSort.select(newValue) }
+    }
+
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
         itemListSort = userDefaults.data(forKey: Self.itemListSortKey)

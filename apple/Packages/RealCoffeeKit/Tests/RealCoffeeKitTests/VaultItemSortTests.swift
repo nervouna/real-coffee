@@ -147,4 +147,25 @@ struct VaultItemSortTests {
         #expect(VaultItemSort() == VaultItemSort(key: .mostUsed, ascending: false))
         #expect(VaultItemSort.Key.allCases.first == .mostUsed)
     }
+
+    @Test
+    func selectingAKeyAppliesItsNaturalOrderWhateverTheOrderWas() {
+        let natural: [VaultItemSort.Key: Bool] = [
+            .mostUsed: false,
+            .name: true,
+            .modified: false,
+            .created: false,
+        ]
+        #expect(Set(natural.keys) == Set(VaultItemSort.Key.allCases))
+        for key in VaultItemSort.Key.allCases {
+            #expect(key.defaultAscending == natural[key])
+            for previousKey in VaultItemSort.Key.allCases {
+                for previousOrder in [true, false] {
+                    var sort = VaultItemSort(key: previousKey, ascending: previousOrder)
+                    sort.select(key)
+                    #expect(sort == VaultItemSort(key: key, ascending: natural[key]!))
+                }
+            }
+        }
+    }
 }

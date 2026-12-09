@@ -104,6 +104,39 @@ struct VaultSplitViewModelTests {
 
     @Test
     @MainActor
+    func selectingNameOnAFreshViewModelListsAToZAndTheOrderPickerStillReversesIt() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        harness.engine.storedItems = [
+            TestFixtures.login(id: "z", name: "Zulu"),
+            TestFixtures.login(id: "a", name: "Alpha"),
+            TestFixtures.login(id: "b", name: "Bravo"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let vm = VaultSplitViewModel(userDefaults: defaults)
+        vm.selectedSection = .allItems
+        vm.sortKeySelection = .name
+        #expect(vm.itemListSort == VaultItemSort(key: .name, ascending: true))
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["a", "b", "z"])
+
+        vm.itemListSort.ascending = false
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["z", "b", "a"])
+
+        vm.sortKeySelection = .modified
+        #expect(vm.itemListSort == VaultItemSort(key: .modified, ascending: false))
+        #expect(VaultSplitViewModel(userDefaults: defaults).itemListSort == VaultItemSort(key: .modified, ascending: false))
+    }
+
+    @Test
+    @MainActor
     func newViewModelOnTheSameDefaultsStartsWithTheSavedSort() {
         let (defaults, suite) = isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
