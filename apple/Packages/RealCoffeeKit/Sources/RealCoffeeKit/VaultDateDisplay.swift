@@ -1,15 +1,27 @@
 import Foundation
 
+private nonisolated(unsafe) let fractionalInstantFormatter: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter
+}()
+
+private nonisolated(unsafe) let wholeSecondInstantFormatter: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime]
+    return formatter
+}()
+
+public func vaultDateInstant(_ raw: String) -> Date? {
+    fractionalInstantFormatter.date(from: raw) ?? wholeSecondInstantFormatter.date(from: raw)
+}
+
 public func vaultDateDisplayText(
     _ raw: String,
     locale: Locale = .current,
     timeZone: TimeZone = .current
 ) -> String {
-    let withFraction = ISO8601DateFormatter()
-    withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    let withoutFraction = ISO8601DateFormatter()
-    withoutFraction.formatOptions = [.withInternetDateTime]
-    guard let date = withFraction.date(from: raw) ?? withoutFraction.date(from: raw) else {
+    guard let date = vaultDateInstant(raw) else {
         return raw
     }
     let formatter = DateFormatter()

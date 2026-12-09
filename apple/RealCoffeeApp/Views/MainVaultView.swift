@@ -232,6 +232,31 @@ struct MainVaultView: View {
             syncStatusBar
         }
         .navigationSplitViewColumnWidth(min: 240, ideal: 290, max: 380)
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                sortMenu
+            }
+        }
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            Picker("Sort By", selection: $splitViewModel.itemListSort.key) {
+                Text("Name").tag(VaultItemSort.Key.name)
+                Text("Date Modified").tag(VaultItemSort.Key.modified)
+                Text("Date Created").tag(VaultItemSort.Key.created)
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Picker("Order", selection: $splitViewModel.itemListSort.ascending) {
+                Text("Ascending").tag(true)
+                Text("Descending").tag(false)
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label("Sort", systemImage: "arrow.up.arrow.down")
+        }
+        .help("Sort Items")
     }
 
     private var syncStatusBar: some View {
