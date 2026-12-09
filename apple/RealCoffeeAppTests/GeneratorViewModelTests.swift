@@ -55,7 +55,7 @@ struct GeneratorViewModelTests {
         vm.includeSymbols = true
         vm.minSymbols = 8
         vm.regenerate()
-        #expect(vm.generatedValue.contains("!") || vm.generatedValue.contains("@"))
+        #expect(vm.generatedValue.contains { "!@#$%^&*".contains($0) })
         #expect(vm.displayValue.contains("\u{200B}"))
         #expect(vm.displayValue.replacingOccurrences(of: "\u{200B}", with: "") == vm.generatedValue)
 

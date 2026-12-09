@@ -31,7 +31,6 @@ struct GeneratorView: View {
                 HStack(alignment: .center, spacing: 10) {
                     Text(viewModel.displayValue)
                         .font(.system(.title3, design: .monospaced))
-                        .textSelection(.enabled)
                         .lineLimit(3)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
