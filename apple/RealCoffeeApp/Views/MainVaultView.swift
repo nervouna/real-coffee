@@ -217,8 +217,7 @@ struct MainVaultView: View {
                 List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { item in
                     VaultItemRow(
                         item: item,
-                        isApiKey: store.isApiKeyNote(item),
-                        maskedApiKeyPreview: store.extractApiKeyNote(item)?.fields.first(where: \.isSecret)?.maskedValue
+                        isApiKey: store.isApiKeyNote(item)
                     )
                     .tag(item.id)
                 }
@@ -329,7 +328,6 @@ struct ContentColumnPlaceholder: View {
 private struct VaultItemRow: View {
     let item: FfiVaultItem
     let isApiKey: Bool
-    let maskedApiKeyPreview: String?
 
     var body: some View {
         HStack(spacing: 10) {
@@ -350,12 +348,10 @@ private struct VaultItemRow: View {
                     }
                 }
 
-                if let subtitle = subtitleText {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                Text(subtitle ?? " ")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
             Spacer()
@@ -398,35 +394,13 @@ private struct VaultItemRow: View {
         }
     }
 
-    private var subtitleText: String? {
-        if VaultSplitViewModel.requiresReprompt(item), item.cipherType != .login || isApiKey {
-            return nil
-        }
+    private var subtitle: String? {
         if isApiKey {
-            return maskedApiKeyPreview ?? "API Credential"
-        }
-        switch item.cipherType {
-        case .login:
-            if let user = item.login?.username, !user.isEmpty {
-                return user
-            }
-            return item.login?.uris.first?.uri
-        case .card:
-            let brand = item.card?.brand ?? "Card"
-            if let number = item.card?.number, number.count >= 4 {
-                return "\(brand) •••• \(number.suffix(4))"
-            }
-            return brand
-        case .identity:
-            let fullName = [item.identity?.firstName, item.identity?.lastName]
-                .compactMap { $0 }
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            return fullName.isEmpty ? item.identity?.email : fullName
-        case .secureNote:
-            return item.notes?.split(separator: "\n").first.map(String.init)
-        case .sshKey, .other:
             return nil
         }
+        if VaultSplitViewModel.requiresReprompt(item), item.cipherType != .login {
+            return nil
+        }
+        return VaultItemSubtitle.text(for: item)
     }
 }

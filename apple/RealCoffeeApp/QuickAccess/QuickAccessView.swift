@@ -145,7 +145,6 @@ struct QuickAccessView: View {
                                     item: item,
                                     isSelected: item.id == viewModel.selectedItemId,
                                     isApiKey: store.isApiKeyNote(item),
-                                    maskedApiKeyPreview: store.extractApiKeyNote(item)?.fields.first(where: \.isSecret)?.maskedValue,
                                     hasTotp: viewModel.hasTotp(item)
                                 )
                                 .id(item.id)
@@ -393,7 +392,6 @@ private struct QuickAccessResultRow: View {
     let item: FfiVaultItem
     let isSelected: Bool
     let isApiKey: Bool
-    let maskedApiKeyPreview: String?
     let hasTotp: Bool
 
     var body: some View {
@@ -414,12 +412,10 @@ private struct QuickAccessResultRow: View {
                             .foregroundStyle(isSelected ? .white.opacity(0.9) : .yellow)
                     }
                 }
-                if let subtitle = subtitleText {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
-                        .lineLimit(1)
-                }
+                Text(subtitle ?? " ")
+                    .font(.caption)
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                    .lineLimit(1)
             }
 
             Spacer()
@@ -467,33 +463,8 @@ private struct QuickAccessResultRow: View {
         }
     }
 
-    private var subtitleText: String? {
-        if isApiKey {
-            return maskedApiKeyPreview ?? "API Credential"
-        }
-        switch item.cipherType {
-        case .login:
-            if let username = item.login?.username, !username.isEmpty {
-                return username
-            }
-            return item.login?.uris.first?.uri
-        case .card:
-            let brand = item.card?.brand ?? "Card"
-            if let number = item.card?.number, number.count >= 4 {
-                return "\(brand) •••• \(number.suffix(4))"
-            }
-            return brand
-        case .identity:
-            let fullName = [item.identity?.firstName, item.identity?.lastName]
-                .compactMap { $0 }
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            return fullName.isEmpty ? item.identity?.email : fullName
-        case .secureNote:
-            return item.notes?.split(separator: "\n").first.map(String.init)
-        case .sshKey, .other:
-            return nil
-        }
+    private var subtitle: String? {
+        isApiKey ? nil : VaultItemSubtitle.text(for: item)
     }
 }
 
