@@ -45,6 +45,32 @@ struct GeneratorViewModelTests {
 
     @Test
     @MainActor
+    func displayValueBreaksBetweenCharactersAndCopyKeepsGeneratedValue() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        let vm = GeneratorViewModel()
+        vm.mode = .password
+        vm.length = 40
+        vm.includeSymbols = true
+        vm.minSymbols = 8
+        vm.regenerate()
+        #expect(vm.generatedValue.contains { "!@#$%^&*".contains($0) })
+        #expect(vm.displayValue.contains("\u{200B}"))
+        #expect(vm.displayValue.replacingOccurrences(of: "\u{200B}", with: "") == vm.generatedValue)
+
+        vm.mode = .passphrase
+        vm.separator = "-"
+        vm.regenerate()
+        #expect(vm.generatedValue.contains("-"))
+        #expect(vm.displayValue.replacingOccurrences(of: "\u{200B}", with: "") == vm.generatedValue)
+
+        vm.copy(using: harness.store)
+        #expect(harness.pasteboard.string(forType: .string) == vm.generatedValue)
+    }
+
+    @Test
+    @MainActor
     func copyGeneratedValueWritesConcealedPasteboard() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
