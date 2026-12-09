@@ -2,6 +2,7 @@ import Foundation
 
 public struct VaultItemSort: Codable, Equatable, Sendable {
     public enum Key: String, Codable, CaseIterable, Sendable {
+        case mostUsed
         case name
         case modified
         case created
@@ -10,13 +11,22 @@ public struct VaultItemSort: Codable, Equatable, Sendable {
     public var key: Key
     public var ascending: Bool
 
-    public init(key: Key = .name, ascending: Bool = true) {
+    public init(key: Key = .mostUsed, ascending: Bool = false) {
         self.key = key
         self.ascending = ascending
     }
 
-    public func sorted(_ items: [FfiVaultItem]) -> [FfiVaultItem] {
+    public func sorted(_ items: [FfiVaultItem], usageCounts: [String: Int]) -> [FfiVaultItem] {
         switch key {
+        case .mostUsed:
+            return items.sorted { lhs, rhs in
+                let left = usageCounts[lhs.id] ?? 0
+                let right = usageCounts[rhs.id] ?? 0
+                if left != right {
+                    return ascending ? left < right : left > right
+                }
+                return Self.nameThenId(lhs, rhs)
+            }
         case .name:
             return items.sorted { lhs, rhs in
                 let order = Self.compareNames(lhs, rhs)

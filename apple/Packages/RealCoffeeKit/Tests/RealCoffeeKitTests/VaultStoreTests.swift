@@ -787,6 +787,79 @@ struct VaultStoreTests {
 
     @Test
     @MainActor
+    func copiesAndSignOutDriveTheItemUseCounts() async throws {
+        let tempDir = makeStoreTempDir()
+        let pasteboard = makeTestPasteboard()
+        defer {
+            releaseTestPasteboard(pasteboard)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        let suite = "io.damao.realcoffee.tests.usage.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let engine = MockVaultEngine()
+        let alpha = makeLoginItem(
+            id: "alpha", name: "Alpha", username: "a", password: "p1",
+            totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        )
+        let beta = makeLoginItem(id: "beta", name: "Beta", username: "b", password: "p2")
+        engine.storedItems = [alpha, beta]
+        let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir, userDefaults: defaults)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        _ = store.copySensitive("secret")
+        #expect(store.itemUseCounts.isEmpty)
+
+        _ = store.copySensitive("p1", forItemId: "alpha")
+        #expect(store.itemUseCounts == ["alpha": 1])
+
+        _ = try store.copyTotp(for: alpha, timestampSecs: 59)
+        #expect(store.itemUseCounts == ["alpha": 2])
+
+        _ = try store.copyTotp(for: beta, timestampSecs: 59)
+        #expect(store.itemUseCounts == ["alpha": 2])
+        #expect(ItemUsageStore(userDefaults: defaults).counts == ["alpha": 2])
+
+        try await store.signOut()
+        #expect(store.itemUseCounts.isEmpty)
+        #expect(ItemUsageStore(userDefaults: defaults).count(for: "alpha") == 0)
+        #expect(defaults.object(forKey: ItemUsageStore.defaultsKey) == nil)
+    }
+
+    @Test
+    @MainActor
+    func itemUseCountsSurviveRelaunchAndLockButNotSharedSignOut() async throws {
+        let tempDir = makeStoreTempDir()
+        let pasteboard = makeTestPasteboard()
+        defer {
+            releaseTestPasteboard(pasteboard)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        let suite = "io.damao.realcoffee.tests.usage.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let engine = MockVaultEngine()
+        engine.storedItems = [makeLoginItem(id: "alpha", name: "Alpha", username: "a", password: "p1")]
+        let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir, userDefaults: defaults)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        _ = store.copySensitive("p1", forItemId: "alpha")
+        try await store.lock()
+        #expect(store.itemUseCounts == ["alpha": 1])
+
+        let relaunched = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir, userDefaults: defaults)
+        #expect(relaunched.itemUseCounts == ["alpha": 1])
+    }
+
+    @Test
+    @MainActor
     func verifyMasterPasswordChecksTheUnlockedSessionWithoutChangingIt() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)

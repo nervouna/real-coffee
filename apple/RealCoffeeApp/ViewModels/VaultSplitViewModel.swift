@@ -194,7 +194,8 @@ final class VaultSplitViewModel {
         if trimmedQuery.isEmpty {
             let source = selectedSection == .trash ? store.deletedItems : store.items
             return itemListSort.sorted(
-                source.filter { matchesSection($0, section: selectedSection, store: store) }
+                source.filter { matchesSection($0, section: selectedSection, store: store) },
+                usageCounts: store.itemUseCounts
             )
         }
         let hits = store.search(
