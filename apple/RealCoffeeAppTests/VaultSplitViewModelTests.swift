@@ -334,6 +334,49 @@ struct VaultSplitViewModelTests {
 
     @Test
     @MainActor
+    func openingAnItemFromQuickAccessOrWatchtowerClearsFolderAndSearch() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        harness.engine.storedFolders = [
+            FfiVaultFolder(id: "folder-a", name: "A", creationDate: nil, revisionDate: nil),
+            FfiVaultFolder(id: "folder-b", name: "B", creationDate: nil, revisionDate: nil),
+        ]
+        harness.engine.storedItems = [
+            TestFixtures.login(id: "in-a", name: "Alpha Bank", folderId: "folder-a"),
+            TestFixtures.login(id: "in-b", name: "Beta Bank", folderId: "folder-b"),
+            TestFixtures.login(id: "loose", name: "Loose Bank"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let openers: [(VaultSplitViewModel, String) -> Void] = [
+            { vm, id in vm.openItemFromQuickAccess(id: id, in: harness.store) },
+            { vm, id in vm.navigateToWatchtowerItem(id: id, in: harness.store) },
+        ]
+        for open in openers {
+            for target in ["in-a", "loose"] {
+                let vm = VaultSplitViewModel()
+                vm.selectedSection = .logins
+                vm.selectedFolderId = "folder-b"
+                vm.searchQuery = "alpha"
+
+                open(vm, target)
+
+                #expect(vm.selectedSection == .allItems)
+                #expect(vm.selectedFolderId == nil)
+                #expect(vm.searchQuery.isEmpty)
+                #expect(vm.selectedItemId == target)
+                #expect(vm.filteredItems(in: harness.store).map(\.id).contains(target))
+            }
+        }
+    }
+
+    @Test
+    @MainActor
     func folderCreationAndTrashRestoreDeleteFlow() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
