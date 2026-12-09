@@ -95,16 +95,14 @@ struct PasskeyRegistrationLedgerTests {
     }
 
     @Test
-    func readingDropsTheLegacyArrayKeyAndRemoveAllClearsEveryRecord() throws {
+    func removeAllClearsEveryRecord() throws {
         let (defaults, suiteName) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let ledger = PasskeyRegistrationLedger(defaults: defaults)
-        defaults.set(try JSONEncoder().encode([record("L")]), forKey: PasskeyRegistrationLedger.legacyDefaultsKey)
         ledger.insert(record("A"))
         ledger.insert(record("B"))
 
         #expect(ledger.records.map(\.fingerprint) == ["A", "B"])
-        #expect(defaults.object(forKey: PasskeyRegistrationLedger.legacyDefaultsKey) == nil)
 
         ledger.removeAll()
 

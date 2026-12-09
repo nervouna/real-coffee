@@ -26,7 +26,6 @@ struct PasskeyRegistrationRecord: Codable, Equatable {
 }
 
 struct PasskeyRegistrationLedger {
-    static let legacyDefaultsKey = "realcoffee.pendingPasskeyRegistrations"
     static let recordKeyPrefix = "realcoffee.pendingPasskeyRegistration."
     static let inFlightLimitSecs: Int64 = 600
 
@@ -39,9 +38,6 @@ struct PasskeyRegistrationLedger {
     var records: [PasskeyRegistrationRecord] {
         guard let defaults else {
             return []
-        }
-        if defaults.object(forKey: Self.legacyDefaultsKey) != nil {
-            defaults.removeObject(forKey: Self.legacyDefaultsKey)
         }
         return defaults.dictionaryRepresentation()
             .filter { $0.key.hasPrefix(Self.recordKeyPrefix) }
@@ -73,7 +69,6 @@ struct PasskeyRegistrationLedger {
         guard let defaults else {
             return
         }
-        defaults.removeObject(forKey: Self.legacyDefaultsKey)
         for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(Self.recordKeyPrefix) {
             defaults.removeObject(forKey: key)
         }

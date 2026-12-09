@@ -2983,4 +2983,37 @@ struct AutoFillExtensionTests {
         #expect(try orphanPasskeys(in: harness.engine).isEmpty)
         #expect(run.responder.completedPasskeyRegistrations.isEmpty)
     }
+
+    @Test
+    @MainActor
+    func settlementDeletesAnOrphanThatTheInMemorySnapshotPredates() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let run = try await unlockedRegistration(harness)
+        defer { run.gate.open() }
+        harness.engine.deleteFailure = .Network(message: "offline")
+        run.viewModel.cancel(responder: run.responder)
+        run.gate.open()
+        await run.task.value
+        let orphanItems = harness.engine.storedItems
+        #expect(try orphanPasskeys(in: harness.engine).count == 1)
+        let pendingKeys = {
+            harness.userDefaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("realcoffee.pendingPasskeyRegistration.") }
+        }
+        #expect(pendingKeys().count == 1)
+
+        harness.engine.deleteFailure = nil
+        harness.engine.storedItems = []
+        let snapshotGate = AutoFillCallGate()
+        defer { snapshotGate.open() }
+        harness.engine.profileGate = snapshotGate
+        let sync = Task { @MainActor in try await harness.store.sync() }
+        try await snapshotGate.waitUntilEntered()
+        harness.engine.storedItems = orphanItems
+        snapshotGate.open()
+        try await sync.value
+
+        #expect(try orphanPasskeys(in: harness.engine).isEmpty)
+        #expect(pendingKeys().isEmpty)
+    }
 }

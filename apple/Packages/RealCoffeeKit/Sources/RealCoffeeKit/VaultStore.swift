@@ -1117,24 +1117,16 @@ public final class VaultStore {
     }
 
     private func settleAbandonedPasskeyRegistrations() async {
-        let settleable = passkeyRegistrationLedger.settleable(now: .now)
-        guard !settleable.isEmpty else {
-            return
-        }
-        let present = (items + deletedItems)
-            .flatMap { $0.login?.fido2Credentials ?? [] }
-            .reduce(into: Set<String>()) { $0.formUnion(PasskeyRegistrationLedger.keys(of: $1)) }
-        for record in settleable {
-            guard !present.isDisjoint(with: record.keys) else {
-                passkeyRegistrationLedger.remove(fingerprint: record.fingerprint)
-                continue
-            }
+        for record in passkeyRegistrationLedger.settleable(now: .now) {
             let outcome = await removeRegisteredPasskey(
                 keys: record.keys,
                 attachesToExistingItem: record.attachesToExistingItem
             )
-            if case .removed = outcome {
+            switch outcome {
+            case .removed, .notFound:
                 passkeyRegistrationLedger.remove(fingerprint: record.fingerprint)
+            case .failed:
+                continue
             }
         }
     }
