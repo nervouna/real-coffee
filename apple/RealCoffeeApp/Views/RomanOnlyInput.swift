@@ -8,6 +8,7 @@ final class RomanOnlyInputController {
     private weak var window: NSWindow?
     private weak var restrictedEditor: NSTextView?
     private var previousSource: String?
+    private var isSuspended = false
     private var observation: NSKeyValueObservation?
     nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
 
@@ -34,20 +35,26 @@ final class RomanOnlyInputController {
         notificationTokens.append(
             center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.isSuspended = true
                     self?.release()
                 }
             }
         )
         notificationTokens.append(
-            center.addObserver(forName: NSTextView.didChangeSelectionNotification, object: nil, queue: .main) { [weak self] _ in
+            center.addObserver(forName: NSTextView.didChangeSelectionNotification, object: nil, queue: .main) { [weak self] note in
+                let editorWindow = (note.object as? NSView)?.window
                 MainActor.assumeIsolated {
-                    self?.refresh()
+                    guard let self, editorWindow === self.window else {
+                        return
+                    }
+                    self.refresh()
                 }
             }
         )
         notificationTokens.append(
             center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.isSuspended = false
                     self?.refresh()
                 }
             }
@@ -65,7 +72,7 @@ final class RomanOnlyInputController {
         if let restrictedEditor, restrictedEditor !== target {
             release()
         }
-        if let target, restrictedEditor == nil {
+        if let target, restrictedEditor == nil, !isSuspended {
             restrict(target)
         }
     }

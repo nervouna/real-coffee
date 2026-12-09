@@ -76,6 +76,26 @@ struct RomanOnlyInputTests {
         #expect(Self.allowedLocales(in: window) == nil)
     }
 
+    @Test
+    func controllerStaysReleasedWhileItsWindowIsNotKey() throws {
+        let harness = Self.harness()
+        let other = Self.harness()
+        RomanOnlyInputController.install(on: harness.window)
+        harness.window.makeFirstResponder(harness.secure)
+        #expect(Self.allowedLocales(in: harness.window) == [NSAllRomanInputSourcesLocaleIdentifier])
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: harness.window)
+        #expect(Self.allowedLocales(in: harness.window) == nil)
+        other.window.makeFirstResponder(other.plain)
+        let otherEditor = try #require(other.window.firstResponder as? NSTextView)
+        NotificationCenter.default.post(name: NSTextView.didChangeSelectionNotification, object: otherEditor)
+        #expect(Self.allowedLocales(in: harness.window) == nil)
+        harness.window.makeFirstResponder(harness.plain)
+        harness.window.makeFirstResponder(harness.secure)
+        #expect(Self.allowedLocales(in: harness.window) == nil)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: harness.window)
+        #expect(Self.allowedLocales(in: harness.window) == [NSAllRomanInputSourcesLocaleIdentifier])
+    }
+
     private static func firstSecureField(in view: NSView) -> NSSecureTextField? {
         if let field = view as? NSSecureTextField {
             return field
