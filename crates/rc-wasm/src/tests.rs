@@ -413,39 +413,7 @@ fn totp_and_generators_work() {
 }
 
 #[test]
-fn api_key_note_and_watchtower_operations_work() {
-    let built = invoke(
-        "buildApiKeyItem",
-        &json!({
-            "name": "OpenAI",
-            "credential": "sk-proj-abcdef1234567890",
-            "credentialFieldName": "credential",
-            "extraFields": [
-                { "name": "org", "value": "org-123", "secret": false }
-            ],
-            "notes": "prod key"
-        }),
-    );
-    assert_eq!(built["ok"], json!(true));
-    let mut built_item = built["result"]["item"].clone();
-    built_item["id"] = json!("note-1");
-
-    let is_api = invoke("isApiKeyNote", &json!({ "item": built_item }));
-    assert_eq!(is_api["ok"], json!(true));
-    assert_eq!(is_api["result"]["isApiKeyNote"], json!(true));
-
-    let extracted = invoke("extractApiKeyNote", &json!({ "item": built_item }));
-    assert_eq!(extracted["ok"], json!(true));
-    assert_eq!(extracted["result"]["apiKeyNote"]["itemId"], json!("note-1"));
-    assert_eq!(
-        extracted["result"]["apiKeyNote"]["fields"][0]["value"],
-        json!("sk-proj-abcdef1234567890")
-    );
-    assert_eq!(
-        extracted["result"]["apiKeyNote"]["fields"][0]["maskedValue"],
-        json!("sk-p••••7890")
-    );
-
+fn watchtower_operations_work() {
     let report = invoke(
         "analyzeVault",
         &json!({
@@ -598,7 +566,6 @@ fn errors_never_leak_secrets_or_keys() {
     let canary_pw = "CANARY_MASTER_PASSWORD_SECRET_999";
     let canary_key = "CANARY_STRETCHED_KEY_SECRET_888!";
     let canary_totp = "CANARY_TOTP_SECRET_0189";
-    let canary_cred = "CANARY_API_CREDENTIAL_666";
     let canary_passkey_key = "CANARY_PASSKEY_PRIV_777";
 
     let bad_inputs = [
@@ -615,9 +582,6 @@ fn errors_never_leak_secrets_or_keys() {
             r#"{{"method":"generateTotp","params":{{"rawSecret":"{canary_totp}","timestampSecs":59}}}}"#
         ),
         format!(
-            r#"{{"method":"buildApiKeyItem","params":{{"name":"","credential":"{canary_cred}"}}}}"#
-        ),
-        format!(
             r#"{{"method":"assertPasskey","params":{{"rpId":"example.com","challenge":"Y2hhbGxlbmdl","credential":{{"credentialId":"a2e10494-af23-400c-8146-23234e1830ed","keyType":"public-key","keyAlgorithm":"ECDSA","keyCurve":"P-256","keyValue":"{canary_passkey_key}","rpId":"example.com"}}}}}}"#
         ),
         format!(r#"not valid json with "{canary_pw}" and "{canary_key}""#),
@@ -630,7 +594,6 @@ fn errors_never_leak_secrets_or_keys() {
         assert!(!resp_raw.contains(canary_pw));
         assert!(!resp_raw.contains(canary_key));
         assert!(!resp_raw.contains(canary_totp));
-        assert!(!resp_raw.contains(canary_cred));
         assert!(!resp_raw.contains(canary_passkey_key));
     }
 }

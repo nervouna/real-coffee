@@ -302,16 +302,6 @@ fn ffi_error_display_and_debug_never_leak_secrets() {
             })
             .unwrap_err(),
         generate_totp(format!("{secret_totp}-invalid-chars!"), 59).unwrap_err(),
-        build_api_key_item(NewFfiApiKeyNote {
-            name: "   ".to_owned(),
-            credential: secret_api.to_owned(),
-            credential_field_name: None,
-            extra_fields: Vec::new(),
-            notes: None,
-            folder_id: None,
-            favorite: false,
-        })
-        .unwrap_err(),
     ];
 
     for err in errors {
@@ -521,48 +511,7 @@ fn pure_generator_and_totp_functions_work() {
 }
 
 #[test]
-fn pure_api_key_uri_search_and_watchtower_functions_work() {
-    let new_api_note = build_api_key_item(NewFfiApiKeyNote {
-        name: "OpenAI".to_owned(),
-        credential: "sk-proj-1234567890abcdef".to_owned(),
-        credential_field_name: None,
-        extra_fields: vec![NewFfiApiKeyField {
-            name: "org".to_owned(),
-            value: "org-abc".to_owned(),
-            secret: false,
-        }],
-        notes: Some("API key note".to_owned()),
-        folder_id: None,
-        favorite: true,
-    })
-    .unwrap();
-    assert_eq!(new_api_note.cipher_type, FfiCipherType::SecureNote);
-
-    let materialized = FfiVaultItem {
-        id: "api-1".to_owned(),
-        organization_id: new_api_note.organization_id,
-        folder_id: new_api_note.folder_id,
-        cipher_type: new_api_note.cipher_type,
-        name: new_api_note.name,
-        notes: new_api_note.notes,
-        favorite: new_api_note.favorite,
-        reprompt: new_api_note.reprompt,
-        fields: new_api_note.fields,
-        login: new_api_note.login,
-        secure_note: new_api_note.secure_note,
-        card: new_api_note.card,
-        identity: new_api_note.identity,
-        password_history: Vec::new(),
-        collection_ids: Vec::new(),
-        revision_date: None,
-        creation_date: None,
-        deleted_date: None,
-    };
-    assert!(is_api_key_note(materialized.clone()));
-    let extracted = extract_api_key_note(materialized).unwrap();
-    assert_eq!(extracted.item_id, "api-1");
-    assert_eq!(extracted.fields[0].masked_value, "sk-p••••cdef");
-
+fn pure_uri_search_and_watchtower_functions_work() {
     let gh = make_login_ffi_item("1", "GitHub", "https://github.com/login", "123456");
     let gl = make_login_ffi_item("2", "GitLab", "https://gitlab.com/login", "123456");
     let items = vec![gh, gl];

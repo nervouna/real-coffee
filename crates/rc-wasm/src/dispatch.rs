@@ -1,12 +1,10 @@
 use crate::types::{
-    WasmApiKeyNote, WasmFrecencyEntry, WasmKdfInput, WasmNewApiKeyNote, WasmNewVaultItem,
-    WasmPassphraseOptions, WasmPasswordOptions, WasmSearchHit, WasmTotpCode, WasmUriMatchMode,
-    WasmVaultFido2Credential, WasmVaultFolder, WasmVaultItem, WasmVaultPasskeyEntry,
-    WasmVaultProfile, WasmWatchtowerReport,
+    WasmFrecencyEntry, WasmKdfInput, WasmNewVaultItem, WasmPassphraseOptions, WasmPasswordOptions,
+    WasmSearchHit, WasmTotpCode, WasmUriMatchMode, WasmVaultFido2Credential, WasmVaultFolder,
+    WasmVaultItem, WasmVaultPasskeyEntry, WasmVaultProfile, WasmWatchtowerReport,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use rc_core::api_key::{NewApiKeyNote, build_api_key_item, extract_api_key_note, is_api_key_note};
 use rc_core::crypto::{
     EncString, KdfConfig, SymmetricKey, UserKey, derive_master_key, derive_master_password_hash,
     normalize_email, stretch_master_key,
@@ -298,37 +296,6 @@ struct GeneratePasswordResult {
 #[serde(rename_all = "camelCase")]
 struct GeneratePassphraseResult {
     passphrase: SecretJson,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ItemParam {
-    item: WasmVaultItem,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct IsApiKeyNoteResult {
-    is_api_key_note: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExtractApiKeyNoteResult {
-    api_key_note: Option<WasmApiKeyNote>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum BuildApiKeyInput {
-    Wrapped { spec: WasmNewApiKeyNote },
-    Direct(WasmNewApiKeyNote),
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BuildApiKeyItemResult {
-    item: WasmNewVaultItem,
 }
 
 #[derive(Deserialize)]
@@ -809,34 +776,6 @@ fn handle_generate_passphrase(params: Value) -> Result<GeneratePassphraseResult,
     })
 }
 
-fn handle_is_api_key_note(params: Value) -> Result<IsApiKeyNoteResult, CoreError> {
-    let req: ItemParam = parse_params(params, "isApiKeyNote")?;
-    let core_item = VaultItem::from(req.item);
-    Ok(IsApiKeyNoteResult {
-        is_api_key_note: is_api_key_note(&core_item),
-    })
-}
-
-fn handle_extract_api_key_note(params: Value) -> Result<ExtractApiKeyNoteResult, CoreError> {
-    let req: ItemParam = parse_params(params, "extractApiKeyNote")?;
-    let core_item = VaultItem::from(req.item);
-    let note = extract_api_key_note(&core_item)
-        .as_ref()
-        .map(WasmApiKeyNote::from);
-    Ok(ExtractApiKeyNoteResult { api_key_note: note })
-}
-
-fn handle_build_api_key_item(params: Value) -> Result<BuildApiKeyItemResult, CoreError> {
-    let input: BuildApiKeyInput = parse_params(params, "buildApiKeyItem")?;
-    let spec = match input {
-        BuildApiKeyInput::Wrapped { spec } | BuildApiKeyInput::Direct(spec) => spec,
-    };
-    let built = build_api_key_item(NewApiKeyNote::from(spec))?;
-    Ok(BuildApiKeyItemResult {
-        item: WasmNewVaultItem::from(&built),
-    })
-}
-
 fn handle_analyze_vault(params: Value) -> Result<AnalyzeVaultResult, CoreError> {
     let req: AnalyzeVaultParams = parse_params(params, "analyzeVault")?;
     let core_items: Vec<VaultItem> = req.items.into_iter().map(VaultItem::from).collect();
@@ -1129,9 +1068,6 @@ fn dispatch_inner(request_json: &str) -> Result<String, CoreError> {
         "generateTotp" => Ok(success_json(&handle_generate_totp(parsed.params)?)),
         "generatePassword" => Ok(success_json(&handle_generate_password(parsed.params)?)),
         "generatePassphrase" => Ok(success_json(&handle_generate_passphrase(parsed.params)?)),
-        "isApiKeyNote" => Ok(success_json(&handle_is_api_key_note(parsed.params)?)),
-        "extractApiKeyNote" => Ok(success_json(&handle_extract_api_key_note(parsed.params)?)),
-        "buildApiKeyItem" => Ok(success_json(&handle_build_api_key_item(parsed.params)?)),
         "analyzeVault" => Ok(success_json(&handle_analyze_vault(parsed.params)?)),
         "listPasskeysForRp" => Ok(success_json(&handle_list_passkeys_for_rp(parsed.params)?)),
         "createPasskey" => Ok(success_json(&handle_create_passkey(parsed.params)?)),
