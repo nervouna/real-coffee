@@ -72,11 +72,7 @@ struct iOSVaultListView: View {
                             NavigationLink(value: item.id) {
                                 iOSVaultItemRow(
                                     item: item,
-                                    isApiKey: store.isApiKeyNote(item),
-                                    maskedApiKeyPreview: store.extractApiKeyNote(item)?
-                                        .fields
-                                        .first(where: \.isSecret)?
-                                        .maskedValue
+                                    isApiKey: store.isApiKeyNote(item)
                                 )
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -365,7 +361,6 @@ struct iOSVaultListView: View {
 private struct iOSVaultItemRow: View {
     let item: FfiVaultItem
     let isApiKey: Bool
-    let maskedApiKeyPreview: String?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -386,12 +381,10 @@ private struct iOSVaultItemRow: View {
                     }
                 }
 
-                if let subtitle = subtitleText {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                Text(subtitle ?? " ")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
             Spacer()
@@ -433,32 +426,7 @@ private struct iOSVaultItemRow: View {
         }
     }
 
-    private var subtitleText: String? {
-        if isApiKey {
-            return maskedApiKeyPreview ?? "API Credential"
-        }
-        switch item.cipherType {
-        case .login:
-            if let user = item.login?.username, !user.isEmpty {
-                return user
-            }
-            return item.login?.uris.first?.uri
-        case .card:
-            let brand = item.card?.brand ?? "Card"
-            if let number = item.card?.number, number.count >= 4 {
-                return "\(brand) •••• \(number.suffix(4))"
-            }
-            return brand
-        case .identity:
-            let fullName = [item.identity?.firstName, item.identity?.lastName]
-                .compactMap { $0 }
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            return fullName.isEmpty ? item.identity?.email : fullName
-        case .secureNote:
-            return item.notes?.split(separator: "\n").first.map(String.init)
-        case .sshKey, .other:
-            return nil
-        }
+    private var subtitle: String? {
+        isApiKey ? nil : VaultItemSubtitle.text(for: item)
     }
 }
