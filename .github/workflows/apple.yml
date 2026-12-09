@@ -4,28 +4,53 @@ on:
   push:
     branches:
       - main
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/**"
-      - "apple/**"
-      - "scripts/**"
-      - ".github/workflows/apple.yml"
   pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/**"
-      - "apple/**"
-      - "scripts/**"
-      - ".github/workflows/apple.yml"
 
 concurrency:
   group: apple-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect Apple-relevant changes
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          surface='^(Cargo\.(toml|lock)$|(crates|apple|scripts)/|\.github/workflows/apple\.yml$)'
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            from="$(git merge-base "${PR_BASE}" "${PR_HEAD}" || true)"
+            to="${PR_HEAD}"
+          else
+            from="${PUSH_BEFORE}"
+            to="${PUSH_AFTER}"
+          fi
+          if [[ -z "${from}" || "${from}" =~ ^0+$ ]] || ! git cat-file -e "${from}^{commit}" || ! git cat-file -e "${to}^{commit}"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files="$(git diff --name-only --no-renames "${from}" "${to}")"
+          if grep -Eq "${surface}" <<< "${files}"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
   macos:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true') }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -44,6 +69,8 @@ jobs:
       - run: xcodegen generate --spec apple/project.yml
       - run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
   ios:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true') }}
     runs-on: macos-26
     timeout-minutes: 40
     steps:
