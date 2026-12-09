@@ -6,6 +6,10 @@ public struct VaultItemSort: Codable, Equatable, Sendable {
         case name
         case modified
         case created
+
+        public var defaultAscending: Bool {
+            self == .name
+        }
     }
 
     public var key: Key
@@ -14,6 +18,11 @@ public struct VaultItemSort: Codable, Equatable, Sendable {
     public init(key: Key = .mostUsed, ascending: Bool = false) {
         self.key = key
         self.ascending = ascending
+    }
+
+    public mutating func select(_ newKey: Key) {
+        key = newKey
+        ascending = newKey.defaultAscending
     }
 
     public func sorted(_ items: [FfiVaultItem], usageCounts: [String: Int]) -> [FfiVaultItem] {
