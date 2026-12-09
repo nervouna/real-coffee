@@ -961,7 +961,7 @@ async fn update_item_carries_stored_ssh_key_forward_unchanged_when_item_ssh_key_
         .mount(&server)
         .await;
 
-    let updated = engine.update_item(&item).await.unwrap();
+    let updated = engine.update_item(&item, None).await.unwrap();
     assert_eq!(updated.name, "Renamed Deploy Key");
     let ssh_key = updated
         .ssh_key
@@ -998,7 +998,7 @@ async fn create_folder_and_create_soft_delete_and_restore_item() {
         .mount(&server)
         .await;
 
-    let created_folder = engine.create_folder("Personal").await.unwrap();
+    let created_folder = engine.create_folder("Personal", None).await.unwrap();
     assert_eq!(created_folder.id, "folder-personal");
     assert_eq!(created_folder.name, "Personal");
 
@@ -1035,7 +1035,7 @@ async fn create_folder_and_create_soft_delete_and_restore_item() {
         },
     );
     new_item.folder_id = Some("folder-personal".to_owned());
-    let created_item = engine.create_item(&new_item).await.unwrap();
+    let created_item = engine.create_item(&new_item, None).await.unwrap();
     assert_eq!(created_item.id, "cipher-created-1");
     assert_eq!(created_item.name, "New Site");
 
@@ -1048,7 +1048,10 @@ async fn create_folder_and_create_soft_delete_and_restore_item() {
         .mount(&server)
         .await;
 
-    engine.soft_delete_item("cipher-created-1").await.unwrap();
+    engine
+        .soft_delete_item("cipher-created-1", None)
+        .await
+        .unwrap();
     assert!(
         engine
             .list_items()
@@ -1076,7 +1079,7 @@ async fn create_folder_and_create_soft_delete_and_restore_item() {
         .mount(&server)
         .await;
 
-    let restored = engine.restore_item("cipher-created-1").await.unwrap();
+    let restored = engine.restore_item("cipher-created-1", None).await.unwrap();
     assert_eq!(restored.deleted_date, None);
     assert_eq!(engine.list_deleted_items().unwrap(), Vec::new());
 }
@@ -1124,7 +1127,7 @@ async fn update_item_preserves_unknown_fields_and_fido2_and_detects_revision_con
         .mount(&server)
         .await;
 
-    let updated = engine.update_item(&existing).await.unwrap();
+    let updated = engine.update_item(&existing, None).await.unwrap();
     assert_eq!(
         updated.revision_date.as_deref(),
         Some("2026-03-01T00:02:00Z")
@@ -1169,7 +1172,7 @@ async fn update_item_preserves_unknown_fields_and_fido2_and_detects_revision_con
         1
     );
 
-    let local_conflict = engine.update_item(&stale_copy).await.unwrap_err();
+    let local_conflict = engine.update_item(&stale_copy, None).await.unwrap_err();
     assert!(matches!(local_conflict, CoreError::Conflict(_)));
 
     server.reset().await;
@@ -1183,7 +1186,7 @@ async fn update_item_preserves_unknown_fields_and_fido2_and_detects_revision_con
         .mount(&server)
         .await;
 
-    let server_conflict = engine.update_item(&updated).await.unwrap_err();
+    let server_conflict = engine.update_item(&updated, None).await.unwrap_err();
     assert!(matches!(server_conflict, CoreError::Conflict(_)));
 }
 
@@ -1394,7 +1397,7 @@ async fn create_card_identity_note_and_empty_restore_roundtrip() {
         VaultField::boolean("Verified", "true"),
         VaultField::linked("LinkedField", 100, Some("val".to_owned())),
     ];
-    let created_note = engine.create_item(&note).await.unwrap();
+    let created_note = engine.create_item(&note, None).await.unwrap();
     assert_eq!(created_note.id, "note-new");
     assert!(created_note.fields[0].is_hidden());
     assert!(!created_note.fields[1].is_hidden());
@@ -1410,7 +1413,7 @@ async fn create_card_identity_note_and_empty_restore_roundtrip() {
             code: Some(SecretString::new("321")),
         },
     );
-    let created_card = engine.create_item(&card).await.unwrap();
+    let created_card = engine.create_item(&card, None).await.unwrap();
     assert_eq!(
         created_card
             .card
@@ -1432,7 +1435,7 @@ async fn create_card_identity_note_and_empty_restore_roundtrip() {
             ..VaultIdentity::default()
         },
     );
-    let created_id = engine.create_item(&identity).await.unwrap();
+    let created_id = engine.create_item(&identity, None).await.unwrap();
     assert_eq!(
         created_id
             .identity
@@ -1457,8 +1460,8 @@ async fn create_card_identity_note_and_empty_restore_roundtrip() {
         .mount(&server)
         .await;
 
-    engine.soft_delete_item("note-new").await.unwrap();
-    let restored = engine.restore_item("note-new").await.unwrap();
+    engine.soft_delete_item("note-new", None).await.unwrap();
+    let restored = engine.restore_item("note-new", None).await.unwrap();
     assert_eq!(restored.deleted_date, None);
 }
 
@@ -1499,13 +1502,13 @@ async fn delete_item_refreshes_expired_token_and_removes_cached_cipher() {
         .mount(&server)
         .await;
 
-    engine.delete_item("cipher-login-1").await.unwrap();
+    engine.delete_item("cipher-login-1", None).await.unwrap();
     assert!(matches!(
         engine.get_item("cipher-login-1"),
         Err(CoreError::NotFound(_))
     ));
     assert!(matches!(
-        engine.delete_item("cipher-login-1").await,
+        engine.delete_item("cipher-login-1", None).await,
         Err(CoreError::NotFound(_))
     ));
     assert!(
@@ -1617,12 +1620,15 @@ async fn vault_engine_passkey_create_list_and_counter_persistence() {
     mount_passkey_create_and_update_mocks(&server).await;
 
     let created = engine
-        .create_passkey(&VaultCreatePasskeySpec {
-            request: example_passkey_request(b"reg-challenge-1", "https://login.example.com"),
-            target_item_id: None,
-            item_name: Some("Example Passkey".to_owned()),
-            exclude_credential_ids: Vec::new(),
-        })
+        .create_passkey(
+            &VaultCreatePasskeySpec {
+                request: example_passkey_request(b"reg-challenge-1", "https://login.example.com"),
+                target_item_id: None,
+                item_name: Some("Example Passkey".to_owned()),
+                exclude_credential_ids: Vec::new(),
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -1631,12 +1637,15 @@ async fn vault_engine_passkey_create_list_and_counter_persistence() {
     assert!(created.response.credential.creation_date.is_some());
 
     let excluded = engine
-        .create_passkey(&VaultCreatePasskeySpec {
-            request: example_passkey_request(b"reg-challenge-2", "https://example.com"),
-            target_item_id: Some("cipher-passkey-1".to_owned()),
-            item_name: None,
-            exclude_credential_ids: vec![created.response.credential_id_raw.clone()],
-        })
+        .create_passkey(
+            &VaultCreatePasskeySpec {
+                request: example_passkey_request(b"reg-challenge-2", "https://example.com"),
+                target_item_id: Some("cipher-passkey-1".to_owned()),
+                item_name: None,
+                exclude_credential_ids: vec![created.response.credential_id_raw.clone()],
+            },
+            None,
+        )
         .await;
     assert!(matches!(excluded, Err(CoreError::Conflict(_))));
 
@@ -1655,22 +1664,25 @@ async fn vault_engine_passkey_create_list_and_counter_persistence() {
 
     let mut stored_item = engine.get_item("cipher-passkey-1").unwrap();
     stored_item.login.as_mut().unwrap().fido2_credentials[0].counter = Some("4".to_owned());
-    let _ = engine.update_item(&stored_item).await.unwrap();
+    let _ = engine.update_item(&stored_item, None).await.unwrap();
 
     let asserted = engine
-        .assert_passkey(&VaultAssertPasskeySpec {
-            item_id: Some("cipher-passkey-1".to_owned()),
-            credential_id: Some(created.response.credential_id_raw.clone()),
-            request: AssertPasskeyRequest {
-                rp_id: "example.com".to_owned(),
-                client_data: ClientDataInput::BuildFromChallenge {
-                    challenge: b"auth-challenge-1".to_vec(),
-                    origin: Some("https://app.example.com".to_owned()),
-                    cross_origin: false,
+        .assert_passkey(
+            &VaultAssertPasskeySpec {
+                item_id: Some("cipher-passkey-1".to_owned()),
+                credential_id: Some(created.response.credential_id_raw.clone()),
+                request: AssertPasskeyRequest {
+                    rp_id: "example.com".to_owned(),
+                    client_data: ClientDataInput::BuildFromChallenge {
+                        challenge: b"auth-challenge-1".to_vec(),
+                        origin: Some("https://app.example.com".to_owned()),
+                        cross_origin: false,
+                    },
+                    user_verified: true,
                 },
-                user_verified: true,
             },
-        })
+            None,
+        )
         .await
         .unwrap();
 
@@ -1722,27 +1734,30 @@ async fn vault_engine_passkey_attach_and_exclude_credentials_work() {
     .unwrap();
 
     let conflict = engine
-        .create_passkey(&VaultCreatePasskeySpec {
-            request: CreatePasskeyRequest {
-                rp_id: "example.com".to_owned(),
-                rp_name: None,
-                user_handle: SecretBytes::new(b"uid-42".to_vec()),
-                user_name: "pk2@example.com".to_owned(),
-                user_display_name: None,
-                client_data: ClientDataInput::BuildFromChallenge {
-                    challenge: b"reg-challenge-2".to_vec(),
-                    origin: Some("https://example.com".to_owned()),
-                    cross_origin: false,
+        .create_passkey(
+            &VaultCreatePasskeySpec {
+                request: CreatePasskeyRequest {
+                    rp_id: "example.com".to_owned(),
+                    rp_name: None,
+                    user_handle: SecretBytes::new(b"uid-42".to_vec()),
+                    user_name: "pk2@example.com".to_owned(),
+                    user_display_name: None,
+                    client_data: ClientDataInput::BuildFromChallenge {
+                        challenge: b"reg-challenge-2".to_vec(),
+                        origin: Some("https://example.com".to_owned()),
+                        cross_origin: false,
+                    },
+                    pub_key_cred_params: vec![-7],
+                    discoverable: true,
+                    user_verified: true,
+                    creation_date: None,
                 },
-                pub_key_cred_params: vec![-7],
-                discoverable: true,
-                user_verified: true,
-                creation_date: None,
+                target_item_id: None,
+                item_name: None,
+                exclude_credential_ids: vec![existing_cred_raw],
             },
-            target_item_id: None,
-            item_name: None,
-            exclude_credential_ids: vec![existing_cred_raw],
-        })
+            None,
+        )
         .await;
     assert!(matches!(conflict, Err(CoreError::Conflict(_))));
 
@@ -1761,27 +1776,30 @@ async fn vault_engine_passkey_attach_and_exclude_credentials_work() {
         .await;
 
     let attached = engine
-        .create_passkey(&VaultCreatePasskeySpec {
-            request: CreatePasskeyRequest {
-                rp_id: "example.com".to_owned(),
-                rp_name: Some("Example".to_owned()),
-                user_handle: SecretBytes::new(b"uid-43".to_vec()),
-                user_name: "alice@example.com".to_owned(),
-                user_display_name: None,
-                client_data: ClientDataInput::BuildFromChallenge {
-                    challenge: b"reg-challenge-attach".to_vec(),
-                    origin: Some("https://example.com".to_owned()),
-                    cross_origin: false,
+        .create_passkey(
+            &VaultCreatePasskeySpec {
+                request: CreatePasskeyRequest {
+                    rp_id: "example.com".to_owned(),
+                    rp_name: Some("Example".to_owned()),
+                    user_handle: SecretBytes::new(b"uid-43".to_vec()),
+                    user_name: "alice@example.com".to_owned(),
+                    user_display_name: None,
+                    client_data: ClientDataInput::BuildFromChallenge {
+                        challenge: b"reg-challenge-attach".to_vec(),
+                        origin: Some("https://example.com".to_owned()),
+                        cross_origin: false,
+                    },
+                    pub_key_cred_params: vec![-8],
+                    discoverable: true,
+                    user_verified: true,
+                    creation_date: None,
                 },
-                pub_key_cred_params: vec![-8],
-                discoverable: true,
-                user_verified: true,
-                creation_date: None,
+                target_item_id: Some("cipher-login-1".to_owned()),
+                item_name: None,
+                exclude_credential_ids: Vec::new(),
             },
-            target_item_id: Some("cipher-login-1".to_owned()),
-            item_name: None,
-            exclude_credential_ids: Vec::new(),
-        })
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(attached.item.id, "cipher-login-1");
@@ -2098,7 +2116,8 @@ async fn sync_is_rejected_when_a_local_write_completed_after_it_started() {
             ..VaultLogin::default()
         },
     );
-    let (sync_result, create_result) = tokio::join!(engine.sync(), engine.create_item(&new_item));
+    let (sync_result, create_result) =
+        tokio::join!(engine.sync(), engine.create_item(&new_item, None));
     create_result.unwrap();
     assert!(matches!(sync_result, Err(CoreError::Conflict(_))));
     let after = cached_cipher_ids(&engine);
@@ -2133,5 +2152,253 @@ async fn sync_refreshes_the_in_memory_account_user_id_used_for_new_ciphers() {
         .mount(&server)
         .await;
     let item = NewVaultItem::login("Uid Site", VaultLogin::default());
-    engine.create_item(&item).await.unwrap();
+    engine.create_item(&item, None).await.unwrap();
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MutatingCall {
+    CreateItem,
+    UpdateItem,
+    SoftDeleteItem,
+    RestoreItem,
+    DeleteItem,
+    CreateFolder,
+    CreatePasskey,
+    AssertPasskey,
+}
+
+const MUTATING_CALLS: [MutatingCall; 8] = [
+    MutatingCall::CreateItem,
+    MutatingCall::UpdateItem,
+    MutatingCall::SoftDeleteItem,
+    MutatingCall::RestoreItem,
+    MutatingCall::DeleteItem,
+    MutatingCall::CreateFolder,
+    MutatingCall::CreatePasskey,
+    MutatingCall::AssertPasskey,
+];
+
+const EPOCH_PASSWORD: &str = "pw-epoch";
+
+async fn mount_mutation_mocks(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(|req: &wiremock::Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["object"] = json!("cipher");
+            body["id"] = json!("cipher-new");
+            body["revisionDate"] = json!("2026-06-01T00:00:00Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(wiremock::matchers::path_regex(r"^/api/ciphers/[^/]+$"))
+        .respond_with(|req: &wiremock::Request| {
+            let id = req.url.path().rsplit('/').next().unwrap().to_owned();
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["object"] = json!("cipher");
+            body["id"] = json!(id);
+            body["revisionDate"] = json!("2026-06-01T00:01:00Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(wiremock::matchers::path_regex(
+            r"^/api/ciphers/[^/]+/(delete|restore)$",
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(wiremock::matchers::path_regex(r"^/api/ciphers/[^/]+$"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/folders"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "object": "folder",
+                "id": "folder-new",
+                "name": body["name"],
+                "revisionDate": "2026-06-01T00:00:00Z"
+            }))
+        })
+        .mount(server)
+        .await;
+}
+
+async fn engine_ready_for(server: &MockServer, call: MutatingCall) -> (VaultEngine, Vec<u8>) {
+    let (engine, _) = setup_synced_engine(server, "epoch@example.com", EPOCH_PASSWORD).await;
+    mount_mutation_mocks(server).await;
+    let mut credential_id = Vec::new();
+    if matches!(call, MutatingCall::AssertPasskey) {
+        let created = engine
+            .create_passkey(
+                &crate::passkey::VaultCreatePasskeySpec {
+                    request: example_passkey_request(b"epoch-reg", "https://example.com"),
+                    target_item_id: None,
+                    item_name: Some("Epoch Passkey".to_owned()),
+                    exclude_credential_ids: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let mut stored = engine.get_item("cipher-new").unwrap();
+        stored.login.as_mut().unwrap().fido2_credentials[0].counter = Some("4".to_owned());
+        engine.update_item(&stored, None).await.unwrap();
+        credential_id = created.response.credential_id_raw;
+    }
+    (engine, credential_id)
+}
+
+async fn run_mutating_call(
+    engine: &VaultEngine,
+    call: MutatingCall,
+    credential_id: &[u8],
+    expected_epoch: Option<SessionEpoch>,
+) -> Result<(), CoreError> {
+    use crate::passkey::{
+        AssertPasskeyRequest, ClientDataInput, VaultAssertPasskeySpec, VaultCreatePasskeySpec,
+    };
+    match call {
+        MutatingCall::CreateItem => engine
+            .create_item(
+                &NewVaultItem::login("Epoch Site", VaultLogin::default()),
+                expected_epoch,
+            )
+            .await
+            .map(drop),
+        MutatingCall::UpdateItem => {
+            let mut item = engine.get_item("cipher-login-1")?;
+            item.name = "Epoch Renamed".to_owned();
+            engine.update_item(&item, expected_epoch).await.map(drop)
+        }
+        MutatingCall::SoftDeleteItem => {
+            engine
+                .soft_delete_item("cipher-login-1", expected_epoch)
+                .await
+        }
+        MutatingCall::RestoreItem => engine
+            .restore_item("cipher-login-1", expected_epoch)
+            .await
+            .map(drop),
+        MutatingCall::DeleteItem => engine.delete_item("cipher-login-1", expected_epoch).await,
+        MutatingCall::CreateFolder => engine
+            .create_folder("Epoch Folder", expected_epoch)
+            .await
+            .map(drop),
+        MutatingCall::CreatePasskey => engine
+            .create_passkey(
+                &VaultCreatePasskeySpec {
+                    request: example_passkey_request(b"epoch-create", "https://example.com"),
+                    target_item_id: None,
+                    item_name: Some("Epoch Passkey".to_owned()),
+                    exclude_credential_ids: Vec::new(),
+                },
+                expected_epoch,
+            )
+            .await
+            .map(drop),
+        MutatingCall::AssertPasskey => engine
+            .assert_passkey(
+                &VaultAssertPasskeySpec {
+                    item_id: Some("cipher-new".to_owned()),
+                    credential_id: Some(credential_id.to_vec()),
+                    request: AssertPasskeyRequest {
+                        rp_id: "example.com".to_owned(),
+                        client_data: ClientDataInput::BuildFromChallenge {
+                            challenge: b"epoch-auth".to_vec(),
+                            origin: Some("https://example.com".to_owned()),
+                            cross_origin: false,
+                        },
+                        user_verified: true,
+                    },
+                },
+                expected_epoch,
+            )
+            .await
+            .map(|outcome| assert!(outcome.response.counter_updated)),
+    }
+}
+
+async fn request_count(server: &MockServer) -> usize {
+    server.received_requests().await.unwrap().len()
+}
+
+fn relock(engine: &VaultEngine) {
+    engine.lock().unwrap();
+    engine
+        .unlock_with_password(&SecretString::new(EPOCH_PASSWORD))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mutating_calls_with_an_epoch_from_before_a_lock_fail_before_any_request() {
+    for call in MUTATING_CALLS {
+        let server = MockServer::start().await;
+        let (engine, credential_id) = engine_ready_for(&server, call).await;
+        let stale = engine.session_epoch().unwrap();
+        relock(&engine);
+        let before = request_count(&server).await;
+
+        let result = run_mutating_call(&engine, call, &credential_id, Some(stale)).await;
+
+        assert!(
+            matches!(result, Err(CoreError::VaultLocked)),
+            "{call:?} returned {result:?}"
+        );
+        assert_eq!(
+            request_count(&server).await,
+            before,
+            "{call:?} sent a request"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mutating_calls_with_the_current_epoch_or_none_reach_the_server() {
+    for call in MUTATING_CALLS {
+        let server = MockServer::start().await;
+        let (engine, credential_id) = engine_ready_for(&server, call).await;
+        let current = engine.session_epoch().unwrap();
+        let before = request_count(&server).await;
+        run_mutating_call(&engine, call, &credential_id, Some(current))
+            .await
+            .unwrap_or_else(|err| panic!("{call:?} with the current epoch failed: {err:?}"));
+        assert!(
+            request_count(&server).await > before,
+            "{call:?} sent nothing"
+        );
+
+        let server = MockServer::start().await;
+        let (engine, credential_id) = engine_ready_for(&server, call).await;
+        relock(&engine);
+        let before = request_count(&server).await;
+        run_mutating_call(&engine, call, &credential_id, None)
+            .await
+            .unwrap_or_else(|err| panic!("{call:?} with no epoch failed: {err:?}"));
+        assert!(
+            request_count(&server).await > before,
+            "{call:?} sent nothing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn signed_out_engine_reports_signed_out_for_an_expected_epoch() {
+    let server = MockServer::start().await;
+    let (engine, _) = setup_synced_engine(&server, "epoch@example.com", EPOCH_PASSWORD).await;
+    let stale = engine.session_epoch().unwrap();
+    engine.sign_out().unwrap();
+    let before = request_count(&server).await;
+    assert!(matches!(
+        engine.create_folder("Epoch Folder", Some(stale)).await,
+        Err(CoreError::SignedOut)
+    ));
+    assert_eq!(request_count(&server).await, before);
 }

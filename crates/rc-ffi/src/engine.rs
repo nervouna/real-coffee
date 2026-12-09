@@ -259,31 +259,31 @@ impl FfiVaultEngine {
 
     pub fn create_item(&self, item: NewFfiVaultItem) -> Result<FfiVaultItem, FfiError> {
         let core_item = NewVaultItem::from(item);
-        let created = self.block_on(self.engine.create_item(&core_item))?;
+        let created = self.block_on(self.engine.create_item(&core_item, None))?;
         Ok(FfiVaultItem::from(&created))
     }
 
     pub fn update_item(&self, item: FfiVaultItem) -> Result<FfiVaultItem, FfiError> {
         let core_item = VaultItem::from(item);
-        let updated = self.block_on(self.engine.update_item(&core_item))?;
+        let updated = self.block_on(self.engine.update_item(&core_item, None))?;
         Ok(FfiVaultItem::from(&updated))
     }
 
     pub fn soft_delete_item(&self, id: String) -> Result<(), FfiError> {
-        self.block_on(self.engine.soft_delete_item(&id))
+        self.block_on(self.engine.soft_delete_item(&id, None))
     }
 
     pub fn restore_item(&self, id: String) -> Result<FfiVaultItem, FfiError> {
-        let restored = self.block_on(self.engine.restore_item(&id))?;
+        let restored = self.block_on(self.engine.restore_item(&id, None))?;
         Ok(FfiVaultItem::from(&restored))
     }
 
     pub fn delete_item(&self, id: String) -> Result<(), FfiError> {
-        self.block_on(self.engine.delete_item(&id))
+        self.block_on(self.engine.delete_item(&id, None))
     }
 
     pub fn create_folder(&self, name: String) -> Result<FfiVaultFolder, FfiError> {
-        let created = self.block_on(self.engine.create_folder(&name))?;
+        let created = self.block_on(self.engine.create_folder(&name, None))?;
         Ok(FfiVaultFolder::from(&created))
     }
 
@@ -333,7 +333,7 @@ impl FfiVaultEngine {
         request: FfiCreatePasskeyRequest,
     ) -> Result<FfiCreatePasskeyOutcome, FfiError> {
         let spec = VaultCreatePasskeySpec::try_from(request)?;
-        let outcome = self.block_on(self.engine.create_passkey(&spec))?;
+        let outcome = self.block_on(self.engine.create_passkey(&spec, None))?;
         Ok(FfiCreatePasskeyOutcome::from(&outcome))
     }
 
@@ -342,7 +342,7 @@ impl FfiVaultEngine {
         request: FfiAssertPasskeyRequest,
     ) -> Result<FfiAssertPasskeyOutcome, FfiError> {
         let spec = VaultAssertPasskeySpec::try_from(request)?;
-        let outcome = self.block_on(self.engine.assert_passkey(&spec))?;
+        let outcome = self.block_on(self.engine.assert_passkey(&spec, None))?;
         Ok(FfiAssertPasskeyOutcome::from(&outcome))
     }
 }

@@ -495,7 +495,7 @@ async fn verify_update_and_history_on_server(
         .as_mut()
         .ok_or("login item missing login struct")?;
     login_mut.password = Some(SecretString::new("ROTATED_SECRET_PASS_456"));
-    let updated = fresh_engine.update_item(&item_to_edit).await?;
+    let updated = fresh_engine.update_item(&item_to_edit, None).await?;
     assert_ne!(updated.revision_date, rev_before);
     assert_eq!(updated.password_history.len(), hist_len_before + 1);
     assert_eq!(
@@ -533,20 +533,20 @@ async fn verify_delete_lifecycle(
     login_id: &str,
     note_id: &str,
 ) -> TestResult {
-    fresh_engine.soft_delete_item(login_id).await?;
+    fresh_engine.soft_delete_item(login_id, None).await?;
     assert!(fresh_engine.list_items()?.iter().all(|i| i.id != login_id));
     assert_eq!(fresh_engine.list_deleted_items()?.len(), 1);
     fresh_engine.sync().await?;
     assert_eq!(fresh_engine.list_deleted_items()?.len(), 1);
 
-    let restored = fresh_engine.restore_item(login_id).await?;
+    let restored = fresh_engine.restore_item(login_id, None).await?;
     assert_eq!(restored.deleted_date, None);
     assert_eq!(fresh_engine.list_deleted_items()?, Vec::new());
     fresh_engine.sync().await?;
     assert_eq!(fresh_engine.list_deleted_items()?, Vec::new());
     assert!(fresh_engine.get_item(login_id)?.deleted_date.is_none());
 
-    fresh_engine.delete_item(login_id).await?;
+    fresh_engine.delete_item(login_id, None).await?;
     assert!(matches!(
         fresh_engine.get_item(login_id),
         Err(CoreError::NotFound(_))
@@ -559,7 +559,7 @@ async fn verify_delete_lifecycle(
             .all(|i| i.id != login_id)
     );
 
-    fresh_engine.delete_item(note_id).await?;
+    fresh_engine.delete_item(note_id, None).await?;
     fresh_engine.sync().await?;
     assert_eq!(fresh_engine.list_all_items()?, Vec::new());
     Ok(())
@@ -662,12 +662,12 @@ async fn pbkdf2_2fa_remember_refresh_crud_and_sync_contract() -> TestResult {
     let (remember_token, refreshed_session) =
         verify_2fa_remember_and_refresh_flow(&user, &http, &password_hash, &engine).await?;
 
-    let folder = engine.create_folder("E2E Work").await?;
+    let folder = engine.create_folder("E2E Work", None).await?;
     let created_login = engine
-        .create_item(&build_sample_login_item(Some(folder.id.clone())))
+        .create_item(&build_sample_login_item(Some(folder.id.clone())), None)
         .await?;
     let created_note = engine
-        .create_item(&build_sample_secure_note(Some(folder.id)))
+        .create_item(&build_sample_secure_note(Some(folder.id)), None)
         .await?;
 
     let fresh_db_path = temp_dir.db_path("fresh");
@@ -746,7 +746,7 @@ async fn argon2id_registration_sign_in_and_sync_roundtrip() -> TestResult {
         "API Key",
         SecretString::new("arg2_secret_credential_value"),
     )];
-    let created = engine.create_item(&note).await?;
+    let created = engine.create_item(&note, None).await?;
 
     let fresh_db = temp_dir.db_path("fresh");
     {
@@ -785,7 +785,7 @@ async fn argon2id_registration_sign_in_and_sync_roundtrip() -> TestResult {
         VaultFieldValue::Hidden(Some(SecretString::new("arg2_secret_credential_value")))
     );
 
-    engine.delete_item(&created.id).await?;
+    engine.delete_item(&created.id, None).await?;
     engine.sync().await?;
     assert_eq!(engine.list_all_items()?, Vec::new());
     Ok(())
