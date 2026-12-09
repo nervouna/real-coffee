@@ -30,6 +30,7 @@ jobs:
           PUSH_AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
+          exit 1
           surface='^(Cargo\.(toml|lock)$|(crates|apple|scripts)/|\.github/workflows/apple\.yml$)'
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             from="$(git merge-base "${PR_BASE}" "${PR_HEAD}" || true)"
