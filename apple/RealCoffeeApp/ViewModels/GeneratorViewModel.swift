@@ -19,7 +19,7 @@ final class GeneratorViewModel {
         }
     }
 
-    var mode: Mode = .password
+    var mode: Mode = .password { didSet { persist() } }
 
     enum CharacterClass: CaseIterable, Sendable {
         case uppercase
@@ -31,30 +31,115 @@ final class GeneratorViewModel {
     static let lengthRange = 8...128
     static let wordCountRange = 3...20
 
-    var length: Int = 20 { didSet { normalizeMinimums() } }
-    var includeUppercase: Bool = true { didSet { normalizeMinimums() } }
-    var minUppercase: Int = 1 { didSet { normalizeMinimums() } }
-    var includeLowercase: Bool = true { didSet { normalizeMinimums() } }
-    var minLowercase: Int = 1 { didSet { normalizeMinimums() } }
-    var includeDigits: Bool = true { didSet { normalizeMinimums() } }
-    var minDigits: Int = 1 { didSet { normalizeMinimums() } }
-    var includeSymbols: Bool = true { didSet { normalizeMinimums() } }
-    var minSymbols: Int = 1 { didSet { normalizeMinimums() } }
-    var excludeAmbiguous: Bool = false
+    var length: Int = 20 { didSet { optionsChanged() } }
+    var includeUppercase: Bool = true { didSet { optionsChanged() } }
+    var minUppercase: Int = 1 { didSet { optionsChanged() } }
+    var includeLowercase: Bool = true { didSet { optionsChanged() } }
+    var minLowercase: Int = 1 { didSet { optionsChanged() } }
+    var includeDigits: Bool = true { didSet { optionsChanged() } }
+    var minDigits: Int = 1 { didSet { optionsChanged() } }
+    var includeSymbols: Bool = true { didSet { optionsChanged() } }
+    var minSymbols: Int = 1 { didSet { optionsChanged() } }
+    var excludeAmbiguous: Bool = false { didSet { persist() } }
 
-    var wordCount: Int = 6
-    var separator: String = "-"
-    var capitalize: Bool = false
-    var includeNumber: Bool = false
+    var wordCount: Int = 6 { didSet { persist() } }
+    var separator: String = "-" { didSet { persist() } }
+    var capitalize: Bool = false { didSet { persist() } }
+    var includeNumber: Bool = false { didSet { persist() } }
 
     private(set) var generatedValue: String = ""
     private(set) var assessment: FfiPasswordAssessment?
     private(set) var errorMessage: String?
 
     @ObservationIgnored private var isNormalizing = false
+    @ObservationIgnored private var isLoading = false
 
-    init() {
+    @ObservationIgnored private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        load()
         regenerate()
+    }
+
+    private enum Key {
+        static let mode = "generator.mode"
+        static let length = "generator.length"
+        static let includeUppercase = "generator.includeUppercase"
+        static let minUppercase = "generator.minUppercase"
+        static let includeLowercase = "generator.includeLowercase"
+        static let minLowercase = "generator.minLowercase"
+        static let includeDigits = "generator.includeDigits"
+        static let minDigits = "generator.minDigits"
+        static let includeSymbols = "generator.includeSymbols"
+        static let minSymbols = "generator.minSymbols"
+        static let excludeAmbiguous = "generator.excludeAmbiguous"
+        static let wordCount = "generator.wordCount"
+        static let separator = "generator.separator"
+        static let capitalize = "generator.capitalize"
+        static let includeNumber = "generator.includeNumber"
+    }
+
+    private func storedInt(_ key: String) -> Int? {
+        (defaults.object(forKey: key) as? NSNumber)?.intValue
+    }
+
+    private func storedBool(_ key: String) -> Bool? {
+        defaults.object(forKey: key) as? Bool
+    }
+
+    private func load() {
+        isLoading = true
+        isNormalizing = true
+        defer { isLoading = false }
+        if let raw = defaults.string(forKey: Key.mode), let stored = Mode(rawValue: raw) {
+            mode = stored
+        }
+        length = storedInt(Key.length) ?? length
+        includeUppercase = storedBool(Key.includeUppercase) ?? includeUppercase
+        minUppercase = storedInt(Key.minUppercase) ?? minUppercase
+        includeLowercase = storedBool(Key.includeLowercase) ?? includeLowercase
+        minLowercase = storedInt(Key.minLowercase) ?? minLowercase
+        includeDigits = storedBool(Key.includeDigits) ?? includeDigits
+        minDigits = storedInt(Key.minDigits) ?? minDigits
+        includeSymbols = storedBool(Key.includeSymbols) ?? includeSymbols
+        minSymbols = storedInt(Key.minSymbols) ?? minSymbols
+        excludeAmbiguous = storedBool(Key.excludeAmbiguous) ?? excludeAmbiguous
+        wordCount = min(
+            max(storedInt(Key.wordCount) ?? wordCount, Self.wordCountRange.lowerBound),
+            Self.wordCountRange.upperBound
+        )
+        separator = defaults.string(forKey: Key.separator) ?? separator
+        capitalize = storedBool(Key.capitalize) ?? capitalize
+        includeNumber = storedBool(Key.includeNumber) ?? includeNumber
+        isNormalizing = false
+        normalizeMinimums()
+    }
+
+    private func persist() {
+        guard !isLoading else {
+            return
+        }
+        defaults.set(mode.rawValue, forKey: Key.mode)
+        defaults.set(length, forKey: Key.length)
+        defaults.set(includeUppercase, forKey: Key.includeUppercase)
+        defaults.set(minUppercase, forKey: Key.minUppercase)
+        defaults.set(includeLowercase, forKey: Key.includeLowercase)
+        defaults.set(minLowercase, forKey: Key.minLowercase)
+        defaults.set(includeDigits, forKey: Key.includeDigits)
+        defaults.set(minDigits, forKey: Key.minDigits)
+        defaults.set(includeSymbols, forKey: Key.includeSymbols)
+        defaults.set(minSymbols, forKey: Key.minSymbols)
+        defaults.set(excludeAmbiguous, forKey: Key.excludeAmbiguous)
+        defaults.set(wordCount, forKey: Key.wordCount)
+        defaults.set(separator, forKey: Key.separator)
+        defaults.set(capitalize, forKey: Key.capitalize)
+        defaults.set(includeNumber, forKey: Key.includeNumber)
+    }
+
+    private func optionsChanged() {
+        normalizeMinimums()
+        persist()
     }
 
     func minimumRange(for characterClass: CharacterClass) -> ClosedRange<Int> {

@@ -3,9 +3,19 @@ import SwiftUI
 
 struct GeneratorView: View {
     @Bindable var store: VaultStore
-    @State private var viewModel = GeneratorViewModel()
+    @State private var viewModel: GeneratorViewModel
     var onInsert: ((String) -> Void)?
     @Environment(\.dismiss) private var dismiss
+
+    init(
+        store: VaultStore,
+        defaults: UserDefaults = .standard,
+        onInsert: ((String) -> Void)? = nil
+    ) {
+        self.store = store
+        self.onInsert = onInsert
+        _viewModel = State(initialValue: GeneratorViewModel(defaults: defaults))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {

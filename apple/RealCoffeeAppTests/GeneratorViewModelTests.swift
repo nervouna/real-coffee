@@ -8,7 +8,7 @@ struct GeneratorViewModelTests {
     @Test
     @MainActor
     func generatorProducesValidPasswordsPassphrasesAndAssessment() throws {
-        let vm = GeneratorViewModel()
+        let vm = GeneratorViewModel(defaults: Self.isolatedDefaults())
         vm.mode = .password
         vm.length = 24
         vm.includeUppercase = true
@@ -49,7 +49,7 @@ struct GeneratorViewModelTests {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
 
-        let vm = GeneratorViewModel()
+        let vm = GeneratorViewModel(defaults: Self.isolatedDefaults())
         vm.mode = .password
         vm.length = 40
         vm.includeSymbols = true
@@ -75,7 +75,7 @@ struct GeneratorViewModelTests {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
 
-        let vm = GeneratorViewModel()
+        let vm = GeneratorViewModel(defaults: Self.isolatedDefaults())
         vm.regenerate()
         vm.copy(using: harness.store)
 
@@ -86,7 +86,7 @@ struct GeneratorViewModelTests {
     @Test
     @MainActor
     func generatorSurfacesErrorWhenAllCharacterClassesDisabled() {
-        let vm = GeneratorViewModel()
+        let vm = GeneratorViewModel(defaults: Self.isolatedDefaults())
         vm.mode = .password
         vm.includeUppercase = false
         vm.includeLowercase = false
@@ -101,7 +101,7 @@ struct GeneratorViewModelTests {
     @MainActor
     func minimumsNeverExceedLengthWhenRaisedAtEveryLength() {
         for length in GeneratorViewModel.lengthRange {
-            let vm = GeneratorViewModel()
+            let vm = GeneratorViewModel(defaults: Self.isolatedDefaults())
             vm.length = length
             for characterClass in GeneratorViewModel.CharacterClass.allCases {
                 let upper = vm.minimumRange(for: characterClass).upperBound
@@ -121,7 +121,7 @@ struct GeneratorViewModelTests {
     @Test
     @MainActor
     func loweringLengthLowersMinimums() {
-        let vm = GeneratorViewModel()
+        let vm = GeneratorViewModel(defaults: Self.isolatedDefaults())
         vm.length = 64
         vm.minUppercase = 8
         vm.minLowercase = 8
@@ -136,7 +136,7 @@ struct GeneratorViewModelTests {
     @Test
     @MainActor
     func enablingClassLowersMinimums() {
-        let vm = GeneratorViewModel()
+        let vm = GeneratorViewModel(defaults: Self.isolatedDefaults())
         vm.length = 8
         vm.includeSymbols = false
         vm.minUppercase = 3
@@ -151,7 +151,7 @@ struct GeneratorViewModelTests {
     @Test
     @MainActor
     func minimumRangeReservesOtherEnabledMinimums() {
-        let vm = GeneratorViewModel()
+        let vm = GeneratorViewModel(defaults: Self.isolatedDefaults())
         vm.length = 10
         vm.includeSymbols = false
         vm.minUppercase = 2
@@ -159,5 +159,123 @@ struct GeneratorViewModelTests {
         vm.minDigits = 1
         #expect(vm.minimumRange(for: .digits) == 0...5)
         #expect(vm.minimumRange(for: .symbols) == 0...4)
+    }
+    static func isolatedDefaults() -> UserDefaults {
+        let name = "GeneratorViewModelTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        return defaults
+    }
+
+    @MainActor
+    private static func withSuite(_ body: (UserDefaults) throws -> Void) rethrows {
+        let name = "GeneratorViewModelTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        try body(defaults)
+    }
+
+    @Test
+    @MainActor
+    func everyOptionChangedOnOneInstanceIsLoadedByTheNext() {
+        Self.withSuite { defaults in
+            let first = GeneratorViewModel(defaults: defaults)
+            first.mode = .passphrase
+            first.length = 40
+            first.includeUppercase = false
+            first.minUppercase = 0
+            first.includeLowercase = true
+            first.minLowercase = 3
+            first.includeDigits = false
+            first.minDigits = 2
+            first.includeSymbols = false
+            first.minSymbols = 4
+            first.excludeAmbiguous = true
+            first.wordCount = 9
+            first.separator = "."
+            first.capitalize = true
+            first.includeNumber = true
+
+            let second = GeneratorViewModel(defaults: defaults)
+            #expect(second.mode == .passphrase)
+            #expect(second.length == 40)
+            #expect(second.includeUppercase == false)
+            #expect(second.minUppercase == 0)
+            #expect(second.includeLowercase == true)
+            #expect(second.minLowercase == 3)
+            #expect(second.includeDigits == false)
+            #expect(second.minDigits == 2)
+            #expect(second.includeSymbols == false)
+            #expect(second.minSymbols == 4)
+            #expect(second.excludeAmbiguous == true)
+            #expect(second.wordCount == 9)
+            #expect(second.separator == ".")
+            #expect(second.capitalize == true)
+            #expect(second.includeNumber == true)
+        }
+    }
+
+    @Test
+    @MainActor
+    func minimumsLargerThanOneClassSurviveTheLoad() {
+        Self.withSuite { defaults in
+            let first = GeneratorViewModel(defaults: defaults)
+            first.length = 8
+            first.minUppercase = 0
+            first.minLowercase = 0
+            first.minDigits = 0
+            first.minSymbols = 8
+
+            let second = GeneratorViewModel(defaults: defaults)
+            #expect(second.length == 8)
+            #expect(second.minSymbols == 8)
+            #expect(second.minUppercase == 0)
+        }
+    }
+
+    @Test
+    @MainActor
+    func storedOutOfBoundsValuesLoadClamped() {
+        Self.withSuite { defaults in
+            defaults.set(5000, forKey: "generator.length")
+            defaults.set(-4, forKey: "generator.minDigits")
+            defaults.set(900, forKey: "generator.minSymbols")
+            defaults.set(1, forKey: "generator.wordCount")
+            let high = GeneratorViewModel(defaults: defaults)
+            #expect(high.length == GeneratorViewModel.lengthRange.upperBound)
+            #expect(high.minDigits == 0)
+            #expect(high.minUppercase + high.minLowercase + high.minDigits + high.minSymbols <= high.length)
+            #expect(high.wordCount == GeneratorViewModel.wordCountRange.lowerBound)
+            #expect(high.errorMessage == nil)
+
+            defaults.set(2, forKey: "generator.length")
+            defaults.set(99, forKey: "generator.wordCount")
+            let low = GeneratorViewModel(defaults: defaults)
+            #expect(low.length == GeneratorViewModel.lengthRange.lowerBound)
+            #expect(low.wordCount == GeneratorViewModel.wordCountRange.upperBound)
+            #expect(low.errorMessage == nil)
+        }
+    }
+
+    @Test
+    @MainActor
+    func nothingGeneratedIsWrittenToDefaults() {
+        Self.withSuite { defaults in
+            let suite = defaults.dictionaryRepresentation()
+            let vm = GeneratorViewModel(defaults: defaults)
+            vm.regenerate()
+            vm.mode = .passphrase
+            vm.regenerate()
+            #expect(!vm.generatedValue.isEmpty)
+            let keys = Set(defaults.dictionaryRepresentation().keys).subtracting(suite.keys)
+            for key in keys where key.hasPrefix("generator.") {
+                let value = defaults.object(forKey: key)
+                #expect(value as? String != vm.generatedValue)
+                #expect(!"\(value ?? "")".contains(vm.generatedValue))
+            }
+            #expect(!keys.contains("generator.generatedValue"))
+            #expect(!keys.contains("generator.assessment"))
+            #expect(!keys.contains("generator.errorMessage"))
+        }
     }
 }

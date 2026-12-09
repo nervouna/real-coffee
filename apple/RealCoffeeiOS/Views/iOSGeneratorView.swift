@@ -4,9 +4,21 @@ import SwiftUI
 struct iOSGeneratorView: View {
     @Bindable var store: VaultStore
     var clipboardBanner: ClipboardBannerController?
-    @State private var viewModel = GeneratorViewModel()
+    @State private var viewModel: GeneratorViewModel
     var onInsert: ((String) -> Void)?
     @Environment(\.dismiss) private var dismiss
+
+    init(
+        store: VaultStore,
+        clipboardBanner: ClipboardBannerController? = nil,
+        defaults: UserDefaults = .standard,
+        onInsert: ((String) -> Void)? = nil
+    ) {
+        self.store = store
+        self.clipboardBanner = clipboardBanner
+        self.onInsert = onInsert
+        _viewModel = State(initialValue: GeneratorViewModel(defaults: defaults))
+    }
 
     var body: some View {
         NavigationStack {
