@@ -135,6 +135,8 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         return try body()
     }
 
+    func sessionEpoch() throws -> UInt64 { 0 }
+
     func status() -> FfiVaultStatus {
         withLock { currentStatus }
     }
@@ -362,7 +364,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
-    func createItem(item: NewFfiVaultItem) throws -> FfiVaultItem {
+    func createItem(item: NewFfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         try withLock {
             try requireUnlocked()
             nextItemNumber += 1
@@ -391,7 +393,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
-    func updateItem(item: FfiVaultItem) throws -> FfiVaultItem {
+    func updateItem(item: FfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         try withLock {
             try requireUnlocked()
             guard let index = storedItems.firstIndex(where: { $0.id == item.id }) else {
@@ -402,7 +404,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
-    func softDeleteItem(id: String) throws {
+    func softDeleteItem(id: String, expectedEpoch: UInt64?) throws {
         try withLock {
             try requireUnlocked()
             guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
@@ -412,7 +414,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
-    func restoreItem(id: String) throws -> FfiVaultItem {
+    func restoreItem(id: String, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         try withLock {
             try requireUnlocked()
             guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
@@ -423,14 +425,14 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
-    func deleteItem(id: String) throws {
+    func deleteItem(id: String, expectedEpoch: UInt64?) throws {
         try withLock {
             try requireUnlocked()
             storedItems.removeAll { $0.id == id }
         }
     }
 
-    func createFolder(name: String) throws -> FfiVaultFolder {
+    func createFolder(name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder {
         try withLock {
             try requireUnlocked()
             nextFolderNumber += 1
@@ -445,11 +447,11 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
-    func createPasskey(request: FfiCreatePasskeyRequest) throws -> FfiCreatePasskeyOutcome {
+    func createPasskey(request: FfiCreatePasskeyRequest, expectedEpoch: UInt64?) throws -> FfiCreatePasskeyOutcome {
         throw FfiError.InvalidInput(message: "passkey not implemented in mock")
     }
 
-    func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
+    func assertPasskey(request: FfiAssertPasskeyRequest, expectedEpoch: UInt64?) throws -> FfiAssertPasskeyOutcome {
         throw FfiError.InvalidInput(message: "passkey not implemented in mock")
     }
 

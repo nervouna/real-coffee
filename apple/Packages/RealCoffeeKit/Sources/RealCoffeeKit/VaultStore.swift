@@ -983,30 +983,30 @@ public final class VaultStore {
 
     @discardableResult
     public func createItem(_ item: NewFfiVaultItem) async throws -> FfiVaultItem {
-        try await mutateVault { try $0.createItem(item: item) }
+        try await mutateVault { try $0.createItem(item: item, expectedEpoch: nil) }
     }
 
     @discardableResult
     public func updateItem(_ item: FfiVaultItem) async throws -> FfiVaultItem {
-        try await mutateVault { try $0.updateItem(item: item) }
+        try await mutateVault { try $0.updateItem(item: item, expectedEpoch: nil) }
     }
 
     public func softDeleteItem(id: String) async throws {
-        try await mutateVault { try $0.softDeleteItem(id: id) }
+        try await mutateVault { try $0.softDeleteItem(id: id, expectedEpoch: nil) }
     }
 
     @discardableResult
     public func restoreItem(id: String) async throws -> FfiVaultItem {
-        try await mutateVault { try $0.restoreItem(id: id) }
+        try await mutateVault { try $0.restoreItem(id: id, expectedEpoch: nil) }
     }
 
     public func deleteItem(id: String) async throws {
-        try await mutateVault { try $0.deleteItem(id: id) }
+        try await mutateVault { try $0.deleteItem(id: id, expectedEpoch: nil) }
     }
 
     @discardableResult
     public func createFolder(name: String) async throws -> FfiVaultFolder {
-        try await mutateVault { try $0.createFolder(name: name) }
+        try await mutateVault { try $0.createFolder(name: name, expectedEpoch: nil) }
     }
 
     public func listPasskeys(
@@ -1024,12 +1024,12 @@ public final class VaultStore {
 
     @discardableResult
     public func createPasskey(_ request: FfiCreatePasskeyRequest) async throws -> FfiCreatePasskeyOutcome {
-        try await mutateVault { try $0.createPasskey(request: request) }
+        try await mutateVault { try $0.createPasskey(request: request, expectedEpoch: nil) }
     }
 
     @discardableResult
     public func assertPasskey(_ request: FfiAssertPasskeyRequest) async throws -> FfiAssertPasskeyOutcome {
-        try await mutateVault { try $0.assertPasskey(request: request) }
+        try await mutateVault { try $0.assertPasskey(request: request, expectedEpoch: nil) }
     }
 
     public func beginPasskeyRegistration(

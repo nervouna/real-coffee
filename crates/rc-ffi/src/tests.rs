@@ -763,53 +763,58 @@ fn verify_crud_lifecycle(engine: &Arc<FfiVaultEngine>) {
         "Work"
     );
 
-    let created_folder = engine.create_folder("Personal".to_owned()).unwrap();
+    let created_folder = engine.create_folder("Personal".to_owned(), None).unwrap();
     assert_eq!(created_folder.id, "folder-2");
 
     let created = engine
-        .create_item(NewFfiVaultItem {
-            organization_id: None,
-            folder_id: None,
-            cipher_type: FfiCipherType::Login,
-            name: "Created Item".to_owned(),
-            notes: None,
-            favorite: false,
-            reprompt: None,
-            fields: Vec::new(),
-            login: Some(FfiVaultLogin {
-                username: Some("bob".to_owned()),
-                password: Some("created-pw".to_owned()),
-                totp: None,
-                uris: Vec::new(),
-                password_revision_date: None,
-                fido2_credentials: Vec::new(),
-            }),
-            secure_note: None,
-            card: None,
-            identity: None,
-        })
+        .create_item(
+            NewFfiVaultItem {
+                organization_id: None,
+                folder_id: None,
+                cipher_type: FfiCipherType::Login,
+                name: "Created Item".to_owned(),
+                notes: None,
+                favorite: false,
+                reprompt: None,
+                fields: Vec::new(),
+                login: Some(FfiVaultLogin {
+                    username: Some("bob".to_owned()),
+                    password: Some("created-pw".to_owned()),
+                    totp: None,
+                    uris: Vec::new(),
+                    password_revision_date: None,
+                    fido2_credentials: Vec::new(),
+                }),
+                secure_note: None,
+                card: None,
+                identity: None,
+            },
+            None,
+        )
         .unwrap();
     assert_eq!(created.id, "cipher-2");
 
     let mut to_update = created;
     to_update.name = "Updated Item".to_owned();
     to_update.favorite = true;
-    let updated = engine.update_item(to_update).unwrap();
+    let updated = engine.update_item(to_update, None).unwrap();
     assert_eq!(updated.name, "Updated Item");
 
-    engine.soft_delete_item("cipher-2".to_owned()).unwrap();
+    engine
+        .soft_delete_item("cipher-2".to_owned(), None)
+        .unwrap();
     assert_eq!(engine.list_items().unwrap().len(), 1);
     assert_eq!(engine.list_deleted_items().unwrap().len(), 1);
     assert_eq!(engine.list_all_items().unwrap().len(), 2);
 
-    let restored = engine.restore_item("cipher-2".to_owned()).unwrap();
+    let restored = engine.restore_item("cipher-2".to_owned(), None).unwrap();
     assert!(restored.deleted_date.is_none());
     assert_eq!(
         engine.list_deleted_items().unwrap(),
         [] as [types::FfiVaultItem; 0]
     );
 
-    engine.delete_item("cipher-2".to_owned()).unwrap();
+    engine.delete_item("cipher-2".to_owned(), None).unwrap();
     assert_eq!(engine.list_all_items().unwrap().len(), 1);
 }
 
@@ -1110,25 +1115,28 @@ fn ffi_passkey_engine_lifecycle_persists_passkeys_and_counter() {
     engine.sync().unwrap();
 
     let created = engine
-        .create_passkey(FfiCreatePasskeyRequest {
-            rp_id: "example.org".to_owned(),
-            rp_name: Some("Example Org".to_owned()),
-            user_handle: b"user-handle-99".to_vec(),
-            user_name: "bob@example.org".to_owned(),
-            user_display_name: Some("Bob".to_owned()),
-            client_data: FfiPasskeyClientDataInput::Challenge {
-                challenge: b"engine-reg-challenge".to_vec(),
-                origin: Some("https://example.org".to_owned()),
-                cross_origin: false,
+        .create_passkey(
+            FfiCreatePasskeyRequest {
+                rp_id: "example.org".to_owned(),
+                rp_name: Some("Example Org".to_owned()),
+                user_handle: b"user-handle-99".to_vec(),
+                user_name: "bob@example.org".to_owned(),
+                user_display_name: Some("Bob".to_owned()),
+                client_data: FfiPasskeyClientDataInput::Challenge {
+                    challenge: b"engine-reg-challenge".to_vec(),
+                    origin: Some("https://example.org".to_owned()),
+                    cross_origin: false,
+                },
+                pub_key_cred_params: vec![-8],
+                discoverable: true,
+                user_verified: true,
+                creation_date: None,
+                target_item_id: None,
+                item_name: Some("Org Passkey".to_owned()),
+                exclude_credential_ids: Vec::new(),
             },
-            pub_key_cred_params: vec![-8],
-            discoverable: true,
-            user_verified: true,
-            creation_date: None,
-            target_item_id: None,
-            item_name: Some("Org Passkey".to_owned()),
-            exclude_credential_ids: Vec::new(),
-        })
+            None,
+        )
         .unwrap();
     assert_eq!(created.item.id, "cipher-ffi-pk-1");
     assert_eq!(created.response.algorithm, FfiPasskeyAlgorithm::EdDsa);
@@ -1141,20 +1149,23 @@ fn ffi_passkey_engine_lifecycle_persists_passkeys_and_counter() {
 
     let mut updated_item = created.item;
     updated_item.login.as_mut().unwrap().fido2_credentials[0].counter = Some("9".to_owned());
-    let _ = engine.update_item(updated_item).unwrap();
+    let _ = engine.update_item(updated_item, None).unwrap();
 
     let asserted = engine
-        .assert_passkey(FfiAssertPasskeyRequest {
-            item_id: Some("cipher-ffi-pk-1".to_owned()),
-            credential_id: Some(created.response.credential_id_raw),
-            rp_id: "example.org".to_owned(),
-            client_data: FfiPasskeyClientDataInput::Challenge {
-                challenge: b"engine-auth-challenge".to_vec(),
-                origin: Some("https://app.example.org".to_owned()),
-                cross_origin: false,
+        .assert_passkey(
+            FfiAssertPasskeyRequest {
+                item_id: Some("cipher-ffi-pk-1".to_owned()),
+                credential_id: Some(created.response.credential_id_raw),
+                rp_id: "example.org".to_owned(),
+                client_data: FfiPasskeyClientDataInput::Challenge {
+                    challenge: b"engine-auth-challenge".to_vec(),
+                    origin: Some("https://app.example.org".to_owned()),
+                    cross_origin: false,
+                },
+                user_verified: true,
             },
-            user_verified: true,
-        })
+            None,
+        )
         .unwrap();
 
     assert!(asserted.response.counter_updated);
@@ -1271,4 +1282,146 @@ fn engine_lifecycle_sign_in_sync_crud_lock_and_restore() {
         exported_tokens,
         password,
     );
+}
+
+fn stale_epoch_passkey_request(challenge: &[u8]) -> FfiCreatePasskeyRequest {
+    FfiCreatePasskeyRequest {
+        rp_id: "example.org".to_owned(),
+        rp_name: None,
+        user_handle: b"user".to_vec(),
+        user_name: "bob@example.org".to_owned(),
+        user_display_name: None,
+        client_data: FfiPasskeyClientDataInput::Challenge {
+            challenge: challenge.to_vec(),
+            origin: Some("https://example.org".to_owned()),
+            cross_origin: false,
+        },
+        pub_key_cred_params: vec![-8],
+        discoverable: true,
+        user_verified: true,
+        creation_date: None,
+        target_item_id: None,
+        item_name: None,
+        exclude_credential_ids: Vec::new(),
+    }
+}
+
+fn stale_epoch_assert_request(item_id: &str) -> FfiAssertPasskeyRequest {
+    FfiAssertPasskeyRequest {
+        item_id: Some(item_id.to_owned()),
+        credential_id: None,
+        rp_id: "example.org".to_owned(),
+        client_data: FfiPasskeyClientDataInput::Challenge {
+            challenge: b"stale".to_vec(),
+            origin: Some("https://example.org".to_owned()),
+            cross_origin: false,
+        },
+        user_verified: true,
+    }
+}
+
+#[test]
+fn stale_session_epoch_is_rejected_before_any_request() {
+    let temp = TempDirGuard::new("stale-epoch");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockServer::start());
+
+    let email = "epoch@example.com";
+    let password = "MasterPassword!2026#Epoch";
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
+    let master_key = derive_master_key(&SecretString::new(password), email, kdf).unwrap();
+    let pw_hash = derive_master_password_hash(&master_key, &SecretString::new(password));
+    let stretched = stretch_master_key(&master_key).unwrap();
+    let user_key = UserKey::generate().unwrap();
+    let wrapped_user_key =
+        EncString::encrypt(user_key.to_secret_bytes().expose_secret(), &stretched)
+            .unwrap()
+            .to_string();
+
+    rt.block_on(mount_mock_passkey_endpoints(
+        &server,
+        email,
+        &pw_hash,
+        &wrapped_user_key,
+    ));
+
+    let engine = new_engine(
+        temp.db_path_str(),
+        server.uri(),
+        "device-epoch".to_owned(),
+        "RealCoffee Test".to_owned(),
+    )
+    .unwrap();
+    engine
+        .sign_in(email.to_owned(), password.to_owned(), None, None, false)
+        .unwrap();
+    engine.sync().unwrap();
+    let seed_request = stale_epoch_passkey_request(b"seed");
+    let seeded = engine.create_passkey(seed_request, None).unwrap();
+
+    let old_epoch = engine.session_epoch().unwrap();
+    assert_eq!(engine.session_epoch().unwrap(), old_epoch);
+    let mut seeded_item = seeded.item;
+    seeded_item.login.as_mut().unwrap().fido2_credentials[0].counter = Some("9".to_owned());
+    let existing = engine.update_item(seeded_item, None).unwrap();
+    let existing_id = existing.id.clone();
+
+    engine.lock().unwrap();
+    engine.unlock_with_password(password.to_owned()).unwrap();
+    assert_ne!(engine.session_epoch().unwrap(), old_epoch);
+
+    rt.block_on(server.reset());
+    let stale = Some(old_epoch);
+
+    let new_item = NewFfiVaultItem {
+        organization_id: None,
+        folder_id: None,
+        cipher_type: FfiCipherType::Login,
+        name: "Stale".to_owned(),
+        notes: None,
+        favorite: false,
+        reprompt: None,
+        fields: Vec::new(),
+        login: None,
+        secure_note: None,
+        card: None,
+        identity: None,
+    };
+    let passkey_request = stale_epoch_passkey_request(b"stale");
+    let assert_request = stale_epoch_assert_request(&existing_id);
+
+    assert!(matches!(
+        engine.create_item(new_item, stale),
+        Err(FfiError::VaultLocked)
+    ));
+    assert!(matches!(
+        engine.update_item(existing, stale),
+        Err(FfiError::VaultLocked)
+    ));
+    assert!(matches!(
+        engine.soft_delete_item(existing_id.clone(), stale),
+        Err(FfiError::VaultLocked)
+    ));
+    assert!(matches!(
+        engine.restore_item(existing_id.clone(), stale),
+        Err(FfiError::VaultLocked)
+    ));
+    assert!(matches!(
+        engine.delete_item(existing_id.clone(), stale),
+        Err(FfiError::VaultLocked)
+    ));
+    assert!(matches!(
+        engine.create_folder("Stale".to_owned(), stale),
+        Err(FfiError::VaultLocked)
+    ));
+    assert!(matches!(
+        engine.create_passkey(passkey_request, stale),
+        Err(FfiError::VaultLocked)
+    ));
+    assert!(matches!(
+        engine.assert_passkey(assert_request, stale),
+        Err(FfiError::VaultLocked)
+    ));
+
+    assert!(rt.block_on(server.received_requests()).unwrap().is_empty());
 }

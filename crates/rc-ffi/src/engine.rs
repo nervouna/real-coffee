@@ -13,7 +13,7 @@ use rc_core::model::{NewVaultItem, VaultItem};
 use rc_core::passkey::{VaultAssertPasskeySpec, VaultCreatePasskeySpec};
 use rc_core::secret::{SecretBytes, SecretString};
 use rc_core::storage::VaultStorage;
-use rc_core::vault::{DeviceInfo, VaultEngine};
+use rc_core::vault::{DeviceInfo, SessionEpoch, VaultEngine};
 use serde_json::Map;
 use std::future::Future;
 use std::sync::Arc;
@@ -143,6 +143,10 @@ pub fn new_engine_with_device_type(
 
 #[uniffi::export]
 impl FfiVaultEngine {
+    pub fn session_epoch(&self) -> Result<u64, FfiError> {
+        Ok(self.engine.session_epoch()?.into())
+    }
+
     #[must_use]
     pub fn status(&self) -> FfiVaultStatus {
         FfiVaultStatus::from(self.engine.status())
@@ -257,33 +261,71 @@ impl FfiVaultEngine {
         Ok(FfiVaultFolder::from(&folder))
     }
 
-    pub fn create_item(&self, item: NewFfiVaultItem) -> Result<FfiVaultItem, FfiError> {
+    pub fn create_item(
+        &self,
+        item: NewFfiVaultItem,
+        expected_epoch: Option<u64>,
+    ) -> Result<FfiVaultItem, FfiError> {
         let core_item = NewVaultItem::from(item);
-        let created = self.block_on(self.engine.create_item(&core_item, None))?;
+        let created = self.block_on(
+            self.engine
+                .create_item(&core_item, expected_epoch.map(SessionEpoch::from)),
+        )?;
         Ok(FfiVaultItem::from(&created))
     }
 
-    pub fn update_item(&self, item: FfiVaultItem) -> Result<FfiVaultItem, FfiError> {
+    pub fn update_item(
+        &self,
+        item: FfiVaultItem,
+        expected_epoch: Option<u64>,
+    ) -> Result<FfiVaultItem, FfiError> {
         let core_item = VaultItem::from(item);
-        let updated = self.block_on(self.engine.update_item(&core_item, None))?;
+        let updated = self.block_on(
+            self.engine
+                .update_item(&core_item, expected_epoch.map(SessionEpoch::from)),
+        )?;
         Ok(FfiVaultItem::from(&updated))
     }
 
-    pub fn soft_delete_item(&self, id: String) -> Result<(), FfiError> {
-        self.block_on(self.engine.soft_delete_item(&id, None))
+    pub fn soft_delete_item(
+        &self,
+        id: String,
+        expected_epoch: Option<u64>,
+    ) -> Result<(), FfiError> {
+        self.block_on(
+            self.engine
+                .soft_delete_item(&id, expected_epoch.map(SessionEpoch::from)),
+        )
     }
 
-    pub fn restore_item(&self, id: String) -> Result<FfiVaultItem, FfiError> {
-        let restored = self.block_on(self.engine.restore_item(&id, None))?;
+    pub fn restore_item(
+        &self,
+        id: String,
+        expected_epoch: Option<u64>,
+    ) -> Result<FfiVaultItem, FfiError> {
+        let restored = self.block_on(
+            self.engine
+                .restore_item(&id, expected_epoch.map(SessionEpoch::from)),
+        )?;
         Ok(FfiVaultItem::from(&restored))
     }
 
-    pub fn delete_item(&self, id: String) -> Result<(), FfiError> {
-        self.block_on(self.engine.delete_item(&id, None))
+    pub fn delete_item(&self, id: String, expected_epoch: Option<u64>) -> Result<(), FfiError> {
+        self.block_on(
+            self.engine
+                .delete_item(&id, expected_epoch.map(SessionEpoch::from)),
+        )
     }
 
-    pub fn create_folder(&self, name: String) -> Result<FfiVaultFolder, FfiError> {
-        let created = self.block_on(self.engine.create_folder(&name, None))?;
+    pub fn create_folder(
+        &self,
+        name: String,
+        expected_epoch: Option<u64>,
+    ) -> Result<FfiVaultFolder, FfiError> {
+        let created = self.block_on(
+            self.engine
+                .create_folder(&name, expected_epoch.map(SessionEpoch::from)),
+        )?;
         Ok(FfiVaultFolder::from(&created))
     }
 
@@ -331,18 +373,26 @@ impl FfiVaultEngine {
     pub fn create_passkey(
         &self,
         request: FfiCreatePasskeyRequest,
+        expected_epoch: Option<u64>,
     ) -> Result<FfiCreatePasskeyOutcome, FfiError> {
         let spec = VaultCreatePasskeySpec::try_from(request)?;
-        let outcome = self.block_on(self.engine.create_passkey(&spec, None))?;
+        let outcome = self.block_on(
+            self.engine
+                .create_passkey(&spec, expected_epoch.map(SessionEpoch::from)),
+        )?;
         Ok(FfiCreatePasskeyOutcome::from(&outcome))
     }
 
     pub fn assert_passkey(
         &self,
         request: FfiAssertPasskeyRequest,
+        expected_epoch: Option<u64>,
     ) -> Result<FfiAssertPasskeyOutcome, FfiError> {
         let spec = VaultAssertPasskeySpec::try_from(request)?;
-        let outcome = self.block_on(self.engine.assert_passkey(&spec, None))?;
+        let outcome = self.block_on(
+            self.engine
+                .assert_passkey(&spec, expected_epoch.map(SessionEpoch::from)),
+        )?;
         Ok(FfiAssertPasskeyOutcome::from(&outcome))
     }
 }

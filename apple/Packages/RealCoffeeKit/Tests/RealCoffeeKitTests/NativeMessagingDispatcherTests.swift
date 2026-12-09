@@ -625,7 +625,7 @@ struct NativeMessagingDispatcherTests {
 
         if var createdItem = harness.engine.storedItems.first(where: { $0.id == created.itemId }) {
             createdItem.login?.fido2Credentials[0].counter = "4"
-            _ = try harness.engine.updateItem(item: createdItem)
+            _ = try harness.engine.updateItem(item: createdItem, expectedEpoch: nil)
             _ = try await harness.store.sync()
         }
 

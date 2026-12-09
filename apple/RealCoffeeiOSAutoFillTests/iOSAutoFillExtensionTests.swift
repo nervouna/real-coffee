@@ -215,6 +215,8 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
         return try body()
     }
 
+    func sessionEpoch() throws -> UInt64 { 0 }
+
     func status() -> FfiVaultStatus { withLock { currentStatus } }
 
     func signIn(
@@ -346,7 +348,7 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
         }
     }
 
-    func createItem(item: NewFfiVaultItem) throws -> FfiVaultItem {
+    func createItem(item: NewFfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             nextItemNumber += 1
@@ -375,7 +377,7 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
         }
     }
 
-    func updateItem(item: FfiVaultItem) throws -> FfiVaultItem {
+    func updateItem(item: FfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             guard let index = storedItems.firstIndex(where: { $0.id == item.id }) else {
@@ -386,7 +388,7 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
         }
     }
 
-    func softDeleteItem(id: String) throws {
+    func softDeleteItem(id: String, expectedEpoch: UInt64?) throws {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
@@ -396,11 +398,11 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
         }
     }
 
-    func restoreItem(id: String) throws -> FfiVaultItem { throw FfiError.VaultLocked }
-    func deleteItem(id: String) throws { throw FfiError.VaultLocked }
-    func createFolder(name: String) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
+    func restoreItem(id: String, expectedEpoch: UInt64?) throws -> FfiVaultItem { throw FfiError.VaultLocked }
+    func deleteItem(id: String, expectedEpoch: UInt64?) throws { throw FfiError.VaultLocked }
+    func createFolder(name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
 
-    func createPasskey(request: FfiCreatePasskeyRequest) throws -> FfiCreatePasskeyOutcome {
+    func createPasskey(request: FfiCreatePasskeyRequest, expectedEpoch: UInt64?) throws -> FfiCreatePasskeyOutcome {
         try withLock {
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             if !request.excludeCredentialIds.isEmpty {
@@ -484,7 +486,7 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
         }
     }
 
-    func assertPasskey(request: FfiAssertPasskeyRequest) throws -> FfiAssertPasskeyOutcome {
+    func assertPasskey(request: FfiAssertPasskeyRequest, expectedEpoch: UInt64?) throws -> FfiAssertPasskeyOutcome {
         let gate = withLock { assertPasskeyGate }
         gate?.pass()
         return try withLock {
