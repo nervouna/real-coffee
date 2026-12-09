@@ -1048,7 +1048,8 @@ public final class VaultStore {
                 fingerprint: ticket.fingerprint,
                 attachesToExistingItem: attachesToExistingItem,
                 startedAtUnixSecs: Int64(now.timeIntervalSince1970),
-                abandoned: false
+                abandoned: false,
+                credentialKey: nil
             )
         )
         return ticket
@@ -1056,12 +1057,18 @@ public final class VaultStore {
 
     public func endPasskeyRegistration(_ ticket: PasskeyRegistrationTicket) {
         passkeyRegistrationLedger.remove(fingerprint: ticket.fingerprint)
+        Task { await syncCredentialIdentitiesIfUnlocked() }
     }
 
-    public func abandonPasskeyRegistration(_ ticket: PasskeyRegistrationTicket) async -> PasskeyRegistrationCleanup {
-        passkeyRegistrationLedger.markAbandoned(fingerprint: ticket.fingerprint)
+    public func abandonPasskeyRegistration(
+        _ ticket: PasskeyRegistrationTicket,
+        createdCredentialId: Data? = nil
+    ) async -> PasskeyRegistrationCleanup {
+        passkeyRegistrationLedger.markAbandoned(fingerprint: ticket.fingerprint, credentialIdRaw: createdCredentialId)
+        let keys = passkeyRegistrationLedger.records.first { $0.fingerprint == ticket.fingerprint }?.keys
+            ?? [ticket.fingerprint]
         let outcome = await removeRegisteredPasskey(
-            fingerprint: ticket.fingerprint,
+            keys: keys,
             attachesToExistingItem: ticket.attachesToExistingItem
         )
         if case .removed = outcome {
@@ -1080,14 +1087,13 @@ public final class VaultStore {
     }
 
     private var quarantinedPasskeyFingerprints: Set<String> {
-        Set(passkeyRegistrationLedger.quarantined(now: .now).map(\.fingerprint))
+        passkeyRegistrationLedger.hiddenKeys
     }
 
     private func removeRegisteredPasskey(
-        fingerprint: String,
+        keys fingerprints: Set<String>,
         attachesToExistingItem: Bool
     ) async -> PasskeyRegistrationCleanup {
-        let fingerprints: Set<String> = [fingerprint]
         do {
             try reloadItemsFromSharedStorage()
             let owners = (items + deletedItems).filter { item in
@@ -1112,22 +1118,20 @@ public final class VaultStore {
     }
 
     private func settleAbandonedPasskeyRegistrations() async {
-        let quarantined = passkeyRegistrationLedger.quarantined(now: .now)
-        guard !quarantined.isEmpty else {
+        let settleable = passkeyRegistrationLedger.settleable(now: .now)
+        guard !settleable.isEmpty else {
             return
         }
-        let present = Set(
-            (items + deletedItems)
-                .flatMap { $0.login?.fido2Credentials ?? [] }
-                .compactMap(PasskeyRegistrationLedger.fingerprint(of:))
-        )
-        for record in quarantined {
-            guard present.contains(record.fingerprint) else {
+        let present = (items + deletedItems)
+            .flatMap { $0.login?.fido2Credentials ?? [] }
+            .reduce(into: Set<String>()) { $0.formUnion(PasskeyRegistrationLedger.keys(of: $1)) }
+        for record in settleable {
+            guard !present.isDisjoint(with: record.keys) else {
                 passkeyRegistrationLedger.remove(fingerprint: record.fingerprint)
                 continue
             }
             let outcome = await removeRegisteredPasskey(
-                fingerprint: record.fingerprint,
+                keys: record.keys,
                 attachesToExistingItem: record.attachesToExistingItem
             )
             if case .removed = outcome {

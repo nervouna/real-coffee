@@ -1059,12 +1059,17 @@ final class AutoFillViewModel {
             )
             return
         } catch {
-            await abandonPasskeyRegistration(ticket, startedIn: generation, failure: error)
+            await abandonPasskeyRegistration(ticket, createdCredentialId: nil, startedIn: generation, failure: error)
             return
         }
 
         guard isLive(generation) else {
-            await abandonPasskeyRegistration(ticket, startedIn: generation, failure: nil)
+            await abandonPasskeyRegistration(
+                ticket,
+                createdCredentialId: outcome.response.credentialIdRaw,
+                startedIn: generation,
+                failure: nil
+            )
             return
         }
         store.endPasskeyRegistration(ticket)
@@ -1082,11 +1087,12 @@ final class AutoFillViewModel {
 
     private func abandonPasskeyRegistration(
         _ ticket: PasskeyRegistrationTicket,
+        createdCredentialId: Data?,
         startedIn generation: UInt64,
         failure: Error?
     ) async {
         let endedIn = requestGeneration
-        let cleanup = await store.abandonPasskeyRegistration(ticket)
+        let cleanup = await store.abandonPasskeyRegistration(ticket, createdCredentialId: createdCredentialId)
         guard requestGeneration == endedIn else {
             return
         }

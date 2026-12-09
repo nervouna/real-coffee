@@ -606,12 +606,13 @@ private struct AutoFillTestHarness {
     }
 
     @MainActor
-    func makeStoreOnSameStorage() async throws -> VaultStore {
+    func makeStoreOnSameStorage(sharingDefaults: Bool = false) async throws -> VaultStore {
         let other = VaultStore(
             environment: environment,
             keychainStore: keychain,
             biometricAuthenticator: AutoFillMockBiometricAuthenticator(),
             clipboardService: ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0),
+            userDefaults: sharingDefaults ? userDefaults : nil,
             engine: engine,
             engineFactory: { [engine] _, _, _, _ in engine },
             credentialIdentitySyncService: CredentialIdentitySyncService(store: RecordingCredentialIdentityStore())
@@ -2828,6 +2829,38 @@ struct AutoFillExtensionTests {
         #expect(run.responder.cancelledErrors.map(\.code) == expectedCancels)
         let lastIdentities = try #require(await harness.identityStore.replacedPasskeyCredentialIds.last)
         #expect(lastIdentities.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func aPasskeyStillBeingRegisteredIsNotOfferedByAnotherProcess() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let run = try await unlockedRegistration(harness)
+        defer { run.gate.open() }
+
+        let otherStore = try await harness.makeStoreOnSameStorage(sharingDefaults: true)
+        #expect(otherStore.status == .unlocked)
+        #expect(try orphanPasskeys(in: harness.engine).count == 1)
+        let otherResponder = MockExtensionResponder()
+        let otherViewModel = AutoFillViewModel(store: otherStore)
+        await otherViewModel.prepare(
+            serviceIdentifiers: [orphanService],
+            passkeyParameters: orphanAssertionParameters(),
+            responder: otherResponder
+        )
+        #expect(otherViewModel.matchingPasskeys.isEmpty)
+
+        run.gate.open()
+        await run.task.value
+        #expect(run.responder.completedPasskeyRegistrations.count == 1)
+        await otherViewModel.prepare(
+            serviceIdentifiers: [orphanService],
+            passkeyParameters: orphanAssertionParameters(),
+            responder: otherResponder
+        )
+        try otherStore.reloadItemsFromSharedStorage()
+        #expect(otherViewModel.matchingPasskeys.count == 1)
     }
 
     @Test

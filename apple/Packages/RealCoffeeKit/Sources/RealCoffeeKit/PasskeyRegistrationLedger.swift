@@ -18,6 +18,11 @@ struct PasskeyRegistrationRecord: Codable, Equatable {
     let attachesToExistingItem: Bool
     let startedAtUnixSecs: Int64
     var abandoned: Bool
+    var credentialKey: String?
+
+    var keys: Set<String> {
+        Set([fingerprint, credentialKey].compactMap { $0 })
+    }
 }
 
 struct PasskeyRegistrationLedger {
@@ -54,19 +59,42 @@ struct PasskeyRegistrationLedger {
         save(records.filter { $0.fingerprint != fingerprint })
     }
 
-    func markAbandoned(fingerprint: String) {
+    func markAbandoned(fingerprint: String, credentialIdRaw: Data?) {
         save(records.map { record in
             var updated = record
             if record.fingerprint == fingerprint {
                 updated.abandoned = true
+                if let credentialIdRaw {
+                    updated.credentialKey = Self.credentialKey(credentialIdRaw)
+                }
             }
             return updated
         })
     }
 
-    func quarantined(now: Date) -> [PasskeyRegistrationRecord] {
+    var hiddenKeys: Set<String> {
+        records.reduce(into: Set<String>()) { $0.formUnion($1.keys) }
+    }
+
+    func settleable(now: Date) -> [PasskeyRegistrationRecord] {
         let nowSecs = Int64(now.timeIntervalSince1970)
         return records.filter { $0.abandoned || nowSecs - $0.startedAtUnixSecs >= Self.inFlightLimitSecs }
+    }
+
+    static func credentialKey(_ credentialIdRaw: Data) -> String {
+        "credential:" + SHA256.hash(data: credentialIdRaw).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func keys(of credential: FfiVaultFido2Credential) -> Set<String> {
+        var keys = Set<String>()
+        if let fingerprint = fingerprint(of: credential) {
+            keys.insert(fingerprint)
+        }
+        if let encodedId = credential.credentialId,
+           let raw = AutoFillCredentialMapper.decodePasskeyCredentialId(encodedId) {
+            keys.insert(credentialKey(raw))
+        }
+        return keys
     }
 
     static func creationDate(for now: Date) -> (date: Date, text: String) {
@@ -97,10 +125,10 @@ struct PasskeyRegistrationLedger {
     }
 
     static func matches(_ credential: FfiVaultFido2Credential, in fingerprints: Set<String>) -> Bool {
-        guard !fingerprints.isEmpty, let fingerprint = fingerprint(of: credential) else {
+        guard !fingerprints.isEmpty else {
             return false
         }
-        return fingerprints.contains(fingerprint)
+        return !keys(of: credential).isDisjoint(with: fingerprints)
     }
 
     static func withoutCredentials(matching fingerprints: Set<String>, in items: [FfiVaultItem]) -> [FfiVaultItem] {
