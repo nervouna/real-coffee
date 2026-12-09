@@ -18,6 +18,8 @@ struct GeneratorView: View {
                         Text(mode.title).tag(mode)
                     }
                 }
+                .labelsHidden()
+                .accessibilityLabel("Mode")
                 .pickerStyle(.segmented)
                 .frame(width: 210)
                 .onChange(of: viewModel.mode) { _, _ in
@@ -27,7 +29,7 @@ struct GeneratorView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 10) {
-                    Text(viewModel.generatedValue)
+                    Text(viewModel.displayValue)
                         .font(.system(.title3, design: .monospaced))
                         .textSelection(.enabled)
                         .lineLimit(3)
@@ -51,9 +53,11 @@ struct GeneratorView: View {
                     HStack {
                         StrengthBadge(strength: assessment.strength)
                         Spacer()
-                        Text("\(viewModel.generatedValue.count) characters")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if viewModel.mode == .passphrase {
+                            Text("\(viewModel.generatedValue.count) characters")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -104,8 +108,7 @@ struct GeneratorView: View {
                         get: { Double(viewModel.length) },
                         set: { viewModel.length = Int($0.rounded()) }
                     ),
-                    in: Double(GeneratorViewModel.lengthRange.lowerBound)...Double(GeneratorViewModel.lengthRange.upperBound),
-                    step: 1
+                    in: Double(GeneratorViewModel.lengthRange.lowerBound)...Double(GeneratorViewModel.lengthRange.upperBound)
                 )
                 Stepper("", value: $viewModel.length, in: GeneratorViewModel.lengthRange)
                     .labelsHidden()
@@ -170,8 +173,7 @@ struct GeneratorView: View {
                         get: { Double(viewModel.wordCount) },
                         set: { viewModel.wordCount = Int($0.rounded()) }
                     ),
-                    in: Double(GeneratorViewModel.wordCountRange.lowerBound)...Double(GeneratorViewModel.wordCountRange.upperBound),
-                    step: 1
+                    in: Double(GeneratorViewModel.wordCountRange.lowerBound)...Double(GeneratorViewModel.wordCountRange.upperBound)
                 )
                 Stepper("", value: $viewModel.wordCount, in: GeneratorViewModel.wordCountRange)
                     .labelsHidden()

@@ -151,6 +151,10 @@ final class GeneratorViewModel {
         }
     }
 
+    var displayValue: String {
+        generatedValue.map(String.init).joined(separator: "\u{200B}")
+    }
+
     func copy(using store: VaultStore) {
         guard !generatedValue.isEmpty else {
             return
