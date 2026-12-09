@@ -19,6 +19,11 @@ export function isOnlyTotpChanged(prev: PopupState | null, next: PopupState): bo
   );
 }
 
-export function shouldSkipTotpTickRender(next: PopupState, widgetsUpdated: boolean): boolean {
-  return widgetsUpdated || next.itemFormMode !== "none" || next.reprompt !== null;
+export function isTotpTick(prev: PopupState | null, next: PopupState): boolean {
+  if (!prev || !isOnlyTotpChanged(prev, next)) {
+    return false;
+  }
+  const before = Object.keys(prev.totpByItemId);
+  const after = Object.keys(next.totpByItemId);
+  return before.length === after.length && after.every((id) => id in prev.totpByItemId);
 }
