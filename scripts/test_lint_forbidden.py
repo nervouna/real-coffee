@@ -148,6 +148,32 @@ class LintForbiddenTest(unittest.TestCase):
         self.assertEqual(self.ids({"crates/rc-core/tests/a.rs": 'println!("x");\n'}), [])
         self.assertEqual(self.ids({"crates/rc-cli/src/main.rs": 'println!("x");\n'}), [])
 
+    def test_secure_field_roman(self) -> None:
+        path = "apple/RealCoffeeApp/Views/A.swift"
+        bad_cases = (
+            'SecureField("P", text: $p)\n',
+            'SecureField("P", text: $p)\n    .textFieldStyle(.roundedBorder)\n',
+            'SecureField("P", text: $p)\n    .onSubmit { go() }\n',
+            'if a {\n    SecureField("P", text: $p)\n} else {\n    X().romanOnlyInput()\n}\n',
+            'SecureField("romanOnlyInput()", text: $p)\nText("x").romanOnlyInput()\n',
+        )
+        for source in bad_cases:
+            self.assertEqual(self.ids({path: source}), ["secure-field-roman"], source)
+        good_cases = (
+            'SecureField("P", text: $p).romanOnlyInput()\n',
+            'SecureField("P", text: $p)\n    .textFieldStyle(.roundedBorder)\n    .romanOnlyInput()\n    .focused($f)\n',
+            'SecureField("P", text: $p)\n    .onSubmit {\n        run { x() }\n    }\n    .romanOnlyInput()\n',
+            'MySecureField("P")\n',
+        )
+        for source in good_cases:
+            self.assertEqual(self.ids({path: source}), [], source)
+        for rel in (
+            "apple/RealCoffeeiOS/A.swift",
+            "apple/RealCoffeeAutoFill/A.swift",
+            "apple/RealCoffeeAppTests/A.swift",
+        ):
+            self.assertEqual(self.ids({rel: 'SecureField("P", text: $p)\n'}), [], rel)
+
     def test_skipped_directories(self) -> None:
         files = {
             "extension/src/node_modules/a.ts": "console.log(1)\n",

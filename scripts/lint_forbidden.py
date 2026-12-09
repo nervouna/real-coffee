@@ -18,6 +18,7 @@ class Rule:
     message: str
     call_arg_index: int = 0
     call_arg_token: str | None = None
+    required_chain_member: str | None = None
 
 
 SWIFT_TEST_TARGETS = ("apple/*Tests/**", "apple/Packages/*/Tests/**")
@@ -38,6 +39,14 @@ RULES: tuple[Rule, ...] = (
         message="chrome.tabs.sendMessage must pass frameId in its options argument",
         call_arg_index=2,
         call_arg_token="frameId",
+    ),
+    Rule(
+        id="secure-field-roman",
+        pattern=re.compile(r"\bSecureField\("),
+        paths=("apple/RealCoffeeApp/**/*.swift",),
+        excludes=(),
+        message="every SecureField in the macOS app must apply .romanOnlyInput()",
+        required_chain_member="romanOnlyInput",
     ),
     Rule(
         id="honest-uv",
@@ -169,9 +178,50 @@ def call_arguments(text: str, open_paren: int) -> list[str]:
     return args
 
 
+def call_end(text: str, open_paren: int) -> int:
+    depth = 0
+    i = open_paren
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            i = skip_string(text, i)
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return i
+
+
+CHAIN_MEMBER = re.compile(r"\s*\.(\w+)")
+TRAILING_CLOSURE = re.compile(r"[ \t]*\{")
+
+
+def chain_members(text: str, open_paren: int) -> list[str]:
+    members: list[str] = []
+    i = call_end(text, open_paren)
+    while True:
+        m = CHAIN_MEMBER.match(text, i)
+        if m is None:
+            return members
+        members.append(m.group(1))
+        i = m.end()
+        if i < len(text) and text[i] == "(":
+            i = call_end(text, i)
+        trailing = TRAILING_CLOSURE.match(text, i)
+        if trailing is not None:
+            i = call_end(text, trailing.end() - 1)
+
+
 def scan_text(rule: Rule, text: str) -> list[int]:
     lines: list[int] = []
     for match in rule.pattern.finditer(text):
+        if rule.required_chain_member is not None:
+            if rule.required_chain_member in chain_members(text, match.end() - 1):
+                continue
         if rule.call_arg_token is not None:
             args = call_arguments(text, match.end() - 1)
             if len(args) > rule.call_arg_index and re.search(
