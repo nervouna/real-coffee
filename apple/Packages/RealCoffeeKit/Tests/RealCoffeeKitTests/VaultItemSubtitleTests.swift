@@ -8,7 +8,8 @@ struct VaultItemSubtitleTests {
         notes: String? = nil,
         login: FfiVaultLogin? = nil,
         card: FfiVaultCard? = nil,
-        identity: FfiVaultIdentity? = nil
+        identity: FfiVaultIdentity? = nil,
+        fields: [FfiVaultField] = []
     ) -> FfiVaultItem {
         FfiVaultItem(
             id: "item",
@@ -19,7 +20,7 @@ struct VaultItemSubtitleTests {
             notes: notes,
             favorite: false,
             reprompt: nil,
-            fields: [],
+            fields: fields,
             login: login,
             secureNote: nil,
             card: card,
@@ -127,8 +128,61 @@ struct VaultItemSubtitleTests {
         #expect(text == "Alice Liddell")
     }
 
-    @Test func sshKeyAndOtherAreNil() {
-        #expect(VaultItemSubtitle.text(for: item(type: .sshKey, notes: "private key")) == nil)
+    @Test func otherKindIsNil() {
         #expect(VaultItemSubtitle.text(for: item(type: .other(code: 99), notes: "something")) == nil)
+    }
+
+    @Test func sshKeyShowsNotesFirstLine() {
+        #expect(VaultItemSubtitle.text(for: item(type: .sshKey, notes: "\nkey for host\nmore")) == "key for host")
+    }
+
+    @Test func sshKeyWithoutNotesOrFieldsIsNil() {
+        #expect(VaultItemSubtitle.text(for: item(type: .sshKey)) == nil)
+    }
+
+    @Test func secureNoteWithEmptyNotesShowsTextField() {
+        let text = VaultItemSubtitle.text(
+            for: item(type: .secureNote, notes: " ", fields: [field("Key", "abc", .text)])
+        )
+        #expect(text == "abc")
+    }
+
+    @Test func secureNoteWithOnlyHiddenFieldIsNil() {
+        #expect(VaultItemSubtitle.text(for: item(type: .secureNote, fields: [field("Key", "secret", .hidden)])) == nil)
+    }
+
+    @Test func booleanAndLinkedFieldsAreNeverUsed() {
+        let fields = [field("A", "true", .boolean), field("B", "username", .linked), field("C", "  ", .text)]
+        #expect(VaultItemSubtitle.text(for: item(type: .secureNote, fields: fields)) == nil)
+    }
+
+    @Test func firstTextFieldSkipsHiddenAndEmptyOnes() {
+        let fields = [field("H", "secret", .hidden), field("E", " ", .text), field("T", " value ", .text), field("U", "later", .text)]
+        #expect(VaultItemSubtitle.text(for: item(type: .secureNote, fields: fields)) == "value")
+    }
+
+    @Test func loginWithoutUsernameOrUriShowsNotesThenTextField() {
+        let bare = login(username: nil, uris: [nil])
+        let fields = [field("H", "secret", .hidden), field("T", "field value", .text)]
+        #expect(VaultItemSubtitle.text(for: item(type: .login, notes: "\nnote line\nx", login: bare, fields: fields)) == "note line")
+        #expect(VaultItemSubtitle.text(for: item(type: .login, login: bare, fields: fields)) == "field value")
+        #expect(VaultItemSubtitle.text(for: item(type: .login, login: bare, fields: [fields[0]])) == nil)
+    }
+
+    @Test func kindFieldsComeBeforeNotesAndFields() {
+        let fields = [field("T", "field value", .text)]
+        #expect(VaultItemSubtitle.text(for: item(type: .login, notes: "note", login: login(username: "alice"), fields: fields)) == "alice")
+        #expect(VaultItemSubtitle.text(for: item(type: .card, notes: "note", card: card(cardholder: nil, brand: "Visa"), fields: fields)) == "Visa")
+        #expect(VaultItemSubtitle.text(for: item(type: .identity, notes: "note", identity: identity(), fields: fields)) == "note")
+    }
+
+    @Test func passwordsAndNumbersAreNeverUsed() {
+        let text = VaultItemSubtitle.text(for: item(type: .login, login: login(username: nil)))
+        #expect(text == nil)
+        #expect(VaultItemSubtitle.text(for: item(type: .card, card: card(cardholder: nil, brand: nil))) == nil)
+    }
+
+    private func field(_ name: String, _ value: String?, _ type: FfiFieldType) -> FfiVaultField {
+        FfiVaultField(name: name, fieldType: type, value: value, linkedId: nil)
     }
 }
