@@ -206,7 +206,7 @@ final class AutoFillViewModel {
             return []
         }
         return (try? RealCoffeeCore.findMatchingPasskeys(
-            activeLoginItems,
+            store.withoutQuarantinedPasskeys(activeLoginItems),
             rpId: params.relyingPartyIdentifier,
             allowCredentialIds: params.allowedCredentials
         )) ?? []
@@ -1018,6 +1018,10 @@ final class AutoFillViewModel {
             return
         }
 
+        let ticket = store.beginPasskeyRegistration(
+            userHandle: identity.userHandle,
+            attachesToExistingItem: targetItemId != nil
+        )
         let ffiRequest = FfiCreatePasskeyRequest(
             rpId: identity.relyingPartyIdentifier,
             rpName: nil,
@@ -1028,52 +1032,77 @@ final class AutoFillViewModel {
             pubKeyCredParams: request.supportedAlgorithms.map { Int64($0.rawValue) },
             discoverable: true,
             userVerified: userVerified,
-            creationDate: nil,
+            creationDate: ticket.creationDate,
             targetItemId: targetItemId,
             itemName: targetItemId == nil ? resolvedItemName : nil,
             excludeCredentialIds: excludedCredentialIds
         )
 
+        let outcome: FfiCreatePasskeyOutcome
         do {
-            let outcome = try await store.createPasskey(ffiRequest)
+            outcome = try await store.createPasskey(ffiRequest)
+        } catch FfiError.Conflict(let message) {
+            store.endPasskeyRegistration(ticket)
             guard isLive(generation) else {
                 return
             }
             isLoading = false
-            store.recordUsage(for: outcome.item.id)
-            pendingPasskeyRegistrationRequest = nil
-            let credential = ASPasskeyRegistrationCredential(
-                relyingParty: identity.relyingPartyIdentifier,
-                clientDataHash: request.clientDataHash,
-                credentialID: outcome.response.credentialIdRaw,
-                attestationObject: outcome.response.attestationObject
+            errorMessage = message
+            let code: Int
+            if #available(macOS 15.0, iOS 18.0, *) {
+                code = ASExtensionError.matchedExcludedCredential.rawValue
+            } else {
+                code = ASExtensionError.failed.rawValue
+            }
+            responder.cancelRequest(
+                withError: NSError(domain: ASExtensionErrorDomain, code: code)
             )
-            responder.completeRegistrationRequest(using: credential)
-        } catch let ffiError as FfiError {
-            guard isLive(generation) else {
-                return
-            }
-            isLoading = false
-            if case .Conflict(let message) = ffiError {
-                errorMessage = message
-                let code: Int
-                if #available(macOS 15.0, iOS 18.0, *) {
-                    code = ASExtensionError.matchedExcludedCredential.rawValue
-                } else {
-                    code = ASExtensionError.failed.rawValue
-                }
-                responder.cancelRequest(
-                    withError: NSError(domain: ASExtensionErrorDomain, code: code)
-                )
-                return
-            }
-            errorMessage = Self.describeError(ffiError)
+            return
         } catch {
-            guard isLive(generation) else {
-                return
-            }
+            await abandonPasskeyRegistration(ticket, startedIn: generation, failure: error)
+            return
+        }
+
+        guard isLive(generation) else {
+            await abandonPasskeyRegistration(ticket, startedIn: generation, failure: nil)
+            return
+        }
+        store.endPasskeyRegistration(ticket)
+        isLoading = false
+        store.recordUsage(for: outcome.item.id)
+        pendingPasskeyRegistrationRequest = nil
+        let credential = ASPasskeyRegistrationCredential(
+            relyingParty: identity.relyingPartyIdentifier,
+            clientDataHash: request.clientDataHash,
+            credentialID: outcome.response.credentialIdRaw,
+            attestationObject: outcome.response.attestationObject
+        )
+        responder.completeRegistrationRequest(using: credential)
+    }
+
+    private func abandonPasskeyRegistration(
+        _ ticket: PasskeyRegistrationTicket,
+        startedIn generation: UInt64,
+        failure: Error?
+    ) async {
+        let endedIn = requestGeneration
+        let cleanup = await store.abandonPasskeyRegistration(ticket)
+        guard requestGeneration == endedIn else {
+            return
+        }
+        let report: String?
+        if case .failed(let cleanupError) = cleanup {
+            report = "The passkey could not be removed from the vault and will not be offered until it is: \(Self.describeError(cleanupError))"
+        } else if isLive(generation) {
+            report = failure.map(Self.describeError)
+        } else {
+            report = nil
+        }
+        if endedIn == generation {
             isLoading = false
-            errorMessage = Self.describeError(error)
+        }
+        if let report {
+            errorMessage = report
         }
     }
 
@@ -1205,7 +1234,7 @@ final class AutoFillViewModel {
     private func resolvePasskeyEntry(
         for identity: ASPasskeyCredentialIdentity
     ) -> (item: FfiVaultItem, entry: FfiVaultPasskeyEntry)? {
-        let logins = activeLoginItems
+        let logins = store.withoutQuarantinedPasskeys(activeLoginItems)
         if let parsed = AutoFillCredentialMapper.parsePasskeyRecordIdentifier(identity.recordIdentifier),
            let item = logins.first(where: { $0.id == parsed.itemId }) {
             let allowIds = [identity.credentialID, parsed.credentialIdRaw].filter { !$0.isEmpty }

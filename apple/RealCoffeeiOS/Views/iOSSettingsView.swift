@@ -247,7 +247,7 @@ struct iOSSettingsView: View {
 
         do {
             try await store.credentialIdentitySyncService.sync(
-                items: store.items,
+                items: store.withoutQuarantinedPasskeys(store.items),
                 frecency: store.frecency
             )
             autoFillSyncMessage = "AutoFill credential store synced."
