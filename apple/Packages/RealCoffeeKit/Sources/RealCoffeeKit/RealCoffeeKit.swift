@@ -99,14 +99,6 @@ public enum RealCoffeeCore {
         RealCoffeeKit.assessPassword(password: password)
     }
 
-    public static func isApiKeyNote(_ item: FfiVaultItem) -> Bool {
-        RealCoffeeKit.isApiKeyNote(item: item)
-    }
-
-    public static func extractApiKeyNote(_ item: FfiVaultItem) -> FfiApiKeyNote? {
-        RealCoffeeKit.extractApiKeyNote(item: item)
-    }
-
     public static func analyzeVault(_ items: [FfiVaultItem]) -> FfiWatchtowerReport {
         RealCoffeeKit.analyzeVault(items: items)
     }

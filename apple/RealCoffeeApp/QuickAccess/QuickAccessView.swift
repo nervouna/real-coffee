@@ -145,7 +145,6 @@ struct QuickAccessView: View {
                                 QuickAccessResultRow(
                                     item: item,
                                     isSelected: item.id == viewModel.selectedItemId,
-                                    isApiKey: store.isApiKeyNote(item),
                                     hasTotp: viewModel.hasTotp(item)
                                 )
                                 .id(item.id)
@@ -392,7 +391,6 @@ struct QuickAccessView: View {
 private struct QuickAccessResultRow: View {
     let item: FfiVaultItem
     let isSelected: Bool
-    let isApiKey: Bool
     let hasTotp: Bool
 
     var body: some View {
@@ -430,15 +428,6 @@ private struct QuickAccessResultRow: View {
                         (isSelected ? Color.white.opacity(0.2) : Color.secondary.opacity(0.14)),
                         in: Capsule()
                     )
-            } else if isApiKey {
-                Text("API")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        (isSelected ? Color.white.opacity(0.2) : Color.accentColor.opacity(0.14)),
-                        in: Capsule()
-                    )
             }
         }
         .padding(.horizontal, 10)
@@ -451,9 +440,6 @@ private struct QuickAccessResultRow: View {
     }
 
     private var iconName: String {
-        if isApiKey {
-            return "key.horizontal.fill"
-        }
         switch item.cipherType {
         case .login: return "person.badge.key.fill"
         case .secureNote: return "note.text"
@@ -465,7 +451,7 @@ private struct QuickAccessResultRow: View {
     }
 
     private var subtitle: String? {
-        isApiKey ? nil : VaultItemSubtitle.text(for: item)
+        VaultItemSubtitle.text(for: item)
     }
 }
 

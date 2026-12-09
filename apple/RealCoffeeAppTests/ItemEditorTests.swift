@@ -4,47 +4,7 @@ import Testing
 @testable import RealCoffee
 
 @Suite
-struct ApiKeyAndEditorTests {
-    @Test
-    @MainActor
-    func extractsSecureNoteWithHiddenFieldsAsApiKeyNote() async throws {
-        let harness = TestStoreHarness.make()
-        defer { harness.cleanup() }
-
-        let note = TestFixtures.secureNote(
-            id: "api-fixture",
-            name: "Anthropic Production",
-            notes: "Production cluster",
-            fields: [
-                FfiVaultField(name: "API Key", fieldType: .hidden, value: "sk-ant-1234567890abcdef", linkedId: nil),
-                FfiVaultField(name: "org_id", fieldType: .text, value: "org-42", linkedId: nil),
-                FfiVaultField(name: "webhook_secret", fieldType: .hidden, value: "whsec_abcdef1234", linkedId: nil),
-            ],
-            favorite: true
-        )
-        harness.engine.storedItems = [note]
-
-        _ = try await harness.store.signIn(
-            baseUrl: "https://vault.example",
-            email: "alice@example.com",
-            masterPassword: "MasterPassword!2026"
-        )
-
-        let created = try #require(harness.store.items.first)
-        #expect(created.cipherType == .secureNote)
-        #expect(harness.store.isApiKeyNote(created))
-
-        let extracted = try #require(harness.store.extractApiKeyNote(created))
-        #expect(extracted.fields.count == 3)
-        #expect(extracted.fields[0].name == "API Key")
-        #expect(extracted.fields[0].isSecret)
-        #expect(extracted.fields[0].maskedValue == "sk-a••••cdef")
-        #expect(extracted.fields[1].name == "org_id")
-        #expect(!extracted.fields[1].isSecret)
-        #expect(extracted.fields[2].name == "webhook_secret")
-        #expect(extracted.fields[2].isSecret)
-    }
-
+struct ItemEditorTests {
     @Test
     @MainActor
     func itemEditorPreservesUntouchedMetadataAndCustomFields() async throws {
@@ -108,22 +68,22 @@ struct ApiKeyAndEditorTests {
 
     @Test
     @MainActor
-    func nonDestructiveApiKeyEditPreservesFieldsAndMetadata() async throws {
+    func nonDestructiveSecureNoteEditPreservesFieldsAndMetadata() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
 
-        let apiItem = TestFixtures.secureNote(
+        let stripeNote = TestFixtures.secureNote(
             id: "api-existing",
-            name: "Stripe API",
+            name: "Stripe",
             notes: "STRIPE_ENV=production\nEndpoint: https://api.stripe.com",
             fields: [
                 FfiVaultField(name: "type", fieldType: .text, value: "api_credential", linkedId: nil),
-                FfiVaultField(name: "API Key", fieldType: .hidden, value: "sk_live_secret_9999", linkedId: nil),
+                FfiVaultField(name: "token", fieldType: .hidden, value: "sk_live_secret_9999", linkedId: nil),
                 FfiVaultField(name: "custom_other", fieldType: .other(code: 9), value: "preserved", linkedId: nil),
             ],
             favorite: false
         )
-        harness.engine.storedItems = [apiItem]
+        harness.engine.storedItems = [stripeNote]
 
         _ = try await harness.store.signIn(
             baseUrl: "https://vault.example",
@@ -131,19 +91,18 @@ struct ApiKeyAndEditorTests {
             masterPassword: "MasterPassword!2026"
         )
 
-        let editor = ItemEditorViewModel(editing: apiItem)
-        editor.name = "Stripe API Prod"
+        let editor = ItemEditorViewModel(editing: stripeNote)
+        editor.name = "Stripe Prod"
         editor.favorite = true
 
         let updated = try #require(await editor.save(store: harness.store))
-        #expect(updated.name == "Stripe API Prod")
+        #expect(updated.name == "Stripe Prod")
         #expect(updated.favorite)
         #expect(updated.cipherType == .secureNote)
         #expect(updated.fields.count == 3)
         #expect(updated.fields[2].fieldType == .other(code: 9))
-        #expect(harness.store.isApiKeyNote(updated))
-        let extracted = try #require(harness.store.extractApiKeyNote(updated))
-        #expect(extracted.fields.contains(where: { $0.name == "API Key" && $0.value == "sk_live_secret_9999" }))
+        #expect(updated.fields[1].name == "token")
+        #expect(updated.fields[1].value == "sk_live_secret_9999")
     }
 
     @Test

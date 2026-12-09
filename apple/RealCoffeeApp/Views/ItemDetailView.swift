@@ -184,9 +184,6 @@ private struct ItemDetailHeader: View {
     }
 
     private var typeBadgeTitle: String {
-        if store.isApiKeyNote(item) {
-            return "API Key"
-        }
         switch item.cipherType {
         case .login: return "Login"
         case .secureNote: return "Secure Note"
@@ -218,15 +215,6 @@ private struct RevealedItemDetailView: View {
                     isConfirmingPermanentDelete: $isConfirmingPermanentDelete
                 )
 
-                if let apiKeyNote = store.extractApiKeyNote(item) {
-                    ApiKeyDetailSection(
-                        store: store,
-                        splitViewModel: splitViewModel,
-                        item: item,
-                        apiKeyNote: apiKeyNote
-                    )
-                }
-
                 switch item.cipherType {
                 case .login:
                     if let login = item.login {
@@ -250,7 +238,7 @@ private struct RevealedItemDetailView: View {
                     EmptyView()
                 }
 
-                if !item.fields.isEmpty && !store.isApiKeyNote(item) {
+                if !item.fields.isEmpty {
                     customFieldsSection
                 }
 
@@ -511,85 +499,6 @@ private struct PasskeyDetailRow: View {
                 .buttonStyle(.borderless)
                 .help("Delete Passkey")
             }
-        }
-    }
-}
-
-private struct ApiKeyDetailSection: View {
-    @Bindable var store: VaultStore
-    @Bindable var splitViewModel: VaultSplitViewModel
-    let item: FfiVaultItem
-    let apiKeyNote: FfiApiKeyNote
-
-    var body: some View {
-        GroupBox("API Key & Credentials") {
-            VStack(spacing: 12) {
-                ForEach(Array(apiKeyNote.fields.enumerated()), id: \.offset) { _, field in
-                    ApiKeyFieldRow(
-                        field: field,
-                        onCopy: {
-                            _ = splitViewModel.copySecret(field.value, of: item, store: store)
-                        }
-                    )
-                }
-            }
-            .padding(6)
-        }
-    }
-}
-
-private struct ApiKeyFieldRow: View {
-    let field: FfiExtractedApiKeyField
-    let onCopy: () -> Void
-    @State private var isRevealed = false
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(field.name)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text(sourceLabel)
-                        .font(.caption2)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.secondary.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.secondary)
-                }
-                Text(displayValue)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-            }
-
-            Spacer()
-
-            if field.isSecret {
-                Button {
-                    isRevealed.toggle()
-                } label: {
-                    Image(systemName: isRevealed ? "eye.slash" : "eye")
-                }
-                .buttonStyle(.borderless)
-                .help(isRevealed ? "Hide" : "Reveal")
-            }
-
-            CopyButton(action: onCopy)
-        }
-    }
-
-    private var displayValue: String {
-        if !field.isSecret || isRevealed {
-            return field.value
-        }
-        return field.maskedValue
-    }
-
-    private var sourceLabel: String {
-        switch field.source {
-        case .customFieldHidden: return "Hidden Field"
-        case .customFieldText: return "Custom Field"
-        case .notesPattern: return "Notes"
         }
     }
 }

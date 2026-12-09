@@ -1045,7 +1045,7 @@ struct VaultStoreTests {
 
     @Test
     @MainActor
-    func apiKeyNoteExtractionAndCrudLifecycle() async throws {
+    func secureNoteCrudLifecycle() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -1064,17 +1064,17 @@ struct VaultStoreTests {
         let folder = try await store.createFolder(name: "Cloud")
         #expect(store.folders.map(\.name) == ["Cloud"])
 
-        let createdApiItem = try await store.createItem(
+        let createdNote = try await store.createItem(
             NewFfiVaultItem(
                 organizationId: nil,
                 folderId: folder.id,
                 cipherType: .secureNote,
                 name: "OpenAI",
-                notes: "Production API token",
+                notes: "Production token",
                 favorite: true,
                 reprompt: nil,
                 fields: [
-                    FfiVaultField(name: "API Key", fieldType: .hidden, value: "sk-proj-1234567890abcdef", linkedId: nil),
+                    FfiVaultField(name: "token", fieldType: .hidden, value: "sk-proj-1234567890abcdef", linkedId: nil),
                     FfiVaultField(name: "org", fieldType: .text, value: "org-123", linkedId: nil),
                 ],
                 login: nil,
@@ -1083,27 +1083,23 @@ struct VaultStoreTests {
                 identity: nil
             )
         )
-        #expect(createdApiItem.cipherType == .secureNote)
+        #expect(createdNote.cipherType == .secureNote)
         #expect(store.items.count == 1)
 
-        let extracted = try #require(store.extractApiKeyNote(createdApiItem))
-        #expect(extracted.itemId == createdApiItem.id)
-        #expect(extracted.fields.first?.maskedValue == "sk-p••••cdef")
-
-        var updatedItem = createdApiItem
+        var updatedItem = createdNote
         updatedItem.name = "OpenAI Prod"
         _ = try await store.updateItem(updatedItem)
         #expect(store.items.first?.name == "OpenAI Prod")
 
-        try await store.softDeleteItem(id: createdApiItem.id)
+        try await store.softDeleteItem(id: createdNote.id)
         #expect(store.items.isEmpty)
         #expect(store.deletedItems.count == 1)
 
-        _ = try await store.restoreItem(id: createdApiItem.id)
+        _ = try await store.restoreItem(id: createdNote.id)
         #expect(store.items.count == 1)
         #expect(store.deletedItems.isEmpty)
 
-        try await store.deleteItem(id: createdApiItem.id)
+        try await store.deleteItem(id: createdNote.id)
         #expect(store.items.isEmpty)
         #expect(store.deletedItems.isEmpty)
 

@@ -61,9 +61,6 @@ struct iOSItemDetailView: View {
     }
 
     private var typeBadgeTitle: String {
-        if store.isApiKeyNote(item) {
-            return "API Key"
-        }
         switch item.cipherType {
         case .login: return "Login"
         case .secureNote: return "Secure Note"
@@ -104,15 +101,6 @@ struct iOSItemDetailView: View {
                     }
                 }
                 .padding(.vertical, 4)
-            }
-
-            if let apiKeyNote = store.extractApiKeyNote(item) {
-                iOSApiKeyDetailSections(
-                    store: store,
-                    clipboardBanner: clipboardBanner,
-                    item: item,
-                    apiKeyNote: apiKeyNote
-                )
             }
 
             if let errorMessage = splitViewModel.errorMessage {
@@ -157,7 +145,7 @@ struct iOSItemDetailView: View {
                 EmptyView()
             }
 
-            if !item.fields.isEmpty && !store.isApiKeyNote(item) {
+            if !item.fields.isEmpty {
                 Section("Custom Fields") {
                     ForEach(Array(item.fields.enumerated()), id: \.offset) { _, field in
                         iOSDetailFieldRow(
@@ -463,118 +451,6 @@ private struct iOSPasskeyDetailRow: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Delete Passkey")
-            }
-        }
-    }
-}
-
-private struct iOSApiKeyDetailSections: View {
-    @Bindable var store: VaultStore
-    @Bindable var clipboardBanner: ClipboardBannerController
-    let item: FfiVaultItem
-    let apiKeyNote: FfiApiKeyNote
-
-    private var details: StructuredApiKeyDetails {
-        StructuredApiKeyDetails.parse(from: item, extracted: apiKeyNote)
-    }
-
-    private var dotEnvText: String {
-        StructuredApiKeyDetails.exportDotEnv(from: item, extracted: apiKeyNote)
-    }
-
-    var body: some View {
-        Section("API Key") {
-            if !details.provider.isEmpty {
-                iOSDetailFieldRow(label: "provider", value: details.provider, isSecret: false) {
-                    clipboardBanner.copySensitive($0, label: "Provider", forItemId: item.id, store: store)
-                }
-            }
-            if !details.env.isEmpty {
-                iOSDetailFieldRow(label: "env", value: details.env, isSecret: false) {
-                    clipboardBanner.copySensitive($0, label: "Environment", forItemId: item.id, store: store)
-                }
-            }
-            if !details.apiKey.isEmpty {
-                iOSDetailFieldRow(label: "api_key", value: details.apiKey, isSecret: true, monospace: true) {
-                    clipboardBanner.copySensitive($0, label: "API Key", forItemId: item.id, store: store)
-                }
-            }
-            if !details.baseUrl.isEmpty {
-                HStack(spacing: 10) {
-                    iOSDetailFieldRow(label: "base_url", value: details.baseUrl, isSecret: false, monospace: true) {
-                        clipboardBanner.copySensitive($0, label: "Base URL", forItemId: item.id, store: store)
-                    }
-                    if let parsed = URL(string: details.baseUrl), parsed.scheme != nil {
-                        Link(destination: parsed) {
-                            Image(systemName: "arrow.up.right.square")
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-            }
-            if !details.scopes.isEmpty {
-                iOSDetailFieldRow(label: "scopes", value: details.scopes, isSecret: false) {
-                    clipboardBanner.copySensitive($0, label: "Scopes", forItemId: item.id, store: store)
-                }
-            }
-            if !details.expiresAt.isEmpty {
-                iOSDetailFieldRow(label: "expires_at", value: details.expiresAt, isSecret: false) {
-                    clipboardBanner.copySensitive($0, label: "Expiration", forItemId: item.id, store: store)
-                }
-            }
-
-            if !details.apiKey.isEmpty {
-                Button {
-                    clipboardBanner.copySensitive(
-                        details.apiKey,
-                        label: "API Key",
-                        forItemId: item.id,
-                        store: store
-                    )
-                } label: {
-                    Label("Copy Key", systemImage: "key.fill")
-                }
-            }
-
-            if !dotEnvText.isEmpty {
-                Button {
-                    clipboardBanner.copySensitive(
-                        dotEnvText,
-                        label: ".env",
-                        forItemId: item.id,
-                        store: store
-                    )
-                } label: {
-                    Label("Copy .env", systemImage: "doc.on.doc")
-                }
-
-                ShareLink(
-                    item: dotEnvText,
-                    subject: Text("\(item.name).env"),
-                    preview: SharePreview("\(item.name).env")
-                ) {
-                    Label("Export .env", systemImage: "square.and.arrow.up")
-                }
-            }
-        }
-
-        if !details.extraFields.isEmpty {
-            Section("Additional API Fields") {
-                ForEach(Array(details.extraFields.enumerated()), id: \.offset) { _, field in
-                    iOSDetailFieldRow(
-                        label: field.name,
-                        value: field.value,
-                        isSecret: field.isSecret,
-                        monospace: field.isSecret
-                    ) { value in
-                        clipboardBanner.copySensitive(
-                            value,
-                            label: field.name,
-                            forItemId: item.id,
-                            store: store
-                        )
-                    }
-                }
             }
         }
     }
