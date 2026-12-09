@@ -83,7 +83,7 @@ struct QuickAccessViewModelTests {
             TestFixtures.secureNote(
                 id: "openai-key",
                 name: "OpenAI Production",
-                notes: "API key for prod",
+                notes: "Production token",
                 fields: [
                     FfiVaultField(name: "Key ID", fieldType: .text, value: "key_prod_01", linkedId: nil),
                     FfiVaultField(name: "Secret", fieldType: .hidden, value: "sk-live-secret-999", linkedId: nil),
@@ -134,10 +134,37 @@ struct QuickAccessViewModelTests {
 
         vm.updateSearchQuery("openai", in: harness.store)
         #expect(vm.selectedItemId == "openai-key")
-        let copiedApiKey = vm.performPrimaryAction(store: harness.store)
-        #expect(copiedApiKey)
+        let copiedSecret = vm.performPrimaryAction(store: harness.store)
+        #expect(copiedSecret)
         #expect(dismissCount == 2)
         #expect(harness.pasteboard.string(forType: .string) == "sk-live-secret-999")
+    }
+
+    @Test
+    @MainActor
+    func secureNoteWithHiddenFieldUsesOrdinarySecureNoteBranches() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let note = TestFixtures.secureNote(
+            id: "openai-note",
+            name: "OpenAI",
+            notes: "OPENAI_ORG=org-1",
+            fields: [
+                FfiVaultField(name: "API Key", fieldType: .hidden, value: "sk-live-secret-999", linkedId: nil),
+            ]
+        )
+        harness.engine.storedItems = [note]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let vm = QuickAccessViewModel()
+        let secret = try #require(vm.primarySecret(for: note, store: harness.store))
+        #expect(secret.label == "API Key")
+        #expect(secret.value == "sk-live-secret-999")
+        #expect(vm.secondaryIdentifier(for: note, store: harness.store).value != "org-1")
     }
 
     @Test

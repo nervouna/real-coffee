@@ -44,10 +44,10 @@ struct iOSVaultAndSearchTests {
                 favorite: false
             ),
             iOSTestFixtures.secureNote(
-                id: "api-1",
-                name: "OpenAI Key",
+                id: "secret-1",
+                name: "OpenAI",
                 notes: nil,
-                fields: [FfiVaultField(name: "api_key", fieldType: .hidden, value: "sk-1234567890", linkedId: nil)],
+                fields: [FfiVaultField(name: "token", fieldType: .hidden, value: "sk-1234567890", linkedId: nil)],
                 folderId: workFolder.id,
                 favorite: true
             ),
@@ -79,14 +79,11 @@ struct iOSVaultAndSearchTests {
         #expect(vm.filteredItems(in: harness.store).map(\.id) == ["login-work"])
 
         vm.selectedSection = .allItems
-        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["login-work", "api-1", "card-1"])
+        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["login-work", "secret-1", "card-1"])
 
         vm.selectedFolderId = nil
-        vm.selectedSection = .apiKeys
-        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["api-1"])
-
         vm.selectedSection = .secureNotes
-        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["api-1", "note-1"])
+        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["secret-1", "note-1"])
 
         vm.selectedSection = .cards
         #expect(vm.filteredItems(in: harness.store).map(\.id) == ["card-1"])

@@ -18,7 +18,6 @@ struct iOSVaultListView: View {
         iOSCategoryChip(section: .allItems, title: "All", systemImage: "tray.full"),
         iOSCategoryChip(section: .favorites, title: "Favorites", systemImage: "star"),
         iOSCategoryChip(section: .logins, title: "Logins", systemImage: "person.badge.key"),
-        iOSCategoryChip(section: .apiKeys, title: "API Keys", systemImage: "key.horizontal"),
         iOSCategoryChip(section: .secureNotes, title: "Notes", systemImage: "note.text"),
         iOSCategoryChip(section: .cards, title: "Cards", systemImage: "creditcard"),
         iOSCategoryChip(section: .identities, title: "Identities", systemImage: "person.text.rectangle"),
@@ -70,10 +69,7 @@ struct iOSVaultListView: View {
                     Section {
                         ForEach(displayed, id: \.id) { item in
                             NavigationLink(value: item.id) {
-                                iOSVaultItemRow(
-                                    item: item,
-                                    isApiKey: store.isApiKeyNote(item)
-                                )
+                                iOSVaultItemRow(item: item)
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 trailingSwipeActions(for: item)
@@ -326,12 +322,6 @@ struct iOSVaultListView: View {
     }
 
     private func quickSecret(for item: FfiVaultItem) -> (label: String, value: String)? {
-        if let extracted = store.extractApiKeyNote(item) {
-            let details = StructuredApiKeyDetails.parse(from: item, extracted: extracted)
-            if !details.apiKey.isEmpty {
-                return ("API Key", details.apiKey)
-            }
-        }
         if let password = item.login?.password, !password.isEmpty {
             return ("Password", password)
         }
@@ -347,7 +337,6 @@ struct iOSVaultListView: View {
 
 private struct iOSVaultItemRow: View {
     let item: FfiVaultItem
-    let isApiKey: Bool
 
     var body: some View {
         HStack(spacing: 12) {
@@ -380,13 +369,6 @@ private struct iOSVaultItemRow: View {
                 Image(systemName: "clock.badge.checkmark")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if isApiKey {
-                Text("API")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-                    .foregroundStyle(.tint)
             }
         }
         .padding(.vertical, 2)
@@ -400,9 +382,6 @@ private struct iOSVaultItemRow: View {
     }
 
     private var iconName: String {
-        if isApiKey {
-            return "key.horizontal.fill"
-        }
         switch item.cipherType {
         case .login: return "person.badge.key.fill"
         case .secureNote: return "note.text"
@@ -414,6 +393,6 @@ private struct iOSVaultItemRow: View {
     }
 
     private var subtitle: String? {
-        isApiKey ? nil : VaultItemSubtitle.text(for: item)
+        VaultItemSubtitle.text(for: item)
     }
 }

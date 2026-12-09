@@ -164,7 +164,7 @@ struct VaultSplitViewModelTests {
 
     @Test
     @MainActor
-    func sidebarFilteringCoversCategoriesApiKeysFoldersAndTrash() async throws {
+    func sidebarFilteringCoversCategoriesFoldersAndTrash() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
 
@@ -186,11 +186,11 @@ struct VaultSplitViewModelTests {
                 favorite: true
             ),
             TestFixtures.secureNote(
-                id: "api-1",
-                name: "OpenAI API",
+                id: "secret-1",
+                name: "OpenAI",
                 notes: "Production",
                 fields: [
-                    FfiVaultField(name: "API Key", fieldType: .hidden, value: "sk-proj-1234567890", linkedId: nil),
+                    FfiVaultField(name: "token", fieldType: .hidden, value: "sk-proj-1234567890", linkedId: nil),
                 ],
                 folderId: folder.id,
                 favorite: true
@@ -221,13 +221,10 @@ struct VaultSplitViewModelTests {
         #expect(vm.filteredItems(in: harness.store).map(\.id).count == 5)
 
         vm.selectedSection = .favorites
-        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["login-1", "api-1"])
+        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["login-1", "secret-1"])
 
         vm.selectedSection = .logins
         #expect(vm.filteredItems(in: harness.store).map(\.id) == ["login-1"])
-
-        vm.selectedSection = .apiKeys
-        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["api-1"])
 
         vm.selectedSection = .cards
         #expect(vm.filteredItems(in: harness.store).map(\.id) == ["card-1"])
@@ -236,10 +233,10 @@ struct VaultSplitViewModelTests {
         #expect(vm.filteredItems(in: harness.store).map(\.id) == ["id-1"])
 
         vm.selectedSection = .secureNotes
-        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["api-1", "note-1"])
+        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["secret-1", "note-1"])
 
         vm.selectedSection = .folder(id: "folder-cloud")
-        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["login-1", "api-1"])
+        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["login-1", "secret-1"])
 
         vm.selectedSection = .trash
         #expect(vm.filteredItems(in: harness.store).map(\.id) == ["trash-1"])

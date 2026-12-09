@@ -1061,14 +1061,6 @@ public final class VaultStore {
         return result.value
     }
 
-    public func isApiKeyNote(_ item: FfiVaultItem) -> Bool {
-        RealCoffeeCore.isApiKeyNote(item)
-    }
-
-    public func extractApiKeyNote(_ item: FfiVaultItem) -> FfiApiKeyNote? {
-        RealCoffeeCore.extractApiKeyNote(item)
-    }
-
     public func search(
         query: String,
         contextUri: String? = nil,

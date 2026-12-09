@@ -87,38 +87,6 @@ struct RealCoffeeKitTests {
     }
 
     @Test
-    func apiKeyNoteExtract() {
-        let item = FfiVaultItem(
-            id: "note-1",
-            organizationId: nil,
-            folderId: nil,
-            cipherType: .secureNote,
-            name: "OpenAI",
-            notes: "Production token",
-            favorite: true,
-            reprompt: nil,
-            fields: [
-                FfiVaultField(name: "API Key", fieldType: .hidden, value: "sk-proj-1234567890abcdef", linkedId: nil),
-                FfiVaultField(name: "org", fieldType: .text, value: "org-123", linkedId: nil),
-            ],
-            login: nil,
-            secureNote: FfiVaultSecureNote(noteType: 0),
-            card: nil,
-            identity: nil,
-            passwordHistory: [],
-            collectionIds: [],
-            revisionDate: nil,
-            creationDate: nil,
-            deletedDate: nil
-        )
-        #expect(RealCoffeeCore.isApiKeyNote(item))
-        let extracted = RealCoffeeCore.extractApiKeyNote(item)
-        #expect(extracted != nil)
-        #expect(extracted?.itemId == "note-1")
-        #expect(extracted?.fields.first?.maskedValue == "sk-p••••cdef")
-    }
-
-    @Test
     func uriMatchingFuzzySearchAndWatchtower() {
         let github = makeLoginItem(
             id: "1",

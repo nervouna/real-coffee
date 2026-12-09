@@ -101,7 +101,6 @@ struct MainVaultView: View {
                 sidebarRow(.allItems, title: "All Items", systemImage: "tray.full")
                 sidebarRow(.favorites, title: "Favorites", systemImage: "star")
                 sidebarRow(.logins, title: "Logins", systemImage: "person.badge.key")
-                sidebarRow(.apiKeys, title: "API Keys", systemImage: "key.horizontal")
                 sidebarRow(.cards, title: "Cards", systemImage: "creditcard")
                 sidebarRow(.identities, title: "Identities", systemImage: "person.text.rectangle")
                 sidebarRow(.secureNotes, title: "Secure Notes", systemImage: "note.text")
@@ -202,10 +201,7 @@ struct MainVaultView: View {
                 )
             } else {
                 List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { item in
-                    VaultItemRow(
-                        item: item,
-                        isApiKey: store.isApiKeyNote(item)
-                    )
+                    VaultItemRow(item: item)
                     .tag(item.id)
                 }
                 .listStyle(.inset)
@@ -340,7 +336,6 @@ struct ContentColumnPlaceholder: View {
 
 private struct VaultItemRow: View {
     let item: FfiVaultItem
-    let isApiKey: Bool
 
     var body: some View {
         HStack(spacing: 10) {
@@ -374,13 +369,6 @@ private struct VaultItemRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .help("TOTP configured")
-            } else if isApiKey {
-                Text("API")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-                    .foregroundStyle(.tint)
             }
         }
         .padding(.vertical, 4)
@@ -394,9 +382,6 @@ private struct VaultItemRow: View {
     }
 
     private var iconName: String {
-        if isApiKey {
-            return "key.horizontal.fill"
-        }
         switch item.cipherType {
         case .login: return "person.badge.key.fill"
         case .secureNote: return "note.text"
@@ -408,9 +393,6 @@ private struct VaultItemRow: View {
     }
 
     private var subtitle: String? {
-        if isApiKey {
-            return nil
-        }
         if VaultSplitViewModel.requiresReprompt(item), item.cipherType != .login {
             return nil
         }

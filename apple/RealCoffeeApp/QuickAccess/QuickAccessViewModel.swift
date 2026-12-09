@@ -401,15 +401,6 @@ final class QuickAccessViewModel {
     }
 
     func primarySecret(for item: FfiVaultItem, store: VaultStore) -> CredentialFieldValue? {
-        if let apiKey = store.extractApiKeyNote(item) {
-            if let secretField = apiKey.fields.first(where: { $0.isSecret && !$0.value.isEmpty }) {
-                return CredentialFieldValue(label: secretField.name, value: secretField.value)
-            }
-            if let firstField = apiKey.fields.first(where: { !$0.value.isEmpty }) {
-                return CredentialFieldValue(label: firstField.name, value: firstField.value)
-            }
-        }
-
         switch item.cipherType {
         case .login:
             if let password = item.login?.password, !password.isEmpty {
@@ -446,13 +437,6 @@ final class QuickAccessViewModel {
     }
 
     func secondaryIdentifier(for item: FfiVaultItem, store: VaultStore) -> CredentialFieldValue {
-        if let apiKey = store.extractApiKeyNote(item) {
-            if let nonSecretField = apiKey.fields.first(where: { !$0.isSecret && !$0.value.isEmpty }) {
-                return CredentialFieldValue(label: nonSecretField.name, value: nonSecretField.value)
-            }
-            return CredentialFieldValue(label: "Label", value: item.name)
-        }
-
         switch item.cipherType {
         case .login:
             if let username = item.login?.username, !username.isEmpty {
