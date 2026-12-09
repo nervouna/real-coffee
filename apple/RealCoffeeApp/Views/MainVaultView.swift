@@ -27,21 +27,25 @@ struct MainVaultView: View {
                         splitViewModel.presentedEditorMode = .create(.login)
                     } label: {
                         Label("Login", systemImage: "person.badge.key")
+                        .labelStyle(.titleAndIcon)
                     }
                     Button {
                         splitViewModel.presentedEditorMode = .create(.card)
                     } label: {
                         Label("Card", systemImage: "creditcard")
+                        .labelStyle(.titleAndIcon)
                     }
                     Button {
                         splitViewModel.presentedEditorMode = .create(.identity)
                     } label: {
                         Label("Identity", systemImage: "person.text.rectangle")
+                        .labelStyle(.titleAndIcon)
                     }
                     Button {
                         splitViewModel.presentedEditorMode = .create(.secureNote)
                     } label: {
                         Label("Secure Note", systemImage: "note.text")
+                        .labelStyle(.titleAndIcon)
                     }
                 } label: {
                     Label("New Item", systemImage: "plus")
