@@ -174,6 +174,7 @@ for (const scenario of noticeCases) {
       assert.equal(h.root.querySelector(".notice"), null);
 
       await h.controller.copyText("", "password", false);
+      await h.controller.copyText("", "password", false);
 
       assert.ok(h.root.querySelector(".notice"), "notice not rendered");
       const after = field(h.root, scenario.fieldId);

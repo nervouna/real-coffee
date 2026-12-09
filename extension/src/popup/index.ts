@@ -45,8 +45,8 @@ function renderPopup(
   const focus = captureFocus(root);
   clearEl(root);
   buildPopup(root, state, controller);
-  restoreFocus(root, focus);
   recordRenderedValues(root);
+  restoreFocus(root, focus);
 }
 
 const renderedValues = new WeakMap<Element, string>();
