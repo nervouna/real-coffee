@@ -223,64 +223,39 @@ final class QuickAccessPanelController {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
-        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-
-        if event.keyCode == UInt16(kVK_Escape) && mods.isEmpty {
-            dismiss()
-            return nil
+        guard let action = QuickAccessKeyMap.action(
+            keyCode: event.keyCode,
+            characters: event.charactersIgnoringModifiers,
+            modifiers: event.modifierFlags,
+            isUnlocked: store.status == .unlocked,
+            repromptPending: viewModel.pendingReprompt != nil
+        ) else {
+            return event
         }
 
-        if viewModel.pendingReprompt != nil && store.status == .unlocked {
-            let isSubmit = event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter)
-            guard isSubmit && mods.isEmpty else {
-                return event
-            }
+        switch action {
+        case .dismiss:
+            dismiss()
+        case .submitReprompt:
             let activeStore = store
             Task { @MainActor [viewModel] in
                 _ = await viewModel.submitRepromptPassword(store: activeStore)
             }
-            return nil
+        case .openInMainWindow:
+            _ = viewModel.openSelectedInMainWindow(store: store)
+        case .copyUsernameOrLabel:
+            _ = viewModel.copyUsernameOrLabel(store: store)
+        case .copyPrimarySecret:
+            _ = viewModel.copyPrimarySecret(store: store)
+        case .copyTotp:
+            _ = viewModel.copyTotp(store: store)
+        case .moveSelectionUp:
+            viewModel.moveSelectionUp(in: store)
+        case .moveSelectionDown:
+            viewModel.moveSelectionDown(in: store)
+        case .performPrimaryAction:
+            _ = viewModel.performPrimaryAction(store: store)
         }
-
-        if mods == [.command] {
-            let key = event.charactersIgnoringModifiers?.lowercased()
-            if key == "o" {
-                _ = viewModel.openSelectedInMainWindow(store: store)
-                return nil
-            }
-            if store.status == .unlocked {
-                switch key {
-                case "1":
-                    _ = viewModel.copyUsernameOrLabel(store: store)
-                    return nil
-                case "2":
-                    _ = viewModel.copyPrimarySecret(store: store)
-                    return nil
-                case "3":
-                    _ = viewModel.copyTotp(store: store)
-                    return nil
-                default:
-                    break
-                }
-            }
-        }
-
-        if store.status == .unlocked && mods.isEmpty {
-            switch event.keyCode {
-            case UInt16(kVK_UpArrow):
-                viewModel.moveSelectionUp(in: store)
-                return nil
-            case UInt16(kVK_DownArrow):
-                viewModel.moveSelectionDown(in: store)
-                return nil
-            case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
-                _ = viewModel.performPrimaryAction(store: store)
-                return nil
-            default:
-                break
-            }
-        }
-
-        return event
+        return nil
     }
 }
