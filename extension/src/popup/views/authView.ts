@@ -1,5 +1,6 @@
 import type { PopupController } from "../controller.ts";
 import { twoFactorProviderLabel } from "../format.ts";
+import { AUTHENTICATOR_PROVIDER, normalizeTotpCode } from "../totpCode.ts";
 import type { PopupState } from "../types.ts";
 import { el } from "./dom.ts";
 
@@ -268,11 +269,23 @@ function renderTwoFactorView(state: PopupState, controller: PopupController): HT
     ]),
   ]);
 
+  const isAuthenticatorApp = (): boolean => providerSelect.value === AUTHENTICATOR_PROVIDER;
+
+  codeInput.addEventListener("input", () => {
+    if (!isAuthenticatorApp()) {
+      return;
+    }
+    const normalized = normalizeTotpCode(codeInput.value);
+    if (normalized !== codeInput.value) {
+      codeInput.value = normalized;
+    }
+  });
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     void controller.submitTwoFactor({
       provider: Number(providerSelect.value),
-      token: codeInput.value,
+      token: isAuthenticatorApp() ? normalizeTotpCode(codeInput.value) : codeInput.value,
       remember: rememberCheckbox.checked,
     });
   });
