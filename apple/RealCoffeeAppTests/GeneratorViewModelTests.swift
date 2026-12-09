@@ -278,4 +278,64 @@ struct GeneratorViewModelTests {
             #expect(!keys.contains("generator.errorMessage"))
         }
     }
+
+    @Test
+    @MainActor
+    func liveInstancesDoNotWriteBackEachOthersStaleOptions() {
+        Self.withSuite { defaults in
+            let first = GeneratorViewModel(defaults: defaults)
+            let second = GeneratorViewModel(defaults: defaults)
+            first.length = 40
+            second.excludeAmbiguous = true
+
+            let third = GeneratorViewModel(defaults: defaults)
+            #expect(third.length == 40)
+            #expect(third.excludeAmbiguous == true)
+        }
+    }
+
+    @Test
+    @MainActor
+    func liveInstancePicksUpOptionsAnotherInstanceStored() {
+        Self.withSuite { defaults in
+            let first = GeneratorViewModel(defaults: defaults)
+            let second = GeneratorViewModel(defaults: defaults)
+            first.length = 40
+            first.mode = .passphrase
+            first.separator = "."
+            #expect(second.length == 40)
+            #expect(second.mode == .passphrase)
+            #expect(second.separator == ".")
+            #expect(first.length == 40)
+        }
+    }
+
+    @Test
+    @MainActor
+    func reloadingNeverWritesAndNeverTouchesGeneratedState() {
+        Self.withSuite { defaults in
+            let first = GeneratorViewModel(defaults: defaults)
+            let second = GeneratorViewModel(defaults: defaults)
+            first.length = 40
+            defaults.set(5000, forKey: "generator.minDigits")
+            first.excludeAmbiguous = true
+            #expect(defaults.integer(forKey: "generator.minDigits") == 5000)
+            #expect(second.minUppercase + second.minLowercase + second.minDigits + second.minSymbols <= second.length)
+            #expect(second.errorMessage == nil)
+            #expect(!second.generatedValue.isEmpty)
+        }
+    }
+
+    @Test
+    @MainActor
+    func instancesOnOtherDefaultsAreUnaffected() {
+        Self.withSuite { defaults in
+            let other = Self.isolatedDefaults()
+            let first = GeneratorViewModel(defaults: defaults)
+            let second = GeneratorViewModel(defaults: other)
+            first.length = 40
+            #expect(second.length == 20)
+            #expect(other.object(forKey: "generator.length") == nil)
+        }
+    }
 }
