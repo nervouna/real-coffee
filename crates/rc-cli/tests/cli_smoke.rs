@@ -1,11 +1,10 @@
-use rc_core::api_key::{NewApiKeyNote, build_api_key_item};
 use rc_core::crypto::{
     EncString, KdfConfig, UserKey, derive_master_key, derive_master_password_hash,
     stretch_master_key,
 };
 use rc_core::model::{
-    Cipher, CipherType, Field, Folder, Login, LoginUri, Profile, SecureNote, SyncResponse,
-    VaultField, VaultFieldValue,
+    Cipher, CipherType, Field, Folder, Login, LoginUri, NewVaultItem, Profile, SecureNote,
+    SyncResponse, VaultField, VaultFieldValue,
 };
 use rc_core::secret::SecretString;
 use rc_core::storage::{AccountRecord, VaultStorage};
@@ -33,6 +32,7 @@ const TEST_HIDDEN_FIELD: &str = "SECRET_HIDDEN_FIELD_7744";
 const TEST_LOGIN_NOTE: &str = "SECRET_LOGIN_NOTES_5533";
 const TEST_TEXT_FIELD_KEY: &str = "ghp_TEXT_FIELD_API_KEY_5566";
 const TEST_API_KEY: &str = "sk-live-cli-smoke-secret-99887766";
+const TEST_SIGNING_SEED: &str = "cli-smoke-signing-seed-5544";
 
 struct TempCliDir {
     dir: PathBuf,
@@ -165,15 +165,15 @@ fn make_login_cipher(user_key: &UserKey) -> TestResult<Cipher> {
 }
 
 fn make_api_cipher(user_key: &UserKey) -> TestResult<Cipher> {
-    let api_note_spec = build_api_key_item(NewApiKeyNote {
-        name: "Stripe API Token".to_owned(),
-        credential: SecretString::new(TEST_API_KEY),
-        credential_field_name: Some("API Key".to_owned()),
-        extra_fields: Vec::new(),
-        notes: Some(SecretString::new("CLI_API_NOTE_SECRET")),
-        folder_id: Some("folder-1".to_owned()),
-        favorite: false,
-    })?;
+    let mut api_note_spec = NewVaultItem::secure_note(
+        "Stripe API Token",
+        Some(SecretString::new("CLI_API_NOTE_SECRET")),
+    );
+    api_note_spec.fields = vec![
+        VaultField::text("API Key", TEST_API_KEY),
+        VaultField::hidden("Signing Seed", SecretString::new(TEST_SIGNING_SEED)),
+        VaultField::text("Region", "eu-west-1"),
+    ];
     let api_fields = encrypt_domain_fields(&api_note_spec.fields, user_key)?;
     Ok(Cipher {
         object: Some("cipher".to_owned()),
@@ -430,48 +430,6 @@ fn search_redacts_secrets_unless_reveal_is_passed() -> TestResult {
         json!("us-east-1")
     );
 
-    let redacted_api = run_cli(
-        &[
-            "search",
-            "--data-dir",
-            dir_str,
-            "--password-env",
-            "RC_CLI_TEST_PW",
-            "stripe",
-        ],
-        &[("RC_CLI_TEST_PW", TEST_PASSWORD)],
-        None,
-    )?;
-    assert!(redacted_api.status.success());
-    let api_stdout = String::from_utf8(redacted_api.stdout)?;
-    assert!(!api_stdout.contains(TEST_API_KEY));
-    assert!(!api_stdout.contains("CLI_API_NOTE_SECRET"));
-    let api_json: Value = serde_json::from_str(&api_stdout)?;
-    assert_eq!(
-        api_json["items"][0]["api_key_fields"][0]["value"],
-        json!("[REDACTED]")
-    );
-
-    let revealed_api = run_cli(
-        &[
-            "search",
-            "--data-dir",
-            dir_str,
-            "--password-stdin",
-            "--reveal",
-            "stripe",
-        ],
-        &[],
-        Some(&format!("{TEST_PASSWORD}\n")),
-    )?;
-    assert!(revealed_api.status.success());
-    let revealed_json = stdout_json(&revealed_api)?;
-    assert_eq!(revealed_json["revealed"], json!(true));
-    assert_eq!(
-        revealed_json["items"][0]["api_key_fields"][0]["value"],
-        json!(TEST_API_KEY)
-    );
-
     let revealed_login = run_cli(
         &["search", "--data-dir", dir_str, "--reveal", "github"],
         &[("RC_MASTER_PASSWORD", TEST_PASSWORD)],
@@ -491,6 +449,76 @@ fn search_redacts_secrets_unless_reveal_is_passed() -> TestResult {
         None,
     )?;
     assert!(!wrong_pw.status.success());
+    Ok(())
+}
+
+#[test]
+fn search_redacts_secure_note_fields_unless_reveal_is_passed() -> TestResult {
+    let temp = TempCliDir::new("search-note-fields")?;
+    let _user_key = populate_encrypted_cache(temp.path())?;
+    let dir_str = temp.path().to_str().ok_or("non-utf8 temp dir")?;
+
+    let redacted_api = run_cli(
+        &[
+            "search",
+            "--data-dir",
+            dir_str,
+            "--password-env",
+            "RC_CLI_TEST_PW",
+            "stripe",
+        ],
+        &[("RC_CLI_TEST_PW", TEST_PASSWORD)],
+        None,
+    )?;
+    assert!(redacted_api.status.success());
+    let api_stdout = String::from_utf8(redacted_api.stdout)?;
+    assert!(!api_stdout.contains(TEST_API_KEY));
+    assert!(!api_stdout.contains(TEST_SIGNING_SEED));
+    assert!(!api_stdout.contains("CLI_API_NOTE_SECRET"));
+    let api_json: Value = serde_json::from_str(&api_stdout)?;
+    assert_eq!(api_json["items"][0]["fields"][0]["name"], json!("API Key"));
+    assert_eq!(api_json["items"][0]["fields"][0]["kind"], json!("text"));
+    assert_eq!(
+        api_json["items"][0]["fields"][0]["value"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        api_json["items"][0]["fields"][1]["value"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        api_json["items"][0]["fields"][2]["value"],
+        json!("eu-west-1")
+    );
+
+    let revealed_api = run_cli(
+        &[
+            "search",
+            "--data-dir",
+            dir_str,
+            "--password-stdin",
+            "--reveal",
+            "stripe",
+        ],
+        &[],
+        Some(&format!("{TEST_PASSWORD}\n")),
+    )?;
+    assert!(revealed_api.status.success());
+    let revealed_json = stdout_json(&revealed_api)?;
+    assert_eq!(revealed_json["revealed"], json!(true));
+    assert_eq!(
+        revealed_json["items"][0]["fields"][0]["value"],
+        json!(TEST_API_KEY)
+    );
+    assert_eq!(
+        revealed_json["items"][0]["fields"][1]["value"],
+        json!(TEST_SIGNING_SEED)
+    );
+    assert_eq!(
+        revealed_json["items"][0]["notes"],
+        json!("CLI_API_NOTE_SECRET")
+    );
+
     Ok(())
 }
 

@@ -4,7 +4,6 @@ use rc_core::api::{
     AuthSession, DeviceType, LoginOutcome, LoginRequest, ServerUrl, TwoFactorAuth,
     VaultwardenClient,
 };
-use rc_core::api_key::{NewApiKeyField, NewApiKeyNote, build_api_key_item, extract_api_key_note};
 use rc_core::crypto::KdfConfig;
 use rc_core::error::CoreError;
 use rc_core::model::{
@@ -214,27 +213,21 @@ fn build_sample_login_item(folder_id: Option<String>) -> NewVaultItem {
     item
 }
 
-fn build_sample_api_key_item(folder_id: Option<String>) -> TestResult<NewVaultItem> {
-    Ok(build_api_key_item(NewApiKeyNote {
-        name: "Anthropic Prod Key".to_owned(),
-        credential: SecretString::new("sk-ant-e2e-super-secret-token-999"),
-        credential_field_name: Some("API Key".to_owned()),
-        extra_fields: vec![
-            NewApiKeyField {
-                name: "signing_secret".to_owned(),
-                value: SecretString::new("whsec_e2e_signing_888"),
-                secret: true,
-            },
-            NewApiKeyField {
-                name: "org_id".to_owned(),
-                value: SecretString::new("org_e2e_123"),
-                secret: false,
-            },
-        ],
-        notes: Some(SecretString::new("E2E_API_KEY_NOTE_BODY")),
-        folder_id,
-        favorite: false,
-    })?)
+fn build_sample_secure_note(folder_id: Option<String>) -> NewVaultItem {
+    let mut item = NewVaultItem::secure_note(
+        "Anthropic Prod Key",
+        Some(SecretString::new("E2E_SECURE_NOTE_BODY")),
+    );
+    item.folder_id = folder_id;
+    item.fields = vec![
+        VaultField::hidden(
+            "API Key",
+            SecretString::new("sk-ant-e2e-super-secret-token-999"),
+        ),
+        VaultField::hidden("signing_secret", SecretString::new("whsec_e2e_signing_888")),
+        VaultField::text("org_id", "org_e2e_123"),
+    ];
+    item
 }
 
 fn assert_no_plaintext_secrets_in_db_file(db_path: &Path, secrets: &[&[u8]]) -> TestResult {
@@ -324,11 +317,7 @@ fn verify_login_item_fields(login_item: &VaultItem) -> TestResult {
     Ok(())
 }
 
-fn verify_fresh_vault_contents(
-    engine: &VaultEngine,
-    login_id: &str,
-    api_key_id: &str,
-) -> TestResult {
+fn verify_fresh_vault_contents(engine: &VaultEngine, login_id: &str, note_id: &str) -> TestResult {
     let folders = engine.list_folders()?;
     assert_eq!(folders.len(), 1);
     assert_eq!(folders[0].name, "E2E Work");
@@ -339,17 +328,26 @@ fn verify_fresh_vault_contents(
     let login_item = engine.get_item(login_id)?;
     verify_login_item_fields(&login_item)?;
 
-    let note_item = engine.get_item(api_key_id)?;
+    let note_item = engine.get_item(note_id)?;
     assert_eq!(note_item.cipher_type, CipherType::SECURE_NOTE);
-    let extracted = extract_api_key_note(&note_item).ok_or("expected API key note")?;
-    assert_eq!(extracted.name, "Anthropic Prod Key");
+    assert_eq!(note_item.name, "Anthropic Prod Key");
+    assert_eq!(note_item.fields.len(), 3);
+    assert_eq!(note_item.fields[0].name.as_deref(), Some("API Key"));
     assert_eq!(
-        extracted
-            .primary_secret()
-            .ok_or("expected primary secret")?
-            .value
-            .expose_secret(),
-        "sk-ant-e2e-super-secret-token-999"
+        note_item.fields[0].value,
+        VaultFieldValue::Hidden(Some(SecretString::new("sk-ant-e2e-super-secret-token-999")))
+    );
+    assert_eq!(
+        note_item.fields[1].value,
+        VaultFieldValue::Hidden(Some(SecretString::new("whsec_e2e_signing_888")))
+    );
+    assert_eq!(
+        note_item.fields[2].value,
+        VaultFieldValue::Text(Some("org_e2e_123".to_owned()))
+    );
+    assert_eq!(
+        note_item.notes.as_ref().map(SecretString::expose_secret),
+        Some("E2E_SECURE_NOTE_BODY")
     );
 
     let uri_matches = matching_items(
@@ -533,7 +531,7 @@ async fn verify_update_and_history_on_server(
 async fn verify_delete_lifecycle(
     fresh_engine: &VaultEngine,
     login_id: &str,
-    api_key_id: &str,
+    note_id: &str,
 ) -> TestResult {
     fresh_engine.soft_delete_item(login_id).await?;
     assert!(fresh_engine.list_items()?.iter().all(|i| i.id != login_id));
@@ -561,7 +559,7 @@ async fn verify_delete_lifecycle(
             .all(|i| i.id != login_id)
     );
 
-    fresh_engine.delete_item(api_key_id).await?;
+    fresh_engine.delete_item(note_id).await?;
     fresh_engine.sync().await?;
     assert_eq!(fresh_engine.list_all_items()?, Vec::new());
     Ok(())
@@ -572,7 +570,7 @@ async fn sync_and_verify_fresh_db(
     fresh_db_path: &Path,
     remember_token: &SecretString,
     login_id: &str,
-    api_key_id: &str,
+    note_id: &str,
 ) -> TestResult<VaultEngine> {
     {
         let fresh_storage = VaultStorage::open(fresh_db_path)?;
@@ -608,7 +606,7 @@ async fn sync_and_verify_fresh_db(
             b"USER_HANDLE_SECRET",
             b"sk-ant-e2e-super-secret-token-999",
             b"whsec_e2e_signing_888",
-            b"E2E_API_KEY_NOTE_BODY",
+            b"E2E_SECURE_NOTE_BODY",
             LOGIN_TOTP_SEED.as_bytes(),
         ],
     )?;
@@ -621,7 +619,7 @@ async fn sync_and_verify_fresh_db(
     assert_eq!(reopened_engine.status(), VaultStatus::Locked);
     reopened_engine.unlock_with_password(user.password)?;
     assert_eq!(reopened_engine.status(), VaultStatus::Unlocked);
-    verify_fresh_vault_contents(&reopened_engine, login_id, api_key_id)?;
+    verify_fresh_vault_contents(&reopened_engine, login_id, note_id)?;
     Ok(reopened_engine)
 }
 
@@ -668,8 +666,8 @@ async fn pbkdf2_2fa_remember_refresh_crud_and_sync_contract() -> TestResult {
     let created_login = engine
         .create_item(&build_sample_login_item(Some(folder.id.clone())))
         .await?;
-    let created_api_key = engine
-        .create_item(&build_sample_api_key_item(Some(folder.id))?)
+    let created_note = engine
+        .create_item(&build_sample_secure_note(Some(folder.id)))
         .await?;
 
     let fresh_db_path = temp_dir.db_path("fresh");
@@ -678,7 +676,7 @@ async fn pbkdf2_2fa_remember_refresh_crud_and_sync_contract() -> TestResult {
         &fresh_db_path,
         &remember_token,
         &created_login.id,
-        &created_api_key.id,
+        &created_note.id,
     )
     .await?;
 
@@ -699,7 +697,7 @@ async fn pbkdf2_2fa_remember_refresh_crud_and_sync_contract() -> TestResult {
         &created_login.id,
     )
     .await?;
-    verify_delete_lifecycle(&reopened_engine, &created_login.id, &created_api_key.id).await?;
+    verify_delete_lifecycle(&reopened_engine, &created_login.id, &created_note.id).await?;
     Ok(())
 }
 
@@ -739,15 +737,15 @@ async fn argon2id_registration_sign_in_and_sync_roundtrip() -> TestResult {
         SignInOutcome::Unlocked
     );
 
-    let note = build_api_key_item(NewApiKeyNote {
-        name: "Argon2id Service Token".to_owned(),
-        credential: SecretString::new("arg2_secret_credential_value"),
-        credential_field_name: None,
-        extra_fields: Vec::new(),
-        notes: Some(SecretString::new("ARGON2_SECRET_NOTES")),
-        folder_id: None,
-        favorite: true,
-    })?;
+    let mut note = NewVaultItem::secure_note(
+        "Argon2id Service Token",
+        Some(SecretString::new("ARGON2_SECRET_NOTES")),
+    );
+    note.favorite = true;
+    note.fields = vec![VaultField::hidden(
+        "API Key",
+        SecretString::new("arg2_secret_credential_value"),
+    )];
     let created = engine.create_item(&note).await?;
 
     let fresh_db = temp_dir.db_path("fresh");
@@ -783,13 +781,8 @@ async fn argon2id_registration_sign_in_and_sync_roundtrip() -> TestResult {
     let loaded = reopened.get_item(&created.id)?;
     assert_eq!(loaded.name, "Argon2id Service Token");
     assert_eq!(
-        extract_api_key_note(&loaded)
-            .ok_or("expected API key note")?
-            .primary_secret()
-            .ok_or("expected primary secret")?
-            .value
-            .expose_secret(),
-        "arg2_secret_credential_value"
+        loaded.fields[0].value,
+        VaultFieldValue::Hidden(Some(SecretString::new("arg2_secret_credential_value")))
     );
 
     engine.delete_item(&created.id).await?;
