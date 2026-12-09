@@ -11,7 +11,10 @@ struct iOSGeneratorAndWatchtowerTests {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }
 
-        let vm = GeneratorViewModel()
+        let suiteName = "iOSGeneratorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let vm = GeneratorViewModel(defaults: defaults)
         vm.mode = .password
         vm.length = 22
         vm.includeUppercase = true

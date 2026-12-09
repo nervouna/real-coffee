@@ -19,7 +19,7 @@ final class GeneratorViewModel {
         }
     }
 
-    var mode: Mode = .password
+    var mode: Mode = .password { didSet { store(mode.rawValue, Key.mode) } }
 
     enum CharacterClass: CaseIterable, Sendable {
         case uppercase
@@ -31,30 +31,119 @@ final class GeneratorViewModel {
     static let lengthRange = 8...128
     static let wordCountRange = 3...20
 
-    var length: Int = 20 { didSet { normalizeMinimums() } }
-    var includeUppercase: Bool = true { didSet { normalizeMinimums() } }
-    var minUppercase: Int = 1 { didSet { normalizeMinimums() } }
-    var includeLowercase: Bool = true { didSet { normalizeMinimums() } }
-    var minLowercase: Int = 1 { didSet { normalizeMinimums() } }
-    var includeDigits: Bool = true { didSet { normalizeMinimums() } }
-    var minDigits: Int = 1 { didSet { normalizeMinimums() } }
-    var includeSymbols: Bool = true { didSet { normalizeMinimums() } }
-    var minSymbols: Int = 1 { didSet { normalizeMinimums() } }
-    var excludeAmbiguous: Bool = false
+    var length: Int = 20 { didSet { normalizeMinimums(); store(length, Key.length) } }
+    var includeUppercase: Bool = true { didSet { normalizeMinimums(); store(includeUppercase, Key.includeUppercase) } }
+    var minUppercase: Int = 1 { didSet { normalizeMinimums(); store(minUppercase, Key.minUppercase) } }
+    var includeLowercase: Bool = true { didSet { normalizeMinimums(); store(includeLowercase, Key.includeLowercase) } }
+    var minLowercase: Int = 1 { didSet { normalizeMinimums(); store(minLowercase, Key.minLowercase) } }
+    var includeDigits: Bool = true { didSet { normalizeMinimums(); store(includeDigits, Key.includeDigits) } }
+    var minDigits: Int = 1 { didSet { normalizeMinimums(); store(minDigits, Key.minDigits) } }
+    var includeSymbols: Bool = true { didSet { normalizeMinimums(); store(includeSymbols, Key.includeSymbols) } }
+    var minSymbols: Int = 1 { didSet { normalizeMinimums(); store(minSymbols, Key.minSymbols) } }
+    var excludeAmbiguous: Bool = false { didSet { store(excludeAmbiguous, Key.excludeAmbiguous) } }
 
-    var wordCount: Int = 6
-    var separator: String = "-"
-    var capitalize: Bool = false
-    var includeNumber: Bool = false
+    var wordCount: Int = 6 { didSet { store(wordCount, Key.wordCount) } }
+    var separator: String = "-" { didSet { store(separator, Key.separator) } }
+    var capitalize: Bool = false { didSet { store(capitalize, Key.capitalize) } }
+    var includeNumber: Bool = false { didSet { store(includeNumber, Key.includeNumber) } }
 
     private(set) var generatedValue: String = ""
     private(set) var assessment: FfiPasswordAssessment?
     private(set) var errorMessage: String?
 
     @ObservationIgnored private var isNormalizing = false
+    @ObservationIgnored private var isLoading = false
 
-    init() {
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored nonisolated(unsafe) private var storedObserver: NSObjectProtocol?
+
+    private static let optionsStored = Notification.Name("io.damao.realcoffee.generator.optionsStored")
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        load()
         regenerate()
+        storedObserver = NotificationCenter.default.addObserver(
+            forName: Self.optionsStored,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            let senderID = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self, senderID != ObjectIdentifier(self) else {
+                    return
+                }
+                self.load()
+            }
+        }
+    }
+
+    deinit {
+        if let storedObserver {
+            NotificationCenter.default.removeObserver(storedObserver)
+        }
+    }
+
+    private enum Key {
+        static let mode = "generator.mode"
+        static let length = "generator.length"
+        static let includeUppercase = "generator.includeUppercase"
+        static let minUppercase = "generator.minUppercase"
+        static let includeLowercase = "generator.includeLowercase"
+        static let minLowercase = "generator.minLowercase"
+        static let includeDigits = "generator.includeDigits"
+        static let minDigits = "generator.minDigits"
+        static let includeSymbols = "generator.includeSymbols"
+        static let minSymbols = "generator.minSymbols"
+        static let excludeAmbiguous = "generator.excludeAmbiguous"
+        static let wordCount = "generator.wordCount"
+        static let separator = "generator.separator"
+        static let capitalize = "generator.capitalize"
+        static let includeNumber = "generator.includeNumber"
+    }
+
+    private func storedInt(_ key: String) -> Int? {
+        (defaults.object(forKey: key) as? NSNumber)?.intValue
+    }
+
+    private func storedBool(_ key: String) -> Bool? {
+        defaults.object(forKey: key) as? Bool
+    }
+
+    private func load() {
+        isLoading = true
+        isNormalizing = true
+        defer { isLoading = false }
+        if let raw = defaults.string(forKey: Key.mode), let stored = Mode(rawValue: raw) {
+            mode = stored
+        }
+        length = storedInt(Key.length) ?? length
+        includeUppercase = storedBool(Key.includeUppercase) ?? includeUppercase
+        minUppercase = storedInt(Key.minUppercase) ?? minUppercase
+        includeLowercase = storedBool(Key.includeLowercase) ?? includeLowercase
+        minLowercase = storedInt(Key.minLowercase) ?? minLowercase
+        includeDigits = storedBool(Key.includeDigits) ?? includeDigits
+        minDigits = storedInt(Key.minDigits) ?? minDigits
+        includeSymbols = storedBool(Key.includeSymbols) ?? includeSymbols
+        minSymbols = storedInt(Key.minSymbols) ?? minSymbols
+        excludeAmbiguous = storedBool(Key.excludeAmbiguous) ?? excludeAmbiguous
+        wordCount = min(
+            max(storedInt(Key.wordCount) ?? wordCount, Self.wordCountRange.lowerBound),
+            Self.wordCountRange.upperBound
+        )
+        separator = defaults.string(forKey: Key.separator) ?? separator
+        capitalize = storedBool(Key.capitalize) ?? capitalize
+        includeNumber = storedBool(Key.includeNumber) ?? includeNumber
+        isNormalizing = false
+        normalizeMinimums()
+    }
+
+    private func store(_ value: Any, _ key: String) {
+        guard !isLoading else {
+            return
+        }
+        defaults.set(value, forKey: key)
+        NotificationCenter.default.post(name: Self.optionsStored, object: self)
     }
 
     func minimumRange(for characterClass: CharacterClass) -> ClosedRange<Int> {
@@ -111,7 +200,9 @@ final class GeneratorViewModel {
         for characterClass in CharacterClass.allCases.reversed() where excess > 0 && isIncluded(characterClass) {
             let current = minimum(for: characterClass)
             let lowered = min(current, excess)
-            setMinimum(current - lowered, for: characterClass)
+            if lowered > 0 {
+                setMinimum(current - lowered, for: characterClass)
+            }
             excess -= lowered
         }
     }
