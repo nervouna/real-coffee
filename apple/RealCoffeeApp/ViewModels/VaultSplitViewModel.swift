@@ -57,6 +57,23 @@ final class VaultSplitViewModel {
     private(set) var repromptErrorMessage: String?
     private(set) var isVerifyingReprompt: Bool = false
     private var repromptVerification: RepromptVerification?
+    private let userDefaults: UserDefaults
+    static let itemListSortKey = "itemListSort"
+    var itemListSort: VaultItemSort {
+        didSet {
+            if oldValue != itemListSort,
+               let data = try? JSONEncoder().encode(itemListSort) {
+                userDefaults.set(data, forKey: Self.itemListSortKey)
+            }
+        }
+    }
+
+    init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        itemListSort = userDefaults.data(forKey: Self.itemListSortKey)
+            .flatMap { try? JSONDecoder().decode(VaultItemSort.self, from: $0) }
+            ?? VaultItemSort()
+    }
 
     private struct RepromptVerification: Equatable {
         let itemId: String
@@ -176,7 +193,9 @@ final class VaultSplitViewModel {
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedQuery.isEmpty {
             let source = selectedSection == .trash ? store.deletedItems : store.items
-            return source.filter { matchesSection($0, section: selectedSection, store: store) }
+            return itemListSort.sorted(
+                source.filter { matchesSection($0, section: selectedSection, store: store) }
+            )
         }
         let hits = store.search(
             query: trimmedQuery,

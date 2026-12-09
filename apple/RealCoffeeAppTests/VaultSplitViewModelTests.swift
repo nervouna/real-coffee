@@ -24,6 +24,78 @@ struct VaultSplitViewModelTests {
         #expect(viewModel.detailRevealEpoch == initial + 3)
     }
 
+    private func isolatedDefaults() -> (UserDefaults, String) {
+        let name = "io.damao.realcoffee.tests.sort.\(UUID().uuidString)"
+        return (UserDefaults(suiteName: name)!, name)
+    }
+
+    @Test
+    @MainActor
+    func emptyQueryFollowsTheChosenSortWhileSearchKeepsRelevanceOrder() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        harness.engine.storedItems = [
+            TestFixtures.login(id: "z", name: "Zebra bank"),
+            TestFixtures.login(id: "b", name: "Bank"),
+            TestFixtures.login(id: "m", name: "Mango"),
+            TestFixtures.login(id: "t", name: "Old", deletedDate: "2026-12-01T00:00:00Z"),
+            TestFixtures.login(id: "u", name: "Ancient", deletedDate: "2026-12-01T00:00:00Z"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let vm = VaultSplitViewModel(userDefaults: defaults)
+        vm.selectedSection = .allItems
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["b", "m", "z"])
+
+        vm.itemListSort = VaultItemSort(key: .name, ascending: false)
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["z", "m", "b"])
+
+        vm.searchQuery = "bank"
+        let relevance = harness.store.search(query: "bank", includeDeleted: false).map(\.item.id)
+        #expect(relevance == ["b", "z"])
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == relevance)
+
+        vm.searchQuery = ""
+        vm.selectedSection = .trash
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["t", "u"])
+        vm.itemListSort = VaultItemSort(key: .name, ascending: true)
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["u", "t"])
+    }
+
+    @Test
+    @MainActor
+    func newViewModelOnTheSameDefaultsStartsWithTheSavedSort() {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        #expect(VaultSplitViewModel(userDefaults: defaults).itemListSort == VaultItemSort(key: .name, ascending: true))
+
+        let first = VaultSplitViewModel(userDefaults: defaults)
+        first.itemListSort = VaultItemSort(key: .created, ascending: false)
+
+        let second = VaultSplitViewModel(userDefaults: defaults)
+        #expect(second.itemListSort == VaultItemSort(key: .created, ascending: false))
+    }
+
+    @Test
+    @MainActor
+    func undecodableSavedSortFallsBackToNameAscending() {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("not json".utf8), forKey: VaultSplitViewModel.itemListSortKey)
+        #expect(VaultSplitViewModel(userDefaults: defaults).itemListSort == VaultItemSort())
+
+        defaults.set("oops", forKey: VaultSplitViewModel.itemListSortKey)
+        #expect(VaultSplitViewModel(userDefaults: defaults).itemListSort == VaultItemSort())
+    }
+
     @Test
     @MainActor
     func sidebarFilteringCoversCategoriesApiKeysFoldersAndTrash() async throws {

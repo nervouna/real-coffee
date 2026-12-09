@@ -10,7 +10,7 @@ struct RealCoffeeApp: App {
     @State private var store: VaultStore
     @State private var startupFailure: String?
     @State private var authViewModel = AuthViewModel()
-    @State private var splitViewModel = VaultSplitViewModel()
+    @State private var splitViewModel: VaultSplitViewModel
     @State private var hotkeyManager: GlobalHotkeyManager
     @State private var quickAccessViewModel = QuickAccessViewModel()
     @State private var quickAccessController: QuickAccessPanelController?
@@ -44,6 +44,7 @@ struct RealCoffeeApp: App {
 
         _startupFailure = State(initialValue: failure)
         _store = State(initialValue: resolvedStore)
+        _splitViewModel = State(initialValue: VaultSplitViewModel(userDefaults: resolvedDefaults))
         _hotkeyManager = State(initialValue: GlobalHotkeyManager(userDefaults: resolvedDefaults))
     }
 
