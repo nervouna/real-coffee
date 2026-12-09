@@ -121,6 +121,7 @@ struct ItemEditorSheet: View {
             TextField("Username", text: $viewModel.loginUsername)
             HStack {
                 SecureField("Password", text: $viewModel.loginPassword)
+                    .romanOnlyInput()
                 Button {
                     isGeneratorPresented = true
                 } label: {
@@ -160,9 +161,11 @@ struct ItemEditorSheet: View {
             TextField("Cardholder Name", text: $viewModel.cardholderName)
             TextField("Brand", text: $viewModel.cardBrand)
             SecureField("Card Number", text: $viewModel.cardNumber)
+                .romanOnlyInput()
             TextField("Expiration Month (MM)", text: $viewModel.cardExpMonth)
             TextField("Expiration Year (YYYY)", text: $viewModel.cardExpYear)
             SecureField("Security Code", text: $viewModel.cardCode)
+                .romanOnlyInput()
         }
     }
 
@@ -189,8 +192,11 @@ struct ItemEditorSheet: View {
             }
             Section("Identification") {
                 SecureField("SSN", text: $viewModel.identitySsn)
+                    .romanOnlyInput()
                 SecureField("Passport Number", text: $viewModel.identityPassportNumber)
+                    .romanOnlyInput()
                 SecureField("License Number", text: $viewModel.identityLicenseNumber)
+                    .romanOnlyInput()
             }
         }
     }
@@ -202,6 +208,7 @@ struct ItemEditorSheet: View {
                     TextField("Field name", text: $field.name)
                     if field.fieldType == .hidden {
                         SecureField("Value", text: $field.value)
+                            .romanOnlyInput()
                     } else {
                         TextField("Value", text: $field.value)
                     }

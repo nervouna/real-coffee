@@ -49,6 +49,7 @@ struct SignInView: View {
                         } else {
                             SecureField("Master password", text: $authViewModel.masterPassword)
                                 .textFieldStyle(.roundedBorder)
+                                .romanOnlyInput()
                         }
                         Button {
                             revealPassword.toggle()

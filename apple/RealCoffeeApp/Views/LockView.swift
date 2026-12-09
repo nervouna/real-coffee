@@ -48,6 +48,7 @@ struct LockView: View {
                         .foregroundStyle(.secondary)
                     SecureField("Enter master password", text: $authViewModel.unlockPassword)
                         .textFieldStyle(.roundedBorder)
+                        .romanOnlyInput()
                 }
 
                 if let errorMessage = authViewModel.errorMessage {

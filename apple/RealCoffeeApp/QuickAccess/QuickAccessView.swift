@@ -201,6 +201,7 @@ struct QuickAccessView: View {
                     .lineLimit(1)
                 SecureField("Master password", text: $viewModel.repromptPassword)
                     .textFieldStyle(.roundedBorder)
+                    .romanOnlyInput()
                     .focused($focusedField, equals: .password)
                     .onAppear {
                         requestFocus(.password)
@@ -307,6 +308,7 @@ struct QuickAccessView: View {
                 HStack(spacing: 8) {
                     SecureField("Master password", text: $viewModel.unlockPassword)
                         .textFieldStyle(.roundedBorder)
+                        .romanOnlyInput()
                         .focused($focusedField, equals: .password)
                         .onSubmit {
                             Task {

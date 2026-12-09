@@ -64,6 +64,7 @@ private struct RepromptGateView: View {
                     HStack(spacing: 8) {
                         SecureField("Master Password", text: $splitViewModel.repromptPassword)
                             .textFieldStyle(.roundedBorder)
+                            .romanOnlyInput()
                             .focused($isPasswordFocused)
                             .onSubmit(submit)
                             .disabled(splitViewModel.isVerifyingReprompt)
