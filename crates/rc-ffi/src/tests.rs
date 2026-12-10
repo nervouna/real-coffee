@@ -89,6 +89,8 @@ fn make_login_ffi_item(id: &str, name: &str, uri: &str, pw: &str) -> FfiVaultIte
         revision_date: None,
         creation_date: None,
         deleted_date: None,
+        is_api_credential: false,
+        api_credential_expiry: None,
     }
 }
 
@@ -1818,4 +1820,186 @@ fn ssh_key_import_rejects_passphrase_keys_and_debug_never_prints_private_key() {
             &format!("{:?}", NewVaultItem::from(item)),
         );
     }
+}
+
+fn api_credential_login(secret: &str) -> FfiVaultLogin {
+    FfiVaultLogin {
+        username: Some("AKIAEXAMPLE".to_owned()),
+        password: Some(secret.to_owned()),
+        totp: None,
+        uris: Vec::new(),
+        password_revision_date: None,
+        fido2_credentials: Vec::new(),
+    }
+}
+
+fn api_credential_core_item(id: &str, expiry: Option<&str>) -> VaultItem {
+    let mut item = VaultItem::from(make_login_ffi_item(
+        id,
+        "Token",
+        "https://example.com",
+        "V7#pQ9$mL2!zX5&rT8@wK3",
+    ));
+    item.fields
+        .push(VaultField::text("Real Coffee kind", "api-credential"));
+    if let Some(expiry) = expiry {
+        item.fields.push(VaultField::text("Expires", expiry));
+    }
+    item
+}
+
+#[test]
+fn ffi_item_carries_api_credential_flag_and_expiry_but_never_writes_them_back() {
+    let marked = FfiVaultItem::from(&api_credential_core_item("m", Some("2031-04-01")));
+    assert!(marked.is_api_credential);
+    assert_eq!(marked.api_credential_expiry.as_deref(), Some("2031-04-01"));
+
+    let marked_without_expiry = FfiVaultItem::from(&api_credential_core_item("n", None));
+    assert!(marked_without_expiry.is_api_credential);
+    assert_eq!(marked_without_expiry.api_credential_expiry, None);
+
+    let plain = FfiVaultItem::from(&VaultItem::from(make_login_ffi_item(
+        "p",
+        "Plain",
+        "https://example.com",
+        "pw",
+    )));
+    assert!(!plain.is_api_credential);
+    assert_eq!(plain.api_credential_expiry, None);
+
+    let mut forged = plain.clone();
+    forged.is_api_credential = true;
+    forged.api_credential_expiry = Some("2031-04-01".to_owned());
+    let core = VaultItem::from(forged);
+    assert!(!core.is_api_credential());
+    assert_eq!(core.api_credential_expiry(), None);
+    assert_eq!(core.fields, Vec::new());
+}
+
+#[test]
+fn api_credential_builder_wraps_the_core_builder_and_refuses_a_bad_expiry() {
+    let extra = vec![FfiVaultField {
+        name: Some("Account ID".to_owned()),
+        field_type: FfiFieldType::Text,
+        value: Some("1234".to_owned()),
+        linked_id: None,
+    }];
+    let built = new_api_credential_item(
+        "AWS".to_owned(),
+        api_credential_login("ffi-api-secret"),
+        Some("2031-04-01".to_owned()),
+        extra.clone(),
+    )
+    .unwrap();
+    assert_eq!(built.cipher_type, FfiCipherType::Login);
+    assert_eq!(built.name, "AWS");
+    assert_eq!(built.fields.len(), 3);
+    assert_eq!(built.fields[0].name.as_deref(), Some("Real Coffee kind"));
+    assert_eq!(built.fields[0].value.as_deref(), Some("api-credential"));
+    assert_eq!(built.fields[1].name.as_deref(), Some("Expires"));
+    assert_eq!(built.fields[1].value.as_deref(), Some("2031-04-01"));
+    assert_eq!(built.fields[2], extra[0]);
+
+    let no_expiry = new_api_credential_item(
+        "AWS".to_owned(),
+        api_credential_login("ffi-api-secret"),
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(no_expiry.fields.len(), 1);
+
+    for bad in ["", "soon", "2031-13-01", "2031-02-30"] {
+        let refused = new_api_credential_item(
+            "AWS".to_owned(),
+            api_credential_login("ffi-api-secret"),
+            Some(bad.to_owned()),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(refused, FfiError::InvalidInput { .. }), "{bad}");
+        assert!(!format!("{refused}").contains("ffi-api-secret"));
+    }
+}
+
+#[test]
+fn api_credential_round_trips_through_encrypt_and_decrypt_and_plain_logins_stay_unmarked() {
+    let fixture = ssh_key_engine_fixture("api-credential");
+    let engine = &fixture.engine;
+    let counter = Arc::new(AtomicU64::new(0));
+    let ids = Arc::clone(&counter);
+    fixture.rt.block_on(
+        Mock::given(method("POST"))
+            .and(path("/api/ciphers"))
+            .respond_with(move |req: &wiremock::Request| {
+                let mut body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                body["object"] = json!("cipher");
+                body["id"] = json!(format!(
+                    "cipher-new-{}",
+                    ids.fetch_add(1, Ordering::Relaxed)
+                ));
+                body["revisionDate"] = json!("2026-02-03T00:00:00Z");
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .expect(2)
+            .mount(&fixture.server),
+    );
+
+    let built = new_api_credential_item(
+        "AWS".to_owned(),
+        api_credential_login("ffi-api-secret"),
+        Some("2031-04-01".to_owned()),
+        Vec::new(),
+    )
+    .unwrap();
+    let created = engine.create_item(built, None).unwrap();
+    let read_back = engine.get_item(created.id).unwrap();
+    assert!(read_back.is_api_credential);
+    assert_eq!(
+        read_back.api_credential_expiry.as_deref(),
+        Some("2031-04-01")
+    );
+    assert_eq!(
+        read_back.login.as_ref().and_then(|l| l.password.as_deref()),
+        Some("ffi-api-secret")
+    );
+
+    let plain = NewFfiVaultItem {
+        organization_id: None,
+        folder_id: None,
+        cipher_type: FfiCipherType::Login,
+        name: "Plain".to_owned(),
+        notes: None,
+        favorite: false,
+        reprompt: None,
+        fields: Vec::new(),
+        login: Some(api_credential_login("plain-secret")),
+        secure_note: None,
+        card: None,
+        identity: None,
+        ssh_key: None,
+    };
+    let created = engine.create_item(plain, None).unwrap();
+    let read_back = engine.get_item(created.id).unwrap();
+    assert!(!read_back.is_api_credential);
+    assert_eq!(read_back.api_credential_expiry, None);
+    fixture.rt.block_on(fixture.server.verify());
+}
+
+#[test]
+fn watchtower_report_lists_expiring_api_credentials_in_core_order() {
+    let items = vec![
+        FfiVaultItem::from(&api_credential_core_item("later", Some("2000-03-01"))),
+        FfiVaultItem::from(&api_credential_core_item("sooner", Some("2000-01-01"))),
+        FfiVaultItem::from(&api_credential_core_item("far", Some("2999-01-01"))),
+        FfiVaultItem::from(&api_credential_core_item("none", None)),
+    ];
+    let report = analyze_vault(items);
+    let listed: Vec<(&str, &str)> = report
+        .expiring_credentials
+        .iter()
+        .map(|entry| (entry.item.item_id.as_str(), entry.expiry.as_str()))
+        .collect();
+    assert_eq!(listed, [("sooner", "2000-01-01"), ("later", "2000-03-01")]);
+    assert_eq!(report.expiring_credentials[0].item.item_name, "Token");
 }
