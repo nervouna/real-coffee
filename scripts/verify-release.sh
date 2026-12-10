@@ -99,7 +99,7 @@ for name in "${dmg_name}" "${zip_name}"; do
   actual="$(shasum -a 256 "${work_dir}/${name}" | cut -d' ' -f1)"
   [[ "${actual}" == "${recorded}" ]] || fail "checksum of ${name}"
   expected+=("${recorded}")
-  printf 'ok   checksum %s\n' "${name}"
+  printf 'ok   checksum %s %s\n' "${name}" "${recorded}"
 done
 
 xcrun stapler validate "${dmg}" >/dev/null 2>&1 || fail "stapler validate ${dmg_name}"
