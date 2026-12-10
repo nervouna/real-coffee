@@ -47,5 +47,9 @@ required-features = ["native"]
 name = "interop_e2e"
 required-features = ["native"]
 
+[[test]]
+name = "apple_seed_e2e"
+required-features = ["native"]
+
 [lints]
 workspace = true
