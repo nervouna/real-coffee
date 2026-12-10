@@ -117,6 +117,7 @@ struct MainVaultView: View {
                 sidebarRow(.cards, title: "Cards", systemImage: "creditcard")
                 sidebarRow(.identities, title: "Identities", systemImage: "person.text.rectangle")
                 sidebarRow(.secureNotes, title: "Secure Notes", systemImage: "note.text")
+                sidebarRow(.sshKeys, title: "SSH Keys", systemImage: "terminal.fill")
             }
 
             Section("Security") {

@@ -781,7 +781,8 @@ enum TestFixtures {
         id: String,
         name: String,
         publicKey: String? = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakePublicKey",
-        fingerprint: String? = "SHA256:fakeFingerprint"
+        fingerprint: String? = "SHA256:fakeFingerprint",
+        deletedDate: String? = nil
     ) -> FfiVaultItem {
         FfiVaultItem(
             id: id,
@@ -802,7 +803,7 @@ enum TestFixtures {
             collectionIds: [],
             revisionDate: nil,
             creationDate: nil,
-            deletedDate: nil
+            deletedDate: deletedDate
         )
     }
 
