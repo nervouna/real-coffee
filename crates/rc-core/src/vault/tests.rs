@@ -6,8 +6,9 @@ use crate::crypto::{
 };
 use crate::error::CoreError;
 use crate::model::{
-    Cipher, CipherType, Fido2Credential, Field, Login, LoginUri, NewVaultItem, PasswordHistory,
-    VaultCard, VaultField, VaultIdentity, VaultItem, VaultLogin, VaultLoginUri, VaultSshKey,
+    Cipher, CipherType, CredentialDate, Fido2Credential, Field, Login, LoginUri, NewVaultItem,
+    PasswordHistory, VaultCard, VaultField, VaultIdentity, VaultItem, VaultLogin, VaultLoginUri,
+    VaultSshKey,
 };
 use crate::secret::{SecretBytes, SecretString};
 use crate::storage::{AccountRecord, VaultStorage};
@@ -1482,6 +1483,44 @@ fn decrypt_sent(key: &UserKey, value: &Value) -> String {
     let parsed = EncString::parse(value.as_str().unwrap()).unwrap();
     let plain = parsed.decrypt(key.as_symmetric_key()).unwrap();
     String::from_utf8(plain.expose_secret().to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn created_api_credential_reads_back_with_marker_and_expiry() {
+    let server = MockServer::start().await;
+    let (engine, _user_key) = setup_synced_engine(&server, "api@example.com", "pw-api").await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(|req: &wiremock::Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["id"] = json!("api-new");
+            body["object"] = json!("cipher");
+            body["revisionDate"] = json!("2026-04-01T00:00:00Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let item = NewVaultItem::api_credential(
+        "Cloudflare",
+        VaultLogin {
+            username: Some("ops@example.com".to_owned()),
+            password: Some(SecretString::new("rc-core-api-credential-token")),
+            ..VaultLogin::default()
+        },
+        CredentialDate::new(2031, 4, 1),
+        vec![VaultField::text("Account ID", "abc123")],
+    );
+    let created = engine.create_item(&item, None).await.unwrap();
+
+    assert!(created.is_api_credential());
+    assert_eq!(
+        created.api_credential_expiry(),
+        CredentialDate::new(2031, 4, 1)
+    );
+    assert_eq!(created.fields, item.fields);
 }
 
 #[tokio::test]

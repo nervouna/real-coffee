@@ -1,4 +1,5 @@
 use crate::crypto::KdfConfig;
+use crate::model::credential_date::CredentialDate;
 use crate::model::wire::CipherType;
 use crate::secret::SecretString;
 
@@ -217,6 +218,43 @@ pub struct VaultItem {
     pub deleted_date: Option<String>,
 }
 
+pub const API_CREDENTIAL_MARKER_NAME: &str = "Real Coffee kind";
+pub const API_CREDENTIAL_MARKER_VALUE: &str = "api-credential";
+pub const API_CREDENTIAL_EXPIRES_NAME: &str = "Expires";
+
+impl VaultItem {
+    #[must_use]
+    pub fn is_api_credential(&self) -> bool {
+        self.cipher_type == CipherType::LOGIN
+            && self.fields.iter().any(|field| {
+                field.name.as_deref() == Some(API_CREDENTIAL_MARKER_NAME)
+                    && matches!(
+                        &field.value,
+                        VaultFieldValue::Text(Some(value)) if value == API_CREDENTIAL_MARKER_VALUE
+                    )
+            })
+    }
+
+    #[must_use]
+    pub fn api_credential_expiry(&self) -> Option<CredentialDate> {
+        if !self.is_api_credential() {
+            return None;
+        }
+        self.fields
+            .iter()
+            .find_map(|field| match (&field.name, &field.value) {
+                (Some(name), VaultFieldValue::Text(value))
+                    if name.eq_ignore_ascii_case(API_CREDENTIAL_EXPIRES_NAME) =>
+                {
+                    Some(value.as_deref())
+                }
+                _ => None,
+            })
+            .flatten()
+            .and_then(CredentialDate::parse)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewVaultItem {
     pub organization_id: Option<String>,
@@ -252,6 +290,28 @@ impl NewVaultItem {
             identity: None,
             ssh_key: None,
         }
+    }
+
+    #[must_use]
+    pub fn api_credential(
+        name: impl Into<String>,
+        login: VaultLogin,
+        expiry: Option<CredentialDate>,
+        extra_fields: Vec<VaultField>,
+    ) -> Self {
+        let mut item = Self::login(name, login);
+        item.fields.push(VaultField::text(
+            API_CREDENTIAL_MARKER_NAME,
+            API_CREDENTIAL_MARKER_VALUE,
+        ));
+        if let Some(expiry) = expiry {
+            item.fields.push(VaultField::text(
+                API_CREDENTIAL_EXPIRES_NAME,
+                expiry.to_string(),
+            ));
+        }
+        item.fields.extend(extra_fields);
+        item
     }
 
     #[must_use]
