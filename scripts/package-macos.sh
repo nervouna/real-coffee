@@ -56,6 +56,8 @@ archive_path="${work_dir}/RealCoffee.xcarchive"
 export_dir="${work_dir}/export"
 export_options_plist="${work_dir}/ExportOptions.plist"
 dmg_stage_dir="${work_dir}/dmg-stage"
+packages_dir="${work_dir}/SourcePackages"
+sparkle_sign_update_sha256="43c249771bafc3aa581228abae00731a012d324691b8292860896635050be76b"
 
 cleanup() {
     rm -rf "${work_dir}"
@@ -64,6 +66,7 @@ trap cleanup EXIT
 
 rm -rf "${work_dir}"
 mkdir -p "${work_dir}" "${dmg_stage_dir}" dist
+rm -f dist/*.sparkle
 
 ./scripts/build-apple-rust.sh --macos --release
 xcodegen generate --spec apple/project.yml
@@ -76,6 +79,7 @@ xcodebuild archive \
     -configuration Release \
     -destination 'generic/platform=macOS' \
     -archivePath "${archive_path}" \
+    -clonedSourcePackagesDirPath "${packages_dir}" \
     ARCHS=arm64 \
     DEVELOPMENT_TEAM="${team_id}" \
     CODE_SIGN_STYLE=Automatic \
@@ -253,6 +257,8 @@ if [[ "${skip_notarize}" == false ]]; then
 fi
 
 (cd dist && shasum -a 256 "${dmg_name}" > "${dmg_name}.sha256")
+
+./scripts/sparkle-sign.sh "${dmg_path}" "${packages_dir}/artifacts/sparkle/Sparkle/bin/sign_update" "${sparkle_sign_update_sha256}"
 
 printf 'Packaged %s\n' "${dmg_path}"
 printf 'Checksum %s\n' "${sha_path}"
