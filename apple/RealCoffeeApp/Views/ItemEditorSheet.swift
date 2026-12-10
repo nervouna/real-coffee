@@ -45,6 +45,7 @@ struct ItemEditorSheet: View {
                             Text("Card").tag(FfiCipherType.card)
                             Text("Identity").tag(FfiCipherType.identity)
                             Text("Secure Note").tag(FfiCipherType.secureNote)
+                            Text("SSH Key").tag(FfiCipherType.sshKey)
                         }
                     }
                     TextField("Name", text: $viewModel.name)
@@ -65,7 +66,11 @@ struct ItemEditorSheet: View {
                     cardSection
                 case .identity:
                     identitySection
-                case .secureNote, .sshKey, .other:
+                case .sshKey:
+                    if !viewModel.isEditing {
+                        sshKeySection
+                    }
+                case .secureNote, .other:
                     EmptyView()
                 }
 
@@ -90,6 +95,7 @@ struct ItemEditorSheet: View {
 
             HStack {
                 Button("Cancel", role: .cancel) {
+                    viewModel.cancel()
                     dismiss()
                 }
                 Spacer()
@@ -102,12 +108,15 @@ struct ItemEditorSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(viewModel.isSaving)
+                .disabled(viewModel.isSaving || !viewModel.canSave)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(16)
         }
         .frame(width: 560, height: 600)
+        .onDisappear {
+            viewModel.cancel()
+        }
         .sheet(isPresented: $isGeneratorPresented) {
             GeneratorView(store: store) { generated in
                 viewModel.loginPassword = generated
@@ -152,6 +161,42 @@ struct ItemEditorSheet: View {
             }
             Button("Add URI") {
                 viewModel.addLoginUri()
+            }
+        }
+    }
+
+    private var sshKeySection: some View {
+        Section("SSH Key") {
+            HStack {
+                SecureField(
+                    "Private Key",
+                    text: Binding(
+                        get: { viewModel.sshPrivateKey },
+                        set: { viewModel.setSshPrivateKey($0) }
+                    )
+                )
+                .romanOnlyInput()
+                Button("Generate") {
+                    viewModel.generateSshKey()
+                }
+            }
+            if let error = viewModel.sshKeyError {
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+            }
+            if let publicKey = viewModel.sshPublicKey {
+                LabeledContent("Public Key") {
+                    Text(publicKey)
+                        .textSelection(.enabled)
+                        .lineLimit(3)
+                }
+            }
+            if let fingerprint = viewModel.sshFingerprint {
+                LabeledContent("Fingerprint") {
+                    Text(fingerprint)
+                        .textSelection(.enabled)
+                }
             }
         }
     }

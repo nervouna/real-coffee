@@ -47,6 +47,12 @@ struct MainVaultView: View {
                         Label("Secure Note", systemImage: "note.text")
                         .labelStyle(.titleAndIcon)
                     }
+                    Button {
+                        splitViewModel.presentedEditorMode = .create(.sshKey)
+                    } label: {
+                        Label("SSH Key", systemImage: "terminal.fill")
+                        .labelStyle(.titleAndIcon)
+                    }
                 } label: {
                     Label("New Item", systemImage: "plus")
                 }

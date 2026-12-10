@@ -125,6 +125,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var storedProfile: FfiVaultProfile?
     var storedLastSyncAtMs: Int64?
     var storedItems: [FfiVaultItem] = []
+    private(set) var createdNewItems: [NewFfiVaultItem] = []
     var storedSshPrivateKeys: [String: String] = [:]
     var storedFolders: [FfiVaultFolder] = []
     var storedUserKey = Data(repeating: 0x3b, count: 64)
@@ -388,6 +389,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func createItem(item: NewFfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         try withLock {
             try requireUnlocked()
+            createdNewItems.append(item)
             nextItemNumber += 1
             let created = FfiVaultItem(
                 id: "item-\(nextItemNumber)",
@@ -403,7 +405,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 secureNote: item.secureNote,
                 card: item.card,
                 identity: item.identity,
-                sshKey: nil,
+                sshKey: item.sshKey.map { FfiVaultSshKey(publicKey: $0.publicKey, keyFingerprint: $0.fingerprint) },
                 passwordHistory: [],
                 collectionIds: [],
                 revisionDate: "2026-12-05T00:00:00Z",
