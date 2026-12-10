@@ -39,6 +39,7 @@ import {
   type WireCipher,
   type WireSyncResponse,
 } from "../wasm/client.ts";
+import { vaultItemSubtitle } from "../wasm/subtitle.ts";
 import {
   VaultwardenHttpClient,
   normalizeEmail,
@@ -182,6 +183,7 @@ function makeSummaryFromHit(hit: WasmSearchHit): VaultItemSummary {
     favorite: item.favorite,
     reprompt: item.reprompt,
     username,
+    subtitle: vaultItemSubtitle(item),
     uris,
     hasTotp,
     score: hit.score,

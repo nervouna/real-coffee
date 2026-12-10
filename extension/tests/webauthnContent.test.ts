@@ -95,6 +95,7 @@ function makeLoginSummary(id: string, name: string, username: string | null): Va
     favorite: false,
     reprompt: null,
     username,
+    subtitle: null,
     uris: [{ uri: "https://app.example.com", matchType: null }],
     hasTotp: false,
     score: 100,

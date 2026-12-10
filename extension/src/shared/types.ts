@@ -143,6 +143,7 @@ export interface VaultItemSummary {
   favorite: boolean;
   reprompt: number | null;
   username: string | null;
+  subtitle: string | null;
   uris: VaultLoginUri[];
   hasTotp: boolean;
   score: number;

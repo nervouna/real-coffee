@@ -36,6 +36,7 @@ function makeSummary(id: string, reprompt: number | null): VaultItemSummary {
     folderId: null,
     favorite: false,
     reprompt,
+    subtitle: null,
     username: "alice@example.com",
     uris: [{ uri: "https://app.example.com", matchType: null }],
     hasTotp: false,
