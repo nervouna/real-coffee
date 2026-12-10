@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-if [[ $# -ne 2 ]]; then
-    printf 'usage: %s <dmg> <sign_update>\n' "$0" >&2
+if [[ $# -ne 3 ]]; then
+    printf 'usage: %s <dmg> <sign_update> <sha256>\n' "$0" >&2
     exit 2
 fi
 
 dmg_path="$1"
 sign_update="$2"
+expected_digest="$3"
 sparkle_path="${dmg_path}.sparkle"
 deadline="$(dirname "${BASH_SOURCE[0]}")/deadline"
 deadline_seconds="${SPARKLE_SIGN_DEADLINE_SECONDS:-120}"
@@ -21,6 +22,9 @@ none() {
 
 [[ -f "${dmg_path}" ]] || none "DMG not found"
 [[ -x "${sign_update}" ]] || none "sign_update not found"
+
+actual_digest="$(shasum -a 256 "${sign_update}" 2>/dev/null | cut -d' ' -f1)"
+[[ -n "${actual_digest}" && "${actual_digest}" == "${expected_digest}" ]] || none "sign_update digest mismatch"
 
 if [[ -n "${SPARKLE_ED_KEY_FILE:-}" ]]; then
     key_args=(--ed-key-file "${SPARKLE_ED_KEY_FILE}")

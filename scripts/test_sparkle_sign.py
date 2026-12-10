@@ -1,3 +1,4 @@
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -25,13 +26,15 @@ class SparkleSignTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def run_script(self, sign_update, extra_env=None):
+    def run_script(self, sign_update, extra_env=None, digest=None):
         env = dict(os.environ)
         env.pop("SPARKLE_ED_KEY_FILE", None)
         env["SPARKLE_SIGN_DEADLINE_SECONDS"] = "2"
         env.update(extra_env or {})
+        if digest is None:
+            digest = hashlib.sha256(Path(sign_update).read_bytes()).hexdigest() if Path(sign_update).exists() else "0" * 64
         return subprocess.run(
-            [str(SCRIPT_PATH), str(self.dmg), str(sign_update)],
+            [str(SCRIPT_PATH), str(self.dmg), str(sign_update), digest],
             capture_output=True,
             text=True,
             env=env,
@@ -84,6 +87,14 @@ class SparkleSignTests(unittest.TestCase):
     def test_missing_tool_leaves_no_file(self):
         res = self.run_script(self.dir / "absent")
         self.assert_none(res, "sign_update not found")
+
+    def test_digest_mismatch_does_not_execute_tool(self):
+        marker = self.dir / "executed"
+        tool = self.stub(f"touch '{marker}'; printf '%s\\n' '{GOOD_LINE}'")
+        res = self.run_script(tool, digest="0" * 64)
+        self.assert_none(res, "sign_update digest mismatch")
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.args_file.exists())
 
     def test_stale_file_is_removed_on_failure(self):
         self.sparkle.write_text("stale\n")

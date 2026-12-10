@@ -57,6 +57,7 @@ export_dir="${work_dir}/export"
 export_options_plist="${work_dir}/ExportOptions.plist"
 dmg_stage_dir="${work_dir}/dmg-stage"
 packages_dir="${work_dir}/SourcePackages"
+sparkle_sign_update_sha256="43c249771bafc3aa581228abae00731a012d324691b8292860896635050be76b"
 
 cleanup() {
     rm -rf "${work_dir}"
@@ -257,7 +258,7 @@ fi
 
 (cd dist && shasum -a 256 "${dmg_name}" > "${dmg_name}.sha256")
 
-./scripts/sparkle-sign.sh "${dmg_path}" "${packages_dir}/artifacts/sparkle/Sparkle/bin/sign_update"
+./scripts/sparkle-sign.sh "${dmg_path}" "${packages_dir}/artifacts/sparkle/Sparkle/bin/sign_update" "${sparkle_sign_update_sha256}"
 
 printf 'Packaged %s\n' "${dmg_path}"
 printf 'Checksum %s\n' "${sha_path}"
