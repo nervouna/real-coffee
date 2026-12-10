@@ -61,6 +61,7 @@ final class VaultSplitViewModel {
     private(set) var repromptErrorMessage: String?
     private(set) var isVerifyingReprompt: Bool = false
     private var repromptVerification: RepromptVerification?
+    private var revealedSshKey: RevealedSshKey?
     private let userDefaults: UserDefaults
     static let itemListSortKey = "itemListSort"
     var itemListSort: VaultItemSort {
@@ -89,6 +90,11 @@ final class VaultSplitViewModel {
         let itemId: String
         let detailRevealEpoch: Int
         let sessionEpoch: UInt64
+    }
+
+    private struct RevealedSshKey {
+        let context: RepromptVerification
+        let key: String
     }
 
     static func requiresReprompt(_ item: FfiVaultItem) -> Bool {
@@ -131,6 +137,91 @@ final class VaultSplitViewModel {
             return false
         }
         return (try? store.copyTotp(for: item, timestampSecs: timestampSecs)) != nil
+    }
+
+    func revealedSshPrivateKey(of item: FfiVaultItem, store: VaultStore) -> String? {
+        guard let revealedSshKey,
+              isRevealed(item, store: store),
+              revealedSshKey.context == currentVerification(for: item.id, store: store)
+        else {
+            return nil
+        }
+        return revealedSshKey.key
+    }
+
+    @discardableResult
+    func revealSshPrivateKey(of item: FfiVaultItem, store: VaultStore) async -> Bool {
+        guard let (key, context) = await fetchSshPrivateKey(of: item, store: store) else {
+            return false
+        }
+        revealedSshKey = RevealedSshKey(context: context, key: key)
+        return true
+    }
+
+    func hideSshPrivateKey() {
+        revealedSshKey = nil
+    }
+
+    @discardableResult
+    func copySshPrivateKey(of item: FfiVaultItem, store: VaultStore) async -> Bool {
+        guard let (key, _) = await fetchSshPrivateKey(of: item, store: store) else {
+            return false
+        }
+        _ = store.copySensitive(key, forItemId: item.id)
+        return true
+    }
+
+    @discardableResult
+    func copySshPublicKey(of item: FfiVaultItem, store: VaultStore) -> Bool {
+        copyPublicSshValue(item.sshKey?.publicKey, of: item, store: store)
+    }
+
+    @discardableResult
+    func copySshFingerprint(of item: FfiVaultItem, store: VaultStore) -> Bool {
+        copyPublicSshValue(item.sshKey?.keyFingerprint, of: item, store: store)
+    }
+
+    private func copyPublicSshValue(_ value: String?, of item: FfiVaultItem, store: VaultStore) -> Bool {
+        guard item.cipherType == .sshKey, store.status == .unlocked, let value, !value.isEmpty else {
+            return false
+        }
+        _ = store.copySensitive(value, forItemId: item.id)
+        return true
+    }
+
+    private func fetchSshPrivateKey(
+        of item: FfiVaultItem,
+        store: VaultStore
+    ) async -> (String, RepromptVerification)? {
+        guard item.cipherType == .sshKey,
+              item.id == selectedItemId,
+              store.status == .unlocked,
+              isRevealed(item, store: store)
+        else {
+            return nil
+        }
+        let pending = currentVerification(for: item.id, store: store)
+        let key: String?
+        do {
+            key = try await store.sshPrivateKey(forItemId: item.id)
+        } catch {
+            if pending == currentVerification(for: item.id, store: store) {
+                errorMessage = AuthViewModel.describeError(error)
+            }
+            return nil
+        }
+        guard store.status == .unlocked,
+              item.id == selectedItemId,
+              isRevealed(item, store: store),
+              pending == currentVerification(for: item.id, store: store)
+        else {
+            return nil
+        }
+        guard let key, !key.isEmpty else {
+            errorMessage = "This SSH key item has no private key."
+            return nil
+        }
+        return (key, pending)
     }
 
     func canEdit(_ item: FfiVaultItem, store: VaultStore) -> Bool {
@@ -191,6 +282,7 @@ final class VaultSplitViewModel {
 
     private func clearReprompt() {
         repromptVerification = nil
+        revealedSshKey = nil
         repromptPassword = ""
         repromptErrorMessage = nil
     }

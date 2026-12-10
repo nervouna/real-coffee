@@ -43,6 +43,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var storedProfile: FfiVaultProfile?
     var storedLastSyncAtMs: Int64?
     var storedItems: [FfiVaultItem] = []
+    var storedSshPrivateKeys: [String: String] = [:]
     var storedFolders: [FfiVaultFolder] = []
     var storedUserKey = Data(repeating: 0x2a, count: 64)
     var storedSessionTokens: FfiSessionTokens?
@@ -69,6 +70,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private(set) var verifyMasterPasswordCallCount = 0
     private(set) var listPasskeysCallCount = 0
     private(set) var assertPasskeyCallCount = 0
+    private(set) var sshPrivateKeyExpectedEpochs: [UInt64?] = []
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lockState.lock()
@@ -314,8 +316,10 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func sshPrivateKey(id: String, expectedEpoch: UInt64?) throws -> String? {
         try withLock {
+            sshPrivateKeyExpectedEpochs.append(expectedEpoch)
             try requireUnlocked()
-            return nil
+            try requireSessionEpoch(expectedEpoch)
+            return storedSshPrivateKeys[id]
         }
     }
 
@@ -864,6 +868,38 @@ struct VaultStoreTests {
         try await store.signOut()
         #expect(store.frecency.isEmpty)
         #expect(defaults.object(forKey: "realcoffee.frecencyMap") == nil)
+    }
+
+    @Test
+    @MainActor
+    func sshPrivateKeyIsReadWithTheEngineSessionEpochOnlyWhileUnlocked() async throws {
+        let tempDir = makeStoreTempDir()
+        let pasteboard = makeTestPasteboard()
+        defer {
+            releaseTestPasteboard(pasteboard)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        let engine = MockVaultEngine()
+        engine.storedSshPrivateKeys = ["ssh": "ssh-private-key-material"]
+        let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await store.lock()
+        try await store.unlockWithPassword("MasterPassword!2026")
+        let engineEpoch = try engine.sessionEpoch()
+
+        #expect(try await store.sshPrivateKey(forItemId: "ssh") == "ssh-private-key-material")
+        #expect(try await store.sshPrivateKey(forItemId: "other") == nil)
+        #expect(engine.sshPrivateKeyExpectedEpochs == [engineEpoch, engineEpoch])
+
+        try await store.lock()
+        await #expect(throws: FfiError.VaultLocked) {
+            try await store.sshPrivateKey(forItemId: "ssh")
+        }
+        #expect(engine.sshPrivateKeyExpectedEpochs.count == 2)
     }
 
     @Test

@@ -125,6 +125,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var storedProfile: FfiVaultProfile?
     var storedLastSyncAtMs: Int64?
     var storedItems: [FfiVaultItem] = []
+    var storedSshPrivateKeys: [String: String] = [:]
     var storedFolders: [FfiVaultFolder] = []
     var storedUserKey = Data(repeating: 0x3b, count: 64)
     var storedSessionTokens: FfiSessionTokens?
@@ -139,6 +140,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private(set) var syncCallCount = 0
     private(set) var unlockWithUserKeyCallCount = 0
     private(set) var verifyMasterPasswordCallCount = 0
+    private(set) var sshPrivateKeyCallCount = 0
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lockState.lock()
@@ -360,8 +362,9 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func sshPrivateKey(id: String, expectedEpoch: UInt64?) throws -> String? {
         try withLock {
+            sshPrivateKeyCallCount += 1
             try requireUnlocked()
-            return nil
+            return storedSshPrivateKeys[id]
         }
     }
 
@@ -764,6 +767,35 @@ enum TestFixtures {
             card: nil,
             identity: nil,
             sshKey: nil,
+            passwordHistory: [],
+            collectionIds: [],
+            revisionDate: nil,
+            creationDate: nil,
+            deletedDate: nil
+        )
+    }
+
+    static func sshKey(
+        id: String,
+        name: String,
+        publicKey: String? = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakePublicKey",
+        fingerprint: String? = "SHA256:fakeFingerprint"
+    ) -> FfiVaultItem {
+        FfiVaultItem(
+            id: id,
+            organizationId: nil,
+            folderId: nil,
+            cipherType: .sshKey,
+            name: name,
+            notes: nil,
+            favorite: false,
+            reprompt: nil,
+            fields: [],
+            login: nil,
+            secureNote: nil,
+            card: nil,
+            identity: nil,
+            sshKey: FfiVaultSshKey(publicKey: publicKey, keyFingerprint: fingerprint),
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,

@@ -9,6 +9,7 @@ struct VaultItemSubtitleTests {
         login: FfiVaultLogin? = nil,
         card: FfiVaultCard? = nil,
         identity: FfiVaultIdentity? = nil,
+        sshKey: FfiVaultSshKey? = nil,
         fields: [FfiVaultField] = []
     ) -> FfiVaultItem {
         FfiVaultItem(
@@ -25,7 +26,7 @@ struct VaultItemSubtitleTests {
             secureNote: nil,
             card: card,
             identity: identity,
-            sshKey: nil,
+            sshKey: sshKey,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,
@@ -135,6 +136,17 @@ struct VaultItemSubtitleTests {
 
     @Test func sshKeyShowsNotesFirstLine() {
         #expect(VaultItemSubtitle.text(for: item(type: .sshKey, notes: "\nkey for host\nmore")) == "key for host")
+    }
+
+    @Test func sshKeyWithFingerprintShowsFingerprintBeforeNotesAndFields() {
+        let key = FfiVaultSshKey(publicKey: "ssh-ed25519 AAAAC3Nza", keyFingerprint: " SHA256:abc123 ")
+        let fields = [field("T", "field value", .text)]
+        #expect(VaultItemSubtitle.text(for: item(type: .sshKey, notes: "key for host", sshKey: key, fields: fields)) == "SHA256:abc123")
+    }
+
+    @Test func sshKeyWithBlankFingerprintFallsBackToNotes() {
+        let key = FfiVaultSshKey(publicKey: "ssh-ed25519 AAAAC3Nza", keyFingerprint: " ")
+        #expect(VaultItemSubtitle.text(for: item(type: .sshKey, notes: "key for host", sshKey: key)) == "key for host")
     }
 
     @Test func sshKeyWithoutNotesOrFieldsIsNil() {

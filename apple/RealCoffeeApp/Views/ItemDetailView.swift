@@ -59,6 +59,10 @@ private struct RepromptGateView: View {
                 isConfirmingPermanentDelete: $isConfirmingPermanentDelete
             )
 
+            if item.cipherType == .sshKey {
+                SshKeyDetailSection(store: store, splitViewModel: splitViewModel, item: item, includesPrivateKey: false)
+            }
+
             GroupBox("Master Password Required") {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
@@ -235,7 +239,9 @@ private struct RevealedItemDetailView: View {
                     if let identity = item.identity {
                         IdentityDetailSection(store: store, splitViewModel: splitViewModel, item: item, identity: identity)
                     }
-                case .secureNote, .sshKey, .other:
+                case .sshKey:
+                    SshKeyDetailSection(store: store, splitViewModel: splitViewModel, item: item, includesPrivateKey: true)
+                case .secureNote, .other:
                     EmptyView()
                 }
 
@@ -588,6 +594,76 @@ private struct IdentityDetailSection: View {
                 }
             }
             .padding(6)
+        }
+    }
+}
+
+private struct SshKeyDetailSection: View {
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let item: FfiVaultItem
+    let includesPrivateKey: Bool
+
+    var body: some View {
+        GroupBox("SSH Key") {
+            VStack(spacing: 10) {
+                if includesPrivateKey {
+                    SshPrivateKeyRow(store: store, splitViewModel: splitViewModel, item: item)
+                }
+                if let publicKey = item.sshKey?.publicKey, !publicKey.isEmpty {
+                    DetailFieldRow(label: "Public Key", value: publicKey, isSecret: false, monospace: true) { _ in
+                        _ = splitViewModel.copySshPublicKey(of: item, store: store)
+                    }
+                }
+                if let fingerprint = item.sshKey?.keyFingerprint, !fingerprint.isEmpty {
+                    DetailFieldRow(label: "Fingerprint", value: fingerprint, isSecret: false, monospace: true) { _ in
+                        _ = splitViewModel.copySshFingerprint(of: item, store: store)
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+}
+
+private struct SshPrivateKeyRow: View {
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let item: FfiVaultItem
+
+    var body: some View {
+        let revealed = splitViewModel.revealedSshPrivateKey(of: item, store: store)
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Private Key")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(revealed ?? "••••••••••••")
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+
+            Spacer()
+
+            Button {
+                if revealed != nil {
+                    splitViewModel.hideSshPrivateKey()
+                } else {
+                    Task {
+                        await splitViewModel.revealSshPrivateKey(of: item, store: store)
+                    }
+                }
+            } label: {
+                Image(systemName: revealed != nil ? "eye.slash" : "eye")
+            }
+            .buttonStyle(.borderless)
+            .help(revealed != nil ? "Hide" : "Reveal")
+
+            CopyButton {
+                Task {
+                    await splitViewModel.copySshPrivateKey(of: item, store: store)
+                }
+            }
         }
     }
 }

@@ -19,7 +19,9 @@ public enum VaultItemSubtitle {
                 .compactMap(clean)
                 .joined(separator: " ")
             return [fullName, item.identity?.email]
-        case .secureNote, .sshKey, .other:
+        case .sshKey:
+            return [item.sshKey?.keyFingerprint]
+        case .secureNote, .other:
             return []
         }
     }

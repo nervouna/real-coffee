@@ -1027,6 +1027,22 @@ public final class VaultStore {
         }
     }
 
+    public func sshPrivateKey(forItemId id: String) async throws -> String? {
+        let activeEngine = try requireUnlockedEngine()
+        let engineEpoch = try activeEngine.sessionEpoch()
+        let epoch = sessionEpoch
+        let generation = sessionGeneration
+        let key = try await runSessionBound {
+            try generation.require(epoch)
+            return try activeEngine.sshPrivateKey(id: id, expectedEpoch: engineEpoch)
+        }
+        guard epoch == sessionEpoch, status == .unlocked else {
+            throw status == .signedOut ? FfiError.SignedOut : FfiError.VaultLocked
+        }
+        recordUserActivity()
+        return key
+    }
+
     @discardableResult
     public func createPasskey(_ request: FfiCreatePasskeyRequest) async throws -> FfiCreatePasskeyOutcome {
         try await mutateVault { try $0.engine.createPasskey(request: request, expectedEpoch: $0.engineSessionEpoch) }
