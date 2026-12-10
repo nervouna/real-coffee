@@ -34,6 +34,7 @@ python3 -m unittest discover -s scripts -p 'test_deadline.py'
 python3 -m unittest discover -s scripts -p 'test_verify_release.py'
 python3 -m unittest discover -s scripts -p 'test_bundle_versions.py'
 python3 -m unittest discover -s scripts -p 'test_sparkle_sign.py'
+python3 -m unittest discover -s scripts -p 'test_publish_appcast.py'
 
 if [[ -f Cargo.toml ]]; then
     cargo fmt --all -- --check
