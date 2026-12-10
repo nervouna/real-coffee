@@ -11,10 +11,13 @@ EXTENSION_E2E_DEADLINE_SECONDS="${RC_EXTENSION_E2E_DEADLINE_SECONDS:-900}"
 INTEROP_E2E_DEADLINE_SECONDS="${RC_INTEROP_E2E_DEADLINE_SECONDS:-1800}"
 PROXY_RUN_DEADLINE_SECONDS="${RC_PROXY_RUN_DEADLINE_SECONDS:-$((INTEROP_E2E_DEADLINE_SECONDS + PROXY_READY_DEADLINE_SECONDS + 60))}"
 NPM_CI_DEADLINE_SECONDS="${RC_NPM_CI_DEADLINE_SECONDS:-300}"
+APPLE_BUILD_DEADLINE_SECONDS="${RC_APPLE_BUILD_DEADLINE_SECONDS:-1800}"
+APPLE_E2E_DEADLINE_SECONDS="${RC_APPLE_E2E_DEADLINE_SECONDS:-1800}"
 
 run_core=true
 run_extension=true
 run_interop=true
+run_apple=false
 
 if [[ $# -gt 0 ]]; then
   run_core=false
@@ -34,8 +37,12 @@ if [[ $# -gt 0 ]]; then
         run_interop=true
         shift
         ;;
+      --apple)
+        run_apple=true
+        shift
+        ;;
       *)
-        printf 'usage: %s [--core] [--extension] [--interop]\n' "$0" >&2
+        printf 'usage: %s [--core] [--extension] [--interop] [--apple]\n' "$0" >&2
         exit 2
         ;;
     esac
@@ -129,4 +136,20 @@ if [[ "${run_interop}" == true ]]; then
   start_proxy
   RC_INTEROP_BW="$(pwd -P)/scripts/interop/bw.sh" RC_INTEROP_SCRATCH="${interop_scratch}" \
     "${DEADLINE}" "${INTEROP_E2E_DEADLINE_SECONDS}" -- cargo test -p rc-core --test interop_e2e -- --ignored --nocapture --test-threads=1
+fi
+
+if [[ "${run_apple}" == true ]]; then
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    printf 'test-e2e.sh: --apple needs macOS\n' >&2
+    exit 1
+  fi
+  if [[ "${run_core}" == true || "${run_extension}" == true || "${run_interop}" == true ]]; then
+    reset_harness
+  fi
+  "${DEADLINE}" "${APPLE_BUILD_DEADLINE_SECONDS}" -- ./scripts/build-apple-rust.sh --macos
+  RC_APPLE_E2E_EMAIL="apple-e2e-$(openssl rand -hex 8)@example.com"
+  RC_APPLE_E2E_PASSWORD="$(openssl rand -base64 24)"
+  export RC_APPLE_E2E_EMAIL RC_APPLE_E2E_PASSWORD
+  "${DEADLINE}" "${APPLE_E2E_DEADLINE_SECONDS}" -- cargo test -p rc-core --test apple_seed_e2e -- --ignored --nocapture
+  "${DEADLINE}" "${APPLE_E2E_DEADLINE_SECONDS}" -- swift test --package-path apple/Packages/RealCoffeeKit --filter VaultStoreLiveTests
 fi
