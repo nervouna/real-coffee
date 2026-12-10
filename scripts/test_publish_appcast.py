@@ -15,6 +15,7 @@ SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 DMG = "RealCoffee-0.1.0-macos-arm64.dmg"
 PUBLISHED_AT = "2026-12-09T10:54:55Z"
+SHORT = "0.1.0"
 FAKE_KEY = base64.b64encode(b"k" * 32).decode()
 
 FAKE_GH = """#!/usr/bin/env bash
@@ -50,10 +51,15 @@ if [[ "$1" == attach ]]; then
     shift
   done
   mkdir -p "$mountpoint/RealCoffee.app/Contents"
+  FAKE_SHORT_LINE=""
+  if [[ "${FAKE_SHORT-unset}" != unset ]]; then
+    FAKE_SHORT_LINE="<key>CFBundleShortVersionString</key><string>$FAKE_SHORT</string>"
+  fi
   cat > "$mountpoint/RealCoffee.app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleVersion</key><string>$FAKE_BUILD</string>
+$FAKE_SHORT_LINE
 <key>SUPublicEDKey</key><string>$FAKE_PUBKEY</string>
 </dict></plist>
 PLIST
@@ -222,6 +228,7 @@ class Harness(unittest.TestCase):
         list_sparkle: bool = True,
         write_sparkle: bool = True,
         key: str | None = None,
+        short: str | None = SHORT,
     ) -> dict[str, str]:
         for path in self.release.iterdir():
             path.unlink()
@@ -237,11 +244,14 @@ class Harness(unittest.TestCase):
             json.dumps({"publishedAt": PUBLISHED_AT, "assets": [{"name": n} for n in names]}),
             encoding="utf-8",
         )
-        return {
+        env = {
             "FAKE_BUILD": str(build),
             "FAKE_PUBKEY": key or app_key,
             "FAKE_VERIFIED_SHA": hashlib.sha256(data).hexdigest(),
         }
+        if short is not None:
+            env["FAKE_SHORT"] = short
+        return env
 
     def run_script(self, tag: str, *args: str, **env: str) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -291,7 +301,7 @@ class Harness(unittest.TestCase):
         self.assertEqual(item.findtext("title"), tag)
         self.assertEqual(item.findtext("pubDate"), "Wed, 09 Dec 2026 10:54:55 GMT")
         self.assertEqual(item.findtext(f"{SPARKLE}version"), str(build))
-        self.assertEqual(item.findtext(f"{SPARKLE}shortVersionString"), tag)
+        self.assertEqual(item.findtext(f"{SPARKLE}shortVersionString"), SHORT)
         self.assertEqual(item.findtext(f"{SPARKLE}channel"), "prerelease")
         self.assertEqual(item.findtext(f"{SPARKLE}minimumSystemVersion"), "14.0")
         enclosure = item.find("enclosure")
@@ -398,6 +408,12 @@ class PublishAppcastTest(Harness):
                 res = self.publish("v0.1.0-m8.1", 42, data=data, sparkle=sparkle)
                 self.assert_refused(res, "", message)
                 self.assertNotIn("swift", self.log_lines())
+
+    def test_app_without_a_usable_short_version_is_refused(self) -> None:
+        for short in (None, "", "0.1.\u00e9"):
+            with self.subTest(short=short):
+                res = self.publish("v0.1.0-m8.1", 42, short=short)
+                self.assert_refused(res, "", "FAIL build number, short version and SUPublicEDKey")
 
     def test_build_not_above_the_newest_item_is_refused(self) -> None:
         self.assertEqual(self.publish("v0.1.0-m8.1", 42).returncode, 0)
