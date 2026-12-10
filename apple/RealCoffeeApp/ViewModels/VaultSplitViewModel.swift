@@ -6,6 +6,7 @@ enum VaultSidebarSection: Hashable, Sendable, Identifiable {
     case allItems
     case favorites
     case logins
+    case apiCredentials
     case cards
     case identities
     case secureNotes
@@ -345,7 +346,9 @@ final class VaultSplitViewModel {
         case .favorites:
             return item.deletedDate == nil && item.favorite
         case .logins:
-            return item.deletedDate == nil && item.cipherType == .login
+            return item.deletedDate == nil && item.cipherType == .login && !item.isApiCredential
+        case .apiCredentials:
+            return item.deletedDate == nil && item.isApiCredential
         case .cards:
             return item.deletedDate == nil && item.cipherType == .card
         case .identities:

@@ -189,14 +189,7 @@ private struct ItemDetailHeader: View {
     }
 
     private var typeBadgeTitle: String {
-        switch item.cipherType {
-        case .login: return "Login"
-        case .secureNote: return "Secure Note"
-        case .card: return "Card"
-        case .identity: return "Identity"
-        case .sshKey: return "SSH Key"
-        case .other(let code): return "Type \(code)"
-        }
+        ApiCredentialPresentation.typeTitle(of: item)
     }
 }
 
@@ -221,6 +214,8 @@ private struct RevealedItemDetailView: View {
                 )
 
                 switch item.cipherType {
+                case .login where item.isApiCredential:
+                    ApiCredentialDetailSection(store: store, splitViewModel: splitViewModel, item: item)
                 case .login:
                     if let login = item.login {
                         LoginDetailSection(
@@ -245,7 +240,7 @@ private struct RevealedItemDetailView: View {
                     EmptyView()
                 }
 
-                if !item.fields.isEmpty {
+                if !ApiCredentialPresentation.detailFields(of: item).isEmpty {
                     customFieldsSection
                 }
 
@@ -279,7 +274,7 @@ private struct RevealedItemDetailView: View {
     private var customFieldsSection: some View {
         GroupBox("Custom Fields") {
             VStack(spacing: 10) {
-                ForEach(Array(item.fields.enumerated()), id: \.offset) { _, field in
+                ForEach(Array(ApiCredentialPresentation.detailFields(of: item).enumerated()), id: \.offset) { _, field in
                     DetailFieldRow(
                         label: field.name ?? "Field",
                         value: field.value ?? "",
@@ -463,6 +458,75 @@ private struct LoginDetailSection: View {
                     }
                 }
                 .padding(6)
+            }
+        }
+    }
+}
+
+private struct ApiCredentialDetailSection: View {
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let item: FfiVaultItem
+
+    var body: some View {
+        let rows = ApiCredentialPresentation.rows(for: item)
+        if !rows.isEmpty {
+            GroupBox("API Credential") {
+                VStack(spacing: 10) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        VStack(alignment: .leading, spacing: 4) {
+                            if row.isEndpoint {
+                                EndpointRow(store: store, splitViewModel: splitViewModel, item: item, uri: row.value)
+                            } else {
+                                DetailFieldRow(
+                                    label: row.title,
+                                    value: row.value,
+                                    isSecret: row.isSecret,
+                                    monospace: row.isSecret,
+                                    onCopy: { value in
+                                        _ = splitViewModel.copySecret(value, of: item, store: store)
+                                    }
+                                )
+                            }
+                            if let note = row.note {
+                                Text(note)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
+                .padding(6)
+            }
+        }
+    }
+}
+
+private struct EndpointRow: View {
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let item: FfiVaultItem
+    let uri: String
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Endpoint")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(uri)
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if let parsed = URL(string: uri), parsed.scheme != nil {
+                Link(destination: parsed) {
+                    Image(systemName: "arrow.up.right.square")
+                }
+                .help("Open URL")
+            }
+            CopyButton {
+                _ = splitViewModel.copySecret(uri, of: item, store: store)
             }
         }
     }
