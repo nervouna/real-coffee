@@ -39,7 +39,6 @@ struct DevIdentityTrustTests {
     func canonicalAppNeverRegistersADevHelperAndReclaimsTheManifestFromAWorktreeBuild() throws {
         let fixture = try BundleFixture()
         defer { fixture.cleanup() }
-        let extensionId = "aaaabbbbccccddddeeeeffffgggghhhh"
         let worktree = try fixture.makeApp(
             named: "worktree",
             appIdentifier: "io.damao.realcoffee.dev",
@@ -60,7 +59,6 @@ struct DevIdentityTrustTests {
             hostBinaryPath: BundledNativeMessagingHost.trustedHostPath(bundle: worktree),
             applicationSupportDirectory: fixture.applicationSupport
         )
-        worktreeBridge.extensionId = extensionId
         worktreeBridge.installManifest()
         #expect(worktreeBridge.errorMessage == nil)
         #expect(try fixture.registeredHostPaths() == [fixture.hostPath(in: worktree)])
@@ -75,7 +73,6 @@ struct DevIdentityTrustTests {
             hostBinaryPath: BundledNativeMessagingHost.trustedHostPath(bundle: carryingDevHelper),
             applicationSupportDirectory: fixture.applicationSupport
         )
-        carryingDevHelperBridge.extensionId = extensionId
         carryingDevHelperBridge.installManifest()
         #expect(carryingDevHelperBridge.errorMessage != nil)
         #expect(try fixture.registeredHostPaths() == [fixture.hostPath(in: worktree)])
@@ -94,6 +91,56 @@ struct DevIdentityTrustTests {
             ).isEmpty
         )
         #expect(try fixture.registeredHostPaths() == [fixture.hostPath(in: installed)])
+    }
+
+    @Test
+    func launchMigrationMovesAForeignExtensionIdOnlyForATrustedBuild() throws {
+        let fixture = try BundleFixture()
+        defer { fixture.cleanup() }
+        let installed = try fixture.makeApp(
+            named: "installed",
+            appIdentifier: "io.damao.realcoffee",
+            helperIdentifier: "io.damao.realcoffee.native-messaging-host"
+        )
+        let carryingDevHelper = try fixture.makeApp(
+            named: "carrying-dev-helper",
+            appIdentifier: "io.damao.realcoffee",
+            helperIdentifier: "io.damao.realcoffee.dev.native-messaging-host"
+        )
+        let chromeURL = try NativeMessagingManifestInstaller.manifestURL(
+            for: .chrome,
+            applicationSupportDirectory: fixture.applicationSupport
+        )
+        try FileManager.default.createDirectory(
+            at: chromeURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let foreign = NativeMessagingHostManifest(
+            path: fixture.hostPath(in: installed),
+            allowedOrigins: ["chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/"]
+        )
+        let foreignBytes = try JSONEncoder().encode(foreign)
+        try foreignBytes.write(to: chromeURL)
+
+        #expect(
+            BundledNativeMessagingHost.migrateInstalledManifests(
+                bundle: carryingDevHelper,
+                applicationSupportDirectory: fixture.applicationSupport
+            ).isEmpty
+        )
+        #expect(try Data(contentsOf: chromeURL) == foreignBytes)
+
+        #expect(
+            BundledNativeMessagingHost.migrateInstalledManifests(
+                bundle: installed,
+                applicationSupportDirectory: fixture.applicationSupport
+            ) == [chromeURL]
+        )
+        let migrated = try JSONDecoder().decode(
+            NativeMessagingHostManifest.self,
+            from: Data(contentsOf: chromeURL)
+        )
+        #expect(migrated.allowedOrigins == ["chrome-extension://docnifcdoocmdlcjdkplndedljbedjfo/"])
     }
 
     @Test
