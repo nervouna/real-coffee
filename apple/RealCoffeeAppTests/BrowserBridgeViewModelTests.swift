@@ -5,90 +5,51 @@ import Testing
 
 @Suite
 struct BrowserBridgeViewModelTests {
+    private static let hostPath =
+        "/tmp/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
+
     @Test
     @MainActor
-    func persistsExtensionIdAndInstallsRemovesInTempDirectory() throws {
-        let suiteName = "io.damao.realcoffee.bridgetests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
+    func showsTheFixedIdAndInstallsItsOriginThenRemoves() throws {
         let tempAppSupport = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-bridge-ui-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempAppSupport) }
 
-        let hostPath = "/tmp/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
         let viewModel = BrowserBridgeViewModel(
-            userDefaults: defaults,
-            hostBinaryPath: hostPath,
+            hostBinaryPath: Self.hostPath,
             applicationSupportDirectory: tempAppSupport
         )
-
-        viewModel.extensionId = "invalid"
-        viewModel.installManifest()
-        #expect(viewModel.errorMessage == nil)
-        #expect(viewModel.idValidationMessage != nil)
+        #expect(viewModel.extensionId == "docnifcdoocmdlcjdkplndedljbedjfo")
         #expect(viewModel.installedBrowsers.isEmpty)
 
-        let validId = "aaaabbbbccccddddeeeeffffgggghhhh"
-        viewModel.extensionId = "  \(validId)  "
         viewModel.installManifest()
         #expect(viewModel.errorMessage == nil)
         #expect(viewModel.statusMessage != nil)
         #expect(viewModel.installedBrowsers == NativeMessagingBrowser.supported)
 
-        let reloaded = BrowserBridgeViewModel(
-            userDefaults: defaults,
-            hostBinaryPath: hostPath,
+        let chromeURL = try NativeMessagingManifestInstaller.manifestURL(
+            for: .chrome,
             applicationSupportDirectory: tempAppSupport
         )
-        #expect(reloaded.extensionId == validId)
-        #expect(reloaded.installedBrowsers == NativeMessagingBrowser.supported)
+        let installed = try JSONDecoder().decode(
+            NativeMessagingHostManifest.self,
+            from: Data(contentsOf: chromeURL)
+        )
+        #expect(installed.allowedOrigins == ["chrome-extension://docnifcdoocmdlcjdkplndedljbedjfo/"])
 
-        reloaded.removeManifest()
-        #expect(reloaded.errorMessage == nil)
-        #expect(reloaded.installedBrowsers.isEmpty)
+        viewModel.removeManifest()
+        #expect(viewModel.errorMessage == nil)
+        #expect(viewModel.installedBrowsers.isEmpty)
     }
 
     @Test
     @MainActor
-    func idValidationMessageShowsOnlyForNonEmptyInvalidOrAfterEmptyInstallAttempt() throws {
-        let suiteName = "io.damao.realcoffee.bridgetests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
+    func installWithoutABundledHelperReportsAnError() {
         let tempAppSupport = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-bridge-ui-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempAppSupport) }
-
-        let hostPath = "/tmp/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
-        let viewModel = BrowserBridgeViewModel(
-            userDefaults: defaults,
-            hostBinaryPath: hostPath,
-            applicationSupportDirectory: tempAppSupport
-        )
-
-        #expect(viewModel.idValidationMessage == nil)
-
-        viewModel.extensionId = "   "
-        #expect(viewModel.idValidationMessage == nil)
-
-        viewModel.extensionId = "invalid"
-        #expect(viewModel.idValidationMessage != nil)
-
-        let validId = "aaaabbbbccccddddeeeeffffgggghhhh"
-        viewModel.extensionId = validId
-        #expect(viewModel.idValidationMessage == nil)
-
-        viewModel.extensionId = ""
-        #expect(viewModel.idValidationMessage == nil)
-
+        let viewModel = BrowserBridgeViewModel(hostBinaryPath: nil, applicationSupportDirectory: tempAppSupport)
         viewModel.installManifest()
-        #expect(viewModel.idValidationMessage != nil)
-
-        viewModel.extensionId = "a"
-        #expect(viewModel.idValidationMessage != nil)
-
-        viewModel.extensionId = validId
-        #expect(viewModel.idValidationMessage == nil)
+        #expect(viewModel.errorMessage != nil)
+        #expect(viewModel.statusMessage == nil)
     }
 }

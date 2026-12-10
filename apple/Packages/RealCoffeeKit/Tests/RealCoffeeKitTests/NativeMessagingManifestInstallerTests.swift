@@ -26,10 +26,9 @@ struct NativeMessagingManifestInstallerTests {
             )
         }
 
-        let validId = "aaaabbbbccccddddeeeeffffgggghhhh"
+        let validId = NativeMessagingManifestInstaller.fixedExtensionId
         let hostPath = "/Applications/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
         let manifest = try NativeMessagingManifestInstaller.makeManifest(
-            extensionId: validId,
             hostExecutablePath: hostPath
         )
 
@@ -49,11 +48,10 @@ struct NativeMessagingManifestInstallerTests {
             .appendingPathComponent("realcoffee-manifest-tests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempAppSupport) }
 
-        let validId = "aaaabbbbccccddddeeeeffffgggghhhh"
+        let validId = NativeMessagingManifestInstaller.fixedExtensionId
         let hostPath = "/tmp/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
 
         let results = try NativeMessagingManifestInstaller.installManifest(
-            extensionId: validId,
             hostExecutablePath: hostPath,
             applicationSupportDirectory: tempAppSupport
         )
@@ -130,7 +128,6 @@ struct NativeMessagingManifestInstallerTests {
         }
 
         let results = try NativeMessagingManifestInstaller.installManifest(
-            extensionId: "aaaabbbbccccddddeeeeffffgggghhhh",
             hostExecutablePath: "/tmp/host",
             applicationSupportDirectory: tempAppSupport
         )
@@ -167,6 +164,7 @@ struct NativeMessagingManifestInstallerTests {
 
     private static let currentHostPath =
         "/Applications/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost.app/Contents/MacOS/RealCoffeeNativeMessagingHost"
+    private static let fixedOrigin = "chrome-extension://docnifcdoocmdlcjdkplndedljbedjfo/"
     private static let legacyHostPath = "/Applications/RealCoffee.app/Contents/Helpers/RealCoffeeNativeMessagingHost"
 
     private func writeFile(_ contents: String, to url: URL) throws -> Data {
@@ -193,8 +191,7 @@ struct NativeMessagingManifestInstallerTests {
         _ = try writeFile(
             """
             {"name":"io.damao.realcoffee","description":"Hand edited","path":"\(Self.legacyHostPath)",\
-            "type":"stdio","allowed_origins":["chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/",\
-            "chrome-extension://ppppooooiiiiuuuuyyyyttttrrrreeee/"]}
+            "type":"stdio","allowed_origins":["chrome-extension://docnifcdoocmdlcjdkplndedljbedjfo/"]}
             """,
             to: chromeURL
         )
@@ -215,10 +212,7 @@ struct NativeMessagingManifestInstallerTests {
                 description: "Hand edited",
                 path: Self.currentHostPath,
                 type: "stdio",
-                allowedOrigins: [
-                    "chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/",
-                    "chrome-extension://ppppooooiiiiuuuuyyyyttttrrrreeee/",
-                ]
+                allowedOrigins: [Self.fixedOrigin]
             )
         )
         #expect(
@@ -227,6 +221,40 @@ struct NativeMessagingManifestInstallerTests {
                 applicationSupportDirectory: tempAppSupport
             ).isEmpty
         )
+    }
+
+    @Test
+    func migrationRepointsAManifestThatNamesAnotherExtensionIdAtTheFixedOne() throws {
+        let fileManager = FileManager.default
+        let tempAppSupport = fileManager.temporaryDirectory
+            .appendingPathComponent("realcoffee-migrate-origin-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: tempAppSupport) }
+
+        let chromeURL = try NativeMessagingManifestInstaller.manifestURL(
+            for: .chrome,
+            applicationSupportDirectory: tempAppSupport
+        )
+        _ = try writeFile(
+            """
+            {"name":"io.damao.realcoffee","description":"Hand edited","path":"\(Self.currentHostPath)",\
+            "type":"stdio","allowed_origins":["chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/"]}
+            """,
+            to: chromeURL
+        )
+
+        let rewritten = try NativeMessagingManifestInstaller.migrateInstalledManifests(
+            hostExecutablePath: Self.currentHostPath,
+            applicationSupportDirectory: tempAppSupport
+        )
+
+        #expect(rewritten == [chromeURL])
+        let migrated = try JSONDecoder().decode(
+            NativeMessagingHostManifest.self,
+            from: Data(contentsOf: chromeURL)
+        )
+        #expect(migrated.allowedOrigins == [Self.fixedOrigin])
+        #expect(migrated.description == "Hand edited")
+        #expect(migrated.path == Self.currentHostPath)
     }
 
     @Test
@@ -254,7 +282,7 @@ struct NativeMessagingManifestInstallerTests {
               "type" : "stdio",
               "path" : "\(Self.currentHostPath)",
               "name" : "io.damao.realcoffee",
-              "allowed_origins" : [ "chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/" ],
+              "allowed_origins" : [ "chrome-extension://docnifcdoocmdlcjdkplndedljbedjfo/" ],
               "description" : "Real Coffee Vaultwarden Native Messaging Host"
             }
             """,

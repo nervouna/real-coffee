@@ -95,7 +95,8 @@ public enum NativeMessagingManifestInstaller {
     public static let hostName = "io.damao.realcoffee"
     public static let manifestFilename = "io.damao.realcoffee.json"
     public static let defaultDescription = "Real Coffee Vaultwarden Native Messaging Host"
-    public static let extensionIdDefaultsKey = "realcoffee.nativeMessagingExtensionId"
+    public static let fixedExtensionId = "docnifcdoocmdlcjdkplndedljbedjfo"
+    public static let fixedAllowedOrigin = "chrome-extension://\(fixedExtensionId)/"
 
     public static func isValidExtensionId(_ extensionId: String) -> Bool {
         guard extensionId.count == 32 else {
@@ -115,7 +116,7 @@ public enum NativeMessagingManifestInstaller {
     }
 
     public static func makeManifest(
-        extensionId: String,
+        extensionId: String = fixedExtensionId,
         hostExecutablePath: String,
         description: String = defaultDescription
     ) throws -> NativeMessagingHostManifest {
@@ -159,7 +160,7 @@ public enum NativeMessagingManifestInstaller {
 
     @discardableResult
     public static func installManifest(
-        extensionId: String,
+        extensionId: String = fixedExtensionId,
         hostExecutablePath: String,
         browsers: [NativeMessagingBrowser] = NativeMessagingBrowser.supported,
         applicationSupportDirectory: URL? = nil,
@@ -244,7 +245,7 @@ public enum NativeMessagingManifestInstaller {
             guard let data = fileManager.contents(atPath: fileURL.path),
                   let installed = try? decoder.decode(NativeMessagingHostManifest.self, from: data),
                   installed.name == hostName,
-                  installed.path != currentPath
+                  installed.path != currentPath || installed.allowedOrigins != [fixedAllowedOrigin]
             else {
                 continue
             }
@@ -253,7 +254,7 @@ public enum NativeMessagingManifestInstaller {
                 description: installed.description,
                 path: currentPath,
                 type: installed.type,
-                allowedOrigins: installed.allowedOrigins
+                allowedOrigins: [fixedAllowedOrigin]
             )
             try encodeManifestFile(migrated).write(to: fileURL, options: [.atomic])
             rewritten.append(fileURL)

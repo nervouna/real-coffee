@@ -8,15 +8,12 @@ struct SettingsView: View {
     @Bindable var hotkeyManager: GlobalHotkeyManager
     @State private var isConfirmingSignOut = false
     @State private var bridgeViewModel: BrowserBridgeViewModel
-    @FocusState private var isExtensionIdFieldFocused: Bool
 
     init(store: VaultStore, hotkeyManager: GlobalHotkeyManager) {
         self.store = store
         self.hotkeyManager = hotkeyManager
         self._bridgeViewModel = State(
-            initialValue: BrowserBridgeViewModel(
-                userDefaults: store.userDefaults ?? .standard
-            )
+            initialValue: BrowserBridgeViewModel()
         )
     }
 
@@ -85,20 +82,10 @@ struct SettingsView: View {
             }
 
             Section("Browser Bridge") {
-                TextField(
-                    text: $bridgeViewModel.extensionId,
-                    prompt: Text("32-character ID (a-p)")
-                ) {
-                    Text("Chrome Extension ID")
-                        .font(.body)
-                }
-                .font(.system(.body, design: .monospaced))
-                .focused($isExtensionIdFieldFocused)
-
-                if let idValidationMessage = bridgeViewModel.idValidationMessage {
-                    Text(idValidationMessage)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                LabeledContent("Chrome Extension ID") {
+                    Text(bridgeViewModel.extensionId)
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
                 }
 
                 LabeledContent("Host binary") {
@@ -150,9 +137,6 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 480, height: 580)
-        .onAppear {
-            isExtensionIdFieldFocused = false
-        }
         .confirmationDialog(
             "Sign out of this account?",
             isPresented: $isConfirmingSignOut,
