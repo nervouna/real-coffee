@@ -94,6 +94,7 @@ final class VaultSplitViewModel {
 
     private struct RevealedSshKey {
         let context: RepromptVerification
+        let item: FfiVaultItem
         let key: String
     }
 
@@ -142,7 +143,9 @@ final class VaultSplitViewModel {
     func revealedSshPrivateKey(of item: FfiVaultItem, store: VaultStore) -> String? {
         guard let revealedSshKey,
               isRevealed(item, store: store),
-              revealedSshKey.context == currentVerification(for: item.id, store: store)
+              revealedSshKey.context == currentVerification(for: item.id, store: store),
+              revealedSshKey.item == item,
+              selectedItem(in: store) == item
         else {
             return nil
         }
@@ -154,7 +157,10 @@ final class VaultSplitViewModel {
         guard let (key, context) = await fetchSshPrivateKey(of: item, store: store) else {
             return false
         }
-        revealedSshKey = RevealedSshKey(context: context, key: key)
+        guard selectedItem(in: store) == item else {
+            return false
+        }
+        revealedSshKey = RevealedSshKey(context: context, item: item, key: key)
         return true
     }
 
