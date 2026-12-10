@@ -133,7 +133,7 @@ mod tests {
         assert_eq!(error, Some(expected));
         let rendered = [
             format!("{error:?}"),
-            error.map(|e| e.to_string()).unwrap_or_default(),
+            error.map_or_default(|e| e.to_string()),
         ];
         for text in rendered {
             for line in input.lines().filter(|line| line.len() >= 8) {
