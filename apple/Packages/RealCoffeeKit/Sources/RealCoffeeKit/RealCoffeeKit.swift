@@ -42,6 +42,14 @@ public enum RealCoffeeCore {
         try RealCoffeeKit.generatePassphrase(options: options)
     }
 
+    public static func generateSshKey() throws -> FfiSshKeyMaterial {
+        try RealCoffeeKit.generateSshKey()
+    }
+
+    public static func importSshKey(privateKey: String) throws -> FfiSshKeyMaterial {
+        try RealCoffeeKit.importSshKey(privateKey: privateKey)
+    }
+
     public static func generateTotp(secret: String, timestampSecs: UInt64) throws -> FfiTotpCode {
         try RealCoffeeKit.generateTotp(rawSecret: secret, timestampSecs: timestampSecs)
     }

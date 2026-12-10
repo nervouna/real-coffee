@@ -40,7 +40,13 @@ struct EditableCustomField: Identifiable, Equatable {
 @Observable
 final class ItemEditorViewModel {
     let existingItem: FfiVaultItem?
-    var cipherType: FfiCipherType
+    var cipherType: FfiCipherType {
+        didSet {
+            if oldValue == .sshKey, cipherType != .sshKey {
+                clearSshKey()
+            }
+        }
+    }
 
     var name: String = ""
     var folderId: String?
@@ -79,6 +85,10 @@ final class ItemEditorViewModel {
     var identitySsn: String = ""
     var identityPassportNumber: String = ""
     var identityLicenseNumber: String = ""
+
+    private(set) var sshPrivateKey: String = ""
+    private(set) var sshMaterial: FfiSshKeyMaterial?
+    private(set) var sshKeyError: String?
 
     var isSaving: Bool = false
     var errorMessage: String?
@@ -153,6 +163,78 @@ final class ItemEditorViewModel {
         existingItem != nil
     }
 
+    var sshPublicKey: String? {
+        sshMaterial?.publicKey
+    }
+
+    var sshFingerprint: String? {
+        sshMaterial?.fingerprint
+    }
+
+    var canSave: Bool {
+        guard !isEditing, cipherType == .sshKey else {
+            return true
+        }
+        return sshMaterial != nil
+    }
+
+    func generateSshKey() {
+        do {
+            let material = try RealCoffeeCore.generateSshKey()
+            sshPrivateKey = material.privateKey
+            sshMaterial = material
+            sshKeyError = nil
+        } catch {
+            clearSshKey()
+            sshKeyError = AuthViewModel.describeError(error)
+        }
+    }
+
+    func setSshPrivateKey(_ value: String) {
+        sshPrivateKey = value
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            sshMaterial = nil
+            sshKeyError = nil
+            return
+        }
+        do {
+            sshMaterial = try RealCoffeeCore.importSshKey(privateKey: Self.restoringPemLineBreaks(value))
+            sshKeyError = nil
+        } catch {
+            sshMaterial = nil
+            sshKeyError = AuthViewModel.describeError(error)
+        }
+    }
+
+    nonisolated static func restoringPemLineBreaks(_ value: String) -> String {
+        let header = "-----BEGIN OPENSSH PRIVATE KEY-----"
+        let footer = "-----END OPENSSH PRIVATE KEY-----"
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(header), trimmed.hasSuffix(footer) else {
+            return value
+        }
+        let body = trimmed.dropFirst(header.count).dropLast(footer.count).filter { !$0.isWhitespace }
+        var lines = [header]
+        var index = body.startIndex
+        while index < body.endIndex {
+            let end = body.index(index, offsetBy: 70, limitedBy: body.endIndex) ?? body.endIndex
+            lines.append(String(body[index..<end]))
+            index = end
+        }
+        lines.append(footer)
+        return lines.joined(separator: "\n")
+    }
+
+    func clearSshKey() {
+        sshPrivateKey = ""
+        sshMaterial = nil
+        sshKeyError = nil
+    }
+
+    func cancel() {
+        clearSshKey()
+    }
+
     var editFingerprint: Int {
         var hasher = Hasher()
         hasher.combine(cipherType.hashValue)
@@ -199,6 +281,7 @@ final class ItemEditorViewModel {
         hasher.combine(identitySsn)
         hasher.combine(identityPassportNumber)
         hasher.combine(identityLicenseNumber)
+        hasher.combine(sshPrivateKey)
         return hasher.finalize()
     }
 
@@ -225,6 +308,10 @@ final class ItemEditorViewModel {
             errorMessage = "Item name cannot be empty."
             return nil
         }
+        guard canSave else {
+            errorMessage = sshKeyError ?? "Generate or paste an SSH private key."
+            return nil
+        }
 
         isSaving = true
         errorMessage = nil
@@ -236,7 +323,9 @@ final class ItemEditorViewModel {
                 return try await store.updateItem(updated)
             }
             let created = buildNewItem(trimmedName: trimmedName)
-            return try await store.createItem(created)
+            let item = try await store.createItem(created)
+            clearSshKey()
+            return item
         } catch {
             errorMessage = AuthViewModel.describeError(error)
             return nil
@@ -328,7 +417,8 @@ final class ItemEditorViewModel {
             login: cipherType == .login ? buildLoginPayload(existing: nil) : nil,
             secureNote: cipherType == .secureNote ? FfiVaultSecureNote(noteType: 0) : nil,
             card: cipherType == .card ? buildCardPayload() : nil,
-            identity: cipherType == .identity ? buildIdentityPayload() : nil
+            identity: cipherType == .identity ? buildIdentityPayload() : nil,
+            sshKey: cipherType == .sshKey ? sshMaterial : nil
         )
     }
 

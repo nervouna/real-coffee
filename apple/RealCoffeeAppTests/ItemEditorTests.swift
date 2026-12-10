@@ -262,6 +262,132 @@ struct ItemEditorTests {
         #expect(editor.editFingerprint == initial)
     }
 
+    private static let passphraseProtectedKey = """
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAaRO0ovY
+8rypaBLnK3LvvDAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAICToBKSZ1Nfwgtaw
+tm0SF7C93gAqweFVI+jQO6zwyQ09AAAAkLZnf+EiPWgMmkKHFK6Tld2S682DC/dEG9p6gG
+d/vgIQSmx2NU5SOXPUg7UwNYq/fd9uKbf7C0iPS8mCqHCXj3+WO+SNRsDiDDpUZ4un/Myk
+bw/XAVzxUHPk13BQTkEGb3raT9clb0rx4Wa4HwZTL/BmhUWU291Un/RaDZR9ZeFt99e/YJ
+j7d+KCyiRSpP1Sow==
+-----END OPENSSH PRIVATE KEY-----
+"""
+
+    @Test
+    @MainActor
+    func generatingSshKeyFillsPublicKeyAndFingerprint() {
+        let editor = ItemEditorViewModel(creating: .sshKey)
+        #expect(editor.sshPublicKey == nil)
+        editor.generateSshKey()
+        #expect(editor.sshPublicKey?.hasPrefix("ssh-ed25519 ") == true)
+        #expect(editor.sshFingerprint?.hasPrefix("SHA256:") == true)
+        #expect(editor.sshKeyError == nil)
+        #expect(editor.canSave)
+    }
+
+    @Test
+    @MainActor
+    func pastedSshKeyFillsPublicKeyAndFingerprint() throws {
+        let generated = try RealCoffeeCore.generateSshKey()
+        let editor = ItemEditorViewModel(creating: .sshKey)
+        editor.setSshPrivateKey(generated.privateKey)
+        #expect(editor.sshPublicKey == generated.publicKey)
+        #expect(editor.sshFingerprint == generated.fingerprint)
+        #expect(editor.canSave)
+    }
+
+    @Test
+    @MainActor
+    func sshKeyPastedAsOneLineIsRestored() throws {
+        let generated = try RealCoffeeCore.generateSshKey()
+        let oneLine = generated.privateKey
+            .split(whereSeparator: \.isNewline)
+            .joined(separator: " ")
+        let editor = ItemEditorViewModel(creating: .sshKey)
+        editor.setSshPrivateKey(oneLine)
+        #expect(editor.sshKeyError == nil)
+        #expect(editor.sshFingerprint == generated.fingerprint)
+        let squashed = generated.privateKey.split(whereSeparator: \.isNewline).joined()
+        editor.setSshPrivateKey(squashed)
+        #expect(editor.sshFingerprint == generated.fingerprint)
+    }
+
+    @Test
+    @MainActor
+    func unreadableSshKeyShowsErrorAndBlocksSave() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        for bad in ["not a key", Self.passphraseProtectedKey] {
+            let editor = ItemEditorViewModel(creating: .sshKey)
+            editor.name = "Server"
+            editor.setSshPrivateKey(bad)
+            #expect(editor.sshKeyError?.isEmpty == false)
+            #expect(editor.sshPublicKey == nil)
+            #expect(!editor.canSave)
+            #expect(await editor.save(store: harness.store) == nil)
+        }
+        #expect(harness.engine.createdNewItems.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func replacingGoodSshKeyWithBadOneDropsStaleMaterial() throws {
+        let editor = ItemEditorViewModel(creating: .sshKey)
+        editor.generateSshKey()
+        editor.setSshPrivateKey("garbage")
+        #expect(editor.sshPublicKey == nil)
+        #expect(editor.sshFingerprint == nil)
+        #expect(!editor.canSave)
+        editor.generateSshKey()
+        editor.setSshPrivateKey("")
+        #expect(editor.sshMaterial == nil)
+        #expect(editor.sshKeyError == nil)
+    }
+
+    @Test
+    @MainActor
+    func savingSshKeyCreatesItemWithSshPartAndClearsSecret() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let editor = ItemEditorViewModel(creating: .sshKey, folderId: "folder-1")
+        editor.name = "Server"
+        editor.notes = "prod"
+        editor.generateSshKey()
+        let material = try #require(editor.sshMaterial)
+
+        let saved = try #require(await editor.save(store: harness.store))
+        let sent = try #require(harness.engine.createdNewItems.first)
+        #expect(sent.cipherType == .sshKey)
+        #expect(sent.folderId == "folder-1")
+        #expect(sent.notes == "prod")
+        #expect(sent.sshKey == material)
+        #expect(sent.login == nil)
+        #expect(saved.sshKey?.publicKey == material.publicKey)
+        #expect(saved.sshKey?.keyFingerprint == material.fingerprint)
+        #expect(editor.sshPrivateKey.isEmpty)
+        #expect(editor.sshMaterial == nil)
+    }
+
+    @Test
+    @MainActor
+    func cancelClearsSshSecret() {
+        let editor = ItemEditorViewModel(creating: .sshKey)
+        editor.generateSshKey()
+        editor.cancel()
+        #expect(editor.sshPrivateKey.isEmpty)
+        #expect(editor.sshMaterial == nil)
+    }
+
     @MainActor
     private func saveEdited(
         reprompt: UInt8?,
