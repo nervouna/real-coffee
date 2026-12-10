@@ -184,7 +184,7 @@ public enum AutoFillCredentialMapper {
     ) -> [ASPasswordCredentialIdentity] {
         var identities: [ASPasswordCredentialIdentity] = []
 
-        for item in items where item.deletedDate == nil && item.cipherType == .login {
+        for item in items where item.deletedDate == nil && item.cipherType == .login && !item.isApiCredential {
             guard let login = item.login else {
                 continue
             }
@@ -224,7 +224,7 @@ public enum AutoFillCredentialMapper {
     ) -> [ASPasskeyCredentialIdentity] {
         var identities: [ASPasskeyCredentialIdentity] = []
 
-        for item in items where item.deletedDate == nil && item.cipherType == .login {
+        for item in items where item.deletedDate == nil && item.cipherType == .login && !item.isApiCredential {
             guard let login = item.login else {
                 continue
             }
@@ -300,7 +300,7 @@ public enum AutoFillCredentialMapper {
     ) -> [ASOneTimeCodeCredentialIdentity] {
         var identities: [ASOneTimeCodeCredentialIdentity] = []
 
-        for item in items where item.deletedDate == nil && item.cipherType == .login {
+        for item in items where item.deletedDate == nil && item.cipherType == .login && !item.isApiCredential {
             guard let login = item.login,
                   let totp = login.totp,
                   !totp.isEmpty

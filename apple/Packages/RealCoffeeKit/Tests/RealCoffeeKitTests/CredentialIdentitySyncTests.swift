@@ -122,7 +122,8 @@ private func makeTestLogin(
     uris: [(String?, UInt8?)] = [],
     fido2Credentials: [FfiVaultFido2Credential] = [],
     favorite: Bool = false,
-    deletedDate: String? = nil
+    deletedDate: String? = nil,
+    isApiCredential: Bool = false
 ) -> FfiVaultItem {
     FfiVaultItem(
         id: id,
@@ -150,7 +151,8 @@ private func makeTestLogin(
         collectionIds: [],
         revisionDate: nil,
         creationDate: nil,
-        deletedDate: deletedDate
+        deletedDate: deletedDate,
+        isApiCredential: isApiCredential
     )
 }
 
@@ -216,6 +218,35 @@ struct CredentialIdentitySyncTests {
             emptyId,
         ])
         #expect(ordered == ["https://gist.github.com", "https://github.com"])
+    }
+
+    @Test
+    @available(macOS 15.0, iOS 18.0, *)
+    func anApiCredentialRegistersNoIdentityOfAnyKindWhileAPlainLoginBesideItDoes() {
+        let api = makeTestLogin(
+            id: "api-1",
+            name: "API Key",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://api.example", nil)],
+            fido2Credentials: [makeTestFido2Credential(credentialId: "AQID", rpId: "api.example")],
+            isApiCredential: true
+        )
+        let plain = makeTestLogin(
+            id: "plain-1",
+            name: "Plain",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://plain.example", nil)],
+            fido2Credentials: [makeTestFido2Credential(credentialId: "BAUG", rpId: "plain.example")]
+        )
+
+        #expect(AutoFillCredentialMapper.credentialIdentities(from: [api]).isEmpty)
+        #expect(AutoFillCredentialMapper.passkeyCredentialIdentities(from: [api]).isEmpty)
+        #expect(AutoFillCredentialMapper.oneTimeCodeCredentialIdentities(from: [api]).isEmpty)
+        #expect(AutoFillCredentialMapper.allCredentialIdentities(from: [api]).isEmpty)
+
+        let all = AutoFillCredentialMapper.allCredentialIdentities(from: [api, plain])
+        #expect(all.count == 3)
+        #expect(all.allSatisfy { $0.recordIdentifier?.contains("api-1") != true })
     }
 
     @Test

@@ -181,7 +181,7 @@ final class AutoFillViewModel {
         guard store.status == .unlocked else {
             return []
         }
-        return store.items.filter { $0.deletedDate == nil && $0.cipherType == .login }
+        return store.items.filter { $0.deletedDate == nil && $0.cipherType == .login && !$0.isApiCredential }
     }
 
     private var oneTimeCodeItems: [FfiVaultItem] {
