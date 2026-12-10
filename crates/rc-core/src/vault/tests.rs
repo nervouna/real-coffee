@@ -7,7 +7,7 @@ use crate::crypto::{
 use crate::error::CoreError;
 use crate::model::{
     CipherType, Fido2Credential, Field, Login, LoginUri, NewVaultItem, PasswordHistory, VaultCard,
-    VaultField, VaultIdentity, VaultLogin, VaultLoginUri,
+    VaultField, VaultIdentity, VaultLogin, VaultLoginUri, VaultSshKey,
 };
 use crate::secret::{SecretBytes, SecretString};
 use crate::storage::{AccountRecord, VaultStorage};
@@ -1463,6 +1463,111 @@ async fn create_card_identity_note_and_empty_restore_roundtrip() {
     engine.soft_delete_item("note-new", None).await.unwrap();
     let restored = engine.restore_item("note-new", None).await.unwrap();
     assert_eq!(restored.deleted_date, None);
+}
+
+const SSH_TEST_PRIVATE_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nrc-core-create-ssh-test-private\n-----END OPENSSH PRIVATE KEY-----\n";
+const SSH_TEST_PUBLIC_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRcCoreCreateSshTest rc-test";
+const SSH_TEST_FINGERPRINT: &str = "SHA256:rcCoreCreateSshTestFingerprint";
+
+fn sample_ssh_key() -> VaultSshKey {
+    VaultSshKey {
+        private_key: Some(SecretString::new(SSH_TEST_PRIVATE_KEY)),
+        public_key: Some(SSH_TEST_PUBLIC_KEY.to_owned()),
+        key_fingerprint: Some(SSH_TEST_FINGERPRINT.to_owned()),
+    }
+}
+
+fn decrypt_sent(key: &UserKey, value: &Value) -> String {
+    let parsed = EncString::parse(value.as_str().unwrap()).unwrap();
+    let plain = parsed.decrypt(key.as_symmetric_key()).unwrap();
+    String::from_utf8(plain.expose_secret().to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn create_ssh_key_item_encrypts_all_three_parts_with_the_item_key() {
+    let server = MockServer::start().await;
+    let (engine, user_key) = setup_synced_engine(&server, "ssh@example.com", "pw-ssh").await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(|req: &wiremock::Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["id"] = json!("ssh-new");
+            body["object"] = json!("cipher");
+            body["revisionDate"] = json!("2026-04-01T00:00:00Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let item = NewVaultItem::ssh_key("Deploy key", sample_ssh_key());
+    let debug = format!("{item:?}");
+    assert!(!debug.contains("rc-core-create-ssh-test-private"));
+    assert!(!debug.contains("OPENSSH PRIVATE KEY"));
+
+    let created = engine.create_item(&item, None).await.unwrap();
+    assert_eq!(created.cipher_type, CipherType::SSH_KEY);
+    assert_eq!(created.ssh_key, Some(sample_ssh_key()));
+
+    let requests = server.received_requests().await.unwrap();
+    let sent = requests
+        .iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/api/ciphers")
+        .unwrap();
+    let body: Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(body["type"], json!(5));
+    let ssh = &body["sshKey"];
+    assert!(!ssh.to_string().contains("rc-core-create-ssh-test-private"));
+    assert_eq!(
+        decrypt_sent(&user_key, &ssh["privateKey"]),
+        SSH_TEST_PRIVATE_KEY
+    );
+    assert_eq!(
+        decrypt_sent(&user_key, &ssh["publicKey"]),
+        SSH_TEST_PUBLIC_KEY
+    );
+    assert_eq!(
+        decrypt_sent(&user_key, &ssh["keyFingerprint"]),
+        SSH_TEST_FINGERPRINT
+    );
+}
+
+#[tokio::test]
+async fn create_ssh_key_item_without_private_key_sends_no_request() {
+    let server = MockServer::start().await;
+    let (engine, _user_key) =
+        setup_synced_engine(&server, "ssh-refuse@example.com", "pw-ssh").await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let mut missing_part = NewVaultItem::ssh_key("No part", sample_ssh_key());
+    missing_part.ssh_key = None;
+    let mut empty_key = NewVaultItem::ssh_key("Empty key", sample_ssh_key());
+    if let Some(ssh) = empty_key.ssh_key.as_mut() {
+        ssh.private_key = Some(SecretString::new(""));
+    }
+    let mut absent_key = NewVaultItem::ssh_key("Absent key", sample_ssh_key());
+    if let Some(ssh) = absent_key.ssh_key.as_mut() {
+        ssh.private_key = None;
+    }
+
+    let before = request_count(&server).await;
+    for item in [missing_part, empty_key, absent_key] {
+        let err = engine.create_item(&item, None).await.unwrap_err();
+        let CoreError::InvalidInput(message) = err else {
+            panic!("expected InvalidInput, got {err:?}");
+        };
+        assert!(!message.contains("OPENSSH"));
+        assert!(!message.contains("rc-core-create-ssh-test-private"));
+    }
+    assert_eq!(request_count(&server).await, before);
 }
 
 #[tokio::test]

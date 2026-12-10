@@ -1415,9 +1415,38 @@ fn rc_identity_new_item() -> (NewVaultItem, Value) {
     (item, requested)
 }
 
+fn rc_ssh_key_new_item(dir: &Path) -> TestResult<(NewVaultItem, Value)> {
+    let name = "RC SSH key";
+    let key_dir = dir.join("rc-created-ssh-key");
+    std::fs::create_dir_all(&key_dir)?;
+    let key = generate_ssh_key(&key_dir)?;
+    let text = |field: &str| -> TestResult<String> {
+        Ok(key[field]
+            .as_str()
+            .ok_or("ssh-keygen output is incomplete")?
+            .to_owned())
+    };
+    let ssh_key = VaultSshKey {
+        private_key: Some(SecretString::new(text("privateKey")?)),
+        public_key: Some(text("publicKey")?),
+        key_fingerprint: Some(text("keyFingerprint")?),
+    };
+    let item = NewVaultItem::ssh_key(name, ssh_key);
+    let requested = json!({
+        "type": 5,
+        "name": name,
+        "sshKey": key
+    });
+    Ok((item, requested))
+}
+
 type RcNewItemBuilder = fn() -> (NewVaultItem, Value);
 
-async fn create_core_kinds_via_rc_core(engine: &VaultEngine, report: &mut Report) -> Vec<RcItem> {
+async fn create_core_kinds_via_rc_core(
+    engine: &VaultEngine,
+    dir: &Path,
+    report: &mut Report,
+) -> Vec<RcItem> {
     let mut items = Vec::new();
     let builders: [(&'static str, RcNewItemBuilder); 4] = [
         ("scope 1 login", rc_login_new_item),
@@ -1425,8 +1454,15 @@ async fn create_core_kinds_via_rc_core(engine: &VaultEngine, report: &mut Report
         ("scope 1 card", rc_card_new_item),
         ("scope 1 identity", rc_identity_new_item),
     ];
-    for (case, build) in builders {
-        let (new_item, requested) = build();
+    let mut built: Vec<(&'static str, (NewVaultItem, Value))> = builders
+        .into_iter()
+        .map(|(case, build)| (case, build()))
+        .collect();
+    match rc_ssh_key_new_item(dir) {
+        Ok(ssh) => built.push(("scope 1 ssh key", ssh)),
+        Err(err) => report.record("scope 1 ssh key", Err(format!("ssh-keygen failed: {err}"))),
+    }
+    for (case, (new_item, requested)) in built {
         match engine.create_item(&new_item, None).await {
             Ok(created) => items.push(RcItem {
                 case,
@@ -1912,7 +1948,7 @@ async fn rc_core_items_read_by_official_cli() -> TestResult {
     let mut report = Report::new(label);
     let engine = sign_in_rc_core(&dir, &base_url, &email, &password, label).await?;
 
-    let scope1_items = create_core_kinds_via_rc_core(&engine, &mut report).await;
+    let scope1_items = create_core_kinds_via_rc_core(&engine, &dir, &mut report).await;
     cli.run(&["sync"], None, None)?;
     let views_after_create = read_cli_views(&cli)?;
     check_scope1(&mut report, &scope1_items, &views_after_create);

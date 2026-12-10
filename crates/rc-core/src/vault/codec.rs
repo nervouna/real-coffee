@@ -331,6 +331,7 @@ struct CipherBody<'a> {
     secure_note: Option<&'a VaultSecureNote>,
     card: Option<&'a VaultCard>,
     identity: Option<&'a VaultIdentity>,
+    ssh_key: Option<&'a VaultSshKey>,
 }
 
 fn build_cipher_request(
@@ -376,6 +377,7 @@ fn build_cipher_request(
         .identity
         .map(|i| encrypt_identity(i, existing.and_then(|e| e.identity.as_ref()), key))
         .transpose()?;
+    req.ssh_key = body.ssh_key.map(|s| encrypt_ssh_key(s, key)).transpose()?;
     if let Some(prev) = existing {
         req.key.clone_from(&prev.key);
         req.ssh_key.clone_from(&prev.ssh_key);
@@ -433,6 +435,7 @@ pub fn encrypt_new_item(
     item: &NewVaultItem,
     user_key: &UserKey,
 ) -> Result<CipherRequest, CoreError> {
+    ensure_ssh_key_part(item)?;
     let body = CipherBody {
         organization_id: &item.organization_id,
         folder_id: &item.folder_id,
@@ -446,6 +449,7 @@ pub fn encrypt_new_item(
         secure_note: item.secure_note.as_ref(),
         card: item.card.as_ref(),
         identity: item.identity.as_ref(),
+        ssh_key: item.ssh_key.as_ref(),
     };
     build_cipher_request(&body, None, None, None, user_key.as_symmetric_key())
 }
@@ -486,6 +490,7 @@ pub fn encrypt_update_item_at(
         secure_note: item.secure_note.as_ref(),
         card: item.card.as_ref(),
         identity: item.identity.as_ref(),
+        ssh_key: None,
     };
     build_cipher_request(
         &body,
@@ -734,6 +739,33 @@ fn encrypt_card(
         code: encrypt_optional_secret(card.code.as_ref(), key)?,
         extra: existing.map_or_default(|c| c.extra.clone()),
     })
+}
+
+fn encrypt_ssh_key(ssh_key: &VaultSshKey, key: &SymmetricKey) -> Result<SshKey, CoreError> {
+    Ok(SshKey {
+        private_key: encrypt_optional_secret(ssh_key.private_key.as_ref(), key)?,
+        public_key: encrypt_optional_str(ssh_key.public_key.as_ref(), key)?,
+        key_fingerprint: encrypt_optional_str(ssh_key.key_fingerprint.as_ref(), key)?,
+        extra: BTreeMap::new(),
+    })
+}
+
+fn ensure_ssh_key_part(item: &NewVaultItem) -> Result<(), CoreError> {
+    if item.cipher_type != CipherType::SSH_KEY {
+        return Ok(());
+    }
+    let has_private_key = item
+        .ssh_key
+        .as_ref()
+        .and_then(|s| s.private_key.as_ref())
+        .is_some_and(|k| !k.expose_secret().trim().is_empty());
+    if has_private_key {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidInput(
+            "SSH key item needs a private key".to_owned(),
+        ))
+    }
 }
 
 fn encrypt_identity(
