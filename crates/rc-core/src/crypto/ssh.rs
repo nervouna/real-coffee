@@ -73,8 +73,7 @@ mod tests {
     const ECDSA: &str = include_str!("../../tests/fixtures/ssh/ecdsa");
     const ED25519_PASSPHRASE: &str = include_str!("../../tests/fixtures/ssh/ed25519_passphrase");
 
-    const ED25519_PUBLIC: &str =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEziupX/48U40rXEATt2eCE17+Ntp4Fyk9/DXQq7EadY";
+    const ED25519_PUBLIC: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEziupX/48U40rXEATt2eCE17+Ntp4Fyk9/DXQq7EadY rc-core-fixture";
     const ED25519_FINGERPRINT: &str = "SHA256:MOaVuWvqEsgjApWqW0H2It2AuNT6As5YS8EAjPWRpbs";
     const RSA_PUBLIC: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDoJkYiTuux6Gr8YAPki0KjjzvY6tWYPYblC+qTd/9xC8aOM8DG58KROWd1ysgVe/FvAoswmCkIj1rX0wMWnkV3qGx8QzrIDAD7cVTekIPdHVyX8+kmn5wLw1Dach8wAgKQDsB1pyVOegqH0jN+qOKkVcpg59MpW5qy24AEIyRB8hJREKB1Um+pQ9iBRcl1ltRuPORBhLRO5GSHmSQKHO9djhWPR7niEOY8/a0u9lg3prDCm5bBFe/BZ1jrk2mlmJwqdB5CIXs66rZKksMHquT9DGSzNh2ADlSdNA5/h1KOer+14SuuSL8aaGBzlUvwVmvviuAmGv4rnoyzBKlO/VHkRsuKTMxhtcSIDDjbPVybcIqQ1xTdrlPEjpev1WNrSHl23yJ4IpLN2tW1tX58KZdr3EYaZcC/5SnnjjvgD6qXJ/AkiGON+WPvOKg9wVrkqg08GXIX7VO5w9xvAxQqWYcQx6mAa54hcOrYi0aQLdXzcWSMT3VWu5zb6NTKIs4DYRs= rc-core-fixture";
     const RSA_FINGERPRINT: &str = "SHA256:H95JsnkI28ZXIpJqwqu1vnVt5kSoiLC6BZKmCrpxRXY";
