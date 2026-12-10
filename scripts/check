@@ -32,6 +32,7 @@ python3 -m unittest discover -s scripts -p 'test_cleanup_*.py'
 python3 -m unittest discover -s scripts -p 'test_driver*.py'
 python3 -m unittest discover -s scripts -p 'test_deadline.py'
 python3 -m unittest discover -s scripts -p 'test_verify_release.py'
+python3 -m unittest discover -s scripts -p 'test_bundle_versions.py'
 
 if [[ -f Cargo.toml ]]; then
     cargo fmt --all -- --check

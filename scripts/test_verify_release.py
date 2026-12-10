@@ -76,7 +76,13 @@ if [[ "$1" == attach ]]; then
   done
   [[ -d "$mountpoint" ]] || exit 1
   echo "$mountpoint" >> "$FAKE_MOUNTS"
-  [[ -n "${FAKE_NO_APP:-}" ]] || mkdir "$mountpoint/RealCoffee.app"
+  if [[ -z "${FAKE_NO_APP:-}" ]]; then
+    mkdir -p "$mountpoint/RealCoffee.app/Contents"
+    cat > "$mountpoint/RealCoffee.app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleVersion</key><string>${FAKE_BUILD:-42}</string></dict></plist>
+PLIST
+  fi
   [[ -z "${FAKE_ATTACH_FAIL_MOUNTED:-}" ]] || exit 1
   exit 0
 fi
@@ -226,6 +232,19 @@ class VerifyReleaseTest(unittest.TestCase):
             )
         )
         self.assertEqual(list(self.tmp.glob("verify-release.*")), [])
+
+    def test_prints_the_build_number_of_the_app_in_the_image(self) -> None:
+        res = self.run_script("v0.1.0")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ok   build 42", res.stdout.splitlines())
+        res = self.run_script("v0.1.0", FAKE_BUILD="317")
+        self.assertIn("ok   build 317", res.stdout.splitlines())
+
+    def test_app_without_a_numeric_build_number_is_refused_and_the_image_detached(self) -> None:
+        res = self.run_script("v0.1.0", "--deliver", "other-mac", FAKE_BUILD="abc")
+        self.assert_nothing_delivered(res)
+        self.assertIn("FAIL build number", res.stderr)
+        self.assert_detached()
 
     def test_dmg_and_app_are_pinned_to_the_project_team(self) -> None:
         res = self.run_script("v0.1.0", "--deliver", "other-mac", DEVELOPMENT_TEAM="XXXXXXXXXX")

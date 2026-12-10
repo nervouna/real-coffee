@@ -128,6 +128,10 @@ app="${mount_dir}/RealCoffee.app"
 codesign --verify --deep --strict -R="${app_requirement}" "${app}" >/dev/null 2>&1 \
   || fail "codesign team ${team_id} RealCoffee.app"
 printf 'ok   codesign team %s RealCoffee.app\n' "${team_id}"
+build="$(python3 -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb"))["CFBundleVersion"])' "${app}/Contents/Info.plist" 2>/dev/null)" \
+  || fail "build number of RealCoffee.app cannot be read"
+[[ "${build}" =~ ^[0-9]+$ ]] || fail "build number ${build} of RealCoffee.app is not a number"
+printf 'ok   build %s\n' "${build}"
 hdiutil detach "${mount_dir}" -quiet >/dev/null 2>&1 \
   || hdiutil detach "${mount_dir}" -force -quiet >/dev/null 2>&1 \
   || fail "detach ${dmg_name}"

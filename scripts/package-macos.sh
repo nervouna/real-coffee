@@ -68,6 +68,8 @@ mkdir -p "${work_dir}" "${dmg_stage_dir}" dist
 ./scripts/build-apple-rust.sh --macos --release
 xcodegen generate --spec apple/project.yml
 
+build_number="$(git rev-list --count HEAD)"
+
 xcodebuild archive \
     -project apple/RealCoffee.xcodeproj \
     -scheme RealCoffee \
@@ -77,6 +79,7 @@ xcodebuild archive \
     ARCHS=arm64 \
     DEVELOPMENT_TEAM="${team_id}" \
     CODE_SIGN_STYLE=Automatic \
+    CURRENT_PROJECT_VERSION="${build_number}" \
     -allowProvisioningUpdates
 
 cat > "${export_options_plist}" <<EOF
@@ -116,6 +119,8 @@ if [[ ! -d "${appex_path}" ]]; then
     printf 'error: embedded AutoFill extension missing at %s\n' "${appex_path}" >&2
     exit 1
 fi
+
+python3 scripts/bundle_versions.py "${app_path}" "${build_number}"
 
 if [[ ! -d "${host_app_path}" ]]; then
     printf 'error: embedded Native Messaging helper app bundle missing at %s\n' "${host_app_path}" >&2
