@@ -380,6 +380,29 @@ j7d+KCyiRSpP1Sow==
 
     @Test
     @MainActor
+    func multiLineSshPrivateKeySurvivesUnchangedIntoSavedItem() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let generated = try RealCoffeeCore.generateSshKey()
+        #expect(generated.privateKey.contains("\n"))
+        let editor = ItemEditorViewModel(creating: .sshKey)
+        editor.name = "Server"
+        editor.setSshPrivateKey(generated.privateKey)
+        #expect(editor.sshPrivateKey == generated.privateKey)
+
+        _ = try #require(await editor.save(store: harness.store))
+        let sent = try #require(harness.engine.createdNewItems.first)
+        #expect(sent.sshKey?.privateKey == generated.privateKey)
+        #expect(sent.sshKey?.privateKey.contains("\n") == true)
+    }
+
+    @Test
+    @MainActor
     func cancelClearsSshSecret() {
         let editor = ItemEditorViewModel(creating: .sshKey)
         editor.generateSshKey()
