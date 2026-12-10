@@ -3,11 +3,14 @@ use crate::types::{
     FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCreatePasskeyRequest,
     FfiCreatePasskeyResult, FfiFrecencyEntry, FfiPassphraseOptions, FfiPasswordAssessment,
     FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiSshKeyMaterial, FfiTotpCode,
-    FfiUriMatchMode, FfiVaultFido2Credential, FfiVaultItem, FfiVaultPasskeyEntry,
-    FfiWatchtowerReport,
+    FfiUriMatchMode, FfiVaultFido2Credential, FfiVaultField, FfiVaultItem, FfiVaultLogin,
+    FfiVaultPasskeyEntry, FfiWatchtowerReport, NewFfiVaultItem,
 };
 use rc_core::generator::{PassphraseOptions, PasswordOptions};
-use rc_core::model::{VaultFido2Credential, VaultFolder, VaultItem};
+use rc_core::model::{
+    CredentialDate, NewVaultItem, VaultFido2Credential, VaultField, VaultFolder, VaultItem,
+    VaultLogin,
+};
 use rc_core::passkey::{AssertPasskeyRequest, CreatePasskeyRequest};
 use rc_core::search::{FrecencyEntry, SearchQuery};
 use rc_core::secret::SecretString;
@@ -159,6 +162,29 @@ pub fn assess_password(password: String) -> FfiPasswordAssessment {
 pub fn analyze_vault(items: Vec<FfiVaultItem>) -> FfiWatchtowerReport {
     let core_items: Vec<VaultItem> = items.into_iter().map(VaultItem::from).collect();
     FfiWatchtowerReport::from(&rc_core::watchtower::analyze_vault(&core_items))
+}
+
+#[uniffi::export]
+pub fn new_api_credential_item(
+    name: String,
+    login: FfiVaultLogin,
+    expiry: Option<String>,
+    extra_fields: Vec<FfiVaultField>,
+) -> Result<NewFfiVaultItem, FfiError> {
+    let expiry = expiry
+        .map(|value| {
+            CredentialDate::parse(&value).ok_or_else(|| FfiError::InvalidInput {
+                message: "expiry must be a YYYY-MM-DD date".to_owned(),
+            })
+        })
+        .transpose()?;
+    let item = NewVaultItem::api_credential(
+        name,
+        VaultLogin::from(login),
+        expiry,
+        extra_fields.into_iter().map(VaultField::from).collect(),
+    );
+    Ok(NewFfiVaultItem::from(&item))
 }
 
 #[uniffi::export]

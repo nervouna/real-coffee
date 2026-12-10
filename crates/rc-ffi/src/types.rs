@@ -19,8 +19,8 @@ use rc_core::totp::TotpCode;
 use rc_core::uri::UriMatchMode;
 use rc_core::vault::{SessionTokens, SignInOutcome as CoreSignInOutcome, SyncSummary, VaultStatus};
 use rc_core::watchtower::{
-    PasswordAssessment, PasswordStrength, ReusedPasswordGroup, WatchtowerItemRef, WatchtowerReport,
-    WeakPasswordFinding, WeakPasswordReason,
+    ExpiringCredential, PasswordAssessment, PasswordStrength, ReusedPasswordGroup,
+    WatchtowerItemRef, WatchtowerReport, WeakPasswordFinding, WeakPasswordReason,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -642,6 +642,10 @@ pub struct FfiVaultItem {
     pub revision_date: Option<String>,
     pub creation_date: Option<String>,
     pub deleted_date: Option<String>,
+    #[uniffi(default = false)]
+    pub is_api_credential: bool,
+    #[uniffi(default = None)]
+    pub api_credential_expiry: Option<String>,
 }
 
 impl fmt::Debug for FfiVaultItem {
@@ -666,6 +670,8 @@ impl fmt::Debug for FfiVaultItem {
             .field("revision_date", &self.revision_date)
             .field("creation_date", &self.creation_date)
             .field("deleted_date", &self.deleted_date)
+            .field("is_api_credential", &self.is_api_credential)
+            .field("api_credential_expiry", &self.api_credential_expiry)
             .finish()
     }
 }
@@ -696,6 +702,8 @@ impl From<&VaultItem> for FfiVaultItem {
             revision_date: value.revision_date.clone(),
             creation_date: value.creation_date.clone(),
             deleted_date: value.deleted_date.clone(),
+            is_api_credential: value.is_api_credential(),
+            api_credential_expiry: value.api_credential_expiry().map(|date| date.to_string()),
         }
     }
 }
@@ -1372,6 +1380,23 @@ pub struct FfiWatchtowerReport {
     pub reused_password_groups: Vec<FfiReusedPasswordGroup>,
     pub missing_two_factor: Vec<FfiWatchtowerItemRef>,
     pub reused_item_count: u64,
+    #[uniffi(default = [])]
+    pub expiring_credentials: Vec<FfiExpiringCredential>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiExpiringCredential {
+    pub item: FfiWatchtowerItemRef,
+    pub expiry: String,
+}
+
+impl From<&ExpiringCredential> for FfiExpiringCredential {
+    fn from(value: &ExpiringCredential) -> Self {
+        Self {
+            item: FfiWatchtowerItemRef::from(&value.item),
+            expiry: value.expiry.to_string(),
+        }
+    }
 }
 
 impl From<&WatchtowerReport> for FfiWatchtowerReport {
@@ -1394,6 +1419,11 @@ impl From<&WatchtowerReport> for FfiWatchtowerReport {
                 .map(FfiWatchtowerItemRef::from)
                 .collect(),
             reused_item_count: usize_to_u64(value.reused_item_count()),
+            expiring_credentials: value
+                .expiring_credentials
+                .iter()
+                .map(FfiExpiringCredential::from)
+                .collect(),
         }
     }
 }
