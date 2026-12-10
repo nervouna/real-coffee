@@ -14,6 +14,7 @@ struct RealCoffeeApp: App {
     @State private var hotkeyManager: GlobalHotkeyManager
     @State private var quickAccessViewModel = QuickAccessViewModel()
     @State private var quickAccessController: QuickAccessPanelController?
+    @State private var appUpdater: AppUpdater
     private let isRunningUnitTests: Bool
 
     init() {
@@ -46,6 +47,7 @@ struct RealCoffeeApp: App {
         _store = State(initialValue: resolvedStore)
         _splitViewModel = State(initialValue: VaultSplitViewModel(userDefaults: resolvedDefaults))
         _hotkeyManager = State(initialValue: GlobalHotkeyManager(userDefaults: resolvedDefaults))
+        _appUpdater = State(initialValue: AppUpdater(shouldStart: UpdaterStartPolicy.shouldStartForCurrentProcess()))
     }
 
     var body: some Scene {
@@ -104,6 +106,13 @@ struct RealCoffeeApp: App {
         }
         .defaultSize(width: 980, height: 640)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    appUpdater.checkForUpdates()
+                }
+                .disabled(!appUpdater.canCheckForUpdates)
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("New Login") {
                     splitViewModel.presentedEditorMode = .create(.login)
