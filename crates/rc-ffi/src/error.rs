@@ -1,3 +1,4 @@
+use rc_core::crypto::ssh::SshKeyError;
 use rc_core::error::CoreError;
 use thiserror::Error;
 
@@ -44,6 +45,18 @@ impl From<CoreError> for FfiError {
             CoreError::InvalidMasterPassword => Self::Auth {
                 message: "invalid master password".to_owned(),
             },
+        }
+    }
+}
+
+impl From<SshKeyError> for FfiError {
+    fn from(err: SshKeyError) -> Self {
+        let message = err.to_string();
+        match err {
+            SshKeyError::Generation => Self::Crypto { message },
+            SshKeyError::Unreadable
+            | SshKeyError::PassphraseProtected
+            | SshKeyError::UnsupportedType => Self::InvalidInput { message },
         }
     }
 }

@@ -13,8 +13,9 @@ pub use error::FfiError;
 pub use functions::{
     analyze_vault, assert_passkey_credential, assess_password, core_version,
     create_passkey_credential, find_matching_passkeys, generate_passphrase, generate_password,
-    generate_totp, generate_totp_now, matching_items, matching_items_with_mode, search_items,
-    search_items_with_options, uris_match, verify_passkey_signature,
+    generate_ssh_key, generate_totp, generate_totp_now, import_ssh_key, matching_items,
+    matching_items_with_mode, search_items, search_items_with_options, uris_match,
+    verify_passkey_signature,
 };
 pub use types::{
     FfiAssertPasskeyOutcome, FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCharClassRule,
@@ -22,10 +23,10 @@ pub use types::{
     FfiFieldType, FfiFrecencyEntry, FfiKdfConfig, FfiMatchedField, FfiPasskeyAlgorithm,
     FfiPasskeyClientDataInput, FfiPassphraseOptions, FfiPasswordAssessment, FfiPasswordOptions,
     FfiPasswordStrength, FfiReusedPasswordGroup, FfiSearchHit, FfiSearchOptions, FfiSessionTokens,
-    FfiSignInOutcome, FfiSyncSummary, FfiTotpCode, FfiTwoFactorChallenge, FfiTwoFactorProvider,
-    FfiUriMatchMode, FfiVaultCard, FfiVaultFido2Credential, FfiVaultField, FfiVaultFolder,
-    FfiVaultIdentity, FfiVaultItem, FfiVaultLogin, FfiVaultLoginUri, FfiVaultPasskeyEntry,
-    FfiVaultPasswordHistory, FfiVaultProfile, FfiVaultSecureNote, FfiVaultSshKey, FfiVaultStatus,
-    FfiWatchtowerItemRef, FfiWatchtowerReport, FfiWeakPasswordFinding, FfiWeakPasswordReason,
-    NewFfiVaultItem,
+    FfiSignInOutcome, FfiSshKeyMaterial, FfiSyncSummary, FfiTotpCode, FfiTwoFactorChallenge,
+    FfiTwoFactorProvider, FfiUriMatchMode, FfiVaultCard, FfiVaultFido2Credential, FfiVaultField,
+    FfiVaultFolder, FfiVaultIdentity, FfiVaultItem, FfiVaultLogin, FfiVaultLoginUri,
+    FfiVaultPasskeyEntry, FfiVaultPasswordHistory, FfiVaultProfile, FfiVaultSecureNote,
+    FfiVaultSshKey, FfiVaultStatus, FfiWatchtowerItemRef, FfiWatchtowerReport,
+    FfiWeakPasswordFinding, FfiWeakPasswordReason, NewFfiVaultItem,
 };

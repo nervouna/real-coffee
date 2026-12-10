@@ -1,6 +1,7 @@
 use crate::error::FfiError;
 use rc_core::api::{TwoFactorChallenge, TwoFactorProvider};
 use rc_core::crypto::KdfConfig;
+use rc_core::crypto::ssh::SshKeyMaterial;
 use rc_core::generator::{CharClassRule, PassphraseOptions, PasswordOptions};
 use rc_core::model::{
     CipherType, FieldType, NewVaultItem, VaultCard, VaultFido2Credential, VaultField,
@@ -540,6 +541,51 @@ impl From<&VaultSshKey> for FfiVaultSshKey {
 }
 
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSshKeyMaterial {
+    pub private_key: String,
+    pub public_key: String,
+    pub fingerprint: String,
+}
+
+impl fmt::Debug for FfiSshKeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiSshKeyMaterial")
+            .field("private_key", &REDACTED)
+            .field("public_key", &REDACTED)
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
+}
+
+impl From<SshKeyMaterial> for FfiSshKeyMaterial {
+    fn from(value: SshKeyMaterial) -> Self {
+        Self {
+            private_key: value.private_key.expose_secret().to_owned(),
+            public_key: value.public_key,
+            fingerprint: value.fingerprint,
+        }
+    }
+}
+
+impl From<FfiSshKeyMaterial> for VaultSshKey {
+    fn from(value: FfiSshKeyMaterial) -> Self {
+        Self {
+            private_key: Some(SecretString::from(value.private_key)),
+            public_key: Some(value.public_key),
+            key_fingerprint: Some(value.fingerprint),
+        }
+    }
+}
+
+fn ssh_key_material(value: &VaultSshKey) -> Option<FfiSshKeyMaterial> {
+    Some(FfiSshKeyMaterial {
+        private_key: value.private_key.as_ref()?.expose_secret().to_owned(),
+        public_key: value.public_key.clone()?,
+        fingerprint: value.key_fingerprint.clone()?,
+    })
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiVaultPasswordHistory {
     pub password: Option<String>,
     pub last_used_date: Option<String>,
@@ -698,6 +744,8 @@ pub struct NewFfiVaultItem {
     pub secure_note: Option<FfiVaultSecureNote>,
     pub card: Option<FfiVaultCard>,
     pub identity: Option<FfiVaultIdentity>,
+    #[uniffi(default = None)]
+    pub ssh_key: Option<FfiSshKeyMaterial>,
 }
 
 impl fmt::Debug for NewFfiVaultItem {
@@ -715,6 +763,7 @@ impl fmt::Debug for NewFfiVaultItem {
             .field("secure_note", &self.secure_note)
             .field("card", &self.card)
             .field("identity", &self.identity)
+            .field("ssh_key", &self.ssh_key)
             .finish()
     }
 }
@@ -734,6 +783,7 @@ impl From<&NewVaultItem> for NewFfiVaultItem {
             secure_note: value.secure_note.as_ref().map(FfiVaultSecureNote::from),
             card: value.card.as_ref().map(FfiVaultCard::from),
             identity: value.identity.as_ref().map(FfiVaultIdentity::from),
+            ssh_key: value.ssh_key.as_ref().and_then(ssh_key_material),
         }
     }
 }
@@ -753,7 +803,7 @@ impl From<NewFfiVaultItem> for NewVaultItem {
             secure_note: value.secure_note.map(VaultSecureNote::from),
             card: value.card.map(VaultCard::from),
             identity: value.identity.map(VaultIdentity::from),
-            ssh_key: None,
+            ssh_key: value.ssh_key.map(VaultSshKey::from),
         }
     }
 }
