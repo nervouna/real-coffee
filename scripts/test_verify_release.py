@@ -233,6 +233,13 @@ class VerifyReleaseTest(unittest.TestCase):
         )
         self.assertEqual(list(self.tmp.glob("verify-release.*")), [])
 
+    def test_prints_the_verified_digest_of_each_asset(self) -> None:
+        res = self.run_script("v0.1.0")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertIn(f"ok   checksum {DMG} {hashlib.sha256(b'dmg-bytes').hexdigest()}", lines)
+        self.assertIn(f"ok   checksum {ZIP} {hashlib.sha256(b'zip-bytes').hexdigest()}", lines)
+
     def test_prints_the_build_number_of_the_app_in_the_image(self) -> None:
         res = self.run_script("v0.1.0")
         self.assertEqual(res.returncode, 0, res.stderr)
