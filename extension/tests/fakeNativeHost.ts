@@ -110,6 +110,7 @@ export function summarize(item: VaultItem): VaultItemSummary {
     favorite: item.favorite,
     reprompt: item.reprompt,
     username: item.login?.username ?? null,
+    subtitle: null,
     uris: item.login?.uris ?? [],
     hasTotp: Boolean(item.login?.totp),
     score: 100,

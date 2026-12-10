@@ -50,6 +50,7 @@ export function makeSummary(item: VaultItem, domainMatched = false): VaultItemSu
     favorite: item.favorite,
     reprompt: item.reprompt,
     username: item.login?.username ?? null,
+    subtitle: item.login?.username ?? null,
     uris: item.login?.uris ?? [],
     hasTotp: Boolean(item.login?.totp),
     score: domainMatched ? 1000 : 100,

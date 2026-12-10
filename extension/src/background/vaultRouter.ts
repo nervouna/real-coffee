@@ -743,9 +743,9 @@ export class VaultRouter {
       case "vault:listItemsForUri":
         assertSameOrigin(caller, message.uri, "uri");
         return {
-          items: (await this.listItemsForUri(caller.url, undefined, native)).filter(
-            (item) => item.domainMatched === true,
-          ),
+          items: (await this.listItemsForUri(caller.url, undefined, native))
+            .filter((item) => item.domainMatched === true)
+            .map(({ subtitle: _subtitle, ...rest }) => rest as VaultItemSummary),
         };
       case "vault:getItem": {
         const id = await this.requireMatchingItem(caller, message.id, native);

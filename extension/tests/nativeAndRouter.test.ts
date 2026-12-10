@@ -571,6 +571,21 @@ function makeBackend() {
   const record = (name: string) => {
     calls.push(name);
   };
+  const summarizeFake = (item: VaultItem) => ({
+    id: item.id,
+    name: item.name,
+    cipherType: item.cipherType,
+    folderId: item.folderId,
+    favorite: false,
+    reprompt: null,
+    username: item.login?.username ?? null,
+    subtitle: `subtitle of ${item.id}`,
+    uris: item.login?.uris ?? [],
+    hasTotp: true,
+    score: 1,
+    domainMatched: true,
+    matchedFields: ["domainContext"],
+  });
   const backend = {
     withUserActivity() {
       return this;
@@ -597,20 +612,7 @@ function makeBackend() {
       const host = new URL(uri).hostname;
       return items
         .filter((item) => item.login?.uris.some((entry) => entry.uri?.includes(host)))
-        .map((item) => ({
-          id: item.id,
-          name: item.name,
-          cipherType: item.cipherType,
-          folderId: item.folderId,
-          favorite: false,
-          reprompt: null,
-          username: item.login?.username ?? null,
-          uris: item.login?.uris ?? [],
-          hasTotp: true,
-          score: 1,
-          domainMatched: true,
-          matchedFields: ["domainContext"],
-        }));
+        .map(summarizeFake);
     },
     async getItem(id: string) {
       record("getItem");
@@ -636,7 +638,7 @@ function makeBackend() {
     },
     async searchItems() {
       record("searchItems");
-      return [];
+      return items.map(summarizeFake);
     },
     async listPasskeysForRp(params: { allowCredentialIds?: string[] }) {
       record("listPasskeysForRp");
@@ -1453,3 +1455,41 @@ test("frame selection never matches about:blank, about:srcdoc, data, blob or jav
   assert.deepEqual(ids, [8]);
   assert.equal(isFillableFrameUrl("http://localhost:8080/"), true);
 });
+
+for (const transport of ["native", "wasm"] as const) {
+  test(`summaries sent to a content script carry no subtitle key, the popup's do (${transport})`, async () => {
+    const ctx = await makeAuthzRouter(transport);
+    const content = await ctx.router.handleRuntimeMessage(
+      { type: "vault:listItemsForUri", uri: "https://github.com/login" },
+      contentSender("https://github.com/login"),
+    );
+    assert.equal(content.ok, true);
+    if (content.ok) {
+      assert.ok(content.result.items.length > 0);
+      for (const item of content.result.items) {
+        assert.equal("subtitle" in item, false);
+      }
+    }
+
+    const popupList = await ctx.router.handleRuntimeMessage(
+      { type: "vault:listItemsForUri", uri: "https://github.com/login" },
+      popupSender,
+    );
+    assert.equal(popupList.ok, true);
+    if (popupList.ok) {
+      assert.equal(popupList.result.items[0]?.subtitle, "subtitle of gh");
+    }
+
+    const popupSearch = await ctx.router.handleRuntimeMessage(
+      { type: "vault:searchItems", query: "" },
+      popupSender,
+    );
+    assert.equal(popupSearch.ok, true);
+    if (popupSearch.ok) {
+      assert.ok(popupSearch.result.items.length > 0);
+      for (const item of popupSearch.result.items) {
+        assert.equal(item.subtitle, `subtitle of ${item.id}`);
+      }
+    }
+  });
+}

@@ -1,5 +1,5 @@
 import type { PopupController } from "../controller.ts";
-import { filterVaultItems, formatUriHost, isWebUrl } from "../format.ts";
+import { filterVaultItems, isWebUrl } from "../format.ts";
 import type { VaultItem } from "../../shared/types.ts";
 import { buildSaveVaultItemInput, createItemFormDraft } from "../itemForm.ts";
 import type { ItemFormFieldDraft, PopupState, VaultTypeFilter } from "../types.ts";
@@ -58,11 +58,6 @@ export function renderVaultItemsListInto(
           ? "Note"
           : item.cipherType;
 
-    const subtitle =
-      item.username ??
-      (item.uris[0]?.uri ? formatUriHost(item.uris[0].uri) : null) ??
-      typeLabel;
-
     const row = el("button", {
       type: "button",
       className: "vault-row",
@@ -73,7 +68,7 @@ export function renderVaultItemsListInto(
           className: "vault-row-title",
           text: item.favorite ? `★ ${item.name}` : item.name,
         }),
-        el("span", { className: "vault-row-sub", text: subtitle }),
+        el("span", { className: "vault-row-sub", text: item.subtitle ?? "" }),
       ]),
       el("span", { className: "chip", text: typeLabel }),
     ]);

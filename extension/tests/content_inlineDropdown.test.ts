@@ -24,6 +24,7 @@ function makeSummary(overrides: Partial<VaultItemSummary> = {}): VaultItemSummar
     favorite: false,
     reprompt: null,
     username: "alice@example.com",
+    subtitle: null,
     uris: [{ uri: "https://app.example.com", matchType: null }],
     hasTotp: false,
     score: 100,
