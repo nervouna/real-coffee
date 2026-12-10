@@ -69,6 +69,9 @@ mkdir -p "${work_dir}" "${dmg_stage_dir}" dist
 rm -f dist/*.sparkle
 
 ./scripts/build-apple-rust.sh --macos --release
+rm -f dist/real-coffee-extension-*.zip
+./scripts/package-extension.sh
+extension_zip=(dist/real-coffee-extension-*.zip)
 xcodegen generate --spec apple/project.yml
 
 build_number="$(git rev-list --count HEAD)"
@@ -125,6 +128,7 @@ if [[ ! -d "${appex_path}" ]]; then
 fi
 
 python3 scripts/bundle_versions.py "${app_path}" "${build_number}"
+python3 scripts/bundle_extension.py verify "${app_path}/Contents/Resources/ChromeExtension" "${extension_zip[0]}"
 
 if [[ ! -d "${host_app_path}" ]]; then
     printf 'error: embedded Native Messaging helper app bundle missing at %s\n' "${host_app_path}" >&2
