@@ -1,6 +1,7 @@
 mod enc_string;
 mod kdf;
 mod keys;
+pub mod ssh;
 
 pub use enc_string::EncString;
 pub use kdf::{
