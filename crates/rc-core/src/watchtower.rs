@@ -1,4 +1,4 @@
-use crate::model::{CipherType, VaultItem};
+use crate::model::{CipherType, CredentialDate, VaultItem};
 use crate::secret::SecretString;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -99,11 +99,18 @@ pub struct ReusedPasswordGroup {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiringCredential {
+    pub item: WatchtowerItemRef,
+    pub expiry: CredentialDate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchtowerReport {
     pub total_logins: usize,
     pub weak_passwords: Vec<WeakPasswordFinding>,
     pub reused_password_groups: Vec<ReusedPasswordGroup>,
     pub missing_two_factor: Vec<WatchtowerItemRef>,
+    pub expiring_credentials: Vec<ExpiringCredential>,
 }
 
 impl WatchtowerReport {
@@ -308,8 +315,107 @@ fn keyed_password_tag(key: &[u8; 32], password: &SecretString) -> [u8; 32] {
     out
 }
 
+#[cfg(any(feature = "native", test))]
+fn date_from_unix_seconds(secs: u64) -> Option<CredentialDate> {
+    CredentialDate::new(1970, 1, 1)?.plus_days(i64::try_from(secs / 86_400).ok()?)
+}
+
+#[cfg(feature = "native")]
+fn today_utc() -> Option<CredentialDate> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    date_from_unix_seconds(secs)
+}
+
+#[cfg(not(feature = "native"))]
+const fn today_utc() -> Option<CredentialDate> {
+    None
+}
+
+fn expiring_entry(item: &VaultItem, today: CredentialDate) -> Option<ExpiringCredential> {
+    let expiry = item.api_credential_expiry()?;
+    (today.days_until(expiry) <= 30).then(|| ExpiringCredential {
+        item: WatchtowerItemRef {
+            item_id: item.id.clone(),
+            item_name: item.name.clone(),
+            username: item.login.as_ref().and_then(|l| l.username.clone()),
+        },
+        expiry,
+    })
+}
+
+fn expiring_credentials(items: &[VaultItem], today: CredentialDate) -> Vec<ExpiringCredential> {
+    let mut expiring: Vec<ExpiringCredential> = items
+        .iter()
+        .filter(|item| item.deleted_date.is_none())
+        .filter_map(|item| expiring_entry(item, today))
+        .collect();
+    expiring.sort_by(|a, b| {
+        a.expiry
+            .cmp(&b.expiry)
+            .then_with(|| {
+                a.item
+                    .item_name
+                    .to_lowercase()
+                    .cmp(&b.item.item_name.to_lowercase())
+            })
+            .then_with(|| a.item.item_id.cmp(&b.item.item_id))
+    });
+    expiring
+}
+
+fn reused_groups(
+    buckets: BTreeMap<[u8; 32], Vec<(SecretString, WatchtowerItemRef)>>,
+) -> Vec<ReusedPasswordGroup> {
+    let mut reused_password_groups = Vec::new();
+    for bucket in buckets.into_values() {
+        let mut remaining = bucket;
+        while let Some((head_pw, head_ref)) = remaining.first().cloned() {
+            let mut same = vec![head_ref];
+            let mut rest = Vec::new();
+            for (pw, r) in remaining.into_iter().skip(1) {
+                if pw == head_pw {
+                    same.push(r);
+                } else {
+                    rest.push((pw, r));
+                }
+            }
+            if same.len() >= 2 {
+                same.sort_by(|a, b| {
+                    a.item_name
+                        .to_lowercase()
+                        .cmp(&b.item_name.to_lowercase())
+                        .then_with(|| a.item_id.cmp(&b.item_id))
+                });
+                reused_password_groups.push(ReusedPasswordGroup { items: same });
+            }
+            remaining = rest;
+        }
+    }
+
+    reused_password_groups.sort_by(|a, b| {
+        b.items.len().cmp(&a.items.len()).then_with(|| {
+            let a_first = a.items.first().map_or("", |r| r.item_id.as_str());
+            let b_first = b.items.first().map_or("", |r| r.item_id.as_str());
+            a_first.cmp(b_first)
+        })
+    });
+    reused_password_groups
+}
+
 #[must_use]
 pub fn analyze_vault(items: &[VaultItem]) -> WatchtowerReport {
+    analyze(items, today_utc())
+}
+
+#[must_use]
+pub fn analyze_vault_on(items: &[VaultItem], today: CredentialDate) -> WatchtowerReport {
+    analyze(items, Some(today))
+}
+
+fn analyze(items: &[VaultItem], today: Option<CredentialDate>) -> WatchtowerReport {
     let mut hmac_key = Zeroizing::new([0_u8; 32]);
     let _ = getrandom::fill(&mut *hmac_key);
 
@@ -319,7 +425,10 @@ pub fn analyze_vault(items: &[VaultItem]) -> WatchtowerReport {
     let mut buckets: BTreeMap<[u8; 32], Vec<(SecretString, WatchtowerItemRef)>> = BTreeMap::new();
 
     for item in items {
-        if item.deleted_date.is_some() || item.cipher_type != CipherType::LOGIN {
+        if item.deleted_date.is_some()
+            || item.cipher_type != CipherType::LOGIN
+            || item.is_api_credential()
+        {
             continue;
         }
         let Some(login) = item.login.as_ref() else {
@@ -364,39 +473,7 @@ pub fn analyze_vault(items: &[VaultItem]) -> WatchtowerReport {
         }
     }
 
-    let mut reused_password_groups = Vec::new();
-    for bucket in buckets.into_values() {
-        let mut remaining = bucket;
-        while let Some((head_pw, head_ref)) = remaining.first().cloned() {
-            let mut same = vec![head_ref];
-            let mut rest = Vec::new();
-            for (pw, r) in remaining.into_iter().skip(1) {
-                if pw == head_pw {
-                    same.push(r);
-                } else {
-                    rest.push((pw, r));
-                }
-            }
-            if same.len() >= 2 {
-                same.sort_by(|a, b| {
-                    a.item_name
-                        .to_lowercase()
-                        .cmp(&b.item_name.to_lowercase())
-                        .then_with(|| a.item_id.cmp(&b.item_id))
-                });
-                reused_password_groups.push(ReusedPasswordGroup { items: same });
-            }
-            remaining = rest;
-        }
-    }
-
-    reused_password_groups.sort_by(|a, b| {
-        b.items.len().cmp(&a.items.len()).then_with(|| {
-            let a_first = a.items.first().map_or("", |r| r.item_id.as_str());
-            let b_first = b.items.first().map_or("", |r| r.item_id.as_str());
-            a_first.cmp(b_first)
-        })
-    });
+    let reused_password_groups = reused_groups(buckets);
 
     weak_passwords.sort_by(|a, b| {
         a.assessment
@@ -418,13 +495,18 @@ pub fn analyze_vault(items: &[VaultItem]) -> WatchtowerReport {
         weak_passwords,
         reused_password_groups,
         missing_two_factor,
+        expiring_credentials: today
+            .map_or_else(Vec::new, |today| expiring_credentials(items, today)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CipherType, VaultFido2Credential, VaultLogin};
+    use crate::model::{
+        API_CREDENTIAL_EXPIRES_NAME, API_CREDENTIAL_MARKER_NAME, API_CREDENTIAL_MARKER_VALUE,
+        CipherType, VaultFido2Credential, VaultField, VaultLogin,
+    };
 
     fn login_item(
         id: &str,
@@ -577,5 +659,127 @@ mod tests {
         let debug = format!("{report:?}");
         assert!(!debug.contains(reused_pw));
         assert!(!debug.contains("123456"));
+    }
+
+    fn today() -> CredentialDate {
+        CredentialDate::new(2026, 12, 11).unwrap()
+    }
+
+    fn api_credential(
+        id: &str,
+        name: &str,
+        password: &str,
+        expiry: Option<CredentialDate>,
+    ) -> VaultItem {
+        let mut item = login_item(id, name, Some("svc"), Some(password), None, false);
+        item.fields.push(VaultField::text(
+            API_CREDENTIAL_MARKER_NAME,
+            API_CREDENTIAL_MARKER_VALUE,
+        ));
+        if let Some(expiry) = expiry {
+            item.fields.push(VaultField::text(
+                API_CREDENTIAL_EXPIRES_NAME,
+                expiry.to_string(),
+            ));
+        }
+        item
+    }
+
+    fn expiring_ids(report: &WatchtowerReport) -> Vec<&str> {
+        report
+            .expiring_credentials
+            .iter()
+            .map(|entry| entry.item.item_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn api_credentials_get_no_password_findings_and_are_not_counted_as_logins() {
+        let login = login_item("1", "Login", Some("me"), Some("123456"), None, false);
+        let first = api_credential("2", "Token A", "123456", None);
+        let second = api_credential("3", "Token B", "123456", None);
+
+        let report = analyze_vault_on(&[login, first, second], today());
+
+        assert_eq!(report.total_logins, 1);
+        let weak_ids: Vec<&str> = report
+            .weak_passwords
+            .iter()
+            .map(|finding| finding.item_id.as_str())
+            .collect();
+        assert_eq!(weak_ids, vec!["1"]);
+        assert_eq!(report.reused_password_groups, Vec::new());
+        let missing_ids: Vec<&str> = report
+            .missing_two_factor
+            .iter()
+            .map(|r| r.item_id.as_str())
+            .collect();
+        assert_eq!(missing_ids, vec!["1"]);
+        assert_eq!(report.expiring_credentials, Vec::new());
+    }
+
+    #[test]
+    fn expiring_credentials_lists_past_and_within_30_days_but_not_31_or_none() {
+        let today = today();
+        let past = today.plus_days(-3).unwrap();
+        let in_30 = today.plus_days(30).unwrap();
+        let in_31 = today.plus_days(31).unwrap();
+        let items = [
+            api_credential("in-31", "In 31", "V7#pQ9$mL2!zX5&rT8@wK3", Some(in_31)),
+            api_credential("none", "No expiry", "N4@cB8!hJ6$fG1%dS9^kM2", None),
+            api_credential("in-30", "In 30", "K9#mP2!vQx7$Lw4&Zr8@a1", Some(in_30)),
+            api_credential("today", "Today", "Q3!rT6@yU9#iO2$pA5%sD8", Some(today)),
+            api_credential("past", "Past", "Z1@xC4#vB7$nM0%lK3^jH6", Some(past)),
+        ];
+
+        let report = analyze_vault_on(&items, today);
+
+        assert_eq!(expiring_ids(&report), vec!["past", "today", "in-30"]);
+        assert_eq!(report.expiring_credentials[0].expiry, past);
+        assert_eq!(report.expiring_credentials[2].expiry, in_30);
+        assert_eq!(
+            report.expiring_credentials[0].item,
+            WatchtowerItemRef {
+                item_id: "past".to_owned(),
+                item_name: "Past".to_owned(),
+                username: Some("svc".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn expiring_credentials_skip_deleted_and_plain_logins_and_sort_soonest_first() {
+        let today = today();
+        let later = api_credential("later", "A later", "pw-one", today.plus_days(20));
+        let sooner = api_credential("sooner", "Z sooner", "pw-two", today.plus_days(5));
+        let mut deleted = api_credential("deleted", "Deleted", "pw-three", today.plus_days(1));
+        deleted.deleted_date = Some("2026-12-01T00:00:00Z".to_owned());
+        let mut plain = login_item("plain", "Plain", None, Some("pw-four"), None, false);
+        plain.fields.push(VaultField::text(
+            API_CREDENTIAL_EXPIRES_NAME,
+            today.plus_days(2).unwrap().to_string(),
+        ));
+
+        let report = analyze_vault_on(&[later, deleted, sooner, plain], today);
+
+        assert_eq!(expiring_ids(&report), vec!["sooner", "later"]);
+        assert_eq!(report.total_logins, 1);
+    }
+
+    #[test]
+    fn system_clock_seconds_become_the_utc_date() {
+        assert_eq!(date_from_unix_seconds(0), CredentialDate::new(1970, 1, 1));
+        assert_eq!(
+            date_from_unix_seconds(1_796_947_200),
+            CredentialDate::new(2026, 12, 11)
+        );
+        assert_eq!(
+            date_from_unix_seconds(1_796_947_200 + 86_399),
+            CredentialDate::new(2026, 12, 11)
+        );
+        assert_eq!(
+            date_from_unix_seconds(1_796_947_200 + 86_400),
+            CredentialDate::new(2026, 12, 12)
+        );
     }
 }

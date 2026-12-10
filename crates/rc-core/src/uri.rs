@@ -254,7 +254,7 @@ pub fn uri_match_strength(
     target_uri: &str,
     default_mode: UriMatchMode,
 ) -> Option<UriMatchStrength> {
-    if item.cipher_type != CipherType::LOGIN {
+    if item.cipher_type != CipherType::LOGIN || item.is_api_credential() {
         return None;
     }
     let login = item.login.as_ref()?;
@@ -301,7 +301,9 @@ pub fn matching_items<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CipherType, VaultLogin};
+    use crate::model::{
+        API_CREDENTIAL_MARKER_NAME, API_CREDENTIAL_MARKER_VALUE, CipherType, VaultField, VaultLogin,
+    };
 
     fn login_item(id: &str, name: &str, uris: Vec<(&str, Option<u8>)>) -> VaultItem {
         VaultItem {
@@ -634,5 +636,33 @@ mod tests {
         );
         let ids: Vec<&str> = matched.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, vec!["2", "1"]);
+    }
+
+    #[test]
+    fn api_credentials_never_match_a_uri() {
+        let plain = login_item("1", "Plain", vec![("https://api.example.com", None)]);
+        let mut marked = plain.clone();
+        marked.id = "2".to_owned();
+        marked.fields.push(VaultField::text(
+            API_CREDENTIAL_MARKER_NAME,
+            API_CREDENTIAL_MARKER_VALUE,
+        ));
+        let target = "https://api.example.com/v1";
+
+        let items = [plain.clone(), marked.clone()];
+        let matched = matching_items(&items, target, UriMatchMode::BaseDomain);
+        let ids: Vec<&str> = matched.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["1"]);
+
+        assert!(item_matches_uri(&plain, target, UriMatchMode::BaseDomain));
+        for mode in [
+            UriMatchMode::BaseDomain,
+            UriMatchMode::Host,
+            UriMatchMode::StartsWith,
+            UriMatchMode::RegularExpression,
+        ] {
+            assert!(!item_matches_uri(&marked, target, mode));
+            assert_eq!(uri_match_strength(&marked, target, mode), None);
+        }
     }
 }
