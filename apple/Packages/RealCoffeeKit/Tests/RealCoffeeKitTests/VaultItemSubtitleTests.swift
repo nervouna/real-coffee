@@ -10,7 +10,8 @@ struct VaultItemSubtitleTests {
         card: FfiVaultCard? = nil,
         identity: FfiVaultIdentity? = nil,
         sshKey: FfiVaultSshKey? = nil,
-        fields: [FfiVaultField] = []
+        fields: [FfiVaultField] = [],
+        reprompt: UInt8? = nil
     ) -> FfiVaultItem {
         FfiVaultItem(
             id: "item",
@@ -20,7 +21,7 @@ struct VaultItemSubtitleTests {
             name: "Item",
             notes: notes,
             favorite: false,
-            reprompt: nil,
+            reprompt: reprompt,
             fields: fields,
             login: login,
             secureNote: nil,
@@ -193,6 +194,26 @@ struct VaultItemSubtitleTests {
         let text = VaultItemSubtitle.text(for: item(type: .login, login: login(username: nil)))
         #expect(text == nil)
         #expect(VaultItemSubtitle.text(for: item(type: .card, card: card(cardholder: nil, brand: nil))) == nil)
+    }
+
+    @Test func repromptSecureNoteShowsNoNotesOrFieldText() {
+        let fields = [field("T", "field value", .text)]
+        #expect(VaultItemSubtitle.text(for: item(type: .secureNote, notes: "secret note", fields: fields, reprompt: 1)) == nil)
+    }
+
+    @Test func repromptLoginWithoutUsernameOrUriShowsNoNotes() {
+        let bare = login(username: nil, uris: [nil])
+        let fields = [field("T", "field value", .text)]
+        #expect(VaultItemSubtitle.text(for: item(type: .login, notes: "secret note", login: bare, fields: fields, reprompt: 1)) == nil)
+    }
+
+    @Test func repromptLoginWithUsernameShowsUsername() {
+        let fields = [field("T", "field value", .text)]
+        #expect(VaultItemSubtitle.text(for: item(type: .login, notes: "note", login: login(username: "alice"), fields: fields, reprompt: 1)) == "alice")
+    }
+
+    @Test func zeroRepromptKeepsNotesFallback() {
+        #expect(VaultItemSubtitle.text(for: item(type: .secureNote, notes: "note", reprompt: 0)) == "note")
     }
 
     private func field(_ name: String, _ value: String?, _ type: FfiFieldType) -> FfiVaultField {
