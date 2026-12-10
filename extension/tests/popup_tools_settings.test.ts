@@ -97,6 +97,7 @@ test("Watchtower loads report, jumps to item, and handles Native mode unsupporte
       reusedPasswordGroups: [],
       missingTwoFactor: [{ itemId: "weak-1", itemName: "Old Forum", username: "alice" }],
       reusedItemCount: 0,
+      expiringCredentials: [],
     },
   });
 

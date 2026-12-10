@@ -301,6 +301,7 @@ export function createMockPopupEnv(config: MockEnvConfig): {
                   reusedPasswordGroups: [],
                   missingTwoFactor: [],
                   reusedItemCount: 0,
+                  expiringCredentials: [],
                 },
               ),
             },

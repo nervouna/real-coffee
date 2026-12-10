@@ -64,6 +64,8 @@ export interface WasmVaultItem {
   revisionDate?: string | null;
   creationDate?: string | null;
   deletedDate?: string | null;
+  isApiCredential?: boolean;
+  apiCredentialExpiry?: string | null;
 }
 
 export interface WasmNewVaultItem {
@@ -317,6 +319,10 @@ export function fieldTypeToCode(fieldType: FieldType | number): number {
   }
 }
 
+export function todayUtc(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
 export function fromWasmVaultItem(raw: WasmVaultItem): VaultItem {
   const fields: VaultField[] = (raw.fields ?? []).map((field) => ({
     name: field.name ?? null,
@@ -388,6 +394,8 @@ export function fromWasmVaultItem(raw: WasmVaultItem): VaultItem {
     revisionDate: raw.revisionDate ?? null,
     creationDate: raw.creationDate ?? null,
     deletedDate: raw.deletedDate ?? null,
+    isApiCredential: raw.isApiCredential ?? false,
+    apiCredentialExpiry: raw.apiCredentialExpiry ?? null,
   };
 }
 
@@ -806,8 +814,23 @@ export class WasmClient {
     return this.invoke("generatePassphrase", params);
   }
 
-  analyzeVault(params: { items: WasmVaultItem[] }): Promise<{ report: WatchtowerReport }> {
-    return this.invoke("analyzeVault", params);
+  analyzeVault(params: {
+    items: WasmVaultItem[];
+    today?: string;
+  }): Promise<{ report: WatchtowerReport }> {
+    return this.invoke("analyzeVault", { ...params, today: params.today ?? todayUtc() });
+  }
+
+  newApiCredential(params: {
+    name: string;
+    login: WasmVaultLogin;
+    expiry?: string | null;
+    extraFields?: WasmVaultField[];
+  }): Promise<{ item: WasmNewVaultItem }> {
+    const secrets = [params.login.password, params.login.totp].filter(
+      (v): v is string => typeof v === "string" && v.length > 0,
+    );
+    return this.invoke("newApiCredential", params, secrets);
   }
 
   listPasskeysForRp(params: {

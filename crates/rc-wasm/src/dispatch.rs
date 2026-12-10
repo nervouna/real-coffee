@@ -1,7 +1,8 @@
 use crate::types::{
     WasmFrecencyEntry, WasmKdfInput, WasmNewVaultItem, WasmPassphraseOptions, WasmPasswordOptions,
-    WasmSearchHit, WasmTotpCode, WasmUriMatchMode, WasmVaultFido2Credential, WasmVaultFolder,
-    WasmVaultItem, WasmVaultPasskeyEntry, WasmVaultProfile, WasmWatchtowerReport,
+    WasmSearchHit, WasmTotpCode, WasmUriMatchMode, WasmVaultFido2Credential, WasmVaultField,
+    WasmVaultFolder, WasmVaultItem, WasmVaultLogin, WasmVaultPasskeyEntry, WasmVaultProfile,
+    WasmWatchtowerReport,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -14,7 +15,8 @@ use rc_core::generator::{
     PassphraseOptions, PasswordOptions, generate_passphrase, generate_password,
 };
 use rc_core::model::{
-    Cipher, CipherRequest, NewVaultItem, SyncResponse, VaultFido2Credential, VaultFolder, VaultItem,
+    Cipher, CipherRequest, CredentialDate, NewVaultItem, SyncResponse, VaultFido2Credential,
+    VaultField, VaultFolder, VaultItem, VaultLogin,
 };
 use rc_core::passkey::cose::verify_cose_assertion_signature;
 use rc_core::passkey::rp_id::normalize_rp_id;
@@ -33,7 +35,7 @@ use rc_core::vault::codec::{
     encrypt_update_item_at, profile_to_domain, verify_user_key_against_verifier,
 };
 use rc_core::vault::now_utc_iso8601_at;
-use rc_core::watchtower::analyze_vault;
+use rc_core::watchtower::{analyze_vault, analyze_vault_on};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -302,6 +304,25 @@ struct GeneratePassphraseResult {
 #[serde(rename_all = "camelCase")]
 struct AnalyzeVaultParams {
     items: Vec<WasmVaultItem>,
+    #[serde(default)]
+    today: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewApiCredentialParams {
+    name: String,
+    login: WasmVaultLogin,
+    #[serde(default)]
+    expiry: Option<String>,
+    #[serde(default)]
+    extra_fields: Vec<WasmVaultField>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewApiCredentialResult {
+    item: WasmNewVaultItem,
 }
 
 #[derive(Serialize)]
@@ -779,9 +800,35 @@ fn handle_generate_passphrase(params: Value) -> Result<GeneratePassphraseResult,
 fn handle_analyze_vault(params: Value) -> Result<AnalyzeVaultResult, CoreError> {
     let req: AnalyzeVaultParams = parse_params(params, "analyzeVault")?;
     let core_items: Vec<VaultItem> = req.items.into_iter().map(VaultItem::from).collect();
-    let report = analyze_vault(&core_items);
+    let report = match req.today.as_deref() {
+        Some(today) => analyze_vault_on(&core_items, parse_credential_date(today)?),
+        None => analyze_vault(&core_items),
+    };
     Ok(AnalyzeVaultResult {
         report: WasmWatchtowerReport::from(&report),
+    })
+}
+
+fn parse_credential_date(value: &str) -> Result<CredentialDate, CoreError> {
+    CredentialDate::parse(value)
+        .ok_or_else(|| CoreError::InvalidInput("date must be YYYY-MM-DD".to_owned()))
+}
+
+fn handle_new_api_credential(params: Value) -> Result<NewApiCredentialResult, CoreError> {
+    let req: NewApiCredentialParams = parse_params(params, "newApiCredential")?;
+    let expiry = req
+        .expiry
+        .as_deref()
+        .map(parse_credential_date)
+        .transpose()?;
+    let item = NewVaultItem::api_credential(
+        req.name,
+        VaultLogin::from(req.login),
+        expiry,
+        req.extra_fields.into_iter().map(VaultField::from).collect(),
+    );
+    Ok(NewApiCredentialResult {
+        item: WasmNewVaultItem::from(&item),
     })
 }
 
@@ -1069,6 +1116,7 @@ fn dispatch_inner(request_json: &str) -> Result<String, CoreError> {
         "generatePassword" => Ok(success_json(&handle_generate_password(parsed.params)?)),
         "generatePassphrase" => Ok(success_json(&handle_generate_passphrase(parsed.params)?)),
         "analyzeVault" => Ok(success_json(&handle_analyze_vault(parsed.params)?)),
+        "newApiCredential" => Ok(success_json(&handle_new_api_credential(parsed.params)?)),
         "listPasskeysForRp" => Ok(success_json(&handle_list_passkeys_for_rp(parsed.params)?)),
         "createPasskey" => Ok(success_json(&handle_create_passkey(parsed.params)?)),
         "assertPasskey" => Ok(success_json(&handle_assert_passkey(parsed.params)?)),
