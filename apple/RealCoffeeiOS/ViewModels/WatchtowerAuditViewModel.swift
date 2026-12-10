@@ -25,6 +25,7 @@ struct WatchtowerAuditSummary: Equatable, Sendable {
     let reusedPasswordGroups: [FfiReusedPasswordGroup]
     let reusedItemCount: UInt64
     let missingTwoFactor: [FfiWatchtowerItemRef]
+    let expiringCredentials: [FfiExpiringCredential]
     let oldPasswords: [WatchtowerOldPasswordFinding]
     let httpFindings: [WatchtowerHttpFinding]
 
@@ -40,6 +41,9 @@ struct WatchtowerAuditSummary: Equatable, Sendable {
         }
         for missing in missingTwoFactor {
             ids.insert(missing.itemId)
+        }
+        for expiring in expiringCredentials {
+            ids.insert(expiring.item.itemId)
         }
         for old in oldPasswords {
             ids.insert(old.itemId)
@@ -110,6 +114,7 @@ struct WatchtowerAuditSummary: Equatable, Sendable {
             reusedPasswordGroups: resolvedReport.reusedPasswordGroups,
             reusedItemCount: resolvedReport.reusedItemCount,
             missingTwoFactor: resolvedReport.missingTwoFactor,
+            expiringCredentials: resolvedReport.expiringCredentials,
             oldPasswords: oldPasswords,
             httpFindings: httpFindings
         )

@@ -557,7 +557,8 @@ enum iOSTestFixtures {
         passwordRevisionDate: String? = nil,
         folderId: String? = nil,
         favorite: Bool = false,
-        deletedDate: String? = nil
+        deletedDate: String? = nil,
+        fields: [FfiVaultField] = []
     ) -> FfiVaultItem {
         let uris = uri.map { [FfiVaultLoginUri(uri: $0, matchType: nil)] } ?? []
         return FfiVaultItem(
@@ -569,7 +570,7 @@ enum iOSTestFixtures {
             notes: nil,
             favorite: favorite,
             reprompt: nil,
-            fields: [],
+            fields: fields,
             login: FfiVaultLogin(
                 username: username,
                 password: password,
