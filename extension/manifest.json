@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Real Coffee",
   "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA+XHNcQQjojpr61Leyfop1ym9jPG/V9fSmXd6ndefGa37kAq7e+w6yxAjlKAPdrBZ2rzjdTZ1aW/Mn6VaesAI/r0cahhuWVnESGdeNX96O9+fefyUTpGRaeQDxvQvIZmvzOY3Mf4J/uTWFkt5QaVbe4CuXO/gdDLtEoMNdzIG/3ZjQq+UGOr8qAHq4krfHMe6BJ/97EmBeO3mzaKh0TKqz7K1pbsqvpNBsMLNMvTH+UtpzEiafpbpyvGmDlIUPxxQYwEe/8eNzbJhPLUs/TC/W4/2qzZ8MLvitfGhn6cl+8NsyG3tMBllUSoUwE4k86MxYUo+cEDaGsSSJm+mJszqkQIDAQAB",
   "description": "Cross-platform Vaultwarden password manager extension with desktop biometric bridge and standalone WASM crypto.",
   "permissions": [
     "nativeMessaging",
