@@ -90,6 +90,22 @@ struct iOSWatchtowerView: View {
                     }
                 }
 
+                if !summary.expiringCredentials.isEmpty {
+                    Section("Expiring credentials (\(summary.expiringCredentials.count))") {
+                        ForEach(summary.expiringCredentials, id: \.item.itemId) { entry in
+                            NavigationLink(value: entry.item.itemId) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.item.itemName)
+                                        .fontWeight(.medium)
+                                    Text(expiringCredentialRowText(expiry: entry.expiry))
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Section("Old Passwords (\(summary.oldPasswords.count))") {
                     if summary.oldPasswords.isEmpty {
                         Text("No passwords older than 1 year.")

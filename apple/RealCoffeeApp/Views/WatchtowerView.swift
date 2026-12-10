@@ -24,6 +24,9 @@ struct WatchtowerView: View {
                     weakPasswordsSection(report.weakPasswords)
                     reusedPasswordsSection(report.reusedPasswordGroups)
                     missingTwoFactorSection(report.missingTwoFactor)
+                    if !report.expiringCredentials.isEmpty {
+                        expiringCredentialsSection(report.expiringCredentials)
+                    }
                 } else {
                     ContentUnavailableView(
                         "No Audit Data",
@@ -162,6 +165,36 @@ struct WatchtowerView: View {
                     ForEach(items, id: \.itemId) { ref in
                         itemRefRow(ref)
                     }
+                }
+            }
+        }
+    }
+
+    private func expiringCredentialsSection(_ entries: [FfiExpiringCredential]) -> some View {
+        GroupBox("Expiring credentials (\(entries.count))") {
+            VStack(spacing: 4) {
+                ForEach(entries, id: \.item.itemId) { entry in
+                    Button {
+                        splitViewModel.navigateToWatchtowerItem(id: entry.item.itemId, in: store)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.item.itemName)
+                                    .fontWeight(.medium)
+                                Text(expiringCredentialRowText(expiry: entry.expiry))
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }

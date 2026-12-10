@@ -104,4 +104,69 @@ struct iOSGeneratorAndWatchtowerTests {
         splitVm.navigateToWatchtowerItem(id: "weak-http", in: harness.store)
         #expect(splitVm.selectedItemId == "weak-http")
     }
+
+    @Test
+    @MainActor
+    func watchtowerSummaryCarriesExpiringCredentialsInReportOrder() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        func apiCredential(id: String, name: String, expiry: String?) -> FfiVaultItem {
+            var fields = [FfiVaultField(name: "Real Coffee kind", fieldType: .text, value: "api-credential", linkedId: nil)]
+            if let expiry {
+                fields.append(FfiVaultField(name: "Expires", fieldType: .text, value: expiry, linkedId: nil))
+            }
+            return iOSTestFixtures.login(
+                id: id,
+                name: name,
+                totp: "JBSWY3DPEHPK3PXP",
+                uri: "https://\(id).example.com",
+                fields: fields
+            )
+        }
+
+        harness.engine.storedItems = [
+            apiCredential(id: "later", name: "Later Token", expiry: "2000-03-01"),
+            apiCredential(id: "sooner", name: "Sooner Token", expiry: "2000-01-01"),
+            apiCredential(id: "far", name: "Far Token", expiry: "2999-01-01"),
+            apiCredential(id: "none", name: "No Expiry Token", expiry: nil),
+        ]
+
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let summary = WatchtowerAuditSummary.build(
+            from: harness.store.items,
+            report: harness.store.watchtowerReport
+        )
+        #expect(summary.expiringCredentials.map(\.item.itemId) == ["sooner", "later"])
+        #expect(summary.expiringCredentials.map(\.expiry) == ["2000-01-01", "2000-03-01"])
+        #expect(summary.expiringCredentials.map(\.item.itemName) == ["Sooner Token", "Later Token"])
+        #expect(summary.totalAffectedItemCount >= 2)
+    }
+
+    @Test
+    @MainActor
+    func watchtowerSummaryHasNoExpiringCredentialsForPlainLogins() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        harness.engine.storedItems = [
+            iOSTestFixtures.login(id: "plain", name: "Plain", totp: "JBSWY3DPEHPK3PXP", uri: "https://plain.example.com"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let summary = WatchtowerAuditSummary.build(
+            from: harness.store.items,
+            report: harness.store.watchtowerReport
+        )
+        #expect(summary.expiringCredentials.isEmpty)
+    }
 }
