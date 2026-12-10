@@ -1,4 +1,4 @@
-import type { VaultItem } from "../shared/types.ts";
+import { requiresReprompt, type VaultItem } from "../shared/types.ts";
 
 const LINE_BREAK = /\r\n|[\n\r\u0085\u2028\u2029]/;
 
@@ -38,6 +38,9 @@ function kindValues(item: VaultItem): Array<string | null | undefined> {
 export function vaultItemSubtitle(item: VaultItem): string | null {
   if (item.cipherType.startsWith("other:")) {
     return null;
+  }
+  if (requiresReprompt(item)) {
+    return first(kindValues(item));
   }
   return first([
     ...kindValues(item),

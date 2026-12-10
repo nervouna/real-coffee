@@ -113,3 +113,29 @@ test("unknown types give null, nothing usable gives null, an SSH key falls back 
   assert.equal(vaultItemSubtitle(makeItem({})), null);
   assert.equal(vaultItemSubtitle(makeItem({ cipherType: "sshKey", notes: "key note" })), "key note");
 });
+
+test("a reprompt item never shows its notes or custom fields, only its kind's own values", () => {
+  const note = makeItem({
+    reprompt: 1,
+    notes: "secret note line",
+    fields: [field("text", "secret field")],
+  });
+  assert.equal(vaultItemSubtitle(note), null);
+  const bareLogin = makeItem({
+    cipherType: "login",
+    login: login(null),
+    secureNote: null,
+    reprompt: 1,
+    notes: "secret note line",
+    fields: [field("text", "secret field")],
+  });
+  assert.equal(vaultItemSubtitle(bareLogin), null);
+  const namedLogin = makeItem({
+    cipherType: "login",
+    login: login("octocat"),
+    secureNote: null,
+    reprompt: 1,
+    notes: "secret note line",
+  });
+  assert.equal(vaultItemSubtitle(namedLogin), "octocat");
+});
