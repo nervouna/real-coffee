@@ -6,8 +6,8 @@ use crate::crypto::{
 };
 use crate::error::CoreError;
 use crate::model::{
-    CipherType, Fido2Credential, Field, Login, LoginUri, NewVaultItem, PasswordHistory, VaultCard,
-    VaultField, VaultIdentity, VaultLogin, VaultLoginUri, VaultSshKey,
+    Cipher, CipherType, Fido2Credential, Field, Login, LoginUri, NewVaultItem, PasswordHistory,
+    VaultCard, VaultField, VaultIdentity, VaultItem, VaultLogin, VaultLoginUri, VaultSshKey,
 };
 use crate::secret::{SecretBytes, SecretString};
 use crate::storage::{AccountRecord, VaultStorage};
@@ -2506,4 +2506,140 @@ async fn signed_out_engine_reports_signed_out_for_an_expected_epoch() {
         Err(CoreError::SignedOut)
     ));
     assert_eq!(request_count(&server).await, before);
+}
+
+fn corrupt_cipher(id: &str, user_key: &UserKey, deleted: bool) -> Cipher {
+    let mut value = json!({
+        "object": "cipher",
+        "id": id,
+        "type": 1,
+        "name": "not-an-encstring",
+        "favorite": false,
+        "revisionDate": "2026-01-01T00:00:00Z",
+        "login": { "username": enc(user_key, "corrupt-user") }
+    });
+    if deleted {
+        value["deletedDate"] = json!("2026-02-01T00:00:00Z");
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+fn sorted_ids(items: &[VaultItem]) -> Vec<String> {
+    let mut ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn unreadable_ciphers_are_skipped_by_every_list_and_named_by_unreadable_item_ids() {
+    let server = MockServer::start().await;
+    let (engine, user_key) =
+        setup_synced_engine(&server, "skip@example.com", "pw-skip-unreadable").await;
+    let readable_before = sorted_ids(&engine.list_all_items().unwrap());
+    assert_ne!(readable_before, Vec::<String>::new());
+    assert_eq!(engine.unreadable_item_ids().unwrap(), Vec::<String>::new());
+
+    engine
+        .storage()
+        .upsert_cipher(&corrupt_cipher("corrupt-live", &user_key, false))
+        .unwrap();
+    engine
+        .storage()
+        .upsert_cipher(&corrupt_cipher("corrupt-deleted", &user_key, true))
+        .unwrap();
+    let stored_before = cached_cipher_ids(&engine);
+
+    assert_eq!(
+        sorted_ids(&engine.list_all_items().unwrap()),
+        readable_before
+    );
+    assert_eq!(
+        sorted_ids(&engine.list_items().unwrap()),
+        sorted_ids(
+            &engine
+                .list_all_items()
+                .unwrap()
+                .into_iter()
+                .filter(|item| item.deleted_date.is_none())
+                .collect::<Vec<_>>()
+        )
+    );
+    assert!(
+        engine
+            .list_deleted_items()
+            .unwrap()
+            .iter()
+            .all(|item| !item.id.starts_with("corrupt-"))
+    );
+    let mut unreadable = engine.unreadable_item_ids().unwrap();
+    unreadable.sort();
+    assert_eq!(unreadable, vec!["corrupt-deleted", "corrupt-live"]);
+
+    assert!(matches!(
+        engine.get_item("corrupt-live"),
+        Err(CoreError::Crypto(_) | CoreError::Serialization(_) | CoreError::InvalidInput(_))
+    ));
+    assert_eq!(cached_cipher_ids(&engine), stored_before);
+    assert!(
+        engine
+            .storage()
+            .get_cipher("corrupt-live")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn unreadable_cipher_key_is_skipped_like_any_other_unreadable_cipher() {
+    let server = MockServer::start().await;
+    let (engine, user_key) =
+        setup_synced_engine(&server, "skipkey@example.com", "pw-skip-key").await;
+    let readable_before = sorted_ids(&engine.list_all_items().unwrap());
+    let wrong_key = UserKey::generate().unwrap();
+    let cipher: Cipher = serde_json::from_value(json!({
+        "object": "cipher",
+        "id": "bad-cipher-key",
+        "type": 1,
+        "name": enc(&user_key, "Looks fine"),
+        "favorite": false,
+        "revisionDate": "2026-01-01T00:00:00Z",
+        "key": enc(&wrong_key, "0123456789012345678901234567890123456789012345678901234567890123")
+    }))
+    .unwrap();
+    engine.storage().upsert_cipher(&cipher).unwrap();
+
+    assert_eq!(
+        sorted_ids(&engine.list_all_items().unwrap()),
+        readable_before
+    );
+    assert_eq!(
+        engine.unreadable_item_ids().unwrap(),
+        vec!["bad-cipher-key".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn locked_engine_still_fails_every_list_and_unreadable_item_ids() {
+    let server = MockServer::start().await;
+    let (engine, user_key) =
+        setup_synced_engine(&server, "skiplock@example.com", "pw-skip-lock").await;
+    engine
+        .storage()
+        .upsert_cipher(&corrupt_cipher("corrupt-live", &user_key, false))
+        .unwrap();
+    engine.lock().unwrap();
+
+    assert!(matches!(engine.list_items(), Err(CoreError::VaultLocked)));
+    assert!(matches!(
+        engine.list_deleted_items(),
+        Err(CoreError::VaultLocked)
+    ));
+    assert!(matches!(
+        engine.list_all_items(),
+        Err(CoreError::VaultLocked)
+    ));
+    assert!(matches!(
+        engine.unreadable_item_ids(),
+        Err(CoreError::VaultLocked)
+    ));
 }
