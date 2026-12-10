@@ -777,7 +777,8 @@ public final class NativeMessagingDispatcher {
             hasTotp: summaryHasTotp(item),
             score: hit.score,
             domainMatched: hit.domainMatched,
-            matchedFields: hit.matchedFields.map(matchedFieldString)
+            matchedFields: hit.matchedFields.map(matchedFieldString),
+            subtitle: VaultItemSubtitle.text(for: item)
         )
     }
 

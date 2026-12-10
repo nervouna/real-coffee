@@ -324,6 +324,29 @@ public struct NativeVaultItemSummary: Codable, Sendable, Equatable {
     public let score: Int64
     public let domainMatched: Bool
     public let matchedFields: [String]
+    public let subtitle: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, cipherType, folderId, favorite, reprompt, username, uris, hasTotp
+        case score, domainMatched, matchedFields, subtitle
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(cipherType, forKey: .cipherType)
+        try container.encodeIfPresent(folderId, forKey: .folderId)
+        try container.encode(favorite, forKey: .favorite)
+        try container.encodeIfPresent(reprompt, forKey: .reprompt)
+        try container.encodeIfPresent(username, forKey: .username)
+        try container.encode(uris, forKey: .uris)
+        try container.encode(hasTotp, forKey: .hasTotp)
+        try container.encode(score, forKey: .score)
+        try container.encode(domainMatched, forKey: .domainMatched)
+        try container.encode(matchedFields, forKey: .matchedFields)
+        try container.encode(subtitle, forKey: .subtitle)
+    }
 }
 
 public struct NativeRepromptItemSummary: Codable, Sendable, Equatable {

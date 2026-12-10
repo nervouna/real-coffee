@@ -27,7 +27,7 @@ final class RepromptHost {
     let dispatcher: NativeMessagingDispatcher
     private var requestCount = 0
 
-    init() async throws {
+    init(items: [FfiVaultItem]? = nil) async throws {
         tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-reprompt-\(UUID().uuidString)", isDirectory: true)
         let environment = AppEnvironment(
@@ -37,7 +37,7 @@ final class RepromptHost {
         let keychain = KeychainStore(service: environment.keychainService, accessGroup: nil, backend: keychainBackend)
         biometrics.attach(to: keychainBackend)
         let engine = self.engine
-        engine.storedItems = [Self.repromptItem(), Self.plainItem()]
+        engine.storedItems = items ?? [Self.repromptItem(), Self.plainItem()]
         store = VaultStore(
             environment: environment,
             keychainStore: keychain,
