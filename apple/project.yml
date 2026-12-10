@@ -36,8 +36,17 @@ targets:
           destination: wrapper
           subpath: Contents/Helpers
         codeSign: true
+    postBuildScripts:
+      - name: Bundle Chrome Extension
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ "${CONFIGURATION}" != "Release" ]; then
+            exit 0
+          fi
+          python3 "${SRCROOT}/../scripts/bundle_extension.py" copy "${SRCROOT}/../extension/dist" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/ChromeExtension"
     settings:
       base:
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
         PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT)
         PRODUCT_NAME: RealCoffee
         MACOSX_DEPLOYMENT_TARGET: "14.0"

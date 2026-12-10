@@ -306,6 +306,7 @@ class CleanupWorktreesTest(unittest.TestCase):
             "test_verify_release.py",
             "test_bundle_versions.py",
             "test_sparkle_sign.py",
+            "test_bundle_extension.py",
             "test_publish_appcast.py",
         ):
             (sandbox / "scripts" / name).write_text(
