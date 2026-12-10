@@ -24,6 +24,10 @@ required_files=(
   "popup.css"
   "offscreen.html"
   "offscreen.js"
+  "icons/icon-16.png"
+  "icons/icon-32.png"
+  "icons/icon-48.png"
+  "icons/icon-128.png"
 )
 
 for rel in "${required_files[@]}"; do

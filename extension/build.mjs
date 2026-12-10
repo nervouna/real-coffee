@@ -72,8 +72,13 @@ const staticCopies = [
     path.join(distDir, "offscreen.html"),
   ],
   [wasmSrc, path.join(distDir, "wasm", "rc_wasm.wasm")],
+  ...[16, 32, 48, 128].map((size) => [
+    path.join(extensionDir, "icons", `icon-${size}.png`),
+    path.join(distDir, "icons", `icon-${size}.png`),
+  ]),
 ];
 
 for (const [src, dst] of staticCopies) {
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
   fs.copyFileSync(src, dst);
 }

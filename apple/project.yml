@@ -26,6 +26,7 @@ targets:
       - path: RealCoffeeApp
         excludes:
           - Info.plist
+      - path: AppIcon.icon
     dependencies:
       - package: RealCoffeeKit
       - package: Sparkle
@@ -49,6 +50,7 @@ targets:
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT)
         PRODUCT_NAME: RealCoffee
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: RealCoffeeApp/Info.plist
@@ -155,6 +157,7 @@ targets:
         excludes:
           - Info.plist
           - RealCoffeeiOS.entitlements
+      - path: AppIcon.icon
       - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
       - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
       - path: RealCoffeeApp/ViewModels/ItemEditorViewModel.swift
@@ -167,6 +170,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.ios
         PRODUCT_NAME: RealCoffeeiOS
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
