@@ -181,4 +181,161 @@ struct MainWindowRepromptTests {
         #expect(viewModel.presentedEditorMode?.id == "edit-github")
         #expect(harness.engine.verifyMasterPasswordCallCount == 0)
     }
+
+    private static let sshPrivateKey = "ssh-private-key-material-0123"
+
+    @MainActor
+    private static func sshHarness(reprompt: UInt8?) async throws -> TestStoreHarness {
+        var key = TestFixtures.sshKey(id: "ssh", name: "Server Key")
+        key.reprompt = reprompt
+        let harness = try await signedInHarness(items: [key, TestFixtures.login(id: "github", name: "GitHub")])
+        harness.engine.storedSshPrivateKeys = ["ssh": sshPrivateKey]
+        return harness
+    }
+
+    @Test
+    @MainActor
+    func theSshPrivateKeyOfARepromptItemIsFetchedOnlyAfterVerification() async throws {
+        let harness = try await Self.sshHarness(reprompt: 1)
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "ssh"
+        let ssh = try Self.item("ssh", in: harness.store)
+
+        #expect(!(await viewModel.revealSshPrivateKey(of: ssh, store: harness.store)))
+        #expect(!(await viewModel.copySshPrivateKey(of: ssh, store: harness.store)))
+        #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == nil)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(harness.engine.sshPrivateKeyCallCount == 0)
+
+        viewModel.repromptPassword = Self.masterPassword
+        #expect(await viewModel.submitRepromptPassword(for: ssh, store: harness.store))
+        #expect(harness.engine.sshPrivateKeyCallCount == 0)
+
+        #expect(await viewModel.revealSshPrivateKey(of: ssh, store: harness.store))
+        #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == Self.sshPrivateKey)
+        #expect(await viewModel.copySshPrivateKey(of: ssh, store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == Self.sshPrivateKey)
+        #expect(harness.engine.sshPrivateKeyCallCount == 2)
+
+        viewModel.hideSshPrivateKey()
+        #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == nil)
+    }
+
+    @Test
+    @MainActor
+    func theSshPrivateKeyOfAnItemWithoutRepromptIsFetchedOnReveal() async throws {
+        let harness = try await Self.sshHarness(reprompt: nil)
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "ssh"
+        let ssh = try Self.item("ssh", in: harness.store)
+
+        #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == nil)
+        #expect(harness.engine.sshPrivateKeyCallCount == 0)
+        #expect(await viewModel.revealSshPrivateKey(of: ssh, store: harness.store))
+        #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == Self.sshPrivateKey)
+        #expect(harness.engine.sshPrivateKeyCallCount == 1)
+        #expect(harness.engine.verifyMasterPasswordCallCount == 0)
+    }
+
+    @Test
+    @MainActor
+    func theSshPublicKeyAndFingerprintNeedNoVerification() async throws {
+        let harness = try await Self.sshHarness(reprompt: 1)
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "ssh"
+        let ssh = try Self.item("ssh", in: harness.store)
+
+        #expect(!viewModel.isRevealed(ssh, store: harness.store))
+        #expect(viewModel.copySshPublicKey(of: ssh, store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakePublicKey")
+        #expect(viewModel.copySshFingerprint(of: ssh, store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == "SHA256:fakeFingerprint")
+        #expect(harness.engine.verifyMasterPasswordCallCount == 0)
+        #expect(harness.engine.sshPrivateKeyCallCount == 0)
+
+        let github = try Self.item("github", in: harness.store)
+        #expect(!viewModel.copySshPublicKey(of: github, store: harness.store))
+        #expect(!viewModel.copySshFingerprint(of: github, store: harness.store))
+    }
+
+    @Test
+    @MainActor
+    func aRevealedSshPrivateKeyIsDroppedOnSelectingAnotherItemOrLocking() async throws {
+        let harness = try await Self.sshHarness(reprompt: nil)
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "ssh"
+        let ssh = try Self.item("ssh", in: harness.store)
+
+        #expect(await viewModel.revealSshPrivateKey(of: ssh, store: harness.store))
+        viewModel.selectedItemId = "github"
+        viewModel.selectedItemId = "ssh"
+        #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == nil)
+
+        #expect(await viewModel.revealSshPrivateKey(of: ssh, store: harness.store))
+        try await harness.store.lock()
+        #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == nil)
+        #expect(!(await viewModel.revealSshPrivateKey(of: ssh, store: harness.store)))
+        #expect(!(await viewModel.copySshPrivateKey(of: ssh, store: harness.store)))
+        try await harness.store.unlockWithPassword(Self.masterPassword)
+        #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == nil)
+    }
+
+    @Test
+    @MainActor
+    func aRevealedSshPrivateKeyIsDroppedWhenSyncReplacesTheKey() async throws {
+        let harness = try await Self.sshHarness(reprompt: nil)
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "ssh"
+        let ssh = try Self.item("ssh", in: harness.store)
+        #expect(await viewModel.revealSshPrivateKey(of: ssh, store: harness.store))
+
+        var replaced = TestFixtures.sshKey(
+            id: "ssh",
+            name: "Server Key",
+            publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplacedPublicKey",
+            fingerprint: "SHA256:replacedFingerprint"
+        )
+        replaced.revisionDate = "2026-12-09T00:00:00Z"
+        harness.engine.storedItems = [replaced, TestFixtures.login(id: "github", name: "GitHub")]
+        harness.engine.storedSshPrivateKeys = ["ssh": "ssh-private-key-material-replaced"]
+        await viewModel.sync(store: harness.store)
+
+        #expect(viewModel.selectedItemId == "ssh")
+        let current = try Self.item("ssh", in: harness.store)
+        #expect(current == replaced)
+        #expect(viewModel.revealedSshPrivateKey(of: current, store: harness.store) == nil)
+        #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == nil)
+        #expect(await viewModel.revealSshPrivateKey(of: current, store: harness.store))
+        #expect(viewModel.revealedSshPrivateKey(of: current, store: harness.store) == "ssh-private-key-material-replaced")
+    }
+
+    @Test
+    @MainActor
+    func aRevealedSshPrivateKeyIsDroppedWhenTheItemIsEditedLocally() async throws {
+        let harness = try await Self.sshHarness(reprompt: 1)
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "ssh"
+        let ssh = try Self.item("ssh", in: harness.store)
+        viewModel.repromptPassword = Self.masterPassword
+        #expect(await viewModel.submitRepromptPassword(for: ssh, store: harness.store))
+        #expect(await viewModel.revealSshPrivateKey(of: ssh, store: harness.store))
+
+        var edited = ssh
+        edited.sshKey = FfiVaultSshKey(
+            publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEditedPublicKey",
+            keyFingerprint: "SHA256:editedFingerprint"
+        )
+        _ = try await harness.store.updateItem(edited)
+
+        let current = try Self.item("ssh", in: harness.store)
+        #expect(current == edited)
+        #expect(viewModel.revealedSshPrivateKey(of: current, store: harness.store) == nil)
+        #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == nil)
+    }
 }
