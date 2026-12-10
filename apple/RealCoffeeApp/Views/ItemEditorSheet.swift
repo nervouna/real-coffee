@@ -168,14 +168,24 @@ struct ItemEditorSheet: View {
     private var sshKeySection: some View {
         Section("SSH Key") {
             HStack {
-                SecureField(
-                    "Private Key",
-                    text: Binding(
-                        get: { viewModel.sshPrivateKey },
-                        set: { viewModel.setSshPrivateKey($0) }
+                if viewModel.sshPrivateKey.isEmpty {
+                    SecureField(
+                        "Private Key",
+                        text: Binding(
+                            get: { viewModel.sshPrivateKey },
+                            set: { viewModel.setSshPrivateKey($0) }
+                        )
                     )
-                )
-                .romanOnlyInput()
+                    .romanOnlyInput()
+                } else {
+                    LabeledContent("Private Key") {
+                        Text(String(repeating: "\u{2022}", count: 12))
+                            .lineLimit(1)
+                    }
+                    Button("Clear") {
+                        viewModel.setSshPrivateKey("")
+                    }
+                }
                 Button("Generate") {
                     viewModel.generateSshKey()
                 }
@@ -189,7 +199,8 @@ struct ItemEditorSheet: View {
                 LabeledContent("Public Key") {
                     Text(publicKey)
                         .textSelection(.enabled)
-                        .lineLimit(3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
             if let fingerprint = viewModel.sshFingerprint {
