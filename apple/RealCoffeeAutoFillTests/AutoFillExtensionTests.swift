@@ -641,7 +641,8 @@ private func makeAutoFillLogin(
     totp: String? = nil,
     uris: [(String?, UInt8?)] = [],
     favorite: Bool = false,
-    reprompt: UInt8? = nil
+    reprompt: UInt8? = nil,
+    isApiCredential: Bool = false
 ) -> FfiVaultItem {
     FfiVaultItem(
         id: id,
@@ -669,7 +670,8 @@ private func makeAutoFillLogin(
         collectionIds: [],
         revisionDate: nil,
         creationDate: nil,
-        deletedDate: nil
+        deletedDate: nil,
+        isApiCredential: isApiCredential
     )
 }
 
@@ -1005,6 +1007,55 @@ struct AutoFillExtensionTests {
         )
         controller.provideCredentialWithoutUserInteraction(for: missingRequest)
         #expect(responder.cancelledErrors.last?.code == ASExtensionError.credentialIdentityNotFound.rawValue)
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func anApiCredentialIsAbsentFromEveryAutoFillListWhileAPlainLoginBesideItStays(oneTimeCodeMode: Bool) async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let passkey = try makeAutoFillPasskeyFixture(rpId: "example.com", itemId: "api-1", itemName: "API Key")
+        var api = passkey.item
+        api.login?.totp = "GEZDGNBVGY3TQOJQ"
+        api.isApiCredential = true
+        let plain = makeAutoFillLogin(
+            id: "plain-1",
+            name: "Plain",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://example.com", nil)]
+        )
+        let otherApi = makeAutoFillLogin(
+            id: "api-2",
+            name: "Other API Key",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://elsewhere.example", nil)],
+            isApiCredential: true
+        )
+        harness.engine.storedItems = [api, plain, otherApi]
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let passkeyParameters = AutoFillPasskeyRequestParameters(
+            relyingPartyIdentifier: "example.com",
+            clientDataHash: passkey.clientDataHash,
+            userVerificationPreference: .preferred,
+            allowedCredentials: []
+        )
+        await viewModel.prepare(
+            serviceIdentifiers: [ASCredentialServiceIdentifier(identifier: "example.com", type: .domain)],
+            passkeyParameters: oneTimeCodeMode ? nil : passkeyParameters,
+            oneTimeCodeTarget: oneTimeCodeMode ? .list : nil,
+            responder: responder
+        )
+
+        #expect(harness.store.status == .unlocked)
+        #expect(viewModel.activeLoginItems.map(\.id) == ["plain-1"])
+        #expect(viewModel.matchedItems.map(\.id) == ["plain-1"])
+        #expect(viewModel.otherItems.isEmpty)
+        #expect(viewModel.searchResultItems.map(\.id) == ["plain-1"])
+        viewModel.searchQuery = "API"
+        #expect(viewModel.searchResultItems.isEmpty)
+        #expect(viewModel.matchingPasskeys.isEmpty)
     }
 
     @Test
