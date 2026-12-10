@@ -20,6 +20,7 @@ fn required_env(name: &str) -> TestResult<String> {
 async fn seeds_apple_e2e_account_with_one_login() -> TestResult {
     let base_url = ServerUrl::parse_loopback_http(&required_env("RC_VW_URL")?)?;
     let email = required_env("RC_APPLE_E2E_EMAIL")?;
+    let write_email = required_env("RC_APPLE_E2E_WRITE_EMAIL")?;
     let password = SecretString::new(required_env("RC_APPLE_E2E_PASSWORD")?);
     let http = reqwest::Client::new();
     let kdf = KdfConfig::Pbkdf2 {
@@ -31,6 +32,17 @@ async fn seeds_apple_e2e_account_with_one_login() -> TestResult {
         &http,
         &email,
         "Apple E2E User",
+        &password,
+        kdf,
+        None,
+    )
+    .await?;
+
+    register_user(
+        &base_url,
+        &http,
+        &write_email,
+        "Apple E2E Write User",
         &password,
         kdf,
         None,
