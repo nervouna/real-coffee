@@ -1757,15 +1757,11 @@ fn generated_ssh_key_creates_an_item_whose_public_half_and_private_key_read_back
             .mount(&fixture.server),
     );
 
-    let generated = engine.generate_ssh_key().unwrap();
+    let generated = generate_ssh_key().unwrap();
     assert!(generated.public_key.starts_with("ssh-ed25519 "));
     assert!(generated.fingerprint.starts_with("SHA256:"));
     let new_item = new_ssh_key_item("Generated Key", generated.clone());
-    assert_no_secret_window(
-        &generated.private_key,
-        &generated.public_key,
-        &format!("{new_item:?}"),
-    );
+    assert_no_secret_window(&generated.private_key, "", &format!("{new_item:?}"));
 
     let created = engine.create_item(new_item, None).unwrap();
     assert_no_secret_window(
@@ -1792,18 +1788,7 @@ fn generated_ssh_key_creates_an_item_whose_public_half_and_private_key_read_back
 
 #[test]
 fn ssh_key_import_rejects_passphrase_keys_and_debug_never_prints_private_key() {
-    let temp = TempDirGuard::new("ssh-import");
-    let engine = new_engine(
-        temp.db_path_str(),
-        "http://127.0.0.1:9".to_owned(),
-        "device-ssh-import".to_owned(),
-        "RealCoffee Test".to_owned(),
-    )
-    .unwrap();
-
-    let protected = engine
-        .import_ssh_key(ED25519_PASSPHRASE_FIXTURE.to_owned())
-        .unwrap_err();
+    let protected = import_ssh_key(ED25519_PASSPHRASE_FIXTURE.to_owned()).unwrap_err();
     assert!(matches!(protected, FfiError::InvalidInput { .. }));
     assert_no_secret_window(
         ED25519_PASSPHRASE_FIXTURE,
@@ -1811,27 +1796,26 @@ fn ssh_key_import_rejects_passphrase_keys_and_debug_never_prints_private_key() {
         &format!("{protected:?} {protected}"),
     );
 
-    let unreadable = engine
-        .import_ssh_key("not an ssh key at all, just some text".to_owned())
-        .unwrap_err();
+    let unreadable =
+        import_ssh_key("not an ssh key at all, just some text".to_owned()).unwrap_err();
     assert!(matches!(unreadable, FfiError::InvalidInput { .. }));
     assert!(!format!("{unreadable:?} {unreadable}").contains("just some text"));
 
-    let imported = engine.import_ssh_key(ED25519_FIXTURE.to_owned()).unwrap();
+    let imported = import_ssh_key(ED25519_FIXTURE.to_owned()).unwrap();
     assert!(imported.public_key.starts_with("ssh-ed25519 "));
     assert!(imported.fingerprint.starts_with("SHA256:"));
-    let generated = engine.generate_ssh_key().unwrap();
+    let generated = generate_ssh_key().unwrap();
 
     for material in [imported, generated] {
         let debug = format!("{material:?}");
-        assert!(debug.contains(&material.public_key));
         assert!(debug.contains(&material.fingerprint));
-        let private_only = |text: &str| {
-            assert_no_secret_window(&material.private_key, &material.public_key, text);
-        };
-        private_only(&debug);
+        assert_no_secret_window(&material.private_key, "", &debug);
         let item = new_ssh_key_item("Key", material.clone());
-        private_only(&format!("{item:?}"));
-        private_only(&format!("{:?}", NewVaultItem::from(item)));
+        assert_no_secret_window(&material.private_key, "", &format!("{item:?}"));
+        assert_no_secret_window(
+            &material.private_key,
+            &material.public_key,
+            &format!("{:?}", NewVaultItem::from(item)),
+        );
     }
 }

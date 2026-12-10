@@ -551,7 +551,7 @@ impl fmt::Debug for FfiSshKeyMaterial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FfiSshKeyMaterial")
             .field("private_key", &REDACTED)
-            .field("public_key", &self.public_key)
+            .field("public_key", &REDACTED)
             .field("fingerprint", &self.fingerprint)
             .finish()
     }

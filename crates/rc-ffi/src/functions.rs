@@ -2,8 +2,9 @@ use crate::error::FfiError;
 use crate::types::{
     FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCreatePasskeyRequest,
     FfiCreatePasskeyResult, FfiFrecencyEntry, FfiPassphraseOptions, FfiPasswordAssessment,
-    FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiTotpCode, FfiUriMatchMode,
-    FfiVaultFido2Credential, FfiVaultItem, FfiVaultPasskeyEntry, FfiWatchtowerReport,
+    FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiSshKeyMaterial, FfiTotpCode,
+    FfiUriMatchMode, FfiVaultFido2Credential, FfiVaultItem, FfiVaultPasskeyEntry,
+    FfiWatchtowerReport,
 };
 use rc_core::generator::{PassphraseOptions, PasswordOptions};
 use rc_core::model::{VaultFido2Credential, VaultFolder, VaultItem};
@@ -37,6 +38,19 @@ pub fn generate_passphrase(options: FfiPassphraseOptions) -> Result<String, FfiE
     let core_opts = PassphraseOptions::try_from(options)?;
     let secret = rc_core::generator::generate_passphrase(&core_opts)?;
     Ok(secret.expose_secret().to_owned())
+}
+
+#[uniffi::export]
+pub fn generate_ssh_key() -> Result<FfiSshKeyMaterial, FfiError> {
+    let material = rc_core::crypto::ssh::generate_ed25519()?;
+    Ok(FfiSshKeyMaterial::from(material))
+}
+
+#[uniffi::export]
+pub fn import_ssh_key(private_key: String) -> Result<FfiSshKeyMaterial, FfiError> {
+    let private_key = SecretString::from(private_key);
+    let material = rc_core::crypto::ssh::import_openssh(private_key.expose_secret())?;
+    Ok(FfiSshKeyMaterial::from(material))
 }
 
 #[uniffi::export]
