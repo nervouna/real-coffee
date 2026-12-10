@@ -343,3 +343,254 @@ fn domain_models_redact_all_sensitive_fields_in_debug() {
     assert!(debug.contains("Display Title"));
     assert!(debug.contains("public-value"));
 }
+
+fn item_with(cipher_type: CipherType, fields: Vec<VaultField>) -> VaultItem {
+    VaultItem {
+        id: "item-1".to_owned(),
+        organization_id: None,
+        folder_id: None,
+        cipher_type,
+        name: "Item".to_owned(),
+        notes: None,
+        favorite: false,
+        reprompt: None,
+        fields,
+        login: (cipher_type == CipherType::LOGIN).then(VaultLogin::default),
+        secure_note: (cipher_type == CipherType::SECURE_NOTE).then(VaultSecureNote::default),
+        card: None,
+        identity: None,
+        ssh_key: None,
+        password_history: Vec::new(),
+        collection_ids: Vec::new(),
+        revision_date: None,
+        creation_date: None,
+        deleted_date: None,
+    }
+}
+
+fn marker() -> VaultField {
+    VaultField::text("Real Coffee kind", "api-credential")
+}
+
+fn marked_login_expiring(name: &str, value: &str) -> VaultItem {
+    item_with(
+        CipherType::LOGIN,
+        vec![marker(), VaultField::text(name, value)],
+    )
+}
+
+#[test]
+fn marker_on_a_login_makes_an_api_credential() {
+    assert!(item_with(CipherType::LOGIN, vec![marker()]).is_api_credential());
+    assert!(
+        item_with(
+            CipherType::LOGIN,
+            vec![VaultField::text("type", "jwt"), marker()]
+        )
+        .is_api_credential()
+    );
+}
+
+#[test]
+fn marker_on_a_secure_note_is_not_an_api_credential() {
+    assert!(!item_with(CipherType::SECURE_NOTE, vec![marker()]).is_api_credential());
+}
+
+#[test]
+fn hidden_marker_field_is_not_an_api_credential() {
+    let hidden = VaultField::hidden("Real Coffee kind", SecretString::new("api-credential"));
+    assert!(!item_with(CipherType::LOGIN, vec![hidden]).is_api_credential());
+}
+
+#[test]
+fn marker_with_another_value_or_name_is_not_an_api_credential() {
+    for field in [
+        VaultField::text("Real Coffee kind", "API-Credential"),
+        VaultField::text("Real Coffee kind", "api-credential "),
+        VaultField::text("Real Coffee kind", "ssh-key"),
+        VaultField::text("real coffee kind", "api-credential"),
+        VaultField::boolean("Real Coffee kind", "api-credential"),
+    ] {
+        assert!(!item_with(CipherType::LOGIN, vec![field]).is_api_credential());
+    }
+    assert!(!item_with(CipherType::LOGIN, Vec::new()).is_api_credential());
+}
+
+#[test]
+fn expiry_reads_iso_dates() {
+    assert_eq!(
+        marked_login_expiring("Expires", "2031-04-01").api_credential_expiry(),
+        CredentialDate::new(2031, 4, 1)
+    );
+}
+
+#[test]
+fn expiry_reads_the_1pux_importer_date_string() {
+    assert_eq!(
+        marked_login_expiring("expires", "Tue, 01 Apr 2031 12:01:00 GMT").api_credential_expiry(),
+        CredentialDate::new(2031, 4, 1)
+    );
+    assert_eq!(
+        marked_login_expiring("expires", "Fri, 01 Apr 2044 12:01:00 GMT").api_credential_expiry(),
+        CredentialDate::new(2044, 4, 1)
+    );
+    assert_eq!(
+        marked_login_expiring("Expires", "Sun, 29 Feb 2032 23:59:59 GMT").api_credential_expiry(),
+        CredentialDate::new(2032, 2, 29)
+    );
+}
+
+#[test]
+fn unparseable_expiry_is_no_expiry() {
+    for value in [
+        "",
+        "soon",
+        "2031-4-1",
+        "2031-04-01T00:00:00Z",
+        "2031-02-30",
+        "2031-13-01",
+        "+031-04-01",
+        "2031-04-\u{661}\u{661}",
+        "Tue, 01 Foo 2031 12:01:00 GMT",
+        "Tue, 31 Apr 2031 12:01:00 GMT",
+        "Tue, 01 Apr 2031 12:01:00 PST",
+        "Tue, 01 Apr 2031 GMT",
+        "01 Apr 2031",
+        "\u{65e5}\u{672c}\u{8a9e}\u{65e5}\u{672c}\u{8a9e}",
+    ] {
+        assert_eq!(
+            marked_login_expiring("Expires", value).api_credential_expiry(),
+            None,
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn expires_field_name_matches_case_insensitively() {
+    for name in ["Expires", "expires", "EXPIRES", "eXpIrEs"] {
+        assert_eq!(
+            marked_login_expiring(name, "2030-01-31").api_credential_expiry(),
+            CredentialDate::new(2030, 1, 31),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        marked_login_expiring("Expires at", "2030-01-31").api_credential_expiry(),
+        None
+    );
+}
+
+#[test]
+fn expiry_needs_a_text_field_on_an_api_credential() {
+    let hidden = item_with(
+        CipherType::LOGIN,
+        vec![
+            marker(),
+            VaultField::hidden("Expires", SecretString::new("2030-01-31")),
+        ],
+    );
+    assert_eq!(hidden.api_credential_expiry(), None);
+    let unmarked = item_with(
+        CipherType::LOGIN,
+        vec![VaultField::text("expires", "2030-01-31")],
+    );
+    assert_eq!(unmarked.api_credential_expiry(), None);
+}
+
+#[test]
+fn first_expires_field_wins() {
+    let item = item_with(
+        CipherType::LOGIN,
+        vec![
+            marker(),
+            VaultField::text("Expires", "2030-01-31"),
+            VaultField::text("expires", "2040-01-31"),
+        ],
+    );
+    assert_eq!(
+        item.api_credential_expiry(),
+        CredentialDate::new(2030, 1, 31)
+    );
+}
+
+#[test]
+fn credential_date_validates_orders_and_counts_days() {
+    assert_eq!(CredentialDate::new(2031, 2, 29), None);
+    assert_eq!(CredentialDate::new(2031, 0, 1), None);
+    assert_eq!(CredentialDate::new(2031, 1, 0), None);
+    assert_eq!(CredentialDate::new(0, 1, 1), None);
+    assert_eq!(CredentialDate::new(10_000, 1, 1), None);
+    assert!(CredentialDate::new(2000, 2, 29).is_some());
+    assert_eq!(CredentialDate::new(1900, 2, 29), None);
+
+    let start = CredentialDate::new(2030, 12, 31).unwrap();
+    let next_year = CredentialDate::new(2031, 1, 1).unwrap();
+    let earlier_month = CredentialDate::new(2030, 1, 31).unwrap();
+    assert!(start < next_year);
+    assert!(earlier_month < start);
+    assert_eq!(start.plus_days(1), Some(next_year));
+    assert_eq!(next_year.plus_days(-1), Some(start));
+    assert_eq!(start.days_until(next_year), 1);
+    assert_eq!(next_year.days_until(start), -1);
+    assert_eq!(
+        CredentialDate::new(2024, 2, 28).unwrap().plus_days(1),
+        CredentialDate::new(2024, 2, 29)
+    );
+    assert_eq!(
+        CredentialDate::new(2024, 1, 1)
+            .unwrap()
+            .days_until(CredentialDate::new(2025, 1, 1).unwrap()),
+        366
+    );
+    assert_eq!(
+        CredentialDate::new(2026, 12, 11).unwrap().plus_days(30),
+        CredentialDate::new(2027, 1, 10)
+    );
+    assert_eq!(
+        CredentialDate::new(9999, 12, 31).unwrap().plus_days(1),
+        None
+    );
+    assert_eq!(CredentialDate::new(1, 1, 1).unwrap().plus_days(-1), None);
+    assert_eq!(start.plus_days(i64::MAX), None);
+    assert_eq!(start.year(), 2030);
+    assert_eq!(start.month(), 12);
+    assert_eq!(start.day(), 31);
+}
+
+#[test]
+fn credential_date_displays_as_iso_and_parses_back() {
+    let date = CredentialDate::new(812, 3, 4).unwrap();
+    assert_eq!(date.to_string(), "0812-03-04");
+    assert_eq!(CredentialDate::parse("0812-03-04"), Some(date));
+}
+
+#[test]
+fn api_credential_builder_orders_marker_expiry_then_extra_fields() {
+    let login = VaultLogin {
+        username: Some("AKIAEXAMPLE".to_owned()),
+        password: Some(SecretString::new("rc-core-api-credential-secret")),
+        ..VaultLogin::default()
+    };
+    let extra = vec![
+        VaultField::hidden("Session token", SecretString::new("tok")),
+        VaultField::text("Account ID", "1234"),
+    ];
+    let item = NewVaultItem::api_credential(
+        "AWS",
+        login.clone(),
+        CredentialDate::new(2031, 4, 1),
+        extra.clone(),
+    );
+    assert_eq!(item.cipher_type, CipherType::LOGIN);
+    assert_eq!(item.name, "AWS");
+    assert_eq!(item.login, Some(login.clone()));
+    let mut expected = vec![marker(), VaultField::text("Expires", "2031-04-01")];
+    expected.extend(extra.clone());
+    assert_eq!(item.fields, expected);
+
+    let without_expiry = NewVaultItem::api_credential("AWS", login, None, extra.clone());
+    let mut expected = vec![marker()];
+    expected.extend(extra);
+    assert_eq!(without_expiry.fields, expected);
+}
