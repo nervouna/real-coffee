@@ -621,12 +621,26 @@ impl VaultEngine {
         let ciphers = self.storage.list_ciphers()?;
         let mut items = Vec::with_capacity(ciphers.len());
         for cipher in &ciphers {
-            let item = decrypt_cipher(cipher, user_key)?;
-            if predicate(&item) {
+            if let Some(item) = decrypt_readable_cipher(cipher, user_key)?
+                && predicate(&item)
+            {
                 items.push(item);
             }
         }
         Ok(items)
+    }
+
+    pub fn unreadable_item_ids(&self) -> Result<Vec<String>, CoreError> {
+        let guard = self.read_state()?;
+        let user_key = unlocked_key(&guard)?;
+        let ciphers = self.storage.list_ciphers()?;
+        let mut ids = Vec::new();
+        for cipher in &ciphers {
+            if decrypt_readable_cipher(cipher, user_key)?.is_none() {
+                ids.push(cipher.id.clone());
+            }
+        }
+        Ok(ids)
     }
 
     pub fn get_item(&self, item_id: &str) -> Result<VaultItem, CoreError> {
@@ -1051,6 +1065,29 @@ fn decrypt_user_key_with_password(
     let stretched = stretch_master_key(&master_key)?;
     let parsed_key = EncString::parse(&account.encrypted_user_key)?;
     Ok(UserKey::decrypt(&parsed_key, &stretched).ok())
+}
+
+fn decrypt_readable_cipher(
+    cipher: &crate::model::Cipher,
+    user_key: &UserKey,
+) -> Result<Option<VaultItem>, CoreError> {
+    match decrypt_cipher(cipher, user_key) {
+        Ok(item) => Ok(Some(item)),
+        Err(CoreError::Crypto(_) | CoreError::Serialization(_) | CoreError::InvalidInput(_)) => {
+            Ok(None)
+        }
+        Err(
+            err @ (CoreError::Network(_)
+            | CoreError::Auth(_)
+            | CoreError::Api { .. }
+            | CoreError::Storage(_)
+            | CoreError::VaultLocked
+            | CoreError::SignedOut
+            | CoreError::Conflict(_)
+            | CoreError::NotFound(_)
+            | CoreError::InvalidMasterPassword),
+        ) => Err(err),
+    }
 }
 
 fn unlocked_key(guard: &InnerState) -> Result<&UserKey, CoreError> {
