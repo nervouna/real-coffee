@@ -315,6 +315,7 @@ fn keyed_password_tag(key: &[u8; 32], password: &SecretString) -> [u8; 32] {
     out
 }
 
+#[cfg(any(feature = "native", test))]
 fn date_from_unix_seconds(secs: u64) -> Option<CredentialDate> {
     CredentialDate::new(1970, 1, 1)?.plus_days(i64::try_from(secs / 86_400).ok()?)
 }
