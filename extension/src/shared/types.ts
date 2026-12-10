@@ -133,6 +133,8 @@ export interface VaultItem {
   revisionDate: string | null;
   creationDate: string | null;
   deletedDate: string | null;
+  isApiCredential?: boolean;
+  apiCredentialExpiry?: string | null;
 }
 
 export interface VaultItemSummary {
@@ -302,12 +304,20 @@ export interface ReusedPasswordGroup {
   items: WatchtowerItemRef[];
 }
 
+export interface ExpiringCredential {
+  itemId: string;
+  itemName: string;
+  username: string | null;
+  expiry: string;
+}
+
 export interface WatchtowerReport {
   totalLogins: number;
   weakPasswords: WeakPasswordFinding[];
   reusedPasswordGroups: ReusedPasswordGroup[];
   missingTwoFactor: WatchtowerItemRef[];
   reusedItemCount: number;
+  expiringCredentials: ExpiringCredential[];
 }
 
 export interface CharClassRule {

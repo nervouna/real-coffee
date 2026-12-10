@@ -755,3 +755,174 @@ fn secret_json_redacts_debug_and_roundtrips_through_serde() {
     let parsed: SecretJson = serde_json::from_str(&json).unwrap();
     assert_eq!(&*parsed, "AQIDBAU=");
 }
+
+fn marked_login(id: &str, name: &str, expiry: Option<&str>) -> Value {
+    let mut fields = vec![json!({
+        "name": "Real Coffee kind",
+        "fieldType": 0,
+        "value": "api-credential"
+    })];
+    if let Some(expiry) = expiry {
+        fields.push(json!({ "name": "Expires", "fieldType": 0, "value": expiry }));
+    }
+    json!({
+        "id": id,
+        "cipherType": 1,
+        "name": name,
+        "fields": fields,
+        "login": {
+            "username": "svc",
+            "password": "tok",
+            "uris": [{ "uri": "https://api.example.com", "matchType": 0 }]
+        }
+    })
+}
+
+fn items_through_search(items: &Value) -> Value {
+    let searched = invoke("searchItems", &json!({ "items": items, "query": "" }));
+    assert_eq!(searched["ok"], json!(true));
+    let hits = searched["result"]["hits"].as_array().unwrap();
+    Value::Array(hits.iter().map(|hit| hit["item"].clone()).collect())
+}
+
+#[test]
+fn item_json_carries_api_credential_markers() {
+    let plain = json!({
+        "id": "p",
+        "cipherType": 1,
+        "name": "Plain",
+        "login": {
+            "username": "u",
+            "password": "pw",
+            "uris": [{ "uri": "https://api.example.com", "matchType": 0 }]
+        }
+    });
+    let items = items_through_search(&json!([
+        marked_login("m", "Marked", Some("2026-12-31")),
+        marked_login("n", "NoExpiry", None),
+        plain
+    ]));
+    let by_id = |id: &str| {
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == json!(id))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_id("m")["isApiCredential"], json!(true));
+    assert_eq!(by_id("m")["apiCredentialExpiry"], json!("2026-12-31"));
+    assert_eq!(by_id("n")["isApiCredential"], json!(true));
+    assert_eq!(by_id("n")["apiCredentialExpiry"], Value::Null);
+    assert_eq!(by_id("p")["isApiCredential"], json!(false));
+    assert_eq!(by_id("p")["apiCredentialExpiry"], Value::Null);
+}
+
+#[test]
+fn incoming_derived_api_credential_fields_are_ignored() {
+    let forged = json!({
+        "id": "f",
+        "cipherType": 1,
+        "name": "Forged",
+        "isApiCredential": true,
+        "apiCredentialExpiry": "2026-01-01",
+        "login": {
+            "username": "u",
+            "password": "pw",
+            "uris": [{ "uri": "https://api.example.com", "matchType": 0 }]
+        }
+    });
+    let items = items_through_search(&json!([forged]));
+    assert_eq!(items[0]["isApiCredential"], json!(false));
+    assert_eq!(items[0]["apiCredentialExpiry"], Value::Null);
+}
+
+#[test]
+fn new_api_credential_builder_round_trips() {
+    let built = invoke(
+        "newApiCredential",
+        &json!({
+            "name": "Stripe",
+            "login": {
+                "username": "svc",
+                "password": "tok",
+                "uris": [{ "uri": "https://api.example.com", "matchType": 0 }]
+            },
+            "expiry": "2027-03-04",
+            "extraFields": [{ "name": "Scope", "fieldType": 0, "value": "read" }]
+        }),
+    );
+    assert_eq!(built["ok"], json!(true));
+    let mut item = built["result"]["item"].clone();
+    assert_eq!(item["name"], json!("Stripe"));
+    assert_eq!(item["cipherType"], json!(1));
+    item["id"] = json!("built");
+    let items = items_through_search(&json!([item]));
+    assert_eq!(items[0]["isApiCredential"], json!(true));
+    assert_eq!(items[0]["apiCredentialExpiry"], json!("2027-03-04"));
+    assert!(
+        items[0]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == json!("Scope") && f["value"] == json!("read"))
+    );
+}
+
+#[test]
+fn new_api_credential_builder_without_expiry_and_with_bad_expiry() {
+    let login = json!({ "username": "svc", "password": "tok" });
+    let built = invoke(
+        "newApiCredential",
+        &json!({ "name": "NoExpiry", "login": login }),
+    );
+    assert_eq!(built["ok"], json!(true));
+    let mut item = built["result"]["item"].clone();
+    item["id"] = json!("x");
+    item["login"]["uris"] = json!([{ "uri": "https://api.example.com", "matchType": 0 }]);
+    let items = items_through_search(&json!([item]));
+    assert_eq!(items[0]["isApiCredential"], json!(true));
+    assert_eq!(items[0]["apiCredentialExpiry"], Value::Null);
+
+    for bad in ["2027-02-30", "tomorrow", ""] {
+        let rejected = invoke(
+            "newApiCredential",
+            &json!({ "name": "Bad", "login": login, "expiry": bad }),
+        );
+        assert_eq!(rejected["ok"], json!(false), "{bad}");
+    }
+}
+
+#[test]
+fn analyze_vault_with_today_lists_expiring_credentials() {
+    let items = json!([
+        marked_login("soon", "Soon", Some("2026-12-20")),
+        marked_login("later", "Later", Some("2027-12-20")),
+        marked_login("past", "Past", Some("2026-12-01"))
+    ]);
+    let report = invoke(
+        "analyzeVault",
+        &json!({ "items": items, "today": "2026-12-11" }),
+    );
+    assert_eq!(report["ok"], json!(true));
+    let expiring = report["result"]["report"]["expiringCredentials"]
+        .as_array()
+        .unwrap();
+    let ids: Vec<&str> = expiring
+        .iter()
+        .map(|entry| entry["itemId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["past", "soon"]);
+    assert_eq!(expiring[1]["itemName"], json!("Soon"));
+    assert_eq!(expiring[1]["username"], json!("svc"));
+    assert_eq!(expiring[1]["expiry"], json!("2026-12-20"));
+}
+
+#[test]
+fn analyze_vault_refuses_invalid_today() {
+    for bad in ["2026-13-01", "today", ""] {
+        let report = invoke("analyzeVault", &json!({ "items": [], "today": bad }));
+        assert_eq!(report["ok"], json!(false), "{bad}");
+    }
+}

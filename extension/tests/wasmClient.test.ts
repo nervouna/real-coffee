@@ -273,3 +273,48 @@ test("WasmClient uses WebAssembly.instantiateStreaming when available and redact
     });
   }
 });
+
+test("WasmClient.analyzeVault sends today's UTC date unless one is given", async () => {
+  const client = await WasmClient.fromBytes(readBuiltWasmBytes());
+  const sent: Array<{ method: string; params: unknown }> = [];
+  const realInvoke = client.invoke.bind(client);
+  client.invoke = (async (method: string, params?: unknown, secrets?: readonly string[]) => {
+    sent.push({ method, params });
+    return realInvoke(method, params, secrets);
+  }) as typeof client.invoke;
+
+  await client.analyzeVault({ items: [] });
+  await client.analyzeVault({ items: [], today: "2030-01-02" });
+
+  const todayParam = (sent[0]?.params as { today?: string }).today;
+  assert.equal(sent[0]?.method, "analyzeVault");
+  assert.match(todayParam ?? "", /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(todayParam, new Date().toISOString().slice(0, 10));
+  assert.equal((sent[1]?.params as { today?: string }).today, "2030-01-02");
+});
+
+test("WasmClient builds API credentials and reports expiring ones", async () => {
+  const client = await WasmClient.fromBytes(readBuiltWasmBytes());
+  const built = await client.newApiCredential({
+    name: "Stripe",
+    login: { username: "svc", password: "tok_123" },
+    expiry: "2026-12-20",
+  });
+  const report = await client.analyzeVault({
+    items: [{ ...built.item, id: "api-1" }],
+    today: "2026-12-11",
+  });
+  assert.deepEqual(report.report.expiringCredentials, [
+    { itemId: "api-1", itemName: "Stripe", username: "svc", expiry: "2026-12-20" },
+  ]);
+
+  await assert.rejects(
+    client.newApiCredential({
+      name: "Bad",
+      login: { username: "svc", password: "tok_123" },
+      expiry: "not-a-date",
+    }),
+    WasmError,
+  );
+  await assert.rejects(client.analyzeVault({ items: [], today: "nope" }), WasmError);
+});

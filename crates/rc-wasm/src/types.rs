@@ -12,8 +12,8 @@ use rc_core::secret::SecretString;
 use rc_core::totp::TotpCode;
 use rc_core::uri::UriMatchMode;
 use rc_core::watchtower::{
-    PasswordAssessment, PasswordStrength, ReusedPasswordGroup, WatchtowerItemRef, WatchtowerReport,
-    WeakPasswordFinding, WeakPasswordReason,
+    ExpiringCredential, PasswordAssessment, PasswordStrength, ReusedPasswordGroup,
+    WatchtowerItemRef, WatchtowerReport, WeakPasswordFinding, WeakPasswordReason,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -655,6 +655,10 @@ pub struct WasmVaultItem {
     pub creation_date: Option<String>,
     #[serde(default)]
     pub deleted_date: Option<String>,
+    #[serde(default, skip_deserializing)]
+    pub is_api_credential: bool,
+    #[serde(default, skip_deserializing)]
+    pub api_credential_expiry: Option<String>,
 }
 
 impl fmt::Debug for WasmVaultItem {
@@ -678,6 +682,8 @@ impl fmt::Debug for WasmVaultItem {
             .field("revision_date", &self.revision_date)
             .field("creation_date", &self.creation_date)
             .field("deleted_date", &self.deleted_date)
+            .field("is_api_credential", &self.is_api_credential)
+            .field("api_credential_expiry", &self.api_credential_expiry)
             .finish()
     }
 }
@@ -707,6 +713,8 @@ impl From<&VaultItem> for WasmVaultItem {
             revision_date: value.revision_date.clone(),
             creation_date: value.creation_date.clone(),
             deleted_date: value.deleted_date.clone(),
+            is_api_credential: value.is_api_credential(),
+            api_credential_expiry: value.api_credential_expiry().map(|date| date.to_string()),
         }
     }
 }
@@ -1234,12 +1242,33 @@ impl From<&ReusedPasswordGroup> for WasmReusedPasswordGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WasmExpiringCredential {
+    pub item_id: String,
+    pub item_name: String,
+    pub username: Option<String>,
+    pub expiry: String,
+}
+
+impl From<&ExpiringCredential> for WasmExpiringCredential {
+    fn from(value: &ExpiringCredential) -> Self {
+        Self {
+            item_id: value.item.item_id.clone(),
+            item_name: value.item.item_name.clone(),
+            username: value.item.username.clone(),
+            expiry: value.expiry.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WasmWatchtowerReport {
     pub total_logins: usize,
     pub weak_passwords: Vec<WasmWeakPasswordFinding>,
     pub reused_password_groups: Vec<WasmReusedPasswordGroup>,
     pub missing_two_factor: Vec<WasmWatchtowerItemRef>,
     pub reused_item_count: usize,
+    pub expiring_credentials: Vec<WasmExpiringCredential>,
 }
 
 impl From<&WatchtowerReport> for WasmWatchtowerReport {
@@ -1262,6 +1291,11 @@ impl From<&WatchtowerReport> for WasmWatchtowerReport {
                 .map(WasmWatchtowerItemRef::from)
                 .collect(),
             reused_item_count: value.reused_item_count(),
+            expiring_credentials: value
+                .expiring_credentials
+                .iter()
+                .map(WasmExpiringCredential::from)
+                .collect(),
         }
     }
 }
