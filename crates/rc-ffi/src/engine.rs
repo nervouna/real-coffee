@@ -1,7 +1,7 @@
 use crate::error::FfiError;
 use crate::types::{
     FfiAssertPasskeyOutcome, FfiAssertPasskeyRequest, FfiCreatePasskeyOutcome,
-    FfiCreatePasskeyRequest, FfiSessionTokens, FfiSignInOutcome, FfiSyncSummary,
+    FfiCreatePasskeyRequest, FfiSessionTokens, FfiSignInOutcome, FfiSshKeyMaterial, FfiSyncSummary,
     FfiTwoFactorProvider, FfiVaultFolder, FfiVaultItem, FfiVaultPasskeyEntry, FfiVaultProfile,
     FfiVaultStatus, NewFfiVaultItem,
 };
@@ -260,6 +260,17 @@ impl FfiVaultEngine {
             .engine
             .ssh_private_key(&id, expected_epoch.map(SessionEpoch::from))?;
         Ok(key.map(|secret| secret.expose_secret().to_owned()))
+    }
+
+    pub fn generate_ssh_key(&self) -> Result<FfiSshKeyMaterial, FfiError> {
+        let material = rc_core::crypto::ssh::generate_ed25519()?;
+        Ok(FfiSshKeyMaterial::from(material))
+    }
+
+    pub fn import_ssh_key(&self, private_key: String) -> Result<FfiSshKeyMaterial, FfiError> {
+        let private_key = SecretString::from(private_key);
+        let material = rc_core::crypto::ssh::import_openssh(private_key.expose_secret())?;
+        Ok(FfiSshKeyMaterial::from(material))
     }
 
     pub fn list_folders(&self) -> Result<Vec<FfiVaultFolder>, FfiError> {

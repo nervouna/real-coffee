@@ -789,6 +789,7 @@ fn verify_crud_lifecycle(engine: &Arc<FfiVaultEngine>) {
                 secure_note: None,
                 card: None,
                 identity: None,
+                ssh_key: None,
             },
             None,
         )
@@ -1387,6 +1388,7 @@ fn stale_session_epoch_is_rejected_before_any_request() {
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
     };
     let passkey_request = stale_epoch_passkey_request(b"stale");
     let assert_request = stale_epoch_assert_request(&existing_id);
@@ -1432,13 +1434,23 @@ const SSH_PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPublicHalfOnl
 const SSH_FINGERPRINT: &str = "SHA256:Zm9vYmFyZmluZ2VycHJpbnQ";
 
 fn assert_no_private_key_window(text: &str) {
-    for window in SSH_PRIVATE_KEY.as_bytes().windows(20) {
+    assert_no_secret_window(SSH_PRIVATE_KEY, "", text);
+}
+
+fn assert_no_secret_window(secret: &str, public: &str, text: &str) {
+    let mut checked = 0_usize;
+    for window in secret.as_bytes().windows(20) {
         let needle = std::str::from_utf8(window).unwrap();
+        if public.contains(needle) {
+            continue;
+        }
+        checked += 1;
         assert!(
             !text.contains(needle),
             "leaked private key window {needle:?}"
         );
     }
+    assert!(checked > 0);
 }
 
 fn sample_ssh_core_item() -> VaultItem {
@@ -1703,4 +1715,123 @@ fn update_item_from_ffi_ssh_key_item_keeps_stored_private_key_public_key_and_fin
         Some(SSH_PRIVATE_KEY)
     );
     fixture.rt.block_on(fixture.server.verify());
+}
+
+const ED25519_FIXTURE: &str = include_str!("../../rc-core/tests/fixtures/ssh/ed25519");
+const ED25519_PASSPHRASE_FIXTURE: &str =
+    include_str!("../../rc-core/tests/fixtures/ssh/ed25519_passphrase");
+
+fn new_ssh_key_item(name: &str, material: FfiSshKeyMaterial) -> NewFfiVaultItem {
+    NewFfiVaultItem {
+        organization_id: None,
+        folder_id: None,
+        cipher_type: FfiCipherType::SshKey,
+        name: name.to_owned(),
+        notes: None,
+        favorite: false,
+        reprompt: None,
+        fields: Vec::new(),
+        login: None,
+        secure_note: None,
+        card: None,
+        identity: None,
+        ssh_key: Some(material),
+    }
+}
+
+#[test]
+fn generated_ssh_key_creates_an_item_whose_public_half_and_private_key_read_back() {
+    let fixture = ssh_key_engine_fixture("ssh-create");
+    let engine = &fixture.engine;
+    fixture.rt.block_on(
+        Mock::given(method("POST"))
+            .and(path("/api/ciphers"))
+            .respond_with(|req: &wiremock::Request| {
+                let mut body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                body["object"] = json!("cipher");
+                body["id"] = json!("cipher-ssh-created");
+                body["revisionDate"] = json!("2026-02-03T00:00:00Z");
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .expect(1)
+            .mount(&fixture.server),
+    );
+
+    let generated = engine.generate_ssh_key().unwrap();
+    assert!(generated.public_key.starts_with("ssh-ed25519 "));
+    assert!(generated.fingerprint.starts_with("SHA256:"));
+    let new_item = new_ssh_key_item("Generated Key", generated.clone());
+    assert_no_secret_window(
+        &generated.private_key,
+        &generated.public_key,
+        &format!("{new_item:?}"),
+    );
+
+    let created = engine.create_item(new_item, None).unwrap();
+    assert_no_secret_window(
+        &generated.private_key,
+        &generated.public_key,
+        &format!("{created:?}"),
+    );
+
+    let read_back = engine.get_item(created.id.clone()).unwrap();
+    assert_eq!(read_back.cipher_type, FfiCipherType::SshKey);
+    assert_eq!(
+        read_back.ssh_key,
+        Some(FfiVaultSshKey {
+            public_key: Some(generated.public_key.clone()),
+            key_fingerprint: Some(generated.fingerprint.clone()),
+        })
+    );
+    assert_eq!(
+        engine.ssh_private_key(created.id, None).unwrap().as_deref(),
+        Some(generated.private_key.as_str())
+    );
+    fixture.rt.block_on(fixture.server.verify());
+}
+
+#[test]
+fn ssh_key_import_rejects_passphrase_keys_and_debug_never_prints_private_key() {
+    let temp = TempDirGuard::new("ssh-import");
+    let engine = new_engine(
+        temp.db_path_str(),
+        "http://127.0.0.1:9".to_owned(),
+        "device-ssh-import".to_owned(),
+        "RealCoffee Test".to_owned(),
+    )
+    .unwrap();
+
+    let protected = engine
+        .import_ssh_key(ED25519_PASSPHRASE_FIXTURE.to_owned())
+        .unwrap_err();
+    assert!(matches!(protected, FfiError::InvalidInput { .. }));
+    assert_no_secret_window(
+        ED25519_PASSPHRASE_FIXTURE,
+        "",
+        &format!("{protected:?} {protected}"),
+    );
+
+    let unreadable = engine
+        .import_ssh_key("not an ssh key at all, just some text".to_owned())
+        .unwrap_err();
+    assert!(matches!(unreadable, FfiError::InvalidInput { .. }));
+    assert!(!format!("{unreadable:?} {unreadable}").contains("just some text"));
+
+    let imported = engine.import_ssh_key(ED25519_FIXTURE.to_owned()).unwrap();
+    assert!(imported.public_key.starts_with("ssh-ed25519 "));
+    assert!(imported.fingerprint.starts_with("SHA256:"));
+    let generated = engine.generate_ssh_key().unwrap();
+
+    for material in [imported, generated] {
+        let debug = format!("{material:?}");
+        assert!(debug.contains(&material.public_key));
+        assert!(debug.contains(&material.fingerprint));
+        let private_only = |text: &str| {
+            assert_no_secret_window(&material.private_key, &material.public_key, text);
+        };
+        private_only(&debug);
+        let item = new_ssh_key_item("Key", material.clone());
+        private_only(&format!("{item:?}"));
+        private_only(&format!("{:?}", NewVaultItem::from(item)));
+    }
 }
