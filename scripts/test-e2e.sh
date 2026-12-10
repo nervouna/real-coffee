@@ -148,8 +148,9 @@ if [[ "${run_apple}" == true ]]; then
   fi
   "${DEADLINE}" "${APPLE_BUILD_DEADLINE_SECONDS}" -- ./scripts/build-apple-rust.sh --macos
   RC_APPLE_E2E_EMAIL="apple-e2e-$(openssl rand -hex 8)@example.com"
+  RC_APPLE_E2E_WRITE_EMAIL="apple-e2e-write-$(openssl rand -hex 8)@example.com"
   RC_APPLE_E2E_PASSWORD="$(openssl rand -base64 24)"
-  export RC_APPLE_E2E_EMAIL RC_APPLE_E2E_PASSWORD
+  export RC_APPLE_E2E_EMAIL RC_APPLE_E2E_WRITE_EMAIL RC_APPLE_E2E_PASSWORD
   "${DEADLINE}" "${APPLE_E2E_DEADLINE_SECONDS}" -- cargo test -p rc-core --test apple_seed_e2e -- --ignored --nocapture
-  "${DEADLINE}" "${APPLE_E2E_DEADLINE_SECONDS}" -- swift test --package-path apple/Packages/RealCoffeeKit --filter VaultStoreLiveTests
+  "${DEADLINE}" "${APPLE_E2E_DEADLINE_SECONDS}" -- swift test --package-path apple/Packages/RealCoffeeKit --filter VaultStoreLive
 fi

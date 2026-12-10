@@ -20,7 +20,10 @@ private struct LiveVaultConfiguration {
 }
 
 @MainActor
-private func makeLiveStore(scratch: URL) -> VaultStore {
+private func makeLiveStore(
+    scratch: URL,
+    backend: MockKeychainBackend = MockKeychainBackend()
+) -> VaultStore {
     let environment = AppEnvironment(
         appGroupIdentifier: AppEnvironment.defaultAppGroupIdentifier,
         keychainService: "io.damao.realcoffee.live-test",
@@ -30,7 +33,7 @@ private func makeLiveStore(scratch: URL) -> VaultStore {
     let keychain = KeychainStore(
         service: environment.keychainService,
         accessGroup: environment.keychainAccessGroup,
-        backend: MockKeychainBackend()
+        backend: backend
     )
     return VaultStore(environment: environment, keychainStore: keychain)
 }
@@ -82,4 +85,134 @@ struct VaultStoreLiveTests {
         #expect(store.status == .signedOut)
         #expect(store.items.isEmpty)
     }
+}
+
+private struct LiveWriteConfiguration {
+    let baseUrl: String
+    let email: String
+    let password: String
+
+    static func fromEnvironment() -> LiveWriteConfiguration? {
+        let environment = ProcessInfo.processInfo.environment
+        guard let baseUrl = environment["RC_VW_URL"], !baseUrl.isEmpty,
+              let email = environment["RC_APPLE_E2E_WRITE_EMAIL"], !email.isEmpty,
+              let password = environment["RC_APPLE_E2E_PASSWORD"], !password.isEmpty
+        else {
+            return nil
+        }
+        return LiveWriteConfiguration(baseUrl: baseUrl, email: email, password: password)
+    }
+}
+
+private let createdItemName = "Apple E2E Created"
+
+private func newLiveLogin() -> NewFfiVaultItem {
+    NewFfiVaultItem(
+        organizationId: nil,
+        folderId: nil,
+        cipherType: .login,
+        name: createdItemName,
+        notes: nil,
+        favorite: false,
+        reprompt: nil,
+        fields: [],
+        login: FfiVaultLogin(
+            username: "apple-e2e-created",
+            password: nil,
+            totp: nil,
+            uris: [FfiVaultLoginUri(uri: "https://apple-e2e-created.example.test", matchType: nil)],
+            passwordRevisionDate: nil,
+            fido2Credentials: []
+        ),
+        secureNote: nil,
+        card: nil,
+        identity: nil,
+        sshKey: nil
+    )
+}
+
+@Suite(.enabled(if: LiveWriteConfiguration.fromEnvironment() != nil))
+@MainActor
+struct VaultStoreLiveWriteTests {
+    private let scratch = FileManager.default.temporaryDirectory
+        .appendingPathComponent("realcoffee-live-write-\(UUID().uuidString)", isDirectory: true)
+
+    private func signedInStoreWithCreatedItem(
+        _ configuration: LiveWriteConfiguration,
+        backend: MockKeychainBackend = MockKeychainBackend()
+    ) async throws -> VaultStore {
+        let store = makeLiveStore(scratch: scratch.appendingPathComponent("writer"), backend: backend)
+        let outcome = try await store.signIn(
+            baseUrl: configuration.baseUrl,
+            email: configuration.email,
+            masterPassword: configuration.password
+        )
+        guard case .unlocked = outcome else {
+            throw LiveWriteError.notUnlocked
+        }
+        let created = try await store.createItem(newLiveLogin())
+        #expect(created.name == createdItemName)
+        return store
+    }
+
+    @Test
+    func createdItemReachesTheServer() async throws {
+        let configuration = try #require(LiveWriteConfiguration.fromEnvironment())
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        _ = try await signedInStoreWithCreatedItem(configuration)
+
+        let reader = makeLiveStore(scratch: scratch.appendingPathComponent("reader"))
+        let outcome = try await reader.signIn(
+            baseUrl: configuration.baseUrl,
+            email: configuration.email,
+            masterPassword: configuration.password
+        )
+        guard case .unlocked = outcome else {
+            Issue.record("expected an unlocked sign-in")
+            return
+        }
+        _ = try await reader.sync()
+
+        #expect(reader.items.map(\.name).contains(createdItemName))
+        #expect(reader.items.first { $0.name == createdItemName }?.login?.username == "apple-e2e-created")
+    }
+
+    @Test
+    func lockHidesItemsAndPasswordUnlockRestoresThem() async throws {
+        let configuration = try #require(LiveWriteConfiguration.fromEnvironment())
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let store = try await signedInStoreWithCreatedItem(configuration)
+
+        try await store.lock()
+        #expect(store.status == .locked)
+        #expect(store.items.isEmpty)
+
+        await #expect(throws: (any Error).self) {
+            try await store.unlockWithPassword(configuration.password + "-wrong")
+        }
+        #expect(store.status == .locked)
+        #expect(store.items.isEmpty)
+
+        try await store.unlockWithPassword(configuration.password)
+        #expect(store.status == .unlocked)
+        #expect(store.items.map(\.name).contains(createdItemName))
+    }
+
+    @Test
+    func signOutClearsTheStoreAndTheKeychain() async throws {
+        let configuration = try #require(LiveWriteConfiguration.fromEnvironment())
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let backend = MockKeychainBackend()
+        let store = try await signedInStoreWithCreatedItem(configuration, backend: backend)
+
+        try await store.signOut()
+
+        #expect(store.status == .signedOut)
+        #expect(store.items.isEmpty)
+        #expect(backend.itemCount == 0)
+    }
+}
+
+private enum LiveWriteError: Error {
+    case notUnlocked
 }
