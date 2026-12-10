@@ -4,5 +4,13 @@
 <dict>
 	<key>RCAllowStorageFallback</key>
 	<string>$(RC_ALLOW_STORAGE_FALLBACK)</string>
+	<key>SUFeedURL</key>
+	<string>https://raw.githubusercontent.com/nervouna/real-coffee/appcast/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>9n5mdH+wXTmz21K7w0HQhpnsFVg5ZZnBmbnlrd7GBrU=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>3600</integer>
 </dict>
 </plist>

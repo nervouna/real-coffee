@@ -7,6 +7,9 @@ options:
 packages:
   RealCoffeeKit:
     path: Packages/RealCoffeeKit
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.1
 settings:
   base:
     SWIFT_VERSION: "6.0"
@@ -25,6 +28,7 @@ targets:
           - Info.plist
     dependencies:
       - package: RealCoffeeKit
+      - package: Sparkle
       - target: RealCoffeeAutoFill
         embed: true
       - target: RealCoffeeNativeMessagingHost
