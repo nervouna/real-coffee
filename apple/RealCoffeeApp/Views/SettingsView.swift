@@ -88,6 +88,20 @@ struct SettingsView: View {
                         .textSelection(.enabled)
                 }
 
+                LabeledContent("Extension folder") {
+                    HStack {
+                        Text(bridgeViewModel.extensionFolderPath)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.trailing)
+                        Button("Reveal in Finder") {
+                            bridgeViewModel.revealExtensionFolder()
+                        }
+                        .disabled(!bridgeViewModel.extensionFolderExists)
+                    }
+                }
+
                 LabeledContent("Host binary") {
                     Text(bridgeViewModel.hostBinaryPath ?? "Not bundled")
                         .font(.caption.monospaced())

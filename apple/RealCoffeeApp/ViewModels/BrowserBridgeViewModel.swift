@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import RealCoffeeKit
@@ -12,13 +13,27 @@ final class BrowserBridgeViewModel {
 
     let supportedBrowserNames = NativeMessagingBrowser.supported.map(\.displayName).joined(separator: ", ")
     let hostBinaryPath: String?
+    let extensionFolder: URL?
     private let applicationSupportDirectory: URL?
+
+    var extensionFolderPath: String {
+        extensionFolder?.path ?? "Unavailable"
+    }
+
+    var extensionFolderExists: Bool {
+        guard let extensionFolder else {
+            return false
+        }
+        return FileManager.default.fileExists(atPath: extensionFolder.path)
+    }
 
     init(
         hostBinaryPath: String? = BundledNativeMessagingHost.trustedHostPath(),
-        applicationSupportDirectory: URL? = nil
+        applicationSupportDirectory: URL? = nil,
+        extensionFolder: URL? = ExtensionFolder.defaultTarget()
     ) {
         self.hostBinaryPath = hostBinaryPath
+        self.extensionFolder = extensionFolder
         self.applicationSupportDirectory = applicationSupportDirectory
         refreshStatus()
     }
@@ -27,6 +42,13 @@ final class BrowserBridgeViewModel {
         installedBrowsers = (try? NativeMessagingManifestInstaller.installedBrowsers(
             applicationSupportDirectory: applicationSupportDirectory
         )) ?? []
+    }
+
+    func revealExtensionFolder() {
+        guard let extensionFolder, extensionFolderExists else {
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([extensionFolder])
     }
 
     func installManifest() {

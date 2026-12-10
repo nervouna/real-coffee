@@ -96,6 +96,9 @@ struct RealCoffeeApp: App {
                         controller?.toggle()
                     }
                 }
+                Task.detached(priority: .utility) {
+                    ExtensionFolder.refreshAtLaunch()
+                }
                 LaunchManifestMigration.run(policy: StorageFallbackPolicy.bundleDefault) {
                     BundledNativeMessagingHost.migrateInstalledManifests()
                 }
