@@ -5,7 +5,11 @@ public enum VaultItemSubtitle {
         if case .other = item.cipherType {
             return nil
         }
-        return first(kindValues(of: item) + [firstNotesLine(of: item), firstTextField(of: item)])
+        let ownValues = kindValues(of: item)
+        if (item.reprompt ?? 0) != 0 {
+            return first(ownValues)
+        }
+        return first(ownValues + [firstNotesLine(of: item), firstTextField(of: item)])
     }
 
     private static func kindValues(of item: FfiVaultItem) -> [String?] {
