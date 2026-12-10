@@ -34,6 +34,7 @@ struct ItemEditorTests {
             secureNote: nil,
             card: nil,
             identity: nil,
+            sshKey: nil,
             passwordHistory: [
                 FfiVaultPasswordHistory(password: "OlderPassword", lastUsedDate: "2025-01-01T00:00:00Z"),
             ],
@@ -162,6 +163,7 @@ struct ItemEditorTests {
             secureNote: nil,
             card: nil,
             identity: nil,
+            sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,

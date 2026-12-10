@@ -25,6 +25,7 @@ struct VaultItemSubtitleTests {
             secureNote: nil,
             card: card,
             identity: identity,
+            sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,

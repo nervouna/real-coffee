@@ -973,6 +973,7 @@ public final class NativeMessagingDispatcher {
             secureNote: params.secureNote.map { FfiVaultSecureNote(noteType: $0.noteType) } ?? existing.secureNote,
             card: params.card.map(toFfiCard) ?? existing.card,
             identity: params.identity.map(toFfiIdentity) ?? existing.identity,
+            sshKey: existing.sshKey,
             passwordHistory: existing.passwordHistory,
             collectionIds: existing.collectionIds,
             revisionDate: existing.revisionDate,

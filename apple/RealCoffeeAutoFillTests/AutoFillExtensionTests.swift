@@ -306,6 +306,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
             return item
         }
     }
+    func sshPrivateKey(id: String, expectedEpoch: UInt64?) throws -> String? { nil }
     func listFolders() throws -> [FfiVaultFolder] { withLock { storedFolders } }
     func getFolder(id: String) throws -> FfiVaultFolder {
         try withLock {
@@ -333,6 +334,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
                 secureNote: item.secureNote,
                 card: item.card,
                 identity: item.identity,
+                sshKey: nil,
                 passwordHistory: [],
                 collectionIds: [],
                 revisionDate: "2026-12-05T00:00:00Z",
@@ -467,6 +469,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
                 secureNote: nil,
                 card: nil,
                 identity: nil,
+                sshKey: nil,
                 passwordHistory: [],
                 collectionIds: [],
                 revisionDate: "2026-12-05T00:00:00Z",
@@ -661,6 +664,7 @@ private func makeAutoFillLogin(
         secureNote: nil,
         card: nil,
         identity: nil,
+        sshKey: nil,
         passwordHistory: [],
         collectionIds: [],
         revisionDate: nil,

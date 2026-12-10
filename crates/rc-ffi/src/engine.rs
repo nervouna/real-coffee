@@ -251,6 +251,17 @@ impl FfiVaultEngine {
         Ok(FfiVaultItem::from(&item))
     }
 
+    pub fn ssh_private_key(
+        &self,
+        id: String,
+        expected_epoch: Option<u64>,
+    ) -> Result<Option<String>, FfiError> {
+        let key = self
+            .engine
+            .ssh_private_key(&id, expected_epoch.map(SessionEpoch::from))?;
+        Ok(key.map(|secret| secret.expose_secret().to_owned()))
+    }
+
     pub fn list_folders(&self) -> Result<Vec<FfiVaultFolder>, FfiError> {
         let folders = self.engine.list_folders()?;
         Ok(folders.iter().map(FfiVaultFolder::from).collect())
