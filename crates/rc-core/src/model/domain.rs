@@ -231,6 +231,7 @@ pub struct NewVaultItem {
     pub secure_note: Option<VaultSecureNote>,
     pub card: Option<VaultCard>,
     pub identity: Option<VaultIdentity>,
+    pub ssh_key: Option<VaultSshKey>,
 }
 
 impl NewVaultItem {
@@ -249,6 +250,7 @@ impl NewVaultItem {
             secure_note: None,
             card: None,
             identity: None,
+            ssh_key: None,
         }
     }
 
@@ -267,6 +269,7 @@ impl NewVaultItem {
             secure_note: Some(VaultSecureNote::default()),
             card: None,
             identity: None,
+            ssh_key: None,
         }
     }
 
@@ -285,6 +288,7 @@ impl NewVaultItem {
             secure_note: None,
             card: Some(card),
             identity: None,
+            ssh_key: None,
         }
     }
 
@@ -303,6 +307,26 @@ impl NewVaultItem {
             secure_note: None,
             card: None,
             identity: Some(identity),
+            ssh_key: None,
+        }
+    }
+
+    #[must_use]
+    pub fn ssh_key(name: impl Into<String>, ssh_key: VaultSshKey) -> Self {
+        Self {
+            organization_id: None,
+            folder_id: None,
+            cipher_type: CipherType::SSH_KEY,
+            name: name.into(),
+            notes: None,
+            favorite: false,
+            reprompt: None,
+            fields: Vec::new(),
+            login: None,
+            secure_note: None,
+            card: None,
+            identity: None,
+            ssh_key: Some(ssh_key),
         }
     }
 }

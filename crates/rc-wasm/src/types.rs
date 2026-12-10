@@ -822,6 +822,7 @@ impl From<WasmNewVaultItem> for NewVaultItem {
             secure_note: value.secure_note.map(VaultSecureNote::from),
             card: value.card.map(VaultCard::from),
             identity: value.identity.map(VaultIdentity::from),
+            ssh_key: None,
         }
     }
 }
