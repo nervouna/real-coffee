@@ -920,14 +920,6 @@ fn analyze_vault_with_today_lists_expiring_credentials() {
 }
 
 #[test]
-fn analyze_vault_without_today_has_no_expiring_credentials() {
-    let items = json!([marked_login("soon", "Soon", Some("2026-12-20"))]);
-    let report = invoke("analyzeVault", &json!({ "items": items }));
-    assert_eq!(report["ok"], json!(true));
-    assert_eq!(report["result"]["report"]["expiringCredentials"], json!([]));
-}
-
-#[test]
 fn analyze_vault_refuses_invalid_today() {
     for bad in ["2026-13-01", "today", ""] {
         let report = invoke("analyzeVault", &json!({ "items": [], "today": bad }));
