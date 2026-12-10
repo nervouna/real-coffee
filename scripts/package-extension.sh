@@ -34,7 +34,9 @@ for rel in "${required_files[@]}"; do
   fi
 done
 
-version="$(python3 - "${dist_ext}" <<'PY'
+version_and_id="$(python3 - "${dist_ext}" <<'PY'
+import base64
+import hashlib
 import json
 import pathlib
 import re
@@ -50,6 +52,15 @@ if manifest.get("manifest_version") != 3:
 version = manifest.get("version")
 if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", version):
     raise SystemExit(f"error: invalid extension version in manifest.json: {version!r}")
+
+key = manifest.get("key")
+if not isinstance(key, str) or not key:
+    raise SystemExit("error: manifest.json has no key; the extension ID would depend on the folder it is loaded from")
+try:
+    der = base64.b64decode(key, validate=True)
+except ValueError:
+    raise SystemExit("error: manifest key is not valid base64")
+extension_id = "".join(chr(ord("a") + int(digit, 16)) for digit in hashlib.sha256(der).hexdigest()[:32])
 
 csp = manifest.get("content_security_policy", {}).get("extension_pages", "")
 if "'wasm-unsafe-eval'" not in csp:
@@ -81,9 +92,11 @@ for path in sorted(dist_dir.rglob("*")):
             if pattern.search(content):
                 raise SystemExit(f"error: potential secret material detected in {path}")
 
-print(version)
+print(version, extension_id)
 PY
 )"
+version="${version_and_id% *}"
+extension_id="${version_and_id#* }"
 
 mkdir -p dist
 zip_name="real-coffee-extension-${version}.zip"
@@ -112,4 +125,5 @@ with zipfile.ZipFile(zip_path, "r") as zf:
 PY
 
 printf 'Packaged %s\n' "${zip_path}"
+printf 'Extension ID %s\n' "${extension_id}"
 printf 'Checksum %s\n' "${sha_path}"
