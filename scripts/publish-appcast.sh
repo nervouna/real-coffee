@@ -120,19 +120,23 @@ app_fields="$(python3 -c '
 import base64, plistlib, sys
 info = plistlib.load(open(sys.argv[1], "rb"))
 build = info["CFBundleVersion"]
+short = info["CFBundleShortVersionString"]
 key = info["SUPublicEDKey"]
 assert isinstance(build, str) and build.isascii() and build.isdigit()
+assert isinstance(short, str) and short.isascii() and short.strip() != "" and short.isprintable()
 assert isinstance(key, str) and len(base64.b64decode(key, validate=True)) == 32
 print(build)
+print(short)
 print(key)
-' "${app}/Contents/Info.plist" 2>/dev/null)" || fail "build number and SUPublicEDKey of RealCoffee.app cannot be read"
+' "${app}/Contents/Info.plist" 2>/dev/null)" || fail "build number, short version and SUPublicEDKey of RealCoffee.app cannot be read"
 hdiutil detach "${mount_dir}" -quiet >/dev/null 2>&1 \
   || hdiutil detach "${mount_dir}" -force -quiet >/dev/null 2>&1 \
   || fail "detach ${dmg_name}"
 attached=""
 build="$(sed -n 1p <<<"${app_fields}")"
-public_key="$(sed -n 2p <<<"${app_fields}")"
-printf 'ok   build %s\n' "${build}"
+short_version="$(sed -n 2p <<<"${app_fields}")"
+public_key="$(sed -n 3p <<<"${app_fields}")"
+printf 'ok   build %s version %s\n' "${build}" "${short_version}"
 
 cat >"${work_dir}/verify.swift" <<'SWIFT'
 import CryptoKit
@@ -174,14 +178,14 @@ case "${ls_status}" in
 esac
 
 new_feed="${work_dir}/${feed_name}"
-python3 - "${old_feed}" "${new_feed}" "${tag}" "${build}" "${published_at}" \
+python3 - "${old_feed}" "${new_feed}" "${tag}" "${build}" "${short_version}" "${published_at}" \
   "https://github.com/${repo}/releases/download/${tag}/${dmg_name}" "${length}" "${signature}" "${keep_items}" <<'PY'
 import datetime
 import email.utils
 import sys
 import xml.etree.ElementTree as ET
 
-old, out, tag, build, published, url, length, signature, keep = sys.argv[1:]
+old, out, tag, build, short_version, published, url, length, signature, keep = sys.argv[1:]
 sparkle = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 ET.register_namespace("sparkle", sparkle)
 
@@ -223,7 +227,7 @@ ET.SubElement(item, "pubDate").text = email.utils.format_datetime(
     published_time.astimezone(datetime.timezone.utc), usegmt=True
 )
 ET.SubElement(item, name("version")).text = build
-ET.SubElement(item, name("shortVersionString")).text = tag
+ET.SubElement(item, name("shortVersionString")).text = short_version
 ET.SubElement(item, name("channel")).text = "prerelease"
 ET.SubElement(item, name("minimumSystemVersion")).text = "14.0"
 ET.SubElement(
