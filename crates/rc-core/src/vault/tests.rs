@@ -2536,8 +2536,8 @@ async fn unreadable_ciphers_are_skipped_by_every_list_and_named_by_unreadable_it
     let (engine, user_key) =
         setup_synced_engine(&server, "skip@example.com", "pw-skip-unreadable").await;
     let readable_before = sorted_ids(&engine.list_all_items().unwrap());
-    assert!(!readable_before.is_empty());
-    assert!(engine.unreadable_item_ids().unwrap().is_empty());
+    assert_ne!(readable_before, Vec::<String>::new());
+    assert_eq!(engine.unreadable_item_ids().unwrap(), Vec::<String>::new());
 
     engine
         .storage()
