@@ -1,0 +1,33 @@
+{
+  "fill-specializations" : [
+    { "value" : { "solid" : "extended-srgb:0.99216,0.93725,0.85882,1.00000" } },
+    { "appearance" : "dark", "value" : { "solid" : "extended-srgb:0.17647,0.07059,0.02745,1.00000" } }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        { "name" : "jar", "image-name" : "jar.png", "glass" : false }
+      ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : false, "value" : 0 },
+      "specular" : false
+    },
+    {
+      "layers" : [
+        {
+          "name" : "plate",
+          "image-name-specializations" : [
+            { "value" : "plate-light.png" },
+            { "appearance" : "dark", "value" : "plate-dark.png" }
+          ],
+          "glass" : false,
+          "hidden-specializations" : [ { "appearance" : "tinted", "value" : true } ]
+        }
+      ],
+      "shadow" : { "kind" : "none", "opacity" : 0 },
+      "translucency" : { "enabled" : false, "value" : 0 },
+      "specular" : false
+    }
+  ],
+  "supported-platforms" : { "squares" : "shared" }
+}
