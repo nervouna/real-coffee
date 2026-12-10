@@ -305,6 +305,7 @@ class CleanupWorktreesTest(unittest.TestCase):
             "test_deadline.py",
             "test_verify_release.py",
             "test_bundle_versions.py",
+            "test_sparkle_sign.py",
         ):
             (sandbox / "scripts" / name).write_text(
                 "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n",
