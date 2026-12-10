@@ -337,6 +337,8 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
         }
     }
 
+    func sshPrivateKey(id: String, expectedEpoch: UInt64?) throws -> String? { nil }
+
     func listFolders() throws -> [FfiVaultFolder] { withLock { storedFolders } }
 
     func getFolder(id: String) throws -> FfiVaultFolder {
@@ -366,6 +368,7 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
                 secureNote: item.secureNote,
                 card: item.card,
                 identity: item.identity,
+                sshKey: nil,
                 passwordHistory: [],
                 collectionIds: [],
                 revisionDate: nil,
@@ -475,6 +478,7 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
                 secureNote: nil,
                 card: nil,
                 identity: nil,
+                sshKey: nil,
                 passwordHistory: [],
                 collectionIds: [],
                 revisionDate: "2026-12-05T00:00:00Z",
@@ -646,6 +650,7 @@ private func makeiOSAutoFillLogin(
         secureNote: nil,
         card: nil,
         identity: nil,
+        sshKey: nil,
         passwordHistory: [],
         collectionIds: [],
         revisionDate: nil,

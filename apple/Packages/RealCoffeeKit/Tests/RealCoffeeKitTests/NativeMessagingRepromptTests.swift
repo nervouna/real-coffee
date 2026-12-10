@@ -110,6 +110,7 @@ final class RepromptHost {
                 passportNumber: nil,
                 licenseNumber: nil
             ),
+            sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,
@@ -140,6 +141,7 @@ final class RepromptHost {
             secureNote: nil,
             card: nil,
             identity: nil,
+            sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,

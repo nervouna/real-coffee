@@ -639,6 +639,22 @@ impl VaultEngine {
         decrypt_cipher(&cipher, user_key)
     }
 
+    pub fn ssh_private_key(
+        &self,
+        item_id: &str,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<Option<SecretString>, CoreError> {
+        let guard = self.read_state()?;
+        let user_key = unlocked_key_expecting(&guard, expected_epoch)?;
+        let cipher = self
+            .storage
+            .get_cipher(item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("cipher {item_id} not found")))?;
+        Ok(decrypt_cipher(&cipher, user_key)?
+            .ssh_key
+            .and_then(|ssh_key| ssh_key.private_key))
+    }
+
     pub fn list_folders(&self) -> Result<Vec<VaultFolder>, CoreError> {
         let guard = self.read_state()?;
         let user_key = unlocked_key(&guard)?;

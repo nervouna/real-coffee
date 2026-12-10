@@ -347,6 +347,13 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    func sshPrivateKey(id: String, expectedEpoch: UInt64?) throws -> String? {
+        try withLock {
+            try requireUnlocked()
+            return nil
+        }
+    }
+
     func listFolders() throws -> [FfiVaultFolder] {
         try withLock {
             try requireUnlocked()
@@ -382,6 +389,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 secureNote: item.secureNote,
                 card: item.card,
                 identity: item.identity,
+                sshKey: nil,
                 passwordHistory: [],
                 collectionIds: [],
                 revisionDate: "2026-12-05T00:00:00Z",
@@ -573,6 +581,7 @@ enum iOSTestFixtures {
             secureNote: nil,
             card: nil,
             identity: nil,
+            sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,
@@ -603,6 +612,7 @@ enum iOSTestFixtures {
             secureNote: FfiVaultSecureNote(noteType: 0),
             card: nil,
             identity: nil,
+            sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,
@@ -640,6 +650,7 @@ enum iOSTestFixtures {
                 code: "123"
             ),
             identity: nil,
+            sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,
@@ -687,6 +698,7 @@ enum iOSTestFixtures {
                 passportNumber: "P1234567",
                 licenseNumber: "D9876543"
             ),
+            sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: nil,

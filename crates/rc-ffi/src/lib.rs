@@ -25,7 +25,7 @@ pub use types::{
     FfiSignInOutcome, FfiSyncSummary, FfiTotpCode, FfiTwoFactorChallenge, FfiTwoFactorProvider,
     FfiUriMatchMode, FfiVaultCard, FfiVaultFido2Credential, FfiVaultField, FfiVaultFolder,
     FfiVaultIdentity, FfiVaultItem, FfiVaultLogin, FfiVaultLoginUri, FfiVaultPasskeyEntry,
-    FfiVaultPasswordHistory, FfiVaultProfile, FfiVaultSecureNote, FfiVaultStatus,
+    FfiVaultPasswordHistory, FfiVaultProfile, FfiVaultSecureNote, FfiVaultSshKey, FfiVaultStatus,
     FfiWatchtowerItemRef, FfiWatchtowerReport, FfiWeakPasswordFinding, FfiWeakPasswordReason,
     NewFfiVaultItem,
 };

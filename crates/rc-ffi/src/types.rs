@@ -5,7 +5,7 @@ use rc_core::generator::{CharClassRule, PassphraseOptions, PasswordOptions};
 use rc_core::model::{
     CipherType, FieldType, NewVaultItem, VaultCard, VaultFido2Credential, VaultField,
     VaultFieldValue, VaultFolder, VaultIdentity, VaultItem, VaultLogin, VaultLoginUri,
-    VaultPasswordHistory, VaultProfile, VaultSecureNote,
+    VaultPasswordHistory, VaultProfile, VaultSecureNote, VaultSshKey,
 };
 use rc_core::passkey::{
     AssertPasskeyRequest, AssertPasskeyResult, ClientDataInput, CreatePasskeyRequest,
@@ -524,6 +524,21 @@ impl From<FfiVaultIdentity> for VaultIdentity {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVaultSshKey {
+    pub public_key: Option<String>,
+    pub key_fingerprint: Option<String>,
+}
+
+impl From<&VaultSshKey> for FfiVaultSshKey {
+    fn from(value: &VaultSshKey) -> Self {
+        Self {
+            public_key: value.public_key.clone(),
+            key_fingerprint: value.key_fingerprint.clone(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiVaultPasswordHistory {
     pub password: Option<String>,
@@ -575,6 +590,7 @@ pub struct FfiVaultItem {
     pub secure_note: Option<FfiVaultSecureNote>,
     pub card: Option<FfiVaultCard>,
     pub identity: Option<FfiVaultIdentity>,
+    pub ssh_key: Option<FfiVaultSshKey>,
     pub password_history: Vec<FfiVaultPasswordHistory>,
     pub collection_ids: Vec<String>,
     pub revision_date: Option<String>,
@@ -598,6 +614,7 @@ impl fmt::Debug for FfiVaultItem {
             .field("secure_note", &self.secure_note)
             .field("card", &self.card)
             .field("identity", &self.identity)
+            .field("ssh_key", &self.ssh_key)
             .field("password_history", &self.password_history)
             .field("collection_ids", &self.collection_ids)
             .field("revision_date", &self.revision_date)
@@ -623,6 +640,7 @@ impl From<&VaultItem> for FfiVaultItem {
             secure_note: value.secure_note.as_ref().map(FfiVaultSecureNote::from),
             card: value.card.as_ref().map(FfiVaultCard::from),
             identity: value.identity.as_ref().map(FfiVaultIdentity::from),
+            ssh_key: value.ssh_key.as_ref().map(FfiVaultSshKey::from),
             password_history: value
                 .password_history
                 .iter()

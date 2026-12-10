@@ -32,6 +32,7 @@ private func makeLoginItem(
         secureNote: nil,
         card: nil,
         identity: nil,
+        sshKey: nil,
         passwordHistory: [],
         collectionIds: [],
         revisionDate: nil,

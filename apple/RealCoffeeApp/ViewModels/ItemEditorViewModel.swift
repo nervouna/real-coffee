@@ -347,6 +347,7 @@ final class ItemEditorViewModel {
             secureNote: existing.cipherType == .secureNote ? (existing.secureNote ?? FfiVaultSecureNote(noteType: 0)) : existing.secureNote,
             card: existing.cipherType == .card ? buildCardPayload() : existing.card,
             identity: existing.cipherType == .identity ? buildIdentityPayload() : existing.identity,
+            sshKey: existing.sshKey,
             passwordHistory: existing.passwordHistory,
             collectionIds: existing.collectionIds,
             revisionDate: existing.revisionDate,

@@ -23,6 +23,7 @@ struct VaultItemSortTests {
             secureNote: nil,
             card: nil,
             identity: nil,
+            sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
             revisionDate: modified,

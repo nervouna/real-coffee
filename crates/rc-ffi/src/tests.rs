@@ -8,7 +8,7 @@ use rc_core::error::CoreError;
 use rc_core::model::{
     CipherType, NewVaultItem, VaultCard, VaultFido2Credential, VaultField, VaultFieldValue,
     VaultFolder, VaultIdentity, VaultItem, VaultLogin, VaultLoginUri, VaultPasswordHistory,
-    VaultProfile, VaultSecureNote,
+    VaultProfile, VaultSecureNote, VaultSshKey,
 };
 use rc_core::secret::SecretString;
 use rc_core::vault::{SignInOutcome, SyncSummary, VaultStatus};
@@ -83,6 +83,7 @@ fn make_login_ffi_item(id: &str, name: &str, uri: &str, pw: &str) -> FfiVaultIte
         secure_note: None,
         card: None,
         identity: None,
+        ssh_key: None,
         password_history: Vec::new(),
         collection_ids: Vec::new(),
         revision_date: None,
@@ -1424,4 +1425,282 @@ fn stale_session_epoch_is_rejected_before_any_request() {
     ));
 
     assert!(rt.block_on(server.received_requests()).unwrap().is_empty());
+}
+
+const SSH_PRIVATE_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACDFFIPRIVATEKEYMATERIALFORTESTSONLYxyzzy\n-----END OPENSSH PRIVATE KEY-----\n";
+const SSH_PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPublicHalfOnly test@example";
+const SSH_FINGERPRINT: &str = "SHA256:Zm9vYmFyZmluZ2VycHJpbnQ";
+
+fn assert_no_private_key_window(text: &str) {
+    for window in SSH_PRIVATE_KEY.as_bytes().windows(20) {
+        let needle = std::str::from_utf8(window).unwrap();
+        assert!(
+            !text.contains(needle),
+            "leaked private key window {needle:?}"
+        );
+    }
+}
+
+fn sample_ssh_core_item() -> VaultItem {
+    VaultItem {
+        id: "ssh-item-1".to_owned(),
+        organization_id: None,
+        folder_id: None,
+        cipher_type: CipherType::SSH_KEY,
+        name: "Deploy Key".to_owned(),
+        notes: None,
+        favorite: false,
+        reprompt: None,
+        fields: Vec::new(),
+        login: None,
+        secure_note: None,
+        card: None,
+        identity: None,
+        ssh_key: Some(VaultSshKey {
+            private_key: Some(SecretString::new(SSH_PRIVATE_KEY)),
+            public_key: Some(SSH_PUBLIC_KEY.to_owned()),
+            key_fingerprint: Some(SSH_FINGERPRINT.to_owned()),
+        }),
+        password_history: Vec::new(),
+        collection_ids: Vec::new(),
+        revision_date: Some("2026-02-01T00:00:00Z".to_owned()),
+        creation_date: None,
+        deleted_date: None,
+    }
+}
+
+#[test]
+fn ffi_ssh_key_item_carries_public_half_only_and_debug_never_prints_private_key() {
+    let ffi_item = FfiVaultItem::from(&sample_ssh_core_item());
+    assert_eq!(
+        ffi_item.ssh_key,
+        Some(FfiVaultSshKey {
+            public_key: Some(SSH_PUBLIC_KEY.to_owned()),
+            key_fingerprint: Some(SSH_FINGERPRINT.to_owned()),
+        })
+    );
+    let item_debug = format!("{ffi_item:?}");
+    assert!(item_debug.contains(SSH_PUBLIC_KEY));
+    assert_no_private_key_window(&item_debug);
+    assert_no_private_key_window(&format!("{:?}", ffi_item.ssh_key));
+    assert_eq!(VaultItem::from(ffi_item).ssh_key, None);
+}
+
+struct SshKeyEngineFixture {
+    _temp: TempDirGuard,
+    rt: tokio::runtime::Runtime,
+    server: MockServer,
+    engine: Arc<FfiVaultEngine>,
+    password: &'static str,
+    stored_ssh_key_json: serde_json::Value,
+}
+
+fn ssh_key_engine_fixture(label: &str) -> SshKeyEngineFixture {
+    let temp = TempDirGuard::new(label);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockServer::start());
+
+    let email = "ssh@example.com";
+    let password = "MasterPassword!2026#Ssh";
+    let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
+    let master_key = derive_master_key(&SecretString::new(password), email, kdf).unwrap();
+    let pw_hash = derive_master_password_hash(&master_key, &SecretString::new(password));
+    let stretched = stretch_master_key(&master_key).unwrap();
+    let user_key = UserKey::generate().unwrap();
+    let wrapped_user_key =
+        EncString::encrypt(user_key.to_secret_bytes().expose_secret(), &stretched)
+            .unwrap()
+            .to_string();
+    let stored_ssh_key_json = json!({
+        "privateKey": enc(&user_key, SSH_PRIVATE_KEY),
+        "publicKey": enc(&user_key, SSH_PUBLIC_KEY),
+        "keyFingerprint": enc(&user_key, SSH_FINGERPRINT),
+        "futureSshKeyProp": "kept"
+    });
+
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(path("/identity/accounts/prelogin"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "kdf": 0,
+                "kdfIterations": 5000
+            })))
+            .mount(&server)
+            .await;
+        let expected_hash = pw_hash.expose_secret().to_owned();
+        let wrapped = wrapped_user_key.clone();
+        Mock::given(method("POST"))
+            .and(path("/identity/connect/token"))
+            .respond_with(move |req: &wiremock::Request| {
+                assert!(
+                    url::form_urlencoded::parse(&req.body)
+                        .any(|(k, v)| k == "password" && v == expected_hash)
+                );
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "jwt-ssh-1",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "refresh-ssh-1",
+                    "Key": wrapped,
+                    "Kdf": 0,
+                    "KdfIterations": 5000
+                }))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "sync",
+                "profile": {
+                    "object": "profile",
+                    "id": "user-ssh-1",
+                    "email": email,
+                    "kdf": 0,
+                    "kdfIterations": 5000,
+                    "key": wrapped_user_key
+                },
+                "folders": [],
+                "collections": [],
+                "ciphers": [{
+                    "object": "cipher",
+                    "id": "cipher-ssh-1",
+                    "type": 5,
+                    "name": enc(&user_key, "Deploy Key"),
+                    "favorite": false,
+                    "revisionDate": "2026-02-01T00:00:00Z",
+                    "sshKey": stored_ssh_key_json.clone()
+                }],
+                "domains": null,
+                "sends": [],
+                "policies": []
+            })))
+            .mount(&server)
+            .await;
+    });
+
+    let engine = new_engine(
+        temp.db_path_str(),
+        server.uri(),
+        "device-ssh".to_owned(),
+        "RealCoffee Test".to_owned(),
+    )
+    .unwrap();
+    engine
+        .sign_in(email.to_owned(), password.to_owned(), None, None, false)
+        .unwrap();
+    engine.sync().unwrap();
+
+    SshKeyEngineFixture {
+        _temp: temp,
+        rt,
+        server,
+        engine,
+        password,
+        stored_ssh_key_json,
+    }
+}
+
+#[test]
+fn ssh_private_key_is_returned_only_while_unlocked_in_the_expected_session() {
+    let fixture = ssh_key_engine_fixture("ssh-private-key");
+    let engine = &fixture.engine;
+    let id = "cipher-ssh-1".to_owned();
+
+    let item = engine.get_item(id.clone()).unwrap();
+    assert_eq!(item.cipher_type, FfiCipherType::SshKey);
+    assert_eq!(
+        item.ssh_key,
+        Some(FfiVaultSshKey {
+            public_key: Some(SSH_PUBLIC_KEY.to_owned()),
+            key_fingerprint: Some(SSH_FINGERPRINT.to_owned()),
+        })
+    );
+    assert_no_private_key_window(&format!("{item:?}"));
+    assert_no_private_key_window(&format!("{:?}", engine.list_items().unwrap()));
+
+    let epoch = engine.session_epoch().unwrap();
+    assert_eq!(
+        engine.ssh_private_key(id.clone(), None).unwrap().as_deref(),
+        Some(SSH_PRIVATE_KEY)
+    );
+    assert_eq!(
+        engine
+            .ssh_private_key(id.clone(), Some(epoch))
+            .unwrap()
+            .as_deref(),
+        Some(SSH_PRIVATE_KEY)
+    );
+
+    let missing = engine
+        .ssh_private_key("missing".to_owned(), Some(epoch))
+        .unwrap_err();
+    assert!(matches!(missing, FfiError::NotFound { .. }));
+    assert_no_private_key_window(&format!("{missing:?} {missing}"));
+
+    engine.lock().unwrap();
+    let locked = engine.ssh_private_key(id.clone(), None).unwrap_err();
+    assert_eq!(locked, FfiError::VaultLocked);
+    assert_no_private_key_window(&format!("{locked:?} {locked}"));
+    assert_eq!(
+        engine.ssh_private_key(id.clone(), Some(epoch)),
+        Err(FfiError::VaultLocked)
+    );
+
+    engine
+        .unlock_with_password(fixture.password.to_owned())
+        .unwrap();
+    assert_ne!(engine.session_epoch().unwrap(), epoch);
+    assert_eq!(
+        engine.ssh_private_key(id.clone(), Some(epoch)),
+        Err(FfiError::VaultLocked)
+    );
+    let current = engine.session_epoch().unwrap();
+    assert_eq!(
+        engine
+            .ssh_private_key(id.clone(), Some(current))
+            .unwrap()
+            .as_deref(),
+        Some(SSH_PRIVATE_KEY)
+    );
+
+    engine.sign_out().unwrap();
+    assert_eq!(engine.ssh_private_key(id, None), Err(FfiError::SignedOut));
+}
+
+#[test]
+fn update_item_from_ffi_ssh_key_item_keeps_stored_private_key_public_key_and_fingerprint() {
+    let fixture = ssh_key_engine_fixture("ssh-update");
+    let engine = &fixture.engine;
+    let id = "cipher-ssh-1".to_owned();
+    let stored = fixture.stored_ssh_key_json.clone();
+
+    fixture.rt.block_on(
+        Mock::given(method("PUT"))
+            .and(path("/api/ciphers/cipher-ssh-1"))
+            .respond_with(move |req: &wiremock::Request| {
+                let mut body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["sshKey"], stored);
+                body["object"] = json!("cipher");
+                body["id"] = json!("cipher-ssh-1");
+                body["revisionDate"] = json!("2026-02-02T00:00:00Z");
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .expect(1)
+            .mount(&fixture.server),
+    );
+
+    let mut item = engine.get_item(id.clone()).unwrap();
+    let ssh_before = item.ssh_key.clone();
+    item.name = "Renamed Deploy Key".to_owned();
+    let updated = engine.update_item(item, None).unwrap();
+
+    assert_eq!(updated.name, "Renamed Deploy Key");
+    assert_eq!(updated.ssh_key, ssh_before);
+    assert_eq!(engine.get_item(id.clone()).unwrap().ssh_key, ssh_before);
+    assert_eq!(
+        engine.ssh_private_key(id, None).unwrap().as_deref(),
+        Some(SSH_PRIVATE_KEY)
+    );
+    fixture.rt.block_on(fixture.server.verify());
 }
