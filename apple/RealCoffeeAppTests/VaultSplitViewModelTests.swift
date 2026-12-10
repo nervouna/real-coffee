@@ -289,6 +289,30 @@ struct VaultSplitViewModelTests {
 
     @Test
     @MainActor
+    func sshKeysSectionListsOnlyLiveSshKeys() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        harness.engine.storedItems = [
+            TestFixtures.sshKey(id: "ssh-1", name: "Deploy Key"),
+            TestFixtures.login(id: "login-1", name: "GitHub"),
+            TestFixtures.sshKey(id: "ssh-trash", name: "Old Key", deletedDate: "2026-12-01T00:00:00Z"),
+        ]
+
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let vm = VaultSplitViewModel()
+        vm.selectedSection = .sshKeys
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["ssh-1"])
+        #expect(vm.count(for: .sshKeys, in: harness.store) == 1)
+    }
+
+    @Test
+    @MainActor
     func searchAndWatchtowerNavigationSelectTargetItem() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }

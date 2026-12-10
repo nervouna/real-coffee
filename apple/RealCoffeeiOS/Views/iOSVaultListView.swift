@@ -21,6 +21,7 @@ struct iOSVaultListView: View {
         iOSCategoryChip(section: .secureNotes, title: "Notes", systemImage: "note.text"),
         iOSCategoryChip(section: .cards, title: "Cards", systemImage: "creditcard"),
         iOSCategoryChip(section: .identities, title: "Identities", systemImage: "person.text.rectangle"),
+        iOSCategoryChip(section: .sshKeys, title: "SSH Keys", systemImage: "terminal.fill"),
         iOSCategoryChip(section: .trash, title: "Trash", systemImage: "trash"),
     ]
 

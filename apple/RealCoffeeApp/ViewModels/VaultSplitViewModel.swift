@@ -9,6 +9,7 @@ enum VaultSidebarSection: Hashable, Sendable, Identifiable {
     case cards
     case identities
     case secureNotes
+    case sshKeys
     case watchtower
     case folder(id: String)
     case trash
@@ -351,6 +352,8 @@ final class VaultSplitViewModel {
             return item.deletedDate == nil && item.cipherType == .identity
         case .secureNotes:
             return item.deletedDate == nil && item.cipherType == .secureNote
+        case .sshKeys:
+            return item.deletedDate == nil && item.cipherType == .sshKey
         case .watchtower:
             return item.deletedDate == nil
         case .folder(let folderId):
