@@ -71,7 +71,14 @@ final class AutoFillMockKeychainBackend: KeychainBackend, @unchecked Sendable {
         return try load(query)
     }
 
+    private var biometryOnlyReads: [String] = []
+
+    var biometryOnlyReadReasons: [String] {
+        lock.withLock { biometryOnlyReads }
+    }
+
     func loadWithBiometricsOnly(_ query: KeychainLookupQuery, reason: String) throws -> Data? {
+        lock.withLock { biometryOnlyReads.append(reason) }
         try authenticationGate?()
         return try load(query)
     }
@@ -545,6 +552,7 @@ private struct AutoFillTestHarness {
     let engine: AutoFillMockVaultEngine
     let environment: AppEnvironment
     let keychain: KeychainStore
+    let keychainBackend: AutoFillMockKeychainBackend
     let identityStore: RecordingCredentialIdentityStore
     let biometrics: AutoFillMockBiometricAuthenticator
     let pasteboard: NSPasteboard
@@ -606,6 +614,7 @@ private struct AutoFillTestHarness {
             engine: engine,
             environment: environment,
             keychain: keychain,
+            keychainBackend: keychainBackend,
             identityStore: identityStore,
             biometrics: biometrics,
             pasteboard: pasteboard,
@@ -3077,5 +3086,293 @@ struct AutoFillExtensionTests {
 
         #expect(try orphanPasskeys(in: harness.engine).isEmpty)
         #expect(pendingKeys().isEmpty)
+    }
+
+    private static let repromptBiometricsReason = "Verify it is you to use this item"
+
+    private static func repromptBank() -> FfiVaultItem {
+        makeAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            username: "alice",
+            password: "BankPassword",
+            totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+    }
+
+    private static let bankServices = [ASCredentialServiceIdentifier(identifier: "bank.example", type: .domain)]
+
+    @MainActor
+    private static func promptedRepromptLogin(
+        _ harness: AutoFillTestHarness
+    ) async throws -> (viewModel: AutoFillViewModel, responder: MockExtensionResponder) {
+        let bank = repromptBank()
+        harness.engine.storedItems = [bank]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        await viewModel.prepare(serviceIdentifiers: bankServices, responder: responder)
+        viewModel.select(bank, responder: responder)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        #expect(harness.store.canVerifyWithBiometrics)
+        return (viewModel, responder)
+    }
+
+    @Test
+    @MainActor
+    func touchIDAfterATouchIDUnlockCompletesARepromptPasswordRequestOnlyForThatRequest() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.repromptBank()]
+        let request = ASPasswordCredentialRequest(
+            credentialIdentity: ASPasswordCredentialIdentity(
+                serviceIdentifier: Self.bankServices[0],
+                user: "alice",
+                recordIdentifier: "bank-1"
+            )
+        )
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareInterfaceToProvideCredential(for: request)
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .unlocked)
+        #expect(harness.biometrics.callCount == 1)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        #expect(harness.keychainBackend.biometryOnlyReadReasons.isEmpty)
+
+        await viewModel.verifyRepromptWithBiometrics(responder: responder)
+        #expect(responder.completedCredentials.map(\.password) == ["BankPassword"])
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == [Self.repromptBiometricsReason])
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(viewModel.errorMessage == nil)
+        #expect(!viewModel.isLoading)
+        #expect(harness.engine.verifyMasterPasswordCallCount == 0)
+
+        controller.prepareInterfaceToProvideCredential(for: request)
+        await controller.prepareTask?.value
+        #expect(responder.completedCredentials.count == 1)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+    }
+
+    @Test
+    @MainActor
+    @available(macOS 15.0, *)
+    func touchIDCompletesARepromptOneTimeCodeRequest() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let bank = Self.repromptBank()
+        harness.engine.storedItems = [bank]
+        let responder = MockExtensionResponder()
+        let viewModel = makeFixedClockViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareInterfaceToProvideCredential(for: makeOneTimeCodeRequest(recordIdentifier: "bank-1"))
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        await viewModel.verifyRepromptWithBiometrics(responder: responder)
+        let expected = try #require(try harness.store.totpCode(for: bank, timestampSecs: oneTimeCodeTimestamp))
+        #expect(responder.completedOneTimeCodes == [expected.code])
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == [Self.repromptBiometricsReason])
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.engine.verifyMasterPasswordCallCount == 0)
+    }
+
+    @Test(arguments: [BiometricAuthError.cancelled, BiometricAuthError.userFallback])
+    @MainActor
+    func anAbandonedTouchIDPromptKeepsTheRepromptPromptWithoutAnError(_ error: BiometricAuthError) async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let (viewModel, responder) = try await Self.promptedRepromptLogin(harness)
+        viewModel.masterPassword = "typed-so-far"
+        harness.keychainBackend.authenticationGate = { throw error }
+
+        await viewModel.verifyRepromptWithBiometrics(responder: responder)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == [Self.repromptBiometricsReason])
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        #expect(viewModel.errorMessage == nil)
+        #expect(!viewModel.isLoading)
+        #expect(viewModel.masterPassword == "typed-so-far")
+    }
+
+    @Test
+    @MainActor
+    func aStoredKeyThatDoesNotMatchCompletesNothingAndShowsAnError() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let (viewModel, responder) = try await Self.promptedRepromptLogin(harness)
+        try harness.keychain.saveUserKey(Data(repeating: 0x55, count: 64))
+
+        await viewModel.verifyRepromptWithBiometrics(responder: responder)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == [Self.repromptBiometricsReason])
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        #expect(viewModel.errorMessage == "The stored biometric key does not match the unlocked vault.")
+        #expect(!viewModel.isLoading)
+        #expect(harness.store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func touchIDConfirmsARepromptPasskeyAssertionWithoutAMasterPassword() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let fixture = try makeAutoFillPasskeyFixture(rpId: "bank.example", itemId: "bank-1", itemName: "Bank", reprompt: 1)
+        harness.engine.storedItems = [fixture.item]
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareInterfaceToProvideCredential(for: fixture.request(.required))
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedPasskeyAssertions.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        await viewModel.verifyRepromptWithBiometrics(responder: responder)
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        let assertion = try #require(responder.completedPasskeyAssertions.first)
+        try fixture.verifySignature(of: assertion)
+        #expect(userVerifiedFlag(assertion.authenticatorData))
+        #expect(harness.engine.lastAssertPasskeyRequest?.userVerified == true)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == [Self.repromptBiometricsReason])
+        #expect(harness.biometrics.authenticateCallCount == 0)
+        #expect(harness.engine.verifyMasterPasswordCallCount == 0)
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(!viewModel.isPasskeyAssertionPromptMode)
+    }
+
+    @Test
+    @MainActor
+    func cancellingTheRequestWhileTheTouchIDReadIsHeldCompletesNothing() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let (viewModel, responder) = try await Self.promptedRepromptLogin(harness)
+
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.keychainBackend.authenticationGate = { gate.pass() }
+        let verifying = Task { await viewModel.verifyRepromptWithBiometrics(responder: responder) }
+        try await gate.waitUntilEntered()
+        viewModel.cancel(responder: responder)
+        gate.open()
+        await verifying.value
+
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == [Self.repromptBiometricsReason])
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(harness.store.frecency["bank-1"] == nil)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
+        #expect(viewModel.masterPasswordPrompt == nil)
+
+        await viewModel.prepare(serviceIdentifiers: Self.bankServices, responder: responder)
+        viewModel.select(Self.repromptBank(), responder: responder)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+    }
+
+    @Test
+    @MainActor
+    func lockingWhileTheTouchIDReadIsHeldCompletesNothing() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let (viewModel, responder) = try await Self.promptedRepromptLogin(harness)
+
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.keychainBackend.authenticationGate = { gate.pass() }
+        let verifying = Task { await viewModel.verifyRepromptWithBiometrics(responder: responder) }
+        try await gate.waitUntilEntered()
+        try await harness.store.lock()
+        gate.open()
+        await verifying.value
+
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == [Self.repromptBiometricsReason])
+        #expect(harness.store.status == .locked)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(!viewModel.isLoading)
+
+        await viewModel.unlockWithBiometrics(responder: responder)
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+    }
+
+    @Test
+    @MainActor
+    func withBiometricUnlockOffTouchIDCompletesNothingAndReadsNoKey() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let (viewModel, responder) = try await Self.promptedRepromptLogin(harness)
+        harness.store.isBiometricUnlockEnabled = false
+        #expect(!harness.store.canVerifyWithBiometrics)
+        let readsBefore = harness.biometrics.callCount
+
+        await viewModel.verifyRepromptWithBiometrics(responder: responder)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons.isEmpty)
+        #expect(harness.biometrics.callCount == readsBefore)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test
+    @MainActor
+    func aPlainBiometricUserVerificationInTheSameRequestDoesNotSatisfyAReprompt() async throws {
+        let harness = try AutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        let plain = try makeAutoFillPasskeyFixture(rpId: "bank.example", itemId: "plain-1", itemName: "Plain")
+        let bank = try makeAutoFillPasskeyFixture(rpId: "bank.example", itemId: "bank-1", itemName: "Bank", reprompt: 1)
+        harness.engine.storedItems = [plain.item, bank.item]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store)
+        await viewModel.prepare(
+            serviceIdentifiers: [bank.serviceIdentifier],
+            passkeyParameters: AutoFillPasskeyRequestParameters(
+                relyingPartyIdentifier: "bank.example",
+                clientDataHash: bank.clientDataHash,
+                userVerificationPreference: .required,
+                allowedCredentials: []
+            ),
+            responder: responder
+        )
+        let plainEntry = try #require(viewModel.matchingPasskeys.first { $0.itemId == "plain-1" })
+        let bankEntry = try #require(viewModel.matchingPasskeys.first { $0.itemId == "bank-1" })
+
+        await viewModel.selectPasskey(plainEntry, responder: responder)
+        #expect(harness.biometrics.authenticateCallCount == 1)
+        #expect(responder.completedPasskeyAssertions.count == 1)
+
+        await viewModel.selectPasskey(bankEntry, responder: responder)
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        #expect(harness.biometrics.authenticateCallCount == 1)
+
+        await viewModel.verifyRepromptWithBiometrics(responder: responder)
+        #expect(responder.completedPasskeyAssertions.count == 2)
+        let assertion = try #require(responder.completedPasskeyAssertions.last)
+        try bank.verifySignature(of: assertion)
+        #expect(harness.engine.lastAssertPasskeyRequest?.itemId == "bank-1")
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == [Self.repromptBiometricsReason])
+        #expect(harness.biometrics.authenticateCallCount == 1)
+        #expect(viewModel.masterPasswordPrompt == nil)
     }
 }
