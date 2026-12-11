@@ -44,6 +44,58 @@ struct AppLifecycleCoordinatorTests {
 
     @Test
     @MainActor
+    func becomingActiveReportsActivationToAutomaticSyncOnce() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let center = NotificationCenter()
+        let coordinator = AppLifecycleCoordinator(
+            store: harness.store,
+            workspaceNotificationCenter: NotificationCenter(),
+            applicationNotificationCenter: center
+        )
+        _ = coordinator
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        harness.store.automaticSyncEnabled = true
+        let before = harness.engine.syncCallCount
+
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(300))
+
+        #expect(harness.engine.syncCallCount == before + 1)
+    }
+
+    @Test
+    @MainActor
+    func wakingReportsActivationToAutomaticSyncOnce() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let center = NotificationCenter()
+        let coordinator = AppLifecycleCoordinator(
+            store: harness.store,
+            workspaceNotificationCenter: center,
+            applicationNotificationCenter: NotificationCenter()
+        )
+        _ = coordinator
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        harness.store.automaticSyncEnabled = true
+        let before = harness.engine.syncCallCount
+
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(300))
+
+        #expect(harness.engine.syncCallCount == before + 1)
+    }
+
+    @Test
+    @MainActor
     func becomingActiveRefreshesCredentialIdentitiesOnlyWhileUnlocked() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }

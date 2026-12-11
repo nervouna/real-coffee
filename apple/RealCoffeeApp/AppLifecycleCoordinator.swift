@@ -102,6 +102,7 @@ final class AppLifecycleCoordinator {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     await self?.store?.refreshCredentialIdentities()
+                    self?.store?.appDidBecomeActive()
                     await self?.startAutomaticBiometricUnlock()
                 }
             }
@@ -191,6 +192,17 @@ final class AppLifecycleCoordinator {
             }
             observerBag.add(token)
         }
+        observerBag.add(
+            workspaceNotificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.store?.appDidBecomeActive()
+                }
+            }
+        )
     }
 }
 
