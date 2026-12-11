@@ -20,6 +20,10 @@ struct iOSItemEditorSheet: View {
             self._viewModel = State(
                 initialValue: ItemEditorViewModel(creating: cipherType, folderId: initialFolderId)
             )
+        case .createApiCredential:
+            self._viewModel = State(
+                initialValue: ItemEditorViewModel(creatingApiCredential: initialFolderId)
+            )
         case .edit(let item):
             self._viewModel = State(initialValue: ItemEditorViewModel(editing: item))
         }

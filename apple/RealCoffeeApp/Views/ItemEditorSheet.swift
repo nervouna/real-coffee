@@ -20,6 +20,10 @@ struct ItemEditorSheet: View {
             self._viewModel = State(
                 initialValue: ItemEditorViewModel(creating: cipherType, folderId: initialFolderId)
             )
+        case .createApiCredential:
+            self._viewModel = State(
+                initialValue: ItemEditorViewModel(creatingApiCredential: initialFolderId)
+            )
         case .edit(let item):
             self._viewModel = State(initialValue: ItemEditorViewModel(editing: item))
         }
@@ -39,7 +43,7 @@ struct ItemEditorSheet: View {
 
             Form {
                 Section("General") {
-                    if !viewModel.isEditing {
+                    if !viewModel.isEditing && !viewModel.isApiCredential {
                         Picker("Type", selection: $viewModel.cipherType) {
                             Text("Login").tag(FfiCipherType.login)
                             Text("Card").tag(FfiCipherType.card)
@@ -60,6 +64,8 @@ struct ItemEditorSheet: View {
                 }
 
                 switch viewModel.cipherType {
+                case .login where viewModel.isApiCredential:
+                    apiCredentialSection
                 case .login:
                     loginSection
                 case .card:
@@ -163,6 +169,59 @@ struct ItemEditorSheet: View {
                 viewModel.addLoginUri()
             }
         }
+    }
+
+    @ViewBuilder
+    private var apiCredentialSection: some View {
+        Section("API Credential") {
+            HStack {
+                SecureField("Credential", text: $viewModel.loginPassword)
+                    .romanOnlyInput()
+                Button {
+                    isGeneratorPresented = true
+                } label: {
+                    Image(systemName: "wand.and.stars")
+                }
+                .help("Generate Credential")
+            }
+            TextField("Key ID", text: $viewModel.loginUsername)
+            ForEach($viewModel.loginUris) { $entry in
+                HStack {
+                    TextField(text: $entry.uri, prompt: Text(verbatim: "https://api.example.com")) {
+                        Text("Endpoint")
+                    }
+                    Button(role: .destructive) {
+                        viewModel.removeLoginUri(id: entry.id)
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            Button("Add Endpoint") {
+                viewModel.addLoginUri()
+            }
+            Toggle("Expires", isOn: expiryEnabled)
+            if viewModel.expiry != nil {
+                DatePicker("Expiry Date", selection: expiryDate, displayedComponents: .date)
+            }
+        }
+    }
+
+    private var expiryEnabled: Binding<Bool> {
+        Binding(
+            get: { viewModel.expiry != nil },
+            set: { enabled in
+                viewModel.expiry = enabled ? ItemEditorViewModel.expiryString(from: .now) : nil
+            }
+        )
+    }
+
+    private var expiryDate: Binding<Date> {
+        Binding(
+            get: { viewModel.expiry.flatMap(ItemEditorViewModel.expiryDate(from:)) ?? .now },
+            set: { viewModel.expiry = ItemEditorViewModel.expiryString(from: $0) }
+        )
     }
 
     private var sshKeySection: some View {

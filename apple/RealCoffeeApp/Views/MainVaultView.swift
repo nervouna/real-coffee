@@ -30,6 +30,12 @@ struct MainVaultView: View {
                         .labelStyle(.titleAndIcon)
                     }
                     Button {
+                        splitViewModel.presentedEditorMode = .createApiCredential
+                    } label: {
+                        Label("API Credential", systemImage: "key.horizontal")
+                        .labelStyle(.titleAndIcon)
+                    }
+                    Button {
                         splitViewModel.presentedEditorMode = .create(.card)
                     } label: {
                         Label("Card", systemImage: "creditcard")

@@ -40,6 +40,11 @@ struct EditableCustomField: Identifiable, Equatable {
 @Observable
 final class ItemEditorViewModel {
     let existingItem: FfiVaultItem?
+    let isApiCredential: Bool
+    var expiry: String?
+    private let initialExpiry: String?
+    private let hiddenFields: [FfiVaultField]
+    private let expiresHiddenIndex: Int?
     var cipherType: FfiCipherType {
         didSet {
             if oldValue == .sshKey, cipherType != .sshKey {
@@ -95,6 +100,10 @@ final class ItemEditorViewModel {
 
     init(creating cipherType: FfiCipherType, folderId: String? = nil) {
         self.existingItem = nil
+        self.isApiCredential = false
+        self.initialExpiry = nil
+        self.hiddenFields = []
+        self.expiresHiddenIndex = nil
         self.cipherType = cipherType
         self.folderId = folderId
         if cipherType == .login {
@@ -102,15 +111,51 @@ final class ItemEditorViewModel {
         }
     }
 
+    init(creatingApiCredential folderId: String? = nil) {
+        self.existingItem = nil
+        self.isApiCredential = true
+        self.initialExpiry = nil
+        self.hiddenFields = []
+        self.expiresHiddenIndex = nil
+        self.cipherType = .login
+        self.folderId = folderId
+        self.loginUris = [EditableLoginUri()]
+    }
+
     init(editing item: FfiVaultItem) {
         self.existingItem = item
+        self.isApiCredential = item.isApiCredential
+        self.initialExpiry = item.isApiCredential ? item.apiCredentialExpiry : nil
+        self.expiry = self.initialExpiry
+        var hidden: [FfiVaultField] = []
+        var shown: [FfiVaultField] = []
+        var expiresIndex: Int?
+        if item.isApiCredential {
+            let expiresSource = item.apiCredentialExpiry == nil
+                ? nil
+                : item.fields.firstIndex(where: Self.isExpiresField)
+            for (index, field) in item.fields.enumerated() {
+                if Self.isMarkerField(field) {
+                    hidden.append(field)
+                } else if index == expiresSource {
+                    expiresIndex = hidden.count
+                    hidden.append(field)
+                } else {
+                    shown.append(field)
+                }
+            }
+        } else {
+            shown = item.fields
+        }
+        self.hiddenFields = hidden
+        self.expiresHiddenIndex = expiresIndex
         self.cipherType = item.cipherType
         self.name = item.name
         self.folderId = item.folderId
         self.favorite = item.favorite
         self.reprompt = (item.reprompt ?? 0) != 0
         self.notes = item.notes ?? ""
-        self.customFields = item.fields.map {
+        self.customFields = shown.map {
             EditableCustomField(
                 name: $0.name ?? "",
                 fieldType: $0.fieldType,
@@ -157,6 +202,38 @@ final class ItemEditorViewModel {
             self.identityPassportNumber = identity.passportNumber ?? ""
             self.identityLicenseNumber = identity.licenseNumber ?? ""
         }
+    }
+
+    private nonisolated static func isMarkerField(_ field: FfiVaultField) -> Bool {
+        field.name == ApiCredentialPresentation.markerFieldName && field.fieldType == .text
+    }
+
+    private nonisolated static func isExpiresField(_ field: FfiVaultField) -> Bool {
+        field.fieldType == .text
+            && field.name?.caseInsensitiveCompare(ApiCredentialPresentation.expiresFieldName) == .orderedSame
+    }
+
+    nonisolated static func expiryDate(from value: String) -> Date? {
+        let parts = value.split(separator: "-", omittingEmptySubsequences: false)
+        guard value.count == 10, parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]) else {
+            return nil
+        }
+        let calendar = Calendar(identifier: .gregorian)
+        let components = DateComponents(year: year, month: month, day: day)
+        guard let date = calendar.date(from: components) else {
+            return nil
+        }
+        let back = calendar.dateComponents([.year, .month, .day], from: date)
+        guard back.year == year, back.month == month, back.day == day else {
+            return nil
+        }
+        return date
+    }
+
+    nonisolated static func expiryString(from date: Date) -> String {
+        let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
     var isEditing: Bool {
@@ -243,6 +320,7 @@ final class ItemEditorViewModel {
         hasher.combine(favorite)
         hasher.combine(reprompt)
         hasher.combine(notes)
+        hasher.combine(expiry)
         for field in customFields {
             hasher.combine(field.id)
             hasher.combine(field.name)
@@ -319,10 +397,14 @@ final class ItemEditorViewModel {
 
         do {
             if let existingItem {
+                if isApiCredential, let expiry, Self.expiryDate(from: expiry) == nil {
+                    errorMessage = "Expiry must be a YYYY-MM-DD date."
+                    return nil
+                }
                 let updated = buildUpdatedItem(from: existingItem, trimmedName: trimmedName)
                 return try await store.updateItem(updated)
             }
-            let created = buildNewItem(trimmedName: trimmedName)
+            let created = try buildNewItem(trimmedName: trimmedName)
             let item = try await store.createItem(created)
             clearSshKey()
             return item
@@ -404,8 +486,21 @@ final class ItemEditorViewModel {
         )
     }
 
-    private func buildNewItem(trimmedName: String) -> NewFfiVaultItem {
-        NewFfiVaultItem(
+    private func buildNewItem(trimmedName: String) throws -> NewFfiVaultItem {
+        if isApiCredential {
+            var built = try newApiCredentialItem(
+                name: trimmedName,
+                login: buildLoginPayload(existing: nil),
+                expiry: expiry,
+                extraFields: buildCustomFields()
+            )
+            built.folderId = folderId
+            built.notes = normalizedOptional(notes)
+            built.favorite = favorite
+            built.reprompt = reprompt ? 1 : nil
+            return built
+        }
+        return NewFfiVaultItem(
             organizationId: nil,
             folderId: folderId,
             cipherType: cipherType,
@@ -422,6 +517,33 @@ final class ItemEditorViewModel {
         )
     }
 
+    private func buildUpdatedFields() -> [FfiVaultField] {
+        guard isApiCredential else {
+            return buildCustomFields()
+        }
+        var preserved = hiddenFields
+        if expiry != initialExpiry {
+            if let index = expiresHiddenIndex {
+                if let expiry {
+                    let old = preserved[index]
+                    preserved[index] = FfiVaultField(
+                        name: old.name, fieldType: .text, value: expiry, linkedId: old.linkedId
+                    )
+                } else {
+                    preserved.remove(at: index)
+                }
+            } else if let expiry {
+                preserved.append(FfiVaultField(
+                    name: ApiCredentialPresentation.expiresFieldName,
+                    fieldType: .text,
+                    value: expiry,
+                    linkedId: nil
+                ))
+            }
+        }
+        return preserved + buildCustomFields()
+    }
+
     private func buildUpdatedItem(from existing: FfiVaultItem, trimmedName: String) -> FfiVaultItem {
         FfiVaultItem(
             id: existing.id,
@@ -432,7 +554,7 @@ final class ItemEditorViewModel {
             notes: normalizedOptional(notes),
             favorite: favorite,
             reprompt: reprompt == ((existing.reprompt ?? 0) != 0) ? existing.reprompt : (reprompt ? 1 : 0),
-            fields: buildCustomFields(),
+            fields: buildUpdatedFields(),
             login: existing.cipherType == .login ? buildLoginPayload(existing: existing.login) : existing.login,
             secureNote: existing.cipherType == .secureNote ? (existing.secureNote ?? FfiVaultSecureNote(noteType: 0)) : existing.secureNote,
             card: existing.cipherType == .card ? buildCardPayload() : existing.card,
