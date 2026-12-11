@@ -15,26 +15,26 @@ struct iOSItemEditorSheet: View {
         onSaved: ((FfiVaultItem) -> Void)? = nil
     ) {
         self.store = store
+        self._viewModel = State(initialValue: Self.makeViewModel(mode: mode, initialFolderId: initialFolderId))
+        self.onSaved = onSaved
+    }
+
+    static func makeViewModel(mode: ItemEditorMode, initialFolderId: String?) -> ItemEditorViewModel {
         switch mode {
         case .create(let cipherType):
-            self._viewModel = State(
-                initialValue: ItemEditorViewModel(creating: cipherType, folderId: initialFolderId)
-            )
+            ItemEditorViewModel(creating: cipherType, folderId: initialFolderId)
         case .createApiCredential:
-            self._viewModel = State(
-                initialValue: ItemEditorViewModel(creatingApiCredential: initialFolderId)
-            )
+            ItemEditorViewModel(creatingApiCredential: initialFolderId)
         case .edit(let item):
-            self._viewModel = State(initialValue: ItemEditorViewModel(editing: item, managesExpiry: false))
+            ItemEditorViewModel(editing: item)
         }
-        self.onSaved = onSaved
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("General") {
-                    if !viewModel.isEditing {
+                    if !viewModel.isEditing && !viewModel.isApiCredential {
                         Picker("Type", selection: $viewModel.cipherType) {
                             Text("Login").tag(FfiCipherType.login)
                             Text("Card").tag(FfiCipherType.card)
@@ -53,6 +53,8 @@ struct iOSItemEditorSheet: View {
                 }
 
                 switch viewModel.cipherType {
+                case .login where viewModel.isApiCredential:
+                    apiCredentialSection
                 case .login:
                     loginSections
                 case .card:
@@ -81,7 +83,7 @@ struct iOSItemEditorSheet: View {
             .onChange(of: viewModel.editFingerprint) { _, _ in
                 store.recordUserActivity()
             }
-            .navigationTitle(viewModel.isEditing ? "Edit Item" : "New Item")
+            .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -148,6 +150,72 @@ struct iOSItemEditorSheet: View {
                 viewModel.addLoginUri()
             }
         }
+    }
+
+    private var navigationTitle: String {
+        if viewModel.isEditing {
+            return "Edit Item"
+        }
+        return viewModel.isApiCredential ? "New API Credential" : "New Item"
+    }
+
+    @ViewBuilder
+    private var apiCredentialSection: some View {
+        Section("API Credential") {
+            HStack {
+                SecureField("Credential", text: $viewModel.loginPassword)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button {
+                    isGeneratorPresented = true
+                } label: {
+                    Image(systemName: "wand.and.stars")
+                }
+                .buttonStyle(.borderless)
+            }
+            TextField("Key ID", text: $viewModel.loginUsername)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            ForEach($viewModel.loginUris) { $entry in
+                HStack {
+                    TextField(text: $entry.uri, prompt: Text(verbatim: "https://api.example.com")) {
+                        Text("Endpoint")
+                    }
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    Button(role: .destructive) {
+                        viewModel.removeLoginUri(id: entry.id)
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            Button("Add Endpoint") {
+                viewModel.addLoginUri()
+            }
+            Toggle("Expires", isOn: expiryEnabled)
+            if viewModel.expiry != nil {
+                DatePicker("Expiry Date", selection: expiryDate, displayedComponents: .date)
+            }
+        }
+    }
+
+    private var expiryEnabled: Binding<Bool> {
+        Binding(
+            get: { viewModel.expiry != nil },
+            set: { enabled in
+                viewModel.expiry = enabled ? ItemEditorViewModel.expiryString(from: .now) : nil
+            }
+        )
+    }
+
+    private var expiryDate: Binding<Date> {
+        Binding(
+            get: { viewModel.expiry.flatMap(ItemEditorViewModel.expiryDate(from:)) ?? .now },
+            set: { viewModel.expiry = ItemEditorViewModel.expiryString(from: $0) }
+        )
     }
 
     private var cardSection: some View {

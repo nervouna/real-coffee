@@ -206,6 +206,11 @@ struct iOSVaultListView: View {
                 Label("New Login", systemImage: "person.badge.key")
             }
             Button {
+                splitViewModel.presentedEditorMode = .createApiCredential
+            } label: {
+                Label("New API Credential", systemImage: "key.horizontal")
+            }
+            Button {
                 splitViewModel.presentedEditorMode = .create(.card)
             } label: {
                 Label("New Card", systemImage: "creditcard")
