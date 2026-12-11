@@ -27,6 +27,7 @@ export type ItemFormMode =
   | "none"
   | "createLogin"
   | "createSecureNote"
+  | "createApiCredential"
   | "editItem";
 
 export interface PopupNotice {
@@ -63,10 +64,13 @@ export interface ItemFormFieldDraft {
   fieldType: FieldType;
   value: string;
   linkedId: number | null;
+  managed?: "marker" | "expiry";
 }
 
 export interface ItemFormDraft {
   cipherType: "login" | "secureNote";
+  isApiCredential?: boolean;
+  expiry?: string;
   name: string;
   username: string;
   password: string;
@@ -89,6 +93,8 @@ export interface SaveVaultItemInput {
   mode: "create" | "edit";
   id?: string;
   cipherType: "login" | "secureNote";
+  isApiCredential?: boolean;
+  expiry?: string;
   name: string;
   username: string | null;
   password: string | null;

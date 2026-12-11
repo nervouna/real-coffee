@@ -1,5 +1,6 @@
 import type {
   ExtensionSettings,
+  NewApiCredential,
   NewVaultItem,
   PasskeyAssertParams,
   PasskeyAssertResult,
@@ -74,6 +75,7 @@ export type RuntimeRequest =
       masterPassword?: string;
     }
   | { type: "vault:createItem"; item: NewVaultItem }
+  | { type: "vault:createApiCredential"; item: NewApiCredential }
   | { type: "vault:updateItem"; item: UpdateVaultItem; masterPassword?: string }
   | { type: "vault:generatePassword"; options?: PasswordOptions }
   | { type: "vault:generatePassphrase"; options?: PassphraseOptions }
@@ -112,6 +114,7 @@ export type RuntimeResultMap = {
   "vault:listFolders": { folders: VaultFolder[] };
   "vault:generateTotp": TotpCode;
   "vault:createItem": { item: ReleasedVaultItem };
+  "vault:createApiCredential": { item: ReleasedVaultItem };
   "vault:updateItem": { item: ReleasedVaultItem };
   "vault:generatePassword": { password: string };
   "vault:generatePassphrase": { passphrase: string };

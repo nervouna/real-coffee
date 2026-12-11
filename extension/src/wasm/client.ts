@@ -476,6 +476,38 @@ export function toWasmNewVaultItem(item: NewVaultItem): WasmNewVaultItem {
   };
 }
 
+export function fromWasmNewVaultItem(raw: WasmNewVaultItem): NewVaultItem {
+  return {
+    organizationId: raw.organizationId ?? null,
+    folderId: raw.folderId ?? null,
+    cipherType: cipherTypeFromCode(raw.cipherType),
+    name: raw.name,
+    notes: raw.notes ?? null,
+    favorite: raw.favorite ?? false,
+    reprompt: raw.reprompt ?? null,
+    fields: (raw.fields ?? []).map((field) => ({
+      name: field.name ?? null,
+      fieldType: fieldTypeFromCode(field.fieldType),
+      value: field.value ?? null,
+      linkedId: field.linkedId ?? null,
+    })),
+    login: raw.login
+      ? {
+          username: raw.login.username ?? null,
+          password: raw.login.password ?? null,
+          totp: raw.login.totp ?? null,
+          uris: (raw.login.uris ?? []).map((entry) => ({
+            uri: entry.uri ?? null,
+            matchType: entry.matchType ?? null,
+          })),
+        }
+      : null,
+    secureNote: raw.secureNote ?? null,
+    card: raw.card ? { ...raw.card } : null,
+    identity: raw.identity ? { ...raw.identity } : null,
+  };
+}
+
 export function fromWasmTotpCode(totp: WasmTotpCode): TotpCode {
   return {
     code: totp.code,

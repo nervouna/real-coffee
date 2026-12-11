@@ -827,3 +827,41 @@ test("StandaloneVault signs unverified unless told otherwise and keeps reprompt 
     (err: unknown) => err instanceof VaultError && err.code === "conflict",
   );
 });
+
+test("StandaloneVault builds an API credential with the WASM builder and refuses a bad expiry", async () => {
+  const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
+  const vault = new StandaloneVault({
+    wasm,
+    localStorage: new MemoryStorageArea(),
+    sessionStorage: new MemoryStorageArea(),
+  });
+  const built = await vault.buildApiCredential({
+    name: " Stripe ",
+    notes: "rotate",
+    favorite: true,
+    folderId: "folder-1",
+    login: {
+      username: "key-id",
+      password: "tok_123",
+      uris: [{ uri: "https://api.example", matchType: null }],
+    },
+    expiry: "2027-03-01",
+    extraFields: [{ name: "Scope", fieldType: "text", value: "read" }],
+  });
+  assert.equal(built.name, "Stripe");
+  assert.equal(built.notes, "rotate");
+  assert.equal(built.favorite, true);
+  assert.equal(built.folderId, "folder-1");
+  assert.deepEqual(
+    built.fields?.map((f) => [f.name, f.value]),
+    [
+      ["Real Coffee kind", "api-credential"],
+      ["Expires", "2027-03-01"],
+      ["Scope", "read"],
+    ],
+  );
+  await assert.rejects(
+    vault.buildApiCredential({ name: "Bad", login: { password: "tok_123" }, expiry: "soon" }),
+    (error: unknown) => error instanceof VaultError && !String(error.message).includes("tok_123"),
+  );
+});

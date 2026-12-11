@@ -15,6 +15,7 @@ import {
   type VaultItemSummary,
 } from "../shared/types.ts";
 import { isWebUrl } from "./format.ts";
+import { applyApiCredentialExpiry } from "./itemForm.ts";
 import type {
   ItemFormDraft,
   ItemFormMode,
@@ -1093,6 +1094,19 @@ export class PopupController {
       return;
     }
 
+    const apiCredential = input.isApiCredential === true && input.cipherType === "login";
+    let sourceFields = input.fields;
+    let credentialExpiry: string | null = null;
+    if (apiCredential) {
+      const applied = applyApiCredentialExpiry(input.fields, input.expiry ?? "");
+      if (!applied.ok) {
+        this.setNotice({ kind: "error", message: applied.message });
+        return;
+      }
+      sourceFields = input.mode === "create" ? input.fields : applied.fields;
+      credentialExpiry = applied.expiry;
+    }
+
     this.setState({ busyAction: "saveItem", notice: null });
     const secrets = [
       input.password ?? "",
@@ -1100,7 +1114,7 @@ export class PopupController {
       ...input.fields.filter((f) => f.fieldType === "hidden").map((f) => f.value),
     ].filter(Boolean);
 
-    const normalizedFields = input.fields
+    const normalizedFields = sourceFields
       .filter(
         (f) =>
           (f.fieldType !== "text" && f.fieldType !== "hidden") ||
@@ -1143,7 +1157,20 @@ export class PopupController {
 
     const grant = masterPassword === null ? null : this.pendingReprompt;
     const res =
-      input.mode === "create"
+      input.mode === "create" && apiCredential && loginPayload
+        ? await this.env.sendRuntimeMessage({
+            type: "vault:createApiCredential",
+            item: {
+              name,
+              notes: input.notes?.trim() || null,
+              favorite: input.favorite,
+              folderId: input.folderId ?? null,
+              login: loginPayload,
+              expiry: credentialExpiry,
+              extraFields: normalizedFields,
+            },
+          })
+        : input.mode === "create"
         ? await this.env.sendRuntimeMessage({
             type: "vault:createItem",
             item: {

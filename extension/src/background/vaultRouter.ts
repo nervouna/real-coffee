@@ -16,6 +16,7 @@ import {
   requiresReprompt,
   type ActiveVaultTransport,
   type ExtensionSettings,
+  type NewApiCredential,
   type NewVaultItem,
   type PasskeyAssertParams,
   type PasskeyAssertResult,
@@ -446,6 +447,14 @@ export class VaultRouter {
         ? await native.createItem(item)
         : await this.standaloneVault.createItem(item);
     return created;
+  }
+
+  async createApiCredential(
+    request: NewApiCredential,
+    native: NativeClient = this.nativeClient,
+  ): Promise<ReleasedVaultItem> {
+    const built = await this.standaloneVault.buildApiCredential(request);
+    return this.createItem(built, native);
   }
 
   async updateItem(
@@ -1072,6 +1081,11 @@ export class VaultRouter {
         );
       case "vault:createItem":
         return { item: await this.createItem(message.item, native) };
+      case "vault:createApiCredential":
+        if (!message.item || typeof message.item.name !== "string" || !message.item.login) {
+          throw new VaultError("invalidRequest", "API credential payload is required");
+        }
+        return { item: await this.createApiCredential(message.item, native) };
       case "vault:updateItem":
         return {
           item: await this.updateItem(
