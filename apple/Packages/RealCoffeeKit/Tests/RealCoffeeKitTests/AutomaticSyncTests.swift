@@ -385,6 +385,28 @@ struct AutomaticSyncTests {
 
     @Test
     @MainActor
+    func optingOutDropsAnAutomaticSyncQueuedBehindAnInFlightOne() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        let gate = OneShotGate()
+        fixture.engine.syncGate = gate
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        try await gate.waitUntilEntered()
+        try await fixture.store.lock()
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+
+        fixture.store.automaticSyncEnabled = false
+        gate.open()
+        await fixture.store.settleAutomaticSync()
+
+        #expect(fixture.store.status == .unlocked)
+        #expect(fixture.engine.syncCallCount == 1)
+    }
+
+    @Test
+    @MainActor
     func automaticSyncFinishingAfterLockLeavesTheVaultLocked() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }

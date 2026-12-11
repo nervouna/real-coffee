@@ -1396,7 +1396,7 @@ public final class VaultStore {
     }
 
     private func runAutomaticSync(epoch: UInt64, token: UInt64) async {
-        if epoch == sessionEpoch, status == .unlocked {
+        if automaticSyncEnabled, epoch == sessionEpoch, status == .unlocked {
             _ = try? await performSync(recordsUserActivity: false)
         }
         if automaticSyncRun?.token == token {
