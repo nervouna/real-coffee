@@ -79,6 +79,15 @@ final class VaultSplitViewModel {
         }
     }
 
+    static let hidesEmptyCategoriesKey = "hidesEmptyCategories"
+    var hidesEmptyCategories: Bool {
+        didSet {
+            if oldValue != hidesEmptyCategories {
+                userDefaults.set(hidesEmptyCategories, forKey: Self.hidesEmptyCategoriesKey)
+            }
+        }
+    }
+
     var sortKeySelection: VaultItemSort.Key {
         get { itemListSort.key }
         set { itemListSort.select(newValue) }
@@ -89,6 +98,7 @@ final class VaultSplitViewModel {
         itemListSort = userDefaults.data(forKey: Self.itemListSortKey)
             .flatMap { try? JSONDecoder().decode(VaultItemSort.self, from: $0) }
             ?? VaultItemSort()
+        hidesEmptyCategories = userDefaults.object(forKey: Self.hidesEmptyCategoriesKey) as? Bool ?? true
     }
 
     private struct RepromptVerification: Equatable {
@@ -408,6 +418,18 @@ final class VaultSplitViewModel {
             return store.deletedItems.count
         default:
             return store.items.filter { matchesSection($0, section: section, store: store) }.count
+        }
+    }
+
+    func isSidebarSectionVisible(_ section: VaultSidebarSection, in store: VaultStore) -> Bool {
+        guard hidesEmptyCategories, section != selectedSection else {
+            return true
+        }
+        switch section {
+        case .favorites, .logins, .apiCredentials, .cards, .identities, .secureNotes, .sshKeys:
+            return count(for: section, in: store) > 0
+        case .allItems, .watchtower, .folder, .trash:
+            return true
         }
     }
 

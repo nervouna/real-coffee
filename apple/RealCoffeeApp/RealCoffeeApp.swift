@@ -163,7 +163,7 @@ struct RealCoffeeApp: App {
             if let startupFailure {
                 StartupFailureView(message: startupFailure)
             } else {
-                SettingsView(store: store, hotkeyManager: hotkeyManager)
+                SettingsView(store: store, hotkeyManager: hotkeyManager, splitViewModel: splitViewModel)
             }
         }
     }
