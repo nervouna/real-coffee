@@ -472,6 +472,26 @@ struct KeychainAndBiometricTests {
         #expect((query[kSecUseDataProtectionKeychain as String] as? Bool ?? false) == includeDataProtection)
     }
 
+    @Test
+    func localAuthenticationErrorsMapToBiometricErrors() {
+        func mapped(_ code: LAError.Code) -> BiometricAuthError {
+            LocalAuthenticationBiometricAuthenticator.mapError(
+                NSError(domain: LAError.errorDomain, code: code.rawValue)
+            )
+        }
+        #expect(mapped(.userFallback) == .userFallback)
+        #expect(mapped(.userCancel) == .cancelled)
+        #expect(mapped(.systemCancel) == .cancelled)
+        if case .unavailable = mapped(.biometryNotEnrolled) {
+        } else {
+            Issue.record("expected biometryNotEnrolled to map to unavailable")
+        }
+        if case .failed = mapped(.authenticationFailed) {
+        } else {
+            Issue.record("expected authenticationFailed to map to failed")
+        }
+    }
+
     @Test(arguments: [false, true])
     func biometryOnlyUserKeyReadNeverUsesThePromptingRead(allowDevicePasscodeFallback: Bool) throws {
         let backend = MockKeychainBackend()
