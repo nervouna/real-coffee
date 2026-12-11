@@ -44,7 +44,34 @@ private struct CapturedEngine: Sendable {
     let engineSessionEpoch: UInt64
 }
 
+private struct PendingTrashMove {
+    enum Kind {
+        case moveToTrash(deletedDate: String)
+        case restore
+        case purge
+    }
+
+    let token: UInt64
+    let epoch: UInt64
+    let id: String
+    let kind: Kind
+}
+
+private final class ItemReadClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stamp: UInt64 = 0
+
+    func read(from engine: any FfiVaultEngineProtocol) throws -> (stamp: UInt64, items: [FfiVaultItem]) {
+        try lock.withLock {
+            let items = try engine.listAllItems()
+            stamp &+= 1
+            return (stamp, items)
+        }
+    }
+}
+
 private struct UnlockedSnapshot: Sendable {
+    let itemsStamp: UInt64
     let items: [FfiVaultItem]
     let deletedItems: [FfiVaultItem]
     let folders: [FfiVaultFolder]
@@ -194,6 +221,14 @@ public final class VaultStore {
     @ObservationIgnored private var automaticSyncRun: (epoch: UInt64, token: UInt64, task: Task<Void, Never>)?
     @ObservationIgnored private var automaticSyncRunCounter: UInt64 = 0
     private let sessionGeneration = SessionGeneration()
+    private nonisolated static let itemReads = ItemReadClock()
+    @ObservationIgnored private var confirmedItemsStamp: UInt64 = 0
+    @ObservationIgnored private var confirmedSnapshotStamp: UInt64 = 0
+    @ObservationIgnored private var confirmedItems: [FfiVaultItem] = []
+    @ObservationIgnored private var confirmedDeletedItems: [FfiVaultItem] = []
+    @ObservationIgnored private var pendingTrashMoves: [PendingTrashMove] = []
+    @ObservationIgnored private var pendingTrashMoveCounter: UInt64 = 0
+    @ObservationIgnored private var trashMoveTails: [String: (token: UInt64, done: Task<Void, Never>)] = [:]
     private var biometricKeyGeneration: UInt64 = 0
     private let biometricKeyExecutor = BiometricKeyExecutor()
     @ObservationIgnored private var crossProcessObservations: [any CrossProcessObservation] = []
@@ -1087,16 +1122,58 @@ public final class VaultStore {
     }
 
     public func softDeleteItem(id: String) async throws {
-        try await mutateVault { try $0.engine.softDeleteItem(id: id, expectedEpoch: $0.engineSessionEpoch) }
+        let deletedDate = clock.now().formatted(.iso8601)
+        try await moveInTrash(id: id, kind: .moveToTrash(deletedDate: deletedDate)) {
+            try $0.engine.softDeleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
+        }
     }
 
     @discardableResult
     public func restoreItem(id: String) async throws -> FfiVaultItem {
-        try await mutateVault { try $0.engine.restoreItem(id: id, expectedEpoch: $0.engineSessionEpoch) }
+        try await moveInTrash(id: id, kind: .restore) {
+            try $0.engine.restoreItem(id: id, expectedEpoch: $0.engineSessionEpoch)
+        }
     }
 
     public func deleteItem(id: String) async throws {
-        try await mutateVault { try $0.engine.deleteItem(id: id, expectedEpoch: $0.engineSessionEpoch) }
+        try await moveInTrash(id: id, kind: .purge) {
+            try $0.engine.deleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
+        }
+    }
+
+    private func moveInTrash<T: Sendable>(
+        id: String,
+        kind: PendingTrashMove.Kind,
+        _ operation: @escaping @Sendable (CapturedEngine) throws -> T
+    ) async throws -> T {
+        _ = try requireUnlockedEngine()
+        pendingTrashMoveCounter &+= 1
+        let token = pendingTrashMoveCounter
+        let epoch = sessionEpoch
+        let previous = trashMoveTails[id]?.done
+        let (finished, finish) = AsyncStream<Void>.makeStream()
+        trashMoveTails[id] = (token, Task { for await _ in finished {} })
+        defer {
+            finish.finish()
+            if trashMoveTails[id]?.token == token {
+                trashMoveTails[id] = nil
+            }
+        }
+        pendingTrashMoves.append(PendingTrashMove(token: token, epoch: epoch, id: id, kind: kind))
+        publishItemCollections()
+        do {
+            await previous?.value
+            guard epoch == sessionEpoch else {
+                throw FfiError.VaultLocked
+            }
+            return try await mutateVault(settlingTrashMove: token, operation)
+        } catch {
+            pendingTrashMoves.removeAll { $0.token == token }
+            if status == .unlocked {
+                publishItemCollections()
+            }
+            throw error
+        }
     }
 
     @discardableResult
@@ -1208,7 +1285,7 @@ public final class VaultStore {
     ) async -> PasskeyRegistrationCleanup {
         do {
             try reloadItemsFromSharedStorage()
-            let owners = (items + deletedItems).filter { item in
+            let owners = (confirmedItems + confirmedDeletedItems).filter { item in
                 item.login?.fido2Credentials.contains { PasskeyRegistrationLedger.matches($0, in: fingerprints) } ?? false
             }
             guard !owners.isEmpty else {
@@ -1253,6 +1330,7 @@ public final class VaultStore {
 
     private func mutateVault<T: Sendable>(
         recordsUserActivity: Bool = true,
+        settlingTrashMove trashMoveToken: UInt64? = nil,
         _ operation: @escaping @Sendable (CapturedEngine) throws -> T
     ) async throws -> T {
         let activeEngine = try requireUnlockedEngine()
@@ -1272,6 +1350,9 @@ public final class VaultStore {
             return (value, snapshot)
         }
 
+        if let trashMoveToken {
+            pendingTrashMoves.removeAll { $0.token == trashMoveToken }
+        }
         if epoch == sessionEpoch && status == .unlocked {
             applyUnlockedSnapshot(result.snapshot)
             await syncCredentialIdentitiesIfUnlocked()
@@ -1438,9 +1519,22 @@ public final class VaultStore {
 
     public func reloadItemsFromSharedStorage() throws {
         let activeEngine = try requireUnlockedEngine()
-        let allItems = try activeEngine.listAllItems()
-        items = allItems.filter { $0.deletedDate == nil }
-        deletedItems = allItems.filter { $0.deletedDate != nil }
+        let read = try Self.itemReads.read(from: activeEngine)
+        confirmItems(
+            stamp: read.stamp,
+            active: read.items.filter { $0.deletedDate == nil },
+            trashed: read.items.filter { $0.deletedDate != nil }
+        )
+        publishItemCollections()
+    }
+
+    private func confirmItems(stamp: UInt64, active: [FfiVaultItem], trashed: [FfiVaultItem]) {
+        guard stamp > confirmedItemsStamp else {
+            return
+        }
+        confirmedItemsStamp = stamp
+        confirmedItems = active
+        confirmedDeletedItems = trashed
     }
 
     private func syncCredentialIdentitiesIfUnlocked() async {
@@ -1490,15 +1584,49 @@ public final class VaultStore {
     }
 
     private func applyUnlockedSnapshot(_ snapshot: UnlockedSnapshot) {
-        items = snapshot.items
-        deletedItems = snapshot.deletedItems
+        confirmItems(stamp: snapshot.itemsStamp, active: snapshot.items, trashed: snapshot.deletedItems)
+        publishItemCollections()
+        guard snapshot.itemsStamp > confirmedSnapshotStamp else {
+            return
+        }
+        confirmedSnapshotStamp = snapshot.itemsStamp
         folders = snapshot.folders
         profile = snapshot.profile
         lastSyncAt = snapshot.lastSyncAt
         watchtowerReport = snapshot.watchtowerReport
     }
 
+    private func publishItemCollections() {
+        var active = confirmedItems
+        var trashed = confirmedDeletedItems
+        let epoch = sessionEpoch
+        for move in pendingTrashMoves where move.epoch == epoch {
+            let current = active.first { $0.id == move.id } ?? trashed.first { $0.id == move.id }
+            active.removeAll { $0.id == move.id }
+            trashed.removeAll { $0.id == move.id }
+            guard var moved = current else {
+                continue
+            }
+            switch move.kind {
+            case .moveToTrash(let deletedDate):
+                moved.deletedDate = moved.deletedDate ?? deletedDate
+                trashed.append(moved)
+            case .restore:
+                moved.deletedDate = nil
+                active.append(moved)
+            case .purge:
+                continue
+            }
+        }
+        items = active
+        deletedItems = trashed
+    }
+
     private func clearDecryptedCollections() {
+        pendingTrashMoves = []
+        trashMoveTails = [:]
+        confirmedItems = []
+        confirmedDeletedItems = []
         items = []
         deletedItems = []
         folders = []
@@ -1618,7 +1746,8 @@ public final class VaultStore {
     private nonisolated static func loadUnlockedSnapshot(
         from engine: any FfiVaultEngineProtocol
     ) throws -> UnlockedSnapshot {
-        let allItems = try engine.listAllItems()
+        let read = try itemReads.read(from: engine)
+        let allItems = read.items
         let activeItems = allItems.filter { $0.deletedDate == nil }
         let trashedItems = allItems.filter { $0.deletedDate != nil }
         let folders = try engine.listFolders()
@@ -1626,6 +1755,7 @@ public final class VaultStore {
         let lastSync = try lastSyncDate(from: engine)
         let report = RealCoffeeCore.analyzeVault(activeItems)
         return UnlockedSnapshot(
+            itemsStamp: read.stamp,
             items: activeItems,
             deletedItems: trashedItems,
             folders: folders,
