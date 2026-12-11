@@ -2,6 +2,7 @@ import {
   VaultError,
   requiresReprompt,
   type KdfConfig,
+  type NewApiCredential,
   type NewVaultItem,
   type PasskeyAssertParams,
   type PasskeyAssertResult,
@@ -28,6 +29,8 @@ import {
   WasmClient,
   WasmError,
   cipherTypeToCode,
+  fieldTypeToCode,
+  fromWasmNewVaultItem,
   fromWasmTotpCode,
   fromWasmVaultItem,
   toWasmNewVaultItem,
@@ -1025,6 +1028,49 @@ export class StandaloneVault {
         throw mapWasmError(err, [rawSecret]);
       });
     return fromWasmTotpCode(wasmTotp);
+  }
+
+  async buildApiCredential(request: NewApiCredential): Promise<NewVaultItem> {
+    const name = request.name.trim();
+    if (!name) {
+      throw new VaultError("invalidRequest", "Item name cannot be empty");
+    }
+    const secrets = [
+      request.login.password ?? "",
+      request.login.totp ?? "",
+      ...(request.extraFields ?? [])
+        .filter((field) => field.fieldType === "hidden")
+        .map((field) => field.value ?? ""),
+    ].filter(Boolean);
+    const built = await this.wasm
+      .newApiCredential({
+        name,
+        login: {
+          username: request.login.username ?? null,
+          password: request.login.password ?? null,
+          totp: request.login.totp ?? null,
+          uris: (request.login.uris ?? []).map((entry) => ({
+            uri: entry.uri ?? null,
+            matchType: entry.matchType ?? null,
+          })),
+        },
+        expiry: request.expiry ?? null,
+        extraFields: (request.extraFields ?? []).map((field) => ({
+          name: field.name ?? null,
+          fieldType: fieldTypeToCode(field.fieldType),
+          value: field.value ?? null,
+          linkedId: field.linkedId ?? null,
+        })),
+      })
+      .catch((err: unknown) => {
+        throw mapWasmError(err, secrets);
+      });
+    return {
+      ...fromWasmNewVaultItem(built.item),
+      notes: request.notes ?? null,
+      favorite: request.favorite ?? false,
+      folderId: request.folderId ?? null,
+    };
   }
 
   async createItem(newItem: NewVaultItem): Promise<VaultItem> {

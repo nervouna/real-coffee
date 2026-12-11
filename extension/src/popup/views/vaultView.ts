@@ -100,6 +100,12 @@ function renderVaultList(state: PopupState, controller: PopupController): HTMLEl
         text: "+ Item",
         onClick: () => controller.openCreateItem("createLogin"),
       }),
+      el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: "+ API Credential",
+        onClick: () => controller.openCreateItem("createApiCredential"),
+      }),
     ]),
   ]);
 
@@ -535,6 +541,9 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
   function renderFieldRows(): void {
     clearEl(fieldsContainer);
     customFields.forEach((field, idx) => {
+      if (field.managed !== undefined) {
+        return;
+      }
       const editableType = field.fieldType === "text" || field.fieldType === "hidden";
       const fName = el("input", {
         id: `item-field-${idx}-name`,
@@ -603,10 +612,30 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
   }
   renderFieldRows();
 
+  const isApiCredential = draft.isApiCredential === true;
+  const expiryInput = el("input", {
+    id: "item-expiry",
+    type: "text",
+    className: "input mono",
+    value: draft.expiry ?? "",
+    placeholder: "YYYY-MM-DD",
+  });
+  expiryInput.addEventListener("input", () => {
+    draft.expiry = expiryInput.value;
+  });
+
   const loginFieldsBox = el("div", { className: "form-stack" }, [
-    el("label", { className: "field-label", text: "Username", attrs: { for: "item-username" } }),
+    el("label", {
+      className: "field-label",
+      text: isApiCredential ? "Key ID" : "Username",
+      attrs: { for: "item-username" },
+    }),
     usernameInput,
-    el("label", { className: "field-label", text: "Password", attrs: { for: "item-password" } }),
+    el("label", {
+      className: "field-label",
+      text: isApiCredential ? "Credential" : "Password",
+      attrs: { for: "item-password" },
+    }),
     el("div", { className: "inline-input-row" }, [
       passwordInput,
       el("button", {
@@ -624,10 +653,20 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
         },
       }),
     ]),
-    el("label", { className: "field-label", text: "TOTP Secret", attrs: { for: "item-totp" } }),
-    totpInput,
-    el("label", { className: "field-label", text: "URIs", attrs: { for: "item-uris" } }),
+    isApiCredential
+      ? null
+      : el("label", { className: "field-label", text: "TOTP Secret", attrs: { for: "item-totp" } }),
+    isApiCredential ? null : totpInput,
+    el("label", {
+      className: "field-label",
+      text: isApiCredential ? "Endpoint" : "URIs",
+      attrs: { for: "item-uris" },
+    }),
     urisInput,
+    isApiCredential
+      ? el("label", { className: "field-label", text: "Expires", attrs: { for: "item-expiry" } })
+      : null,
+    isApiCredential ? expiryInput : null,
   ]);
 
   const syncVisibility = (): void => {
@@ -635,7 +674,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
   };
   syncVisibility();
 
-  const typeSelect = !isEdit
+  const typeSelect = !isEdit && !isApiCredential
     ? el("select", { id: "item-type", className: "input" }, [
         el("option", { value: "login", text: "Login" }),
         el("option", { value: "secureNote", text: "Secure Note" }),
@@ -654,7 +693,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
     el("div", { className: "section-header" }, [
       el("h2", {
         className: "panel-title",
-        text: isEdit ? `Edit ${editing.name}` : "New Vault Item",
+        text: isEdit ? `Edit ${editing.name}` : isApiCredential ? "New API Credential" : "New Vault Item",
       }),
       el("button", {
         type: "button",

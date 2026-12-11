@@ -222,6 +222,50 @@ export function createMockPopupEnv(config: MockEnvConfig): {
           items.set(id, created);
           return { ok: true, result: { item: structuredClone(created) } } as RuntimeResponseFor<K>;
         }
+        case "vault:createApiCredential": {
+          const id = `created-${items.size + 1}`;
+          const created: VaultItem = {
+            id,
+            organizationId: null,
+            folderId: req.item.folderId ?? null,
+            cipherType: "login",
+            name: req.item.name,
+            notes: req.item.notes ?? null,
+            favorite: req.item.favorite ?? false,
+            reprompt: null,
+            fields: [
+              { name: "Real Coffee kind", fieldType: "text", value: "api-credential", linkedId: null },
+              ...(req.item.expiry
+                ? [{ name: "Expires", fieldType: "text" as const, value: req.item.expiry, linkedId: null }]
+                : []),
+              ...(req.item.extraFields ?? []).map((f) => ({
+                name: f.name ?? null,
+                fieldType: f.fieldType,
+                value: f.value ?? null,
+                linkedId: f.linkedId ?? null,
+              })),
+            ],
+            login: {
+              username: req.item.login.username ?? null,
+              password: req.item.login.password ?? null,
+              totp: req.item.login.totp ?? null,
+              uris: (req.item.login.uris ?? []).map((u) => ({
+                uri: u.uri ?? null,
+                matchType: u.matchType ?? null,
+              })),
+            },
+            secureNote: null,
+            card: null,
+            identity: null,
+            revisionDate: "2026-12-05T10:00:00Z",
+            creationDate: "2026-12-05T10:00:00Z",
+            deletedDate: null,
+            isApiCredential: true,
+            apiCredentialExpiry: req.item.expiry ?? null,
+          };
+          items.set(id, created);
+          return { ok: true, result: { item: structuredClone(created) } } as RuntimeResponseFor<K>;
+        }
         case "vault:updateItem": {
           const prev = items.get(req.item.id);
           if (!prev) {
@@ -269,6 +313,14 @@ export function createMockPopupEnv(config: MockEnvConfig): {
                 }
               : prev.login,
           };
+          if (updated.isApiCredential === true) {
+            const expiryField = updated.fields.find(
+              (f) => f.fieldType === "text" && f.name?.toLowerCase() === "expires",
+            );
+            updated.apiCredentialExpiry = /^\d{4}-\d{2}-\d{2}$/.test(expiryField?.value ?? "")
+              ? (expiryField?.value ?? null)
+              : null;
+          }
           items.set(updated.id, updated);
           return { ok: true, result: { item: structuredClone(updated) } } as RuntimeResponseFor<K>;
         }

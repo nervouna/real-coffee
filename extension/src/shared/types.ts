@@ -206,6 +206,16 @@ export interface NewVaultItem {
   identity?: Partial<VaultIdentity> | null;
 }
 
+export interface NewApiCredential {
+  name: string;
+  notes?: string | null;
+  favorite?: boolean;
+  folderId?: string | null;
+  login: NewVaultLogin;
+  expiry?: string | null;
+  extraFields?: NewVaultField[];
+}
+
 export interface UpdateVaultLogin {
   username?: string | null;
   password?: string | null;
