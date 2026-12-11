@@ -77,6 +77,10 @@ private struct RepromptGateView: View {
                             .keyboardShortcut(.defaultAction)
                             .disabled(splitViewModel.isVerifyingReprompt || splitViewModel.repromptPassword.isEmpty)
                     }
+                    if store.canVerifyWithBiometrics {
+                        Button("Use Touch ID", systemImage: "touchid", action: submitBiometrics)
+                            .disabled(splitViewModel.isVerifyingReprompt)
+                    }
                     if let message = splitViewModel.repromptErrorMessage {
                         Text(message)
                             .font(.caption)
@@ -95,6 +99,12 @@ private struct RepromptGateView: View {
     private func submit() {
         Task {
             await splitViewModel.submitRepromptPassword(for: item, store: store)
+        }
+    }
+
+    private func submitBiometrics() {
+        Task {
+            await splitViewModel.submitRepromptBiometrics(for: item, store: store)
         }
     }
 }

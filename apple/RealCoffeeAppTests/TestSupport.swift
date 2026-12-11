@@ -44,7 +44,14 @@ final class TestKeychainBackend: KeychainBackend, @unchecked Sendable {
         return try load(query)
     }
 
+    private var biometryOnlyReads: [String] = []
+
+    var biometryOnlyReadReasons: [String] {
+        lock.withLock { biometryOnlyReads }
+    }
+
     func loadWithBiometricsOnly(_ query: KeychainLookupQuery, reason: String) throws -> Data? {
+        lock.withLock { biometryOnlyReads.append(reason) }
         try authenticationGate?()
         return try load(query)
     }
