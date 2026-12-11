@@ -25,7 +25,7 @@ struct iOSItemEditorSheet: View {
                 initialValue: ItemEditorViewModel(creatingApiCredential: initialFolderId)
             )
         case .edit(let item):
-            self._viewModel = State(initialValue: ItemEditorViewModel(editing: item))
+            self._viewModel = State(initialValue: ItemEditorViewModel(editing: item, managesExpiry: false))
         }
         self.onSaved = onSaved
     }

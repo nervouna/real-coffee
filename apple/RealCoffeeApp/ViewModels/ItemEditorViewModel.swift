@@ -36,6 +36,11 @@ struct EditableCustomField: Identifiable, Equatable {
     }
 }
 
+struct HiddenField: Equatable {
+    let index: Int
+    let field: FfiVaultField
+}
+
 @MainActor
 @Observable
 final class ItemEditorViewModel {
@@ -43,7 +48,7 @@ final class ItemEditorViewModel {
     let isApiCredential: Bool
     var expiry: String?
     private let initialExpiry: String?
-    private let hiddenFields: [FfiVaultField]
+    private let hiddenFields: [HiddenField]
     private let expiresHiddenIndex: Int?
     var cipherType: FfiCipherType {
         didSet {
@@ -122,24 +127,24 @@ final class ItemEditorViewModel {
         self.loginUris = [EditableLoginUri()]
     }
 
-    init(editing item: FfiVaultItem) {
+    init(editing item: FfiVaultItem, managesExpiry: Bool = true) {
         self.existingItem = item
         self.isApiCredential = item.isApiCredential
-        self.initialExpiry = item.isApiCredential ? item.apiCredentialExpiry : nil
+        self.initialExpiry = item.isApiCredential && managesExpiry ? item.apiCredentialExpiry : nil
         self.expiry = self.initialExpiry
-        var hidden: [FfiVaultField] = []
+        var hidden: [HiddenField] = []
         var shown: [FfiVaultField] = []
         var expiresIndex: Int?
         if item.isApiCredential {
-            let expiresSource = item.apiCredentialExpiry == nil
+            let expiresSource = item.apiCredentialExpiry == nil || !managesExpiry
                 ? nil
                 : item.fields.firstIndex(where: Self.isExpiresField)
             for (index, field) in item.fields.enumerated() {
                 if Self.isMarkerField(field) {
-                    hidden.append(field)
+                    hidden.append(HiddenField(index: index, field: field))
                 } else if index == expiresSource {
                     expiresIndex = hidden.count
-                    hidden.append(field)
+                    hidden.append(HiddenField(index: index, field: field))
                 } else {
                     shown.append(field)
                 }
@@ -522,18 +527,22 @@ final class ItemEditorViewModel {
             return buildCustomFields()
         }
         var preserved = hiddenFields
+        var appended: [FfiVaultField] = []
         if expiry != initialExpiry {
             if let index = expiresHiddenIndex {
                 if let expiry {
-                    let old = preserved[index]
-                    preserved[index] = FfiVaultField(
-                        name: old.name, fieldType: .text, value: expiry, linkedId: old.linkedId
+                    let old = preserved[index].field
+                    preserved[index] = HiddenField(
+                        index: preserved[index].index,
+                        field: FfiVaultField(
+                            name: old.name, fieldType: .text, value: expiry, linkedId: old.linkedId
+                        )
                     )
                 } else {
                     preserved.remove(at: index)
                 }
             } else if let expiry {
-                preserved.append(FfiVaultField(
+                appended.append(FfiVaultField(
                     name: ApiCredentialPresentation.expiresFieldName,
                     fieldType: .text,
                     value: expiry,
@@ -541,7 +550,19 @@ final class ItemEditorViewModel {
                 ))
             }
         }
-        return preserved + buildCustomFields()
+        let slots = Dictionary(uniqueKeysWithValues: preserved.map { ($0.index, $0.field) })
+        var shown = buildCustomFields()[...]
+        var result: [FfiVaultField] = []
+        var position = 0
+        while !shown.isEmpty || slots.keys.contains(where: { $0 >= position }) {
+            if let hidden = slots[position] {
+                result.append(hidden)
+            } else if let next = shown.popFirst() {
+                result.append(next)
+            }
+            position += 1
+        }
+        return result + appended
     }
 
     private func buildUpdatedItem(from existing: FfiVaultItem, trimmedName: String) -> FfiVaultItem {

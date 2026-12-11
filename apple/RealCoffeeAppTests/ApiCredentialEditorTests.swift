@@ -212,6 +212,80 @@ struct ApiCredentialEditorTests {
         #expect(updated.fields == [marker])
     }
 
+    @MainActor
+    private func savedFields(
+        _ fields: [FfiVaultField],
+        expiry: String?,
+        edit: (ItemEditorViewModel) -> Void
+    ) async throws -> [FfiVaultField] {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let item = existing(fields: fields, expiry: expiry)
+        harness.engine.storedItems = [item]
+        try await signedIn(harness)
+        let editor = ItemEditorViewModel(editing: item)
+        edit(editor)
+        return try #require(await editor.save(store: harness.store)).fields
+    }
+
+    @Test
+    @MainActor
+    func unchangedExpiryKeepsEveryFieldAtItsIndexWhenOrdinaryFieldsComeFirst() async throws {
+        let fields = [unknown, marker, expires("2031-04-01")]
+        let saved = try await savedFields(fields, expiry: "2031-04-01") { $0.name = "AWS prod" }
+        #expect(saved == fields)
+    }
+
+    @Test
+    @MainActor
+    func changedExpiryKeepsEveryFieldAtItsIndexWhenOrdinaryFieldsComeFirst() async throws {
+        let fields = [unknown, marker, expires("2031-04-01")]
+        let saved = try await savedFields(fields, expiry: "2031-04-01") { $0.expiry = "2032-01-15" }
+        #expect(saved == [unknown, marker, expires("2032-01-15")])
+    }
+
+    @Test
+    @MainActor
+    func clearedExpiryKeepsEarlierFieldsAtTheirIndex() async throws {
+        let fields = [unknown, marker, expires("2031-04-01")]
+        let saved = try await savedFields(fields, expiry: "2031-04-01") { $0.expiry = nil }
+        #expect(saved == [unknown, marker])
+    }
+
+    @Test
+    @MainActor
+    func addedExpiryGoesAfterEveryExistingField() async throws {
+        let fields = [unknown, marker]
+        let saved = try await savedFields(fields, expiry: nil) { $0.expiry = "2033-06-30" }
+        #expect(saved == [unknown, marker, expires("2033-06-30")])
+    }
+
+    @Test
+    @MainActor
+    func fieldsBetweenHiddenOnesKeepTheirIndex() async throws {
+        let other = FfiVaultField(name: "Region", fieldType: .text, value: "eu", linkedId: nil)
+        let fields = [marker, unknown, expires("2031-04-01"), other]
+        let saved = try await savedFields(fields, expiry: "2031-04-01") { $0.expiry = "2032-01-15" }
+        #expect(saved == [marker, unknown, expires("2032-01-15"), other])
+    }
+
+    @Test
+    @MainActor
+    func iosEditorKeepsExpiryAsAnOrdinaryField() async throws {
+        let item = existing(fields: [unknown, marker, expires("2031-04-01")], expiry: "2031-04-01")
+        let editor = ItemEditorViewModel(editing: item, managesExpiry: false)
+        #expect(editor.expiry == nil)
+        #expect(editor.customFields.map(\.name) == ["Account ID", "Expires"])
+        editor.customFields[1].value = "2034-02-02"
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [item]
+        try await signedIn(harness)
+        let updated = try #require(await editor.save(store: harness.store))
+        #expect(updated.fields == [unknown, marker, expires("2034-02-02")])
+        #expect(updated.apiCredentialExpiry == "2034-02-02")
+    }
+
     @Test
     @MainActor
     func expiryDateConversionIsStrict() throws {
