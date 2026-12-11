@@ -223,6 +223,7 @@ public final class VaultStore {
     private let sessionGeneration = SessionGeneration()
     private nonisolated static let itemReads = ItemReadClock()
     @ObservationIgnored private var confirmedItemsStamp: UInt64 = 0
+    @ObservationIgnored private var confirmedSnapshotStamp: UInt64 = 0
     @ObservationIgnored private var confirmedItems: [FfiVaultItem] = []
     @ObservationIgnored private var confirmedDeletedItems: [FfiVaultItem] = []
     @ObservationIgnored private var pendingTrashMoves: [PendingTrashMove] = []
@@ -1527,15 +1528,13 @@ public final class VaultStore {
         publishItemCollections()
     }
 
-    @discardableResult
-    private func confirmItems(stamp: UInt64, active: [FfiVaultItem], trashed: [FfiVaultItem]) -> Bool {
+    private func confirmItems(stamp: UInt64, active: [FfiVaultItem], trashed: [FfiVaultItem]) {
         guard stamp > confirmedItemsStamp else {
-            return false
+            return
         }
         confirmedItemsStamp = stamp
         confirmedItems = active
         confirmedDeletedItems = trashed
-        return true
     }
 
     private func syncCredentialIdentitiesIfUnlocked() async {
@@ -1585,11 +1584,12 @@ public final class VaultStore {
     }
 
     private func applyUnlockedSnapshot(_ snapshot: UnlockedSnapshot) {
-        let isLatest = confirmItems(stamp: snapshot.itemsStamp, active: snapshot.items, trashed: snapshot.deletedItems)
+        confirmItems(stamp: snapshot.itemsStamp, active: snapshot.items, trashed: snapshot.deletedItems)
         publishItemCollections()
-        guard isLatest else {
+        guard snapshot.itemsStamp > confirmedSnapshotStamp else {
             return
         }
+        confirmedSnapshotStamp = snapshot.itemsStamp
         folders = snapshot.folders
         profile = snapshot.profile
         lastSyncAt = snapshot.lastSyncAt

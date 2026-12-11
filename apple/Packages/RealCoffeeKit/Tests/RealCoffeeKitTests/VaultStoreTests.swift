@@ -3040,6 +3040,36 @@ struct VaultStoreTests {
         syncAnswer.open()
         _ = try await sync.value
         #expect(store.deletedItems.contains { $0.id == "active" })
+        #expect(store.watchtowerReport == RealCoffeeCore.analyzeVault(store.items))
+        try expectStoreMatchesEngine(store, engine)
+    }
+
+    @Test
+    @MainActor
+    func itemOnlyReloadDuringASyncKeepsTheFoldersTheSyncRead() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        let serverFolder = FfiVaultFolder(
+            id: "folder-server",
+            name: "From Server",
+            creationDate: "2026-12-05T00:00:00Z",
+            revisionDate: "2026-12-05T00:00:00Z"
+        )
+        engine.storedFolders.append(serverFolder)
+        #expect(!store.folders.contains(serverFolder))
+
+        let syncAnswer = OneShotGate()
+        engine.holdNextListFolders(at: syncAnswer)
+        let sync = Task { try await store.sync() }
+        try await syncAnswer.waitUntilEntered()
+
+        try store.reloadItemsFromSharedStorage()
+        syncAnswer.open()
+        _ = try await sync.value
+        #expect(store.folders.contains(serverFolder))
         try expectStoreMatchesEngine(store, engine)
     }
 
