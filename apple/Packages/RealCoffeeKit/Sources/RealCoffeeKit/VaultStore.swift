@@ -1071,7 +1071,7 @@ public final class VaultStore {
             if recordsUserActivity {
                 recordUserActivity()
             }
-            await settleAbandonedPasskeyRegistrations()
+            await settleAbandonedPasskeyRegistrations(recordsUserActivity: recordsUserActivity)
         }
         return result.summary
     }
@@ -1179,7 +1179,8 @@ public final class VaultStore {
             ?? [ticket.fingerprint]
         let outcome = await removeRegisteredPasskey(
             keys: keys,
-            attachesToExistingItem: ticket.attachesToExistingItem
+            attachesToExistingItem: ticket.attachesToExistingItem,
+            recordsUserActivity: true
         )
         if case .removed = outcome {
             passkeyRegistrationLedger.remove(fingerprint: ticket.fingerprint)
@@ -1202,7 +1203,8 @@ public final class VaultStore {
 
     private func removeRegisteredPasskey(
         keys fingerprints: Set<String>,
-        attachesToExistingItem: Bool
+        attachesToExistingItem: Bool,
+        recordsUserActivity: Bool
     ) async -> PasskeyRegistrationCleanup {
         do {
             try reloadItemsFromSharedStorage()
@@ -1216,9 +1218,15 @@ public final class VaultStore {
                 if attachesToExistingItem {
                     var stripped = owner
                     stripped.login?.fido2Credentials.removeAll { PasskeyRegistrationLedger.matches($0, in: fingerprints) }
-                    try await updateItem(stripped)
+                    let updated = stripped
+                    _ = try await mutateVault(recordsUserActivity: recordsUserActivity) {
+                        try $0.engine.updateItem(item: updated, expectedEpoch: $0.engineSessionEpoch)
+                    }
                 } else {
-                    try await deleteItem(id: owner.id)
+                    let id = owner.id
+                    try await mutateVault(recordsUserActivity: recordsUserActivity) {
+                        try $0.engine.deleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
+                    }
                 }
             }
             return .removed
@@ -1227,11 +1235,12 @@ public final class VaultStore {
         }
     }
 
-    private func settleAbandonedPasskeyRegistrations() async {
+    private func settleAbandonedPasskeyRegistrations(recordsUserActivity: Bool) async {
         for record in passkeyRegistrationLedger.settleable(now: .now) {
             let outcome = await removeRegisteredPasskey(
                 keys: record.keys,
-                attachesToExistingItem: record.attachesToExistingItem
+                attachesToExistingItem: record.attachesToExistingItem,
+                recordsUserActivity: recordsUserActivity
             )
             switch outcome {
             case .removed, .notFound:
@@ -1243,6 +1252,7 @@ public final class VaultStore {
     }
 
     private func mutateVault<T: Sendable>(
+        recordsUserActivity: Bool = true,
         _ operation: @escaping @Sendable (CapturedEngine) throws -> T
     ) async throws -> T {
         let activeEngine = try requireUnlockedEngine()
@@ -1265,7 +1275,9 @@ public final class VaultStore {
         if epoch == sessionEpoch && status == .unlocked {
             applyUnlockedSnapshot(result.snapshot)
             await syncCredentialIdentitiesIfUnlocked()
-            recordUserActivity()
+            if recordsUserActivity {
+                recordUserActivity()
+            }
         }
         return result.value
     }

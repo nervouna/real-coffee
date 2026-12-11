@@ -81,7 +81,7 @@ private struct AutomaticSyncFixture {
     let clock = ManualClock(origin: lastSyncOrigin)
     let store: VaultStore
 
-    init(idleAutoLockTimeoutSeconds: TimeInterval = 0) {
+    init(idleAutoLockTimeoutSeconds: TimeInterval = 0, userDefaults: UserDefaults? = nil) {
         tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-autosync-\(UUID().uuidString)", isDirectory: true)
         let environment = AppEnvironment(
@@ -100,6 +100,7 @@ private struct AutomaticSyncFixture {
             environment: environment,
             keychainStore: keychain,
             biometricAuthenticator: biometrics,
+            userDefaults: userDefaults,
             engineFactory: { _, _, _, _ in engine },
             clock: clock.vaultStoreClock
         )
@@ -351,6 +352,39 @@ struct AutomaticSyncTests {
 
     @Test
     @MainActor
+    func automaticSyncSettlingAnAbandonedPasskeyDoesNotRearmTheIdleAutoLock() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let fixture = AutomaticSyncFixture(idleAutoLockTimeoutSeconds: 45 * 60, userDefaults: defaults)
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        let userHandle = Data("user-1".utf8)
+        let ticket = fixture.store.beginPasskeyRegistration(userHandle: userHandle, attachesToExistingItem: false)
+        PasskeyRegistrationLedger(defaults: defaults).markAbandoned(fingerprint: ticket.fingerprint, credentialIdRaw: nil)
+        fixture.engine.storedItems = [
+            makeAbandonedPasskeyItem(
+                userHandle: AutoFillCredentialMapper.encodeBase64Url(userHandle),
+                creationDate: ticket.creationDate
+            ),
+        ]
+        fixture.store.automaticSyncEnabled = true
+        let gate = OneShotGate()
+        fixture.engine.syncGate = gate
+
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        let resetsAfterUnlock = fixture.store.idleTimerResetCount
+        gate.open()
+        await fixture.store.settleAutomaticSync()
+
+        #expect(fixture.engine.syncCallCount == 1)
+        #expect(fixture.engine.storedItems.isEmpty)
+        #expect(PasskeyRegistrationLedger(defaults: defaults).records.isEmpty)
+        #expect(fixture.store.idleTimerResetCount == resetsAfterUnlock)
+    }
+
+    @Test
+    @MainActor
     func automaticSyncFinishingAfterLockLeavesTheVaultLocked() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }
@@ -392,4 +426,51 @@ struct AutomaticSyncTests {
         #expect(fixture.store.lastSyncAt == nil)
         #expect(fixture.keychainBackend.itemCount == 0)
     }
+}
+
+private func makeAbandonedPasskeyItem(userHandle: String, creationDate: String) -> FfiVaultItem {
+    FfiVaultItem(
+        id: "abandoned-passkey",
+        organizationId: nil,
+        folderId: nil,
+        cipherType: .login,
+        name: "example.com",
+        notes: nil,
+        favorite: false,
+        reprompt: nil,
+        fields: [],
+        login: FfiVaultLogin(
+            username: "alice",
+            password: nil,
+            totp: nil,
+            uris: [],
+            passwordRevisionDate: nil,
+            fido2Credentials: [
+                FfiVaultFido2Credential(
+                    credentialId: nil,
+                    keyType: "public-key",
+                    keyAlgorithm: "ECDSA",
+                    keyCurve: "P-256",
+                    keyValue: "dGVzdC1rZXk",
+                    rpId: "example.com",
+                    userHandle: userHandle,
+                    userName: "alice",
+                    counter: "0",
+                    rpName: "example.com",
+                    userDisplayName: nil,
+                    discoverable: "true",
+                    creationDate: creationDate
+                ),
+            ]
+        ),
+        secureNote: nil,
+        card: nil,
+        identity: nil,
+        sshKey: nil,
+        passwordHistory: [],
+        collectionIds: [],
+        revisionDate: nil,
+        creationDate: nil,
+        deletedDate: nil
+    )
 }
