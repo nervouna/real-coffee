@@ -6,12 +6,14 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var store: VaultStore
     @Bindable var hotkeyManager: GlobalHotkeyManager
+    @Bindable var splitViewModel: VaultSplitViewModel
     @State private var isConfirmingSignOut = false
     @State private var bridgeViewModel: BrowserBridgeViewModel
 
-    init(store: VaultStore, hotkeyManager: GlobalHotkeyManager) {
+    init(store: VaultStore, hotkeyManager: GlobalHotkeyManager, splitViewModel: VaultSplitViewModel) {
         self.store = store
         self.hotkeyManager = hotkeyManager
+        self.splitViewModel = splitViewModel
         self._bridgeViewModel = State(
             initialValue: BrowserBridgeViewModel()
         )
@@ -56,6 +58,10 @@ struct SettingsView: View {
                     Text("1 hour").tag(TimeInterval(3600))
                     Text("Never").tag(TimeInterval(0))
                 }
+            }
+
+            Section("General") {
+                Toggle("Hide empty categories", isOn: $splitViewModel.hidesEmptyCategories)
             }
 
             Section("Clipboard & TOTP") {

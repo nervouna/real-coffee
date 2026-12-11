@@ -164,7 +164,16 @@ struct MainVaultView: View {
         systemImage: String
     ) -> some View {
         let count = splitViewModel.count(for: section, in: store)
-        return Label {
+        return Group {
+            if splitViewModel.isSidebarSectionVisible(section, in: store) {
+                sidebarLabel(title: title, systemImage: systemImage, count: count)
+                    .tag(section)
+            }
+        }
+    }
+
+    private func sidebarLabel(title: String, systemImage: String, count: Int) -> some View {
+        Label {
             HStack {
                 Text(title)
                 Spacer()
@@ -177,7 +186,6 @@ struct MainVaultView: View {
         } icon: {
             Image(systemName: systemImage)
         }
-        .tag(section)
     }
 
     private var contentColumn: some View {

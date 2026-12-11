@@ -617,4 +617,100 @@ struct VaultSplitViewModelTests {
         #expect(ids.first == "a")
         #expect(ids.last != "a")
     }
+
+    @MainActor
+    private func categoryViewModel(
+        _ harness: TestStoreHarness,
+        _ defaults: UserDefaults
+    ) async throws -> VaultSplitViewModel {
+        harness.engine.storedFolders = [
+            FfiVaultFolder(id: "folder-empty", name: "Empty", creationDate: nil, revisionDate: nil),
+        ]
+        harness.engine.storedItems = [
+            TestFixtures.login(id: "l1", name: "Bank"),
+            TestFixtures.card(id: "c1", name: "Visa"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        return VaultSplitViewModel(userDefaults: defaults)
+    }
+
+    private static let emptyTypeSections: [VaultSidebarSection] = [
+        .apiCredentials, .identities, .secureNotes, .sshKeys, .favorites,
+    ]
+
+    private static let alwaysVisibleSections: [VaultSidebarSection] = [
+        .allItems, .watchtower, .folder(id: "folder-empty"), .trash,
+    ]
+
+    @Test
+    @MainActor
+    func hidingEmptyCategoriesKeepsPopulatedAndStructuralRows() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let vm = try await categoryViewModel(harness, defaults)
+
+        #expect(vm.hidesEmptyCategories)
+        for section in [VaultSidebarSection.logins, .cards] + Self.alwaysVisibleSections {
+            #expect(vm.isSidebarSectionVisible(section, in: harness.store), "\(section)")
+        }
+        for section in Self.emptyTypeSections {
+            #expect(!vm.isSidebarSectionVisible(section, in: harness.store), "\(section)")
+        }
+    }
+
+    @Test
+    @MainActor
+    func showingEmptyCategoriesRevealsEveryRow() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let vm = try await categoryViewModel(harness, defaults)
+
+        vm.hidesEmptyCategories = false
+        for section in [VaultSidebarSection.logins, .cards] + Self.alwaysVisibleSections + Self.emptyTypeSections {
+            #expect(vm.isSidebarSectionVisible(section, in: harness.store), "\(section)")
+        }
+    }
+
+    @Test
+    @MainActor
+    func aSelectedEmptyCategoryStaysVisibleUntilTheSelectionMovesAway() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let vm = try await categoryViewModel(harness, defaults)
+
+        vm.hidesEmptyCategories = false
+        vm.selectedSection = .identities
+        vm.hidesEmptyCategories = true
+        #expect(vm.isSidebarSectionVisible(.identities, in: harness.store))
+        #expect(!vm.isSidebarSectionVisible(.sshKeys, in: harness.store))
+
+        vm.selectedSection = .logins
+        #expect(!vm.isSidebarSectionVisible(.identities, in: harness.store))
+    }
+
+    @Test
+    @MainActor
+    func hidesEmptyCategoriesDefaultsOnAndPersistsInTheSuite() {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = VaultSplitViewModel(userDefaults: defaults)
+        #expect(first.hidesEmptyCategories)
+
+        first.hidesEmptyCategories = false
+        #expect(VaultSplitViewModel(userDefaults: defaults).hidesEmptyCategories == false)
+
+        first.hidesEmptyCategories = true
+        #expect(VaultSplitViewModel(userDefaults: defaults).hidesEmptyCategories)
+    }
 }
