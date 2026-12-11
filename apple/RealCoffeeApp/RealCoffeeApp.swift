@@ -39,6 +39,7 @@ struct RealCoffeeApp: App {
         } else {
             let live = VaultStore.liveOrUnavailable()
             resolvedStore = live.store
+            live.store.automaticSyncEnabled = true
             resolvedDefaults = live.store.userDefaults ?? .standard
             failure = live.configurationFailure
         }
