@@ -1021,6 +1021,316 @@ struct VaultStoreTests {
         #expect(store.status == .locked)
     }
 
+    @MainActor
+    private func makeUnlockedBiometricStore(
+        engine: MockVaultEngine,
+        keychainBackend: MockKeychainBackend,
+        biometrics: MockBiometricAuthenticator,
+        pasteboard: TestPasteboard,
+        tempDir: URL,
+        userDefaults: UserDefaults? = nil,
+        allowDevicePasscodeFallback: Bool = false
+    ) async throws -> VaultStore {
+        let store = makeStore(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            biometrics: biometrics,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: userDefaults
+        )
+        store.allowDevicePasscodeFallback = allowDevicePasscodeFallback
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        await store.settleBiometricKeyOperations()
+        return store
+    }
+
+    @Test
+    @MainActor
+    func verifyWithBiometricsSucceedsWithTheMatchingKeyWithoutChangingTheSession() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let engine = MockVaultEngine()
+        let keychainBackend = MockKeychainBackend()
+        let biometrics = MockBiometricAuthenticator()
+        let store = try await makeUnlockedBiometricStore(
+            engine: engine,
+            keychainBackend: keychainBackend,
+            biometrics: biometrics,
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+        let epoch = store.sessionEpoch
+        let writes = keychainBackend.writeHistory.count
+        let deletes = keychainBackend.deleteHistory.count
+
+        #expect(store.canVerifyWithBiometrics)
+        try await store.verifyWithBiometrics(reason: "Confirm reveal")
+
+        #expect(keychainBackend.biometryOnlyLoadReasons == ["Confirm reveal"])
+        #expect(keychainBackend.authenticatedLoadReasons.isEmpty)
+        #expect(store.status == .unlocked)
+        #expect(store.sessionEpoch == epoch)
+        #expect(store.hasBiometricKeyStored)
+        #expect(engine.lockCallCount == 0)
+        #expect(engine.unlockWithUserKeyCalls.isEmpty)
+        #expect(keychainBackend.writeHistory.count == writes)
+        #expect(keychainBackend.deleteHistory.count == deletes)
+    }
+
+    @Test
+    @MainActor
+    func verifyWithBiometricsRejectsAStoredKeyThatDiffersFromTheUnlockedSession() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = try await makeUnlockedBiometricStore(
+            engine: MockVaultEngine(),
+            keychainBackend: keychainBackend,
+            biometrics: MockBiometricAuthenticator(),
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+        let foreignKey = Data(repeating: 0x55, count: 64)
+        try store.keychainStore.saveUserKey(foreignKey)
+        let writes = keychainBackend.writeHistory.count
+        let deletes = keychainBackend.deleteHistory.count
+
+        await #expect(throws: BiometricAuthError.failed(VaultStore.biometricKeyMismatchMessage)) {
+            try await store.verifyWithBiometrics(reason: "Confirm reveal")
+        }
+        #expect(keychainBackend.biometryOnlyLoadReasons == ["Confirm reveal"])
+        #expect(keychainBackend.authenticatedLoadReasons.isEmpty)
+        #expect(store.status == .unlocked)
+        #expect(keychainBackend.writeHistory.count == writes)
+        #expect(keychainBackend.deleteHistory.count == deletes)
+        #expect(keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.data == foreignKey)
+    }
+
+    @Test
+    @MainActor
+    func verifyWithBiometricsThrowsWhenNoKeyIsStored() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = try await makeUnlockedBiometricStore(
+            engine: MockVaultEngine(),
+            keychainBackend: keychainBackend,
+            biometrics: MockBiometricAuthenticator(),
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+        try keychainBackend.delete(
+            KeychainLookupQuery(
+                service: store.keychainStore.service,
+                account: KeychainStore.userKeyAccount,
+                accessGroup: store.keychainStore.accessGroup
+            )
+        )
+        let writes = keychainBackend.writeHistory.count
+        let deletes = keychainBackend.deleteHistory.count
+
+        await #expect(throws: VaultStoreError.missingBiometricKey) {
+            try await store.verifyWithBiometrics(reason: "Confirm reveal")
+        }
+        #expect(keychainBackend.biometryOnlyLoadReasons == ["Confirm reveal"])
+        #expect(keychainBackend.authenticatedLoadReasons.isEmpty)
+        #expect(store.status == .unlocked)
+        #expect(keychainBackend.writeHistory.count == writes)
+        #expect(keychainBackend.deleteHistory.count == deletes)
+    }
+
+    @Test
+    @MainActor
+    func verifyWithBiometricsThrowsWhenLocked() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = try await makeUnlockedBiometricStore(
+            engine: MockVaultEngine(),
+            keychainBackend: keychainBackend,
+            biometrics: MockBiometricAuthenticator(),
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+        try await store.lock()
+
+        #expect(!store.canVerifyWithBiometrics)
+        await #expect(throws: FfiError.VaultLocked) {
+            try await store.verifyWithBiometrics(reason: "Confirm reveal")
+        }
+        #expect(keychainBackend.biometryOnlyLoadReasons.isEmpty)
+        #expect(keychainBackend.authenticatedLoadReasons.isEmpty)
+        #expect(store.status == .locked)
+    }
+
+    @Test
+    @MainActor
+    func verifyWithBiometricsFailsWhenTheSessionChangesDuringTheRead() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let store = try await makeUnlockedBiometricStore(
+            engine: MockVaultEngine(),
+            keychainBackend: keychainBackend,
+            biometrics: MockBiometricAuthenticator(),
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+        let epoch = store.sessionEpoch
+        let gate = OneShotGate()
+        keychainBackend.biometryOnlyGate = { gate.pass() }
+
+        let verification = Task { @MainActor in
+            try await store.verifyWithBiometrics(reason: "Confirm reveal")
+        }
+        try await gate.waitUntilEntered()
+        try await store.lock()
+        try await store.unlockWithPassword("MasterPassword!2026")
+        await store.settleBiometricKeyOperations()
+        #expect(store.status == .unlocked)
+        #expect(store.sessionEpoch != epoch)
+        gate.open()
+
+        await #expect(throws: FfiError.VaultLocked) {
+            try await verification.value
+        }
+        #expect(store.status == .unlocked)
+        #expect(keychainBackend.authenticatedLoadReasons.isEmpty)
+    }
+
+    @Test(arguments: [BiometricAuthError.cancelled, BiometricAuthError.userFallback])
+    @MainActor
+    func verifyWithBiometricsSurfacesAnAbandonedPrompt(_ error: BiometricAuthError) async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let biometrics = MockBiometricAuthenticator()
+        let store = try await makeUnlockedBiometricStore(
+            engine: MockVaultEngine(),
+            keychainBackend: keychainBackend,
+            biometrics: biometrics,
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+        let writes = keychainBackend.writeHistory.count
+        let deletes = keychainBackend.deleteHistory.count
+
+        biometrics.nextResult = .failure(error)
+        await #expect(throws: error) {
+            try await store.verifyWithBiometrics(reason: "Confirm reveal")
+        }
+        #expect(keychainBackend.authenticatedLoadReasons.isEmpty)
+        #expect(store.status == .unlocked)
+        #expect(store.hasBiometricKeyStored)
+        #expect(keychainBackend.writeHistory.count == writes)
+        #expect(keychainBackend.deleteHistory.count == deletes)
+    }
+
+    @Test
+    @MainActor
+    func verifyWithBiometricsUsesTheBiometryOnlyReadWhenDevicePasscodeFallbackIsOn() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let biometrics = MockBiometricAuthenticator()
+        let store = try await makeUnlockedBiometricStore(
+            engine: MockVaultEngine(),
+            keychainBackend: keychainBackend,
+            biometrics: biometrics,
+            pasteboard: pasteboard,
+            tempDir: tempDir,
+            userDefaults: defaults,
+            allowDevicePasscodeFallback: true
+        )
+        #expect(
+            keychainBackend.lastWrite(forAccount: KeychainStore.userKeyAccount)?.accessControl
+                == .biometryCurrentSetOrDevicePasscode
+        )
+
+        #expect(store.canVerifyWithBiometrics)
+        #expect(biometrics.availabilityQueries.last == false)
+        try await store.verifyWithBiometrics(reason: "Confirm reveal")
+
+        keychainBackend.biometryOnlyGate = { throw KeychainStoreError.osStatus(errSecInteractionNotAllowed) }
+        await #expect(throws: KeychainStoreError.osStatus(errSecInteractionNotAllowed)) {
+            try await store.verifyWithBiometrics(reason: "Confirm reveal")
+        }
+
+        #expect(keychainBackend.biometryOnlyLoadReasons == ["Confirm reveal", "Confirm reveal"])
+        #expect(keychainBackend.authenticatedLoadReasons.isEmpty)
+        #expect(store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func canVerifyWithBiometricsRequiresAnEnabledStoredKeyAndBiometryWithoutFallback() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+
+        let keychainBackend = MockKeychainBackend()
+        let biometrics = MockBiometricAuthenticator()
+        let store = try await makeUnlockedBiometricStore(
+            engine: MockVaultEngine(),
+            keychainBackend: keychainBackend,
+            biometrics: biometrics,
+            pasteboard: pasteboard,
+            tempDir: tempDir
+        )
+        #expect(store.canVerifyWithBiometrics)
+        #expect(biometrics.availabilityQueries.last == false)
+
+        biometrics.available = false
+        #expect(!store.canVerifyWithBiometrics)
+        biometrics.available = true
+
+        store.isBiometricUnlockEnabled = false
+        await store.settleBiometricKeyOperations()
+        #expect(!store.canVerifyWithBiometrics)
+        await #expect(throws: VaultStoreError.biometricsDisabled) {
+            try await store.verifyWithBiometrics(reason: "Confirm reveal")
+        }
+        #expect(keychainBackend.biometryOnlyLoadReasons.isEmpty)
+    }
+
     @Test
     @MainActor
     func idleAutoLockTimerLocksVaultAndClearsDecryptedItems() async throws {

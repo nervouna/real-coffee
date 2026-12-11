@@ -70,6 +70,11 @@ final class iOSAutoFillMockKeychainBackend: KeychainBackend, @unchecked Sendable
         try authenticationGate?()
         return try load(query)
     }
+
+    func loadWithBiometricsOnly(_ query: KeychainLookupQuery, reason: String) throws -> Data? {
+        try authenticationGate?()
+        return try load(query)
+    }
 }
 
 final class iOSAutoFillMockBiometricAuthenticator: BiometricAuthenticator, @unchecked Sendable {

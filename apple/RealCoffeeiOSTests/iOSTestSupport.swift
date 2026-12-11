@@ -53,6 +53,11 @@ final class iOSTestKeychainBackend: KeychainBackend, @unchecked Sendable {
         try authenticationGate?()
         return try load(query)
     }
+
+    func loadWithBiometricsOnly(_ query: KeychainLookupQuery, reason: String) throws -> Data? {
+        try authenticationGate?()
+        return try load(query)
+    }
 }
 
 final class iOSTestBiometricAuthenticator: BiometricAuthenticator, @unchecked Sendable {

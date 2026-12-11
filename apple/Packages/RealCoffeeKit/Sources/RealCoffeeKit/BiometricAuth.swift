@@ -45,11 +45,30 @@ public struct LocalAuthenticationBiometricAuthenticator: BiometricAuthenticator 
         }
     }
 
+    static func evaluateBiometricsOnly(_ context: LAContext, reason: String) throws {
+        let policy = LAPolicy.deviceOwnerAuthenticationWithBiometrics
+        var preflightError: NSError?
+        guard context.canEvaluatePolicy(policy, error: &preflightError) else {
+            throw mapError(preflightError)
+        }
+        let outcome = BiometricEvaluationOutcome()
+        context.evaluatePolicy(policy, localizedReason: reason) { success, error in
+            outcome.finish(success ? nil : mapError((error as NSError?) ?? Self.unknownFailure))
+        }
+        if let failure = outcome.wait() {
+            throw failure
+        }
+    }
+
+    private static var unknownFailure: NSError {
+        NSError(domain: LAError.errorDomain, code: LAError.authenticationFailed.rawValue)
+    }
+
     private func policy(for allowDevicePasscodeFallback: Bool) -> LAPolicy {
         allowDevicePasscodeFallback ? .deviceOwnerAuthentication : .deviceOwnerAuthenticationWithBiometrics
     }
 
-    private static func mapError(_ error: NSError?) -> BiometricAuthError {
+    static func mapError(_ error: NSError?) -> BiometricAuthError {
         guard let error else {
             return .unavailable("Biometric authentication is unavailable.")
         }
@@ -70,5 +89,21 @@ public struct LocalAuthenticationBiometricAuthenticator: BiometricAuthenticator 
         default:
             return .failed(error.localizedDescription)
         }
+    }
+}
+
+private final class BiometricEvaluationOutcome: @unchecked Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var failure: BiometricAuthError?
+
+    func finish(_ failure: BiometricAuthError?) {
+        lock.withLock { self.failure = failure }
+        semaphore.signal()
+    }
+
+    func wait() -> BiometricAuthError? {
+        semaphore.wait()
+        return lock.withLock { failure }
     }
 }
