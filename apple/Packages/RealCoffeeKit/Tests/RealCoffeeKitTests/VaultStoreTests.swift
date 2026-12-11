@@ -61,6 +61,8 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var restoreGate: OneShotGate?
     var deleteGate: OneShotGate?
     var trashMoveFailure: FfiError?
+    var softDeleteFailure: FfiError?
+    private var trashMoveLog: [String] = []
     var sessionRefreshedByWrites: FfiSessionTokens?
     var nextItemNumber = 100
     var nextFolderNumber = 100
@@ -77,6 +79,10 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private(set) var listPasskeysCallCount = 0
     private(set) var assertPasskeyCallCount = 0
     private(set) var sshPrivateKeyExpectedEpochs: [UInt64?] = []
+
+    var trashMoveCalls: [String] {
+        withLock { trashMoveLog }
+    }
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lockState.lock()
@@ -401,10 +407,11 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func softDeleteItem(id: String, expectedEpoch: UInt64?) throws {
         softDeleteGate?.pass()
         try withLock {
+            trashMoveLog.append("softDelete:\(id)")
             try requireUnlocked()
             try requireSessionEpoch(expectedEpoch)
-            if let trashMoveFailure {
-                throw trashMoveFailure
+            if let failure = softDeleteFailure ?? trashMoveFailure {
+                throw failure
             }
             guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
                 throw FfiError.NotFound(message: "missing item \(id)")
@@ -416,6 +423,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func restoreItem(id: String, expectedEpoch: UInt64?) throws -> FfiVaultItem {
         restoreGate?.pass()
         return try withLock {
+            trashMoveLog.append("restore:\(id)")
             try requireUnlocked()
             try requireSessionEpoch(expectedEpoch)
             if let trashMoveFailure {
@@ -432,6 +440,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func deleteItem(id: String, expectedEpoch: UInt64?) throws {
         deleteGate?.pass()
         try withLock {
+            trashMoveLog.append("delete:\(id)")
             try requireUnlocked()
             try requireSessionEpoch(expectedEpoch)
             if let trashMoveFailure {
@@ -2836,9 +2845,17 @@ struct VaultStoreTests {
         try expectStoreMatchesEngine(store, engine)
     }
 
-    @Test
     @MainActor
-    func overlappingMovesOfOneItemResolveInOrder() async throws {
+    private func settle(until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        while !condition() && ContinuousClock.now < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func restoreStartedDuringHeldSoftDeleteWinsInEitherReleaseOrder(releaseLaterFirst: Bool) async throws {
         let tempDir = makeStoreTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let pasteboard = makeTestPasteboard()
@@ -2852,18 +2869,144 @@ struct VaultStoreTests {
         let softDelete = Task { try await store.softDeleteItem(id: "active") }
         try await softDeleteGate.waitUntilEntered()
         let restore = Task { try await store.restoreItem(id: "active") }
-        try await restoreGate.waitUntilEntered()
+        try await settle { store.items.contains { $0.id == "active" } }
         #expect(store.items.filter { $0.id == "active" }.count == 1)
         #expect(!store.deletedItems.contains { $0.id == "active" })
 
-        softDeleteGate.open()
+        if releaseLaterFirst {
+            restoreGate.open()
+            try await settle { engine.trashMoveCalls.count == 2 && store.deletedItems.contains { $0.id == "active" } }
+            #expect(store.items.filter { $0.id == "active" }.count == 1)
+            softDeleteGate.open()
+        } else {
+            softDeleteGate.open()
+            try await softDelete.value
+            #expect(store.items.filter { $0.id == "active" }.count == 1)
+            #expect(!store.deletedItems.contains { $0.id == "active" })
+            restoreGate.open()
+        }
         try await softDelete.value
-        #expect(store.items.filter { $0.id == "active" }.count == 1)
-        #expect(!store.deletedItems.contains { $0.id == "active" })
+        _ = try await restore.value
 
+        #expect(engine.trashMoveCalls == ["softDelete:active", "restore:active"])
+        try expectStoreMatchesEngine(store, engine)
+        #expect(store.items.filter { $0.id == "active" }.count == 1)
+    }
+
+    @Test
+    @MainActor
+    func deleteStartedDuringHeldRestoreRunsAfterItAndRemovesTheItem() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+
+        let restoreGate = OneShotGate()
+        let deleteGate = OneShotGate()
+        engine.restoreGate = restoreGate
+        engine.deleteGate = deleteGate
+        let restore = Task { try await store.restoreItem(id: "trashed") }
+        try await restoreGate.waitUntilEntered()
+        let delete = Task { try await store.deleteItem(id: "trashed") }
+        try await settle { !store.items.contains { $0.id == "trashed" } }
+        #expect(!store.items.contains { $0.id == "trashed" })
+        #expect(!store.deletedItems.contains { $0.id == "trashed" })
+
+        deleteGate.open()
+        try await settle { engine.trashMoveCalls.count == 2 && store.items.contains { $0.id == "trashed" } }
+        #expect(!store.items.contains { $0.id == "trashed" })
+        #expect(!store.deletedItems.contains { $0.id == "trashed" })
         restoreGate.open()
         _ = try await restore.value
+        try await delete.value
+
+        #expect(engine.trashMoveCalls == ["restore:trashed", "delete:trashed"])
         try expectStoreMatchesEngine(store, engine)
+        #expect(!store.items.contains { $0.id == "trashed" })
+        #expect(!store.deletedItems.contains { $0.id == "trashed" })
+    }
+
+    @Test
+    @MainActor
+    func failedSoftDeleteKeepsTheQueuedDeleteAndRethrows() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        let failure = FfiError.Network(message: "server unreachable")
+        engine.softDeleteFailure = failure
+
+        let softDeleteGate = OneShotGate()
+        let deleteGate = OneShotGate()
+        engine.softDeleteGate = softDeleteGate
+        engine.deleteGate = deleteGate
+        let softDelete = Task { try await store.softDeleteItem(id: "active") }
+        try await softDeleteGate.waitUntilEntered()
+        let delete = Task { try await store.deleteItem(id: "active") }
+        try await settle { !store.deletedItems.contains { $0.id == "active" } }
+        #expect(!store.items.contains { $0.id == "active" })
+        #expect(!store.deletedItems.contains { $0.id == "active" })
+
+        deleteGate.open()
+        try await settle { engine.trashMoveCalls.contains("delete:active") }
+        softDeleteGate.open()
+        await #expect(throws: failure) { try await softDelete.value }
+        #expect(!store.items.contains { $0.id == "active" })
+        #expect(!store.deletedItems.contains { $0.id == "active" })
+        try await delete.value
+
+        #expect(engine.trashMoveCalls == ["softDelete:active", "delete:active"])
+        try expectStoreMatchesEngine(store, engine)
+        #expect(!store.items.contains { $0.id == "active" })
+        #expect(!store.deletedItems.contains { $0.id == "active" })
+    }
+
+    @Test
+    @MainActor
+    func movesOfDifferentItemsReachTheEngineTogether() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+
+        let gate = OneShotGate()
+        engine.softDeleteGate = gate
+        let first = Task { try await store.softDeleteItem(id: "active") }
+        let second = Task { try await store.softDeleteItem(id: "first") }
+        try await gate.waitUntilEntered(count: 2)
+        gate.open()
+        try await first.value
+        try await second.value
+        try expectStoreMatchesEngine(store, engine)
+    }
+
+    @Test
+    @MainActor
+    func lockWhileAMoveIsQueuedDropsItWithoutReachingTheEngine() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+
+        let gate = OneShotGate()
+        engine.softDeleteGate = gate
+        let softDelete = Task { try await store.softDeleteItem(id: "active") }
+        try await gate.waitUntilEntered()
+        let restore = Task { try await store.restoreItem(id: "active") }
+        try await settle { store.items.contains { $0.id == "active" } }
+        try await store.lock()
+        try await store.unlockWithPassword("MasterPassword!2026")
+
+        gate.open()
+        await #expect(throws: FfiError.VaultLocked) { try await softDelete.value }
+        await #expect(throws: FfiError.VaultLocked) { _ = try await restore.value }
+        #expect(engine.trashMoveCalls == ["softDelete:active"])
+        try expectStoreMatchesEngine(store, engine)
+        #expect(store.items.filter { $0.id == "active" }.count == 1)
     }
 
     @Test

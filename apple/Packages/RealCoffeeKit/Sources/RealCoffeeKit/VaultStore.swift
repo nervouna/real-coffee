@@ -211,6 +211,7 @@ public final class VaultStore {
     @ObservationIgnored private var confirmedDeletedItems: [FfiVaultItem] = []
     @ObservationIgnored private var pendingTrashMoves: [PendingTrashMove] = []
     @ObservationIgnored private var pendingTrashMoveCounter: UInt64 = 0
+    @ObservationIgnored private var trashMoveTails: [String: (token: UInt64, done: Task<Void, Never>)] = [:]
     private var biometricKeyGeneration: UInt64 = 0
     private let biometricKeyExecutor = BiometricKeyExecutor()
     @ObservationIgnored private var crossProcessObservations: [any CrossProcessObservation] = []
@@ -1131,9 +1132,23 @@ public final class VaultStore {
         _ = try requireUnlockedEngine()
         pendingTrashMoveCounter &+= 1
         let token = pendingTrashMoveCounter
-        pendingTrashMoves.append(PendingTrashMove(token: token, epoch: sessionEpoch, id: id, kind: kind))
+        let epoch = sessionEpoch
+        let previous = trashMoveTails[id]?.done
+        let (finished, finish) = AsyncStream<Void>.makeStream()
+        trashMoveTails[id] = (token, Task { for await _ in finished {} })
+        defer {
+            finish.finish()
+            if trashMoveTails[id]?.token == token {
+                trashMoveTails[id] = nil
+            }
+        }
+        pendingTrashMoves.append(PendingTrashMove(token: token, epoch: epoch, id: id, kind: kind))
         publishItemCollections()
         do {
+            await previous?.value
+            guard epoch == sessionEpoch else {
+                throw FfiError.VaultLocked
+            }
             return try await mutateVault(settlingTrashMove: token, operation)
         } catch {
             pendingTrashMoves.removeAll { $0.token == token }
@@ -1577,6 +1592,7 @@ public final class VaultStore {
 
     private func clearDecryptedCollections() {
         pendingTrashMoves = []
+        trashMoveTails = [:]
         confirmedItems = []
         confirmedDeletedItems = []
         items = []
