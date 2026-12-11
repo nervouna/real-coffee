@@ -325,10 +325,11 @@ public struct NativeVaultItemSummary: Codable, Sendable, Equatable {
     public let domainMatched: Bool
     public let matchedFields: [String]
     public let subtitle: String?
+    public let isApiCredential: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id, name, cipherType, folderId, favorite, reprompt, username, uris, hasTotp
-        case score, domainMatched, matchedFields, subtitle
+        case score, domainMatched, matchedFields, subtitle, isApiCredential
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -346,6 +347,29 @@ public struct NativeVaultItemSummary: Codable, Sendable, Equatable {
         try container.encode(domainMatched, forKey: .domainMatched)
         try container.encode(matchedFields, forKey: .matchedFields)
         try container.encode(subtitle, forKey: .subtitle)
+        if isApiCredential {
+            try container.encode(true, forKey: .isApiCredential)
+        }
+    }
+}
+
+extension NativeVaultItemSummary {
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        cipherType = try container.decode(String.self, forKey: .cipherType)
+        folderId = try container.decodeIfPresent(String.self, forKey: .folderId)
+        favorite = try container.decode(Bool.self, forKey: .favorite)
+        reprompt = try container.decodeIfPresent(UInt8.self, forKey: .reprompt)
+        username = try container.decodeIfPresent(String.self, forKey: .username)
+        uris = try container.decode([NativeVaultLoginUriDTO].self, forKey: .uris)
+        hasTotp = try container.decode(Bool.self, forKey: .hasTotp)
+        score = try container.decode(Int64.self, forKey: .score)
+        domainMatched = try container.decode(Bool.self, forKey: .domainMatched)
+        matchedFields = try container.decode([String].self, forKey: .matchedFields)
+        subtitle = try container.decodeIfPresent(String.self, forKey: .subtitle)
+        isApiCredential = try container.decodeIfPresent(Bool.self, forKey: .isApiCredential) ?? false
     }
 }
 
@@ -457,6 +481,8 @@ public struct NativeVaultItemDetail: Codable, Sendable, Equatable {
     public let revisionDate: String?
     public let creationDate: String?
     public let deletedDate: String?
+    public let isApiCredential: Bool
+    public let apiCredentialExpiry: String?
 }
 
 public struct NativePasswordGenerationResult: Codable, Sendable, Equatable {
