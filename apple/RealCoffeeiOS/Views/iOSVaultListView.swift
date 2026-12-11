@@ -1,29 +1,10 @@
 import RealCoffeeKit
 import SwiftUI
 
-private struct iOSCategoryChip: Identifiable {
-    let section: VaultSidebarSection
-    let title: String
-    let systemImage: String
-
-    var id: VaultSidebarSection { section }
-}
-
 struct iOSVaultListView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var clipboardBanner: ClipboardBannerController
-
-    private static let categoryChips: [iOSCategoryChip] = [
-        iOSCategoryChip(section: .allItems, title: "All", systemImage: "tray.full"),
-        iOSCategoryChip(section: .favorites, title: "Favorites", systemImage: "star"),
-        iOSCategoryChip(section: .logins, title: "Logins", systemImage: "person.badge.key"),
-        iOSCategoryChip(section: .secureNotes, title: "Notes", systemImage: "note.text"),
-        iOSCategoryChip(section: .cards, title: "Cards", systemImage: "creditcard"),
-        iOSCategoryChip(section: .identities, title: "Identities", systemImage: "person.text.rectangle"),
-        iOSCategoryChip(section: .sshKeys, title: "SSH Keys", systemImage: "terminal.fill"),
-        iOSCategoryChip(section: .trash, title: "Trash", systemImage: "trash"),
-    ]
 
     private var activeFolderName: String {
         guard let folderId = splitViewModel.selectedFolderId,
@@ -153,7 +134,7 @@ struct iOSVaultListView: View {
     private var categoryFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(Self.categoryChips) { chip in
+                ForEach(iOSVaultCategories.chips) { chip in
                     let isSelected = splitViewModel.selectedSection == chip.section
                     Button {
                         splitViewModel.selectedSection = chip.section
@@ -345,6 +326,7 @@ private struct iOSVaultItemRow: View {
                 .font(.title3)
                 .foregroundStyle(.tint)
                 .frame(width: 28)
+                .accessibilityLabel(iOSVaultRowAppearance.typeLabel(of: item))
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
@@ -383,14 +365,7 @@ private struct iOSVaultItemRow: View {
     }
 
     private var iconName: String {
-        switch item.cipherType {
-        case .login: return "person.badge.key.fill"
-        case .secureNote: return "note.text"
-        case .card: return "creditcard.fill"
-        case .identity: return "person.text.rectangle.fill"
-        case .sshKey: return "terminal.fill"
-        case .other: return "doc.fill"
-        }
+        iOSVaultRowAppearance.systemImage(of: item)
     }
 
     private var subtitle: String? {

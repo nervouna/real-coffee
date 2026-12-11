@@ -558,16 +558,19 @@ enum iOSTestFixtures {
         folderId: String? = nil,
         favorite: Bool = false,
         deletedDate: String? = nil,
-        fields: [FfiVaultField] = []
+        fields: [FfiVaultField] = [],
+        notes: String? = nil,
+        isApiCredential: Bool = false,
+        apiCredentialExpiry: String? = nil
     ) -> FfiVaultItem {
         let uris = uri.map { [FfiVaultLoginUri(uri: $0, matchType: nil)] } ?? []
-        return FfiVaultItem(
+        var item = FfiVaultItem(
             id: id,
             organizationId: nil,
             folderId: folderId,
             cipherType: .login,
             name: name,
-            notes: nil,
+            notes: notes,
             favorite: favorite,
             reprompt: nil,
             fields: fields,
@@ -589,6 +592,9 @@ enum iOSTestFixtures {
             creationDate: nil,
             deletedDate: deletedDate
         )
+        item.isApiCredential = isApiCredential
+        item.apiCredentialExpiry = apiCredentialExpiry
+        return item
     }
 
     static func secureNote(

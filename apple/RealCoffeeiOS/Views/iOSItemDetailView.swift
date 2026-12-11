@@ -60,15 +60,8 @@ struct iOSItemDetailView: View {
         return store.folders.first(where: { $0.id == folderId })?.name
     }
 
-    private var typeBadgeTitle: String {
-        switch item.cipherType {
-        case .login: return "Login"
-        case .secureNote: return "Secure Note"
-        case .card: return "Card"
-        case .identity: return "Identity"
-        case .sshKey: return "SSH Key"
-        case .other(let code): return "Type \(code)"
-        }
+    private var layout: iOSItemDetailLayout {
+        iOSItemDetailLayout(item: item)
     }
 
     var body: some View {
@@ -80,7 +73,7 @@ struct iOSItemDetailView: View {
                         .textSelection(.enabled)
 
                     HStack(spacing: 8) {
-                        Text(typeBadgeTitle)
+                        Text(layout.typeTitle)
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
@@ -113,7 +106,14 @@ struct iOSItemDetailView: View {
 
             switch item.cipherType {
             case .login:
-                if let login = item.login {
+                if !layout.showsLoginSections {
+                    iOSApiCredentialDetailSection(
+                        store: store,
+                        clipboardBanner: clipboardBanner,
+                        item: item,
+                        rows: layout.apiCredentialRows
+                    )
+                } else if let login = item.login {
                     iOSLoginDetailSections(
                         store: store,
                         splitViewModel: splitViewModel,
@@ -145,9 +145,9 @@ struct iOSItemDetailView: View {
                 EmptyView()
             }
 
-            if !item.fields.isEmpty {
+            if !layout.customFields.isEmpty {
                 Section("Custom Fields") {
-                    ForEach(Array(item.fields.enumerated()), id: \.offset) { _, field in
+                    ForEach(Array(layout.customFields.enumerated()), id: \.offset) { _, field in
                         iOSDetailFieldRow(
                             label: field.name ?? "Field",
                             value: field.value ?? "",
@@ -409,6 +409,87 @@ private struct iOSLoginDetailSections: View {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+private struct iOSApiCredentialDetailSection: View {
+    @Bindable var store: VaultStore
+    @Bindable var clipboardBanner: ClipboardBannerController
+    let item: FfiVaultItem
+    let rows: [ApiCredentialRow]
+
+    var body: some View {
+        if !rows.isEmpty {
+            Section("API Credential") {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    VStack(alignment: .leading, spacing: 4) {
+                        if row.isEndpoint {
+                            iOSEndpointRow(
+                                store: store,
+                                clipboardBanner: clipboardBanner,
+                                item: item,
+                                uri: row.value
+                            )
+                        } else {
+                            iOSDetailFieldRow(
+                                label: row.title,
+                                value: row.value,
+                                isSecret: row.isSecret,
+                                monospace: row.isSecret
+                            ) { value in
+                                clipboardBanner.copySensitive(
+                                    value,
+                                    label: row.title,
+                                    forItemId: item.id,
+                                    store: store
+                                )
+                            }
+                        }
+                        if let note = row.note {
+                            Text(note)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct iOSEndpointRow: View {
+    @Bindable var store: VaultStore
+    @Bindable var clipboardBanner: ClipboardBannerController
+    let item: FfiVaultItem
+    let uri: String
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Endpoint")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(uri)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+            }
+            Spacer()
+            if let parsed = URL(string: uri), parsed.scheme != nil {
+                Link(destination: parsed) {
+                    Image(systemName: "arrow.up.right.square")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Open URL")
+            }
+            iOSCopyButton {
+                clipboardBanner.copySensitive(
+                    uri,
+                    label: "Endpoint",
+                    forItemId: item.id,
+                    store: store
+                )
             }
         }
     }
