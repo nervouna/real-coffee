@@ -163,6 +163,8 @@ final class iOSAppLifecycleCoordinator {
                 await authViewModel.triggerAutoBiometricUnlockIfNeeded(store: store)
             }
 
+            store.appDidBecomeActive()
+
             if generation == phaseGeneration {
                 hidePrivacyCover()
             }
