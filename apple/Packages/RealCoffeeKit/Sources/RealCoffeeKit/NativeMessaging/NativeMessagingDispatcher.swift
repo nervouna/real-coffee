@@ -778,7 +778,8 @@ public final class NativeMessagingDispatcher {
             score: hit.score,
             domainMatched: hit.domainMatched,
             matchedFields: hit.matchedFields.map(matchedFieldString),
-            subtitle: VaultItemSubtitle.text(for: item)
+            subtitle: VaultItemSubtitle.text(for: item),
+            isApiCredential: item.isApiCredential
         )
     }
 
@@ -878,7 +879,9 @@ public final class NativeMessagingDispatcher {
             totpCode: totpCode,
             revisionDate: item.revisionDate,
             creationDate: item.creationDate,
-            deletedDate: item.deletedDate
+            deletedDate: item.deletedDate,
+            isApiCredential: item.isApiCredential,
+            apiCredentialExpiry: item.apiCredentialExpiry
         )
     }
 
