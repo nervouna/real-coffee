@@ -130,6 +130,43 @@ final class TestBiometricAuthenticator: BiometricAuthenticator, @unchecked Senda
     }
 }
 
+final class TrashMoveGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isOpen = false
+    private var entered = 0
+
+    var enteredCount: Int {
+        condition.withLock { entered }
+    }
+
+    func pass() {
+        condition.lock()
+        defer { condition.unlock() }
+        entered += 1
+        condition.broadcast()
+        while !isOpen {
+            condition.wait()
+        }
+    }
+
+    func open() {
+        condition.withLock {
+            isOpen = true
+            condition.broadcast()
+        }
+    }
+
+    func waitUntilEntered() async throws {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while enteredCount < 1 {
+            guard ContinuousClock.now < deadline else {
+                throw POSIXError(.ETIMEDOUT)
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+}
+
 final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private let lockState = NSLock()
 
@@ -146,6 +183,8 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var requireTwoFactorOnFirstSignIn = false
     var nextItemNumber = 100
     var nextFolderNumber = 100
+    var trashMoveGate: TrashMoveGate?
+    var trashMoveFailure: FfiError?
 
     private(set) var lastRememberFlag: Bool?
     private(set) var lastTwoFactorCode: String?
@@ -455,6 +494,8 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func softDeleteItem(id: String, expectedEpoch: UInt64?) throws {
+        trashMoveGate?.pass()
+        if let trashMoveFailure { throw trashMoveFailure }
         try withLock {
             try requireUnlocked()
             guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
@@ -465,7 +506,9 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func restoreItem(id: String, expectedEpoch: UInt64?) throws -> FfiVaultItem {
-        try withLock {
+        trashMoveGate?.pass()
+        if let trashMoveFailure { throw trashMoveFailure }
+        return try withLock {
             try requireUnlocked()
             guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
                 throw FfiError.NotFound(message: "missing item \(id)")
@@ -476,6 +519,8 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func deleteItem(id: String, expectedEpoch: UInt64?) throws {
+        trashMoveGate?.pass()
+        if let trashMoveFailure { throw trashMoveFailure }
         try withLock {
             try requireUnlocked()
             storedItems.removeAll { $0.id == id }
