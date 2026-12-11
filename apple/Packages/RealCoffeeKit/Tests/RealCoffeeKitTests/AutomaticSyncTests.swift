@@ -1,0 +1,498 @@
+import Foundation
+import Testing
+@testable import RealCoffeeKit
+
+final class ManualClock: @unchecked Sendable {
+    private struct Sleeper {
+        let deadline: Duration
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private let lock = NSLock()
+    private let origin: Date
+    private var elapsed: Duration = .zero
+    private var sleepers: [UUID: Sleeper] = [:]
+
+    init(origin: Date) {
+        self.origin = origin
+    }
+
+    var vaultStoreClock: VaultStoreClock {
+        VaultStoreClock(now: { [self] in now }, sleep: { [self] in try await sleep(for: $0) })
+    }
+
+    var now: Date {
+        lock.withLock { origin.addingTimeInterval(Self.seconds(elapsed)) }
+    }
+
+    var pendingSleepers: Int {
+        lock.withLock { sleepers.count }
+    }
+
+    func sleep(for duration: Duration) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let cancelled = lock.withLock { () -> Bool in
+                    if Task.isCancelled {
+                        return true
+                    }
+                    sleepers[id] = Sleeper(deadline: elapsed + duration, continuation: continuation)
+                    return false
+                }
+                if cancelled {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let sleeper = lock.withLock { sleepers.removeValue(forKey: id) }
+            sleeper?.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    func advance(by duration: Duration) {
+        let due = lock.withLock { () -> [Sleeper] in
+            elapsed += duration
+            let dueIds = sleepers.filter { $0.value.deadline <= elapsed }.map(\.key)
+            return dueIds.compactMap { sleepers.removeValue(forKey: $0) }
+        }
+        for sleeper in due {
+            sleeper.continuation.resume()
+        }
+    }
+
+    func waitForPendingSleepers(_ count: Int) async throws {
+        _ = try await eventually { pendingSleepers == count ? true : nil }
+    }
+
+    private static func seconds(_ duration: Duration) -> TimeInterval {
+        let components = duration.components
+        return TimeInterval(components.seconds) + TimeInterval(components.attoseconds) / 1e18
+    }
+}
+
+@MainActor
+private struct AutomaticSyncFixture {
+    static let lastSyncOrigin = Date(timeIntervalSince1970: 1_765_000_000)
+
+    let tempDir: URL
+    let engine = MockVaultEngine()
+    let keychainBackend = MockKeychainBackend()
+    let clock = ManualClock(origin: lastSyncOrigin)
+    let store: VaultStore
+
+    init(idleAutoLockTimeoutSeconds: TimeInterval = 0, userDefaults: UserDefaults? = nil) {
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("realcoffee-autosync-\(UUID().uuidString)", isDirectory: true)
+        let environment = AppEnvironment(
+            keychainService: "io.damao.realcoffee.test",
+            storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
+        )
+        let keychain = KeychainStore(
+            service: environment.keychainService,
+            accessGroup: environment.keychainAccessGroup,
+            backend: keychainBackend
+        )
+        let biometrics = MockBiometricAuthenticator()
+        biometrics.attach(to: keychainBackend)
+        let engine = engine
+        store = VaultStore(
+            environment: environment,
+            keychainStore: keychain,
+            biometricAuthenticator: biometrics,
+            userDefaults: userDefaults,
+            engineFactory: { _, _, _, _ in engine },
+            clock: clock.vaultStoreClock
+        )
+        store.idleAutoLockTimeoutSeconds = idleAutoLockTimeoutSeconds
+    }
+
+    func signInAndLock() async throws {
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await store.lock()
+        await store.settleBiometricKeyOperations()
+        await store.settleAutomaticSync()
+    }
+
+    func cleanUp() {
+        try? FileManager.default.removeItem(at: tempDir)
+    }
+}
+
+@Suite(.serialized)
+struct AutomaticSyncTests {
+    @Test
+    @MainActor
+    func passwordUnlockStartsOneSyncAndReturnsWhileItIsPending() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        let gate = OneShotGate()
+        fixture.engine.syncGate = gate
+
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+
+        #expect(fixture.store.status == .unlocked)
+        try await gate.waitUntilEntered()
+        #expect(fixture.engine.syncCallCount == 0)
+        gate.open()
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 1)
+        #expect(fixture.store.lastSyncAt == AutomaticSyncFixture.lastSyncOrigin)
+    }
+
+    @Test
+    @MainActor
+    func biometricUnlockStartsOneSyncAndReturnsWhileItIsPending() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        let gate = OneShotGate()
+        fixture.engine.syncGate = gate
+
+        try await fixture.store.unlockWithBiometrics()
+
+        #expect(fixture.store.status == .unlocked)
+        try await gate.waitUntilEntered()
+        #expect(fixture.engine.syncCallCount == 0)
+        gate.open()
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 1)
+    }
+
+    @Test
+    @MainActor
+    func failingAutomaticSyncLeavesTheVaultUnlocked() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        fixture.engine.syncFailure = FfiError.Auth(message: "offline")
+        let attempts = OneShotGate()
+        attempts.open()
+        fixture.engine.syncGate = attempts
+
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        await fixture.store.settleAutomaticSync()
+        try await fixture.store.lock()
+        try await fixture.store.unlockWithBiometrics()
+        await fixture.store.settleAutomaticSync()
+
+        #expect(fixture.store.status == .unlocked)
+        #expect(fixture.store.items.count == fixture.engine.storedItems.count)
+        #expect(fixture.store.lastSyncAt == nil)
+        #expect(attempts.enteredCount == 2)
+        #expect(fixture.engine.syncCallCount == 0)
+        #expect(!fixture.store.syncInProgress)
+    }
+
+    @Test
+    @MainActor
+    func storeThatHasNotOptedInNeverSyncsOnItsOwn() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        #expect(!fixture.store.automaticSyncEnabled)
+
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        try await fixture.store.lock()
+        try await fixture.store.unlockWithBiometrics()
+        fixture.store.appDidBecomeActive()
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.clock.pendingSleepers == 0)
+        fixture.clock.advance(by: VaultStore.automaticSyncInterval)
+        await fixture.store.settleAutomaticSync()
+
+        #expect(fixture.store.status == .unlocked)
+        #expect(fixture.engine.syncCallCount == 0)
+        #expect(fixture.store.lastSyncAt == nil)
+    }
+
+    @Test
+    @MainActor
+    func activationSyncsOnlyWhenTheLastSyncIsAtLeastFiveMinutesOld() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 1)
+        #expect(fixture.store.lastSyncAt == AutomaticSyncFixture.lastSyncOrigin)
+
+        fixture.clock.advance(by: .seconds(299))
+        fixture.store.appDidBecomeActive()
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 1)
+
+        fixture.clock.advance(by: .seconds(1))
+        fixture.store.appDidBecomeActive()
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 2)
+    }
+
+    @Test
+    @MainActor
+    func activationSyncsWhenNoSyncEverHappened() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        fixture.engine.syncFailure = FfiError.Auth(message: "offline")
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.store.lastSyncAt == nil)
+
+        fixture.engine.syncFailure = nil
+        fixture.store.appDidBecomeActive()
+        await fixture.store.settleAutomaticSync()
+
+        #expect(fixture.engine.syncCallCount == 1)
+        #expect(fixture.store.lastSyncAt == AutomaticSyncFixture.lastSyncOrigin)
+    }
+
+    @Test
+    @MainActor
+    func activationDoesNothingWhileLockedOrSignedOut() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        fixture.clock.advance(by: .seconds(3600))
+
+        fixture.store.appDidBecomeActive()
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.store.status == .locked)
+        #expect(fixture.engine.syncCallCount == 0)
+
+        try await fixture.store.signOut()
+        fixture.store.appDidBecomeActive()
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.store.status == .signedOut)
+        #expect(fixture.engine.syncCallCount == 0)
+    }
+
+    @Test
+    @MainActor
+    func periodicSyncRunsOnlyWhileUnlockedAndStopsAfterLockAndSignOut() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 1)
+
+        try await fixture.clock.waitForPendingSleepers(1)
+        fixture.clock.advance(by: VaultStore.automaticSyncInterval)
+        try await fixture.clock.waitForPendingSleepers(1)
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 2)
+
+        try await fixture.store.lock()
+        try await fixture.clock.waitForPendingSleepers(0)
+        fixture.clock.advance(by: VaultStore.automaticSyncInterval * 3)
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 2)
+
+        try await fixture.store.unlockWithBiometrics()
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 3)
+        try await fixture.clock.waitForPendingSleepers(1)
+        fixture.clock.advance(by: VaultStore.automaticSyncInterval)
+        try await fixture.clock.waitForPendingSleepers(1)
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 4)
+
+        try await fixture.store.signOut()
+        try await fixture.clock.waitForPendingSleepers(0)
+        fixture.clock.advance(by: VaultStore.automaticSyncInterval * 3)
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.store.status == .signedOut)
+        #expect(fixture.engine.syncCallCount == 4)
+    }
+
+    @Test
+    @MainActor
+    func automaticSyncsNeverPostponeTheIdleAutoLock() async throws {
+        let fixture = AutomaticSyncFixture(idleAutoLockTimeoutSeconds: 45 * 60)
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 1)
+        let resetsAfterUnlock = fixture.store.idleTimerResetCount
+
+        try await fixture.clock.waitForPendingSleepers(2)
+        fixture.clock.advance(by: .seconds(30 * 60))
+        try await fixture.clock.waitForPendingSleepers(2)
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 2)
+
+        fixture.clock.advance(by: .seconds(5 * 60))
+        fixture.store.appDidBecomeActive()
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.engine.syncCallCount == 3)
+        #expect(fixture.store.idleTimerResetCount == resetsAfterUnlock)
+
+        fixture.clock.advance(by: .seconds(10 * 60 - 1))
+        #expect(fixture.store.status == .unlocked)
+        fixture.clock.advance(by: .seconds(1))
+        _ = try await eventually { fixture.store.status == .locked ? true : nil }
+        #expect(fixture.store.items.isEmpty)
+        #expect(fixture.store.idleTimerResetCount == resetsAfterUnlock)
+    }
+
+    @Test
+    @MainActor
+    func automaticSyncSettlingAnAbandonedPasskeyDoesNotRearmTheIdleAutoLock() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let fixture = AutomaticSyncFixture(idleAutoLockTimeoutSeconds: 45 * 60, userDefaults: defaults)
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        let userHandle = Data("user-1".utf8)
+        let ticket = fixture.store.beginPasskeyRegistration(userHandle: userHandle, attachesToExistingItem: false)
+        PasskeyRegistrationLedger(defaults: defaults).markAbandoned(fingerprint: ticket.fingerprint, credentialIdRaw: nil)
+        fixture.engine.storedItems = [
+            makeAbandonedPasskeyItem(
+                userHandle: AutoFillCredentialMapper.encodeBase64Url(userHandle),
+                creationDate: ticket.creationDate
+            ),
+        ]
+        fixture.store.automaticSyncEnabled = true
+        let gate = OneShotGate()
+        fixture.engine.syncGate = gate
+
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        let resetsAfterUnlock = fixture.store.idleTimerResetCount
+        gate.open()
+        await fixture.store.settleAutomaticSync()
+
+        #expect(fixture.engine.syncCallCount == 1)
+        #expect(fixture.engine.storedItems.isEmpty)
+        #expect(PasskeyRegistrationLedger(defaults: defaults).records.isEmpty)
+        #expect(fixture.store.idleTimerResetCount == resetsAfterUnlock)
+    }
+
+    @Test
+    @MainActor
+    func optingOutDropsAnAutomaticSyncQueuedBehindAnInFlightOne() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        let gate = OneShotGate()
+        fixture.engine.syncGate = gate
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        try await gate.waitUntilEntered()
+        try await fixture.store.lock()
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+
+        fixture.store.automaticSyncEnabled = false
+        gate.open()
+        await fixture.store.settleAutomaticSync()
+
+        #expect(fixture.store.status == .unlocked)
+        #expect(fixture.engine.syncCallCount == 1)
+    }
+
+    @Test
+    @MainActor
+    func automaticSyncFinishingAfterLockLeavesTheVaultLocked() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        let gate = OneShotGate()
+        fixture.engine.syncGate = gate
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        try await gate.waitUntilEntered()
+
+        try await fixture.store.lock()
+        gate.open()
+        await fixture.store.settleAutomaticSync()
+
+        #expect(fixture.store.status == .locked)
+        #expect(fixture.store.items.isEmpty)
+        #expect(fixture.store.watchtowerReport == nil)
+        #expect(fixture.engine.status() == .locked)
+    }
+
+    @Test
+    @MainActor
+    func automaticSyncFinishingAfterSignOutLeavesTheStoreSignedOut() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        let gate = OneShotGate()
+        fixture.engine.syncGate = gate
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        try await gate.waitUntilEntered()
+
+        try await fixture.store.signOut()
+        gate.open()
+        await fixture.store.settleAutomaticSync()
+
+        #expect(fixture.store.status == .signedOut)
+        #expect(fixture.store.items.isEmpty)
+        #expect(fixture.store.lastSyncAt == nil)
+        #expect(fixture.keychainBackend.itemCount == 0)
+    }
+}
+
+private func makeAbandonedPasskeyItem(userHandle: String, creationDate: String) -> FfiVaultItem {
+    FfiVaultItem(
+        id: "abandoned-passkey",
+        organizationId: nil,
+        folderId: nil,
+        cipherType: .login,
+        name: "example.com",
+        notes: nil,
+        favorite: false,
+        reprompt: nil,
+        fields: [],
+        login: FfiVaultLogin(
+            username: "alice",
+            password: nil,
+            totp: nil,
+            uris: [],
+            passwordRevisionDate: nil,
+            fido2Credentials: [
+                FfiVaultFido2Credential(
+                    credentialId: nil,
+                    keyType: "public-key",
+                    keyAlgorithm: "ECDSA",
+                    keyCurve: "P-256",
+                    keyValue: "dGVzdC1rZXk",
+                    rpId: "example.com",
+                    userHandle: userHandle,
+                    userName: "alice",
+                    counter: "0",
+                    rpName: "example.com",
+                    userDisplayName: nil,
+                    discoverable: "true",
+                    creationDate: creationDate
+                ),
+            ]
+        ),
+        secureNote: nil,
+        card: nil,
+        identity: nil,
+        sshKey: nil,
+        passwordHistory: [],
+        collectionIds: [],
+        revisionDate: nil,
+        creationDate: nil,
+        deletedDate: nil
+    )
+}

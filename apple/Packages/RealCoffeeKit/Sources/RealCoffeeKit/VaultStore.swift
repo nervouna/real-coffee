@@ -16,6 +16,24 @@ public enum VaultStoreError: Error, Sendable, Equatable {
     case syncAlreadyInProgress
 }
 
+public struct VaultStoreClock: Sendable {
+    public let now: @Sendable () -> Date
+    public let sleep: @Sendable (Duration) async throws -> Void
+
+    public init(
+        now: @escaping @Sendable () -> Date,
+        sleep: @escaping @Sendable (Duration) async throws -> Void
+    ) {
+        self.now = now
+        self.sleep = sleep
+    }
+
+    public static let live = VaultStoreClock(
+        now: { Date() },
+        sleep: { try await Task.sleep(for: $0) }
+    )
+}
+
 private struct StoredFrecencyEntry: Codable {
     let useCount: UInt32
     let lastUsedUnixSecs: Int64
@@ -52,6 +70,8 @@ public final class VaultStore {
     }
 
     public static let defaultIdleAutoLockTimeoutSeconds: TimeInterval = 300
+    public static let automaticSyncInterval: Duration = .seconds(30 * 60)
+    public static let automaticSyncStaleAfter: TimeInterval = 5 * 60
 
     public private(set) var status: VaultStatus = .signedOut
     public private(set) var items: [FfiVaultItem] = []
@@ -112,6 +132,15 @@ public final class VaultStore {
         }
     }
 
+    public var automaticSyncEnabled = false {
+        didSet {
+            guard oldValue != automaticSyncEnabled else {
+                return
+            }
+            armAutomaticSyncTimer()
+        }
+    }
+
     public var clipboardClearTimeoutSeconds: TimeInterval {
         didSet {
             clipboardService.clearTimeoutSeconds = clipboardClearTimeoutSeconds
@@ -156,10 +185,14 @@ public final class VaultStore {
     public let userDefaults: UserDefaults?
     private let crossProcessNotifier: (any CrossProcessNotifying)?
     private let engineFactory: EngineFactory
+    private let clock: VaultStoreClock
     private var engine: (any FfiVaultEngineProtocol)?
     private var activeEngineBaseUrl: String?
     private var sessionAccount: KeychainAccountMetadata?
     private var idleLockTask: Task<Void, Never>?
+    @ObservationIgnored private var automaticSyncTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var automaticSyncRun: (epoch: UInt64, token: UInt64, task: Task<Void, Never>)?
+    @ObservationIgnored private var automaticSyncRunCounter: UInt64 = 0
     private let sessionGeneration = SessionGeneration()
     private var biometricKeyGeneration: UInt64 = 0
     private let biometricKeyExecutor = BiometricKeyExecutor()
@@ -189,8 +222,10 @@ public final class VaultStore {
             )
         },
         credentialIdentitySyncService: CredentialIdentitySyncService = CredentialIdentitySyncService(),
-        crossProcessNotifier: (any CrossProcessNotifying)? = nil
+        crossProcessNotifier: (any CrossProcessNotifying)? = nil,
+        clock: VaultStoreClock = .live
     ) {
+        self.clock = clock
         self.crossProcessNotifier = crossProcessNotifier
         self.environment = environment
         self.keychainStore = keychainStore
@@ -359,11 +394,13 @@ public final class VaultStore {
             applyUnlockedSnapshot(snapshot)
             await syncCredentialIdentitiesIfUnlocked()
             scheduleIdleAutoLockTimer()
+            armAutomaticSyncTimer()
         } else {
             clearDecryptedCollections()
             profile = result.profile
             lastSyncAt = result.lastSyncAt
             cancelIdleAutoLockTimer()
+            cancelAutomaticSyncTimer()
         }
         await reconcileBiometricKeyWithStalePolicySignature()
     }
@@ -480,6 +517,7 @@ public final class VaultStore {
             }
             await syncCredentialIdentitiesIfUnlocked()
             scheduleIdleAutoLockTimer()
+            armAutomaticSyncTimer()
             if syncAfterSignIn {
                 _ = try await sync()
             }
@@ -529,6 +567,8 @@ public final class VaultStore {
         applyUnlockedSnapshot(snapshot)
         await syncCredentialIdentitiesIfUnlocked()
         scheduleIdleAutoLockTimer()
+        armAutomaticSyncTimer()
+        startAutomaticSync()
     }
 
     public func verifyMasterPassword(_ masterPassword: String) async throws {
@@ -629,6 +669,8 @@ public final class VaultStore {
         applyUnlockedSnapshot(snapshot)
         await syncCredentialIdentitiesIfUnlocked()
         scheduleIdleAutoLockTimer()
+        armAutomaticSyncTimer()
+        startAutomaticSync()
     }
 
     private func advanceBiometricKeyGeneration() {
@@ -853,6 +895,7 @@ public final class VaultStore {
         sessionGeneration.advance()
         advanceBiometricKeyGeneration()
         cancelIdleAutoLockTimer()
+        cancelAutomaticSyncTimer()
     }
 
     private func accountNoLongerMatches(_ persisted: KeychainAccountMetadata?) -> Bool {
@@ -894,6 +937,7 @@ public final class VaultStore {
 
     private func performLock(broadcast: Bool) async throws {
         cancelIdleAutoLockTimer()
+        cancelAutomaticSyncTimer()
         sessionGeneration.advance()
         advanceBiometricKeyGeneration()
         trackBiometricKeyCompletion(enqueueBiometricKeyRefresh())
@@ -932,6 +976,7 @@ public final class VaultStore {
 
     private func applySharedSignOut() async {
         cancelIdleAutoLockTimer()
+        cancelAutomaticSyncTimer()
         sessionGeneration.advance()
         advanceBiometricKeyGeneration()
         let activeEngine = engine
@@ -943,6 +988,7 @@ public final class VaultStore {
 
     public func signOut() async throws {
         cancelIdleAutoLockTimer()
+        cancelAutomaticSyncTimer()
         sessionGeneration.advance()
         advanceBiometricKeyGeneration()
 
@@ -974,6 +1020,10 @@ public final class VaultStore {
 
     @discardableResult
     public func sync() async throws -> FfiSyncSummary {
+        try await performSync(recordsUserActivity: true)
+    }
+
+    private func performSync(recordsUserActivity: Bool) async throws -> FfiSyncSummary {
         guard !syncInProgress else {
             throw VaultStoreError.syncAlreadyInProgress
         }
@@ -1018,8 +1068,10 @@ public final class VaultStore {
         if let snapshot = result.snapshot, status == .unlocked {
             applyUnlockedSnapshot(snapshot)
             await syncCredentialIdentitiesIfUnlocked()
-            recordUserActivity()
-            await settleAbandonedPasskeyRegistrations()
+            if recordsUserActivity {
+                recordUserActivity()
+            }
+            await settleAbandonedPasskeyRegistrations(recordsUserActivity: recordsUserActivity)
         }
         return result.summary
     }
@@ -1127,7 +1179,8 @@ public final class VaultStore {
             ?? [ticket.fingerprint]
         let outcome = await removeRegisteredPasskey(
             keys: keys,
-            attachesToExistingItem: ticket.attachesToExistingItem
+            attachesToExistingItem: ticket.attachesToExistingItem,
+            recordsUserActivity: true
         )
         if case .removed = outcome {
             passkeyRegistrationLedger.remove(fingerprint: ticket.fingerprint)
@@ -1150,7 +1203,8 @@ public final class VaultStore {
 
     private func removeRegisteredPasskey(
         keys fingerprints: Set<String>,
-        attachesToExistingItem: Bool
+        attachesToExistingItem: Bool,
+        recordsUserActivity: Bool
     ) async -> PasskeyRegistrationCleanup {
         do {
             try reloadItemsFromSharedStorage()
@@ -1164,9 +1218,15 @@ public final class VaultStore {
                 if attachesToExistingItem {
                     var stripped = owner
                     stripped.login?.fido2Credentials.removeAll { PasskeyRegistrationLedger.matches($0, in: fingerprints) }
-                    try await updateItem(stripped)
+                    let updated = stripped
+                    _ = try await mutateVault(recordsUserActivity: recordsUserActivity) {
+                        try $0.engine.updateItem(item: updated, expectedEpoch: $0.engineSessionEpoch)
+                    }
                 } else {
-                    try await deleteItem(id: owner.id)
+                    let id = owner.id
+                    try await mutateVault(recordsUserActivity: recordsUserActivity) {
+                        try $0.engine.deleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
+                    }
                 }
             }
             return .removed
@@ -1175,11 +1235,12 @@ public final class VaultStore {
         }
     }
 
-    private func settleAbandonedPasskeyRegistrations() async {
+    private func settleAbandonedPasskeyRegistrations(recordsUserActivity: Bool) async {
         for record in passkeyRegistrationLedger.settleable(now: .now) {
             let outcome = await removeRegisteredPasskey(
                 keys: record.keys,
-                attachesToExistingItem: record.attachesToExistingItem
+                attachesToExistingItem: record.attachesToExistingItem,
+                recordsUserActivity: recordsUserActivity
             )
             switch outcome {
             case .removed, .notFound:
@@ -1191,6 +1252,7 @@ public final class VaultStore {
     }
 
     private func mutateVault<T: Sendable>(
+        recordsUserActivity: Bool = true,
         _ operation: @escaping @Sendable (CapturedEngine) throws -> T
     ) async throws -> T {
         let activeEngine = try requireUnlockedEngine()
@@ -1213,7 +1275,9 @@ public final class VaultStore {
         if epoch == sessionEpoch && status == .unlocked {
             applyUnlockedSnapshot(result.snapshot)
             await syncCredentialIdentitiesIfUnlocked()
-            recordUserActivity()
+            if recordsUserActivity {
+                recordUserActivity()
+            }
         }
         return result.value
     }
@@ -1297,6 +1361,77 @@ public final class VaultStore {
         scheduleIdleAutoLockTimer()
     }
 
+    public func appDidBecomeActive() {
+        guard automaticSyncEnabled, status == .unlocked else {
+            return
+        }
+        if let lastSyncAt, clock.now().timeIntervalSince(lastSyncAt) < Self.automaticSyncStaleAfter {
+            return
+        }
+        startAutomaticSync()
+    }
+
+    func settleAutomaticSync() async {
+        while let run = automaticSyncRun {
+            await run.task.value
+        }
+    }
+
+    private func startAutomaticSync() {
+        guard automaticSyncEnabled, status == .unlocked else {
+            return
+        }
+        let epoch = sessionEpoch
+        if let run = automaticSyncRun, run.epoch == epoch {
+            return
+        }
+        let previous = automaticSyncRun?.task
+        automaticSyncRunCounter &+= 1
+        let token = automaticSyncRunCounter
+        let task = Task { [weak self] in
+            await previous?.value
+            await self?.runAutomaticSync(epoch: epoch, token: token)
+        }
+        automaticSyncRun = (epoch, token, task)
+    }
+
+    private func runAutomaticSync(epoch: UInt64, token: UInt64) async {
+        if automaticSyncEnabled, epoch == sessionEpoch, status == .unlocked {
+            _ = try? await performSync(recordsUserActivity: false)
+        }
+        if automaticSyncRun?.token == token {
+            automaticSyncRun = nil
+        }
+    }
+
+    private func armAutomaticSyncTimer() {
+        cancelAutomaticSyncTimer()
+        guard automaticSyncEnabled, status == .unlocked else {
+            return
+        }
+        let epoch = sessionEpoch
+        let sleep = clock.sleep
+        let interval = Self.automaticSyncInterval
+        automaticSyncTimerTask = Task { [weak self] in
+            while true {
+                do {
+                    try await sleep(interval)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self, epoch == self.sessionEpoch else {
+                    return
+                }
+                self.startAutomaticSync()
+            }
+        }
+    }
+
+    private func cancelAutomaticSyncTimer() {
+        automaticSyncTimerTask?.cancel()
+        automaticSyncTimerTask = nil
+    }
+
     public func refreshCredentialIdentities() async {
         await syncCredentialIdentitiesIfUnlocked()
     }
@@ -1335,9 +1470,10 @@ public final class VaultStore {
             return
         }
         idleTimerResetCount &+= 1
+        let sleep = clock.sleep
         idleLockTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: .seconds(timeout))
+                try await sleep(.seconds(timeout))
             } catch {
                 return
             }
