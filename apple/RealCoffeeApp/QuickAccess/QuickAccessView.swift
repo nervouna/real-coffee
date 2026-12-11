@@ -225,6 +225,18 @@ struct QuickAccessView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(viewModel.isVerifyingReprompt)
+                if store.canVerifyWithBiometrics {
+                    Button {
+                        Task {
+                            _ = await viewModel.submitRepromptBiometrics(store: store)
+                        }
+                    } label: {
+                        Image(systemName: "touchid")
+                    }
+                    .help("Use Touch ID")
+                    .accessibilityLabel("Use Touch ID")
+                    .disabled(viewModel.isVerifyingReprompt)
+                }
             }
             if let errorMessage = viewModel.errorMessage {
                 Text(errorMessage)
