@@ -44,6 +44,19 @@ private struct CapturedEngine: Sendable {
     let engineSessionEpoch: UInt64
 }
 
+private struct PendingTrashMove {
+    enum Kind {
+        case moveToTrash(deletedDate: String)
+        case restore
+        case purge
+    }
+
+    let token: UInt64
+    let epoch: UInt64
+    let id: String
+    let kind: Kind
+}
+
 private struct UnlockedSnapshot: Sendable {
     let items: [FfiVaultItem]
     let deletedItems: [FfiVaultItem]
@@ -194,6 +207,10 @@ public final class VaultStore {
     @ObservationIgnored private var automaticSyncRun: (epoch: UInt64, token: UInt64, task: Task<Void, Never>)?
     @ObservationIgnored private var automaticSyncRunCounter: UInt64 = 0
     private let sessionGeneration = SessionGeneration()
+    @ObservationIgnored private var confirmedItems: [FfiVaultItem] = []
+    @ObservationIgnored private var confirmedDeletedItems: [FfiVaultItem] = []
+    @ObservationIgnored private var pendingTrashMoves: [PendingTrashMove] = []
+    @ObservationIgnored private var pendingTrashMoveCounter: UInt64 = 0
     private var biometricKeyGeneration: UInt64 = 0
     private let biometricKeyExecutor = BiometricKeyExecutor()
     @ObservationIgnored private var crossProcessObservations: [any CrossProcessObservation] = []
@@ -1087,16 +1104,44 @@ public final class VaultStore {
     }
 
     public func softDeleteItem(id: String) async throws {
-        try await mutateVault { try $0.engine.softDeleteItem(id: id, expectedEpoch: $0.engineSessionEpoch) }
+        let deletedDate = clock.now().formatted(.iso8601)
+        try await moveInTrash(id: id, kind: .moveToTrash(deletedDate: deletedDate)) {
+            try $0.engine.softDeleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
+        }
     }
 
     @discardableResult
     public func restoreItem(id: String) async throws -> FfiVaultItem {
-        try await mutateVault { try $0.engine.restoreItem(id: id, expectedEpoch: $0.engineSessionEpoch) }
+        try await moveInTrash(id: id, kind: .restore) {
+            try $0.engine.restoreItem(id: id, expectedEpoch: $0.engineSessionEpoch)
+        }
     }
 
     public func deleteItem(id: String) async throws {
-        try await mutateVault { try $0.engine.deleteItem(id: id, expectedEpoch: $0.engineSessionEpoch) }
+        try await moveInTrash(id: id, kind: .purge) {
+            try $0.engine.deleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
+        }
+    }
+
+    private func moveInTrash<T: Sendable>(
+        id: String,
+        kind: PendingTrashMove.Kind,
+        _ operation: @escaping @Sendable (CapturedEngine) throws -> T
+    ) async throws -> T {
+        _ = try requireUnlockedEngine()
+        pendingTrashMoveCounter &+= 1
+        let token = pendingTrashMoveCounter
+        pendingTrashMoves.append(PendingTrashMove(token: token, epoch: sessionEpoch, id: id, kind: kind))
+        publishItemCollections()
+        do {
+            return try await mutateVault(settlingTrashMove: token, operation)
+        } catch {
+            pendingTrashMoves.removeAll { $0.token == token }
+            if status == .unlocked {
+                publishItemCollections()
+            }
+            throw error
+        }
     }
 
     @discardableResult
@@ -1253,6 +1298,7 @@ public final class VaultStore {
 
     private func mutateVault<T: Sendable>(
         recordsUserActivity: Bool = true,
+        settlingTrashMove trashMoveToken: UInt64? = nil,
         _ operation: @escaping @Sendable (CapturedEngine) throws -> T
     ) async throws -> T {
         let activeEngine = try requireUnlockedEngine()
@@ -1272,6 +1318,9 @@ public final class VaultStore {
             return (value, snapshot)
         }
 
+        if let trashMoveToken {
+            pendingTrashMoves.removeAll { $0.token == trashMoveToken }
+        }
         if epoch == sessionEpoch && status == .unlocked {
             applyUnlockedSnapshot(result.snapshot)
             await syncCredentialIdentitiesIfUnlocked()
@@ -1439,8 +1488,9 @@ public final class VaultStore {
     public func reloadItemsFromSharedStorage() throws {
         let activeEngine = try requireUnlockedEngine()
         let allItems = try activeEngine.listAllItems()
-        items = allItems.filter { $0.deletedDate == nil }
-        deletedItems = allItems.filter { $0.deletedDate != nil }
+        confirmedItems = allItems.filter { $0.deletedDate == nil }
+        confirmedDeletedItems = allItems.filter { $0.deletedDate != nil }
+        publishItemCollections()
     }
 
     private func syncCredentialIdentitiesIfUnlocked() async {
@@ -1490,15 +1540,45 @@ public final class VaultStore {
     }
 
     private func applyUnlockedSnapshot(_ snapshot: UnlockedSnapshot) {
-        items = snapshot.items
-        deletedItems = snapshot.deletedItems
+        confirmedItems = snapshot.items
+        confirmedDeletedItems = snapshot.deletedItems
+        publishItemCollections()
         folders = snapshot.folders
         profile = snapshot.profile
         lastSyncAt = snapshot.lastSyncAt
         watchtowerReport = snapshot.watchtowerReport
     }
 
+    private func publishItemCollections() {
+        var active = confirmedItems
+        var trashed = confirmedDeletedItems
+        let epoch = sessionEpoch
+        for move in pendingTrashMoves where move.epoch == epoch {
+            let current = active.first { $0.id == move.id } ?? trashed.first { $0.id == move.id }
+            active.removeAll { $0.id == move.id }
+            trashed.removeAll { $0.id == move.id }
+            guard var moved = current else {
+                continue
+            }
+            switch move.kind {
+            case .moveToTrash(let deletedDate):
+                moved.deletedDate = moved.deletedDate ?? deletedDate
+                trashed.append(moved)
+            case .restore:
+                moved.deletedDate = nil
+                active.append(moved)
+            case .purge:
+                continue
+            }
+        }
+        items = active
+        deletedItems = trashed
+    }
+
     private func clearDecryptedCollections() {
+        pendingTrashMoves = []
+        confirmedItems = []
+        confirmedDeletedItems = []
         items = []
         deletedItems = []
         folders = []
