@@ -151,6 +151,7 @@ export interface VaultItemSummary {
   score: number;
   domainMatched: boolean;
   matchedFields: MatchedField[];
+  isApiCredential?: boolean;
 }
 
 export interface RepromptItemSummary {

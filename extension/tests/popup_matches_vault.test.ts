@@ -188,3 +188,30 @@ test("vault search, type filter, and item CRUD", async () => {
   });
   assert.equal(controller.getState().selectedItem?.name, "Linear Work");
 });
+
+test("tab matches never list an API credential, even when the summary says domainMatched", async () => {
+  const apiItem: VaultItem = { ...loginItem, id: "api-1", name: "GitHub API", isApiCredential: true };
+  const mock = createMockPopupEnv({
+    status: {
+      status: "unlocked",
+      transport: "wasm",
+      nativeAvailable: false,
+      email: "alice@example.com",
+      baseUrl: "https://vault.example",
+      canUnlockWithBiometrics: false,
+      lastSyncAt: null,
+      version: null,
+    },
+    activeTab: { id: 77, url: "https://github.com/login", title: "Sign in to GitHub" },
+    items: [loginItem, apiItem],
+    matches: [makeSummary(loginItem, true), makeSummary(apiItem, true)],
+  });
+
+  const controller = new PopupController(mock.env);
+  await controller.initialize();
+
+  assert.deepEqual(
+    controller.getState().matches.map((entry) => entry.id),
+    ["login-1"],
+  );
+});

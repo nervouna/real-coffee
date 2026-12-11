@@ -595,7 +595,10 @@ export class VaultRouter {
 
   async hasMatchingLogin(url: string, native: NativeClient = this.nativeClient): Promise<boolean> {
     const items = await this.listItemsForUri(url, undefined, native);
-    return items.some((item) => item.cipherType === "login" && item.domainMatched === true);
+    return items.some(
+      (item) =>
+        item.cipherType === "login" && item.domainMatched === true && item.isApiCredential !== true,
+    );
   }
 
   private async matchingFrameTarget(
@@ -609,7 +612,10 @@ export class VaultRouter {
     const frames = await this.getFrames(tabId);
     const frameIds = await selectMatchingFrameIds(frames, async (url) => {
       const items = await this.listItemsForUri(url, undefined, native);
-      return items.some((item) => item.id === itemId && item.domainMatched === true);
+      return items.some(
+        (item) =>
+          item.id === itemId && item.domainMatched === true && item.isApiCredential !== true,
+      );
     });
     return frameIds.length > 0 ? { tabId, frameIds } : undefined;
   }
@@ -624,7 +630,11 @@ export class VaultRouter {
     }
     const items = await this.listItemsForUri(caller.url, undefined, native);
     const hit = items.find(
-      (item) => item.id === id && item.cipherType === "login" && item.domainMatched === true,
+      (item) =>
+        item.id === id &&
+        item.cipherType === "login" &&
+        item.domainMatched === true &&
+        item.isApiCredential !== true,
     );
     if (!hit) {
       throw new VaultError("forbidden", "Item does not match the requesting frame");
@@ -744,12 +754,15 @@ export class VaultRouter {
         assertSameOrigin(caller, message.uri, "uri");
         return {
           items: (await this.listItemsForUri(caller.url, undefined, native))
-            .filter((item) => item.domainMatched === true)
+            .filter((item) => item.domainMatched === true && item.isApiCredential !== true)
             .map(({ subtitle: _subtitle, ...rest }) => rest as VaultItemSummary),
         };
       case "vault:getItem": {
         const id = await this.requireMatchingItem(caller, message.id, native);
         const item = await this.getItem(id, { recordUsage: message.recordUsage === true }, native);
+        if (!isRepromptSummary(item) && item.isApiCredential === true) {
+          throw new VaultError("forbidden", "Item does not match the requesting frame");
+        }
         if (isRepromptSummary(item) || requiresReprompt(item)) {
           throw new VaultError(
             "repromptRequired",

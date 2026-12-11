@@ -585,6 +585,7 @@ function makeBackend() {
     score: 1,
     domainMatched: true,
     matchedFields: ["domainContext"],
+    ...(item.isApiCredential ? { isApiCredential: true } : {}),
   });
   const backend = {
     withUserActivity() {
@@ -1491,5 +1492,66 @@ for (const transport of ["native", "wasm"] as const) {
         assert.equal(item.subtitle, `subtitle of ${item.id}`);
       }
     }
+  });
+}
+
+for (const transport of ["native", "wasm"] as const) {
+  test(`API credentials are never released to content scripts, whatever domainMatched says (${transport})`, async () => {
+    const pushes: unknown[] = [];
+    const ctx = await makeAuthzRouter(transport, {
+      frames: [
+        { frameId: 0, parentFrameId: -1, url: "https://top.example/page" },
+        { frameId: 2, parentFrameId: 0, url: "https://github.com/embed" },
+      ],
+      sendToFrame: async (tabId, message, frameId) => {
+        pushes.push({ tabId, message, frameId });
+      },
+    });
+    const gh = ctx.items.find((entry) => entry.id === "gh")!;
+    gh.isApiCredential = true;
+    const sender = contentSender("https://github.com/login");
+
+    const listed = await ctx.router.handleRuntimeMessage(
+      { type: "vault:listItemsForUri", uri: "https://github.com/login" },
+      sender,
+    );
+    assert.equal(listed.ok, true);
+    if (listed.ok && "items" in listed.result) {
+      assert.deepEqual(
+        listed.result.items.map((entry) => entry.id),
+        [],
+      );
+    }
+
+    const requests: RuntimeRequest[] = [
+      { type: "vault:getItem", id: "gh" },
+      { type: "vault:getItem", id: "gh", recordUsage: true },
+      { type: "vault:generateTotp", itemId: "gh" },
+      { type: "vault:updateItem", item: { id: "gh", login: { username: "x", password: "y" } } },
+    ];
+    for (const request of requests) {
+      const res = await ctx.router.handleRuntimeMessage(request, sender);
+      assert.equal(res.ok, false, request.type);
+      if (!res.ok) {
+        assert.equal(res.error.code, "forbidden", request.type);
+      }
+    }
+    assert.equal(ctx.calls.includes("getItem"), false);
+    assert.equal(ctx.calls.includes("generateTotp"), false);
+    assert.equal(ctx.calls.includes("updateItem"), false);
+
+    assert.equal(await ctx.router.hasMatchingLogin("https://github.com/login"), false);
+    assert.deepEqual(await ctx.router.startQuickFill(5), [0]);
+    assert.deepEqual(pushes.map((entry) => (entry as { frameId: number }).frameId), [0]);
+
+    await ctx.router.handleRuntimeMessage(
+      { type: "clipboard:copy", text: "pw-gh", itemId: "gh" },
+      popupSender,
+    );
+    assert.equal(ctx.copies.at(-1)?.target, undefined);
+
+    gh.isApiCredential = false;
+    const own = await ctx.router.handleRuntimeMessage({ type: "vault:getItem", id: "gh" }, sender);
+    assert.equal(own.ok, true);
   });
 }
