@@ -27,12 +27,14 @@ trap finish EXIT
 
 python3 scripts/lint_no_comments.py
 python3 scripts/lint_forbidden.py
+python3 scripts/entitlements_network.py
 python3 -m unittest discover -s scripts -p 'test_lint_*.py'
 python3 -m unittest discover -s scripts -p 'test_cleanup_*.py'
 python3 -m unittest discover -s scripts -p 'test_driver*.py'
 python3 -m unittest discover -s scripts -p 'test_deadline.py'
 python3 -m unittest discover -s scripts -p 'test_verify_release.py'
 python3 -m unittest discover -s scripts -p 'test_bundle_versions.py'
+python3 -m unittest discover -s scripts -p 'test_entitlements_network.py'
 python3 -m unittest discover -s scripts -p 'test_sparkle_sign.py'
 python3 -m unittest discover -s scripts -p 'test_bundle_extension.py'
 python3 -m unittest discover -s scripts -p 'test_publish_appcast.py'

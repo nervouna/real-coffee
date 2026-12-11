@@ -293,7 +293,7 @@ class CleanupWorktreesTest(unittest.TestCase):
         (sandbox / "scripts").mkdir(parents=True)
         for name in ("check", "cleanup_worktrees.py"):
             shutil.copy2(REPO_ROOT / "scripts" / name, sandbox / "scripts" / name)
-        for name in ("lint_no_comments.py", "lint_forbidden.py"):
+        for name in ("lint_no_comments.py", "lint_forbidden.py", "entitlements_network.py"):
             exit_code = lint_exit if name == "lint_no_comments.py" else 0
             (sandbox / "scripts" / name).write_text(
                 f"raise SystemExit({exit_code})\n", encoding="utf-8"
@@ -305,6 +305,7 @@ class CleanupWorktreesTest(unittest.TestCase):
             "test_deadline.py",
             "test_verify_release.py",
             "test_bundle_versions.py",
+            "test_entitlements_network.py",
             "test_sparkle_sign.py",
             "test_bundle_extension.py",
             "test_publish_appcast.py",
