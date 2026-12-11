@@ -8,6 +8,7 @@ import {
   MockDocument,
   MockElement,
   MockEvent,
+  MockKeyboardEvent,
   MockTextNode,
   installDomGlobals,
 } from "./content/domShim.ts";
@@ -104,6 +105,10 @@ function click(root: MockElement, text: string): void {
   found.dispatchEvent(new MockEvent("click", { bubbles: true }));
 }
 
+function menuOf(root: MockElement): MockElement | null {
+  return allElements(root).find((node) => node.getAttribute("role") === "menu") ?? null;
+}
+
 function submit(root: MockElement): void {
   const form = allElements(root).find((node) => node.tagName === "FORM");
   assert.ok(form, "form not rendered");
@@ -163,13 +168,147 @@ function builderRequests(requests: RuntimeRequest[]) {
 }
 
 test(
-  "the vault toolbar offers + API Credential, which opens a form with the credential labels",
+  "the vault toolbar has one + New entry and no + API Credential button",
   withDom(async () => {
     const mock = createMockPopupEnv({ status: unlocked, items: [] });
     const controller = new PopupController(mock.env);
     await controller.initialize();
     await controller.setActiveViewTab("vault");
-    click(view(controller), "+ API Credential");
+    const list = view(controller);
+    const buttons = allElements(list).filter((node) => node.tagName === "BUTTON");
+    assert.equal(buttons.filter((b) => b.textContent === "+ New").length, 1);
+    assert.ok(!buttons.some((b) => b.textContent === "+ API Credential"));
+    assert.ok(!buttons.some((b) => b.textContent === "+ Item"));
+    assert.equal(menuOf(list), null);
+  }),
+);
+
+test(
+  "the + New list offers exactly Login, Secure Note and API Credential",
+  withDom(async () => {
+    const mock = createMockPopupEnv({ status: unlocked, items: [] });
+    const controller = new PopupController(mock.env);
+    await controller.initialize();
+    const list = view(controller);
+    click(list, "+ New");
+    const menu = menuOf(list);
+    assert.ok(menu);
+    assert.deepEqual(
+      allElements(menu)
+        .filter((node) => node.tagName === "BUTTON")
+        .map((b) => b.textContent),
+      ["Login", "Secure Note", "API Credential"],
+    );
+  }),
+);
+
+for (const [entry, mode, title] of [
+  ["Login", "createLogin", "New Login"],
+  ["Secure Note", "createSecureNote", "New Secure Note"],
+  ["API Credential", "createApiCredential", "New API Credential"],
+] as const) {
+  test(
+    `choosing ${entry} from + New opens the form in ${mode} titled ${title}`,
+    withDom(async () => {
+      const mock = createMockPopupEnv({ status: unlocked, items: [] });
+      const controller = new PopupController(mock.env);
+      await controller.initialize();
+      const list = view(controller);
+      click(list, "+ New");
+      const menu = menuOf(list);
+      assert.ok(menu);
+      click(menu, entry);
+      assert.equal(controller.getState().itemFormMode, mode);
+      const form = view(controller);
+      assert.ok(allElements(form).some((n) => n.tagName === "H2" && n.textContent === title));
+      assert.ok(!hasId(form, "item-type"));
+      assert.ok(!form.textContent.includes("Item Type"));
+    }),
+  );
+}
+
+test(
+  "the + New list opens with Tab-reachable entries, Enter activates one and Escape closes it",
+  withDom(async () => {
+    const mock = createMockPopupEnv({ status: unlocked, items: [] });
+    const controller = new PopupController(mock.env);
+    await controller.initialize();
+    const list = view(controller);
+    click(list, "+ New");
+    let menu = menuOf(list);
+    assert.ok(menu);
+    const entries = allElements(menu).filter((node) => node.tagName === "BUTTON");
+    assert.ok(entries.every((b) => b.getAttribute("tabindex") !== "-1"));
+    const toggle = allElements(list).find((n) => n.textContent === "+ New");
+    assert.equal(toggle?.getAttribute("aria-expanded"), "true");
+    entries[0]?.dispatchEvent(new MockKeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    assert.equal(menuOf(list), null);
+    assert.equal(toggle?.getAttribute("aria-expanded"), "false");
+    assert.equal(controller.getState().itemFormMode, "none");
+
+    click(list, "+ New");
+    menu = menuOf(list);
+    assert.ok(menu);
+    const secureNote = allElements(menu).find((n) => n.textContent === "Secure Note");
+    assert.ok(secureNote);
+    secureNote.dispatchEvent(new MockKeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    assert.equal(controller.getState().itemFormMode, "createSecureNote");
+  }),
+);
+
+test(
+  "a Secure Note opened through + New is saved as a secure-note create",
+  withDom(async () => {
+    const mock = createMockPopupEnv({ status: unlocked, items: [] });
+    const controller = new PopupController(mock.env);
+    await controller.initialize();
+    const list = view(controller);
+    click(list, "+ New");
+    const menu = menuOf(list);
+    assert.ok(menu);
+    click(menu, "Secure Note");
+    const form = view(controller);
+    fill(form, "item-name", "Wifi");
+    fill(form, "item-notes", "router pin");
+    submit(form);
+    await settle();
+    const created = mock.calls.runtimeRequests.filter(
+      (r): r is Extract<RuntimeRequest, { type: "vault:createItem" }> => r.type === "vault:createItem",
+    );
+    assert.equal(created.length, 1);
+    assert.equal(created[0]?.item.cipherType, "secureNote");
+    assert.equal(created[0]?.item.name, "Wifi");
+  }),
+);
+
+test(
+  "no create or edit form renders the item type select",
+  withDom(async () => {
+    const mock = createMockPopupEnv({ status: unlocked, items: [] });
+    const controller = new PopupController(mock.env);
+    await controller.initialize();
+    for (const mode of ["createLogin", "createSecureNote", "createApiCredential"] as const) {
+      controller.openCreateItem(mode);
+      assert.ok(!hasId(view(controller), "item-type"), mode);
+      controller.cancelItemForm();
+    }
+    const { controller: editing } = await openEditor(credential([MARKER], null));
+    assert.ok(!hasId(view(editing), "item-type"));
+  }),
+);
+
+test(
+  "the API credential form opened through + New has the credential labels",
+  withDom(async () => {
+    const mock = createMockPopupEnv({ status: unlocked, items: [] });
+    const controller = new PopupController(mock.env);
+    await controller.initialize();
+    await controller.setActiveViewTab("vault");
+    const list = view(controller);
+    click(list, "+ New");
+    const menu = menuOf(list);
+    assert.ok(menu);
+    click(menu, "API Credential");
     assert.equal(controller.getState().itemFormMode, "createApiCredential");
     const form = view(controller);
     const text = form.textContent;
