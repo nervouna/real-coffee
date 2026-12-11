@@ -226,6 +226,16 @@ struct AutoFillCredentialPickerView: View {
                 }
 
                 HStack {
+                    #if os(macOS)
+                    if viewModel.store.canVerifyWithBiometrics {
+                        Button("Use Touch ID", systemImage: "touchid") {
+                            Task {
+                                await viewModel.verifyRepromptWithBiometrics(responder: responder)
+                            }
+                        }
+                        .disabled(viewModel.isLoading)
+                    }
+                    #endif
                     Spacer()
                     Button {
                         Task {

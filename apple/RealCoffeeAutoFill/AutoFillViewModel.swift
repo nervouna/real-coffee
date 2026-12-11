@@ -90,9 +90,14 @@ final class AutoFillViewModel {
     private var promptGeneration: UInt64 = 0
     private var verifiedWithMasterPassword = false
     private var verifiedWithBiometrics = false
+    private var verifiedRepromptWithBiometrics = false
+
+    private var isRepromptVerified: Bool {
+        verifiedWithMasterPassword || verifiedRepromptWithBiometrics
+    }
 
     private var isUserVerified: Bool {
-        verifiedWithMasterPassword || verifiedWithBiometrics
+        isRepromptVerified || verifiedWithBiometrics
     }
 
     init(
@@ -614,6 +619,46 @@ final class AutoFillViewModel {
         await resume(action, responder: responder)
     }
 
+    func verifyRepromptWithBiometrics(responder: any CredentialProviderExtensionResponding) async {
+        guard masterPasswordPrompt != nil, let action = pendingSecretAction, !isLoading else {
+            return
+        }
+        let generation = requestGeneration
+        let prompt = promptGeneration
+        isLoading = true
+        errorMessage = nil
+
+        do {
+            try await store.verifyWithBiometrics(reason: "Verify it is you to use this item")
+        } catch BiometricAuthError.cancelled, BiometricAuthError.userFallback {
+            guard isLive(generation) else {
+                return
+            }
+            isLoading = false
+            return
+        } catch {
+            guard isLive(generation) else {
+                return
+            }
+            isLoading = false
+            if prompt == promptGeneration {
+                errorMessage = Self.describeError(error)
+            }
+            return
+        }
+        guard isLive(generation) else {
+            return
+        }
+        isLoading = false
+
+        guard prompt == promptGeneration, store.status == .unlocked else {
+            return
+        }
+        verifiedRepromptWithBiometrics = true
+        clearMasterPasswordPrompt()
+        await resume(action, responder: responder)
+    }
+
     func select(_ item: FfiVaultItem, responder: any CredentialProviderExtensionResponding) {
         if isOneTimeCodeMode {
             provideOneTimeCode(itemId: item.id, boundTo: nil, responder: responder)
@@ -657,7 +702,7 @@ final class AutoFillViewModel {
             return
         }
 
-        if item.reprompt == 1 && !verifiedWithMasterPassword {
+        if item.reprompt == 1 && !isRepromptVerified {
             requestMasterPassword(for: .password(itemId: item.id, boundTo: services), itemName: item.name)
             return
         }
@@ -710,7 +755,7 @@ final class AutoFillViewModel {
             return
         }
 
-        if item.reprompt == 1 && !verifiedWithMasterPassword {
+        if item.reprompt == 1 && !isRepromptVerified {
             requestMasterPassword(for: .oneTimeCode(itemId: item.id, boundTo: services), itemName: item.name)
             return
         }
@@ -816,6 +861,7 @@ final class AutoFillViewModel {
         isLoading = false
         verifiedWithMasterPassword = false
         verifiedWithBiometrics = false
+        verifiedRepromptWithBiometrics = false
         masterPassword = ""
         clearMasterPasswordPrompt()
     }
@@ -855,7 +901,7 @@ final class AutoFillViewModel {
         reprompt: Bool,
         preference: ASAuthorizationPublicKeyCredentialUserVerificationPreference
     ) async -> Bool? {
-        if reprompt && !verifiedWithMasterPassword {
+        if reprompt && !isRepromptVerified {
             requestMasterPassword(for: action, itemName: itemName)
             return nil
         }
