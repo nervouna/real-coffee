@@ -376,6 +376,162 @@ struct QuickAccessViewModelTests {
         return (harness, vm)
     }
 
+    @MainActor
+    private static func waitUntil(
+        _ condition: @MainActor () -> Bool,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                Issue.record("Condition not met within 10 seconds", sourceLocation: sourceLocation)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @MainActor
+    private static func presentBiometricRepromptCopy() async throws -> (TestStoreHarness, QuickAccessViewModel) {
+        let (harness, vm) = try await presentRepromptLogin()
+        try await waitUntil { harness.store.canVerifyWithBiometrics }
+        #expect(harness.store.canVerifyWithBiometrics)
+        vm.updateSearchQuery("bank", in: harness.store)
+        #expect(!vm.performPrimaryAction(store: harness.store))
+        #expect(vm.pendingReprompt?.itemId == "bank")
+        return (harness, vm)
+    }
+
+    @Test
+    @MainActor
+    func touchIDWithTheMatchingStoredKeyRunsThePendingCopy() async throws {
+        let (harness, vm) = try await Self.presentBiometricRepromptCopy()
+        defer { harness.cleanup() }
+
+        #expect(await vm.submitRepromptBiometrics(store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == "bank-password-123")
+        #expect(vm.pendingReprompt == nil)
+        #expect(vm.errorMessage == nil)
+        #expect(!vm.isVerifyingReprompt)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == ["Copy from this item"])
+        #expect(harness.engine.verifyMasterPasswordCallCount == 0)
+    }
+
+    @Test(arguments: [BiometricAuthError.cancelled, BiometricAuthError.userFallback])
+    @MainActor
+    func anAbandonedTouchIDPromptKeepsTheRequestPendingWithoutAnError(_ error: BiometricAuthError) async throws {
+        let (harness, vm) = try await Self.presentBiometricRepromptCopy()
+        defer { harness.cleanup() }
+        vm.repromptPassword = "Master"
+        harness.keychainBackend.authenticationGate = { throw error }
+
+        #expect(!(await vm.submitRepromptBiometrics(store: harness.store)))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(vm.pendingReprompt?.itemId == "bank")
+        #expect(vm.errorMessage == nil)
+        #expect(vm.repromptPassword == "Master")
+        #expect(!vm.isVerifyingReprompt)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == ["Copy from this item"])
+    }
+
+    @Test
+    @MainActor
+    func aStoredKeyThatDoesNotMatchCopiesNothingAndShowsAnError() async throws {
+        let (harness, vm) = try await Self.presentBiometricRepromptCopy()
+        defer { harness.cleanup() }
+        try harness.store.keychainStore.saveUserKey(Data(repeating: 0x55, count: 64))
+
+        #expect(!(await vm.submitRepromptBiometrics(store: harness.store)))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(vm.pendingReprompt?.itemId == "bank")
+        #expect(vm.errorMessage == "The stored biometric key does not match the unlocked vault.")
+        #expect(!vm.isVerifyingReprompt)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == ["Copy from this item"])
+    }
+
+    @Test
+    @MainActor
+    func dismissingThePanelWhileTheTouchIDReadIsHeldCopiesNothing() async throws {
+        let (harness, vm) = try await Self.presentBiometricRepromptCopy()
+        defer { harness.cleanup() }
+        let store = harness.store
+
+        harness.biometrics.holdNextRead()
+        let verification = Task { @MainActor in
+            await vm.submitRepromptBiometrics(store: store)
+        }
+        try await Self.waitUntil { harness.biometrics.callCount == 1 }
+        #expect(vm.isVerifyingReprompt)
+        vm.dismiss()
+        harness.biometrics.releaseHeldRead(with: .success(()))
+
+        #expect(!(await verification.value))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(vm.pendingReprompt == nil)
+        #expect(vm.errorMessage == nil)
+        #expect(!vm.isVerifyingReprompt)
+    }
+
+    @Test
+    @MainActor
+    func aNewCopyRequestWhileTheTouchIDReadIsHeldCopiesNothing() async throws {
+        let (harness, vm) = try await Self.presentBiometricRepromptCopy()
+        defer { harness.cleanup() }
+        let store = harness.store
+
+        harness.biometrics.holdNextRead()
+        let verification = Task { @MainActor in
+            await vm.submitRepromptBiometrics(store: store)
+        }
+        try await Self.waitUntil { harness.biometrics.callCount == 1 }
+        #expect(!vm.copyPrimarySecret(store: store))
+        #expect(vm.pendingReprompt?.action == .secret)
+        harness.biometrics.releaseHeldRead(with: .success(()))
+
+        #expect(!(await verification.value))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(vm.pendingReprompt?.action == .secret)
+        #expect(vm.errorMessage == nil)
+        #expect(!vm.isVerifyingReprompt)
+    }
+
+    @Test
+    @MainActor
+    func lockingWhileTheTouchIDReadIsHeldCopiesNothing() async throws {
+        let (harness, vm) = try await Self.presentBiometricRepromptCopy()
+        defer { harness.cleanup() }
+        let store = harness.store
+
+        harness.biometrics.holdNextRead()
+        let verification = Task { @MainActor in
+            await vm.submitRepromptBiometrics(store: store)
+        }
+        try await Self.waitUntil { harness.biometrics.callCount == 1 }
+        try await store.lock()
+        try await store.unlockWithPassword("MasterPassword!2026")
+        harness.biometrics.releaseHeldRead(with: .success(()))
+
+        #expect(!(await verification.value))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(!vm.isVerifyingReprompt)
+        #expect(store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func withBiometricUnlockOffTouchIDCopiesNothingAndReadsNoKey() async throws {
+        let (harness, vm) = try await Self.presentBiometricRepromptCopy()
+        defer { harness.cleanup() }
+        harness.store.isBiometricUnlockEnabled = false
+        #expect(!harness.store.canVerifyWithBiometrics)
+
+        #expect(!(await vm.submitRepromptBiometrics(store: harness.store)))
+        #expect(harness.pasteboard.string(forType: .string) == nil)
+        #expect(vm.pendingReprompt?.itemId == "bank")
+        #expect(harness.keychainBackend.biometryOnlyReadReasons.isEmpty)
+        #expect(harness.biometrics.callCount == 0)
+    }
+
     @Test
     @MainActor
     func theSearchQueryRejectsEditsWhileARepromptIsPending() async throws {

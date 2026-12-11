@@ -152,7 +152,7 @@ final class QuickAccessViewModel {
 
     @discardableResult
     func submitRepromptPassword(store: VaultStore) async -> Bool {
-        guard let request = pendingReprompt, !isVerifyingReprompt else {
+        guard pendingReprompt != nil, !isVerifyingReprompt else {
             return false
         }
         guard !repromptPassword.isEmpty else {
@@ -173,8 +173,37 @@ final class QuickAccessViewModel {
             return false
         }
         isVerifyingReprompt = false
+        return runPendingCopy(generation: generation, store: store)
+    }
 
+    @discardableResult
+    func submitRepromptBiometrics(store: VaultStore) async -> Bool {
+        guard pendingReprompt != nil, !isVerifyingReprompt else {
+            return false
+        }
+        let generation = repromptGeneration
+        isVerifyingReprompt = true
+        errorMessage = nil
+
+        do {
+            try await store.verifyWithBiometrics(reason: "Copy from this item")
+        } catch BiometricAuthError.cancelled, BiometricAuthError.userFallback {
+            isVerifyingReprompt = false
+            return false
+        } catch {
+            isVerifyingReprompt = false
+            if generation == repromptGeneration {
+                errorMessage = AuthViewModel.describeError(error)
+            }
+            return false
+        }
+        isVerifyingReprompt = false
+        return runPendingCopy(generation: generation, store: store)
+    }
+
+    private func runPendingCopy(generation: UInt64, store: VaultStore) -> Bool {
         guard generation == repromptGeneration,
+              let request = pendingReprompt,
               store.status == .unlocked,
               let item = store.items.first(where: { $0.id == request.itemId && $0.deletedDate == nil })
         else {
