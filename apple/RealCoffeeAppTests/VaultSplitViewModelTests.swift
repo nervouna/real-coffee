@@ -289,6 +289,60 @@ struct VaultSplitViewModelTests {
 
     @Test
     @MainActor
+    func loginsExcludeApiCredentialsAndApiCredentialsSectionListsOnlyThem() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+
+        harness.engine.storedItems = [
+            TestFixtures.login(id: "login-1", name: "GitHub", favorite: true),
+            TestFixtures.login(
+                id: "api-1",
+                name: "Stripe",
+                fields: [FfiVaultField(name: "Real Coffee kind", fieldType: .text, value: "api-credential", linkedId: nil)],
+                isApiCredential: true
+            ),
+            TestFixtures.login(
+                id: "api-trash",
+                name: "Old Token",
+                deletedDate: "2026-12-01T00:00:00Z",
+                fields: [FfiVaultField(name: "Real Coffee kind", fieldType: .text, value: "api-credential", linkedId: nil)],
+                isApiCredential: true
+            ),
+        ]
+
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+
+        let vm = VaultSplitViewModel()
+        vm.selectedSection = .logins
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["login-1"])
+        #expect(vm.count(for: .logins, in: harness.store) == 1)
+
+        vm.selectedSection = .apiCredentials
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["api-1"])
+        #expect(vm.count(for: .apiCredentials, in: harness.store) == 1)
+
+        vm.selectedSection = .allItems
+        #expect(Set(vm.filteredItems(in: harness.store).map(\.id)) == ["login-1", "api-1"])
+
+        vm.selectedSection = .favorites
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["login-1"])
+
+        vm.selectedSection = .trash
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["api-trash"])
+
+        vm.selectedSection = .allItems
+        vm.searchQuery = "Stripe"
+        #expect(vm.filteredItems(in: harness.store).map(\.id) == ["api-1"])
+        vm.selectedSection = .logins
+        #expect(vm.filteredItems(in: harness.store).isEmpty)
+    }
+
+    @Test
+    @MainActor
     func sshKeysSectionListsOnlyLiveSshKeys() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
