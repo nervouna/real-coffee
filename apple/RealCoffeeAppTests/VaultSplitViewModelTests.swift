@@ -489,6 +489,148 @@ struct VaultSplitViewModelTests {
     }
 
     @MainActor
+    private func trashFixture() async throws -> (TestStoreHarness, VaultSplitViewModel, TrashMoveGate) {
+        let harness = TestStoreHarness.make()
+        harness.engine.storedItems = [
+            TestFixtures.login(id: "a", name: "Alpha"),
+            TestFixtures.login(id: "b", name: "Bravo"),
+            TestFixtures.login(id: "t", name: "Trashed", deletedDate: "2026-12-01T00:00:00Z"),
+        ]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let gate = TrashMoveGate()
+        harness.engine.trashMoveGate = gate
+        return (harness, VaultSplitViewModel(), gate)
+    }
+
+    @Test
+    @MainActor
+    func softDeleteClearsTheSelectionBeforeTheStoreAnswers() async throws {
+        let (harness, vm, gate) = try await trashFixture()
+        defer { harness.cleanup() }
+        vm.selectedItemId = "a"
+        let task = Task { @MainActor in await vm.softDelete(id: "a", store: harness.store) }
+        try await gate.waitUntilEntered()
+        #expect(vm.selectedItemId == nil)
+        gate.open()
+        await task.value
+        #expect(vm.selectedItemId == nil)
+        #expect(vm.errorMessage == nil)
+    }
+
+    @Test
+    @MainActor
+    func deletePermanentlyClearsTheSelectionBeforeTheStoreAnswers() async throws {
+        let (harness, vm, gate) = try await trashFixture()
+        defer { harness.cleanup() }
+        vm.selectedItemId = "t"
+        let task = Task { @MainActor in await vm.deletePermanently(id: "t", store: harness.store) }
+        try await gate.waitUntilEntered()
+        #expect(vm.selectedItemId == nil)
+        gate.open()
+        await task.value
+        #expect(vm.selectedItemId == nil)
+        #expect(vm.errorMessage == nil)
+    }
+
+    @Test
+    @MainActor
+    func restoreSelectsTheItemBeforeTheStoreAnswers() async throws {
+        let (harness, vm, gate) = try await trashFixture()
+        defer { harness.cleanup() }
+        vm.selectedItemId = "b"
+        let task = Task { @MainActor in await vm.restore(id: "t", store: harness.store) }
+        try await gate.waitUntilEntered()
+        #expect(vm.selectedItemId == "t")
+        gate.open()
+        await task.value
+        #expect(vm.selectedItemId == "t")
+        #expect(vm.errorMessage == nil)
+    }
+
+    @Test
+    @MainActor
+    func removingAnItemThatIsNotSelectedLeavesTheSelectionAlone() async throws {
+        let (harness, vm, gate) = try await trashFixture()
+        defer { harness.cleanup() }
+        vm.selectedItemId = "b"
+        let softDelete = Task { @MainActor in await vm.softDelete(id: "a", store: harness.store) }
+        try await gate.waitUntilEntered()
+        #expect(vm.selectedItemId == "b")
+        gate.open()
+        await softDelete.value
+        #expect(vm.selectedItemId == "b")
+        await vm.deletePermanently(id: "t", store: harness.store)
+        #expect(vm.selectedItemId == "b")
+    }
+
+    @Test
+    @MainActor
+    func failingSoftDeleteAndDeletePermanentlyPutTheSelectionBack() async throws {
+        let (harness, vm, gate) = try await trashFixture()
+        defer { harness.cleanup() }
+        harness.engine.trashMoveFailure = FfiError.Network(message: "server unreachable")
+
+        vm.selectedItemId = "a"
+        let softDelete = Task { @MainActor in await vm.softDelete(id: "a", store: harness.store) }
+        try await gate.waitUntilEntered()
+        #expect(vm.selectedItemId == nil)
+        gate.open()
+        await softDelete.value
+        #expect(vm.selectedItemId == "a")
+        #expect(vm.errorMessage != nil)
+
+        vm.errorMessage = nil
+        vm.selectedItemId = "t"
+        await vm.deletePermanently(id: "t", store: harness.store)
+        #expect(vm.selectedItemId == "t")
+        #expect(vm.errorMessage != nil)
+    }
+
+    @Test
+    @MainActor
+    func failingRestorePutsThePreviousSelectionBack() async throws {
+        let (harness, vm, gate) = try await trashFixture()
+        defer { harness.cleanup() }
+        harness.engine.trashMoveFailure = FfiError.Network(message: "server unreachable")
+
+        vm.selectedItemId = "b"
+        let restore = Task { @MainActor in await vm.restore(id: "t", store: harness.store) }
+        try await gate.waitUntilEntered()
+        #expect(vm.selectedItemId == "t")
+        gate.open()
+        await restore.value
+        #expect(vm.selectedItemId == "b")
+        #expect(vm.errorMessage != nil)
+
+        vm.errorMessage = nil
+        vm.selectedItemId = nil
+        await vm.restore(id: "t", store: harness.store)
+        #expect(vm.selectedItemId == nil)
+        #expect(vm.errorMessage != nil)
+    }
+
+    @Test
+    @MainActor
+    func aFailureDoesNotOverrideASelectionMadeWhileTheCallWasHeld() async throws {
+        let (harness, vm, gate) = try await trashFixture()
+        defer { harness.cleanup() }
+        harness.engine.trashMoveFailure = FfiError.Network(message: "server unreachable")
+
+        vm.selectedItemId = "a"
+        let softDelete = Task { @MainActor in await vm.softDelete(id: "a", store: harness.store) }
+        try await gate.waitUntilEntered()
+        vm.selectedItemId = "b"
+        gate.open()
+        await softDelete.value
+        #expect(vm.selectedItemId == "b")
+        #expect(vm.errorMessage != nil)
+    }
+
+    @MainActor
     private func signedInViewModel(
         _ harness: TestStoreHarness,
         _ defaults: UserDefaults
