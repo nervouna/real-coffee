@@ -283,6 +283,37 @@ final class VaultSplitViewModel {
         return true
     }
 
+    @discardableResult
+    func submitRepromptBiometrics(for item: FfiVaultItem, store: VaultStore) async -> Bool {
+        guard Self.requiresReprompt(item), item.id == selectedItemId, !isVerifyingReprompt else {
+            return false
+        }
+        let pending = currentVerification(for: item.id, store: store)
+        isVerifyingReprompt = true
+        repromptErrorMessage = nil
+        defer { isVerifyingReprompt = false }
+
+        do {
+            try await store.verifyWithBiometrics(reason: "Show this item")
+        } catch BiometricAuthError.cancelled, BiometricAuthError.userFallback {
+            return false
+        } catch {
+            if pending == currentVerification(for: item.id, store: store) {
+                repromptErrorMessage = AuthViewModel.describeError(error)
+            }
+            return false
+        }
+
+        guard store.status == .unlocked,
+              item.id == selectedItemId,
+              pending == currentVerification(for: item.id, store: store)
+        else {
+            return false
+        }
+        repromptVerification = pending
+        return true
+    }
+
     private func currentVerification(for itemId: String, store: VaultStore) -> RepromptVerification {
         RepromptVerification(
             itemId: itemId,

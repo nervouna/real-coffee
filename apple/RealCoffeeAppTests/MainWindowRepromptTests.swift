@@ -338,4 +338,164 @@ struct MainWindowRepromptTests {
         #expect(viewModel.revealedSshPrivateKey(of: current, store: harness.store) == nil)
         #expect(viewModel.revealedSshPrivateKey(of: ssh, store: harness.store) == nil)
     }
+
+    @MainActor
+    private static func waitUntil(
+        _ condition: @MainActor () -> Bool,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                Issue.record("Condition not met within 10 seconds", sourceLocation: sourceLocation)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @MainActor
+    private static func biometricHarness(items: [FfiVaultItem]) async throws -> TestStoreHarness {
+        let harness = try await signedInHarness(items: items)
+        try await waitUntil { harness.store.canVerifyWithBiometrics }
+        #expect(harness.store.canVerifyWithBiometrics)
+        return harness
+    }
+
+    @Test
+    @MainActor
+    func touchIDWithTheMatchingStoredKeyRevealsTheSelectedItem() async throws {
+        let harness = try await Self.biometricHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "bank"
+        let bank = try Self.item("bank", in: harness.store)
+        Self.expectHidden(bank, viewModel: viewModel, harness: harness)
+
+        #expect(await viewModel.submitRepromptBiometrics(for: bank, store: harness.store))
+        #expect(viewModel.repromptErrorMessage == nil)
+        #expect(!viewModel.isVerifyingReprompt)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == ["Show this item"])
+        let revealed = try #require(viewModel.revealedItem(bank, store: harness.store))
+        #expect(revealed.login?.password == "bank-password-123")
+        #expect(revealed.notes == "bank-recovery-codes")
+        #expect(viewModel.copySecret("bank-password-123", of: bank, store: harness.store))
+        #expect(harness.pasteboard.string(forType: .string) == "bank-password-123")
+        #expect(viewModel.beginEditing(bank, store: harness.store))
+        #expect(harness.store.status == .unlocked)
+        #expect(harness.engine.verifyMasterPasswordCallCount == 0)
+    }
+
+    @Test(arguments: [BiometricAuthError.cancelled, BiometricAuthError.userFallback])
+    @MainActor
+    func anAbandonedTouchIDPromptKeepsTheItemHiddenWithoutAnError(_ error: BiometricAuthError) async throws {
+        let harness = try await Self.biometricHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "bank"
+        let bank = try Self.item("bank", in: harness.store)
+        harness.keychainBackend.authenticationGate = { throw error }
+
+        #expect(!(await viewModel.submitRepromptBiometrics(for: bank, store: harness.store)))
+        #expect(viewModel.repromptErrorMessage == nil)
+        #expect(!viewModel.isVerifyingReprompt)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == ["Show this item"])
+        #expect(harness.store.status == .unlocked)
+        Self.expectHidden(bank, viewModel: viewModel, harness: harness)
+    }
+
+    @Test
+    @MainActor
+    func aStoredKeyThatDoesNotMatchKeepsTheItemHiddenAndShowsAnError() async throws {
+        let harness = try await Self.biometricHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "bank"
+        let bank = try Self.item("bank", in: harness.store)
+        try harness.store.keychainStore.saveUserKey(Data(repeating: 0x55, count: 64))
+
+        #expect(!(await viewModel.submitRepromptBiometrics(for: bank, store: harness.store)))
+        #expect(viewModel.repromptErrorMessage == "The stored biometric key does not match the unlocked vault.")
+        #expect(!viewModel.isVerifyingReprompt)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == ["Show this item"])
+        #expect(harness.store.status == .unlocked)
+        Self.expectHidden(bank, viewModel: viewModel, harness: harness)
+    }
+
+    @Test
+    @MainActor
+    func selectingAnotherItemWhileTheTouchIDReadIsHeldRevealsNothing() async throws {
+        let harness = try await Self.biometricHarness(items: [
+            Self.repromptBank(),
+            TestFixtures.login(id: "github", name: "GitHub"),
+        ])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "bank"
+        let bank = try Self.item("bank", in: harness.store)
+        let store = harness.store
+
+        harness.biometrics.holdNextRead()
+        let verification = Task { @MainActor in
+            await viewModel.submitRepromptBiometrics(for: bank, store: store)
+        }
+        try await Self.waitUntil { harness.biometrics.callCount == 1 }
+        #expect(viewModel.isVerifyingReprompt)
+        viewModel.repromptPassword = Self.masterPassword
+        #expect(!(await viewModel.submitRepromptPassword(for: bank, store: store)))
+        viewModel.selectedItemId = "github"
+        viewModel.selectedItemId = "bank"
+        harness.biometrics.releaseHeldRead(with: .success(()))
+
+        #expect(!(await verification.value))
+        #expect(viewModel.repromptErrorMessage == nil)
+        #expect(!viewModel.isVerifyingReprompt)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons == ["Show this item"])
+        Self.expectHidden(bank, viewModel: viewModel, harness: harness)
+    }
+
+    @Test
+    @MainActor
+    func lockingWhileTheTouchIDReadIsHeldRevealsNothing() async throws {
+        let harness = try await Self.biometricHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "bank"
+        let bank = try Self.item("bank", in: harness.store)
+        let store = harness.store
+
+        harness.biometrics.holdNextRead()
+        let verification = Task { @MainActor in
+            await viewModel.submitRepromptBiometrics(for: bank, store: store)
+        }
+        try await Self.waitUntil { harness.biometrics.callCount == 1 }
+        try await store.lock()
+        try await store.unlockWithPassword(Self.masterPassword)
+        harness.biometrics.releaseHeldRead(with: .success(()))
+
+        #expect(!(await verification.value))
+        #expect(viewModel.repromptErrorMessage == nil)
+        #expect(!viewModel.isVerifyingReprompt)
+        #expect(store.status == .unlocked)
+        #expect(viewModel.selectedItemId == "bank")
+        Self.expectHidden(try Self.item("bank", in: store), viewModel: viewModel, harness: harness)
+    }
+
+    @Test
+    @MainActor
+    func withBiometricUnlockOffTouchIDRevealsNothingAndReadsNoKey() async throws {
+        let harness = try await Self.biometricHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "bank"
+        let bank = try Self.item("bank", in: harness.store)
+        harness.store.isBiometricUnlockEnabled = false
+        #expect(!harness.store.canVerifyWithBiometrics)
+
+        #expect(!(await viewModel.submitRepromptBiometrics(for: bank, store: harness.store)))
+        #expect(harness.keychainBackend.biometryOnlyReadReasons.isEmpty)
+        #expect(harness.biometrics.callCount == 0)
+        #expect(harness.store.status == .unlocked)
+        Self.expectHidden(bank, viewModel: viewModel, harness: harness)
+    }
 }
