@@ -162,4 +162,34 @@ struct LargeTypeWindowControllerTests {
         _ = await viewModel.submitRepromptPassword(for: try #require(store.items.first), store: store)
         #expect(viewModel.canShowSelectedPasswordInLargeType(store: store))
     }
+
+    @Test
+    func theLongestPasswordKeepsThePanelWithinTheVisibleFrame() {
+        let visible = CGSize(width: 1280, height: 800)
+        let availableWidth = visible.width * 0.9
+        let availableHeight = visible.height * 0.9
+        let layout = LargeTypeLayout(
+            value: String(repeating: "a", count: 128),
+            maximumRowLength: LargeTypeMetrics.maximumRowLength(availableWidth: availableWidth)
+        )
+
+        let size = LargeTypeMetrics.panelSize(
+            layout: layout,
+            availableWidth: availableWidth,
+            availableHeight: availableHeight
+        )
+
+        #expect(layout.rows.count > 1)
+        #expect(size.height <= availableHeight)
+        #expect(size.width <= availableWidth)
+    }
+
+    @Test
+    func shortValuesKeepTheirNaturalHeight() {
+        let layout = LargeTypeLayout(value: "abc123", maximumRowLength: 20)
+
+        let size = LargeTypeMetrics.panelSize(layout: layout, availableWidth: 1152, availableHeight: 720)
+
+        #expect(size.height == LargeTypeMetrics.headerHeight + LargeTypeMetrics.cellHeight + 2 * LargeTypeMetrics.padding)
+    }
 }

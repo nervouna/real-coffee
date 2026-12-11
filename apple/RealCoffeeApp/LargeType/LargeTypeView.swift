@@ -11,11 +11,11 @@ enum LargeTypeMetrics {
         max(1, Int((availableWidth - 2 * padding) / cellWidth))
     }
 
-    static func panelSize(layout: LargeTypeLayout, availableWidth: CGFloat) -> CGSize {
+    static func panelSize(layout: LargeTypeLayout, availableWidth: CGFloat, availableHeight: CGFloat) -> CGSize {
         let columns = max(1, layout.rows.map(\.count).max() ?? 1)
         let width = max(minimumWidth, CGFloat(columns) * cellWidth + 2 * padding)
         let height = headerHeight + CGFloat(max(1, layout.rows.count)) * cellHeight + 2 * padding
-        return CGSize(width: min(width, availableWidth), height: height)
+        return CGSize(width: min(width, availableWidth), height: min(height, availableHeight))
     }
 }
 
@@ -29,22 +29,25 @@ struct LargeTypeView: View {
                 .font(.title2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .frame(height: LargeTypeMetrics.headerHeight - 8, alignment: .leading)
-            ForEach(Array(layout.rows.enumerated()), id: \.offset) { _, row in
-                HStack(spacing: 0) {
-                    ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                        VStack(spacing: 4) {
-                            Text(display(cell))
-                                .font(.system(size: 56, weight: .medium, design: .monospaced))
-                                .foregroundStyle(color(cell.kind))
-                            Text("\(cell.position)")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(.secondary)
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(layout.rows.enumerated()), id: \.offset) { _, row in
+                        HStack(spacing: 0) {
+                            ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                                VStack(spacing: 4) {
+                                    Text(display(cell))
+                                        .font(.system(size: 56, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(color(cell.kind))
+                                    Text("\(cell.position)")
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(width: LargeTypeMetrics.cellWidth, height: LargeTypeMetrics.cellHeight - 8)
+                            }
                         }
-                        .frame(width: LargeTypeMetrics.cellWidth, height: LargeTypeMetrics.cellHeight - 8)
                     }
                 }
             }
-            Spacer(minLength: 0)
         }
         .padding(LargeTypeMetrics.padding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

@@ -62,7 +62,7 @@ final class LargeTypeWindowController {
             value: value.value,
             maximumRowLength: LargeTypeMetrics.maximumRowLength(availableWidth: availableWidth)
         )
-        let size = LargeTypeMetrics.panelSize(layout: layout, availableWidth: availableWidth)
+        let size = LargeTypeMetrics.panelSize(layout: layout, availableWidth: availableWidth, availableHeight: visibleFrame.height * 0.9)
         let frame = NSRect(
             x: visibleFrame.midX - size.width / 2,
             y: visibleFrame.midY - size.height / 2,
