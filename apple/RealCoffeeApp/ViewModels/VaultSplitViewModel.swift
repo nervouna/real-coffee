@@ -508,34 +508,46 @@ final class VaultSplitViewModel {
 
     func softDelete(id: String, store: VaultStore) async {
         errorMessage = nil
+        let previous = selectedItemId
+        if previous == id {
+            selectedItemId = nil
+        }
         do {
             try await store.softDeleteItem(id: id)
-            if selectedItemId == id {
-                selectedItemId = nil
-            }
         } catch {
+            if previous == id, selectedItemId == nil {
+                selectedItemId = previous
+            }
             errorMessage = AuthViewModel.describeError(error)
         }
     }
 
     func restore(id: String, store: VaultStore) async {
         errorMessage = nil
+        let previous = selectedItemId
+        selectedItemId = id
         do {
-            let restored = try await store.restoreItem(id: id)
-            selectedItemId = restored.id
+            try await store.restoreItem(id: id)
         } catch {
+            if selectedItemId == id {
+                selectedItemId = previous
+            }
             errorMessage = AuthViewModel.describeError(error)
         }
     }
 
     func deletePermanently(id: String, store: VaultStore) async {
         errorMessage = nil
+        let previous = selectedItemId
+        if previous == id {
+            selectedItemId = nil
+        }
         do {
             try await store.deleteItem(id: id)
-            if selectedItemId == id {
-                selectedItemId = nil
-            }
         } catch {
+            if previous == id, selectedItemId == nil {
+                selectedItemId = previous
+            }
             errorMessage = AuthViewModel.describeError(error)
         }
     }
