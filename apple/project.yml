@@ -160,6 +160,7 @@ targets:
       - path: AppIcon.icon
       - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
       - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
+      - path: RealCoffeeApp/ViewModels/LargeTypeField.swift
       - path: RealCoffeeApp/ViewModels/ItemEditorViewModel.swift
       - path: RealCoffeeApp/ViewModels/ApiCredentialPresentation.swift
       - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift
