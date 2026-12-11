@@ -29,4 +29,17 @@ struct ExpiringCredentialTextTests {
     func unparseableExpiryIsReturnedUnchanged() {
         #expect(expiringCredentialRowText(expiry: "soon", today: today) == "soon")
     }
+
+    @Test(arguments: [
+        ("2026-12-10", "Expired"),
+        ("2027-01-10", "Expires in 30 days"),
+    ])
+    func dueTextAppearsWhenPastOrWithinThirtyDays(expiry: String, expected: String) {
+        #expect(expiringCredentialDueText(expiry: expiry, today: today) == expected)
+    }
+
+    @Test(arguments: ["2027-01-11", "soon"])
+    func dueTextIsAbsentBeyondThirtyDaysOrUnparseable(expiry: String) {
+        #expect(expiringCredentialDueText(expiry: expiry, today: today) == nil)
+    }
 }

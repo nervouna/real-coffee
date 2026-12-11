@@ -114,6 +114,7 @@ struct MainVaultView: View {
                 sidebarRow(.allItems, title: "All Items", systemImage: "tray.full")
                 sidebarRow(.favorites, title: "Favorites", systemImage: "star")
                 sidebarRow(.logins, title: "Logins", systemImage: "person.badge.key")
+                sidebarRow(.apiCredentials, title: "API Credentials", systemImage: "key.horizontal")
                 sidebarRow(.cards, title: "Cards", systemImage: "creditcard")
                 sidebarRow(.identities, title: "Identities", systemImage: "person.text.rectangle")
                 sidebarRow(.secureNotes, title: "Secure Notes", systemImage: "note.text")
@@ -357,6 +358,8 @@ private struct VaultItemRow: View {
                 .font(.title3)
                 .foregroundStyle(.tint)
                 .frame(width: 24)
+                .help(ApiCredentialPresentation.typeTitle(of: item))
+                .accessibilityLabel(ApiCredentialPresentation.typeTitle(of: item))
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
@@ -396,14 +399,7 @@ private struct VaultItemRow: View {
     }
 
     private var iconName: String {
-        switch item.cipherType {
-        case .login: return "person.badge.key.fill"
-        case .secureNote: return "note.text"
-        case .card: return "creditcard.fill"
-        case .identity: return "person.text.rectangle.fill"
-        case .sshKey: return "terminal.fill"
-        case .other: return "doc.fill"
-        }
+        ApiCredentialPresentation.systemImage(of: item)
     }
 
     private var subtitle: String? {

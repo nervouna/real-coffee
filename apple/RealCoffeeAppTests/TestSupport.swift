@@ -713,7 +713,11 @@ enum TestFixtures {
         uri: String? = nil,
         folderId: String? = nil,
         favorite: Bool = false,
-        deletedDate: String? = nil
+        deletedDate: String? = nil,
+        notes: String? = nil,
+        fields: [FfiVaultField] = [],
+        isApiCredential: Bool = false,
+        apiCredentialExpiry: String? = nil
     ) -> FfiVaultItem {
         let uris = uri.map { [FfiVaultLoginUri(uri: $0, matchType: nil)] } ?? []
         return FfiVaultItem(
@@ -722,10 +726,10 @@ enum TestFixtures {
             folderId: folderId,
             cipherType: .login,
             name: name,
-            notes: nil,
+            notes: notes,
             favorite: favorite,
             reprompt: nil,
-            fields: [],
+            fields: fields,
             login: FfiVaultLogin(
                 username: username,
                 password: password,
@@ -742,7 +746,9 @@ enum TestFixtures {
             collectionIds: [],
             revisionDate: nil,
             creationDate: nil,
-            deletedDate: deletedDate
+            deletedDate: deletedDate,
+            isApiCredential: isApiCredential,
+            apiCredentialExpiry: apiCredentialExpiry
         )
     }
 
