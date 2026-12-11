@@ -16,6 +16,80 @@ private final class MutableClock: @unchecked Sendable {
 struct iOSAppLifecycleCoordinatorTests {
     @Test
     @MainActor
+    func becomingActiveReportsActivationToAutomaticSyncOnce() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        harness.store.automaticSyncEnabled = true
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults
+        )
+        let before = harness.engine.syncCallCount
+
+        await coordinator.handleScenePhaseChange(.active, authViewModel: AuthViewModel())
+        try await Task.sleep(for: .milliseconds(300))
+
+        #expect(harness.engine.syncCallCount == before + 1)
+    }
+
+    @Test
+    @MainActor
+    func inactiveAndBackgroundDoNotReportActivationToAutomaticSync() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        harness.store.automaticSyncEnabled = true
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults
+        )
+        coordinator.setLockTimeout(.never)
+        let before = harness.engine.syncCallCount
+
+        await coordinator.handleScenePhaseChange(.inactive, authViewModel: AuthViewModel())
+        await coordinator.handleScenePhaseChange(.background, authViewModel: AuthViewModel())
+        try await Task.sleep(for: .milliseconds(300))
+
+        #expect(harness.engine.syncCallCount == before)
+    }
+
+    @Test
+    @MainActor
+    func becomingActiveWhileLockedDoesNotSync() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await harness.store.lock()
+        harness.store.automaticSyncEnabled = true
+        harness.biometrics.nextResult = .failure(.cancelled)
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults
+        )
+        let before = harness.engine.syncCallCount
+
+        await coordinator.handleScenePhaseChange(.active, authViewModel: AuthViewModel())
+        try await Task.sleep(for: .milliseconds(300))
+
+        #expect(harness.store.status == .locked)
+        #expect(harness.engine.syncCallCount == before)
+    }
+
+    @Test
+    @MainActor
     func backgroundLocksImmediatelyWhenConfigured() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }
