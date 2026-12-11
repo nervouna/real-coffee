@@ -136,9 +136,7 @@ final class ItemEditorViewModel {
         var shown: [FfiVaultField] = []
         var expiresIndex: Int?
         if item.isApiCredential {
-            let expiresSource = item.apiCredentialExpiry == nil || !managesExpiry
-                ? nil
-                : item.fields.firstIndex(where: Self.isExpiresField)
+            let expiresSource = managesExpiry ? item.fields.firstIndex(where: Self.isExpiresField) : nil
             for (index, field) in item.fields.enumerated() {
                 if Self.isMarkerField(field) {
                     hidden.append(HiddenField(index: index, field: field))
@@ -217,6 +215,21 @@ final class ItemEditorViewModel {
         field.fieldType == .text
             && field.name?.caseInsensitiveCompare(ApiCredentialPresentation.expiresFieldName) == .orderedSame
     }
+
+    private nonisolated static func isNamedExpires(_ field: FfiVaultField) -> Bool {
+        field.name?.caseInsensitiveCompare(ApiCredentialPresentation.expiresFieldName) == .orderedSame
+    }
+
+    private func addsSecondExpiresField(_ fields: [FfiVaultField]) -> Bool {
+        let keepsExpires = expiry != nil || (expiresHiddenIndex != nil && expiry == initialExpiry)
+        guard isApiCredential, keepsExpires else {
+            return false
+        }
+        let before = existingItem?.fields.filter(Self.isNamedExpires).count ?? 0
+        return fields.filter(Self.isNamedExpires).count > max(before, 1)
+    }
+
+    private static let duplicateExpiresMessage = "Remove or rename the custom field named Expires to set an expiry."
 
     nonisolated static func expiryDate(from value: String) -> Date? {
         let parts = value.split(separator: "-", omittingEmptySubsequences: false)
@@ -407,9 +420,17 @@ final class ItemEditorViewModel {
                     return nil
                 }
                 let updated = buildUpdatedItem(from: existingItem, trimmedName: trimmedName)
+                guard !addsSecondExpiresField(updated.fields) else {
+                    errorMessage = Self.duplicateExpiresMessage
+                    return nil
+                }
                 return try await store.updateItem(updated)
             }
             let created = try buildNewItem(trimmedName: trimmedName)
+            guard !addsSecondExpiresField(created.fields) else {
+                errorMessage = Self.duplicateExpiresMessage
+                return nil
+            }
             let item = try await store.createItem(created)
             clearSshKey()
             return item

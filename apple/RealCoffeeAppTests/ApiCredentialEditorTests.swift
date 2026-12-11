@@ -286,6 +286,137 @@ struct ApiCredentialEditorTests {
         #expect(updated.apiCredentialExpiry == "2034-02-02")
     }
 
+    private func isExpires(_ field: FfiVaultField) -> Bool {
+        field.name?.caseInsensitiveCompare("Expires") == .orderedSame
+    }
+
+    @Test
+    @MainActor
+    func expiryOnAnItemWithAMalformedExpiresFieldRewritesThatFieldInPlace() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let item = existing(fields: [marker, expires("soon"), unknown], expiry: nil)
+        harness.engine.storedItems = [item]
+        try await signedIn(harness)
+
+        let editor = ItemEditorViewModel(editing: item)
+        #expect(editor.customFields.map(\.name) == ["Account ID"])
+        editor.expiry = "2032-01-15"
+        let updated = try #require(await editor.save(store: harness.store))
+        #expect(updated.fields == [marker, expires("2032-01-15"), unknown])
+        #expect(updated.apiCredentialExpiry == "2032-01-15")
+    }
+
+    @Test
+    @MainActor
+    func expiryOnAMalformedExpiresFieldNamedInAnotherCaseKeepsItsName() async throws {
+        let shouted = FfiVaultField(name: "EXPIRES", fieldType: .text, value: "next year", linkedId: nil)
+        let saved = try await savedFields([unknown, shouted, marker], expiry: nil) { $0.expiry = "2033-06-30" }
+        #expect(saved == [
+            unknown,
+            FfiVaultField(name: "EXPIRES", fieldType: .text, value: "2033-06-30", linkedId: nil),
+            marker,
+        ])
+        #expect(saved.filter(isExpires).count == 1)
+    }
+
+    @Test
+    @MainActor
+    func untouchedExpiryKeepsAMalformedExpiresFieldUnchanged() async throws {
+        let fields = [unknown, expires("soon"), marker]
+        let saved = try await savedFields(fields, expiry: nil) { $0.name = "AWS prod" }
+        #expect(saved == fields)
+    }
+
+    @Test
+    @MainActor
+    func expiryNextToAHiddenExpiresFieldIsRefused() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let secret = FfiVaultField(name: "Expires", fieldType: .hidden, value: "2031-04-01", linkedId: nil)
+        let item = existing(fields: [marker, secret], expiry: nil)
+        harness.engine.storedItems = [item]
+        try await signedIn(harness)
+
+        let editor = ItemEditorViewModel(editing: item)
+        editor.expiry = "2032-01-15"
+        #expect(await editor.save(store: harness.store) == nil)
+        #expect(editor.errorMessage != nil)
+        #expect(harness.engine.storedItems == [item])
+    }
+
+    @Test
+    @MainActor
+    func hiddenExpiresFieldRoundTripsWhenExpiryIsUntouched() async throws {
+        let secret = FfiVaultField(name: "Expires", fieldType: .hidden, value: "2031-04-01", linkedId: nil)
+        let fields = [marker, secret, unknown]
+        let saved = try await savedFields(fields, expiry: nil) { $0.name = "AWS prod" }
+        #expect(saved == fields)
+    }
+
+    @Test
+    @MainActor
+    func customExpiresFieldNextToAnExpiryIsRefusedOnEdit() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let item = existing(fields: [marker, expires("2031-04-01")], expiry: "2031-04-01")
+        harness.engine.storedItems = [item]
+        try await signedIn(harness)
+
+        let editor = ItemEditorViewModel(editing: item)
+        editor.addCustomField()
+        editor.customFields[0].name = "expires "
+        editor.customFields[0].value = "2040-01-01"
+        #expect(await editor.save(store: harness.store) == nil)
+        #expect(editor.errorMessage != nil)
+        #expect(harness.engine.storedItems == [item])
+    }
+
+    @Test
+    @MainActor
+    func customExpiresFieldNextToAnExpiryIsRefusedOnCreate() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        try await signedIn(harness)
+
+        let editor = ItemEditorViewModel(creatingApiCredential: nil)
+        editor.name = "Twice"
+        editor.loginPassword = "token"
+        editor.expiry = "2031-04-01"
+        editor.addCustomField()
+        editor.customFields[0].name = "Expires"
+        editor.customFields[0].value = "2040-01-01"
+        #expect(await editor.save(store: harness.store) == nil)
+        #expect(editor.errorMessage != nil)
+        #expect(harness.engine.createdNewItems.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func customExpiresFieldWithoutAnExpiryStillCreates() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        try await signedIn(harness)
+
+        let editor = ItemEditorViewModel(creatingApiCredential: nil)
+        editor.name = "Typed"
+        editor.loginPassword = "token"
+        editor.addCustomField()
+        editor.customFields[0].name = "Expires"
+        editor.customFields[0].value = "2031-04-01"
+        let created = try #require(await editor.save(store: harness.store))
+        #expect(created.fields.filter(isExpires).count == 1)
+        #expect(created.apiCredentialExpiry == "2031-04-01")
+    }
+
+    @Test
+    @MainActor
+    func existingDuplicateExpiresFieldsStillSaveUnchanged() async throws {
+        let fields = [marker, expires("2031-04-01"), unknown, expires("2032-01-15")]
+        let saved = try await savedFields(fields, expiry: "2031-04-01") { $0.name = "AWS prod" }
+        #expect(saved == fields)
+    }
+
     @Test
     @MainActor
     func expiryDateConversionIsStrict() throws {
