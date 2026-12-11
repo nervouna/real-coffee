@@ -212,7 +212,7 @@ export function mountPopup(
       if (container) {
         renderVaultItemsListInto(container, state, controller);
         const chipBtns = root.querySelectorAll<HTMLButtonElement>(".filter-chips .chip-btn");
-        const order = ["all", "login", "secureNote"];
+        const order = ["all", "login", "secureNote", "apiCredential"];
         chipBtns.forEach((btn, idx) => {
           btn.className = order[idx] === state.typeFilter ? "chip-btn is-active" : "chip-btn";
         });

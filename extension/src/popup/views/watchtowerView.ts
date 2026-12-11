@@ -1,5 +1,5 @@
 import type { PopupController } from "../controller.ts";
-import { formatWeakReasons } from "../format.ts";
+import { expiryRowText, formatWeakReasons } from "../format.ts";
 import type { PopupState } from "../types.ts";
 import { el } from "./dom.ts";
 
@@ -133,10 +133,35 @@ export function renderWatchtowerView(state: PopupState, controller: PopupControl
     );
   }
 
+  if (report.expiringCredentials.length > 0) {
+    sections.push(
+      el("div", { className: "wt-section" }, [
+        el("h3", { className: "wt-heading", text: "Expiring API Credentials" }),
+        ...report.expiringCredentials.map((credential) =>
+          el("button", {
+            type: "button",
+            className: "vault-row",
+            onClick: () => void controller.jumpToWatchtowerItem(credential.itemId),
+          }, [
+            el("div", { className: "vault-row-main" }, [
+              el("span", { className: "vault-row-title", text: credential.itemName }),
+              el("span", {
+                className: "vault-row-sub",
+                text: `${credential.username ?? "No key ID"} • ${credential.expiry}`,
+              }),
+            ]),
+            el("span", { className: "chip chip-warn", text: expiryRowText(credential.expiry) }),
+          ]),
+        ),
+      ]),
+    );
+  }
+
   if (
     report.weakPasswords.length === 0 &&
     report.reusedPasswordGroups.length === 0 &&
-    report.missingTwoFactor.length === 0
+    report.missingTwoFactor.length === 0 &&
+    report.expiringCredentials.length === 0
   ) {
     sections.push(
       el("p", {

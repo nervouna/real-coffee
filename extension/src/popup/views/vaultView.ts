@@ -1,5 +1,11 @@
 import type { PopupController } from "../controller.ts";
-import { filterVaultItems, isWebUrl } from "../format.ts";
+import {
+  apiCredentialDetailFields,
+  expiryDueText,
+  filterVaultItems,
+  isWebUrl,
+  itemTypeLabel,
+} from "../format.ts";
 import type { VaultItem } from "../../shared/types.ts";
 import { buildSaveVaultItemInput, createItemFormDraft } from "../itemForm.ts";
 import type { ItemFormFieldDraft, PopupState, VaultTypeFilter } from "../types.ts";
@@ -9,6 +15,7 @@ const TYPE_FILTERS: Array<{ id: VaultTypeFilter; label: string }> = [
   { id: "all", label: "All" },
   { id: "login", label: "Login" },
   { id: "secureNote", label: "Secure Note" },
+  { id: "apiCredential", label: "API Credentials" },
 ];
 
 export function renderVaultView(state: PopupState, controller: PopupController): HTMLElement {
@@ -51,12 +58,7 @@ export function renderVaultItemsListInto(
   }
 
   for (const item of filtered) {
-    const typeLabel =
-      item.cipherType === "login"
-        ? "Login"
-        : item.cipherType === "secureNote"
-          ? "Note"
-          : item.cipherType;
+    const typeLabel = itemTypeLabel(item);
 
     const row = el("button", {
       type: "button",
@@ -154,6 +156,7 @@ function renderSecretRow(
   state: PopupState,
   controller: PopupController,
   isSensitive = true,
+  extras: { note?: string | null; openUri?: string } = {},
 ): HTMLElement {
   const revealed = state.revealedSecrets.includes(fieldKey);
   const shownText = isSensitive && !revealed ? maskedFallback : value;
@@ -178,17 +181,80 @@ function renderSecretRow(
     }),
   );
 
+  if (extras.openUri !== undefined && isWebUrl(extras.openUri)) {
+    actions.push(
+      el("a", {
+        className: "btn btn-sm",
+        text: "Open",
+        attrs: { href: extras.openUri, target: "_blank", rel: "noopener noreferrer" },
+      }),
+    );
+  }
+
   return el("div", { className: "detail-row" }, [
     el("div", { className: "detail-label", text: label }),
     el("div", { className: "detail-value-row" }, [
       el("code", { className: "detail-value mono", text: shownText }),
       el("div", { className: "detail-actions" }, actions),
     ]),
+    extras.note ? el("div", { className: "muted", text: extras.note }) : null,
   ]);
+}
+
+function renderApiCredentialRows(
+  item: VaultItem,
+  state: PopupState,
+  controller: PopupController,
+): HTMLElement[] {
+  const rows: HTMLElement[] = [];
+  const login = item.login;
+  if (login?.password) {
+    rows.push(
+      renderSecretRow(
+        "Credential",
+        "login:password",
+        login.password,
+        "••••••••••••",
+        state,
+        controller,
+        true,
+      ),
+    );
+  }
+  if (login?.username) {
+    rows.push(
+      renderSecretRow("Key ID", "login:username", login.username, login.username, state, controller, false),
+    );
+  }
+  (login?.uris ?? []).forEach((entry, idx) => {
+    if (entry.uri) {
+      rows.push(
+        renderSecretRow("Endpoint", `login:uri:${idx}`, entry.uri, entry.uri, state, controller, false, {
+          openUri: entry.uri,
+        }),
+      );
+    }
+  });
+  if (item.apiCredentialExpiry) {
+    rows.push(
+      renderSecretRow(
+        "Expires",
+        "api:expiry",
+        item.apiCredentialExpiry,
+        item.apiCredentialExpiry,
+        state,
+        controller,
+        false,
+        { note: expiryDueText(item.apiCredentialExpiry) },
+      ),
+    );
+  }
+  return rows;
 }
 
 function renderItemDetail(state: PopupState, controller: PopupController): HTMLElement {
   const item = state.selectedItem!;
+  const isApiCredential = item.isApiCredential === true;
   const revealedSet = new Set(state.revealedSecrets);
 
   const head = el("div", { className: "section-header" }, [
@@ -199,7 +265,7 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
       onClick: () => controller.closeItemDetail(),
     }),
     el("div", { className: "row-actions" }, [
-      item.cipherType === "login" && isWebUrl(state.activeTab.url)
+      item.cipherType === "login" && !isApiCredential && isWebUrl(state.activeTab.url)
         ? el("button", {
             type: "button",
             className: "btn btn-primary btn-sm",
@@ -223,7 +289,10 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
 
   const blocks: HTMLElement[] = [head, title];
 
-  if (item.login) {
+  if (isApiCredential) {
+    blocks.push(el("span", { className: "chip", text: itemTypeLabel(item) }));
+    blocks.push(...renderApiCredentialRows(item, state, controller));
+  } else if (item.login) {
     if (item.login.username) {
       blocks.push(
         renderSecretRow(
@@ -312,8 +381,9 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
     }
   }
 
-  if (item.fields.length > 0) {
-    item.fields.forEach((field, idx) => {
+  const detailFields = apiCredentialDetailFields(item);
+  if (detailFields.length > 0) {
+    detailFields.forEach(({ field, index: idx }) => {
       const val = field.value ?? "";
       const isHidden = field.fieldType === "hidden";
       const key = `field:${idx}`;
