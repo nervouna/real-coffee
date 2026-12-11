@@ -58,6 +58,8 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var syncGate: OneShotGate?
     var syncFailure: FfiError?
     var softDeleteGate: OneShotGate?
+    var softDeleteGates: [String: OneShotGate] = [:]
+    private var nextListFoldersHold: OneShotGate?
     var restoreGate: OneShotGate?
     var deleteGate: OneShotGate?
     var trashMoveFailure: FfiError?
@@ -79,6 +81,10 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private(set) var listPasskeysCallCount = 0
     private(set) var assertPasskeyCallCount = 0
     private(set) var sshPrivateKeyExpectedEpochs: [UInt64?] = []
+
+    func holdNextListFolders(at gate: OneShotGate) {
+        withLock { nextListFoldersHold = gate }
+    }
 
     var trashMoveCalls: [String] {
         withLock { trashMoveLog }
@@ -340,7 +346,12 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func listFolders() throws -> [FfiVaultFolder] {
-        try withLock {
+        let hold = withLock {
+            defer { nextListFoldersHold = nil }
+            return nextListFoldersHold
+        }
+        hold?.pass()
+        return try withLock {
             try requireUnlocked()
             return storedFolders
         }
@@ -405,7 +416,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func softDeleteItem(id: String, expectedEpoch: UInt64?) throws {
-        softDeleteGate?.pass()
+        (softDeleteGate ?? softDeleteGates[id])?.pass()
         try withLock {
             trashMoveLog.append("softDelete:\(id)")
             try requireUnlocked()
@@ -2980,6 +2991,55 @@ struct VaultStoreTests {
         gate.open()
         try await first.value
         try await second.value
+        try expectStoreMatchesEngine(store, engine)
+    }
+
+    @Test
+    @MainActor
+    func movesOfDifferentItemsSettleWhenTheSecondEngineCallAnswersFirst() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+
+        let firstCall = OneShotGate()
+        engine.softDeleteGates["active"] = firstCall
+        let first = Task { try await store.softDeleteItem(id: "active") }
+        try await firstCall.waitUntilEntered()
+
+        let secondAnswer = OneShotGate()
+        engine.holdNextListFolders(at: secondAnswer)
+        let second = Task { try await store.softDeleteItem(id: "first") }
+        try await secondAnswer.waitUntilEntered()
+
+        firstCall.open()
+        try await first.value
+
+        secondAnswer.open()
+        try await second.value
+        #expect(engine.trashMoveCalls == ["softDelete:first", "softDelete:active"])
+        try expectStoreMatchesEngine(store, engine)
+    }
+
+    @Test
+    @MainActor
+    func syncReadBeforeAMoveDoesNotUndoTheMoveWhenItAnswersLast() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+
+        let syncAnswer = OneShotGate()
+        engine.holdNextListFolders(at: syncAnswer)
+        let sync = Task { try await store.sync() }
+        try await syncAnswer.waitUntilEntered()
+
+        try await store.softDeleteItem(id: "active")
+        syncAnswer.open()
+        _ = try await sync.value
+        #expect(store.deletedItems.contains { $0.id == "active" })
         try expectStoreMatchesEngine(store, engine)
     }
 

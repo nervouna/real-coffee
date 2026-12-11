@@ -57,7 +57,21 @@ private struct PendingTrashMove {
     let kind: Kind
 }
 
+private final class ItemReadClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stamp: UInt64 = 0
+
+    func read(from engine: any FfiVaultEngineProtocol) throws -> (stamp: UInt64, items: [FfiVaultItem]) {
+        try lock.withLock {
+            let items = try engine.listAllItems()
+            stamp &+= 1
+            return (stamp, items)
+        }
+    }
+}
+
 private struct UnlockedSnapshot: Sendable {
+    let itemsStamp: UInt64
     let items: [FfiVaultItem]
     let deletedItems: [FfiVaultItem]
     let folders: [FfiVaultFolder]
@@ -207,6 +221,8 @@ public final class VaultStore {
     @ObservationIgnored private var automaticSyncRun: (epoch: UInt64, token: UInt64, task: Task<Void, Never>)?
     @ObservationIgnored private var automaticSyncRunCounter: UInt64 = 0
     private let sessionGeneration = SessionGeneration()
+    private nonisolated static let itemReads = ItemReadClock()
+    @ObservationIgnored private var confirmedItemsStamp: UInt64 = 0
     @ObservationIgnored private var confirmedItems: [FfiVaultItem] = []
     @ObservationIgnored private var confirmedDeletedItems: [FfiVaultItem] = []
     @ObservationIgnored private var pendingTrashMoves: [PendingTrashMove] = []
@@ -1502,10 +1518,24 @@ public final class VaultStore {
 
     public func reloadItemsFromSharedStorage() throws {
         let activeEngine = try requireUnlockedEngine()
-        let allItems = try activeEngine.listAllItems()
-        confirmedItems = allItems.filter { $0.deletedDate == nil }
-        confirmedDeletedItems = allItems.filter { $0.deletedDate != nil }
+        let read = try Self.itemReads.read(from: activeEngine)
+        confirmItems(
+            stamp: read.stamp,
+            active: read.items.filter { $0.deletedDate == nil },
+            trashed: read.items.filter { $0.deletedDate != nil }
+        )
         publishItemCollections()
+    }
+
+    @discardableResult
+    private func confirmItems(stamp: UInt64, active: [FfiVaultItem], trashed: [FfiVaultItem]) -> Bool {
+        guard stamp > confirmedItemsStamp else {
+            return false
+        }
+        confirmedItemsStamp = stamp
+        confirmedItems = active
+        confirmedDeletedItems = trashed
+        return true
     }
 
     private func syncCredentialIdentitiesIfUnlocked() async {
@@ -1555,9 +1585,11 @@ public final class VaultStore {
     }
 
     private func applyUnlockedSnapshot(_ snapshot: UnlockedSnapshot) {
-        confirmedItems = snapshot.items
-        confirmedDeletedItems = snapshot.deletedItems
+        let isLatest = confirmItems(stamp: snapshot.itemsStamp, active: snapshot.items, trashed: snapshot.deletedItems)
         publishItemCollections()
+        guard isLatest else {
+            return
+        }
         folders = snapshot.folders
         profile = snapshot.profile
         lastSyncAt = snapshot.lastSyncAt
@@ -1714,7 +1746,8 @@ public final class VaultStore {
     private nonisolated static func loadUnlockedSnapshot(
         from engine: any FfiVaultEngineProtocol
     ) throws -> UnlockedSnapshot {
-        let allItems = try engine.listAllItems()
+        let read = try itemReads.read(from: engine)
+        let allItems = read.items
         let activeItems = allItems.filter { $0.deletedDate == nil }
         let trashedItems = allItems.filter { $0.deletedDate != nil }
         let folders = try engine.listFolders()
@@ -1722,6 +1755,7 @@ public final class VaultStore {
         let lastSync = try lastSyncDate(from: engine)
         let report = RealCoffeeCore.analyzeVault(activeItems)
         return UnlockedSnapshot(
+            itemsStamp: read.stamp,
             items: activeItems,
             deletedItems: trashedItems,
             folders: folders,
