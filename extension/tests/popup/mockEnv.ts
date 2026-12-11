@@ -56,6 +56,7 @@ export function makeSummary(item: VaultItem, domainMatched = false): VaultItemSu
     score: domainMatched ? 1000 : 100,
     domainMatched,
     matchedFields: domainMatched ? ["domainContext"] : ["name"],
+    ...(item.isApiCredential ? { isApiCredential: true } : {}),
   };
 }
 

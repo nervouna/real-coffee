@@ -478,12 +478,13 @@ export class PopupController {
       });
       return;
     }
+    const matches = res.result.items.filter((item) => item.isApiCredential !== true);
     this.setState({
       matchesLoading: false,
-      matches: res.result.items,
+      matches,
     });
     await Promise.all(
-      res.result.items
+      matches
         .filter(
           (item) =>
             item.hasTotp && (!requiresReprompt(item) || this.verifiedItemIds.has(item.id)),
@@ -795,7 +796,13 @@ export class PopupController {
       const frames = await this.env.getTabFrames(tabId);
       const frameIds = await selectMatchingFrameIds(frames, async (url) => {
         const res = await this.env.sendRuntimeMessage({ type: "vault:listItemsForUri", uri: url });
-        return res.ok && res.result.items.some((entry) => entry.id === item.id && entry.domainMatched);
+        return (
+          res.ok &&
+          res.result.items.some(
+            (entry) =>
+              entry.id === item.id && entry.domainMatched && entry.isApiCredential !== true,
+          )
+        );
       });
       if (frameIds.length === 0) {
         this.setState({

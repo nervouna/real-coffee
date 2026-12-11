@@ -189,6 +189,7 @@ function makeSummaryFromHit(hit: WasmSearchHit): VaultItemSummary {
     score: hit.score,
     domainMatched: hit.domainMatched,
     matchedFields: hit.matchedFields,
+    ...(item.isApiCredential === true ? { isApiCredential: true } : {}),
   };
 }
 

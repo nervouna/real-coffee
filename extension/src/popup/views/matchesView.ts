@@ -41,7 +41,9 @@ export function renderMatchesView(state: PopupState, controller: PopupController
     ]);
   }
 
-  if (state.matches.length === 0) {
+  const matches = state.matches.filter((item) => item.isApiCredential !== true);
+
+  if (matches.length === 0) {
     return el("section", { className: "panel" }, [
       header,
       el("p", { className: "muted", text: `No logins matched ${hostText}.` }),
@@ -65,7 +67,7 @@ export function renderMatchesView(state: PopupState, controller: PopupController
     ]);
   }
 
-  const cards = state.matches.map((item) => {
+  const cards = matches.map((item) => {
     const totpEntry = item.hasTotp ? state.totpByItemId[item.id] : undefined;
     const cardChildren: HTMLElement[] = [
       el("div", { className: "card-head" }, [
