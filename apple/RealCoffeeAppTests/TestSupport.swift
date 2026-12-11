@@ -412,9 +412,22 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 creationDate: "2026-12-05T00:00:00Z",
                 deletedDate: nil
             )
-            storedItems.append(created)
-            return created
+            let derived = Self.derivingApiCredential(created)
+            storedItems.append(derived)
+            return derived
         }
+    }
+
+    private static func derivingApiCredential(_ item: FfiVaultItem) -> FfiVaultItem {
+        var result = item
+        result.isApiCredential = item.cipherType == .login && item.fields.contains {
+            $0.name == "Real Coffee kind" && $0.fieldType == .text && $0.value == "api-credential"
+        }
+        let expires = item.fields.first {
+            $0.fieldType == .text && $0.name?.caseInsensitiveCompare("Expires") == .orderedSame
+        }?.value
+        result.apiCredentialExpiry = result.isApiCredential ? expires : nil
+        return result
     }
 
     func updateItem(item: FfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
@@ -423,8 +436,9 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
             guard let index = storedItems.firstIndex(where: { $0.id == item.id }) else {
                 throw FfiError.NotFound(message: "missing item \(item.id)")
             }
-            storedItems[index] = item
-            return item
+            let derived = Self.derivingApiCredential(item)
+            storedItems[index] = derived
+            return derived
         }
     }
 

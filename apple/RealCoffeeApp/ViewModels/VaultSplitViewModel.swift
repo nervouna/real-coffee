@@ -20,12 +20,15 @@ enum VaultSidebarSection: Hashable, Sendable, Identifiable {
 
 enum ItemEditorMode: Identifiable {
     case create(FfiCipherType)
+    case createApiCredential
     case edit(FfiVaultItem)
 
     var id: String {
         switch self {
         case .create(let cipherType):
             return "create-\(String(describing: cipherType))"
+        case .createApiCredential:
+            return "create-api-credential"
         case .edit(let item):
             return "edit-\(item.id)"
         }
