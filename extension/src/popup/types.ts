@@ -19,7 +19,7 @@ import type {
 
 export type PopupTab = "matches" | "vault" | "generator" | "watchtower" | "settings";
 
-export type VaultTypeFilter = "all" | "login" | "secureNote";
+export type VaultTypeFilter = "all" | "login" | "secureNote" | "apiCredential";
 
 export type AuthStep = "credentials" | "twoFactor";
 

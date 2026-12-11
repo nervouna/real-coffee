@@ -1,5 +1,7 @@
 import type {
   ActiveVaultTransport,
+  CipherType,
+  VaultField,
   VaultItem,
   VaultItemSummary,
   WeakPasswordReason,
@@ -84,7 +86,10 @@ export function filterVaultItems(
       return true;
     }
     if (typeFilter === "login") {
-      return item.cipherType === "login";
+      return item.cipherType === "login" && item.isApiCredential !== true;
+    }
+    if (typeFilter === "apiCredential") {
+      return item.isApiCredential === true;
     }
     if (typeFilter === "secureNote") {
       return item.cipherType === "secureNote";
@@ -113,4 +118,81 @@ export function formatUriHost(uri: string | null | undefined): string {
   } catch {
     return uri;
   }
+}
+
+export const API_CREDENTIAL_MARKER_FIELD = "Real Coffee kind";
+export const API_CREDENTIAL_EXPIRES_FIELD = "Expires";
+const EXPIRY_NOTE_WINDOW_DAYS = 30;
+
+export function itemTypeLabel(item: {
+  cipherType: CipherType;
+  isApiCredential?: boolean;
+}): string {
+  if (item.isApiCredential === true) {
+    return "API Credential";
+  }
+  if (item.cipherType === "login") {
+    return "Login";
+  }
+  if (item.cipherType === "secureNote") {
+    return "Note";
+  }
+  return item.cipherType;
+}
+
+function daysUntil(expiry: string, today: Date): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(expiry);
+  if (!match) {
+    return null;
+  }
+  const target = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  const start = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+  return Math.round((target - start) / 86_400_000);
+}
+
+export function expiryRowText(expiry: string, today: Date = new Date()): string {
+  const days = daysUntil(expiry, today);
+  if (days === null) {
+    return expiry;
+  }
+  if (days < 0) {
+    return "Expired";
+  }
+  if (days === 0) {
+    return "Expires today";
+  }
+  if (days === 1) {
+    return "Expires in 1 day";
+  }
+  return `Expires in ${days} days`;
+}
+
+export function expiryDueText(expiry: string, today: Date = new Date()): string | null {
+  const days = daysUntil(expiry, today);
+  if (days === null || days > EXPIRY_NOTE_WINDOW_DAYS) {
+    return null;
+  }
+  return expiryRowText(expiry, today);
+}
+
+export function apiCredentialDetailFields(item: VaultItem): Array<{ field: VaultField; index: number }> {
+  const indexed = item.fields.map((field, index) => ({ field, index }));
+  if (item.isApiCredential !== true) {
+    return indexed;
+  }
+  let hidExpires = item.apiCredentialExpiry == null;
+  return indexed.filter(({ field }) => {
+    if (field.name === API_CREDENTIAL_MARKER_FIELD && field.fieldType === "text") {
+      return false;
+    }
+    if (
+      !hidExpires &&
+      field.fieldType === "text" &&
+      field.name?.toLowerCase() === API_CREDENTIAL_EXPIRES_FIELD.toLowerCase()
+    ) {
+      hidExpires = true;
+      return false;
+    }
+    return true;
+  });
 }
