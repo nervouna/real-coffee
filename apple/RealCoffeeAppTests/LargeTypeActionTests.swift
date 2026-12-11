@@ -1,0 +1,243 @@
+import Foundation
+import RealCoffeeKit
+import Testing
+@testable import RealCoffee
+
+@Suite
+struct LargeTypeActionTests {
+    private static let masterPassword = "MasterPassword!2026"
+
+    @MainActor
+    private static func signedInHarness(items: [FfiVaultItem]) async throws -> TestStoreHarness {
+        let harness = TestStoreHarness.make()
+        harness.engine.storedItems = items
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: masterPassword
+        )
+        return harness
+    }
+
+    private static func field(_ name: String, _ value: String, type: FfiFieldType) -> FfiVaultField {
+        FfiVaultField(name: name, fieldType: type, value: value, linkedId: nil)
+    }
+
+    private static func richLogin(id: String = "login", reprompt: UInt8? = nil) -> FfiVaultItem {
+        var item = TestFixtures.login(
+            id: id,
+            name: "Bank",
+            username: "bank-user",
+            password: "bank-password-123",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uri: "https://bank.example",
+            notes: "bank-notes",
+            fields: [
+                field("Plain", "plain-value", type: .text),
+                field("PIN", "9876", type: .hidden),
+            ]
+        )
+        item.reprompt = reprompt
+        return item
+    }
+
+    @MainActor
+    private static func item(_ id: String, in store: VaultStore) throws -> FfiVaultItem {
+        try #require(store.items.first(where: { $0.id == id }))
+    }
+
+    @MainActor
+    private static func verify(_ item: FfiVaultItem, viewModel: VaultSplitViewModel, store: VaultStore) async {
+        viewModel.repromptPassword = masterPassword
+        _ = await viewModel.submitRepromptPassword(for: item, store: store)
+    }
+
+    @Test
+    @MainActor
+    func aLoginOffersItsPasswordTotpCodeAndHiddenFieldsOnly() {
+        let viewModel = VaultSplitViewModel()
+        let fields = viewModel.largeTypeFields(of: Self.richLogin())
+        #expect(fields.map(\.label) == ["Password", "TOTP Code", "PIN"])
+    }
+
+    @Test
+    @MainActor
+    func aLoginWithoutPasswordOrTotpOffersNothingForThem() {
+        let viewModel = VaultSplitViewModel()
+        let bare = TestFixtures.login(id: "bare", name: "Bare", username: "u", password: nil, totp: nil)
+        #expect(viewModel.largeTypeFields(of: bare).isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func aCardOffersItsNumberAndSecurityCodeOnly() {
+        let viewModel = VaultSplitViewModel()
+        let fields = viewModel.largeTypeFields(of: TestFixtures.card(id: "card", name: "Visa"))
+        #expect(fields.map(\.label) == ["Number", "Security Code"])
+    }
+
+    @Test
+    @MainActor
+    func anApiCredentialOffersItsSecretAndHiddenFieldsOnly() {
+        let viewModel = VaultSplitViewModel()
+        let item = TestFixtures.login(
+            id: "api",
+            name: "Stripe",
+            username: "key-id",
+            password: "sk_live_secret",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uri: "https://api.stripe.com",
+            fields: [
+                Self.field("Real Coffee kind", "api-credential", type: .text),
+                Self.field("Region", "eu", type: .text),
+                Self.field("Signing", "whsec", type: .hidden),
+            ],
+            isApiCredential: true
+        )
+        #expect(viewModel.largeTypeFields(of: item).map(\.label) == ["Credential", "Signing"])
+    }
+
+    @Test
+    @MainActor
+    func noteIdentityAndSshItemsOfferNothing() {
+        let viewModel = VaultSplitViewModel()
+        #expect(viewModel.largeTypeFields(of: TestFixtures.secureNote(id: "n", name: "N", notes: "secret")).isEmpty)
+        #expect(viewModel.largeTypeFields(of: TestFixtures.identity(id: "i", name: "I")).isEmpty)
+        #expect(viewModel.largeTypeFields(of: TestFixtures.sshKey(id: "s", name: "S")).isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func aNonRepromptItemPresentsTheValueAtOnce() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.richLogin()])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "login"
+        let item = try Self.item("login", in: store)
+        let fields = viewModel.largeTypeFields(of: item)
+
+        #expect(viewModel.presentedLargeType(store: store) == nil)
+        viewModel.showInLargeType(fields[0], of: item, store: store, timestampSecs: 59)
+        #expect(viewModel.presentedLargeType(store: store) == LargeTypeValue(label: "Password", value: "bank-password-123"))
+
+        viewModel.showInLargeType(fields[1], of: item, store: store, timestampSecs: 59)
+        #expect(viewModel.presentedLargeType(store: store) == LargeTypeValue(label: "TOTP Code", value: "263420"))
+
+        viewModel.showInLargeType(fields[2], of: item, store: store, timestampSecs: 59)
+        #expect(viewModel.presentedLargeType(store: store) == LargeTypeValue(label: "PIN", value: "9876"))
+    }
+
+    @Test
+    @MainActor
+    func aRepromptItemPresentsNothingUntilVerified() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.richLogin(reprompt: 1)])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "login"
+        let item = try Self.item("login", in: store)
+        let password = try #require(viewModel.largeTypeFields(of: item).first)
+
+        viewModel.showInLargeType(password, of: item, store: store, timestampSecs: 59)
+        #expect(viewModel.presentedLargeType(store: store) == nil)
+
+        await Self.verify(item, viewModel: viewModel, store: store)
+        viewModel.showInLargeType(password, of: item, store: store, timestampSecs: 59)
+        #expect(viewModel.presentedLargeType(store: store) == LargeTypeValue(label: "Password", value: "bank-password-123"))
+    }
+
+    @Test
+    @MainActor
+    func askingForAnUnselectedRepromptItemSelectsItAndPresentsNothing() async throws {
+        let harness = try await Self.signedInHarness(items: [
+            Self.richLogin(reprompt: 1),
+            TestFixtures.login(id: "other", name: "Other"),
+        ])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "other"
+        let item = try Self.item("login", in: store)
+        let password = try #require(viewModel.largeTypeFields(of: item).first)
+
+        viewModel.showInLargeType(password, of: item, store: store, timestampSecs: 59)
+        #expect(viewModel.selectedItemId == "login")
+        #expect(viewModel.presentedLargeType(store: store) == nil)
+    }
+
+    @Test
+    @MainActor
+    func lockingClearsAPresentedValue() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.richLogin()])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "login"
+        let item = try Self.item("login", in: store)
+        let password = try #require(viewModel.largeTypeFields(of: item).first)
+        viewModel.showInLargeType(password, of: item, store: store, timestampSecs: 59)
+        #expect(viewModel.presentedLargeType(store: store) != nil)
+
+        try await store.lock()
+        #expect(viewModel.presentedLargeType(store: store) == nil)
+        try await store.unlockWithPassword(Self.masterPassword)
+        #expect(viewModel.presentedLargeType(store: store) == nil)
+    }
+
+    @Test
+    @MainActor
+    func signingOutClearsAPresentedValue() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.richLogin()])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "login"
+        let item = try Self.item("login", in: store)
+        let password = try #require(viewModel.largeTypeFields(of: item).first)
+        viewModel.showInLargeType(password, of: item, store: store, timestampSecs: 59)
+        #expect(viewModel.presentedLargeType(store: store) != nil)
+
+        try await store.signOut()
+        #expect(viewModel.presentedLargeType(store: store) == nil)
+    }
+
+    @Test
+    @MainActor
+    func selectingAnotherItemClearsAPresentedValue() async throws {
+        let harness = try await Self.signedInHarness(items: [
+            Self.richLogin(),
+            TestFixtures.login(id: "other", name: "Other"),
+        ])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "login"
+        let item = try Self.item("login", in: store)
+        let password = try #require(viewModel.largeTypeFields(of: item).first)
+        viewModel.showInLargeType(password, of: item, store: store, timestampSecs: 59)
+        #expect(viewModel.presentedLargeType(store: store) != nil)
+
+        viewModel.selectedItemId = "other"
+        #expect(viewModel.presentedLargeType(store: store) == nil)
+        viewModel.selectedItemId = "login"
+        #expect(viewModel.presentedLargeType(store: store) == nil)
+    }
+
+    @Test
+    @MainActor
+    func dismissingClearsAPresentedValue() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.richLogin()])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        viewModel.selectedItemId = "login"
+        let item = try Self.item("login", in: store)
+        let password = try #require(viewModel.largeTypeFields(of: item).first)
+        viewModel.showInLargeType(password, of: item, store: store, timestampSecs: 59)
+        #expect(viewModel.presentedLargeType(store: store) != nil)
+
+        viewModel.dismissLargeType()
+        #expect(viewModel.presentedLargeType(store: store) == nil)
+    }
+}

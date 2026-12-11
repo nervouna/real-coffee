@@ -67,6 +67,7 @@ final class VaultSplitViewModel {
     private(set) var isVerifyingReprompt: Bool = false
     private var repromptVerification: RepromptVerification?
     private var revealedSshKey: RevealedSshKey?
+    private var largeType: PresentedLargeType?
     private let userDefaults: UserDefaults
     static let itemListSortKey = "itemListSort"
     var itemListSort: VaultItemSort {
@@ -107,6 +108,11 @@ final class VaultSplitViewModel {
         let sessionEpoch: UInt64
     }
 
+    private struct PresentedLargeType {
+        let context: RepromptVerification
+        let value: LargeTypeValue
+    }
+
     private struct RevealedSshKey {
         let context: RepromptVerification
         let item: FfiVaultItem
@@ -125,6 +131,54 @@ final class VaultSplitViewModel {
             return false
         }
         return repromptVerification == currentVerification(for: item.id, store: store)
+    }
+
+    func largeTypeFields(of item: FfiVaultItem) -> [LargeTypeField] {
+        LargeTypePresentation.fields(of: item)
+    }
+
+    func presentedLargeType(store: VaultStore) -> LargeTypeValue? {
+        guard let largeType,
+              store.status == .unlocked,
+              largeType.context == currentVerification(for: largeType.context.itemId, store: store),
+              selectedItemId == largeType.context.itemId
+        else {
+            return nil
+        }
+        return largeType.value
+    }
+
+    func showInLargeType(
+        _ field: LargeTypeField,
+        of item: FfiVaultItem,
+        store: VaultStore,
+        timestampSecs: UInt64 = UInt64(Date().timeIntervalSince1970)
+    ) {
+        if selectedItemId != item.id {
+            selectedItemId = item.id
+        }
+        largeType = nil
+        guard store.status == .unlocked, isRevealed(item, store: store) else {
+            return
+        }
+        let value: String
+        switch field.source {
+        case .value(let text):
+            value = text
+        case .totp:
+            guard let code = try? store.totpCode(for: item, timestampSecs: timestampSecs) else {
+                return
+            }
+            value = code.code
+        }
+        largeType = PresentedLargeType(
+            context: currentVerification(for: item.id, store: store),
+            value: LargeTypeValue(label: field.label, value: value)
+        )
+    }
+
+    func dismissLargeType() {
+        largeType = nil
     }
 
     func revealedItem(_ item: FfiVaultItem, store: VaultStore) -> FfiVaultItem? {
@@ -335,6 +389,7 @@ final class VaultSplitViewModel {
     private func clearReprompt() {
         repromptVerification = nil
         revealedSshKey = nil
+        largeType = nil
         repromptPassword = ""
         repromptErrorMessage = nil
     }
