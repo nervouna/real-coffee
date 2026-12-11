@@ -79,6 +79,77 @@ export function renderVaultItemsListInto(
   }
 }
 
+const NEW_ITEM_ENTRIES: Array<{
+  label: string;
+  mode: "createLogin" | "createSecureNote" | "createApiCredential";
+}> = [
+  { label: "Login", mode: "createLogin" },
+  { label: "Secure Note", mode: "createSecureNote" },
+  { label: "API Credential", mode: "createApiCredential" },
+];
+
+function renderNewItemEntry(controller: PopupController): HTMLElement {
+  const toggle = el("button", {
+    type: "button",
+    className: "btn btn-primary btn-sm",
+    text: "+ New",
+    attrs: { "aria-haspopup": "menu", "aria-expanded": "false" },
+  });
+  const wrapper = el("div", { className: "row-actions" }, [toggle]);
+  let menu: HTMLElement | null = null;
+
+  const close = (): void => {
+    if (menu) {
+      menu.remove();
+      menu = null;
+    }
+    toggle.setAttribute("aria-expanded", "false");
+  };
+
+  const open = (): void => {
+    const entries = NEW_ITEM_ENTRIES.map((entry) => {
+      const button = el("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: entry.label,
+        attrs: { role: "menuitem" },
+        onClick: () => {
+          close();
+          controller.openCreateItem(entry.mode);
+        },
+      });
+      button.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          button.click();
+        }
+      });
+      return button;
+    });
+    menu = el("div", { className: "new-item-menu", attrs: { role: "menu" } }, entries);
+    wrapper.appendChild(menu);
+    toggle.setAttribute("aria-expanded", "true");
+    entries[0]?.focus();
+  };
+
+  toggle.addEventListener("click", () => {
+    if (menu) {
+      close();
+    } else {
+      open();
+    }
+  });
+  wrapper.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && menu) {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      toggle.focus();
+    }
+  });
+  return wrapper;
+}
+
 function renderVaultList(state: PopupState, controller: PopupController): HTMLElement {
   const searchInput = el("input", {
     id: "vault-search-input",
@@ -93,20 +164,7 @@ function renderVaultList(state: PopupState, controller: PopupController): HTMLEl
 
   const toolbar = el("div", { className: "vault-toolbar" }, [
     searchInput,
-    el("div", { className: "row-actions" }, [
-      el("button", {
-        type: "button",
-        className: "btn btn-primary btn-sm",
-        text: "+ Item",
-        onClick: () => controller.openCreateItem("createLogin"),
-      }),
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "+ API Credential",
-        onClick: () => controller.openCreateItem("createApiCredential"),
-      }),
-    ]),
+    renderNewItemEntry(controller),
   ]);
 
   const filterRow = el(
@@ -669,31 +727,17 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
     isApiCredential ? expiryInput : null,
   ]);
 
-  const syncVisibility = (): void => {
-    loginFieldsBox.style.display = draft.cipherType === "login" ? "flex" : "none";
-  };
-  syncVisibility();
-
-  const typeSelect = !isEdit && !isApiCredential
-    ? el("select", { id: "item-type", className: "input" }, [
-        el("option", { value: "login", text: "Login" }),
-        el("option", { value: "secureNote", text: "Secure Note" }),
-      ])
-    : null;
-
-  if (typeSelect) {
-    typeSelect.value = draft.cipherType;
-    typeSelect.addEventListener("change", () => {
-      draft.cipherType = typeSelect.value === "secureNote" ? "secureNote" : "login";
-      syncVisibility();
-    });
-  }
+  loginFieldsBox.style.display = draft.cipherType === "login" ? "flex" : "none";
 
   const form = el("form", { className: "form-stack" }, [
     el("div", { className: "section-header" }, [
       el("h2", {
         className: "panel-title",
-        text: isEdit ? `Edit ${editing.name}` : isApiCredential ? "New API Credential" : "New Vault Item",
+        text: isEdit ? `Edit ${editing.name}` : isApiCredential
+          ? "New API Credential"
+          : draft.cipherType === "secureNote"
+            ? "New Secure Note"
+            : "New Login",
       }),
       el("button", {
         type: "button",
@@ -702,10 +746,6 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
         onClick: () => controller.cancelItemForm(),
       }),
     ]),
-    typeSelect
-      ? el("label", { className: "field-label", text: "Item Type", attrs: { for: "item-type" } })
-      : null,
-    typeSelect,
     el("label", { className: "field-label", text: "Name", attrs: { for: "item-name" } }),
     nameInput,
     loginFieldsBox,
