@@ -2932,15 +2932,80 @@ struct VaultStoreTests {
         engine.softDeleteGate = gate
         let softDelete = Task { try await store.softDeleteItem(id: "active") }
         try await gate.waitUntilEntered()
+        let seededItems = engine.storedItems
         try await store.signOut()
         #expect(store.items.isEmpty)
         #expect(store.deletedItems.isEmpty)
 
+        engine.storedItems = seededItems
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try expectStoreMatchesEngine(store, engine)
+
         gate.open()
-        await #expect(throws: FfiError.self) { try await softDelete.value }
-        #expect(store.status == .signedOut)
-        #expect(store.items.isEmpty)
-        #expect(store.deletedItems.isEmpty)
+        await #expect(throws: FfiError.VaultLocked) { try await softDelete.value }
+        try expectStoreMatchesEngine(store, engine)
+        #expect(store.items.filter { $0.id == "active" }.count == 1)
+    }
+    @Test
+    @MainActor
+    func passkeyCleanupDuringHeldSoftDeleteWritesTheEngineCopy() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let engine = MockVaultEngine()
+        let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir, userDefaults: defaults)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let userHandle = Data("user-1".utf8)
+        let ticket = store.beginPasskeyRegistration(userHandle: userHandle, attachesToExistingItem: true)
+        PasskeyRegistrationLedger(defaults: defaults).markAbandoned(fingerprint: ticket.fingerprint, credentialIdRaw: nil)
+        var owner = makeLoginItem(id: "owner", name: "example.com", username: "alice", password: "owner-password")
+        owner.login?.fido2Credentials = [
+            FfiVaultFido2Credential(
+                credentialId: nil,
+                keyType: "public-key",
+                keyAlgorithm: "ECDSA",
+                keyCurve: "P-256",
+                keyValue: "dGVzdC1rZXk",
+                rpId: "example.com",
+                userHandle: AutoFillCredentialMapper.encodeBase64Url(userHandle),
+                userName: "alice",
+                counter: "0",
+                rpName: "example.com",
+                userDisplayName: nil,
+                discoverable: "true",
+                creationDate: ticket.creationDate
+            ),
+        ]
+        engine.storedItems = [owner]
+        try store.reloadItemsFromSharedStorage()
+
+        let gate = OneShotGate()
+        engine.softDeleteGate = gate
+        let softDelete = Task { try await store.softDeleteItem(id: "owner") }
+        try await gate.waitUntilEntered()
+        try await store.sync()
+
+        let stored = try engine.getItem(id: "owner")
+        #expect(stored.deletedDate == nil)
+        #expect(stored.login?.fido2Credentials.isEmpty == true)
+        #expect(PasskeyRegistrationLedger(defaults: defaults).records.isEmpty)
+        #expect(!store.items.contains { $0.id == "owner" })
+
+        gate.open()
+        try await softDelete.value
+        try expectStoreMatchesEngine(store, engine)
     }
 }
 

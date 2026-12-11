@@ -1253,7 +1253,7 @@ public final class VaultStore {
     ) async -> PasskeyRegistrationCleanup {
         do {
             try reloadItemsFromSharedStorage()
-            let owners = (items + deletedItems).filter { item in
+            let owners = (confirmedItems + confirmedDeletedItems).filter { item in
                 item.login?.fido2Credentials.contains { PasskeyRegistrationLedger.matches($0, in: fingerprints) } ?? false
             }
             guard !owners.isEmpty else {
