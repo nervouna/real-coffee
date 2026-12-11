@@ -71,6 +71,7 @@ public protocol KeychainBackend: Sendable {
     func load(_ query: KeychainLookupQuery) throws -> Data?
     func delete(_ query: KeychainLookupQuery) throws
     func loadAuthenticated(_ query: KeychainLookupQuery, reason: String) throws -> Data?
+    func loadWithBiometricsOnly(_ query: KeychainLookupQuery, reason: String) throws -> Data?
     func exists(_ query: KeychainLookupQuery) throws -> Bool
     func protection(of query: KeychainLookupQuery) throws -> KeychainItemProtection?
 }
@@ -176,6 +177,19 @@ public struct SecurityKeychainBackend: KeychainBackend {
         return try interpretCopyMatching((status, result))
     }
 
+    public func loadWithBiometricsOnly(_ query: KeychainLookupQuery, reason: String) throws -> Data? {
+        let context = LAContext()
+        try LocalAuthenticationBiometricAuthenticator.evaluateBiometricsOnly(context, reason: reason)
+        let attributes = makeBiometryOnlyLoadQuery(
+            for: query,
+            context: context,
+            includeDataProtection: useDataProtectionKeychain ?? true
+        )
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &result)
+        return try interpretCopyMatching((status, result))
+    }
+
     public func exists(_ query: KeychainLookupQuery) throws -> Bool {
         let attributes = makeExistenceQuery(
             for: query,
@@ -269,6 +283,17 @@ public struct SecurityKeychainBackend: KeychainBackend {
         )
         attributes[kSecReturnData as String] = kCFBooleanTrue
         attributes[kSecMatchLimit as String] = kSecMatchLimitOne
+        attributes[kSecUseAuthenticationContext as String] = context
+        return attributes
+    }
+
+    func makeBiometryOnlyLoadQuery(
+        for query: KeychainLookupQuery,
+        context: LAContext,
+        includeDataProtection: Bool
+    ) -> [String: Any] {
+        context.interactionNotAllowed = true
+        var attributes = makeLoadQuery(for: query, includeDataProtection: includeDataProtection)
         attributes[kSecUseAuthenticationContext as String] = context
         return attributes
     }
@@ -432,9 +457,22 @@ public final class KeychainStore: Sendable {
 
     public func loadUserKey() throws -> Data? {
         let query = lookupQuery(account: Self.userKeyAccount)
+        return try Self.readUserKey {
+            try backend.loadAuthenticated(query, reason: Self.userKeyUnlockReason)
+        }
+    }
+
+    public func loadUserKeyWithBiometricsOnly(reason: String) throws -> Data? {
+        let query = lookupQuery(account: Self.userKeyAccount)
+        return try Self.readUserKey {
+            try backend.loadWithBiometricsOnly(query, reason: reason)
+        }
+    }
+
+    private static func readUserKey(_ read: () throws -> Data?) throws -> Data? {
         let data: Data?
         do {
-            data = try backend.loadAuthenticated(query, reason: Self.userKeyUnlockReason)
+            data = try read()
         } catch KeychainStoreError.osStatus(let status) {
             switch status {
             case errSecUserCanceled:

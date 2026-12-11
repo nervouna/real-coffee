@@ -138,6 +138,15 @@ public final class VaultStore {
             )
     }
 
+    public var canVerifyWithBiometrics: Bool {
+        status == .unlocked
+            && isBiometricUnlockEnabled
+            && hasBiometricKeyStored
+            && biometricAuthenticator.isBiometricAvailable(allowDevicePasscodeFallback: false)
+    }
+
+    static let biometricKeyMismatchMessage = "The stored biometric key does not match the unlocked vault."
+
     public let environment: AppEnvironment
     public let keychainStore: KeychainStore
     public let biometricAuthenticator: any BiometricAuthenticator
@@ -531,6 +540,35 @@ public final class VaultStore {
         guard epoch == sessionEpoch, status == .unlocked else {
             throw FfiError.VaultLocked
         }
+    }
+
+    public func verifyWithBiometrics(reason: String) async throws {
+        let activeEngine = try requireUnlockedEngine()
+        guard isBiometricUnlockEnabled else {
+            throw VaultStoreError.biometricsDisabled
+        }
+        let epoch = sessionEpoch
+        let keychain = keychainStore
+        let matches = try await runBlocking { () -> Bool in
+            guard let storedKey = try keychain.loadUserKeyWithBiometricsOnly(reason: reason) else {
+                throw VaultStoreError.missingBiometricKey
+            }
+            let sessionKey = try activeEngine.exportUserKeyForKeystore()
+            return Self.constantTimeEqual(storedKey, sessionKey)
+        }
+        guard epoch == sessionEpoch, status == .unlocked else {
+            throw FfiError.VaultLocked
+        }
+        guard matches else {
+            throw BiometricAuthError.failed(Self.biometricKeyMismatchMessage)
+        }
+    }
+
+    private nonisolated static func constantTimeEqual(_ lhs: Data, _ rhs: Data) -> Bool {
+        guard lhs.count == rhs.count else {
+            return false
+        }
+        return zip(lhs, rhs).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
     }
 
     public func unlockWithBiometrics(

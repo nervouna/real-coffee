@@ -13,7 +13,9 @@ final class MockKeychainBackend: KeychainBackend, @unchecked Sendable {
     private(set) var plainLoadHistory: [KeychainLookupQuery] = []
     private(set) var authenticatedLoadReasons: [String] = []
     private(set) var existsHistory: [KeychainLookupQuery] = []
+    private(set) var biometryOnlyLoadReasons: [String] = []
     var authenticationGate: (@Sendable () throws -> Void)?
+    var biometryOnlyGate: (@Sendable () throws -> Void)?
     var authenticatedLoadError: Error?
     var saveError: Error?
     var saveGate: (@Sendable (KeychainWriteRequest) -> Void)?
@@ -53,6 +55,15 @@ final class MockKeychainBackend: KeychainBackend, @unchecked Sendable {
         }
         try gate?()
         return lock.withLock { invalidatedOnRead ? nil : storage[query]?.data }
+    }
+
+    func loadWithBiometricsOnly(_ query: KeychainLookupQuery, reason: String) throws -> Data? {
+        let gate = lock.withLock { () -> (@Sendable () throws -> Void)? in
+            biometryOnlyLoadReasons.append(reason)
+            return biometryOnlyGate
+        }
+        try gate?()
+        return lock.withLock { storage[query]?.data }
     }
 
     func exists(_ query: KeychainLookupQuery) throws -> Bool {
@@ -148,6 +159,7 @@ final class MockBiometricAuthenticator: BiometricAuthenticator, @unchecked Senda
     private(set) var authenticateCallCount = 0
     private(set) var lastReason: String?
     private(set) var lastAllowDevicePasscodeFallback: Bool?
+    private(set) var availabilityQueries: [Bool] = []
 
     init(
         available: Bool = true,
@@ -160,6 +172,7 @@ final class MockBiometricAuthenticator: BiometricAuthenticator, @unchecked Senda
     func isBiometricAvailable(allowDevicePasscodeFallback: Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        availabilityQueries.append(allowDevicePasscodeFallback)
         return available
     }
 
@@ -191,8 +204,17 @@ final class MockBiometricAuthenticator: BiometricAuthenticator, @unchecked Senda
         }
     }
 
+    func gateBiometryOnlyRead() throws {
+        let result = lock.withLock {
+            callCount += 1
+            return nextResult
+        }
+        try result.get()
+    }
+
     func attach(to backend: MockKeychainBackend) {
         backend.authenticationGate = { [self] in try gateKeychainRead() }
+        backend.biometryOnlyGate = { [self] in try gateBiometryOnlyRead() }
     }
 }
 
@@ -423,6 +445,62 @@ struct KeychainAndBiometricTests {
         #expect(query[kSecReturnAttributes as String] as? Bool == true)
         let context = try #require(query[kSecUseAuthenticationContext as String] as? LAContext)
         #expect(context.interactionNotAllowed)
+    }
+
+    @Test(arguments: [true, false])
+    func securityBackendBiometryOnlyReadForbidsInteractionAndReturnsData(includeDataProtection: Bool) throws {
+        let backend = SecurityKeychainBackend()
+        let lookup = KeychainLookupQuery(
+            service: "io.damao.realcoffee.vault",
+            account: KeychainStore.userKeyAccount,
+            accessGroup: "T7976FL2LP.io.damao.realcoffee.shared"
+        )
+        let evaluatedContext = LAContext()
+        let query = backend.makeBiometryOnlyLoadQuery(
+            for: lookup,
+            context: evaluatedContext,
+            includeDataProtection: includeDataProtection
+        )
+        let context = try #require(query[kSecUseAuthenticationContext as String] as? LAContext)
+        #expect(context === evaluatedContext)
+        #expect(context.interactionNotAllowed)
+        #expect(query[kSecReturnData as String] as? Bool == true)
+        #expect(query[kSecReturnAttributes as String] == nil)
+        #expect(query[kSecAttrAccessControl as String] == nil)
+        #expect(query[kSecAttrAccount as String] as? String == KeychainStore.userKeyAccount)
+        #expect(query[kSecAttrAccessGroup as String] as? String == "T7976FL2LP.io.damao.realcoffee.shared")
+        #expect((query[kSecUseDataProtectionKeychain as String] as? Bool ?? false) == includeDataProtection)
+    }
+
+    @Test(arguments: [false, true])
+    func biometryOnlyUserKeyReadNeverUsesThePromptingRead(allowDevicePasscodeFallback: Bool) throws {
+        let backend = MockKeychainBackend()
+        let store = KeychainStore(service: "io.damao.realcoffee.test", backend: backend)
+        try store.saveUserKey(Data([7, 8, 9]), allowDevicePasscodeFallback: allowDevicePasscodeFallback)
+
+        #expect(try store.loadUserKeyWithBiometricsOnly(reason: "Confirm reveal") == Data([7, 8, 9]))
+        #expect(backend.biometryOnlyLoadReasons == ["Confirm reveal"])
+
+        backend.biometryOnlyGate = { throw KeychainStoreError.osStatus(errSecInteractionNotAllowed) }
+        #expect(throws: KeychainStoreError.osStatus(errSecInteractionNotAllowed)) {
+            try store.loadUserKeyWithBiometricsOnly(reason: "Confirm reveal")
+        }
+
+        backend.biometryOnlyGate = { throw BiometricAuthError.userFallback }
+        #expect(throws: BiometricAuthError.userFallback) {
+            try store.loadUserKeyWithBiometricsOnly(reason: "Confirm reveal")
+        }
+
+        backend.biometryOnlyGate = { throw KeychainStoreError.osStatus(errSecUserCanceled) }
+        #expect(throws: BiometricAuthError.cancelled) {
+            try store.loadUserKeyWithBiometricsOnly(reason: "Confirm reveal")
+        }
+
+        #expect(backend.biometryOnlyLoadReasons.count == 4)
+        #expect(backend.authenticatedLoadReasons.isEmpty)
+        #expect(backend.plainLoadHistory.isEmpty)
+        #expect(backend.deleteHistory.isEmpty)
+        #expect(backend.writeHistory.count == 1)
     }
 
     @Test
