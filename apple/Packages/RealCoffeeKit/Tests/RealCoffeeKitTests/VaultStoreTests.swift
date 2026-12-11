@@ -55,6 +55,8 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var assertPasskeyGate: OneShotGate?
     var createItemGate: OneShotGate?
     var verifyGate: OneShotGate?
+    var syncGate: OneShotGate?
+    var syncFailure: FfiError?
     var sessionRefreshedByWrites: FfiSessionTokens?
     var nextItemNumber = 100
     var nextFolderNumber = 100
@@ -246,12 +248,16 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func sync() throws -> FfiSyncSummary {
-        try withLock {
+        syncGate?.pass()
+        return try withLock {
             guard currentStatus != .signedOut else {
                 throw FfiError.SignedOut
             }
             guard storedSessionTokens != nil else {
                 throw FfiError.Auth(message: "missing session")
+            }
+            if let syncFailure {
+                throw syncFailure
             }
             syncCallCount += 1
             let nowMs: Int64 = 1_765_000_000_000
