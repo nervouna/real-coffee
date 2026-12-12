@@ -1,0 +1,109 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --border: #d5dbe3;
+  --text: #14181f;
+  --muted: #5a6472;
+  --accent: #6b4226;
+  --accent-text: #ffffff;
+  --error-text: #991b22;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15181d;
+    --surface: #1e222a;
+    --border: #343b48;
+    --text: #eef1f6;
+    --muted: #9aa5b5;
+    --accent: #c9895b;
+    --accent-text: #18110c;
+    --error-text: #fca5a5;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.app {
+  padding: 20px;
+}
+
+.reprompt-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 360px;
+  margin: 0 auto;
+  padding: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.reprompt-form h1 {
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+
+.reprompt-form label {
+  color: var(--muted);
+}
+
+.reprompt-form input {
+  width: 100%;
+  padding: 8px 10px;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.reprompt-message {
+  min-height: 1.4em;
+  margin: 0;
+  color: var(--muted);
+}
+
+.reprompt-message-error {
+  color: var(--error-text);
+}
+
+.reprompt-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.reprompt-actions button {
+  padding: 6px 14px;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.reprompt-actions button.primary {
+  color: var(--accent-text);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.reprompt-form :disabled {
+  opacity: 0.55;
+  cursor: default;
+}
