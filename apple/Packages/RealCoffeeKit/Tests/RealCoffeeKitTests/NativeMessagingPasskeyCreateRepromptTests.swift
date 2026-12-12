@@ -286,6 +286,30 @@ struct NativeMessagingPasskeyCreateRepromptTests {
 
     @Test
     @MainActor
+    func anItemThatTurnsRepromptDuringUserVerificationIsNotCreatedOnto() async throws {
+        let fixture = try await PasskeyRepromptHost()
+        defer { fixture.tearDown() }
+        let before = CreateSnapshot(fixture, target: plainTargetId)
+        let userVerification = AsyncGate()
+        fixture.biometrics.authenticateGate = { await userVerification.wait() }
+
+        let pending = Task { @MainActor in
+            try await create(fixture, target: plainTargetId, ["requireUserVerification": .bool(true)])
+        }
+        _ = try await eventually { userVerification.waitingCount > 0 ? true : nil }
+        try await fixture.setReprompt(true, on: plainTargetId)
+        userVerification.open()
+
+        let (response, wire) = try await pending.value
+        #expect(response.error?.code.rawValue == "repromptRequired")
+        #expect(!wire.contains("attestationObject"))
+        #expect(fixture.engine.createPasskeyCallCount == before.createCalls)
+        #expect(CreateSnapshot(fixture, target: plainTargetId).targetCredentials == before.targetCredentials)
+        #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads)
+    }
+
+    @Test
+    @MainActor
     func eachRequestRunsItsOwnCheck() async throws {
         let fixture = try await PasskeyRepromptHost()
         defer { fixture.tearDown() }
