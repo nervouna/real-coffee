@@ -80,6 +80,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private(set) var verifyMasterPasswordCallCount = 0
     private(set) var listPasskeysCallCount = 0
     private(set) var assertPasskeyCallCount = 0
+    private(set) var createPasskeyCallCount = 0
     private(set) var sshPrivateKeyExpectedEpochs: [UInt64?] = []
 
     func holdNextListFolders(at gate: OneShotGate) {
@@ -491,6 +492,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func createPasskey(request: FfiCreatePasskeyRequest, expectedEpoch: UInt64?) throws -> FfiCreatePasskeyOutcome {
         try withLock {
+            createPasskeyCallCount += 1
             try requireUnlocked()
             try requireSessionEpoch(expectedEpoch)
             if !request.excludeCredentialIds.isEmpty {
