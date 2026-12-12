@@ -24,12 +24,14 @@ const repromptTab = {
   frameId: 0,
   tab: { id: 77 },
 };
+const documentOf = (tabId: number, frameId: number) => `doc-${tabId}-${frameId}`;
 const contentFrame = (tabId: number, frameId: number) => ({
   id: EXT_ID,
   url: "https://github.com/login",
   origin: "https://github.com",
   frameId,
   tab: { id: tabId },
+  documentId: documentOf(tabId, frameId),
 });
 const page = contentFrame(5, 0);
 
@@ -63,13 +65,19 @@ function loginItem(id: string, reprompt: number | null): VaultItem {
 }
 
 function routerFixture(
-  options: { withOpener?: boolean; verify?: (masterPassword: string) => Promise<void> } = {},
+  options: {
+    withOpener?: boolean;
+    verify?: (masterPassword: string) => Promise<void>;
+    duringGetItem?: () => void;
+  } = {},
 ) {
   const items = [loginItem("plain", null), loginItem("guarded", 1)];
   const calls: Array<{ name: string; args: unknown[] }> = [];
   const signed: string[] = [];
   const opened: string[] = [];
   const closed: number[] = [];
+  const lookups: Array<[number, number]> = [];
+  let lookup = async (tabId: number, frameId: number): Promise<string | null> => documentOf(tabId, frameId);
   const verify =
     options.verify ??
     (async (masterPassword: string) => {
@@ -84,6 +92,7 @@ function routerFixture(
     },
     async getItem(id: string) {
       calls.push({ name: "getItem", args: [id] });
+      options.duringGetItem?.();
       const item = items.find((entry) => entry.id === id);
       if (!item) {
         throw new VaultError("notFound", "missing");
@@ -138,6 +147,10 @@ function routerFixture(
     runtimeIdentity: { id: EXT_ID, baseUrl: EXT_BASE },
     getFrames: async () => [{ frameId: 0, parentFrameId: -1, url: page.url }],
     getActiveTabId: async () => 5,
+    currentDocumentId: (tabId: number, frameId: number) => {
+      lookups.push([tabId, frameId]);
+      return lookup(tabId, frameId);
+    },
     repromptOpener:
       options.withOpener === false
         ? undefined
@@ -160,6 +173,10 @@ function routerFixture(
     signed,
     opened,
     closed,
+    lookups,
+    setLookup(next: (tabId: number, frameId: number) => Promise<string | null>) {
+      lookup = next;
+    },
     async ready() {
       await settingsStore.save({ transportPreference: "wasm" });
     },
@@ -223,6 +240,7 @@ test("standalone assert and create onto a reprompt item sign only after the gate
     assert.deepEqual(ctx.signed, [`${label}:guarded`], label);
     assert.deepEqual(ctx.closed, [101], label);
     assert.equal(JSON.stringify(box.response).includes(ctx.opened[0]!), false, label);
+    assert.deepEqual(ctx.lookups, [[5, 0], [5, 0]], label);
   }
 });
 
@@ -448,5 +466,103 @@ test("a submitted wrong password appears nowhere but in the verify function's ar
     assert.equal(JSON.stringify(recorded).includes(WRONG), false, label);
     assert.deepEqual(ctx.named("verifyMasterPassword").map((call) => call.args), [[WRONG]], label);
     assert.equal(ctx.opened.some((id) => id.includes(WRONG)), false, label);
+  }
+});
+
+const replacedDocuments: Array<[string, (tabId: number, frameId: number) => Promise<string | null>]> = [
+  ["another document", async () => "doc-replaced"],
+  ["frame gone", async () => null],
+  ["lookup rejects", async () => Promise.reject(new Error("No frame with id"))],
+];
+
+test("a reprompt passkey is neither created nor asserted when the caller's document changed while the master password was checked", async () => {
+  for (const [label, message, method] of signingRequests) {
+    for (const [lookupLabel, lookup] of replacedDocuments) {
+      const where = `${label}: ${lookupLabel}`;
+      const ctx = routerFixture();
+      await ctx.ready();
+      const box = pending(ctx.router.handleRuntimeMessage(message, page));
+      await flush();
+      assert.equal(ctx.opened.length, 1, where);
+      ctx.setLookup(lookup);
+      const right = await ctx.router.handleRuntimeMessage(submission(ctx.opened[0], RIGHT), repromptWindow);
+      assert.deepEqual(right, { ok: true, result: { verified: true } }, where);
+      await flush();
+      assert.equal(box.response?.ok, false, where);
+      if (box.response && !box.response.ok) {
+        assert.equal(box.response.error.code, "repromptRequired", where);
+      }
+      assert.deepEqual(ctx.named(method), [], where);
+      assert.deepEqual(ctx.signed, [], where);
+    }
+  }
+});
+
+test("no master-password window opens for a caller without a documentId or whose document is already gone at the gate", async () => {
+  const { documentId: _documentId, ...withoutDocument } = page;
+  const callers: Array<[string, object, ((ctx: ReturnType<typeof routerFixture>) => void) | null]> = [
+    ["no documentId", withoutDocument, null],
+    ["empty documentId", { ...page, documentId: "" }, null],
+    ["numeric documentId", { ...page, documentId: 42 }, null],
+  ];
+  for (const [lookupLabel, lookup] of replacedDocuments) {
+    callers.push([`${lookupLabel} before the gate`, page, (ctx) => ctx.setLookup(lookup)]);
+  }
+  for (const [label, message, method] of signingRequests) {
+    for (const [callerLabel, sender, arrange] of callers) {
+      const where = `${label}: ${callerLabel}`;
+      let ctx: ReturnType<typeof routerFixture> | null = null;
+      ctx = routerFixture({ duringGetItem: () => arrange?.(ctx!) });
+      await ctx.ready();
+      const box = pending(ctx.router.handleRuntimeMessage(message, sender));
+      await flush();
+      assert.deepEqual(ctx.opened, [], where);
+      assert.equal(box.response?.ok, false, where);
+      if (box.response && !box.response.ok) {
+        assert.equal(box.response.error.code, "repromptRequired", where);
+      }
+      assert.deepEqual(ctx.named(method), [], where);
+      assert.deepEqual(ctx.named("getItem").map((call) => call.args), [["guarded"]], where);
+    }
+  }
+});
+
+test("a plain item signs for a caller without a documentId and never looks the document up", async () => {
+  const { documentId: _documentId, ...withoutDocument } = page;
+  const ctx = routerFixture();
+  await ctx.ready();
+  ctx.setLookup(async () => null);
+  for (const message of [assertion("plain"), creation("plain")]) {
+    for (const sender of [withoutDocument, page]) {
+      const res = await ctx.router.handleRuntimeMessage(message, sender);
+      assert.equal(res.ok, true, JSON.stringify(message));
+    }
+  }
+  assert.deepEqual(ctx.signed, ["assert:plain", "assert:plain", "create:plain", "create:plain"]);
+  assert.deepEqual(ctx.opened, []);
+  assert.deepEqual(ctx.lookups, []);
+});
+
+test("classifySender passes a non-empty string documentId to the content caller and leaves any other out", () => {
+  const identity = { id: EXT_ID, baseUrl: EXT_BASE };
+  const expected = {
+    kind: "content",
+    tabId: 5,
+    frameId: 0,
+    url: "https://github.com/login",
+    origin: "https://github.com",
+  };
+  assert.deepEqual(classifySender(page, identity), { ...expected, documentId: "doc-5-0" });
+  const { documentId: _documentId, ...withoutDocument } = page;
+  for (const [label, sender] of [
+    ["missing", withoutDocument],
+    ["number", { ...page, documentId: 42 }],
+    ["empty", { ...page, documentId: "" }],
+    ["object", { ...page, documentId: { id: "doc-5-0" } }],
+    ["null", { ...page, documentId: null }],
+  ] as const) {
+    const caller = classifySender(sender, identity);
+    assert.deepEqual(caller, expected, label);
+    assert.equal(caller !== null && "documentId" in caller, false, label);
   }
 });
