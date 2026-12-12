@@ -284,7 +284,7 @@ private struct RevealedItemDetailView: View {
     private var customFieldsSection: some View {
         GroupBox("Custom Fields") {
             VStack(spacing: 10) {
-                ForEach(Array(ApiCredentialPresentation.detailFields(of: item).enumerated()), id: \.offset) { _, field in
+                ForEach(Array(ApiCredentialPresentation.detailFields(of: item).enumerated()), id: \.offset) { index, field in
                     DetailFieldRow(
                         label: field.name ?? "Field",
                         value: field.value ?? "",
@@ -293,6 +293,7 @@ private struct RevealedItemDetailView: View {
                             _ = splitViewModel.copySecret(value, of: item, store: store)
                         }
                     )
+                    .largeTypeContextMenu("field-\(index)", item: item, store: store, splitViewModel: splitViewModel)
                 }
             }
             .padding(6)
@@ -383,6 +384,7 @@ private struct LoginDetailSection: View {
                                 _ = splitViewModel.copySecret(value, of: item, store: store)
                             }
                         )
+                        .largeTypeContextMenu("password", item: item, store: store, splitViewModel: splitViewModel)
                         HStack {
                             Spacer()
                             StrengthBadge(strength: RealCoffeeCore.assessPassword(password).strength)
@@ -393,6 +395,7 @@ private struct LoginDetailSection: View {
                 if let totp = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines), !totp.isEmpty {
                     Divider()
                     TotpCodeView(store: store, splitViewModel: splitViewModel, item: item)
+                        .largeTypeContextMenu("totp", item: item, store: store, splitViewModel: splitViewModel)
                 }
             }
             .padding(6)
@@ -496,6 +499,12 @@ private struct ApiCredentialDetailSection: View {
                                     onCopy: { value in
                                         _ = splitViewModel.copySecret(value, of: item, store: store)
                                     }
+                                )
+                                .largeTypeContextMenu(
+                                    row.title == "Credential" ? "password" : "",
+                                    item: item,
+                                    store: store,
+                                    splitViewModel: splitViewModel
                                 )
                             }
                             if let note = row.note {
@@ -607,6 +616,7 @@ private struct CardDetailSection: View {
                     DetailFieldRow(label: "Number", value: number, isSecret: true, monospace: true) {
                         _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
+                    .largeTypeContextMenu("card-number", item: item, store: store, splitViewModel: splitViewModel)
                 }
                 let expiration = [card.expMonth, card.expYear].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
                 if !expiration.isEmpty {
@@ -618,6 +628,7 @@ private struct CardDetailSection: View {
                     DetailFieldRow(label: "Security Code", value: code, isSecret: true, monospace: true) {
                         _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
+                    .largeTypeContextMenu("card-code", item: item, store: store, splitViewModel: splitViewModel)
                 }
             }
             .padding(6)
@@ -803,6 +814,23 @@ private struct TotpCodeView: View {
             return "\(code[..<split]) \(code[split...])"
         }
         return code
+    }
+}
+
+private extension View {
+    func largeTypeContextMenu(
+        _ fieldId: String,
+        item: FfiVaultItem,
+        store: VaultStore,
+        splitViewModel: VaultSplitViewModel
+    ) -> some View {
+        contextMenu {
+            if let field = splitViewModel.largeTypeField(id: fieldId, of: item) {
+                Button("Show in Large Type") {
+                    splitViewModel.showInLargeType(field, of: item, store: store)
+                }
+            }
+        }
     }
 }
 

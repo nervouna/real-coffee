@@ -14,6 +14,7 @@ struct RealCoffeeApp: App {
     @State private var hotkeyManager: GlobalHotkeyManager
     @State private var quickAccessViewModel = QuickAccessViewModel()
     @State private var quickAccessController: QuickAccessPanelController?
+    @State private var largeTypeController: LargeTypeWindowController?
     @State private var appUpdater: AppUpdater
     private let isRunningUnitTests: Bool
 
@@ -77,6 +78,9 @@ struct RealCoffeeApp: App {
                 }
                 guard !isRunningUnitTests else {
                     return
+                }
+                if largeTypeController == nil {
+                    largeTypeController = LargeTypeWindowController(store: store, viewModel: splitViewModel)
                 }
                 if quickAccessController == nil {
                     quickAccessViewModel.onOpenMainWindow = {
@@ -147,6 +151,12 @@ struct RealCoffeeApp: App {
                 }
                 .keyboardShortcut("g", modifiers: .command)
                 .disabled(store.status != .unlocked)
+
+                Button("Show in Large Type") {
+                    splitViewModel.showSelectedPasswordInLargeType(store: store)
+                }
+                .keyboardShortcut("l", modifiers: [.command, .option])
+                .disabled(!splitViewModel.canShowSelectedPasswordInLargeType(store: store))
 
                 Divider()
 

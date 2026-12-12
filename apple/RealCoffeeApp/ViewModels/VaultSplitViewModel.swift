@@ -137,6 +137,29 @@ final class VaultSplitViewModel {
         LargeTypePresentation.fields(of: item)
     }
 
+    func largeTypeField(id: String, of item: FfiVaultItem) -> LargeTypeField? {
+        LargeTypePresentation.fields(of: item).first { $0.id == id }
+    }
+
+    func canShowSelectedPasswordInLargeType(store: VaultStore) -> Bool {
+        guard store.status == .unlocked,
+              let item = selectedItem(in: store)
+        else {
+            return false
+        }
+        return largeTypeField(id: "password", of: item) != nil && isRevealed(item, store: store)
+    }
+
+    func showSelectedPasswordInLargeType(store: VaultStore) {
+        guard canShowSelectedPasswordInLargeType(store: store),
+              let item = selectedItem(in: store),
+              let field = largeTypeField(id: "password", of: item)
+        else {
+            return
+        }
+        showInLargeType(field, of: item, store: store)
+    }
+
     func presentedLargeType(store: VaultStore) -> LargeTypeValue? {
         guard let largeType,
               store.status == .unlocked,
