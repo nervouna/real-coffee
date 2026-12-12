@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Real Coffee popup mockup (#305)</title>
+<style>
+.t-light {
+  --bg: #f6f3ef; --surface: #ffffff; --surface-2: #efeae4; --border: #e2dbd2; --border-strong: #cfc6bb;
+  --text: #1d1915; --muted: #6f665c; --faint: #9a9086;
+  --accent: #7b4a2b; --accent-text: #ffffff; --accent-soft: #f3e7dc; --ring: rgba(123, 74, 43, 0.28);
+  --ok: #2f7a4b; --ok-soft: #e4f2e8; --danger: #b3362e; --danger-soft: #fbe9e7; --warn: #8a5a0b; --warn-soft: #fbf0dc;
+  --digit: #2b5fb4; --symbol: #b3362e; --shadow: 0 1px 2px rgba(40, 28, 16, 0.06);
+  --canvas: #e7e1d9;
+}
+.t-dark {
+  --bg: #16130f; --surface: #201c17; --surface-2: #2a251f; --border: #362f28; --border-strong: #4a4138;
+  --text: #f2ece5; --muted: #a59a8d; --faint: #7a7065;
+  --accent: #d39a6a; --accent-text: #1a120b; --accent-soft: #3a2a1e; --ring: rgba(211, 154, 106, 0.35);
+  --ok: #7fd19c; --ok-soft: #173324; --danger: #f2a199; --danger-soft: #3a1c19; --warn: #f0c472; --warn-soft: #3a2c12;
+  --digit: #8db6ff; --symbol: #f2a199; --shadow: none;
+  --canvas: #0c0a08;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--canvas); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+.board { display: grid; grid-template-columns: repeat(4, 380px); gap: 28px; padding: 28px; width: max-content; }
+.frame { width: 380px; height: 540px; background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.4; border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18); border: 1px solid var(--border); }
+.cap { font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--faint); margin: 0 0 6px 2px; font-weight: 600; }
+.icon { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+
+.top { height: 48px; display: flex; align-items: center; gap: 8px; padding: 0 12px 0 14px; background: var(--surface); border-bottom: 1px solid var(--border); flex: none; }
+.mark { width: 24px; height: 24px; border-radius: 7px; background: var(--accent); color: var(--accent-text); display: grid; place-items: center; }
+.mark .icon { width: 14px; height: 14px; stroke-width: 2; }
+.brand { font-weight: 650; font-size: 13px; }
+.spacer { flex: 1; }
+.chip { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: 11px; font-size: 11px; font-weight: 600; background: var(--surface-2); color: var(--muted); }
+.chip .dot { width: 6px; height: 6px; border-radius: 3px; background: var(--ok); }
+.ib { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; color: var(--muted); border: 0; background: transparent; }
+.ib.on { background: var(--surface-2); color: var(--text); }
+
+.tabs { display: flex; gap: 2px; padding: 0 8px; background: var(--surface); border-bottom: 1px solid var(--border); flex: none; }
+.tab { padding: 9px 8px 8px; font-size: 12px; font-weight: 600; color: var(--muted); border-bottom: 2px solid transparent; }
+.tab.sel { color: var(--text); border-color: var(--accent); }
+
+.body { flex: 1; padding: 14px; display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+.center { justify-content: center; padding: 20px 28px; }
+.title { font-size: 15px; font-weight: 650; margin: 0; }
+.sub { color: var(--muted); font-size: 12px; }
+
+.field { display: flex; flex-direction: column; gap: 5px; }
+.label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.input { height: 34px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); padding: 0 10px; display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.input.focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+.input .ph { color: var(--faint); }
+.input .icon { color: var(--faint); }
+.mono { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+
+.btn { height: 34px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); font-weight: 600; font-size: 13px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+.btn.sm { height: 28px; font-size: 12px; padding: 0 10px; border-radius: 7px; }
+.btn.block { width: 100%; }
+.row-btns { display: flex; gap: 8px; }
+.row-btns .btn { flex: 1; }
+
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); }
+.list > .item + .item { border-top: 1px solid var(--border); }
+.item { display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 12px; min-height: 52px; }
+.item.compact { min-height: 46px; padding: 7px 10px 7px 12px; }
+.av { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; font-weight: 700; font-size: 13px; color: #fff; flex: none; }
+.meta { flex: 1; min-width: 0; }
+.name { font-weight: 600; display: flex; align-items: center; gap: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.name .icon { width: 12px; height: 12px; color: var(--faint); }
+.user { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.acts { display: flex; align-items: center; gap: 2px; }
+.acts .ib .icon { width: 15px; height: 15px; }
+
+.site { display: flex; align-items: center; gap: 8px; }
+.site .host { font-weight: 650; font-size: 13px; }
+.site .count { color: var(--faint); font-size: 12px; }
+
+.totp { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.totp b { font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: 13px; color: var(--text); letter-spacing: 0.06em; font-weight: 600; }
+.ringw { width: 14px; height: 14px; }
+.ringw circle { fill: none; stroke-width: 2.4; }
+.ringw .bgc { stroke: var(--border-strong); }
+.ringw .fg { stroke: var(--accent); stroke-linecap: round; }
+
+.seg { display: flex; background: var(--surface-2); border-radius: 9px; padding: 3px; gap: 3px; }
+.seg span { flex: 1; text-align: center; height: 26px; line-height: 26px; border-radius: 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.seg span.sel { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
+
+.code { display: flex; gap: 6px; justify-content: center; }
+.code span { width: 40px; height: 46px; border-radius: 9px; border: 1px solid var(--border-strong); background: var(--surface); display: grid; place-items: center; font-size: 20px; font-weight: 600; font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+.code span.cur { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+.code .gap { width: 6px; border: 0; background: none; }
+
+.check { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.box { width: 16px; height: 16px; border-radius: 4px; border: 1.5px solid var(--border-strong); background: var(--surface); display: grid; place-items: center; }
+.box.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.box .icon { width: 11px; height: 11px; stroke-width: 2.6; }
+
+.avatar-lg { width: 52px; height: 52px; border-radius: 26px; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; font-weight: 700; font-size: 20px; margin: 0 auto; }
+.who { text-align: center; display: flex; flex-direction: column; gap: 2px; }
+.who .em { font-weight: 650; font-size: 14px; }
+
+.searchrow { display: flex; gap: 8px; }
+.searchrow .input { flex: 1; }
+.filters { display: flex; gap: 6px; }
+.filter { height: 26px; padding: 0 10px; border-radius: 13px; border: 1px solid var(--border); background: var(--surface); font-size: 12px; font-weight: 600; color: var(--muted); display: inline-flex; align-items: center; gap: 4px; }
+.filter.sel { background: var(--text); color: var(--bg); border-color: var(--text); }
+.filter .icon { width: 12px; height: 12px; }
+
+.dhead { display: flex; align-items: center; gap: 10px; }
+.dhead .av { width: 36px; height: 36px; border-radius: 10px; font-size: 15px; }
+.drow { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px; min-height: 50px; }
+.drow + .drow { border-top: 1px solid var(--border); }
+.drow .k { font-size: 11px; color: var(--faint); font-weight: 600; }
+.drow .v { font-size: 13px; }
+.drow .v.mono { letter-spacing: 0.02em; }
+.drow .v.big { font-size: 15px; font-weight: 600; letter-spacing: 0.08em; }
+.drow .v a { color: var(--accent); text-decoration: none; }
+.notes { padding: 10px 12px; font-size: 12px; color: var(--muted); white-space: pre-line; }
+
+.gen-out { padding: 16px 14px 12px; display: flex; flex-direction: column; gap: 12px; }
+.gen-pw { font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: 18px; line-height: 1.45; word-break: break-all; letter-spacing: 0.02em; min-height: 52px; }
+.gen-pw .d { color: var(--digit); }
+.gen-pw .s { color: var(--symbol); }
+.gen-acts { display: flex; gap: 8px; }
+.gen-acts .btn.primary { flex: 1; }
+.slider { display: flex; align-items: center; gap: 12px; }
+.track { flex: 1; height: 4px; border-radius: 2px; background: var(--border-strong); position: relative; }
+.track i { position: absolute; left: 0; top: 0; bottom: 0; width: 38%; border-radius: 2px; background: var(--accent); }
+.track b { position: absolute; left: 38%; top: 50%; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border-strong); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); }
+.val { width: 34px; height: 28px; border-radius: 7px; border: 1px solid var(--border-strong); background: var(--surface); display: grid; place-items: center; font-weight: 600; font-variant-numeric: tabular-nums; }
+.toggles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.tog { height: 32px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface); display: grid; place-items: center; font-family: "SF Mono", ui-monospace, Menlo, monospace; font-weight: 600; color: var(--muted); font-size: 12px; }
+.tog.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+.set-row { display: flex; align-items: center; gap: 10px; padding: 0 12px; min-height: 42px; }
+.set-row + .set-row { border-top: 1px solid var(--border); }
+.set-row .lbl { flex: 1; }
+.set-row .valtxt { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 4px; }
+.set-row .valtxt .icon { width: 12px; height: 12px; }
+.sw { width: 32px; height: 20px; border-radius: 10px; background: var(--border-strong); position: relative; flex: none; }
+.sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 8px; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); }
+.sw.on { background: var(--accent); }
+.sw.on::after { left: 14px; }
+.foot { text-align: center; color: var(--faint); font-size: 11px; margin-top: auto; }
+.err { color: var(--danger); background: var(--danger-soft); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-bean" viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="6.5" ry="8.5" transform="rotate(35 12 12)"/><path d="M8.5 17.5c1.5-2 2-3.5 2-5.5s.6-3.5 3-5.5"/></symbol>
+  <symbol id="i-sync" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9"/><path d="M17 6l3 3"/><path d="M15 8l2 2"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.6"/><path d="M20 4v4.6h-4.6"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-finger" viewBox="0 0 24 24"><path d="M12 11v4a6 6 0 0 1-1 3.3"/><path d="M8 11a4 4 0 0 1 8 0v2"/><path d="M5 9a7.5 7.5 0 0 1 14 1v3"/><path d="M16 16a11 11 0 0 1-1 4"/><path d="M8 14v1a9 9 0 0 1-.8 3.7"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.8l-5.2 2.8 1-5.8-4.3-4.1 5.9-.9z"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></symbol>
+</svg>
+
+<div class="board" id="board"></div>
+
+<template id="tpl">
+  <div class="frame" data-view="signin">
+    <div class="top">
+      <div class="mark"><svg class="icon"><use href="#i-bean"/></svg></div>
+      <span class="brand">Real Coffee</span>
+      <span class="spacer"></span>
+      <button class="ib"><svg class="icon"><use href="#i-gear"/></svg></button>
+    </div>
+    <div class="body center">
+      <h2 class="title">Sign in</h2>
+      <div class="field"><span class="label">Server</span><div class="input"><span>https://vault.example.com</span></div></div>
+      <div class="field"><span class="label">Email</span><div class="input focus"><span>you@example.com</span></div></div>
+      <div class="field"><span class="label">Master password</span><div class="input"><span class="ph">••••••••••••</span><span class="spacer"></span><svg class="icon"><use href="#i-eye"/></svg></div></div>
+      <button class="btn primary block">Sign In</button>
+    </div>
+  </div>
+
+  <div class="frame" data-view="twostep">
+    <div class="top">
+      <div class="mark"><svg class="icon"><use href="#i-bean"/></svg></div>
+      <span class="brand">Real Coffee</span>
+      <span class="spacer"></span>
+      <button class="ib"><svg class="icon"><use href="#i-gear"/></svg></button>
+    </div>
+    <div class="body center">
+      <h2 class="title">Two-step login</h2>
+      <div class="field"><span class="label">Method</span><div class="input"><span>Authenticator app</span><span class="spacer"></span><svg class="icon"><use href="#i-down"/></svg></div></div>
+      <div class="field"><span class="label">Code</span>
+        <div class="code"><span>4</span><span>8</span><span>2</span><span class="gap"></span><span class="cur">9</span><span></span><span></span></div>
+      </div>
+      <label class="check"><span class="box on"><svg class="icon"><use href="#i-check"/></svg></span>Remember this device</label>
+      <div class="row-btns"><button class="btn">Cancel</button><button class="btn primary">Continue</button></div>
+    </div>
+  </div>
+
+  <div class="frame" data-view="unlock">
+    <div class="top">
+      <div class="mark"><svg class="icon"><use href="#i-bean"/></svg></div>
+      <span class="brand">Real Coffee</span>
+      <span class="spacer"></span>
+      <span class="chip"><span class="dot"></span>Desktop Bridge</span>
+      <button class="ib"><svg class="icon"><use href="#i-gear"/></svg></button>
+    </div>
+    <div class="body center">
+      <div class="avatar-lg">Y</div>
+      <div class="who"><span class="em">you@example.com</span><span class="sub">vault.example.com</span></div>
+      <div class="field"><span class="label">Master password</span><div class="input focus"><span class="ph">••••••••</span><span class="spacer"></span><svg class="icon"><use href="#i-eye"/></svg></div></div>
+      <button class="btn primary block">Unlock</button>
+      <button class="btn block"><svg class="icon"><use href="#i-finger"/></svg>Unlock with Touch ID</button>
+    </div>
+  </div>
+
+  <div class="frame" data-view="matches">
+    <div class="top">
+      <div class="mark"><svg class="icon"><use href="#i-bean"/></svg></div>
+      <span class="brand">Real Coffee</span>
+      <span class="spacer"></span>
+      <span class="chip"><span class="dot"></span>Desktop Bridge</span>
+      <button class="ib"><svg class="icon"><use href="#i-sync"/></svg></button>
+      <button class="ib"><svg class="icon"><use href="#i-lock"/></svg></button>
+    </div>
+    <nav class="tabs"><span class="tab sel">This Site</span><span class="tab">Vault</span><span class="tab">Generator</span><span class="tab">Watchtower</span><span class="spacer"></span><span class="ib"><svg class="icon"><use href="#i-gear"/></svg></span></nav>
+    <div class="body">
+      <div class="site"><span class="av" style="background:#24292f;width:22px;height:22px;border-radius:6px;font-size:11px">G</span><span class="host">github.com</span><span class="count">3</span><span class="spacer"></span><button class="btn sm ghost"><svg class="icon"><use href="#i-plus"/></svg>New</button></div>
+      <div class="card list">
+        <div class="item">
+          <span class="av" style="background:#24292f">G</span>
+          <div class="meta"><div class="name">GitHub</div><div class="user">you@example.com</div>
+            <div class="totp"><svg class="ringw" viewBox="0 0 16 16"><circle class="bgc" cx="8" cy="8" r="6"/><circle class="fg" cx="8" cy="8" r="6" stroke-dasharray="37.7" stroke-dashoffset="13" transform="rotate(-90 8 8)"/></svg><b>482 913</b></div>
+          </div>
+          <div class="acts"><button class="ib"><svg class="icon"><use href="#i-user"/></svg></button><button class="ib"><svg class="icon"><use href="#i-key"/></svg></button><button class="btn sm primary">Fill</button></div>
+        </div>
+        <div class="item">
+          <span class="av" style="background:#24292f">G</span>
+          <div class="meta"><div class="name">GitHub (work)<svg class="icon"><use href="#i-lock"/></svg></div><div class="user">you@company.example</div></div>
+          <div class="acts"><button class="ib"><svg class="icon"><use href="#i-user"/></svg></button><button class="ib"><svg class="icon"><use href="#i-key"/></svg></button><button class="btn sm">Fill</button></div>
+        </div>
+        <div class="item">
+          <span class="av" style="background:#6e5494">G</span>
+          <div class="meta"><div class="name">GitHub bot</div><div class="user">ci-bot</div></div>
+          <div class="acts"><button class="ib"><svg class="icon"><use href="#i-user"/></svg></button><button class="ib"><svg class="icon"><use href="#i-key"/></svg></button><button class="btn sm">Fill</button></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="frame" data-view="vault">
+    <div class="top">
+      <div class="mark"><svg class="icon"><use href="#i-bean"/></svg></div>
+      <span class="brand">Real Coffee</span>
+      <span class="spacer"></span>
+      <span class="chip"><span class="dot"></span>Desktop Bridge</span>
+      <button class="ib"><svg class="icon"><use href="#i-sync"/></svg></button>
+      <button class="ib"><svg class="icon"><use href="#i-lock"/></svg></button>
+    </div>
+    <nav class="tabs"><span class="tab">This Site</span><span class="tab sel">Vault</span><span class="tab">Generator</span><span class="tab">Watchtower</span><span class="spacer"></span><span class="ib"><svg class="icon"><use href="#i-gear"/></svg></span></nav>
+    <div class="body">
+      <div class="searchrow"><div class="input"><svg class="icon"><use href="#i-search"/></svg><span class="ph">Search</span></div><button class="btn" style="width:34px;padding:0"><svg class="icon"><use href="#i-plus"/></svg></button></div>
+      <div class="filters"><span class="filter sel">All</span><span class="filter"><svg class="icon"><use href="#i-star"/></svg>Favorites</span><span class="filter">Logins</span><span class="filter">Folder<svg class="icon"><use href="#i-down"/></svg></span></div>
+      <div class="card list">
+        <div class="item compact"><span class="av" style="background:#0f9d58">A</span><div class="meta"><div class="name">Apple ID</div><div class="user">you@example.com</div></div><svg class="icon" style="color:var(--faint)"><use href="#i-chev"/></svg></div>
+        <div class="item compact"><span class="av" style="background:#c2410c">B</span><div class="meta"><div class="name">Bank<svg class="icon"><use href="#i-lock"/></svg></div><div class="user">•••• 4021</div></div><svg class="icon" style="color:var(--faint)"><use href="#i-chev"/></svg></div>
+        <div class="item compact"><span class="av" style="background:#24292f">G</span><div class="meta"><div class="name">GitHub</div><div class="user">you@example.com</div></div><svg class="icon" style="color:var(--faint)"><use href="#i-chev"/></svg></div>
+        <div class="item compact"><span class="av" style="background:#7b4a2b">H</span><div class="meta"><div class="name">Home Wi-Fi</div><div class="user">Secure note</div></div><svg class="icon" style="color:var(--faint)"><use href="#i-chev"/></svg></div>
+        <div class="item compact"><span class="av" style="background:#2563eb">S</span><div class="meta"><div class="name">Server SSH</div><div class="user">SSH key</div></div><svg class="icon" style="color:var(--faint)"><use href="#i-chev"/></svg></div>
+        <div class="item compact"><span class="av" style="background:#9333ea">V</span><div class="meta"><div class="name">Vaultwarden admin</div><div class="user">admin</div></div><svg class="icon" style="color:var(--faint)"><use href="#i-chev"/></svg></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="frame" data-view="detail">
+    <div class="top">
+      <div class="mark"><svg class="icon"><use href="#i-bean"/></svg></div>
+      <span class="brand">Real Coffee</span>
+      <span class="spacer"></span>
+      <span class="chip"><span class="dot"></span>Desktop Bridge</span>
+      <button class="ib"><svg class="icon"><use href="#i-sync"/></svg></button>
+      <button class="ib"><svg class="icon"><use href="#i-lock"/></svg></button>
+    </div>
+    <nav class="tabs"><span class="tab">This Site</span><span class="tab sel">Vault</span><span class="tab">Generator</span><span class="tab">Watchtower</span><span class="spacer"></span><span class="ib"><svg class="icon"><use href="#i-gear"/></svg></span></nav>
+    <div class="body">
+      <div class="dhead"><button class="ib"><svg class="icon"><use href="#i-back"/></svg></button><span class="av" style="background:#24292f">G</span><div class="meta"><div class="name" style="font-size:15px">GitHub</div><div class="user">Personal</div></div><button class="btn sm"><svg class="icon"><use href="#i-pencil"/></svg>Edit</button></div>
+      <div class="card">
+        <div class="drow"><div class="meta"><div class="k">Username</div><div class="v">you@example.com</div></div><button class="ib"><svg class="icon"><use href="#i-copy"/></svg></button></div>
+        <div class="drow"><div class="meta"><div class="k">Password</div><div class="v mono">••••••••••••••••</div></div><button class="ib"><svg class="icon"><use href="#i-eye"/></svg></button><button class="ib"><svg class="icon"><use href="#i-copy"/></svg></button></div>
+        <div class="drow"><div class="meta"><div class="k">Verification code</div><div class="v mono big">482 913</div></div><svg class="ringw" viewBox="0 0 16 16" style="width:18px;height:18px"><circle class="bgc" cx="8" cy="8" r="6"/><circle class="fg" cx="8" cy="8" r="6" stroke-dasharray="37.7" stroke-dashoffset="13" transform="rotate(-90 8 8)"/></svg><button class="ib"><svg class="icon"><use href="#i-copy"/></svg></button></div>
+        <div class="drow"><div class="meta"><div class="k">Website</div><div class="v"><a>github.com</a></div></div><button class="ib"><svg class="icon"><use href="#i-ext"/></svg></button><button class="ib"><svg class="icon"><use href="#i-copy"/></svg></button></div>
+      </div>
+      <div class="card"><div class="notes">Recovery codes are in the safe.</div></div>
+      <button class="btn primary block" style="margin-top:auto">Fill on github.com</button>
+    </div>
+  </div>
+
+  <div class="frame" data-view="generator">
+    <div class="top">
+      <div class="mark"><svg class="icon"><use href="#i-bean"/></svg></div>
+      <span class="brand">Real Coffee</span>
+      <span class="spacer"></span>
+      <span class="chip"><span class="dot"></span>Desktop Bridge</span>
+      <button class="ib"><svg class="icon"><use href="#i-sync"/></svg></button>
+      <button class="ib"><svg class="icon"><use href="#i-lock"/></svg></button>
+    </div>
+    <nav class="tabs"><span class="tab">This Site</span><span class="tab">Vault</span><span class="tab sel">Generator</span><span class="tab">Watchtower</span><span class="spacer"></span><span class="ib"><svg class="icon"><use href="#i-gear"/></svg></span></nav>
+    <div class="body">
+      <div class="seg"><span class="sel">Password</span><span>Passphrase</span></div>
+      <div class="card gen-out">
+        <div class="gen-pw">kX<span class="d">7</span>vR<span class="s">#</span>qmT<span class="d">2</span>wLp<span class="s">!</span>z<span class="d">9</span>NcHe<span class="s">$</span>bY</div>
+        <div class="gen-acts"><button class="btn"><svg class="icon"><use href="#i-refresh"/></svg></button><button class="btn primary"><svg class="icon"><use href="#i-copy"/></svg>Copy</button></div>
+      </div>
+      <div class="field"><span class="label">Length</span><div class="slider"><div class="track"><i></i><b></b></div><span class="val">20</span></div></div>
+      <div class="field"><span class="label">Characters</span><div class="toggles"><span class="tog on">A-Z</span><span class="tog on">a-z</span><span class="tog on">0-9</span><span class="tog on">!@#</span></div></div>
+    </div>
+  </div>
+
+  <div class="frame" data-view="settings">
+    <div class="top">
+      <div class="mark"><svg class="icon"><use href="#i-bean"/></svg></div>
+      <span class="brand">Real Coffee</span>
+      <span class="spacer"></span>
+      <span class="chip"><span class="dot"></span>Desktop Bridge</span>
+      <button class="ib"><svg class="icon"><use href="#i-sync"/></svg></button>
+      <button class="ib"><svg class="icon"><use href="#i-lock"/></svg></button>
+    </div>
+    <nav class="tabs"><span class="tab">This Site</span><span class="tab">Vault</span><span class="tab">Generator</span><span class="tab">Watchtower</span><span class="spacer"></span><span class="ib on"><svg class="icon"><use href="#i-gear"/></svg></span></nav>
+    <div class="body">
+      <div><div class="cap">Connection</div>
+        <div class="card">
+          <div class="set-row"><span class="lbl">Server</span><span class="valtxt">vault.example.com</span></div>
+          <div class="set-row"><span class="lbl">Transport</span><span class="valtxt">Auto<svg class="icon"><use href="#i-down"/></svg></span></div>
+        </div>
+      </div>
+      <div><div class="cap">Autofill</div>
+        <div class="card">
+          <div class="set-row"><span class="lbl">Inline autofill menu</span><span class="sw on"></span></div>
+          <div class="set-row"><span class="lbl">Autofill on page load</span><span class="sw"></span></div>
+          <div class="set-row"><span class="lbl">Ask to save new logins</span><span class="sw on"></span></div>
+          <div class="set-row"><span class="lbl">Copy TOTP after fill</span><span class="sw on"></span></div>
+          <div class="set-row"><span class="lbl">URI match</span><span class="valtxt">Base domain<svg class="icon"><use href="#i-down"/></svg></span></div>
+        </div>
+      </div>
+      <div class="foot">0.1.0-m7.31</div>
+    </div>
+  </div>
+</template>
+
+<script>
+const theme = location.hash === "#dark" ? "t-dark" : "t-light";
+document.body.className = theme;
+document.getElementById("board").appendChild(document.getElementById("tpl").content.cloneNode(true));
+</script>
+</body>
+</html>
