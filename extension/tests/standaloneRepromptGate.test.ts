@@ -707,7 +707,7 @@ function chromeEvent<Args extends unknown[]>() {
   };
 }
 
-function popupWindowFixture(options: { wire?: boolean } = {}) {
+function popupWindowFixture() {
   const onCommitted = chromeEvent<[{ tabId: number; frameId: number; url: string }]>();
   const onTabRemoved = chromeEvent<[number, { windowId: number; isWindowClosing: boolean }]>();
   const onWindowRemoved = chromeEvent<[number]>();
@@ -734,9 +734,7 @@ function popupWindowFixture(options: { wire?: boolean } = {}) {
     windows: { onRemoved: onWindowRemoved },
   };
   assert.ok(ctx.router.repromptGate);
-  if (options.wire !== false) {
-    wireRepromptLifecycle(ctx.router.repromptGate, events);
-  }
+  wireRepromptLifecycle(ctx.router.repromptGate, events);
   const ceremonyOf = (index: number) => {
     const createData = created[index];
     assert.ok(createData);
