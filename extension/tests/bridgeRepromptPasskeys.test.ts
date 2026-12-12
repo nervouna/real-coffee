@@ -712,6 +712,8 @@ test("closing the window, locking or a changed caller document ends the fallback
       true,
     ],
     ["idle lock", { during: async (ctx) => ctx.router.handleAlarm(IDLE_LOCK_ALARM) }, true],
+    ["desktop lock pushed by the host", { during: async (ctx) => ctx.hosts.current.pushLocked() }, true],
+    ["host disconnected", { during: async (ctx) => ctx.hosts.current.port.exit() }, true],
     ["frame navigated", { during: async (ctx) => ctx.router.repromptGate?.frameNavigated(5, 0) }, true],
     [
       "document gone before the window",
@@ -760,6 +762,27 @@ test("closing the window, locking or a changed caller document ends the fallback
 
   for (const [label, message] of fallbackRequests) {
     let ctx: Ctx | null = null;
+    ctx = nativeRouterFixture({ touchId: "unavailable", duringVerify: () => ctx?.hosts.current.pushLocked() });
+    await ctx.ready();
+    const box = pending(ctx.router.handleRuntimeMessage(message, contentPage));
+    await settle();
+    const right = await ctx.router.handleRuntimeMessage(
+      submission(ctx.opened[0], FAKE_HOST_MASTER_PASSWORD),
+      repromptWindow,
+    );
+    assert.equal(right.ok, false, label);
+    await settle();
+    assert.equal(box.response?.ok, false, label);
+    if (box.response && !box.response.ok) {
+      assert.equal(box.response.error.code, "repromptRequired", label);
+    }
+    assert.deepEqual(ctx.closed, [101], label);
+    assert.deepEqual(passwordPasskeyFrames(ctx), [], label);
+    assert.deepEqual(ctx.signed, [], label);
+  }
+
+  for (const [label, message] of fallbackRequests) {
+    let ctx: Ctx | null = null;
     ctx = nativeRouterFixture({ touchId: "unavailable", duringVerify: () => ctx?.setLookup(changed) });
     await ctx.ready();
     const box = pending(ctx.router.handleRuntimeMessage(message, contentPage));
@@ -776,6 +799,37 @@ test("closing the window, locking or a changed caller document ends the fallback
     }
     assert.deepEqual(passwordPasskeyFrames(ctx), [], label);
     assert.deepEqual(ctx.signed, [], label);
+  }
+});
+
+test("a desktop lock while the caller document is checked, before the window or before the resend, sends no password-carrying passkey frame", async () => {
+  for (const [label, message] of fallbackRequests) {
+    for (const lockOnLookup of [1, 2]) {
+      const where = `${label}: lock on lookup ${lockOnLookup}`;
+      const ctx = nativeRouterFixture({ touchId: "unavailable" });
+      await ctx.ready();
+      let lookups = 0;
+      ctx.setLookup(async (tabId, frameId) => {
+        lookups += 1;
+        if (lookups === lockOnLookup) {
+          ctx.hosts.current.pushLocked();
+        }
+        return documentOf(tabId, frameId);
+      });
+      const box = pending(ctx.router.handleRuntimeMessage(message, contentPage));
+      await settle();
+      if (lockOnLookup === 2) {
+        await ctx.router.handleRuntimeMessage(submission(ctx.opened[0], FAKE_HOST_MASTER_PASSWORD), repromptWindow);
+        await settle();
+      }
+      assert.equal(ctx.opened.length, lockOnLookup === 1 ? 0 : 1, where);
+      assert.equal(box.response?.ok, false, where);
+      if (box.response && !box.response.ok) {
+        assert.equal(box.response.error.code, "repromptRequired", where);
+      }
+      assert.deepEqual(passwordPasskeyFrames(ctx), [], where);
+      assert.deepEqual(ctx.signed, [], where);
+    }
   }
 });
 

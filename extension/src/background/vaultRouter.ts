@@ -588,30 +588,44 @@ export class VaultRouter {
     if (guarded === null) {
       return send();
     }
+    const gate = this.repromptGate;
+    let hostLocked = false;
+    const stopWatching = native.onHostEvent(() => {
+      hostLocked = true;
+      gate?.locked();
+    });
     try {
-      return await send({ biometric: true });
-    } catch (error) {
-      if (
-        !(error instanceof VaultError && error.code === "biometricsUnavailable") ||
-        !caller ||
-        !this.repromptGate
-      ) {
-        throw error;
+      try {
+        return await send({ biometric: true });
+      } catch (error) {
+        if (!(error instanceof VaultError && error.code === "biometricsUnavailable") || !caller || !gate) {
+          throw error;
+        }
       }
+      await this.assertCallerDocument(caller);
+      this.assertHostStillUnlocked(hostLocked);
+      const masterPassword = await gate.request(
+        {
+          tabId: caller.tabId,
+          frameId: caller.frameId,
+          itemId: guarded.itemId,
+          origin: caller.origin,
+          itemName: guarded.itemName,
+        },
+        (candidate) => native.verifyMasterPassword(candidate).then(() => undefined),
+      );
+      await this.assertCallerDocument(caller);
+      this.assertHostStillUnlocked(hostLocked);
+      return await send({ masterPassword });
+    } finally {
+      stopWatching();
     }
-    await this.assertCallerDocument(caller);
-    const masterPassword = await this.repromptGate.request(
-      {
-        tabId: caller.tabId,
-        frameId: caller.frameId,
-        itemId: guarded.itemId,
-        origin: caller.origin,
-        itemName: guarded.itemName,
-      },
-      (candidate) => native.verifyMasterPassword(candidate).then(() => undefined),
-    );
-    await this.assertCallerDocument(caller);
-    return send({ masterPassword });
+  }
+
+  private assertHostStillUnlocked(hostLocked: boolean): void {
+    if (hostLocked) {
+      throw new VaultError("repromptRequired", "The desktop vault locked during the master password check");
+    }
   }
 
   private async assertCallerDocument(caller: ContentCaller): Promise<void> {
