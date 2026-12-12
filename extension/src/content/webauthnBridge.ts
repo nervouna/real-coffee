@@ -1,5 +1,4 @@
 import {
-  requiresReprompt,
   type ActiveVaultTransport,
   type PasskeySummary,
   type UserVerificationPreference,
@@ -480,14 +479,14 @@ export class WebAuthnBridge {
     }
 
     const itemsRes = await this.sendRuntimeMessage({
-      type: "vault:listItemsForUri",
+      type: "vault:listPasskeyTargets",
       uri: originCtx.origin,
     });
     if (signal.aborted || this.destroyed) {
       return null;
     }
     const existingLogins = itemsRes.ok
-      ? itemsRes.result.items.filter((item) => item.cipherType === "login" && !requiresReprompt(item))
+      ? itemsRes.result.items
       : [];
 
     const decision = await this.withAbortCancellation(signal, () =>

@@ -734,21 +734,25 @@ test("WebAuthn bridge never answers InvalidStateError for an RP ID outside the o
   }
 });
 
-test("WebAuthn bridge never offers or defaults a reprompt login as the passkey creation target", async () => {
+test("WebAuthn bridge offers exactly the logins the router lists as passkey targets", async () => {
   const restore = installDomGlobals();
   try {
     const guarded = { ...makeSummary("guarded-bob", "Guarded"), username: "bob", reprompt: 1 };
     const plainBob = { ...makeSummary("plain-bob", "Plain"), username: "bob" };
     const other = { ...makeSummary("other", "Other"), username: "carol" };
     for (const c of [
-      { items: [guarded, other], offered: ["other", "__new__"], expectedTarget: null },
-      { items: [guarded, plainBob], offered: ["plain-bob", "__new__"], expectedTarget: "plain-bob" },
+      { items: [other], offered: ["other", "__new__"], expectedTarget: null },
+      {
+        items: [guarded, plainBob],
+        offered: ["guarded-bob", "plain-bob", "__new__"],
+        expectedTarget: "guarded-bob",
+      },
     ]) {
       const harness = makeBridge(makeWindow("https://app.example.com", "app.example.com"), (req) => {
         if (req.type === "vault:listPasskeysForRp") {
           return { ok: true, result: { passkeys: [] } };
         }
-        if (req.type === "vault:listItemsForUri") {
+        if (req.type === "vault:listPasskeyTargets") {
           return { ok: true, result: { items: c.items } };
         }
         return unlockedVault(req);

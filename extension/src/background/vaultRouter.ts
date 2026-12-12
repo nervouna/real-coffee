@@ -384,12 +384,36 @@ export class VaultRouter {
     native: NativeClient = this.nativeClient,
   ): Promise<VaultItemSummary[]> {
     const route = await this.resolveRoute(native);
+    return this.listItemsForUriOnRoute(route, uri, matchMode, native);
+  }
+
+  private async listItemsForUriOnRoute(
+    route: ResolvedRoute,
+    uri: string,
+    matchMode: UriMatchMode | undefined,
+    native: NativeClient,
+  ): Promise<VaultItemSummary[]> {
     const effectiveMode = matchMode ?? (await this.settingsStore.load()).defaultUriMatchMode;
-    const items =
-      route.transport === "native"
-        ? await native.listItemsForUri(uri, effectiveMode)
-        : await this.standaloneVault.listItemsForUri(uri, effectiveMode);
-    return items;
+    return route.transport === "native"
+      ? native.listItemsForUri(uri, effectiveMode)
+      : this.standaloneVault.listItemsForUri(uri, effectiveMode);
+  }
+
+  async listPasskeyTargets(
+    uri: string,
+    native: NativeClient = this.nativeClient,
+  ): Promise<VaultItemSummary[]> {
+    const route = await this.resolveRoute(native);
+    const items = await this.listItemsForUriOnRoute(route, uri, undefined, native);
+    return items
+      .filter(
+        (item) =>
+          item.cipherType === "login" &&
+          item.domainMatched === true &&
+          item.isApiCredential !== true &&
+          (route.transport === "native" || !requiresReprompt(item)),
+      )
+      .map(({ subtitle: _subtitle, ...rest }) => rest as VaultItemSummary);
   }
 
   async searchItems(
@@ -791,6 +815,9 @@ export class VaultRouter {
             .filter((item) => item.domainMatched === true && item.isApiCredential !== true)
             .map(({ subtitle: _subtitle, ...rest }) => rest as VaultItemSummary),
         };
+      case "vault:listPasskeyTargets":
+        assertSameOrigin(caller, message.uri, "uri");
+        return { items: await this.listPasskeyTargets(caller.url, native) };
       case "vault:getItem": {
         const id = await this.requireMatchingItem(caller, message.id, native);
         const item = await this.getItem(id, { recordUsage: message.recordUsage === true }, native);
@@ -1050,6 +1077,8 @@ export class VaultRouter {
         return this.lock(native);
       case "vault:requestQuickFill":
         throw new VaultError("forbidden", "Quick fill can only be requested by a content frame");
+      case "vault:listPasskeyTargets":
+        throw new VaultError("forbidden", "Passkey targets can only be requested by a content frame");
       case "vault:sync":
         return this.sync(native);
       case "vault:listItemsForUri":
