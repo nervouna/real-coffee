@@ -28,14 +28,17 @@ export interface RepromptCeremonyDescription {
   itemName: string;
 }
 
+export type RepromptVerifier = (masterPassword: string) => Promise<void>;
+
 export interface RepromptVerificationGateOptions {
   opener: RepromptWindowOpener;
-  verify: (masterPassword: string) => Promise<void>;
+  verify: RepromptVerifier;
 }
 
 interface Ceremony extends RepromptCeremonyTarget {
   windowId: number | null;
-  resolve: () => void;
+  verify: RepromptVerifier;
+  resolve: (masterPassword: string) => void;
   reject: (error: VaultError) => void;
 }
 
@@ -56,7 +59,7 @@ function redacted(error: unknown, masterPassword: string): VaultError {
 
 export class RepromptVerificationGate {
   private readonly opener: RepromptWindowOpener;
-  private readonly verify: (masterPassword: string) => Promise<void>;
+  private readonly verify: RepromptVerifier;
   private readonly ceremonies = new Map<string, Ceremony>();
 
   constructor(options: RepromptVerificationGateOptions) {
@@ -64,10 +67,10 @@ export class RepromptVerificationGate {
     this.verify = options.verify;
   }
 
-  request(target: RepromptCeremonyTarget): Promise<void> {
+  request(target: RepromptCeremonyTarget, verify?: RepromptVerifier): Promise<string> {
     this.cancelWhere((ceremony) => ceremony.tabId === target.tabId && ceremony.frameId === target.frameId);
     const ceremonyId = crypto.randomUUID();
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<string>((resolve, reject) => {
       const ceremony: Ceremony = {
         tabId: target.tabId,
         frameId: target.frameId,
@@ -75,6 +78,7 @@ export class RepromptVerificationGate {
         origin: target.origin,
         itemName: target.itemName,
         windowId: null,
+        verify: verify ?? this.verify,
         resolve,
         reject,
       };
@@ -117,7 +121,7 @@ export class RepromptVerificationGate {
       throw notPending();
     }
     try {
-      await this.verify(masterPassword);
+      await ceremony.verify(masterPassword);
     } catch (error) {
       throw redacted(error, masterPassword);
     }
@@ -128,7 +132,7 @@ export class RepromptVerificationGate {
     if (ceremony.windowId !== null) {
       this.closeWindow(ceremony.windowId);
     }
-    ceremony.resolve();
+    ceremony.resolve(masterPassword);
     return { verified: true };
   }
 
