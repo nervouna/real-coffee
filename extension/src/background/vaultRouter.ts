@@ -39,7 +39,12 @@ import { SettingsStore } from "../vault/storage.ts";
 import { WasmClient, fromWasmVaultItem } from "../wasm/client.ts";
 import { validatedRpIdForOrigin } from "../shared/webauthn.ts";
 import { dispatchQuickFill, pushQuickFill, selectQuickFillFrames } from "./quickFill.ts";
-import { getTabFrames, selectMatchingFrameIds, type TabFrame } from "../shared/frames.ts";
+import {
+  getFrameDocumentId,
+  getTabFrames,
+  selectMatchingFrameIds,
+  type TabFrame,
+} from "../shared/frames.ts";
 import {
   CLIPBOARD_CLEAR_ALARM,
   ClipboardService,
@@ -72,6 +77,7 @@ export interface VaultRouterOptions {
   clipboard?: ClipboardService;
   runtimeIdentity?: RuntimeIdentity;
   getFrames?: (tabId: number) => Promise<TabFrame[]>;
+  currentDocumentId?: (tabId: number, frameId: number) => Promise<string | null>;
   getActiveTabId?: () => Promise<number | undefined>;
   sendToFrame?: (
     tabId: number,
@@ -153,6 +159,7 @@ export class VaultRouter {
   private readonly clipboard: ClipboardService;
   private readonly runtimeIdentity: RuntimeIdentity | undefined;
   private readonly getFrames: (tabId: number) => Promise<TabFrame[]>;
+  private readonly currentDocumentId: (tabId: number, frameId: number) => Promise<string | null>;
   private readonly getActiveTabId: () => Promise<number | undefined>;
   private readonly now: () => number;
   private readonly pendingQuickFill = new Map<number, number>();
@@ -179,6 +186,7 @@ export class VaultRouter {
       });
     this.runtimeIdentity = options.runtimeIdentity ?? defaultRuntimeIdentity();
     this.getFrames = options.getFrames ?? getTabFrames;
+    this.currentDocumentId = options.currentDocumentId ?? getFrameDocumentId;
     this.getActiveTabId = options.getActiveTabId ?? defaultActiveTabId;
     this.sendToFrame = options.sendToFrame ?? defaultSendToFrame;
     this.now = options.now ?? Date.now;
@@ -549,9 +557,29 @@ export class VaultRouter {
           "Passkeys on items that require the master password are not available in the browser",
         );
       }
+      await this.assertCallerDocument(caller);
       await this.repromptGate.request({ tabId: caller.tabId, frameId: caller.frameId, itemId });
+      await this.assertCallerDocument(caller);
     }
     return false;
+  }
+
+  private async assertCallerDocument(caller: ContentCaller): Promise<void> {
+    const expected = caller.documentId;
+    let current: string | null = null;
+    if (typeof expected === "string" && expected.length > 0) {
+      try {
+        current = await this.currentDocumentId(caller.tabId, caller.frameId);
+      } catch {
+        current = null;
+      }
+    }
+    if (current === null || current !== expected) {
+      throw new VaultError(
+        "repromptRequired",
+        "The page that asked for this passkey could not be confirmed",
+      );
+    }
   }
 
   private async resolvePasskeyItem(

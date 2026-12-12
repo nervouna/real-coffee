@@ -14,6 +14,7 @@ export interface SenderLike {
   origin?: string;
   frameId?: number;
   tab?: { id?: number };
+  documentId?: unknown;
 }
 
 export interface RuntimeIdentity {
@@ -27,6 +28,7 @@ export interface ContentCaller {
   frameId: number;
   url: string;
   origin: string;
+  documentId?: string;
 }
 
 export interface RepromptPageCaller {
@@ -120,13 +122,17 @@ export function classifySender(
     if (sender.origin !== parsed.origin) {
       return null;
     }
-    return {
+    const caller: ContentCaller = {
       kind: "content",
       tabId,
       frameId: typeof sender.frameId === "number" ? sender.frameId : 0,
       url: parsed.href,
       origin: parsed.origin,
     };
+    if (typeof sender.documentId === "string" && sender.documentId.length > 0) {
+      caller.documentId = sender.documentId;
+    }
+    return caller;
   }
   if (typeof sender.url === "string" && identity.baseUrl && sender.url.startsWith(identity.baseUrl)) {
     return { kind: "privileged" };

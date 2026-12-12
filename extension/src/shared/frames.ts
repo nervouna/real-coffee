@@ -46,6 +46,18 @@ export async function selectMatchingFrameIds(
   return selected;
 }
 
+export async function getFrameDocumentId(tabId: number, frameId: number): Promise<string | null> {
+  if (typeof chrome === "undefined" || !chrome.webNavigation?.getFrame) {
+    return null;
+  }
+  try {
+    const frame = await chrome.webNavigation.getFrame({ tabId, frameId });
+    return typeof frame?.documentId === "string" && frame.documentId.length > 0 ? frame.documentId : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getTabFrames(tabId: number): Promise<TabFrame[]> {
   if (typeof chrome === "undefined" || !chrome.webNavigation?.getAllFrames) {
     return [];
