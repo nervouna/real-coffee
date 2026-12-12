@@ -18,6 +18,24 @@ import {
 } from "./content/domShim.ts";
 
 type SubmitResponse = RuntimeResponseFor<"vault:submitRepromptVerification">;
+type DescribeResponse = RuntimeResponseFor<"vault:describeRepromptCeremony">;
+type DescribeRequest = { type: "vault:describeRepromptCeremony"; ceremonyId: string };
+
+interface DescribeDeferred {
+  promise: Promise<DescribeResponse>;
+  resolve: (value: DescribeResponse) => void;
+  reject: (error: unknown) => void;
+}
+
+function describeDeferred(): DescribeDeferred {
+  let resolve!: (value: DescribeResponse) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<DescribeResponse>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 interface Deferred {
   promise: Promise<SubmitResponse>;
@@ -42,6 +60,8 @@ interface Harness {
   search: string;
   sent: RepromptSubmitRequest[];
   pending: Deferred[];
+  described: DescribeRequest[];
+  describing: DescribeDeferred[];
   closeCalls: number;
   teardown: () => void;
 }
@@ -61,6 +81,8 @@ function mount(search: string): Harness {
     search,
     sent: [] as RepromptSubmitRequest[],
     pending: [] as Deferred[],
+    described: [] as DescribeRequest[],
+    describing: [] as DescribeDeferred[],
     closeCalls: 0,
   } as Harness;
   harness.controller = mountRepromptPage(root as unknown as HTMLElement, {
@@ -69,6 +91,12 @@ function mount(search: string): Harness {
       harness.sent.push(request);
       const next = deferred();
       harness.pending.push(next);
+      return next.promise;
+    },
+    describe: (request) => {
+      harness.described.push(request);
+      const next = describeDeferred();
+      harness.describing.push(next);
       return next.promise;
     },
     closeWindow: () => {
@@ -80,6 +108,15 @@ function mount(search: string): Harness {
     restore();
   };
   return harness;
+}
+
+const DESCRIPTION = { origin: "https://example.com", itemName: "Example login" };
+
+async function mountReady(search: string): Promise<Harness> {
+  const h = mount(search);
+  h.describing[0]?.resolve({ ok: true, result: DESCRIPTION });
+  await settle();
+  return h;
 }
 
 function field(h: Harness): MockHTMLInputElement {
@@ -152,8 +189,8 @@ function serializeDom(node: MockNode): string {
   return parts.join("|");
 }
 
-test("reprompt page renders one password field with Confirm and Cancel", () => {
-  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-1`);
+test("reprompt page renders one password field with Confirm and Cancel", async () => {
+  const h = await mountReady(`?${CEREMONY_ID_PARAM}=ceremony-1`);
   try {
     const input = field(h);
     assert.equal(input.type, "password");
@@ -169,7 +206,7 @@ test("reprompt page renders one password field with Confirm and Cancel", () => {
 });
 
 test("Confirm sends one submit with the URL's ceremony id and clears the field before the answer", async () => {
-  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-1`);
+  const h = await mountReady(`?${CEREMONY_ID_PARAM}=ceremony-1`);
   try {
     typePassword(h, "correct horse");
     const notPrevented = confirm(h);
@@ -194,7 +231,7 @@ test("Confirm sends one submit with the URL's ceremony id and clears the field b
 });
 
 test("authFailed shows the wrong-password message, keeps the form enabled and focuses the empty field", async () => {
-  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-1`);
+  const h = await mountReady(`?${CEREMONY_ID_PARAM}=ceremony-1`);
   try {
     typePassword(h, "wrong");
     confirm(h);
@@ -223,7 +260,7 @@ for (const [label, answer] of [
   ["an undefined answer", undefined],
 ] as const) {
   test(`${label} shows that the request is no longer active and disables the form`, async () => {
-    const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-1`);
+    const h = await mountReady(`?${CEREMONY_ID_PARAM}=ceremony-1`);
     try {
       typePassword(h, "pw");
       confirm(h);
@@ -241,7 +278,7 @@ for (const [label, answer] of [
 }
 
 test("a rejected send shows that the request is no longer active and disables the form", async () => {
-  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-1`);
+  const h = await mountReady(`?${CEREMONY_ID_PARAM}=ceremony-1`);
   try {
     typePassword(h, "pw");
     confirm(h);
@@ -254,8 +291,8 @@ test("a rejected send shows that the request is no longer active and disables th
   }
 });
 
-test("Cancel closes the window and sends nothing", () => {
-  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-1`);
+test("Cancel closes the window and sends nothing", async () => {
+  const h = await mountReady(`?${CEREMONY_ID_PARAM}=ceremony-1`);
   try {
     typePassword(h, "typed but cancelled");
     button(h, "reprompt-cancel").click();
@@ -277,6 +314,7 @@ for (const search of ["", `?${CEREMONY_ID_PARAM}=`, "?other=1"]) {
       typePassword(h, "pw");
       confirm(h);
       assert.equal(h.sent.length, 0);
+      assert.equal(h.described.length, 0);
       assert.equal(h.closeCalls, 0);
     } finally {
       h.teardown();
@@ -285,7 +323,7 @@ for (const search of ["", `?${CEREMONY_ID_PARAM}=`, "?other=1"]) {
 }
 
 test("a second Confirm while one is in flight sends nothing", async () => {
-  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-1`);
+  const h = await mountReady(`?${CEREMONY_ID_PARAM}=ceremony-1`);
   try {
     typePassword(h, "first");
     confirm(h);
@@ -303,8 +341,8 @@ test("a second Confirm while one is in flight sends nothing", async () => {
   }
 });
 
-test("an empty field sends nothing on Confirm", () => {
-  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-1`);
+test("an empty field sends nothing on Confirm", async () => {
+  const h = await mountReady(`?${CEREMONY_ID_PARAM}=ceremony-1`);
   try {
     confirm(h);
     assert.equal(h.sent.length, 0);
@@ -357,7 +395,7 @@ for (const [label, settleWith] of [
         logged.push(args);
       };
     }
-    const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-1`);
+    const h = await mountReady(`?${CEREMONY_ID_PARAM}=ceremony-1`);
     try {
       typePassword(h, password);
       confirm(h);
@@ -386,3 +424,198 @@ for (const [label, settleWith] of [
     }
   });
 }
+
+function cancelEnabled(h: Harness): boolean {
+  return !button(h, "reprompt-cancel").disabled;
+}
+
+function ddText(h: Harness, id: string): string {
+  return h.root.querySelector(`#${id}`)?.textContent ?? "";
+}
+
+test("with a ceremony id the page loads with the field and Confirm disabled, Cancel enabled, and one describe for that ceremony", async () => {
+  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-7`);
+  try {
+    assert.equal(h.controller.getState().phase, "loading");
+    assert.equal(field(h).disabled, true);
+    assert.equal(button(h, "reprompt-confirm").disabled, true);
+    assert.equal(cancelEnabled(h), true);
+    assert.notEqual(h.doc.activeElement, field(h));
+    assert.deepEqual(h.described, [
+      { type: "vault:describeRepromptCeremony", ceremonyId: "ceremony-7" },
+    ]);
+    typePassword(h, "too early");
+    confirm(h);
+    assert.equal(h.sent.length, 0);
+    await settle();
+    assert.equal(field(h).disabled, true);
+    assert.equal(h.described.length, 1);
+  } finally {
+    h.teardown();
+  }
+});
+
+test("a valid description shows the site and item, enters ready and focuses the field", async () => {
+  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-7`);
+  try {
+    h.describing[0]?.resolve({
+      ok: true,
+      result: { origin: "https://accounts.example.org", itemName: "Work account" },
+    });
+    await settle();
+    assert.equal(ddText(h, "reprompt-origin"), "https://accounts.example.org");
+    assert.equal(ddText(h, "reprompt-item"), "Work account");
+    assert.equal(h.controller.getState().phase, "ready");
+    assert.equal(formDisabled(h), false);
+    assert.equal(h.doc.activeElement, field(h));
+    assert.equal(h.described.length, 1);
+  } finally {
+    h.teardown();
+  }
+});
+
+test("the description is a dl before the password label with Site and Item terms", async () => {
+  const h = await mountReady(`?${CEREMONY_ID_PARAM}=ceremony-7`);
+  try {
+    const description = h.root.querySelector("#reprompt-description");
+    assert.ok(description);
+    assert.equal(description.tagName, "DL");
+    assert.deepEqual(
+      description.children.map((child) => [child.tagName, child.id, child.textContent]),
+      [
+        ["DT", "", "Site"],
+        ["DD", "reprompt-origin", DESCRIPTION.origin],
+        ["DT", "", "Item"],
+        ["DD", "reprompt-item", DESCRIPTION.itemName],
+      ],
+    );
+    const formChildren = form(h).children;
+    const descriptionIndex = formChildren.indexOf(description);
+    const labelIndex = formChildren.findIndex((child) => child.tagName === "LABEL");
+    assert.ok(descriptionIndex >= 0);
+    assert.ok(descriptionIndex < labelIndex);
+  } finally {
+    h.teardown();
+  }
+});
+
+for (const [label, settleWith] of [
+  ["a rejected describe", (d: DescribeDeferred) => d.reject(new Error("no receiver"))],
+  [
+    "forbidden",
+    (d: DescribeDeferred) =>
+      d.resolve({ ok: false, error: { code: "forbidden" } } as unknown as DescribeResponse),
+  ],
+  [
+    "a missing origin",
+    (d: DescribeDeferred) =>
+      d.resolve({ ok: true, result: { itemName: "Item" } } as unknown as DescribeResponse),
+  ],
+  [
+    "an empty origin",
+    (d: DescribeDeferred) => d.resolve({ ok: true, result: { origin: "", itemName: "Item" } }),
+  ],
+  [
+    "a missing itemName",
+    (d: DescribeDeferred) =>
+      d.resolve({
+        ok: true,
+        result: { origin: "https://example.com" },
+      } as unknown as DescribeResponse),
+  ],
+  [
+    "an empty itemName",
+    (d: DescribeDeferred) =>
+      d.resolve({ ok: true, result: { origin: "https://example.com", itemName: "" } }),
+  ],
+  [
+    "a non-string itemName",
+    (d: DescribeDeferred) =>
+      d.resolve({
+        ok: true,
+        result: { origin: "https://example.com", itemName: 7 },
+      } as unknown as DescribeResponse),
+  ],
+  [
+    "an undefined answer",
+    (d: DescribeDeferred) => d.resolve(undefined as unknown as DescribeResponse),
+  ],
+] as const) {
+  test(`describe answered with ${label} ends inactive with the field disabled`, async () => {
+    const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-7`);
+    try {
+      const d = h.describing[0];
+      assert.ok(d);
+      settleWith(d);
+      await settle();
+      assert.equal(h.controller.getState().phase, "inactive");
+      assert.equal(
+        messageText(h),
+        "This request is no longer active. You can close this window.",
+      );
+      assert.equal(formDisabled(h), true);
+      assert.notEqual(h.doc.activeElement, field(h));
+      typePassword(h, "pw");
+      confirm(h);
+      assert.equal(h.sent.length, 0);
+    } finally {
+      h.teardown();
+    }
+  });
+}
+
+test("markup in the origin and item name shows as literal text and adds no element", async () => {
+  const markup = "<img src=x onerror=alert(1)>";
+  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-7`);
+  try {
+    h.describing[0]?.resolve({
+      ok: true,
+      result: { origin: `https://x.test/${markup}`, itemName: markup },
+    });
+    await settle();
+    for (const [id, expected] of [
+      ["reprompt-origin", `https://x.test/${markup}`],
+      ["reprompt-item", markup],
+    ] as const) {
+      const dd = h.root.querySelector(`#${id}`);
+      assert.ok(dd);
+      assert.equal(dd.textContent, expected);
+      assert.equal(dd.children.length, 0);
+    }
+    assert.equal(h.root.querySelectorAll("img").length, 0);
+  } finally {
+    h.teardown();
+  }
+});
+
+test("Cancel while the describe is pending closes the window and a later answer leaves it cancelled", async () => {
+  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-7`);
+  try {
+    button(h, "reprompt-cancel").click();
+    assert.equal(h.closeCalls, 1);
+    assert.equal(h.controller.getState().phase, "cancelled");
+    h.describing[0]?.resolve({ ok: true, result: DESCRIPTION });
+    await settle();
+    assert.equal(h.controller.getState().phase, "cancelled");
+    assert.equal(formDisabled(h), true);
+    assert.equal(ddText(h, "reprompt-origin"), "");
+    assert.equal(ddText(h, "reprompt-item"), "");
+    assert.notEqual(h.doc.activeElement, field(h));
+    assert.equal(h.sent.length, 0);
+  } finally {
+    h.teardown();
+  }
+});
+
+test("a failed describe answered after Cancel leaves the page cancelled", async () => {
+  const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-7`);
+  try {
+    button(h, "reprompt-cancel").click();
+    h.describing[0]?.reject(new Error("late"));
+    await settle();
+    assert.equal(h.controller.getState().phase, "cancelled");
+    assert.equal(messageText(h), "");
+  } finally {
+    h.teardown();
+  }
+});

@@ -8,13 +8,27 @@ export type RepromptSubmitRequest = Extract<
 
 export type RepromptSubmitResponse = RuntimeResponseFor<"vault:submitRepromptVerification">;
 
+export type RepromptDescribeRequest = Extract<
+  RuntimeRequest,
+  { type: "vault:describeRepromptCeremony" }
+>;
+
+export type RepromptDescribeResponse = RuntimeResponseFor<"vault:describeRepromptCeremony">;
+
 export interface RepromptPageDeps {
   search: string;
   send: (request: RepromptSubmitRequest) => Promise<RepromptSubmitResponse>;
+  describe: (request: RepromptDescribeRequest) => Promise<RepromptDescribeResponse>;
   closeWindow: () => void;
 }
 
-export type RepromptPagePhase = "ready" | "submitting" | "verified" | "inactive" | "cancelled";
+export type RepromptPagePhase =
+  | "loading"
+  | "ready"
+  | "submitting"
+  | "verified"
+  | "inactive"
+  | "cancelled";
 
 export interface RepromptPageState {
   phase: RepromptPagePhase;
@@ -42,6 +56,21 @@ function isVerified(response: unknown): boolean {
   return typed.ok === true && typed.result?.verified === true;
 }
 
+function descriptionFrom(response: unknown): { origin: string; itemName: string } | null {
+  if (!response || typeof response !== "object") {
+    return null;
+  }
+  const typed = response as { ok?: unknown; result?: { origin?: unknown; itemName?: unknown } };
+  if (typed.ok !== true || !typed.result || typeof typed.result !== "object") {
+    return null;
+  }
+  const { origin, itemName } = typed.result;
+  if (typeof origin !== "string" || typeof itemName !== "string" || !origin || !itemName) {
+    return null;
+  }
+  return { origin, itemName };
+}
+
 function isAuthFailed(response: unknown): boolean {
   if (!response || typeof response !== "object") {
     return false;
@@ -56,7 +85,7 @@ export function mountRepromptPage(
 ): RepromptPageController {
   const doc = root.ownerDocument;
   const ceremonyId = ceremonyIdFrom(deps.search);
-  const state: RepromptPageState = { phase: "ready", message: "" };
+  const state: RepromptPageState = { phase: "loading", message: "" };
 
   const form = doc.createElement("form");
   form.id = "reprompt-form";
@@ -64,6 +93,24 @@ export function mountRepromptPage(
 
   const heading = doc.createElement("h1");
   heading.textContent = "Confirm your master password";
+
+  const description = doc.createElement("dl");
+  description.id = "reprompt-description";
+  description.className = "reprompt-description";
+
+  const originTerm = doc.createElement("dt");
+  originTerm.textContent = "Site";
+  const originValue = doc.createElement("dd");
+  originValue.id = "reprompt-origin";
+
+  const itemTerm = doc.createElement("dt");
+  itemTerm.textContent = "Item";
+  const itemValue = doc.createElement("dd");
+  itemValue.id = "reprompt-item";
+
+  for (const child of [originTerm, originValue, itemTerm, itemValue]) {
+    description.appendChild(child);
+  }
 
   const label = doc.createElement("label");
   label.setAttribute("for", "reprompt-password");
@@ -96,7 +143,7 @@ export function mountRepromptPage(
   actions.appendChild(cancelButton);
   actions.appendChild(confirmButton);
 
-  for (const child of [heading, label, field, message, actions]) {
+  for (const child of [heading, description, label, field, message, actions]) {
     form.appendChild(child);
   }
   root.replaceChildren(form);
@@ -145,6 +192,27 @@ export function mountRepromptPage(
     finish("inactive", INACTIVE_MESSAGE);
   };
 
+  const load = async (id: string): Promise<void> => {
+    let response: unknown;
+    try {
+      response = await deps.describe({ type: "vault:describeRepromptCeremony", ceremonyId: id });
+    } catch {
+      response = undefined;
+    }
+    if (state.phase !== "loading") {
+      return;
+    }
+    const described = descriptionFrom(response);
+    if (!described) {
+      finish("inactive", INACTIVE_MESSAGE);
+      return;
+    }
+    originValue.textContent = described.origin;
+    itemValue.textContent = described.itemName;
+    finish("ready", "");
+    field.focus();
+  };
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (state.phase !== "ready" || !ceremonyId) {
@@ -169,6 +237,7 @@ export function mountRepromptPage(
 
   if (ceremonyId) {
     render();
+    void load(ceremonyId);
   } else {
     finish("inactive", INACTIVE_MESSAGE);
   }
@@ -185,10 +254,11 @@ if (typeof document !== "undefined" && typeof chrome !== "undefined" && chrome.r
       search: window.location.search,
       send: async (request) =>
         (await chrome.runtime.sendMessage(request)) as RepromptSubmitResponse,
+      describe: async (request) =>
+        (await chrome.runtime.sendMessage(request)) as RepromptDescribeResponse,
       closeWindow: () => {
         window.close();
       },
     });
-    document.getElementById("reprompt-password")?.focus();
   }
 }
