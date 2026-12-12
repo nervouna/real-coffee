@@ -86,6 +86,7 @@ export type RuntimeRequest =
   | { type: "vault:assertPasskey"; request: PasskeyAssertParams }
   | { type: "vault:touchActivity" }
   | { type: "vault:verifyMasterPassword"; masterPassword: string }
+  | { type: "vault:submitRepromptVerification"; ceremonyId: string; masterPassword: string }
   | { type: "vault:stashCapture"; capture: PendingCaptureInput }
   | { type: "vault:takeCapture" }
   | { type: "vault:discardCapture" }
@@ -126,6 +127,7 @@ export type RuntimeResultMap = {
   "vault:assertPasskey": PasskeyAssertResult;
   "vault:touchActivity": { ok: true };
   "vault:verifyMasterPassword": { verified: true };
+  "vault:submitRepromptVerification": { verified: true };
   "vault:stashCapture": { stashed: true };
   "vault:takeCapture": { capture: PendingCapture | null };
   "vault:discardCapture": { discarded: true };
