@@ -224,6 +224,99 @@ test("NativeClient never asserts user verification itself and forwards the relyi
   );
 });
 
+function passkeyHosts(handler?: (frame: { method: string; params?: Record<string, unknown> }) => unknown) {
+  const answer = handler ?? ((frame: { params?: Record<string, unknown> }) => ({ itemId: frame.params?.itemId ?? "pk-item" }));
+  const hosts = new FakeNativeHostFactory({ handlers: { passkey_create: answer, passkey_assert: answer } });
+  const client = new NativeClient({ connectNative: hosts.connect });
+  const sent = () =>
+    hosts.frames.filter((frame) => frame.method.startsWith("passkey_")).map((frame) => frame.params ?? {});
+  return { client, sent, ready: () => client.unlockWithBiometrics() };
+}
+
+const smuggledCreate = {
+  rpId: "example.com",
+  userHandle: "dXNlcg",
+  userName: "alice",
+  masterPassword: "x",
+} as unknown as Parameters<NativeClient["createPasskey"]>[0];
+
+const smuggledAssert = {
+  itemId: "pk-item",
+  rpId: "example.com",
+  masterPassword: "x",
+} as unknown as Parameters<NativeClient["assertPasskey"]>[0];
+
+test("NativeClient drops a masterPassword field of the passkey request object when no option passes one", async () => {
+  const { client, sent, ready } = passkeyHosts();
+  await ready();
+  await client.createPasskey(smuggledCreate);
+  await client.assertPasskey(smuggledAssert);
+  await client.createPasskey(smuggledCreate, { biometric: true });
+  await client.assertPasskey(smuggledAssert, { biometric: true });
+
+  assert.deepEqual(
+    sent().map((params) => ["masterPassword" in params, params.biometricReprompt]),
+    [
+      [false, undefined],
+      [false, undefined],
+      [false, true],
+      [false, true],
+    ],
+  );
+});
+
+test("NativeClient sends a passkey master password only from the explicit option and never with biometricReprompt", async () => {
+  const { client, sent, ready } = passkeyHosts();
+  await ready();
+  const withFlag = (request: object) => ({ ...request, biometricReprompt: true }) as never;
+  await client.createPasskey(withFlag(smuggledCreate), { masterPassword: "explicit-pw" });
+  await client.assertPasskey(withFlag(smuggledAssert), { masterPassword: "explicit-pw" });
+  await client.createPasskey(withFlag(smuggledCreate), { biometric: true });
+  await client.assertPasskey(withFlag(smuggledAssert), { biometric: true });
+  await client.createPasskey(withFlag(smuggledCreate));
+  await client.assertPasskey(withFlag(smuggledAssert));
+
+  assert.deepEqual(
+    sent().map((params) => [params.masterPassword, "biometricReprompt" in params, params.biometricReprompt]),
+    [
+      ["explicit-pw", false, undefined],
+      ["explicit-pw", false, undefined],
+      [undefined, true, true],
+      [undefined, true, true],
+      [undefined, false, undefined],
+      [undefined, false, undefined],
+    ],
+  );
+  for (const params of sent()) {
+    assert.equal("userVerified" in params, false);
+    assert.equal("includeReprompt" in params, false);
+  }
+});
+
+test("NativeClient redacts the explicit passkey master password from host errors", async () => {
+  const canary = "CANARY_PASSKEY_PW_271";
+  const { client, sent, ready } = passkeyHosts((frame) => {
+    throw new FakeHostError("authFailed", `Rejected ${String(frame.params?.masterPassword)}`);
+  });
+  await ready();
+  for (const attempt of [
+    () => client.createPasskey(smuggledCreate, { masterPassword: canary }),
+    () => client.assertPasskey(smuggledAssert, { masterPassword: canary }),
+  ]) {
+    await assert.rejects(attempt, (err: unknown) => {
+      assert.ok(err instanceof VaultError);
+      assert.equal(err.code, "authFailed");
+      assert.equal(err.message.includes("Rejected"), true);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    });
+  }
+  assert.deepEqual(
+    sent().map((params) => params.masterPassword),
+    [canary, canary],
+  );
+});
+
 test("VaultRouter routes to native when available and auto-falls back to standalone WASM when unavailable", async () => {
   const wasm = await WasmClient.fromBytes(readBuiltWasmBytes());
   const localStorage = new MemoryStorageArea();

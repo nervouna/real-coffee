@@ -338,18 +338,26 @@ function toReleasedItem(raw: ReleasedVaultItem): ReleasedVaultItem {
   };
 }
 
+export type PasskeyReprompt = { biometric: true } | { masterPassword: string };
+
 function passkeyPayload(
   params: PasskeyCreateParams | PasskeyAssertParams,
-  biometricReprompt: boolean,
-): Record<string, unknown> {
+  reprompt: PasskeyReprompt | undefined,
+): { payload: Record<string, unknown>; secrets: string[] } {
   const payload: Record<string, unknown> = { ...params };
   delete payload.userVerified;
   delete payload.biometricReprompt;
   delete payload.includeReprompt;
-  if (biometricReprompt) {
-    payload.biometricReprompt = true;
+  delete payload.masterPassword;
+  if (reprompt === undefined) {
+    return { payload, secrets: [] };
   }
-  return payload;
+  if ("masterPassword" in reprompt) {
+    payload.masterPassword = reprompt.masterPassword;
+    return { payload, secrets: [reprompt.masterPassword] };
+  }
+  payload.biometricReprompt = true;
+  return { payload, secrets: [] };
 }
 
 export function toVaultStatus(
@@ -651,19 +659,13 @@ export class NativeClient {
     return res.passkeys;
   }
 
-  createPasskey(params: PasskeyCreateParams, biometricReprompt = false): Promise<PasskeyCreateResult> {
-    return this.call<PasskeyCreateResult>(
-      "passkey_create",
-      passkeyPayload(params, biometricReprompt),
-      this.interactiveTimeoutMs,
-    );
+  createPasskey(params: PasskeyCreateParams, reprompt?: PasskeyReprompt): Promise<PasskeyCreateResult> {
+    const { payload, secrets } = passkeyPayload(params, reprompt);
+    return this.call<PasskeyCreateResult>("passkey_create", payload, this.interactiveTimeoutMs, secrets);
   }
 
-  assertPasskey(params: PasskeyAssertParams, biometricReprompt = false): Promise<PasskeyAssertResult> {
-    return this.call<PasskeyAssertResult>(
-      "passkey_assert",
-      passkeyPayload(params, biometricReprompt),
-      this.interactiveTimeoutMs,
-    );
+  assertPasskey(params: PasskeyAssertParams, reprompt?: PasskeyReprompt): Promise<PasskeyAssertResult> {
+    const { payload, secrets } = passkeyPayload(params, reprompt);
+    return this.call<PasskeyAssertResult>("passkey_assert", payload, this.interactiveTimeoutMs, secrets);
   }
 }
