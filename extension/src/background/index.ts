@@ -7,6 +7,8 @@ import {
 } from "../vault/storage.ts";
 import { WasmClient } from "../wasm/client.ts";
 import { ClipboardService } from "./clipboard.ts";
+import { wireRepromptLifecycle } from "./repromptLifecycle.ts";
+import { createRepromptWindowOpener } from "./repromptWindow.ts";
 import { VaultRouter } from "./vaultRouter.ts";
 
 const localStorage = createDefaultLocalStorage();
@@ -21,13 +23,29 @@ const standaloneVault = new StandaloneVault({
 });
 const clipboard = new ClipboardService({ settingsStore });
 
+const repromptWindowsAvailable =
+  typeof chrome !== "undefined" &&
+  typeof chrome.runtime?.getURL === "function" &&
+  Boolean(chrome.windows?.onRemoved && chrome.tabs?.onRemoved && chrome.webNavigation?.onCommitted);
+
 const router = new VaultRouter({
   nativeClient,
   standaloneVault,
   wasmClient,
   settingsStore,
   clipboard,
+  repromptOpener: repromptWindowsAvailable
+    ? createRepromptWindowOpener({ windows: chrome.windows, getURL: (path) => chrome.runtime.getURL(path) })
+    : undefined,
 });
+
+if (repromptWindowsAvailable && router.repromptGate) {
+  wireRepromptLifecycle(router.repromptGate, {
+    webNavigation: chrome.webNavigation,
+    tabs: chrome.tabs,
+    windows: chrome.windows,
+  });
+}
 
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

@@ -3,6 +3,9 @@ import test from "node:test";
 import type { NativeClient } from "../src/bridge/nativeClient.ts";
 import { IDLE_LOCK_ALARM, VaultRouter } from "../src/background/vaultRouter.ts";
 import { classifySender } from "../src/background/senderPolicy.ts";
+import { type RepromptLifecycleEvents, wireRepromptLifecycle } from "../src/background/repromptLifecycle.ts";
+import type { RepromptWindowOpener } from "../src/background/repromptVerification.ts";
+import { createRepromptWindowOpener, type RepromptWindowCreateData } from "../src/background/repromptWindow.ts";
 import type { RuntimeRequest, RuntimeResponse } from "../src/shared/messages.ts";
 import { VaultError, type VaultItem } from "../src/shared/types.ts";
 import type { StandaloneVault } from "../src/vault/standaloneVault.ts";
@@ -67,6 +70,7 @@ function loginItem(id: string, reprompt: number | null): VaultItem {
 function routerFixture(
   options: {
     withOpener?: boolean;
+    opener?: RepromptWindowOpener;
     verify?: (masterPassword: string) => Promise<void>;
     duringGetItem?: () => void;
   } = {},
@@ -155,7 +159,7 @@ function routerFixture(
     repromptOpener:
       options.withOpener === false
         ? undefined
-        : {
+        : (options.opener ?? {
             async open(ceremonyId: string) {
               opened.push(ceremonyId);
               nextWindow += 1;
@@ -164,7 +168,7 @@ function routerFixture(
             async close(windowId: number) {
               closed.push(windowId);
             },
-          },
+          }),
   });
   const named = (name: string) => calls.filter((call) => call.name === name);
   return {
@@ -686,4 +690,178 @@ test("a describe from reprompt.html never schedules or reschedules the idle-lock
   assert.equal(box.response === null, true);
   await ctx.router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
   assert.equal(ctx.alarms.created.length, created + 1);
+});
+
+function chromeEvent<Args extends unknown[]>() {
+  const listeners: Array<(...args: Args) => void> = [];
+  return {
+    listeners,
+    addListener(listener: (...args: Args) => void) {
+      listeners.push(listener);
+    },
+    fire(...args: Args) {
+      for (const listener of listeners) {
+        listener(...args);
+      }
+    },
+  };
+}
+
+function popupWindowFixture() {
+  const onCommitted = chromeEvent<[{ tabId: number; frameId: number; url: string }]>();
+  const onTabRemoved = chromeEvent<[number, { windowId: number; isWindowClosing: boolean }]>();
+  const onWindowRemoved = chromeEvent<[number]>();
+  const created: RepromptWindowCreateData[] = [];
+  const removed: number[] = [];
+  let nextWindow = 300;
+  const windows = {
+    async create(createData: RepromptWindowCreateData) {
+      created.push(createData);
+      nextWindow += 1;
+      return { id: nextWindow };
+    },
+    async remove(windowId: number) {
+      removed.push(windowId);
+      setImmediate(() => onWindowRemoved.fire(windowId));
+    },
+  };
+  const ctx = routerFixture({
+    opener: createRepromptWindowOpener({ windows, getURL: (path) => `${EXT_BASE}${path}` }),
+  });
+  const events: RepromptLifecycleEvents = {
+    webNavigation: { onCommitted },
+    tabs: { onRemoved: onTabRemoved },
+    windows: { onRemoved: onWindowRemoved },
+  };
+  assert.ok(ctx.router.repromptGate);
+  wireRepromptLifecycle(ctx.router.repromptGate, events);
+  const ceremonyOf = (index: number) => {
+    const createData = created[index];
+    assert.ok(createData);
+    return new URL(createData.url).searchParams.get("ceremony");
+  };
+  const popupPage = (index: number) => {
+    const url = created[index]!.url;
+    return { id: EXT_ID, url, origin: `chrome-extension://${EXT_ID}`, frameId: 0, tab: { id: 900 + index } };
+  };
+  return { ...ctx, created, removed, onCommitted, onTabRemoved, onWindowRemoved, ceremonyOf, popupPage };
+}
+
+test("a standalone reprompt assert opens one popup window that carries only the ceremony id and ends when the window closes", async () => {
+  const ctx = popupWindowFixture();
+  await ctx.ready();
+  const box = pending(ctx.router.handleRuntimeMessage(assertion("guarded"), page));
+  await flush();
+  assert.equal(ctx.created.length, 1);
+  const createData = ctx.created[0]!;
+  assert.deepEqual({ ...createData, url: undefined }, {
+    url: undefined,
+    type: "popup",
+    focused: true,
+    width: 420,
+    height: 360,
+  });
+  const url = new URL(createData.url);
+  assert.equal(`${url.protocol}//${url.host}${url.pathname}`, `${EXT_BASE}reprompt.html`);
+  assert.deepEqual([...url.searchParams.keys()], ["ceremony"]);
+  assert.equal(url.hash, "");
+  for (const secret of ["Item guarded", "Item+guarded", "Item%20guarded", "guarded", "github", "alice", "pw-"]) {
+    assert.equal(createData.url.includes(secret), false, secret);
+  }
+  const ceremonyId = ctx.ceremonyOf(0);
+  const described = await ctx.router.handleRuntimeMessage(description(ceremonyId), ctx.popupPage(0));
+  assert.deepEqual(described, { ok: true, result: { origin: "https://github.com", itemName: "Item guarded" } });
+  assert.equal(box.response === null, true);
+
+  ctx.onWindowRemoved.fire(301);
+  await flush();
+  assert.equal(box.response?.ok, false);
+  if (box.response && !box.response.ok) {
+    assert.equal(box.response.error.code, "repromptRequired");
+  }
+  assert.deepEqual(ctx.named("assertPasskey"), []);
+  assert.deepEqual(ctx.signed, []);
+  assert.equal(ctx.created.length, 1);
+});
+
+test("the right master password from the popup window lets the assert continue and removes that window", async () => {
+  const ctx = popupWindowFixture();
+  await ctx.ready();
+  const box = pending(ctx.router.handleRuntimeMessage(assertion("guarded"), page));
+  await flush();
+  assert.equal(ctx.created.length, 1);
+  const res = await ctx.router.handleRuntimeMessage(submission(ctx.ceremonyOf(0), RIGHT), ctx.popupPage(0));
+  assert.deepEqual(res, { ok: true, result: { verified: true } });
+  await flush();
+  await flush();
+  assert.equal(box.response?.ok, true);
+  assert.deepEqual(ctx.signed, ["assert:guarded"]);
+  assert.deepEqual(ctx.removed, [301]);
+  assert.equal(ctx.created.length, 1);
+});
+
+test("closing the window, navigating the calling frame or its top frame, closing the calling tab and locking each end the ceremony through Chrome events", async () => {
+  const cancels: Array<[string, object, (ctx: ReturnType<typeof popupWindowFixture>) => Promise<void>]> = [
+    ["window removed", page, async (ctx) => ctx.onWindowRemoved.fire(301)],
+    ["top frame navigated", page, async (ctx) => ctx.onCommitted.fire({ tabId: 5, frameId: 0, url: "https://evil.test/" })],
+    [
+      "calling subframe navigated",
+      loginSubframe,
+      async (ctx) => ctx.onCommitted.fire({ tabId: 5, frameId: 3, url: "https://evil.test/" }),
+    ],
+    [
+      "top frame of a calling subframe navigated",
+      loginSubframe,
+      async (ctx) => ctx.onCommitted.fire({ tabId: 5, frameId: 0, url: "https://evil.test/" }),
+    ],
+    ["calling tab removed", page, async (ctx) => ctx.onTabRemoved.fire(5, { windowId: 1, isWindowClosing: false })],
+    [
+      "lock",
+      page,
+      async (ctx) => {
+        const res = await ctx.router.handleRuntimeMessage({ type: "vault:lock" }, popupSender);
+        assert.equal(res.ok, true);
+      },
+    ],
+  ];
+  for (const [label, message, method] of signingRequests) {
+    for (const [cancelLabel, caller, cancel] of cancels) {
+      const where = `${label}: ${cancelLabel}`;
+      const ctx = popupWindowFixture();
+      await ctx.ready();
+      const box = pending(ctx.router.handleRuntimeMessage(message, caller));
+      await flush();
+      assert.equal(ctx.created.length, 1, where);
+      await cancel(ctx);
+      await flush();
+      assert.equal(box.response?.ok, false, where);
+      if (box.response && !box.response.ok) {
+        assert.equal(box.response.error.code, "repromptRequired", where);
+      }
+      assert.ok(ctx.removed.includes(301), where);
+      const late = await ctx.router.handleRuntimeMessage(submission(ctx.ceremonyOf(0), RIGHT), ctx.popupPage(0));
+      assert.equal(late.ok, false, where);
+      await flush();
+      assert.deepEqual(ctx.named(method), [], where);
+      assert.deepEqual(ctx.named("verifyMasterPassword"), [], where);
+    }
+  }
+});
+
+test("navigations and closes of unrelated tabs, frames and windows leave the popup ceremony pending", async () => {
+  const ctx = popupWindowFixture();
+  await ctx.ready();
+  const box = pending(ctx.router.handleRuntimeMessage(assertion("guarded"), loginSubframe));
+  await flush();
+  ctx.onCommitted.fire({ tabId: 5, frameId: 4, url: "https://ads.test/" });
+  ctx.onCommitted.fire({ tabId: 6, frameId: 0, url: "https://other.test/" });
+  ctx.onTabRemoved.fire(6, { windowId: 1, isWindowClosing: false });
+  ctx.onWindowRemoved.fire(1);
+  await flush();
+  assert.equal(box.response === null, true);
+  assert.deepEqual(ctx.removed, []);
+  const res = await ctx.router.handleRuntimeMessage(submission(ctx.ceremonyOf(0), RIGHT), ctx.popupPage(0));
+  assert.deepEqual(res, { ok: true, result: { verified: true } });
+  await flush();
+  assert.equal(box.response?.ok, true);
 });
