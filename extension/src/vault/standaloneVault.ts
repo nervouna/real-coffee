@@ -1219,7 +1219,10 @@ export class StandaloneVault {
     return res.report;
   }
 
-  async listPasskeysForRp(params: PasskeyListParams): Promise<PasskeySummary[]> {
+  async listPasskeysForRp(
+    params: PasskeyListParams,
+    options: { includeReprompt?: boolean } = {},
+  ): Promise<PasskeySummary[]> {
     const trimmedRpId = params.rpId.trim();
     if (!trimmedRpId) {
       throw new VaultError("invalidRequest", "rpId is required");
@@ -1227,7 +1230,9 @@ export class StandaloneVault {
     const ctx = await this.ensureUnlocked();
     const res = await this.wasm
       .listPasskeysForRp({
-        items: ctx.items.filter((item) => !requiresReprompt(item)).map(toWasmVaultItem),
+        items: ctx.items
+          .filter((item) => options.includeReprompt === true || !requiresReprompt(item))
+          .map(toWasmVaultItem),
         rpId: trimmedRpId,
         allowCredentials: params.allowCredentialIds,
       })

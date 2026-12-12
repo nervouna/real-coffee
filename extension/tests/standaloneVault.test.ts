@@ -784,7 +784,7 @@ test("StandaloneVault creates, attaches, lists, and asserts passkeys with server
   assert.equal(asserted.counterUpdated, false);
 });
 
-test("StandaloneVault signs unverified unless told otherwise and keeps reprompt items out of the passkey list", async () => {
+test("StandaloneVault signs unverified unless told otherwise and lists reprompt items only when asked to include them", async () => {
   const vault = await signedInPasskeyVault();
   const created = await vault.createPasskey({
     rpId: "example.com",
@@ -808,12 +808,24 @@ test("StandaloneVault signs unverified unless told otherwise and keeps reprompt 
   const verified = await vault.assertPasskey({ ...assertion, userVerified: true });
   assert.equal(userVerifiedFlag(verified.authenticatorData), true);
 
+  const plainListing = await vault.listPasskeysForRp({ rpId: "example.com" });
+  assert.equal(plainListing.length, 1);
+
   await vault.updateItem({ id: created.itemId, reprompt: 1 });
   assert.deepEqual(await vault.listPasskeysForRp({ rpId: "example.com" }), []);
+  assert.deepEqual(await vault.listPasskeysForRp({ rpId: "example.com" }, { includeReprompt: false }), []);
   assert.deepEqual(
     await vault.listPasskeysForRp({ rpId: "example.com", allowCredentialIds: [created.rawId] }),
     [],
   );
+  for (const params of [{ rpId: "example.com" }, { rpId: "example.com", allowCredentialIds: [created.rawId] }]) {
+    const included = await vault.listPasskeysForRp(params, { includeReprompt: true });
+    assert.equal(included.length, 1);
+    assert.equal(included[0]?.itemId, created.itemId);
+    assert.equal(included[0]?.credentialId, created.rawId);
+    assert.deepEqual(Object.keys(included[0]!).sort(), Object.keys(plainListing[0]!).sort());
+    assert.equal("keyValue" in (included[0] as unknown as Record<string, unknown>), false);
+  }
   await assert.rejects(
     () =>
       vault.createPasskey({

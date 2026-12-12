@@ -55,6 +55,7 @@ function fixture(options: {
   transportPreference: "auto" | "wasm" | "native";
   pings?: PingStep[];
   standaloneSignedIn?: boolean;
+  withOpener?: boolean;
 }) {
   const calls: string[] = [];
   const pings: string[] = [];
@@ -97,6 +98,14 @@ function fixture(options: {
     runtimeIdentity: { id: EXT_ID, baseUrl: `chrome-extension://${EXT_ID}/` },
     getFrames: async () => [{ frameId: 0, parentFrameId: -1, url: page.url }],
     getActiveTabId: async () => 5,
+    repromptOpener: options.withOpener
+      ? {
+          async open() {
+            throw new Error("listing must not open a window");
+          },
+          async close() {},
+        }
+      : undefined,
   });
   return {
     router,
@@ -171,4 +180,19 @@ test("passkey targets carry summaries without a subtitle and a uri of another or
     { id: EXT_ID, url: `chrome-extension://${EXT_ID}/popup.html` },
   );
   assert.equal(popup.ok, false);
+});
+
+test("on the standalone route with a master-password window the site's reprompt login is a passkey target too", async () => {
+  for (const [transportPreference, pings] of [
+    ["wasm", ["unlocked"]],
+    ["auto", ["gone"]],
+  ] as const) {
+    const ctx = fixture({ transportPreference, pings: [...pings], withOpener: true });
+    assert.ok(ctx.router.repromptGate, transportPreference);
+    assert.deepEqual(ids(await ctx.targets()), ["plain", "guarded"], transportPreference);
+    assert.deepEqual(ctx.calls, ["standalone.listItemsForUri:https://github.com/login"], transportPreference);
+  }
+  const native = fixture({ transportPreference: "native", withOpener: true });
+  assert.deepEqual(ids(await native.targets()), ["plain", "guarded"]);
+  assert.deepEqual(native.calls, ["native.listItemsForUri:https://github.com/login"]);
 });

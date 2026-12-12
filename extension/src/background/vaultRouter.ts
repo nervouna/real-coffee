@@ -431,7 +431,7 @@ export class VaultRouter {
           item.cipherType === "login" &&
           item.domainMatched === true &&
           item.isApiCredential !== true &&
-          (route.transport === "native" || !requiresReprompt(item)),
+          (route.transport === "native" || this.repromptGate !== null || !requiresReprompt(item)),
       )
       .map(({ subtitle: _subtitle, ...rest }) => rest as VaultItemSummary);
   }
@@ -539,7 +539,7 @@ export class VaultRouter {
     const request = { rpId: params.rpId, allowCredentialIds: params.allowCredentialIds };
     return route.transport === "native"
       ? native.listPasskeysForRp(request)
-      : this.standaloneVault.listPasskeysForRp(request);
+      : this.standaloneVault.listPasskeysForRp(request, { includeReprompt: this.repromptGate !== null });
   }
 
   private async passkeyItemRequiresReprompt(
