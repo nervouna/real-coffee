@@ -357,3 +357,78 @@ test("the reprompt page URL carries only the ceremony id", () => {
   assert.deepEqual([...url.searchParams.keys()], [CEREMONY_ID_PARAM]);
   assert.equal(url.searchParams.get(CEREMONY_ID_PARAM), "ceremony-1");
 });
+
+test("a navigation of the calling frame cancels its ceremony, closes the window and no later event resurrects it", async () => {
+  const ctx = gateFixture();
+  const box = track(ctx.gate.request({ tabId: 5, frameId: 2, itemId: "guarded" }));
+  await flush();
+  const ceremonyId = ctx.opened[0]!;
+  ctx.gate.frameNavigated(5, 2);
+  await flush();
+  assertRejectedWithReprompt(box, "frame navigated");
+  assert.deepEqual(ctx.closed, [101]);
+  const late = await submitError(ctx.gate.submit(ceremonyId, RIGHT));
+  assert.equal(late.code, "forbidden");
+  ctx.gate.frameNavigated(5, 2);
+  ctx.gate.frameNavigated(5, 0);
+  ctx.gate.tabRemoved(5);
+  ctx.gate.windowClosed(101);
+  await flush();
+  assertRejectedWithReprompt(box, "after later events");
+  const again = await submitError(ctx.gate.submit(ceremonyId, RIGHT));
+  assert.equal(again.code, "forbidden");
+  assert.deepEqual(ctx.verified, []);
+  assert.deepEqual(ctx.closed, [101]);
+});
+
+test("a top-frame navigation cancels every ceremony of that tab, subframes included", async () => {
+  const ctx = gateFixture();
+  const top = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  const sub = track(ctx.gate.request({ tabId: 5, frameId: 3, itemId: "guarded" }));
+  const other = track(ctx.gate.request({ tabId: 6, frameId: 0, itemId: "guarded" }));
+  await flush();
+  ctx.gate.frameNavigated(5, 0);
+  await flush();
+  assertRejectedWithReprompt(top, "top frame");
+  assertRejectedWithReprompt(sub, "subframe");
+  assert.equal(other.outcome.state, "pending");
+  assert.deepEqual([...ctx.closed].sort(), [101, 102]);
+  for (const id of ctx.opened.slice(0, 2)) {
+    const error = await submitError(ctx.gate.submit(id, RIGHT));
+    assert.equal(error.code, "forbidden");
+  }
+  assert.deepEqual(ctx.verified, []);
+});
+
+test("a navigation of another tab or of a sibling subframe leaves the ceremony pending", async () => {
+  const ctx = gateFixture();
+  const box = track(ctx.gate.request({ tabId: 5, frameId: 2, itemId: "guarded" }));
+  await flush();
+  ctx.gate.frameNavigated(5, 3);
+  ctx.gate.frameNavigated(6, 2);
+  ctx.gate.frameNavigated(6, 0);
+  await flush();
+  assert.equal(box.outcome.state, "pending");
+  assert.deepEqual(ctx.closed, []);
+  assert.deepEqual(await ctx.gate.submit(ctx.opened[0]!, RIGHT), { verified: true });
+  await flush();
+  assert.equal(box.outcome.state, "resolved");
+  assert.deepEqual(ctx.closed, [101]);
+});
+
+test("a navigation that lands while the password is being verified signs nothing", async () => {
+  for (const frameId of [2, 0]) {
+    const pending = deferred<void>();
+    const ctx = gateFixture({ verify: () => pending.promise });
+    const box = track(ctx.gate.request({ tabId: 5, frameId: 2, itemId: "guarded" }));
+    await flush();
+    const submitted = ctx.gate.submit(ctx.opened[0]!, RIGHT);
+    await flush();
+    ctx.gate.frameNavigated(5, frameId);
+    pending.resolve();
+    const error = await submitError(submitted);
+    assert.equal(error.code, "forbidden", `frame ${frameId}`);
+    await flush();
+    assertRejectedWithReprompt(box, `frame ${frameId}`);
+  }
+});
