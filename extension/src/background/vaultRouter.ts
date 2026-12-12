@@ -2,6 +2,7 @@ import {
   NativeClient,
   toVaultStatus,
   type NativeVaultStatusRaw,
+  type PasskeyReprompt,
 } from "../bridge/nativeClient.ts";
 import type {
   ContentScriptPushMessage,
@@ -149,6 +150,11 @@ async function defaultSendToFrame(
   frameId: number,
 ): Promise<unknown> {
   return chrome.tabs.sendMessage(tabId, message, { frameId });
+}
+
+interface NativeRepromptItem {
+  itemId: string;
+  itemName: string;
 }
 
 export class VaultRouter {
@@ -542,14 +548,15 @@ export class VaultRouter {
       : this.standaloneVault.listPasskeysForRp(request, { includeReprompt: this.repromptGate !== null });
   }
 
-  private async passkeyItemRequiresReprompt(
+  private async nativeRepromptItem(
     route: ResolvedRoute,
     itemId: string,
     native: NativeClient,
     caller: ContentCaller | undefined,
-  ): Promise<boolean> {
+  ): Promise<NativeRepromptItem | null> {
     if (route.transport === "native") {
-      return requiresReprompt(await native.getItem(itemId));
+      const item = await native.getItem(itemId);
+      return requiresReprompt(item) ? { itemId, itemName: item.name } : null;
     }
     const item = await this.standaloneVault.getItem(itemId);
     if (requiresReprompt(item)) {
@@ -569,7 +576,42 @@ export class VaultRouter {
       });
       await this.assertCallerDocument(caller);
     }
-    return false;
+    return null;
+  }
+
+  private async sendNativePasskey<T>(
+    send: (reprompt?: PasskeyReprompt) => Promise<T>,
+    guarded: NativeRepromptItem | null,
+    native: NativeClient,
+    caller: ContentCaller | undefined,
+  ): Promise<T> {
+    if (guarded === null) {
+      return send();
+    }
+    try {
+      return await send({ biometric: true });
+    } catch (error) {
+      if (
+        !(error instanceof VaultError && error.code === "biometricsUnavailable") ||
+        !caller ||
+        !this.repromptGate
+      ) {
+        throw error;
+      }
+    }
+    await this.assertCallerDocument(caller);
+    const masterPassword = await this.repromptGate.request(
+      {
+        tabId: caller.tabId,
+        frameId: caller.frameId,
+        itemId: guarded.itemId,
+        origin: caller.origin,
+        itemName: guarded.itemName,
+      },
+      (candidate) => native.verifyMasterPassword(candidate).then(() => undefined),
+    );
+    await this.assertCallerDocument(caller);
+    return send({ masterPassword });
   }
 
   private async assertCallerDocument(caller: ContentCaller): Promise<void> {
@@ -626,10 +668,10 @@ export class VaultRouter {
     const route = await this.resolveRoute(native);
     const targetItemId =
       typeof request.targetItemId === "string" ? request.targetItemId.trim() : "";
-    const biometricReprompt =
-      targetItemId.length > 0 && (await this.passkeyItemRequiresReprompt(route, targetItemId, native, caller));
+    const guarded =
+      targetItemId.length > 0 ? await this.nativeRepromptItem(route, targetItemId, native, caller) : null;
     return route.transport === "native"
-      ? native.createPasskey(request, biometricReprompt ? { biometric: true } : undefined)
+      ? this.sendNativePasskey((reprompt) => native.createPasskey(request, reprompt), guarded, native, caller)
       : this.standaloneVault.createPasskey(request);
   }
 
@@ -641,10 +683,10 @@ export class VaultRouter {
     const request = withoutRepromptFlags(params);
     const route = await this.resolveRoute(native);
     const itemId = await this.resolvePasskeyItem(route, request, native);
-    const biometricReprompt = await this.passkeyItemRequiresReprompt(route, itemId, native, caller);
+    const guarded = await this.nativeRepromptItem(route, itemId, native, caller);
     const pinned = { ...request, itemId };
     return route.transport === "native"
-      ? native.assertPasskey(pinned, biometricReprompt ? { biometric: true } : undefined)
+      ? this.sendNativePasskey((reprompt) => native.assertPasskey(pinned, reprompt), guarded, native, caller)
       : this.standaloneVault.assertPasskey(pinned);
   }
 
