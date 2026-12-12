@@ -64,6 +64,8 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var deleteGate: OneShotGate?
     var trashMoveFailure: FfiError?
     var softDeleteFailure: FfiError?
+    var createPasskeyFailure: FfiError?
+    var assertPasskeyFailure: FfiError?
     private var trashMoveLog: [String] = []
     var sessionRefreshedByWrites: FfiSessionTokens?
     var nextItemNumber = 100
@@ -495,6 +497,9 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
             createPasskeyCallCount += 1
             try requireUnlocked()
             try requireSessionEpoch(expectedEpoch)
+            if let createPasskeyFailure {
+                throw createPasskeyFailure
+            }
             if !request.excludeCredentialIds.isEmpty {
                 let excluded = try findMatchingPasskeys(
                     items: storedItems,
@@ -582,6 +587,9 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         return try withLock {
             assertPasskeyCallCount += 1
             try requireUnlocked()
+            if let assertPasskeyFailure {
+                throw assertPasskeyFailure
+            }
             let allowIds = request.credentialId.map { [$0] } ?? []
             let candidates = try findMatchingPasskeys(
                 items: storedItems,

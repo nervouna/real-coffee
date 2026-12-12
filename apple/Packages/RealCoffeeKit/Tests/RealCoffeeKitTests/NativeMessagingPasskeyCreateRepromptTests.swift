@@ -40,6 +40,11 @@ struct NativeMessagingPasskeyCreateRepromptTests {
     private let biometricReprompt: [String: JSONValue] = ["biometricReprompt": .bool(true)]
 
     @MainActor
+    private func masterPassword(_ password: String = RepromptHost.masterPassword) -> [String: JSONValue] {
+        ["masterPassword": .string(password)]
+    }
+
+    @MainActor
     private func expectNothingCreated(
         _ fixture: PasskeyRepromptHost,
         since before: CreateSnapshot,
@@ -115,7 +120,7 @@ struct NativeMessagingPasskeyCreateRepromptTests {
 
         let (response, wire) = try await create(fixture, biometricReprompt)
 
-        #expect(response.error?.code.rawValue == "repromptRequired")
+        #expect(response.error?.code == .biometricsUnavailable)
         expectNothingCreated(fixture, since: before, response, wire)
         #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads)
         #expect(fixture.biometrics.authenticateCallCount == before.userVerifications)
@@ -135,13 +140,13 @@ struct NativeMessagingPasskeyCreateRepromptTests {
             biometricReprompt.merging(["requireUserVerification": .bool(true)]) { _, new in new }
         )
 
-        #expect(response.error?.code.rawValue == "repromptRequired")
+        #expect(response.error?.code == .biometricsUnavailable)
         expectNothingCreated(fixture, since: before, response, wire)
         #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads)
         #expect(fixture.biometrics.authenticateCallCount == before.userVerifications)
     }
 
-    @Test(arguments: [BiometricAuthError.cancelled, .userFallback, .failed("Not recognized"), .unavailable("Lockout")])
+    @Test(arguments: [BiometricAuthError.cancelled, .userFallback, .failed("Not recognized")])
     @MainActor
     func anAbandonedOrFailedVerifierRefuses(_ failure: BiometricAuthError) async throws {
         let fixture = try await PasskeyRepromptHost()
@@ -152,6 +157,22 @@ struct NativeMessagingPasskeyCreateRepromptTests {
         let (response, wire) = try await create(fixture, biometricReprompt)
 
         #expect(response.error?.code.rawValue == "repromptRequired")
+        expectNothingCreated(fixture, since: before, response, wire)
+        #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads + 1)
+        #expect(fixture.biometrics.authenticateCallCount == before.userVerifications)
+    }
+
+    @Test
+    @MainActor
+    func anUnavailableCheckAnswersBiometricsUnavailable() async throws {
+        let fixture = try await PasskeyRepromptHost()
+        defer { fixture.tearDown() }
+        fixture.biometrics.nextResult = .failure(.unavailable("Lockout"))
+        let before = CreateSnapshot(fixture)
+
+        let (response, wire) = try await create(fixture, biometricReprompt)
+
+        #expect(response.error?.code == .biometricsUnavailable)
         expectNothingCreated(fixture, since: before, response, wire)
         #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads + 1)
         #expect(fixture.biometrics.authenticateCallCount == before.userVerifications)
@@ -335,5 +356,202 @@ struct NativeMessagingPasskeyCreateRepromptTests {
         #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == afterFirst.verifierReads + 2)
         #expect(fixture.biometrics.authenticateCallCount == before.userVerifications)
         #expect(fixture.engine.createPasskeyCallCount == afterFirst.createCalls + 1)
+    }
+
+    @Test
+    @MainActor
+    func aVerifiedMasterPasswordSavesOntoTheRepromptTargetWithoutTouchId() async throws {
+        let fixture = try await PasskeyRepromptHost()
+        defer { fixture.tearDown() }
+        fixture.biometrics.available = false
+        #expect(!fixture.store.canVerifyWithBiometrics)
+        let before = CreateSnapshot(fixture)
+        let verificationsBefore = fixture.engine.verifyMasterPasswordCallCount
+
+        let (response, wire) = try await create(
+            fixture,
+            masterPassword().merging(["userVerification": .string("discouraged")]) { _, new in new }
+        )
+
+        #expect(response.ok)
+        #expect(fixture.host.leakedSecrets(wire).isEmpty)
+        #expect(!wire.contains(RepromptHost.masterPassword))
+        let result = try response.decodeResult(NativePasskeyCreateResult.self)
+        #expect(result.itemId == repromptTargetId)
+        #expect(try repromptAuthenticatorFlags(result.authenticatorData) & userVerifiedFlag != 0)
+        #expect(CreateSnapshot(fixture).targetCredentials.count == 1)
+        #expect(fixture.engine.createPasskeyCallCount == before.createCalls + 1)
+        #expect(fixture.engine.verifyMasterPasswordCallCount == verificationsBefore + 1)
+        #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads)
+        #expect(fixture.keychainBackend.authenticatedLoadReasons.isEmpty)
+        #expect(fixture.biometrics.authenticateCallCount == before.userVerifications)
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func aWrongMasterPasswordSavesNothingAndNeverFallsBackToTouchId(withFlag: Bool) async throws {
+        let fixture = try await PasskeyRepromptHost()
+        defer { fixture.tearDown() }
+        #expect(fixture.store.canVerifyWithBiometrics)
+        let before = CreateSnapshot(fixture)
+        var overrides = masterPassword(RepromptHost.wrongPassword)
+        if withFlag {
+            overrides.merge(biometricReprompt) { _, new in new }
+        }
+
+        let (response, wire) = try await create(fixture, overrides)
+
+        #expect(response.error?.code == .authFailed)
+        #expect(!wire.contains(RepromptHost.wrongPassword))
+        expectNothingCreated(fixture, since: before, response, wire)
+        #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads)
+        #expect(fixture.biometrics.authenticateCallCount == before.userVerifications)
+    }
+
+    @Test
+    @MainActor
+    func bothFieldsClearWithTheMasterPasswordAlone() async throws {
+        let fixture = try await PasskeyRepromptHost()
+        defer { fixture.tearDown() }
+        #expect(fixture.store.canVerifyWithBiometrics)
+        let before = CreateSnapshot(fixture)
+
+        let (response, _) = try await create(fixture, masterPassword().merging(biometricReprompt) { _, new in new })
+
+        #expect(response.ok)
+        #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads)
+        #expect(fixture.biometrics.authenticateCallCount == before.userVerifications)
+        #expect(fixture.engine.createPasskeyCallCount == before.createCalls + 1)
+    }
+
+    @Test(arguments: [nil, plainTargetId] as [String?], [true, false])
+    @MainActor
+    func aMasterPasswordLeavesANewItemOrAPlainTargetOnTheUserVerificationPath(
+        target: String?,
+        rightPassword: Bool
+    ) async throws {
+        let password = rightPassword ? RepromptHost.masterPassword : RepromptHost.wrongPassword
+        let fixture = try await PasskeyRepromptHost()
+        defer { fixture.tearDown() }
+        let before = CreateSnapshot(fixture)
+        let verificationsBefore = fixture.engine.verifyMasterPasswordCallCount
+
+        let (discouraged, _) = try await create(
+            fixture,
+            target: target,
+            masterPassword(password).merging(["userVerification": .string("discouraged")]) { _, new in new }
+        )
+        #expect(discouraged.ok)
+        let result = try discouraged.decodeResult(NativePasskeyCreateResult.self)
+        #expect(result.itemId != repromptTargetId)
+        #expect(try repromptAuthenticatorFlags(result.authenticatorData) & userVerifiedFlag == 0)
+        #expect(fixture.biometrics.authenticateCallCount == before.userVerifications)
+
+        let (required, _) = try await create(
+            fixture,
+            target: target,
+            masterPassword(password).merging([
+                "requireUserVerification": .bool(true),
+                "userHandle": .string("dXNlci1oYW5kbGUtNA"),
+            ]) { _, new in new }
+        )
+        #expect(required.ok)
+        #expect(fixture.biometrics.authenticateCallCount == before.userVerifications + 1)
+        #expect(fixture.engine.verifyMasterPasswordCallCount == verificationsBefore)
+        #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads)
+        #expect(fixture.engine.createPasskeyCallCount == before.createCalls + 2)
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func aLockDuringTheMasterPasswordCheckCreatesNothing(unlockAgain: Bool) async throws {
+        let fixture = try await PasskeyRepromptHost()
+        defer { fixture.tearDown() }
+        let before = CreateSnapshot(fixture)
+        let gate = OneShotGate()
+        fixture.engine.verifyGate = gate
+
+        let pending = Task { @MainActor in
+            try await create(fixture, masterPassword())
+        }
+        try await gate.waitUntilEntered()
+        try await fixture.store.lock()
+        if unlockAgain {
+            try await fixture.store.unlockWithPassword(RepromptHost.masterPassword)
+            await fixture.store.settleBiometricKeyOperations()
+        }
+        gate.open()
+
+        let (response, wire) = try await pending.value
+        #expect(response.error?.code == .locked)
+        #expect(!wire.contains(RepromptHost.masterPassword))
+        expectNothingCreated(fixture, since: before, response, wire)
+        #expect(fixture.store.status == (unlockAgain ? .unlocked : .locked))
+        #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads)
+    }
+
+    @Test
+    @MainActor
+    func aTargetTrashedDuringTheMasterPasswordCheckIsNotCreatedOnto() async throws {
+        let fixture = try await PasskeyRepromptHost()
+        defer { fixture.tearDown() }
+        let before = CreateSnapshot(fixture)
+        let gate = OneShotGate()
+        fixture.engine.verifyGate = gate
+
+        let pending = Task { @MainActor in
+            try await create(fixture, masterPassword())
+        }
+        try await gate.waitUntilEntered()
+        try await fixture.store.softDeleteItem(id: repromptTargetId)
+        gate.open()
+
+        let (response, wire) = try await pending.value
+        expectNothingCreated(fixture, since: before, response, wire)
+        #expect(fixture.keychainBackend.biometryOnlyLoadReasons.count == before.verifierReads)
+    }
+
+    @Test
+    @MainActor
+    func aMasterPasswordDoesNotClearATargetThatTurnsRepromptDuringUserVerification() async throws {
+        let fixture = try await PasskeyRepromptHost()
+        defer { fixture.tearDown() }
+        let before = CreateSnapshot(fixture, target: plainTargetId)
+        let verificationsBefore = fixture.engine.verifyMasterPasswordCallCount
+        let userVerification = AsyncGate()
+        fixture.biometrics.authenticateGate = { await userVerification.wait() }
+
+        let pending = Task { @MainActor in
+            try await create(
+                fixture,
+                target: plainTargetId,
+                masterPassword().merging(["requireUserVerification": .bool(true)]) { _, new in new }
+            )
+        }
+        _ = try await eventually { userVerification.waitingCount > 0 ? true : nil }
+        try await fixture.setReprompt(true, on: plainTargetId)
+        userVerification.open()
+
+        let (response, wire) = try await pending.value
+        #expect(response.error?.code.rawValue == "repromptRequired")
+        #expect(!wire.contains("attestationObject"))
+        #expect(fixture.engine.createPasskeyCallCount == before.createCalls)
+        #expect(CreateSnapshot(fixture, target: plainTargetId).targetCredentials == before.targetCredentials)
+        #expect(fixture.engine.verifyMasterPasswordCallCount == verificationsBefore)
+    }
+
+    @Test
+    @MainActor
+    func anErrorDuringAMasterPasswordRequestDoesNotEchoThePassword() async throws {
+        let fixture = try await PasskeyRepromptHost()
+        defer { fixture.tearDown() }
+        fixture.engine.createPasskeyFailure = .Crypto(message: "saving failed for \(RepromptHost.masterPassword)")
+
+        let (response, wire) = try await create(fixture, masterPassword())
+
+        #expect(response.error?.code == .internalError)
+        #expect(response.error?.message.contains(RepromptHost.masterPassword) == false)
+        #expect(!wire.contains(RepromptHost.masterPassword))
+        #expect(!wire.contains("attestationObject"))
     }
 }
