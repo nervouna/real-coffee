@@ -59,6 +59,11 @@ export const CONTENT_ALLOWED_TYPES: ReadonlySet<string> = new Set([
   "clipboard:copy",
 ]);
 
+export const REPROMPT_PAGE_ALLOWED_TYPES: ReadonlySet<string> = new Set([
+  "vault:submitRepromptVerification",
+  "vault:describeRepromptCeremony",
+]);
+
 export function defaultRuntimeIdentity(): RuntimeIdentity | undefined {
   if (typeof chrome === "undefined" || !chrome.runtime?.id) {
     return undefined;

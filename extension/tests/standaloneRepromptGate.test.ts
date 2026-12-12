@@ -138,12 +138,13 @@ function routerFixture(
   };
   let nextWindow = 100;
   const settingsStore = new SettingsStore(new MemoryStorageArea());
+  const alarms = new MockAlarms();
   const router = new VaultRouter({
     nativeClient: native as unknown as NativeClient,
     standaloneVault: standalone as unknown as StandaloneVault,
     wasmClient: {} as WasmClient,
     settingsStore,
-    alarms: new MockAlarms(),
+    alarms,
     runtimeIdentity: { id: EXT_ID, baseUrl: EXT_BASE },
     getFrames: async () => [{ frameId: 0, parentFrameId: -1, url: page.url }],
     getActiveTabId: async () => 5,
@@ -168,6 +169,7 @@ function routerFixture(
   const named = (name: string) => calls.filter((call) => call.name === name);
   return {
     router,
+    alarms,
     calls,
     named,
     signed,
@@ -197,6 +199,15 @@ const creation = (targetItemId: string) =>
 
 const submission = (ceremonyId: unknown, masterPassword: unknown) =>
   ({ type: "vault:submitRepromptVerification", ceremonyId, masterPassword }) as RuntimeRequest;
+
+const description = (ceremonyId: unknown) =>
+  ({ type: "vault:describeRepromptCeremony", ceremonyId }) as RuntimeRequest;
+
+const loginSubframe = {
+  ...contentFrame(5, 3),
+  url: "https://accounts.github.com/sso",
+  origin: "https://accounts.github.com",
+};
 
 type Box = { response: RuntimeResponse | null };
 
@@ -395,7 +406,7 @@ test("vault:submitRepromptVerification from reprompt.html reaches the gate, in a
   }
 });
 
-test("reprompt.html can send nothing but the verification submit", async () => {
+test("reprompt.html can send nothing but the verification submit and the ceremony describe", async () => {
   const ctx = routerFixture();
   await ctx.ready();
   for (const message of [
@@ -407,10 +418,11 @@ test("reprompt.html can send nothing but the verification submit", async () => {
   ] as RuntimeRequest[]) {
     for (const sender of [repromptWindow, repromptTab]) {
       const res = await ctx.router.handleRuntimeMessage(message, sender);
-      assert.equal(res.ok, false, message.type);
-      if (!res.ok) {
-        assert.equal(res.error.code, "forbidden", message.type);
-      }
+      assert.deepEqual(
+        res,
+        { ok: false, error: { code: "forbidden", message: "Message is not available to the reprompt page" } },
+        message.type,
+      );
     }
   }
   assert.deepEqual(ctx.calls, []);
@@ -565,4 +577,113 @@ test("classifySender passes a non-empty string documentId to the content caller 
     assert.deepEqual(caller, expected, label);
     assert.equal(caller !== null && "documentId" in caller, false, label);
   }
+});
+
+test("vault:describeRepromptCeremony from reprompt.html answers the caller's origin and the vault item's name", async () => {
+  for (const [label, message] of signingRequests) {
+    for (const [callerLabel, sender, origin] of [
+      ["top frame", page, "https://github.com"],
+      ["subframe", loginSubframe, "https://accounts.github.com"],
+    ] as const) {
+      const where = `${label}: ${callerLabel}`;
+      const ctx = routerFixture();
+      await ctx.ready();
+      const box = pending(ctx.router.handleRuntimeMessage(message, sender));
+      await flush();
+      assert.equal(ctx.opened.length, 1, where);
+      for (const reprompt of [repromptWindow, repromptTab]) {
+        const res = await ctx.router.handleRuntimeMessage(description(ctx.opened[0]), reprompt);
+        assert.deepEqual(res, { ok: true, result: { origin, itemName: "Item guarded" } }, where);
+      }
+      assert.deepEqual(ctx.named("getItem").map((call) => call.args), [["guarded"]], where);
+      assert.equal(box.response === null, true, where);
+      assert.deepEqual(ctx.signed, [], where);
+      assert.deepEqual(ctx.named("verifyMasterPassword"), [], where);
+    }
+  }
+});
+
+test("each pending ceremony is described from its own caller, and not once it resolves or is cancelled", async () => {
+  const ctx = routerFixture();
+  await ctx.ready();
+  const top = pending(ctx.router.handleRuntimeMessage(assertion("guarded"), page));
+  await flush();
+  const sub = pending(ctx.router.handleRuntimeMessage(creation("guarded"), loginSubframe));
+  await flush();
+  const [topId, subId] = ctx.opened;
+  assert.deepEqual(await ctx.router.handleRuntimeMessage(description(subId), repromptWindow), {
+    ok: true,
+    result: { origin: "https://accounts.github.com", itemName: "Item guarded" },
+  });
+  assert.deepEqual(await ctx.router.handleRuntimeMessage(description(topId), repromptWindow), {
+    ok: true,
+    result: { origin: "https://github.com", itemName: "Item guarded" },
+  });
+  await ctx.router.handleRuntimeMessage(submission(topId, RIGHT), repromptWindow);
+  ctx.router.repromptGate?.frameNavigated(5, 3);
+  await flush();
+  assert.equal(top.response?.ok, true);
+  assert.equal(sub.response?.ok, false);
+  for (const ceremonyId of [topId, subId, "unknown", undefined, 42]) {
+    const res = await ctx.router.handleRuntimeMessage(description(ceremonyId), repromptWindow);
+    assert.equal(res.ok, false, String(ceremonyId));
+    if (!res.ok) {
+      assert.notEqual(res.error.code, "internalError", String(ceremonyId));
+    }
+  }
+  const noGate = routerFixture({ withOpener: false });
+  await noGate.ready();
+  const res = await noGate.router.handleRuntimeMessage(description("unknown"), repromptWindow);
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, "forbidden");
+  }
+});
+
+test("vault:describeRepromptCeremony is refused with forbidden from content frames and privileged pages", async () => {
+  const ctx = routerFixture();
+  await ctx.ready();
+  const box = pending(ctx.router.handleRuntimeMessage(assertion("guarded"), page));
+  await flush();
+  const ceremonyId = ctx.opened[0];
+  const refused = [
+    ["calling content frame", page],
+    ["other content frame", contentFrame(9, 0)],
+    ["subframe", loginSubframe],
+    ["popup", popupSender],
+    ["popup in a tab", { ...popupSender, origin: `chrome-extension://${EXT_ID}`, frameId: 0, tab: { id: 8 } }],
+    ["options page", { id: EXT_ID, url: `${EXT_BASE}options.html` }],
+    ["lookalike path", { id: EXT_ID, url: `${EXT_BASE}reprompt.html.evil` }],
+  ] as const;
+  for (const [label, sender] of refused) {
+    const res = await ctx.router.handleRuntimeMessage(description(ceremonyId), sender);
+    assert.equal(res.ok, false, label);
+    if (!res.ok) {
+      assert.equal(res.error.code, "forbidden", label);
+    }
+    assert.equal(JSON.stringify(res).includes("Item guarded"), false, label);
+  }
+  assert.deepEqual(await ctx.router.handleRuntimeMessage(description(ceremonyId), repromptWindow), {
+    ok: true,
+    result: { origin: "https://github.com", itemName: "Item guarded" },
+  });
+  assert.equal(box.response === null, true);
+});
+
+test("a describe from reprompt.html never schedules or reschedules the idle-lock alarm", async () => {
+  const ctx = routerFixture();
+  await ctx.ready();
+  const box = pending(ctx.router.handleRuntimeMessage(assertion("guarded"), page));
+  await flush();
+  const created = ctx.alarms.created.length;
+  const cleared = ctx.alarms.cleared.length;
+  for (const sender of [repromptWindow, repromptTab]) {
+    const res = await ctx.router.handleRuntimeMessage(description(ctx.opened[0]), sender);
+    assert.equal(res.ok, true);
+  }
+  assert.equal(ctx.alarms.created.length, created);
+  assert.equal(ctx.alarms.cleared.length, cleared);
+  assert.equal(box.response === null, true);
+  await ctx.router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  assert.equal(ctx.alarms.created.length, created + 1);
 });
