@@ -57,6 +57,7 @@ export type RuntimeRequest =
   | { type: "vault:requestQuickFill" }
   | { type: "vault:sync" }
   | { type: "vault:listItemsForUri"; uri: string; matchMode?: UriMatchMode }
+  | { type: "vault:listPasskeyTargets"; uri: string }
   | { type: "vault:searchItems"; query: string; contextUri?: string; includeDeleted?: boolean }
   | {
       type: "vault:getItem";
@@ -109,6 +110,7 @@ export type RuntimeResultMap = {
   "vault:requestQuickFill": { frameIds: number[] };
   "vault:sync": SyncResult;
   "vault:listItemsForUri": { items: VaultItemSummary[] };
+  "vault:listPasskeyTargets": { items: VaultItemSummary[] };
   "vault:searchItems": { items: VaultItemSummary[] };
   "vault:getItem": { item: ReleasedVaultItem };
   "vault:listFolders": { folders: VaultFolder[] };
