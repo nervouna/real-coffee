@@ -478,6 +478,9 @@ test("describe is refused with forbidden for an unknown, resolved or cancelled c
   }
 });
 
+const OTHER = "fake-other-master-password";
+const THIRD = "fake-third-master-password";
+
 function ownVerifier(verify?: (masterPassword: string) => Promise<void>) {
   const calls: string[] = [];
   const verifier = async (masterPassword: string) => {
@@ -514,20 +517,30 @@ test("a ceremony with its own verifier checks the password only with it, and one
 
 test("concurrent ceremonies each check their password with their own verifier only", async () => {
   const ctx = gateFixture();
-  const a = ownVerifier();
-  const b = ownVerifier();
+  const accepting = (expected: string) =>
+    ownVerifier(async (masterPassword) => {
+      if (masterPassword !== expected) {
+        throw new VaultError("authFailed", "Master password is incorrect");
+      }
+    });
+  const a = accepting(OTHER);
+  const b = accepting(THIRD);
   const boxA = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded", ...shown }, a.verifier));
   const boxB = track(ctx.gate.request({ tabId: 6, frameId: 0, itemId: "guarded", ...shown }, b.verifier));
   const boxC = track(ctx.gate.request({ tabId: 7, frameId: 0, itemId: "guarded", ...shown }));
   await flush();
-  await ctx.gate.submit(ctx.opened[1]!, RIGHT);
+  await submitError(ctx.gate.submit(ctx.opened[1]!, OTHER));
+  await ctx.gate.submit(ctx.opened[1]!, THIRD);
   await ctx.gate.submit(ctx.opened[2]!, RIGHT);
   await flush();
   assert.equal(boxA.outcome.state, "pending");
-  assert.deepEqual(boxB.outcome, { state: "resolved", value: RIGHT });
+  assert.deepEqual(boxB.outcome, { state: "resolved", value: THIRD });
   assert.deepEqual(boxC.outcome, { state: "resolved", value: RIGHT });
-  assert.deepEqual(a.calls, []);
-  assert.deepEqual(b.calls, [RIGHT]);
+  await ctx.gate.submit(ctx.opened[0]!, OTHER);
+  await flush();
+  assert.deepEqual(boxA.outcome, { state: "resolved", value: OTHER });
+  assert.deepEqual(a.calls, [OTHER]);
+  assert.deepEqual(b.calls, [OTHER, THIRD]);
   assert.deepEqual(ctx.verified, [RIGHT]);
 });
 
@@ -552,6 +565,7 @@ test("request resolves with the password its verifier accepted after a wrong one
 });
 
 test("a cancellation that lands while a ceremony's own verifier is pending rejects it and the later success resolves nothing", async () => {
+  const superseders: Array<{ outcome: Outcome }> = [];
   const cancels: Array<[string, (gate: RepromptVerificationGate) => void]> = [
     ["window closed", (gate) => gate.windowClosed(101)],
     ["tab removed", (gate) => gate.tabRemoved(5)],
@@ -560,7 +574,7 @@ test("a cancellation that lands while a ceremony's own verifier is pending rejec
     [
       "superseded",
       (gate) => {
-        track(gate.request({ tabId: 5, frameId: 0, itemId: "other", ...shown }));
+        superseders.push(track(gate.request({ tabId: 5, frameId: 0, itemId: "other", ...shown })));
       },
     ],
   ];
@@ -583,6 +597,8 @@ test("a cancellation that lands while a ceremony's own verifier is pending rejec
     assertRejectedWithReprompt(box, label);
     assert.deepEqual(ctx.verified, [], label);
   }
+  assert.equal(superseders.length, 1);
+  assert.equal(superseders[0]!.outcome.state, "pending");
 });
 
 test("an own verifier's error reaches the submitter without the master password and keeps the ceremony pending", async () => {
