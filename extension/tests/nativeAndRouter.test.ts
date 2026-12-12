@@ -1220,66 +1220,6 @@ for (const transport of ["native", "wasm"] as const) {
     assert.equal((ctx.passkeyRequests[0] as { origin: string }).origin, "https://login.github.com");
   });
 
-  test(`passkeys on reprompt items are refused by the router before the vault is asked to sign (${transport})`, async () => {
-    const ctx = await makeAuthzRouter(transport);
-    ctx.items.push({ ...makeFullItem("guarded", "github.com"), reprompt: 1 });
-    ctx.passkeys.push(
-      { itemId: "guarded", credentialId: "Z3VhcmRlZA" },
-      { itemId: "gh", credentialId: "Z2g" },
-      { itemId: "gh", credentialId: "c2hhcmVk" },
-      { itemId: "bank", credentialId: "c2hhcmVk" },
-    );
-    const page = contentSender("https://github.com/login");
-    const expectRefusal = async (
-      message: RuntimeRequest,
-      sender: Parameters<typeof ctx.router.handleRuntimeMessage>[1],
-      code: string,
-    ) => {
-      const res = await ctx.router.handleRuntimeMessage(message, sender);
-      assert.equal(res.ok, false, JSON.stringify(message));
-      if (!res.ok) {
-        assert.equal(res.error.code, code, JSON.stringify(message));
-      }
-    };
-    const assertion = (request: Record<string, unknown>) =>
-      ({
-        type: "vault:assertPasskey",
-        request: { rpId: "github.com", challenge: "Y2hhbGxlbmdl", ...request },
-      }) as RuntimeRequest;
-
-    await expectRefusal(
-      {
-        type: "vault:createPasskey",
-        request: { rpId: "github.com", userHandle: "dQ", userName: "n", targetItemId: "guarded" },
-      },
-      page,
-      "repromptRequired",
-    );
-    await expectRefusal(
-      {
-        type: "vault:createPasskey",
-        request: { rpId: "github.com", userHandle: "dQ", userName: "n", targetItemId: "guarded" },
-      },
-      popupSender,
-      "repromptRequired",
-    );
-    await expectRefusal(assertion({ itemId: "guarded", credentialId: "Z3VhcmRlZA" }), page, "repromptRequired");
-    await expectRefusal(assertion({ itemId: "guarded" }), popupSender, "repromptRequired");
-    await expectRefusal(assertion({ credentialId: "Z3VhcmRlZA" }), page, "repromptRequired");
-    await expectRefusal(assertion({ credentialId: "Z3VhcmRlZA" }), popupSender, "repromptRequired");
-    await expectRefusal(assertion({ credentialId: "bm9uZQ" }), popupSender, "notFound");
-    await expectRefusal(assertion({ credentialId: "c2hhcmVk" }), popupSender, "invalidRequest");
-    await expectRefusal(assertion({}), popupSender, "invalidRequest");
-    assert.deepEqual(ctx.passkeyRequests, []);
-
-    const resolved = await ctx.router.handleRuntimeMessage(assertion({ credentialId: "Z2g" }), page);
-    assert.equal(resolved.ok, true);
-    assert.deepEqual(
-      ctx.passkeyRequests.map((request) => (request as { itemId?: string }).itemId),
-      ["gh"],
-    );
-  });
-
   test(`extension page sender keeps full access (${transport})`, async () => {
     const ctx = await makeAuthzRouter(transport);
 
@@ -1310,6 +1250,66 @@ for (const transport of ["native", "wasm"] as const) {
     assert.equal(settings.ok, true);
   });
 }
+
+test(`passkeys on reprompt items are refused by the router before the vault is asked to sign (wasm)`, async () => {
+  const ctx = await makeAuthzRouter("wasm");
+  ctx.items.push({ ...makeFullItem("guarded", "github.com"), reprompt: 1 });
+  ctx.passkeys.push(
+    { itemId: "guarded", credentialId: "Z3VhcmRlZA" },
+    { itemId: "gh", credentialId: "Z2g" },
+    { itemId: "gh", credentialId: "c2hhcmVk" },
+    { itemId: "bank", credentialId: "c2hhcmVk" },
+  );
+  const page = contentSender("https://github.com/login");
+  const expectRefusal = async (
+    message: RuntimeRequest,
+    sender: Parameters<typeof ctx.router.handleRuntimeMessage>[1],
+    code: string,
+  ) => {
+    const res = await ctx.router.handleRuntimeMessage(message, sender);
+    assert.equal(res.ok, false, JSON.stringify(message));
+    if (!res.ok) {
+      assert.equal(res.error.code, code, JSON.stringify(message));
+    }
+  };
+  const assertion = (request: Record<string, unknown>) =>
+    ({
+      type: "vault:assertPasskey",
+      request: { rpId: "github.com", challenge: "Y2hhbGxlbmdl", ...request },
+    }) as RuntimeRequest;
+
+  await expectRefusal(
+    {
+      type: "vault:createPasskey",
+      request: { rpId: "github.com", userHandle: "dQ", userName: "n", targetItemId: "guarded" },
+    },
+    page,
+    "repromptRequired",
+  );
+  await expectRefusal(
+    {
+      type: "vault:createPasskey",
+      request: { rpId: "github.com", userHandle: "dQ", userName: "n", targetItemId: "guarded" },
+    },
+    popupSender,
+    "repromptRequired",
+  );
+  await expectRefusal(assertion({ itemId: "guarded", credentialId: "Z3VhcmRlZA" }), page, "repromptRequired");
+  await expectRefusal(assertion({ itemId: "guarded" }), popupSender, "repromptRequired");
+  await expectRefusal(assertion({ credentialId: "Z3VhcmRlZA" }), page, "repromptRequired");
+  await expectRefusal(assertion({ credentialId: "Z3VhcmRlZA" }), popupSender, "repromptRequired");
+  await expectRefusal(assertion({ credentialId: "bm9uZQ" }), popupSender, "notFound");
+  await expectRefusal(assertion({ credentialId: "c2hhcmVk" }), popupSender, "invalidRequest");
+  await expectRefusal(assertion({}), popupSender, "invalidRequest");
+  assert.deepEqual(ctx.passkeyRequests, []);
+
+  const resolved = await ctx.router.handleRuntimeMessage(assertion({ credentialId: "Z2g" }), page);
+  assert.equal(resolved.ok, true);
+  assert.deepEqual(
+    ctx.passkeyRequests.map((request) => (request as { itemId?: string }).itemId),
+    ["gh"],
+  );
+});
 
 test("content sender status and settings hide account details", async () => {
   const ctx = await makeAuthzRouter("native");

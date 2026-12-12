@@ -98,6 +98,13 @@ interface ResolvedRoute {
   nativeStatus?: NativeVaultStatusRaw;
 }
 
+function withoutRepromptFlags<T extends PasskeyCreateParams | PasskeyAssertParams>(params: T): T {
+  const copy: Record<string, unknown> = { ...(params as PasskeyCreateParams | PasskeyAssertParams) };
+  delete copy.biometricReprompt;
+  delete copy.includeReprompt;
+  return copy as unknown as T;
+}
+
 function defaultAlarms(): AlarmsLike | undefined {
   if (typeof chrome !== "undefined" && chrome.alarms) {
     return chrome.alarms as unknown as AlarmsLike;
@@ -477,31 +484,50 @@ export class VaultRouter {
     native: NativeClient = this.nativeClient,
   ): Promise<PasskeySummary[]> {
     const route = await this.resolveRoute(native);
-    const passkeys =
-      route.transport === "native"
-        ? await native.listPasskeysForRp(params)
-        : await this.standaloneVault.listPasskeysForRp(params);
-    return passkeys;
+    return this.listPasskeysOnRoute(route, params, native);
   }
 
-  private async refuseRepromptPasskeyItem(itemId: string, native: NativeClient): Promise<void> {
-    const item = await this.getItem(itemId, {}, native);
-    if (requiresReprompt(item)) {
+  private listPasskeysOnRoute(
+    route: ResolvedRoute,
+    params: PasskeyListParams,
+    native: NativeClient,
+  ): Promise<PasskeySummary[]> {
+    const request = { rpId: params.rpId, allowCredentialIds: params.allowCredentialIds };
+    return route.transport === "native"
+      ? native.listPasskeysForRp(request)
+      : this.standaloneVault.listPasskeysForRp(request);
+  }
+
+  private async passkeyItemRequiresReprompt(
+    route: ResolvedRoute,
+    itemId: string,
+    native: NativeClient,
+  ): Promise<boolean> {
+    if (route.transport === "native") {
+      return requiresReprompt(await native.getItem(itemId));
+    }
+    if (requiresReprompt(await this.standaloneVault.getItem(itemId))) {
       throw new VaultError(
         "repromptRequired",
         "Passkeys on items that require the master password are not available in the browser",
       );
     }
+    return false;
   }
 
-  private async resolvePasskeyItem(params: PasskeyAssertParams, native: NativeClient): Promise<string> {
+  private async resolvePasskeyItem(
+    route: ResolvedRoute,
+    params: PasskeyAssertParams,
+    native: NativeClient,
+  ): Promise<string> {
     if (typeof params.itemId === "string" && params.itemId.length > 0) {
       return params.itemId;
     }
     if (typeof params.credentialId !== "string" || params.credentialId.length === 0) {
       throw new VaultError("invalidRequest", "itemId or credentialId is required");
     }
-    const entries = await this.listPasskeysForRp(
+    const entries = await this.listPasskeysOnRoute(
+      route,
       { rpId: params.rpId, allowCredentialIds: [params.credentialId] },
       native,
     );
@@ -520,30 +546,29 @@ export class VaultRouter {
     params: PasskeyCreateParams,
     native: NativeClient = this.nativeClient,
   ): Promise<PasskeyCreateResult> {
-    if (typeof params.targetItemId === "string" && params.targetItemId.trim().length > 0) {
-      await this.refuseRepromptPasskeyItem(params.targetItemId.trim(), native);
-    }
+    const request = withoutRepromptFlags(params);
     const route = await this.resolveRoute(native);
-    const created =
-      route.transport === "native"
-        ? await native.createPasskey(params)
-        : await this.standaloneVault.createPasskey(params);
-    return created;
+    const targetItemId =
+      typeof request.targetItemId === "string" ? request.targetItemId.trim() : "";
+    const biometricReprompt =
+      targetItemId.length > 0 && (await this.passkeyItemRequiresReprompt(route, targetItemId, native));
+    return route.transport === "native"
+      ? native.createPasskey(request, biometricReprompt)
+      : this.standaloneVault.createPasskey(request);
   }
 
   async assertPasskey(
     params: PasskeyAssertParams,
     native: NativeClient = this.nativeClient,
   ): Promise<PasskeyAssertResult> {
-    const itemId = await this.resolvePasskeyItem(params, native);
-    await this.refuseRepromptPasskeyItem(itemId, native);
-    const pinned = { ...params, itemId };
+    const request = withoutRepromptFlags(params);
     const route = await this.resolveRoute(native);
-    const asserted =
-      route.transport === "native"
-        ? await native.assertPasskey(pinned)
-        : await this.standaloneVault.assertPasskey(pinned);
-    return asserted;
+    const itemId = await this.resolvePasskeyItem(route, request, native);
+    const biometricReprompt = await this.passkeyItemRequiresReprompt(route, itemId, native);
+    const pinned = { ...request, itemId };
+    return route.transport === "native"
+      ? native.assertPasskey(pinned, biometricReprompt)
+      : this.standaloneVault.assertPasskey(pinned);
   }
 
   async handleAlarm(alarmName: string): Promise<void> {

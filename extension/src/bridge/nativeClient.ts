@@ -338,9 +338,17 @@ function toReleasedItem(raw: ReleasedVaultItem): ReleasedVaultItem {
   };
 }
 
-function passkeyPayload(params: PasskeyCreateParams | PasskeyAssertParams): Record<string, unknown> {
+function passkeyPayload(
+  params: PasskeyCreateParams | PasskeyAssertParams,
+  biometricReprompt: boolean,
+): Record<string, unknown> {
   const payload: Record<string, unknown> = { ...params };
   delete payload.userVerified;
+  delete payload.biometricReprompt;
+  delete payload.includeReprompt;
+  if (biometricReprompt) {
+    payload.biometricReprompt = true;
+  }
   return payload;
 }
 
@@ -636,24 +644,25 @@ export class NativeClient {
       {
         rpId: params.rpId,
         allowCredentialIds: params.allowCredentialIds,
+        includeReprompt: true,
       },
       this.timeoutMs,
     );
     return res.passkeys;
   }
 
-  createPasskey(params: PasskeyCreateParams): Promise<PasskeyCreateResult> {
+  createPasskey(params: PasskeyCreateParams, biometricReprompt = false): Promise<PasskeyCreateResult> {
     return this.call<PasskeyCreateResult>(
       "passkey_create",
-      passkeyPayload(params),
+      passkeyPayload(params, biometricReprompt),
       this.interactiveTimeoutMs,
     );
   }
 
-  assertPasskey(params: PasskeyAssertParams): Promise<PasskeyAssertResult> {
+  assertPasskey(params: PasskeyAssertParams, biometricReprompt = false): Promise<PasskeyAssertResult> {
     return this.call<PasskeyAssertResult>(
       "passkey_assert",
-      passkeyPayload(params),
+      passkeyPayload(params, biometricReprompt),
       this.interactiveTimeoutMs,
     );
   }
