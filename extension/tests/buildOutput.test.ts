@@ -4,6 +4,15 @@ import path from "node:path";
 import test from "node:test";
 import { resolveExtensionRoot } from "./testHelpers.ts";
 
+function resourcePatternMatches(pattern: string, resource: string): boolean {
+  const source = pattern
+    .replace(/^\/+/, "")
+    .split("*")
+    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+    .join(".*");
+  return new RegExp(`^${source}$`).test(resource);
+}
+
 test("esbuild output contains valid MV3 manifest, entrypoints, and rc_wasm.wasm in dist/", () => {
   const distDir = path.join(resolveExtensionRoot(), "dist");
   assert.equal(fs.existsSync(distDir), true);
@@ -17,6 +26,9 @@ test("esbuild output contains valid MV3 manifest, entrypoints, and rc_wasm.wasm 
     "webauthnMain.js",
     "offscreen.js",
     "offscreen.html",
+    "reprompt.html",
+    "reprompt.js",
+    "reprompt.css",
     path.join("wasm", "rc_wasm.wasm"),
   ]) {
     const full = path.join(distDir, relPath);
@@ -75,6 +87,19 @@ test("esbuild output contains valid MV3 manifest, entrypoints, and rc_wasm.wasm 
 
   const webauthnMainJs = fs.readFileSync(path.join(distDir, "webauthnMain.js"), "utf8");
   assert.equal(/\bexport\s/.test(webauthnMainJs), false);
+
+  const webAccessibleResources = (manifest.web_accessible_resources ?? []) as Array<{
+    resources?: string[];
+  }>;
+  for (const entry of webAccessibleResources) {
+    for (const pattern of entry.resources ?? []) {
+      assert.equal(
+        resourcePatternMatches(pattern, "reprompt.html"),
+        false,
+        `web_accessible_resources pattern ${pattern} exposes reprompt.html`,
+      );
+    }
+  }
 
   const wasmBytes = fs.readFileSync(path.join(distDir, "wasm", "rc_wasm.wasm"));
   assert.equal(wasmBytes[0], 0x00);

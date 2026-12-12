@@ -55,6 +55,12 @@ await Promise.all([
     entryPoints: [path.join(extensionDir, "src", "offscreen", "index.ts")],
     outfile: path.join(distDir, "offscreen.js"),
   }),
+  build({
+    ...sharedBuildOptions,
+    format: "esm",
+    entryPoints: [path.join(extensionDir, "src", "reprompt", "index.ts")],
+    outfile: path.join(distDir, "reprompt.js"),
+  }),
 ]);
 
 const staticCopies = [
@@ -70,6 +76,14 @@ const staticCopies = [
   [
     path.join(extensionDir, "src", "offscreen", "offscreen.html"),
     path.join(distDir, "offscreen.html"),
+  ],
+  [
+    path.join(extensionDir, "src", "reprompt", "reprompt.html"),
+    path.join(distDir, "reprompt.html"),
+  ],
+  [
+    path.join(extensionDir, "src", "reprompt", "reprompt.css"),
+    path.join(distDir, "reprompt.css"),
   ],
   [wasmSrc, path.join(distDir, "wasm", "rc_wasm.wasm")],
   ...[16, 32, 48, 128].map((size) => [
