@@ -114,7 +114,9 @@ const DESCRIPTION = { origin: "https://example.com", itemName: "Example login" }
 
 async function mountReady(search: string): Promise<Harness> {
   const h = mount(search);
-  h.describing[0]?.resolve({ ok: true, result: DESCRIPTION });
+  const d = h.describing[0];
+  assert.ok(d);
+  d.resolve({ ok: true, result: DESCRIPTION });
   await settle();
   return h;
 }
@@ -591,10 +593,13 @@ test("markup in the origin and item name shows as literal text and adds no eleme
 test("Cancel while the describe is pending closes the window and a later answer leaves it cancelled", async () => {
   const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-7`);
   try {
+    const d = h.describing[0];
+    assert.ok(d);
+    assert.equal(h.controller.getState().phase, "loading");
     button(h, "reprompt-cancel").click();
     assert.equal(h.closeCalls, 1);
     assert.equal(h.controller.getState().phase, "cancelled");
-    h.describing[0]?.resolve({ ok: true, result: DESCRIPTION });
+    d.resolve({ ok: true, result: DESCRIPTION });
     await settle();
     assert.equal(h.controller.getState().phase, "cancelled");
     assert.equal(formDisabled(h), true);
@@ -610,8 +615,11 @@ test("Cancel while the describe is pending closes the window and a later answer 
 test("a failed describe answered after Cancel leaves the page cancelled", async () => {
   const h = mount(`?${CEREMONY_ID_PARAM}=ceremony-7`);
   try {
+    const d = h.describing[0];
+    assert.ok(d);
+    assert.equal(h.controller.getState().phase, "loading");
     button(h, "reprompt-cancel").click();
-    h.describing[0]?.reject(new Error("late"));
+    d.reject(new Error("late"));
     await settle();
     assert.equal(h.controller.getState().phase, "cancelled");
     assert.equal(messageText(h), "");
