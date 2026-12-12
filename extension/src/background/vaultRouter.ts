@@ -54,6 +54,7 @@ import {
 import { RepromptVerificationGate, type RepromptWindowOpener } from "./repromptVerification.ts";
 import {
   CONTENT_ALLOWED_TYPES,
+  REPROMPT_PAGE_ALLOWED_TYPES,
   assertSameOrigin,
   classifySender,
   defaultRuntimeIdentity,
@@ -550,7 +551,8 @@ export class VaultRouter {
     if (route.transport === "native") {
       return requiresReprompt(await native.getItem(itemId));
     }
-    if (requiresReprompt(await this.standaloneVault.getItem(itemId))) {
+    const item = await this.standaloneVault.getItem(itemId);
+    if (requiresReprompt(item)) {
       if (!caller || !this.repromptGate) {
         throw new VaultError(
           "repromptRequired",
@@ -558,7 +560,13 @@ export class VaultRouter {
         );
       }
       await this.assertCallerDocument(caller);
-      await this.repromptGate.request({ tabId: caller.tabId, frameId: caller.frameId, itemId });
+      await this.repromptGate.request({
+        tabId: caller.tabId,
+        frameId: caller.frameId,
+        itemId,
+        origin: caller.origin,
+        itemName: item.name,
+      });
       await this.assertCallerDocument(caller);
     }
     return false;
@@ -1024,7 +1032,7 @@ export class VaultRouter {
         error: { code: "forbidden", message: "Message is not available to page frames" },
       };
     }
-    if (caller.kind === "repromptPage" && message.type !== "vault:submitRepromptVerification") {
+    if (caller.kind === "repromptPage" && !REPROMPT_PAGE_ALLOWED_TYPES.has(String(message.type))) {
       return {
         ok: false,
         error: { code: "forbidden", message: "Message is not available to the reprompt page" },
@@ -1059,7 +1067,7 @@ export class VaultRouter {
         caller.kind === "content"
           ? await this.dispatchContentMessage(message, caller, native)
           : caller.kind === "repromptPage"
-            ? await this.submitRepromptVerification(message)
+            ? await this.dispatchRepromptPageMessage(message)
             : await this.dispatchMessage(message, native);
       if (activity) {
         await this.scheduleIdleLockIfEnabled();
@@ -1079,14 +1087,24 @@ export class VaultRouter {
     }
   }
 
-  private async submitRepromptVerification(message: RuntimeRequest): Promise<{ verified: true }> {
-    if (message.type !== "vault:submitRepromptVerification" || !this.repromptGate) {
+  private async dispatchRepromptPageMessage(message: RuntimeRequest): Promise<unknown> {
+    if (!this.repromptGate) {
       throw new VaultError("forbidden", "No master password check is pending for this ceremony");
     }
-    if (typeof message.ceremonyId !== "string" || typeof message.masterPassword !== "string") {
-      throw new VaultError("invalidRequest", "ceremonyId and masterPassword are required");
+    switch (message.type) {
+      case "vault:submitRepromptVerification":
+        if (typeof message.ceremonyId !== "string" || typeof message.masterPassword !== "string") {
+          throw new VaultError("invalidRequest", "ceremonyId and masterPassword are required");
+        }
+        return this.repromptGate.submit(message.ceremonyId, message.masterPassword);
+      case "vault:describeRepromptCeremony":
+        if (typeof message.ceremonyId !== "string") {
+          throw new VaultError("invalidRequest", "ceremonyId is required");
+        }
+        return this.repromptGate.describe(message.ceremonyId);
+      default:
+        throw new VaultError("forbidden", "Unsupported reprompt page message");
     }
-    return this.repromptGate.submit(message.ceremonyId, message.masterPassword);
   }
 
   private pruneCaptures(): void {
@@ -1279,6 +1297,8 @@ export class VaultRouter {
         throw new VaultError("forbidden", "Capture messages are only available to content frames");
       case "vault:submitRepromptVerification":
         throw new VaultError("forbidden", "Only the reprompt page can submit a master password check");
+      case "vault:describeRepromptCeremony":
+        throw new VaultError("forbidden", "Only the reprompt page can describe a master password check");
       case "clipboard:copy":
         if (typeof message.text !== "string") {
           throw new VaultError("invalidRequest", "clipboard text is required");

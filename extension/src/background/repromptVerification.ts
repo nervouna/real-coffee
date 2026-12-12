@@ -19,6 +19,13 @@ export interface RepromptCeremonyTarget {
   tabId: number;
   frameId: number;
   itemId: string;
+  origin: string;
+  itemName: string;
+}
+
+export interface RepromptCeremonyDescription {
+  origin: string;
+  itemName: string;
 }
 
 export interface RepromptVerificationGateOptions {
@@ -65,6 +72,8 @@ export class RepromptVerificationGate {
         tabId: target.tabId,
         frameId: target.frameId,
         itemId: target.itemId,
+        origin: target.origin,
+        itemName: target.itemName,
         windowId: null,
         resolve,
         reject,
@@ -92,6 +101,14 @@ export class RepromptVerificationGate {
         },
       );
     });
+  }
+
+  describe(ceremonyId: string): RepromptCeremonyDescription {
+    const ceremony = this.ceremonies.get(ceremonyId);
+    if (!ceremony) {
+      throw notPending();
+    }
+    return { origin: ceremony.origin, itemName: ceremony.itemName };
   }
 
   async submit(ceremonyId: string, masterPassword: string): Promise<{ verified: true }> {
