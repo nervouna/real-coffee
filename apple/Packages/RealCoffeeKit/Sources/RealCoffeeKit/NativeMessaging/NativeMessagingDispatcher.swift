@@ -116,6 +116,10 @@ public final class NativeMessagingDispatcher {
         "Verify it is you before Real Coffee signs in to \(rpId) with a protected passkey"
     }
 
+    public static func passkeyCreateRepromptReason(rpId: String) -> String {
+        "Verify it is you before Real Coffee saves a passkey for \(rpId) to a protected login"
+    }
+
     private let store: VaultStore
     private let decoder = JSONDecoder()
 
@@ -461,10 +465,6 @@ public final class NativeMessagingDispatcher {
         return .detail(makeItemDetail(item))
     }
 
-    private func refuseRepromptPasskeyItem(_ itemId: String) throws {
-        try requireClearance(for: findItem(id: itemId, includeDeleted: false), proof: nil)
-    }
-
     private func requirePasskeyClearance(for item: FfiVaultItem, clearance: BiometricRepromptClearance?) throws {
         if Self.requiresReprompt(item) && clearance?.itemId != item.id {
             throw DispatchError.repromptRequired
@@ -575,10 +575,22 @@ public final class NativeMessagingDispatcher {
             required: params.requireUserVerification,
             preference: params.userVerification
         )
-        if let normalizedTargetId {
-            try refuseRepromptPasskeyItem(normalizedTargetId)
+        let targetItem = try normalizedTargetId.map {
+            try passkeyItem(id: $0, allowReprompt: params.biometricReprompt == true)
         }
-        let userVerified = try await verifyUser(policy)
+        let clearance: BiometricRepromptClearance?
+        let userVerified: Bool
+        if let targetItem, Self.requiresReprompt(targetItem) {
+            clearance = try await BiometricRepromptClearance.verify(
+                itemId: targetItem.id,
+                reason: Self.passkeyCreateRepromptReason(rpId: rpId),
+                with: store
+            )
+            userVerified = true
+        } else {
+            clearance = nil
+            userVerified = try await verifyUser(policy)
+        }
         let ffiRequest = FfiCreatePasskeyRequest(
             rpId: rpId,
             rpName: params.rpName,
@@ -596,10 +608,10 @@ public final class NativeMessagingDispatcher {
         )
         try requireUnlocked()
         if let normalizedTargetId {
-            try refuseRepromptPasskeyItem(normalizedTargetId)
+            try requirePasskeyClearance(for: findItem(id: normalizedTargetId, includeDeleted: false), clearance: clearance)
         }
         let outcome = try await store.createPasskey(ffiRequest)
-        try requireClearance(for: outcome.item, proof: nil)
+        try requirePasskeyClearance(for: outcome.item, clearance: clearance)
         let algorithmCode: Int64 = switch outcome.response.algorithm {
         case .es256: -7
         case .edDsa: -8
