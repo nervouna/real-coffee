@@ -406,7 +406,7 @@ test("vault:submitRepromptVerification from reprompt.html reaches the gate, in a
   }
 });
 
-test("reprompt.html can send nothing but the verification submit", async () => {
+test("reprompt.html can send nothing but the verification submit and the ceremony describe", async () => {
   const ctx = routerFixture();
   await ctx.ready();
   for (const message of [
