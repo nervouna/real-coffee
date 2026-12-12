@@ -50,6 +50,7 @@ private enum DispatchError: Error {
     case notSignedIn
     case locked
     case repromptRequired
+    case biometricsUnavailable
 }
 
 private struct MasterPasswordProof {
@@ -62,17 +63,21 @@ private struct MasterPasswordProof {
     }
 }
 
-private struct BiometricRepromptClearance {
+private struct PasskeyRepromptClearance {
     let itemId: String
 
     private init(itemId: String) {
         self.itemId = itemId
     }
 
+    init(itemId: String, proof _: MasterPasswordProof) {
+        self.init(itemId: itemId)
+    }
+
     @MainActor
-    static func verify(itemId: String, reason: String, with store: VaultStore) async throws -> BiometricRepromptClearance {
+    static func verify(itemId: String, reason: String, with store: VaultStore) async throws -> PasskeyRepromptClearance {
         guard store.canVerifyWithBiometrics else {
-            throw DispatchError.repromptRequired
+            throw DispatchError.biometricsUnavailable
         }
         do {
             try await store.verifyWithBiometrics(reason: reason)
@@ -81,9 +86,15 @@ private struct BiometricRepromptClearance {
         } catch FfiError.SignedOut {
             throw DispatchError.notSignedIn
         } catch {
-            throw Task.isCancelled ? DispatchError.locked : DispatchError.repromptRequired
+            if Task.isCancelled {
+                throw DispatchError.locked
+            }
+            if case BiometricAuthError.unavailable = error {
+                throw DispatchError.biometricsUnavailable
+            }
+            throw DispatchError.repromptRequired
         }
-        return BiometricRepromptClearance(itemId: itemId)
+        return PasskeyRepromptClearance(itemId: itemId)
     }
 }
 
@@ -384,12 +395,18 @@ public final class NativeMessagingDispatcher {
             case .passkeyCreate:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativePasskeyCreateParams.self, from: request.params)
+                if let masterPassword = params.masterPassword {
+                    extraSecrets.append(masterPassword)
+                }
                 let result = try await handlePasskeyCreate(params)
                 return try NativeMessagingResponse.success(id: request.id, result: result)
 
             case .passkeyAssert:
                 try requireUnlocked()
                 let params = try decodeRequiredParams(NativePasskeyAssertParams.self, from: request.params)
+                if let masterPassword = params.masterPassword {
+                    extraSecrets.append(masterPassword)
+                }
                 let result = try await handlePasskeyAssert(params)
                 return try NativeMessagingResponse.success(id: request.id, result: result)
             }
@@ -465,10 +482,30 @@ public final class NativeMessagingDispatcher {
         return .detail(makeItemDetail(item))
     }
 
-    private func requirePasskeyClearance(for item: FfiVaultItem, clearance: BiometricRepromptClearance?) throws {
+    private func requirePasskeyClearance(for item: FfiVaultItem, clearance: PasskeyRepromptClearance?) throws {
         if Self.requiresReprompt(item) && clearance?.itemId != item.id {
             throw DispatchError.repromptRequired
         }
+    }
+
+    private nonisolated static func allowsReprompt(biometricReprompt: Bool?, masterPassword: String?) -> Bool {
+        biometricReprompt == true || masterPassword != nil
+    }
+
+    private func clearReprompt(
+        itemId: String,
+        biometricReprompt: Bool?,
+        masterPassword: String?,
+        reason: String
+    ) async throws -> PasskeyRepromptClearance {
+        if let masterPassword {
+            let proof = try await verifyMasterPassword(masterPassword)
+            return PasskeyRepromptClearance(itemId: itemId, proof: proof)
+        }
+        guard biometricReprompt == true else {
+            throw DispatchError.repromptRequired
+        }
+        return try await PasskeyRepromptClearance.verify(itemId: itemId, reason: reason, with: store)
     }
 
     private func passkeyItem(id: String, allowReprompt: Bool) throws -> FfiVaultItem {
@@ -576,15 +613,22 @@ public final class NativeMessagingDispatcher {
             preference: params.userVerification
         )
         let targetItem = try normalizedTargetId.map {
-            try passkeyItem(id: $0, allowReprompt: params.biometricReprompt == true)
+            try passkeyItem(
+                id: $0,
+                allowReprompt: Self.allowsReprompt(
+                    biometricReprompt: params.biometricReprompt,
+                    masterPassword: params.masterPassword
+                )
+            )
         }
-        let clearance: BiometricRepromptClearance?
+        let clearance: PasskeyRepromptClearance?
         let userVerified: Bool
         if let targetItem, Self.requiresReprompt(targetItem) {
-            clearance = try await BiometricRepromptClearance.verify(
+            clearance = try await clearReprompt(
                 itemId: targetItem.id,
-                reason: Self.passkeyCreateRepromptReason(rpId: rpId),
-                with: store
+                biometricReprompt: params.biometricReprompt,
+                masterPassword: params.masterPassword,
+                reason: Self.passkeyCreateRepromptReason(rpId: rpId)
             )
             userVerified = true
         } else {
@@ -665,16 +709,20 @@ public final class NativeMessagingDispatcher {
             itemId: itemId,
             credentialId: credentialId,
             rpId: rpId,
-            allowReprompt: params.biometricReprompt == true
+            allowReprompt: Self.allowsReprompt(
+                biometricReprompt: params.biometricReprompt,
+                masterPassword: params.masterPassword
+            )
         )
         let resolvedItemId = resolvedItem.id
-        let clearance: BiometricRepromptClearance?
+        let clearance: PasskeyRepromptClearance?
         let userVerified: Bool
         if Self.requiresReprompt(resolvedItem) {
-            clearance = try await BiometricRepromptClearance.verify(
+            clearance = try await clearReprompt(
                 itemId: resolvedItemId,
-                reason: Self.passkeyRepromptReason(rpId: rpId),
-                with: store
+                biometricReprompt: params.biometricReprompt,
+                masterPassword: params.masterPassword,
+                reason: Self.passkeyRepromptReason(rpId: rpId)
             )
             userVerified = true
         } else {
@@ -1261,6 +1309,8 @@ public final class NativeMessagingDispatcher {
                 pair = (.locked, "Vault is locked.")
             case .repromptRequired:
                 pair = (.repromptRequired, "This item requires the master password.")
+            case .biometricsUnavailable:
+                pair = (.biometricsUnavailable, "Touch ID cannot verify this request on this Mac.")
             }
         } else if let storeError = error as? VaultStoreError {
             switch storeError {

@@ -710,6 +710,7 @@ public struct NativePasskeyCreateParams: Codable, Sendable, Equatable {
     public let itemName: String?
     public let excludeCredentialIds: [String]?
     public let biometricReprompt: Bool?
+    public let masterPassword: String?
 }
 
 public struct NativePasskeyCreateResult: Codable, Sendable, Equatable {
@@ -761,6 +762,7 @@ public struct NativePasskeyAssertParams: Codable, Sendable, Equatable {
     public let requireUserVerification: Bool?
     public let userVerification: String?
     public let biometricReprompt: Bool?
+    public let masterPassword: String?
 }
 
 public struct NativePasskeyAssertResult: Codable, Sendable, Equatable {
