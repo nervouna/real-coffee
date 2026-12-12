@@ -119,6 +119,10 @@ export class RepromptVerificationGate {
     this.cancelWhere((ceremony) => ceremony.windowId === windowId);
   }
 
+  frameNavigated(tabId: number, frameId: number): void {
+    this.cancelWhere((ceremony) => ceremony.tabId === tabId && (frameId === 0 || ceremony.frameId === frameId));
+  }
+
   tabRemoved(tabId: number): void {
     this.cancelWhere((ceremony) => ceremony.tabId === tabId);
   }
