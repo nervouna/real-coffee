@@ -629,7 +629,7 @@ export class VaultRouter {
     const biometricReprompt =
       targetItemId.length > 0 && (await this.passkeyItemRequiresReprompt(route, targetItemId, native, caller));
     return route.transport === "native"
-      ? native.createPasskey(request, biometricReprompt)
+      ? native.createPasskey(request, biometricReprompt ? { biometric: true } : undefined)
       : this.standaloneVault.createPasskey(request);
   }
 
@@ -644,7 +644,7 @@ export class VaultRouter {
     const biometricReprompt = await this.passkeyItemRequiresReprompt(route, itemId, native, caller);
     const pinned = { ...request, itemId };
     return route.transport === "native"
-      ? native.assertPasskey(pinned, biometricReprompt)
+      ? native.assertPasskey(pinned, biometricReprompt ? { biometric: true } : undefined)
       : this.standaloneVault.assertPasskey(pinned);
   }
 

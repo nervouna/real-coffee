@@ -306,6 +306,42 @@ test("reprompt flags in a sender's message are dropped and only the router sets 
   }
 });
 
+test("a masterPassword in a sender's passkey request never reaches the host and the router keeps its reprompt flags", async () => {
+  const ctx = nativeRouterFixture();
+  await ctx.ready();
+  const smuggled = { masterPassword: "x" };
+  const cases: Array<[RuntimeRequest, boolean]> = [
+    [assertion({ itemId: "guarded", ...smuggled }), true],
+    [assertion({ credentialId: credentialIdOf("guarded"), ...smuggled }), true],
+    [creation({ targetItemId: "guarded", ...smuggled }), true],
+    [assertion({ itemId: "plain", ...smuggled }), false],
+    [assertion({ credentialId: credentialIdOf("plain"), ...smuggled }), false],
+    [creation({ targetItemId: "plain", ...smuggled }), false],
+    [creation({ ...smuggled }), false],
+  ];
+  for (const sender of [page, popupSender]) {
+    for (const [message, guarded] of cases) {
+      const before = ctx.passkeyFrames().length;
+      const res = await ctx.router.handleRuntimeMessage(message, sender);
+      assert.equal(res.ok, true, JSON.stringify(message));
+      const signing = ctx.passkeyFrames().slice(before).filter((frame) => frame.method !== "passkey_list");
+      assert.equal(signing.length, 1, JSON.stringify(message));
+      const params = signing[0]?.params ?? {};
+      assert.equal("masterPassword" in params, false, JSON.stringify(message));
+      if (guarded) {
+        assert.equal(params.biometricReprompt, true, JSON.stringify(message));
+      } else {
+        assert.equal("biometricReprompt" in params, false, JSON.stringify(message));
+      }
+    }
+  }
+  assert.equal(
+    ctx.hosts.frames.some((frame) => JSON.stringify(frame).includes("masterPassword")),
+    false,
+  );
+  assert.deepEqual(ctx.standaloneCalls, []);
+});
+
 type PingScript = Array<"unlocked" | "signedOut" | "gone">;
 
 function splitRouterFixture(options: {
