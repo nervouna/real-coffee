@@ -6,6 +6,7 @@ import {
   type VaultItem,
   type VaultStatus,
 } from "../shared/types.ts";
+import { REPROMPT_PAGE_PATH } from "./repromptVerification.ts";
 
 export interface SenderLike {
   id?: string;
@@ -28,7 +29,11 @@ export interface ContentCaller {
   origin: string;
 }
 
-export type Caller = { kind: "privileged" } | ContentCaller;
+export interface RepromptPageCaller {
+  kind: "repromptPage";
+}
+
+export type Caller = { kind: "privileged" } | RepromptPageCaller | ContentCaller;
 
 export const TOTP_PLACEHOLDER = "redacted";
 
@@ -77,12 +82,34 @@ export function parseWebUrl(value: unknown): URL | null {
   }
 }
 
+function isRepromptPageUrl(value: unknown, identity: RuntimeIdentity): boolean {
+  if (typeof value !== "string" || !identity.baseUrl) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    const base = new URL(identity.baseUrl);
+    return (
+      parsed.protocol === base.protocol &&
+      parsed.host === base.host &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      parsed.pathname === `/${REPROMPT_PAGE_PATH}`
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function classifySender(
   sender: SenderLike,
   identity: RuntimeIdentity | undefined,
 ): Caller | null {
   if (!sender || typeof sender !== "object" || !identity || sender.id !== identity.id) {
     return null;
+  }
+  if (isRepromptPageUrl(sender.url, identity)) {
+    return { kind: "repromptPage" };
   }
   if (sender.tab) {
     const tabId = sender.tab.id;

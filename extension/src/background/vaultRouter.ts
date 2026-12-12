@@ -46,6 +46,7 @@ import {
   type AlarmsLike,
   type ClipboardFrameTarget,
 } from "./clipboard.ts";
+import { RepromptVerificationGate, type RepromptWindowOpener } from "./repromptVerification.ts";
 import {
   CONTENT_ALLOWED_TYPES,
   assertSameOrigin,
@@ -78,6 +79,7 @@ export interface VaultRouterOptions {
     frameId: number,
   ) => Promise<unknown>;
   now?: () => number;
+  repromptOpener?: RepromptWindowOpener;
 }
 
 export const QUICK_FILL_TOKEN_TTL_MS = 60_000;
@@ -156,6 +158,7 @@ export class VaultRouter {
   private readonly pendingQuickFill = new Map<number, number>();
   private readonly pendingCaptures = new Map<number, StoredCapture>();
   private lastRouteTransport: ActiveVaultTransport | null = null;
+  readonly repromptGate: RepromptVerificationGate | null;
   private readonly sendToFrame: (
     tabId: number,
     message: ContentScriptPushMessage,
@@ -179,6 +182,12 @@ export class VaultRouter {
     this.getActiveTabId = options.getActiveTabId ?? defaultActiveTabId;
     this.sendToFrame = options.sendToFrame ?? defaultSendToFrame;
     this.now = options.now ?? Date.now;
+    this.repromptGate = options.repromptOpener
+      ? new RepromptVerificationGate({
+          opener: options.repromptOpener,
+          verify: (masterPassword) => this.standaloneVault.verifyMasterPassword(masterPassword),
+        })
+      : null;
     this.nativeClient.onHostEvent(() => {
       if (this.lastRouteTransport === "native") {
         this.pendingCaptures.clear();
@@ -321,6 +330,7 @@ export class VaultRouter {
         "Sign out from the Real Coffee macOS app when using native bridge",
       );
     }
+    this.repromptGate?.locked();
     await this.alarms?.clear(IDLE_LOCK_ALARM);
     this.pendingCaptures.clear();
     return this.standaloneVault.signOut();
@@ -359,6 +369,7 @@ export class VaultRouter {
   }
 
   async lock(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
+    this.repromptGate?.locked();
     const route = await this.resolveRoute(native);
     await this.alarms?.clear(IDLE_LOCK_ALARM);
     this.pendingCaptures.clear();
@@ -526,15 +537,19 @@ export class VaultRouter {
     route: ResolvedRoute,
     itemId: string,
     native: NativeClient,
+    caller: ContentCaller | undefined,
   ): Promise<boolean> {
     if (route.transport === "native") {
       return requiresReprompt(await native.getItem(itemId));
     }
     if (requiresReprompt(await this.standaloneVault.getItem(itemId))) {
-      throw new VaultError(
-        "repromptRequired",
-        "Passkeys on items that require the master password are not available in the browser",
-      );
+      if (!caller || !this.repromptGate) {
+        throw new VaultError(
+          "repromptRequired",
+          "Passkeys on items that require the master password are not available in the browser",
+        );
+      }
+      await this.repromptGate.request({ tabId: caller.tabId, frameId: caller.frameId, itemId });
     }
     return false;
   }
@@ -569,13 +584,14 @@ export class VaultRouter {
   async createPasskey(
     params: PasskeyCreateParams,
     native: NativeClient = this.nativeClient,
+    caller?: ContentCaller,
   ): Promise<PasskeyCreateResult> {
     const request = withoutRepromptFlags(params);
     const route = await this.resolveRoute(native);
     const targetItemId =
       typeof request.targetItemId === "string" ? request.targetItemId.trim() : "";
     const biometricReprompt =
-      targetItemId.length > 0 && (await this.passkeyItemRequiresReprompt(route, targetItemId, native));
+      targetItemId.length > 0 && (await this.passkeyItemRequiresReprompt(route, targetItemId, native, caller));
     return route.transport === "native"
       ? native.createPasskey(request, biometricReprompt)
       : this.standaloneVault.createPasskey(request);
@@ -584,11 +600,12 @@ export class VaultRouter {
   async assertPasskey(
     params: PasskeyAssertParams,
     native: NativeClient = this.nativeClient,
+    caller?: ContentCaller,
   ): Promise<PasskeyAssertResult> {
     const request = withoutRepromptFlags(params);
     const route = await this.resolveRoute(native);
     const itemId = await this.resolvePasskeyItem(route, request, native);
-    const biometricReprompt = await this.passkeyItemRequiresReprompt(route, itemId, native);
+    const biometricReprompt = await this.passkeyItemRequiresReprompt(route, itemId, native, caller);
     const pinned = { ...request, itemId };
     return route.transport === "native"
       ? native.assertPasskey(pinned, biometricReprompt)
@@ -597,6 +614,7 @@ export class VaultRouter {
 
   async handleAlarm(alarmName: string): Promise<void> {
     if (alarmName === IDLE_LOCK_ALARM) {
+      this.repromptGate?.locked();
       this.pendingCaptures.clear();
       await this.lockConnectedNativeHost();
       try {
@@ -928,7 +946,7 @@ export class VaultRouter {
         }
         const rpId = this.assertRpId(caller, message.request.rpId);
         this.assertPasskeyOrigin(caller, message.request);
-        return this.createPasskey({ ...message.request, rpId, origin: caller.origin }, native);
+        return this.createPasskey({ ...message.request, rpId, origin: caller.origin }, native, caller);
       }
       case "vault:assertPasskey": {
         if (!message.request) {
@@ -936,7 +954,7 @@ export class VaultRouter {
         }
         const rpId = this.assertRpId(caller, message.request.rpId);
         this.assertPasskeyOrigin(caller, message.request);
-        return this.assertPasskey({ ...message.request, rpId, origin: caller.origin }, native);
+        return this.assertPasskey({ ...message.request, rpId, origin: caller.origin }, native, caller);
       }
       case "clipboard:copy":
         if (typeof message.text !== "string") {
@@ -978,6 +996,12 @@ export class VaultRouter {
         error: { code: "forbidden", message: "Message is not available to page frames" },
       };
     }
+    if (caller.kind === "repromptPage" && message.type !== "vault:submitRepromptVerification") {
+      return {
+        ok: false,
+        error: { code: "forbidden", message: "Message is not available to the reprompt page" },
+      };
+    }
     const extraSecrets: string[] = [];
     const addSecret = (value: unknown): void => {
       if (typeof value === "string" && value.length > 0) {
@@ -1006,7 +1030,9 @@ export class VaultRouter {
       const result =
         caller.kind === "content"
           ? await this.dispatchContentMessage(message, caller, native)
-          : await this.dispatchMessage(message, native);
+          : caller.kind === "repromptPage"
+            ? await this.submitRepromptVerification(message)
+            : await this.dispatchMessage(message, native);
       if (activity) {
         await this.scheduleIdleLockIfEnabled();
       }
@@ -1025,6 +1051,16 @@ export class VaultRouter {
     }
   }
 
+  private async submitRepromptVerification(message: RuntimeRequest): Promise<{ verified: true }> {
+    if (message.type !== "vault:submitRepromptVerification" || !this.repromptGate) {
+      throw new VaultError("forbidden", "No master password check is pending for this ceremony");
+    }
+    if (typeof message.ceremonyId !== "string" || typeof message.masterPassword !== "string") {
+      throw new VaultError("invalidRequest", "ceremonyId and masterPassword are required");
+    }
+    return this.repromptGate.submit(message.ceremonyId, message.masterPassword);
+  }
+
   private pruneCaptures(): void {
     const now = this.now();
     for (const [tabId, entry] of this.pendingCaptures) {
@@ -1037,6 +1073,9 @@ export class VaultRouter {
   private countsAsActivity(message: RuntimeRequest, caller: Caller): boolean {
     if (caller.kind === "privileged") {
       return message.type !== "vault:lock" && message.type !== "vault:signOut";
+    }
+    if (caller.kind === "repromptPage") {
+      return false;
     }
     return message.type === "vault:getItem" && message.userInitiated === true;
   }
@@ -1210,6 +1249,8 @@ export class VaultRouter {
       case "vault:takeCapture":
       case "vault:discardCapture":
         throw new VaultError("forbidden", "Capture messages are only available to content frames");
+      case "vault:submitRepromptVerification":
+        throw new VaultError("forbidden", "Only the reprompt page can submit a master password check");
       case "clipboard:copy":
         if (typeof message.text !== "string") {
           throw new VaultError("invalidRequest", "clipboard text is required");

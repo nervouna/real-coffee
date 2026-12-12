@@ -1,0 +1,359 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  CEREMONY_ID_PARAM,
+  REPROMPT_PAGE_PATH,
+  RepromptVerificationGate,
+  repromptPageUrl,
+} from "../src/background/repromptVerification.ts";
+import { VaultError } from "../src/shared/types.ts";
+
+const RIGHT = "fake-right-master-password";
+const WRONG = "fake-wrong-master-password";
+
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+type Outcome = { state: "pending" } | { state: "resolved" } | { state: "rejected"; error: unknown };
+
+function track(promise: Promise<void>) {
+  const box: { outcome: Outcome } = { outcome: { state: "pending" } };
+  promise.then(
+    () => {
+      box.outcome = { state: "resolved" };
+    },
+    (error: unknown) => {
+      box.outcome = { state: "rejected", error };
+    },
+  );
+  return box;
+}
+
+function gateFixture(
+  options: {
+    verify?: (masterPassword: string) => Promise<void>;
+    open?: (ceremonyId: string) => Promise<number>;
+  } = {},
+) {
+  const opened: string[] = [];
+  const closed: number[] = [];
+  const verified: string[] = [];
+  let nextWindow = 100;
+  const gate = new RepromptVerificationGate({
+    opener: {
+      open:
+        options.open ??
+        (async (ceremonyId: string) => {
+          opened.push(ceremonyId);
+          nextWindow += 1;
+          return nextWindow;
+        }),
+      async close(windowId: number) {
+        closed.push(windowId);
+      },
+    },
+    verify:
+      options.verify ??
+      (async (masterPassword: string) => {
+        verified.push(masterPassword);
+        if (masterPassword !== RIGHT) {
+          throw new VaultError("authFailed", "Master password is incorrect");
+        }
+      }),
+  });
+  return { gate, opened, closed, verified };
+}
+
+async function submitError(promise: Promise<unknown>): Promise<VaultError> {
+  try {
+    await promise;
+  } catch (error) {
+    assert.ok(error instanceof VaultError, String(error));
+    return error;
+  }
+  assert.fail("submit was expected to fail");
+}
+
+function assertRejectedWithReprompt(box: { outcome: Outcome }, label: string): void {
+  assert.equal(box.outcome.state, "rejected", label);
+  if (box.outcome.state === "rejected") {
+    assert.ok(box.outcome.error instanceof VaultError, label);
+    assert.equal((box.outcome.error as VaultError).code, "repromptRequired", label);
+  }
+}
+
+test("the right password resolves the ceremony once and closes its window", async () => {
+  const ctx = gateFixture();
+  const box = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  await flush();
+  assert.equal(ctx.opened.length, 1);
+  const [ceremonyId] = ctx.opened;
+  assert.ok(ceremonyId && ceremonyId.length >= 32);
+  assert.deepEqual(await ctx.gate.submit(ceremonyId!, RIGHT), { verified: true });
+  await flush();
+  assert.equal(box.outcome.state, "resolved");
+  assert.deepEqual(ctx.closed, [101]);
+  const again = await submitError(ctx.gate.submit(ceremonyId!, RIGHT));
+  assert.equal(again.code, "forbidden");
+  assert.deepEqual(ctx.verified, [RIGHT]);
+  assert.deepEqual(ctx.closed, [101]);
+});
+
+test("a wrong password answers authFailed, keeps the window, and a later right password resolves", async () => {
+  const ctx = gateFixture();
+  const box = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  await flush();
+  const ceremonyId = ctx.opened[0]!;
+  const wrong = await submitError(ctx.gate.submit(ceremonyId, WRONG));
+  assert.equal(wrong.code, "authFailed");
+  await flush();
+  assert.equal(box.outcome.state, "pending");
+  assert.deepEqual(ctx.closed, []);
+  await ctx.gate.submit(ceremonyId, RIGHT);
+  await flush();
+  assert.equal(box.outcome.state, "resolved");
+  assert.deepEqual(ctx.closed, [101]);
+  assert.deepEqual(ctx.verified, [WRONG, RIGHT]);
+});
+
+test("a submit for an unknown or finished ceremony id is refused and calls no verify", async () => {
+  const ctx = gateFixture();
+  for (const id of ["", "unknown-ceremony", "__proto__"]) {
+    const error = await submitError(ctx.gate.submit(id, RIGHT));
+    assert.equal(error.code, "forbidden", id);
+  }
+  const box = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  await flush();
+  const ceremonyId = ctx.opened[0]!;
+  ctx.gate.locked();
+  await flush();
+  assertRejectedWithReprompt(box, "locked");
+  const finished = await submitError(ctx.gate.submit(ceremonyId, RIGHT));
+  assert.equal(finished.code, "forbidden");
+  assert.deepEqual(ctx.verified, []);
+});
+
+test("a fresh gate after a service-worker restart refuses an old ceremony id without verifying", async () => {
+  const before = gateFixture();
+  track(before.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  await flush();
+  const ceremonyId = before.opened[0]!;
+  const after = gateFixture();
+  const error = await submitError(after.gate.submit(ceremonyId, RIGHT));
+  assert.equal(error.code, "forbidden");
+  assert.deepEqual(after.verified, []);
+});
+
+test("window close, tab removal, lock and a superseding ceremony each reject with repromptRequired and close the window", async () => {
+  const cancels: Array<[string, (ctx: ReturnType<typeof gateFixture>) => void]> = [
+    ["window closed", (ctx) => ctx.gate.windowClosed(101)],
+    ["tab removed", (ctx) => ctx.gate.tabRemoved(5)],
+    ["locked", (ctx) => ctx.gate.locked()],
+    [
+      "superseded",
+      (ctx) => {
+        track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "other" }));
+      },
+    ],
+  ];
+  for (const [label, cancel] of cancels) {
+    const ctx = gateFixture();
+    const box = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+    await flush();
+    const ceremonyId = ctx.opened[0]!;
+    cancel(ctx);
+    await flush();
+    assertRejectedWithReprompt(box, label);
+    assert.ok(ctx.closed.includes(101), label);
+    const late = await submitError(ctx.gate.submit(ceremonyId, RIGHT));
+    assert.equal(late.code, "forbidden", label);
+    assert.deepEqual(ctx.verified, [], label);
+  }
+});
+
+test("cancelling one ceremony leaves ceremonies of other tabs, frames and windows pending", async () => {
+  const ctx = gateFixture();
+  const a = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  const b = track(ctx.gate.request({ tabId: 5, frameId: 2, itemId: "guarded" }));
+  const c = track(ctx.gate.request({ tabId: 6, frameId: 0, itemId: "guarded" }));
+  await flush();
+  ctx.gate.windowClosed(999);
+  ctx.gate.tabRemoved(7);
+  track(ctx.gate.request({ tabId: 6, frameId: 1, itemId: "guarded" }));
+  await flush();
+  assert.equal(a.outcome.state, "pending");
+  assert.equal(b.outcome.state, "pending");
+  assert.equal(c.outcome.state, "pending");
+  ctx.gate.tabRemoved(5);
+  await flush();
+  assertRejectedWithReprompt(a, "tab 5 frame 0");
+  assertRejectedWithReprompt(b, "tab 5 frame 2");
+  assert.equal(c.outcome.state, "pending");
+  await ctx.gate.submit(ctx.opened[2]!, RIGHT);
+  await flush();
+  assert.equal(c.outcome.state, "resolved");
+});
+
+test("one verification satisfies only the ceremony it was submitted for", async () => {
+  const ctx = gateFixture();
+  const a = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  const b = track(ctx.gate.request({ tabId: 6, frameId: 0, itemId: "guarded" }));
+  await flush();
+  await ctx.gate.submit(ctx.opened[1]!, RIGHT);
+  await flush();
+  assert.equal(a.outcome.state, "pending");
+  assert.equal(b.outcome.state, "resolved");
+  assert.deepEqual(ctx.closed, [102]);
+});
+
+test("a cancellation that lands while the password is being verified signs nothing", async () => {
+  const cancels: Array<[string, (gate: RepromptVerificationGate) => void]> = [
+    ["window closed", (gate) => gate.windowClosed(101)],
+    ["tab removed", (gate) => gate.tabRemoved(5)],
+    ["locked", (gate) => gate.locked()],
+    [
+      "superseded",
+      (gate) => {
+        track(gate.request({ tabId: 5, frameId: 0, itemId: "other" }));
+      },
+    ],
+  ];
+  for (const [label, cancel] of cancels) {
+    const pending = deferred<void>();
+    const ctx = gateFixture({ verify: () => pending.promise });
+    const box = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+    await flush();
+    const submitted = ctx.gate.submit(ctx.opened[0]!, RIGHT);
+    await flush();
+    cancel(ctx.gate);
+    pending.resolve();
+    const error = await submitError(submitted);
+    assert.equal(error.code, "forbidden", label);
+    await flush();
+    assertRejectedWithReprompt(box, label);
+  }
+});
+
+test("two concurrent right-password submits resolve the ceremony once", async () => {
+  const pending = deferred<void>();
+  let calls = 0;
+  const ctx = gateFixture({
+    verify: () => {
+      calls += 1;
+      return pending.promise;
+    },
+  });
+  const box = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  await flush();
+  const id = ctx.opened[0]!;
+  const first = ctx.gate.submit(id, RIGHT);
+  const second = ctx.gate.submit(id, RIGHT);
+  pending.resolve();
+  const results = await Promise.allSettled([first, second]);
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  const refused = results.find((result) => result.status === "rejected");
+  assert.ok(refused && refused.status === "rejected");
+  assert.equal((refused.reason as VaultError).code, "forbidden");
+  await flush();
+  assert.equal(box.outcome.state, "resolved");
+  assert.ok(calls <= 2);
+  assert.deepEqual(ctx.closed, [101]);
+});
+
+test("an opener that fails rejects with repromptRequired, and a window that opens after a cancel is closed", async () => {
+  const failing = gateFixture({
+    open: async () => {
+      throw new Error("no window");
+    },
+  });
+  const failed = track(failing.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  await flush();
+  assertRejectedWithReprompt(failed, "open failed");
+
+  const throwing = gateFixture({
+    open: () => {
+      throw new Error("no window");
+    },
+  });
+  const thrown = track(throwing.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  await flush();
+  assertRejectedWithReprompt(thrown, "open threw");
+
+  const slow = deferred<number>();
+  const ids: string[] = [];
+  const late = gateFixture({
+    open: (ceremonyId) => {
+      ids.push(ceremonyId);
+      return slow.promise;
+    },
+  });
+  const box = track(late.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+  await flush();
+  late.gate.locked();
+  await flush();
+  assertRejectedWithReprompt(box, "locked before open");
+  slow.resolve(321);
+  await flush();
+  assert.deepEqual(late.closed, [321]);
+  const error = await submitError(late.gate.submit(ids[0]!, RIGHT));
+  assert.equal(error.code, "forbidden");
+});
+
+test("ceremony ids are unique per request", async () => {
+  const ctx = gateFixture();
+  for (let tabId = 0; tabId < 20; tabId += 1) {
+    track(ctx.gate.request({ tabId, frameId: 0, itemId: "guarded" }));
+  }
+  await flush();
+  assert.equal(new Set(ctx.opened).size, 20);
+});
+
+test("verify errors reach the submitter without the master password", async () => {
+  const throwers: Array<[string, (masterPassword: string) => Promise<void>]> = [
+    [
+      "vault error",
+      async (masterPassword) => {
+        throw new VaultError("authFailed", `rejected ${masterPassword}`);
+      },
+    ],
+    [
+      "plain error",
+      async (masterPassword) => {
+        throw new Error(`boom ${masterPassword}`);
+      },
+    ],
+    [
+      "string",
+      async (masterPassword) => {
+        throw `boom ${masterPassword}`;
+      },
+    ],
+  ];
+  for (const [label, verify] of throwers) {
+    const ctx = gateFixture({ verify });
+    const box = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded" }));
+    await flush();
+    const error = await submitError(ctx.gate.submit(ctx.opened[0]!, WRONG));
+    assert.equal(error.message.includes(WRONG), false, label);
+    assert.equal(JSON.stringify(error.toPayload()).includes(WRONG), false, label);
+    assert.equal(String(error.stack ?? "").includes(WRONG), false, label);
+    assert.equal(box.outcome.state, "pending", label);
+    assert.equal(ctx.opened.some((id) => id.includes(WRONG)), false, label);
+  }
+});
+
+test("the reprompt page URL carries only the ceremony id", () => {
+  const url = new URL(repromptPageUrl("chrome-extension://abc/", "ceremony-1"));
+  assert.equal(url.pathname, `/${REPROMPT_PAGE_PATH}`);
+  assert.deepEqual([...url.searchParams.keys()], [CEREMONY_ID_PARAM]);
+  assert.equal(url.searchParams.get(CEREMONY_ID_PARAM), "ceremony-1");
+});
