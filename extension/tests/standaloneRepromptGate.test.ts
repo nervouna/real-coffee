@@ -7,7 +7,7 @@ import { type RepromptLifecycleEvents, wireRepromptLifecycle } from "../src/back
 import type { RepromptWindowOpener } from "../src/background/repromptVerification.ts";
 import { createRepromptWindowOpener, type RepromptWindowCreateData } from "../src/background/repromptWindow.ts";
 import type { RuntimeRequest, RuntimeResponse } from "../src/shared/messages.ts";
-import { VaultError, type VaultItem } from "../src/shared/types.ts";
+import { type PasskeySummary, VaultError, type VaultItem, type VaultItemSummary } from "../src/shared/types.ts";
 import type { StandaloneVault } from "../src/vault/standaloneVault.ts";
 import { SettingsStore } from "../src/vault/storage.ts";
 import type { WasmClient } from "../src/wasm/client.ts";
@@ -67,6 +67,43 @@ function loginItem(id: string, reprompt: number | null): VaultItem {
   };
 }
 
+const credentialOf = (itemId: string) => `cred-${itemId}`;
+
+function passkeyOf(item: VaultItem): PasskeySummary {
+  return {
+    itemId: item.id,
+    itemName: item.name,
+    username: item.login?.username ?? null,
+    credentialId: credentialOf(item.id),
+    vaultCredentialId: null,
+    rpId: "github.com",
+    rpName: null,
+    userName: null,
+    userDisplayName: null,
+    creationDate: null,
+    discoverable: true,
+    credentialIndex: 0,
+  };
+}
+
+function summaryOf(item: VaultItem): VaultItemSummary {
+  return {
+    id: item.id,
+    name: item.name,
+    cipherType: item.cipherType,
+    folderId: null,
+    favorite: false,
+    reprompt: item.reprompt,
+    username: item.login?.username ?? null,
+    subtitle: item.login?.username ?? null,
+    uris: item.login?.uris ?? [],
+    hasTotp: false,
+    score: 100,
+    domainMatched: true,
+    matchedFields: ["domainContext"],
+  };
+}
+
 function routerFixture(
   options: {
     withOpener?: boolean;
@@ -117,9 +154,19 @@ function routerFixture(
       signed.push(`create:${request.targetItemId}`);
       return { itemId: request.targetItemId ?? "new-item" };
     },
-    async listPasskeysForRp() {
-      calls.push({ name: "listPasskeysForRp", args: [] });
-      return [];
+    async listPasskeysForRp(
+      params: { rpId: string; allowCredentialIds?: string[] },
+      listOptions?: { includeReprompt?: boolean },
+    ) {
+      calls.push({ name: "listPasskeysForRp", args: [params, listOptions] });
+      return items
+        .filter((item) => listOptions?.includeReprompt === true || item.reprompt !== 1)
+        .filter((item) => params.allowCredentialIds?.includes(credentialOf(item.id)) ?? true)
+        .map((item) => passkeyOf(item));
+    },
+    async listItemsForUri(uri: string) {
+      calls.push({ name: "listItemsForUri", args: [uri] });
+      return items.map((item) => summaryOf(item));
     },
     async lock() {
       calls.push({ name: "lock", args: [] });
@@ -864,4 +911,65 @@ test("navigations and closes of unrelated tabs, frames and windows leave the pop
   assert.deepEqual(res, { ok: true, result: { verified: true } });
   await flush();
   assert.equal(box.response?.ok, true);
+});
+
+const passkeyListing = { type: "vault:listPasskeysForRp", rpId: "github.com" } as RuntimeRequest;
+const targetListing = { type: "vault:listPasskeyTargets", uri: "https://github.com" } as RuntimeRequest;
+const credentialAssertion = {
+  type: "vault:assertPasskey",
+  request: { rpId: "github.com", challenge: "Y2hhbGxlbmdl", credentialId: credentialOf("guarded") },
+} as RuntimeRequest;
+
+function listed(res: RuntimeResponse, key: "passkeys" | "items", field: "itemId" | "id"): string[] {
+  assert.equal(res.ok, true, JSON.stringify(res));
+  const entries = (res as unknown as { result: Record<string, Array<Record<string, unknown>>> }).result[key]!;
+  return entries.map((entry) => entry[field] as string);
+}
+
+test("with the popup-window opener a page lists the reprompt item's passkey and login, and asserting by credential alone opens one window", async () => {
+  const ctx = popupWindowFixture();
+  await ctx.ready();
+  assert.deepEqual(listed(await ctx.router.handleRuntimeMessage(passkeyListing, page), "passkeys", "itemId"), [
+    "plain",
+    "guarded",
+  ]);
+  assert.deepEqual(listed(await ctx.router.handleRuntimeMessage(targetListing, page), "items", "id"), [
+    "plain",
+    "guarded",
+  ]);
+  assert.deepEqual(ctx.created, []);
+  assert.deepEqual(ctx.named("verifyMasterPassword"), []);
+
+  const box = pending(ctx.router.handleRuntimeMessage(credentialAssertion, page));
+  await flush();
+  await flush();
+  assert.equal(ctx.created.length, 1);
+  assert.equal(box.response === null, true);
+  assert.deepEqual(ctx.signed, []);
+  const res = await ctx.router.handleRuntimeMessage(submission(ctx.ceremonyOf(0), RIGHT), ctx.popupPage(0));
+  assert.deepEqual(res, { ok: true, result: { verified: true } });
+  await flush();
+  await flush();
+  assert.equal(box.response?.ok, true);
+  assert.deepEqual(ctx.signed, ["assert:guarded"]);
+  assert.equal(ctx.created.length, 1);
+  assert.deepEqual(ctx.removed, [301]);
+});
+
+test("without an opener neither list carries a reprompt item and asserting by its credential alone fails without opening anything", async () => {
+  const ctx = routerFixture({ withOpener: false });
+  await ctx.ready();
+  assert.equal(ctx.router.repromptGate, null);
+  assert.deepEqual(listed(await ctx.router.handleRuntimeMessage(passkeyListing, page), "passkeys", "itemId"), [
+    "plain",
+  ]);
+  assert.deepEqual(listed(await ctx.router.handleRuntimeMessage(targetListing, page), "items", "id"), ["plain"]);
+  const res = await ctx.router.handleRuntimeMessage(credentialAssertion, page);
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.ok(["notFound", "repromptRequired"].includes(res.error.code), res.error.code);
+  }
+  assert.deepEqual(ctx.opened, []);
+  assert.deepEqual(ctx.signed, []);
+  assert.deepEqual(ctx.named("verifyMasterPassword"), []);
 });
