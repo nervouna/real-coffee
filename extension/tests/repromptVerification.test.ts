@@ -24,13 +24,13 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-type Outcome = { state: "pending" } | { state: "resolved" } | { state: "rejected"; error: unknown };
+type Outcome = { state: "pending" } | { state: "resolved"; value: unknown } | { state: "rejected"; error: unknown };
 
-function track(promise: Promise<void>) {
+function track(promise: Promise<unknown>) {
   const box: { outcome: Outcome } = { outcome: { state: "pending" } };
   promise.then(
-    () => {
-      box.outcome = { state: "resolved" };
+    (value: unknown) => {
+      box.outcome = { state: "resolved", value };
     },
     (error: unknown) => {
       box.outcome = { state: "rejected", error };
@@ -475,5 +475,146 @@ test("describe is refused with forbidden for an unknown, resolved or cancelled c
     await flush();
     assertRejectedWithReprompt(box, label);
     assert.throws(() => ctx.gate.describe(ceremonyId), isForbidden, label);
+  }
+});
+
+function ownVerifier(verify?: (masterPassword: string) => Promise<void>) {
+  const calls: string[] = [];
+  const verifier = async (masterPassword: string) => {
+    calls.push(masterPassword);
+    if (verify) {
+      return verify(masterPassword);
+    }
+    if (masterPassword !== RIGHT) {
+      throw new VaultError("authFailed", "Master password is incorrect");
+    }
+  };
+  return { verifier, calls };
+}
+
+test("a ceremony with its own verifier checks the password only with it, and one without uses the gate's", async () => {
+  const ctx = gateFixture();
+  const own = ownVerifier();
+  const first = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded", ...shown }, own.verifier));
+  await flush();
+  await submitError(ctx.gate.submit(ctx.opened[0]!, WRONG));
+  assert.deepEqual(await ctx.gate.submit(ctx.opened[0]!, RIGHT), { verified: true });
+  await flush();
+  assert.deepEqual(first.outcome, { state: "resolved", value: RIGHT });
+  assert.deepEqual(own.calls, [WRONG, RIGHT]);
+  assert.deepEqual(ctx.verified, []);
+  const second = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded", ...shown }));
+  await flush();
+  await ctx.gate.submit(ctx.opened[1]!, RIGHT);
+  await flush();
+  assert.deepEqual(second.outcome, { state: "resolved", value: RIGHT });
+  assert.deepEqual(ctx.verified, [RIGHT]);
+  assert.deepEqual(own.calls, [WRONG, RIGHT]);
+});
+
+test("concurrent ceremonies each check their password with their own verifier only", async () => {
+  const ctx = gateFixture();
+  const a = ownVerifier();
+  const b = ownVerifier();
+  const boxA = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded", ...shown }, a.verifier));
+  const boxB = track(ctx.gate.request({ tabId: 6, frameId: 0, itemId: "guarded", ...shown }, b.verifier));
+  const boxC = track(ctx.gate.request({ tabId: 7, frameId: 0, itemId: "guarded", ...shown }));
+  await flush();
+  await ctx.gate.submit(ctx.opened[1]!, RIGHT);
+  await ctx.gate.submit(ctx.opened[2]!, RIGHT);
+  await flush();
+  assert.equal(boxA.outcome.state, "pending");
+  assert.deepEqual(boxB.outcome, { state: "resolved", value: RIGHT });
+  assert.deepEqual(boxC.outcome, { state: "resolved", value: RIGHT });
+  assert.deepEqual(a.calls, []);
+  assert.deepEqual(b.calls, [RIGHT]);
+  assert.deepEqual(ctx.verified, [RIGHT]);
+});
+
+test("request resolves with the password its verifier accepted after a wrong one kept the window", async () => {
+  for (const label of ["gate verifier", "own verifier"]) {
+    const ctx = gateFixture();
+    const own = ownVerifier();
+    const target = { tabId: 5, frameId: 0, itemId: "guarded", ...shown };
+    const box = track(label === "own verifier" ? ctx.gate.request(target, own.verifier) : ctx.gate.request(target));
+    await flush();
+    const ceremonyId = ctx.opened[0]!;
+    const wrong = await submitError(ctx.gate.submit(ceremonyId, WRONG));
+    assert.equal(wrong.code, "authFailed", label);
+    await flush();
+    assert.equal(box.outcome.state, "pending", label);
+    assert.deepEqual(ctx.closed, [], label);
+    await ctx.gate.submit(ceremonyId, RIGHT);
+    await flush();
+    assert.deepEqual(box.outcome, { state: "resolved", value: RIGHT }, label);
+    assert.deepEqual(ctx.closed, [101], label);
+  }
+});
+
+test("a cancellation that lands while a ceremony's own verifier is pending rejects it and the later success resolves nothing", async () => {
+  const cancels: Array<[string, (gate: RepromptVerificationGate) => void]> = [
+    ["window closed", (gate) => gate.windowClosed(101)],
+    ["tab removed", (gate) => gate.tabRemoved(5)],
+    ["frame navigated", (gate) => gate.frameNavigated(5, 0)],
+    ["locked", (gate) => gate.locked()],
+    [
+      "superseded",
+      (gate) => {
+        track(gate.request({ tabId: 5, frameId: 0, itemId: "other", ...shown }));
+      },
+    ],
+  ];
+  for (const [label, cancel] of cancels) {
+    const pending = deferred<void>();
+    const ctx = gateFixture();
+    const own = ownVerifier(() => pending.promise);
+    const box = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded", ...shown }, own.verifier));
+    await flush();
+    const submitted = ctx.gate.submit(ctx.opened[0]!, RIGHT);
+    await flush();
+    assert.deepEqual(own.calls, [RIGHT], label);
+    cancel(ctx.gate);
+    await flush();
+    assertRejectedWithReprompt(box, label);
+    pending.resolve();
+    const error = await submitError(submitted);
+    assert.equal(error.code, "forbidden", label);
+    await flush();
+    assertRejectedWithReprompt(box, label);
+    assert.deepEqual(ctx.verified, [], label);
+  }
+});
+
+test("an own verifier's error reaches the submitter without the master password and keeps the ceremony pending", async () => {
+  const throwers: Array<[string, (masterPassword: string) => Promise<void>]> = [
+    [
+      "vault error",
+      async (masterPassword) => {
+        throw new VaultError("authFailed", `rejected ${masterPassword}`);
+      },
+    ],
+    [
+      "plain error",
+      async (masterPassword) => {
+        throw new Error(`boom ${masterPassword}`);
+      },
+    ],
+    [
+      "string",
+      async (masterPassword) => {
+        throw `boom ${masterPassword}`;
+      },
+    ],
+  ];
+  for (const [label, verify] of throwers) {
+    const ctx = gateFixture();
+    const box = track(ctx.gate.request({ tabId: 5, frameId: 0, itemId: "guarded", ...shown }, verify));
+    await flush();
+    const error = await submitError(ctx.gate.submit(ctx.opened[0]!, WRONG));
+    assert.equal(error.message.includes(WRONG), false, label);
+    assert.equal(JSON.stringify(error.toPayload()).includes(WRONG), false, label);
+    assert.equal(String(error.stack ?? "").includes(WRONG), false, label);
+    assert.equal(box.outcome.state, "pending", label);
+    assert.deepEqual(ctx.verified, [], label);
   }
 });
