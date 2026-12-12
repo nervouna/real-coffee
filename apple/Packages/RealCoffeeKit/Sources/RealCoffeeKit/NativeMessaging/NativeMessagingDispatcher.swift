@@ -62,6 +62,31 @@ private struct MasterPasswordProof {
     }
 }
 
+private struct BiometricRepromptClearance {
+    let itemId: String
+
+    private init(itemId: String) {
+        self.itemId = itemId
+    }
+
+    @MainActor
+    static func verify(itemId: String, reason: String, with store: VaultStore) async throws -> BiometricRepromptClearance {
+        guard store.canVerifyWithBiometrics else {
+            throw DispatchError.repromptRequired
+        }
+        do {
+            try await store.verifyWithBiometrics(reason: reason)
+        } catch FfiError.VaultLocked {
+            throw DispatchError.locked
+        } catch FfiError.SignedOut {
+            throw DispatchError.notSignedIn
+        } catch {
+            throw Task.isCancelled ? DispatchError.locked : DispatchError.repromptRequired
+        }
+        return BiometricRepromptClearance(itemId: itemId)
+    }
+}
+
 private enum ItemPayload: Encodable {
     case detail(NativeVaultItemDetail)
     case redacted(NativeRepromptItemSummary)
@@ -86,6 +111,10 @@ private enum UserVerificationPolicy {
 public final class NativeMessagingDispatcher {
     public static let unlockReason = "Unlock Real Coffee for the browser extension"
     public static let userVerificationReason = "Verify it is you before Real Coffee signs with a passkey"
+
+    public static func passkeyRepromptReason(rpId: String) -> String {
+        "Verify it is you before Real Coffee signs in to \(rpId) with a protected passkey"
+    }
 
     private let store: VaultStore
     private let decoder = JSONDecoder()
@@ -436,10 +465,28 @@ public final class NativeMessagingDispatcher {
         try requireClearance(for: findItem(id: itemId, includeDeleted: false), proof: nil)
     }
 
-    private func resolvePasskeyItem(itemId: String?, credentialId: Data?, rpId: String) async throws -> String {
+    private func requirePasskeyClearance(for item: FfiVaultItem, clearance: BiometricRepromptClearance?) throws {
+        if Self.requiresReprompt(item) && clearance?.itemId != item.id {
+            throw DispatchError.repromptRequired
+        }
+    }
+
+    private func passkeyItem(id: String, allowReprompt: Bool) throws -> FfiVaultItem {
+        let item = try findItem(id: id, includeDeleted: false)
+        if !allowReprompt {
+            try requirePasskeyClearance(for: item, clearance: nil)
+        }
+        return item
+    }
+
+    private func resolvePasskeyItem(
+        itemId: String?,
+        credentialId: Data?,
+        rpId: String,
+        allowReprompt: Bool
+    ) async throws -> FfiVaultItem {
         if let itemId {
-            try refuseRepromptPasskeyItem(itemId)
-            return itemId
+            return try passkeyItem(id: itemId, allowReprompt: allowReprompt)
         }
         guard let credentialId else {
             throw DispatchError.invalidRequest("Item id or credential id is required.")
@@ -452,8 +499,7 @@ public final class NativeMessagingDispatcher {
                 ? DispatchError.notFound("Matching passkey not found.")
                 : DispatchError.invalidRequest("Item id is required when several items hold the credential.")
         }
-        try refuseRepromptPasskeyItem(resolved)
-        return resolved
+        return try passkeyItem(id: resolved, allowReprompt: allowReprompt)
     }
 
     private func findItem(id: String, includeDeleted: Bool) throws -> FfiVaultItem {
@@ -476,8 +522,18 @@ public final class NativeMessagingDispatcher {
         }
         let entries = try await store.listPasskeys(rpId: rpId, allowCredentialIds: allowIds)
         try requireUnlocked()
-        let disclosable = Set(store.items.filter { !Self.requiresReprompt($0) }.map(\.id))
-        let summaries = entries.filter { disclosable.contains($0.itemId) }.map { entry in
+        let includeReprompt = params.includeReprompt == true
+        let repromptByItem = Dictionary(
+            store.items.map { ($0.id, Self.requiresReprompt($0)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let disclosed = entries.compactMap { entry -> (FfiVaultPasskeyEntry, Bool)? in
+            guard let requiresReprompt = repromptByItem[entry.itemId], includeReprompt || !requiresReprompt else {
+                return nil
+            }
+            return (entry, requiresReprompt)
+        }
+        let summaries = disclosed.map { entry, requiresReprompt in
             NativePasskeySummary(
                 itemId: entry.itemId,
                 itemName: entry.itemName,
@@ -490,7 +546,8 @@ public final class NativeMessagingDispatcher {
                 userDisplayName: entry.credential.userDisplayName,
                 creationDate: entry.credential.creationDate,
                 discoverable: entry.credential.discoverable?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "false",
-                credentialIndex: entry.credentialIndex
+                credentialIndex: entry.credentialIndex,
+                requiresReprompt: requiresReprompt
             )
         }
         return NativePasskeyListResult(passkeys: summaries)
@@ -592,8 +649,26 @@ public final class NativeMessagingDispatcher {
             required: params.requireUserVerification,
             preference: params.userVerification
         )
-        let resolvedItemId = try await resolvePasskeyItem(itemId: itemId, credentialId: credentialId, rpId: rpId)
-        let userVerified = try await verifyUser(policy)
+        let resolvedItem = try await resolvePasskeyItem(
+            itemId: itemId,
+            credentialId: credentialId,
+            rpId: rpId,
+            allowReprompt: params.biometricReprompt == true
+        )
+        let resolvedItemId = resolvedItem.id
+        let clearance: BiometricRepromptClearance?
+        let userVerified: Bool
+        if Self.requiresReprompt(resolvedItem) {
+            clearance = try await BiometricRepromptClearance.verify(
+                itemId: resolvedItemId,
+                reason: Self.passkeyRepromptReason(rpId: rpId),
+                with: store
+            )
+            userVerified = true
+        } else {
+            clearance = nil
+            userVerified = try await verifyUser(policy)
+        }
         let ffiRequest = FfiAssertPasskeyRequest(
             itemId: resolvedItemId,
             credentialId: credentialId,
@@ -602,10 +677,10 @@ public final class NativeMessagingDispatcher {
             userVerified: userVerified
         )
         try requireUnlocked()
-        try refuseRepromptPasskeyItem(resolvedItemId)
+        try requirePasskeyClearance(for: findItem(id: resolvedItemId, includeDeleted: false), clearance: clearance)
         let outcome = try await store.assertPasskey(ffiRequest)
         try requireLiveRequest()
-        try requireClearance(for: outcome.item, proof: nil)
+        try requirePasskeyClearance(for: outcome.item, clearance: clearance)
         store.recordUsage(for: outcome.item.id)
         return NativePasskeyAssertResult(
             itemId: outcome.item.id,

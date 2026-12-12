@@ -633,6 +633,7 @@ public struct NativeGeneratePassphraseParams: Codable, Sendable, Equatable {
 public struct NativePasskeyListParams: Codable, Sendable, Equatable {
     public let rpId: String
     public let allowCredentialIds: [String]?
+    public let includeReprompt: Bool?
 }
 
 public struct NativePasskeySummary: Codable, Sendable, Equatable {
@@ -648,6 +649,7 @@ public struct NativePasskeySummary: Codable, Sendable, Equatable {
     public let creationDate: String?
     public let discoverable: Bool
     public let credentialIndex: UInt32
+    public let requiresReprompt: Bool
 
     public init(
         itemId: String,
@@ -661,7 +663,8 @@ public struct NativePasskeySummary: Codable, Sendable, Equatable {
         userDisplayName: String?,
         creationDate: String?,
         discoverable: Bool,
-        credentialIndex: UInt32
+        credentialIndex: UInt32,
+        requiresReprompt: Bool = false
     ) {
         self.itemId = itemId
         self.itemName = itemName
@@ -675,6 +678,7 @@ public struct NativePasskeySummary: Codable, Sendable, Equatable {
         self.creationDate = creationDate
         self.discoverable = discoverable
         self.credentialIndex = credentialIndex
+        self.requiresReprompt = requiresReprompt
     }
 }
 
@@ -755,6 +759,7 @@ public struct NativePasskeyAssertParams: Codable, Sendable, Equatable {
     public let clientDataHash: String?
     public let requireUserVerification: Bool?
     public let userVerification: String?
+    public let biometricReprompt: Bool?
 }
 
 public struct NativePasskeyAssertResult: Codable, Sendable, Equatable {
