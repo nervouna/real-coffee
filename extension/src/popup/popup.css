@@ -683,9 +683,47 @@ body {
 
 .custom-field-row {
   display: grid;
-  grid-template-columns: 1fr 72px 1fr auto;
-  gap: 4px;
-  align-items: center;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  align-items: end;
+}
+
+.custom-field-row + .custom-field-row {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.custom-field-row > :nth-child(3),
+.custom-field-row > .btn {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.form-card {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.form-card .form-stack {
+  gap: 10px;
+}
+
+.row-btns {
+  display: flex;
+  gap: 8px;
+}
+
+.row-btns .btn {
+  flex: 1;
 }
 
 .segmented {
