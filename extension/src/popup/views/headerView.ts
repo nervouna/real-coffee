@@ -1,86 +1,102 @@
 import type { PopupController } from "../controller.ts";
 import { formatTransportLabel } from "../format.ts";
 import type { PopupState, PopupTab } from "../types.ts";
-import { el } from "./dom.ts";
+import { el, icon } from "./dom.ts";
+import type { IconName } from "./dom.ts";
+
+function iconButton(
+  name: IconName,
+  label: string,
+  options: { onClick: () => void; disabled?: boolean; pressed?: boolean },
+): HTMLButtonElement {
+  const attrs: Record<string, string> = { "aria-label": label, title: label };
+  if (options.pressed !== undefined) {
+    attrs["aria-pressed"] = options.pressed ? "true" : "false";
+  }
+  return el(
+    "button",
+    {
+      type: "button",
+      className: options.pressed ? "ib on" : "ib",
+      disabled: options.disabled,
+      attrs,
+      onClick: options.onClick,
+    },
+    [icon(name)],
+  );
+}
 
 export function renderHeader(state: PopupState, controller: PopupController): HTMLElement {
   const status = state.status;
   const transportText = status ? formatTransportLabel(status.transport) : "Connecting...";
-  const transportClass =
-    status?.transport === "native" ? "badge badge-native" : "badge badge-wasm";
-  const accountText = status?.email
-    ? status.baseUrl
-      ? `${status.email} (${status.baseUrl})`
-      : status.email
-    : status?.status === "signedOut"
-      ? "Not signed in"
-      : "Vault";
 
   const actions: HTMLElement[] = [];
   if (status?.status === "unlocked") {
     actions.push(
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: state.busyAction === "sync" ? "Syncing..." : "Sync",
+      iconButton("sync", state.busyAction === "sync" ? "Syncing..." : "Sync", {
         disabled: state.busyAction === "sync",
         onClick: () => void controller.sync(),
       }),
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Lock",
+      iconButton("lock", "Lock", {
         disabled: state.busyAction === "lock",
         onClick: () => void controller.lock(),
       }),
     );
   } else {
     actions.push(
-      el("button", {
-        type: "button",
-        className: state.showSettingsInAuth ? "btn btn-sm btn-primary" : "btn btn-sm",
-        text: state.showSettingsInAuth ? "Back" : "Settings",
+      iconButton("gear", "Settings", {
+        pressed: state.showSettingsInAuth,
         onClick: () => controller.setShowSettingsInAuth(!state.showSettingsInAuth),
       }),
     );
   }
 
   return el("header", { className: "topbar" }, [
-    el("div", { className: "topbar-row" }, [
-      el("div", { className: "brand" }, [
-        el("h1", { text: "Real Coffee" }),
-        el("span", { className: transportClass, text: transportText }),
-      ]),
-      el("div", { className: "topbar-actions" }, actions),
-    ]),
-    el("div", { className: "account-line", text: accountText }),
+    el("div", { className: "brand-mark" }, [icon("bean")]),
+    el("h1", { className: "brand", text: "Real Coffee" }),
+    el("span", { className: "spacer" }),
+    el("span", { className: "chip", text: transportText }),
+    ...actions,
   ]);
 }
 
 const TABS: Array<{ id: PopupTab; label: string }> = [
-  { id: "matches", label: "Matches" },
+  { id: "matches", label: "This Site" },
   { id: "vault", label: "Vault" },
   { id: "generator", label: "Generator" },
   { id: "watchtower", label: "Watchtower" },
-  { id: "settings", label: "Settings" },
 ];
 
 export function renderTabBar(state: PopupState, controller: PopupController): HTMLElement {
-  return el(
-    "nav",
-    { className: "tabs", attrs: { role: "tablist", "aria-label": "Popup sections" } },
-    TABS.map((tab) => {
-      const selected = state.activeViewTab === tab.id;
-      return el("button", {
+  const tabButton = (
+    id: PopupTab,
+    options: { label: string; icon?: IconName },
+  ): HTMLButtonElement => {
+    const selected = state.activeViewTab === id;
+    const base = options.icon ? "tab-btn tab-icon" : "tab-btn";
+    const attrs: Record<string, string> = {
+      role: "tab",
+      "aria-selected": selected ? "true" : "false",
+    };
+    if (options.icon) {
+      attrs["aria-label"] = options.label;
+      attrs.title = options.label;
+    }
+    return el(
+      "button",
+      {
         type: "button",
-        className: selected ? "tab-btn is-active" : "tab-btn",
-        text: tab.label,
-        attrs: {
-          role: "tab",
-          "aria-selected": selected ? "true" : "false",
-        },
-        onClick: () => void controller.setActiveViewTab(tab.id),
-      });
-    }),
-  );
+        className: selected ? `${base} is-active` : base,
+        text: options.icon ? undefined : options.label,
+        attrs,
+        onClick: () => void controller.setActiveViewTab(id),
+      },
+      options.icon ? [icon(options.icon)] : [],
+    );
+  };
+  return el("nav", { className: "tabs", attrs: { role: "tablist", "aria-label": "Popup sections" } }, [
+    ...TABS.map((tab) => tabButton(tab.id, { label: tab.label })),
+    el("span", { className: "spacer", attrs: { "aria-hidden": "true" } }),
+    tabButton("settings", { label: "Settings", icon: "gear" }),
+  ]);
 }
