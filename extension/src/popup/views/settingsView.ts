@@ -1,12 +1,12 @@
 import type { PopupController } from "../controller.ts";
 import type { UriMatchMode, VaultTransportPreference } from "../../shared/types.ts";
 import type { PopupState } from "../types.ts";
-import { el } from "./dom.ts";
+import { el, icon } from "./dom.ts";
 
 export function renderSettingsView(state: PopupState, controller: PopupController): HTMLElement {
   const settings = state.settings;
 
-  const transportSelect = el("select", { id: "set-transport", className: "input" }, [
+  const transportSelect = el("select", { id: "set-transport", className: "set-select-input" }, [
     el("option", { value: "auto", text: "Auto (Prefer Desktop Touch ID)" }),
     el("option", { value: "wasm", text: "Standalone WASM only" }),
     el("option", { value: "native", text: "Desktop Bridge only" }),
@@ -28,7 +28,7 @@ export function renderSettingsView(state: PopupState, controller: PopupControlle
   const lockTimeoutInput = el("input", {
     id: "set-lock-timeout",
     type: "number",
-    className: "input input-sm",
+    className: "input input-sm set-num",
     value: String(settings.lockTimeoutMinutes),
     attrs: { min: "0", max: "1440" },
   });
@@ -40,7 +40,7 @@ export function renderSettingsView(state: PopupState, controller: PopupControlle
   const clipboardClearInput = el("input", {
     id: "set-clipboard-clear",
     type: "number",
-    className: "input input-sm",
+    className: "input input-sm set-num",
     value: String(settings.clipboardClearSeconds),
     attrs: { min: "0", max: "600" },
   });
@@ -49,7 +49,7 @@ export function renderSettingsView(state: PopupState, controller: PopupControlle
     void controller.updateSettings({ clipboardClearSeconds: seconds });
   });
 
-  const uriMatchSelect = el("select", { id: "set-uri-match", className: "input" }, [
+  const uriMatchSelect = el("select", { id: "set-uri-match", className: "set-select-input" }, [
     el("option", { value: "baseDomain", text: "Base domain" }),
     el("option", { value: "host", text: "Host" }),
     el("option", { value: "startsWith", text: "Starts with" }),
@@ -67,36 +67,48 @@ export function renderSettingsView(state: PopupState, controller: PopupControlle
   const autoCopyTotpBox = el("input", {
     id: "set-autocopy-totp",
     type: "checkbox",
+    className: "switch",
     checked: state.preferences.autoCopyTotp,
+    attrs: { role: "switch", "aria-checked": String(state.preferences.autoCopyTotp) },
   });
   autoCopyTotpBox.addEventListener("change", () => {
+    autoCopyTotpBox.setAttribute("aria-checked", String(autoCopyTotpBox.checked));
     void controller.setAutoCopyTotp(autoCopyTotpBox.checked);
   });
 
   const autofillLoadBox = el("input", {
     id: "set-autofill-load",
     type: "checkbox",
+    className: "switch",
     checked: settings.autofillOnPageLoad,
+    attrs: { role: "switch", "aria-checked": String(settings.autofillOnPageLoad) },
   });
   autofillLoadBox.addEventListener("change", () => {
+    autofillLoadBox.setAttribute("aria-checked", String(autofillLoadBox.checked));
     void controller.updateSettings({ autofillOnPageLoad: autofillLoadBox.checked });
   });
 
   const inlineMenuBox = el("input", {
     id: "set-inline-menu",
     type: "checkbox",
+    className: "switch",
     checked: settings.showInlineMenu,
+    attrs: { role: "switch", "aria-checked": String(settings.showInlineMenu) },
   });
   inlineMenuBox.addEventListener("change", () => {
+    inlineMenuBox.setAttribute("aria-checked", String(inlineMenuBox.checked));
     void controller.updateSettings({ showInlineMenu: inlineMenuBox.checked });
   });
 
   const saveLoginsBox = el("input", {
     id: "set-save-logins",
     type: "checkbox",
+    className: "switch",
     checked: settings.askToSaveLogins,
+    attrs: { role: "switch", "aria-checked": String(settings.askToSaveLogins) },
   });
   saveLoginsBox.addEventListener("change", () => {
+    saveLoginsBox.setAttribute("aria-checked", String(saveLoginsBox.checked));
     void controller.updateSettings({ askToSaveLogins: saveLoginsBox.checked });
   });
 
@@ -109,74 +121,80 @@ export function renderSettingsView(state: PopupState, controller: PopupControlle
     void controller.updateSettings({ serverUrl: serverInput.value.trim() });
   });
 
-  const children: HTMLElement[] = [
-    el("h2", { className: "panel-title", text: "Settings" }),
-    el("div", { className: "form-stack" }, [
-      el("label", { className: "field-label", text: "Transport Preference", attrs: { for: "set-transport" } }),
-      transportSelect,
-      el("label", { className: "field-label", text: "Server URL", attrs: { for: "set-server" } }),
+  const row = (label: string, forId: string, control: HTMLElement | HTMLElement[]): HTMLElement =>
+    el("div", { className: "set-row" }, [
+      el("label", { className: "lbl", text: label, attrs: { for: forId } }),
+      ...(Array.isArray(control) ? control : [control]),
+    ]);
+  const selectValue = (select: HTMLElement): HTMLElement =>
+    el("span", { className: "set-select" }, [select, icon("down")]);
+  const section = (caption: string, rows: HTMLElement[]): HTMLElement =>
+    el("div", { className: "set-section" }, [
+      el("div", { className: "cap", text: caption }),
+      el("div", { className: "card" }, rows),
+    ]);
+
+  const email = state.status?.status === "unlocked" ? state.status.email : null;
+  const connectionRows: HTMLElement[] = [];
+  if (email) {
+    connectionRows.push(
+      el("div", { className: "set-row" }, [
+        el("span", { className: "lbl", text: "Account" }),
+        el("span", { className: "valtxt", text: email }),
+      ]),
+    );
+  }
+  connectionRows.push(
+    el("div", { className: "set-row set-row-stack" }, [
+      el("label", { className: "lbl", text: "Server", attrs: { for: "set-server" } }),
       serverForm,
-      el("div", { className: "inline-field" }, [
-        el("label", {
-          className: "field-label",
-          text: "Idle lock timeout (min)",
-          attrs: { for: "set-lock-timeout" },
-        }),
-        lockTimeoutInput,
-      ]),
-      el("div", { className: "inline-field" }, [
-        el("label", {
-          className: "field-label",
-          text: "Clipboard clear (sec)",
-          attrs: { for: "set-clipboard-clear" },
-        }),
-        clipboardClearInput,
-      ]),
-      el("label", {
-        className: "field-label",
-        text: "Default URI Match Mode",
-        attrs: { for: "set-uri-match" },
-      }),
-      uriMatchSelect,
-      el("label", { className: "checkbox-row", attrs: { for: "set-autocopy-totp" } }, [
-        autoCopyTotpBox,
-        el("span", { text: "Auto-copy TOTP on fill" }),
-      ]),
-      el("label", { className: "checkbox-row", attrs: { for: "set-autofill-load" } }, [
-        autofillLoadBox,
-        el("span", { text: "Autofill on page load" }),
-      ]),
-      el("label", { className: "checkbox-row", attrs: { for: "set-inline-menu" } }, [
-        inlineMenuBox,
-        el("span", { text: "Show inline autofill menu" }),
-      ]),
-      el("label", { className: "checkbox-row", attrs: { for: "set-save-logins" } }, [
-        saveLoginsBox,
-        el("span", { text: "Ask to save new logins" }),
-      ]),
     ]),
-    el("div", { className: "detail-row" }, [
-      el("div", { className: "detail-label", text: "Extension ID (Browser Bridge)" }),
-      el("div", { className: "inline-input-row" }, [
-        el("input", {
-          id: "extension-id-value",
-          type: "text",
-          className: "input mono input-sm",
-          value: state.extensionId || "Unavailable",
-          attrs: { readonly: "true" },
-        }),
-        el("button", {
-          type: "button",
-          className: "btn btn-sm",
-          text: "Copy ID",
-          disabled: !state.extensionId,
-          onClick: () => void controller.copyExtensionId(),
-        }),
+    row("Transport", "set-transport", selectValue(transportSelect)),
+  );
+
+  const children: HTMLElement[] = [
+    el("div", { className: "settings-view" }, [
+      section("Connection", connectionRows),
+      section("Autofill", [
+        row("Auto-copy TOTP on fill", "set-autocopy-totp", autoCopyTotpBox),
+        row("Autofill on page load", "set-autofill-load", autofillLoadBox),
+        row("Show inline autofill menu", "set-inline-menu", inlineMenuBox),
+        row("Ask to save new logins", "set-save-logins", saveLoginsBox),
+        row("Default URI Match Mode", "set-uri-match", selectValue(uriMatchSelect)),
       ]),
-      el("p", {
-        className: "muted-sm",
-        text: "Paste into RealCoffee.app -> Settings -> Browser Bridge.",
-      }),
+      section("Security", [
+        row("Idle lock timeout (min)", "set-lock-timeout", lockTimeoutInput),
+        row("Clipboard clear (sec)", "set-clipboard-clear", clipboardClearInput),
+      ]),
+      section("Browser Bridge", [
+        el("div", { className: "set-row set-row-stack" }, [
+          el("label", {
+            className: "lbl",
+            text: "Extension ID (Browser Bridge)",
+            attrs: { for: "extension-id-value" },
+          }),
+          el("div", { className: "inline-input-row" }, [
+            el("input", {
+              id: "extension-id-value",
+              type: "text",
+              className: "input mono input-sm",
+              value: state.extensionId || "Unavailable",
+              attrs: { readonly: "true" },
+            }),
+            el("button", {
+              type: "button",
+              className: "btn btn-sm",
+              text: "Copy ID",
+              disabled: !state.extensionId,
+              onClick: () => void controller.copyExtensionId(),
+            }),
+          ]),
+          el("p", {
+            className: "muted-sm",
+            text: "Paste into RealCoffee.app -> Settings -> Browser Bridge.",
+          }),
+        ]),
+      ]),
     ]),
   ];
 
@@ -191,5 +209,5 @@ export function renderSettingsView(state: PopupState, controller: PopupControlle
     );
   }
 
-  return el("section", { className: "panel" }, children);
+  return el("section", { className: "settings-panel" }, children);
 }
