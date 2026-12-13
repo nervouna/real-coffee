@@ -68,7 +68,7 @@ test("a row whose subtitle is null renders an empty subtitle element and no type
     const container = new MockDocument().createElement("div") as unknown as MockElement;
     renderVaultItemsListInto(container as unknown as HTMLElement, state, controller);
 
-    const subs = allElements(container).filter((node) => node.classList.contains("vault-row-sub"));
+    const subs = allElements(container).filter((node) => node.classList.contains("user"));
     assert.deepEqual(
       subs.map((node) => node.textContent),
       ["first visible field", ""],

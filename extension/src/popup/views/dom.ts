@@ -98,6 +98,30 @@ export function icon(name: IconName): HTMLSpanElement {
   });
 }
 
+export function initialOf(text: string): string {
+  const first = Array.from(text.trim())[0];
+  return first ? first.toUpperCase() : "?";
+}
+
+export function iconButton(
+  label: string,
+  glyph: IconName,
+  onClick: () => void,
+  disabled = false,
+): HTMLElement {
+  return el(
+    "button",
+    {
+      type: "button",
+      className: "ib",
+      attrs: { "aria-label": label, title: label },
+      disabled,
+      onClick,
+    },
+    [icon(glyph)],
+  );
+}
+
 export function clearEl(node: Element): void {
   while (node.firstChild) {
     node.removeChild(node.firstChild);

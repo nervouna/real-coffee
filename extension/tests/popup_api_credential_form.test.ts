@@ -99,7 +99,9 @@ function fill(root: MockElement, id: string, value: string): void {
 
 function click(root: MockElement, text: string): void {
   const found = allElements(root).find(
-    (node) => node.tagName === "BUTTON" && node.textContent === text,
+    (node) =>
+      node.tagName === "BUTTON" &&
+      (node.textContent === text || node.getAttribute("aria-label") === text),
   );
   assert.ok(found, `button ${text} not rendered`);
   found.dispatchEvent(new MockEvent("click", { bubbles: true }));
@@ -176,7 +178,7 @@ test(
     await controller.setActiveViewTab("vault");
     const list = view(controller);
     const buttons = allElements(list).filter((node) => node.tagName === "BUTTON");
-    assert.equal(buttons.filter((b) => b.textContent === "+ New").length, 1);
+    assert.equal(buttons.filter((b) => b.getAttribute("aria-label") === "+ New").length, 1);
     assert.ok(!buttons.some((b) => b.textContent === "+ API Credential"));
     assert.ok(!buttons.some((b) => b.textContent === "+ Item"));
     assert.equal(menuOf(list), null);
@@ -239,7 +241,7 @@ test(
     assert.ok(menu);
     const entries = allElements(menu).filter((node) => node.tagName === "BUTTON");
     assert.ok(entries.every((b) => b.getAttribute("tabindex") !== "-1"));
-    const toggle = allElements(list).find((n) => n.textContent === "+ New");
+    const toggle = allElements(list).find((n) => n.getAttribute("aria-label") === "+ New");
     assert.equal(toggle?.getAttribute("aria-expanded"), "true");
     entries[0]?.dispatchEvent(new MockKeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     assert.equal(menuOf(list), null);
