@@ -521,6 +521,13 @@ function fieldTypeLabel(fieldType: ItemFormFieldDraft["fieldType"]): string {
   }
 }
 
+function formField(label: string, id: string, control: HTMLElement): HTMLElement {
+  return el("div", { className: "field" }, [
+    el("label", { className: "field-label", text: label, attrs: { for: id } }),
+    control,
+  ]);
+}
+
 function renderItemForm(state: PopupState, controller: PopupController): HTMLElement {
   const editing: VaultItem | null = state.editingItem;
   const isEdit = state.itemFormMode === "editItem" && editing !== null;
@@ -592,6 +599,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
   const favoriteCheck = el("input", {
     id: "item-favorite",
     type: "checkbox",
+    className: "switch",
     checked: draft.favorite,
   });
   favoriteCheck.addEventListener("change", () => {
@@ -627,7 +635,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
       const fName = el("input", {
         id: `item-field-${idx}-name`,
         type: "text",
-        className: "input input-sm",
+        className: "input",
         value: field.name,
         placeholder: "Field name",
       });
@@ -636,7 +644,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
       });
       const fType = el(
         "select",
-        { id: `item-field-${idx}-type`, className: "input input-sm", disabled: !editableType },
+        { id: `item-field-${idx}-type`, className: "input", disabled: !editableType },
         editableType
           ? [
               el("option", { value: "text", text: "Text" }),
@@ -650,7 +658,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
         const checkbox = el("input", {
           id: `item-field-${idx}-value`,
           type: "checkbox",
-          className: "input input-sm",
+          className: "switch",
           checked: field.value === "true",
         });
         checkbox.addEventListener("change", () => {
@@ -661,7 +669,7 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
         const textControl = el("input", {
           id: `item-field-${idx}-value`,
           type: field.fieldType === "hidden" ? "password" : "text",
-          className: "input input-sm",
+          className: "input",
           value: field.value,
           placeholder: "Value",
           disabled: !editableType,
@@ -685,7 +693,12 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
         },
       });
       fieldsContainer.appendChild(
-        el("div", { className: "custom-field-row" }, [fName, fType, valueControl, removeBtn]),
+        el("div", { className: "custom-field-row" }, [
+          formField("Name", `item-field-${idx}-name`, fName),
+          formField("Type", `item-field-${idx}-type`, fType),
+          formField("Value", `item-field-${idx}-value`, valueControl),
+          removeBtn,
+        ]),
       );
     });
   }
@@ -704,24 +717,13 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
   });
 
   const loginFieldsBox = el("div", { className: "form-stack" }, [
-    el("label", {
-      className: "field-label",
-      text: isApiCredential ? "Key ID" : "Username",
-      attrs: { for: "item-username" },
-    }),
-    usernameInput,
-    el("label", {
-      className: "field-label",
-      text: isApiCredential ? "Credential" : "Password",
-      attrs: { for: "item-password" },
-    }),
-    el("div", { className: "inline-input-row" }, [
-      passwordInput,
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Generate",
-        onClick: () => {
+    formField(isApiCredential ? "Key ID" : "Username", "item-username", usernameInput),
+    formField(
+      isApiCredential ? "Credential" : "Password",
+      "item-password",
+      el("div", { className: "input-wrap has-trail" }, [
+        passwordInput,
+        iconButton("Generate", "refresh", () => {
           void controller.generatePasswordValue().then((generated) => {
             if (generated) {
               draft.password = generated;
@@ -729,76 +731,72 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
               passwordInput.type = "text";
             }
           });
-        },
-      }),
-    ]),
-    isApiCredential
-      ? null
-      : el("label", { className: "field-label", text: "TOTP Secret", attrs: { for: "item-totp" } }),
-    isApiCredential ? null : totpInput,
-    el("label", {
-      className: "field-label",
-      text: isApiCredential ? "Endpoint" : "URIs",
-      attrs: { for: "item-uris" },
-    }),
-    urisInput,
-    isApiCredential
-      ? el("label", { className: "field-label", text: "Expires", attrs: { for: "item-expiry" } })
-      : null,
-    isApiCredential ? expiryInput : null,
+        }),
+      ]),
+    ),
+    isApiCredential ? null : formField("TOTP Secret", "item-totp", totpInput),
+    formField(isApiCredential ? "Endpoint" : "URIs", "item-uris", urisInput),
+    isApiCredential ? formField("Expires", "item-expiry", expiryInput) : null,
   ]);
 
   loginFieldsBox.style.display = draft.cipherType === "login" ? "flex" : "none";
 
-  const form = el("form", { className: "form-stack" }, [
-    el("div", { className: "section-header" }, [
-      el("h2", {
-        className: "panel-title",
-        text: isEdit ? `Edit ${editing.name}` : isApiCredential
-          ? "New API Credential"
-          : draft.cipherType === "secureNote"
-            ? "New Secure Note"
-            : "New Login",
-      }),
+  const addFieldButton = el(
+    "button",
+    {
+      type: "button",
+      className: "btn btn-sm btn-ghost",
+      attrs: { "aria-label": "+ Add Field", title: "+ Add Field" },
+      onClick: () => {
+        customFields.push({ name: "", fieldType: "text", value: "", linkedId: null });
+        renderFieldRows();
+      },
+    },
+    [icon("plus"), "Add Field"],
+  );
+
+  const form = el("form", { className: "vault-view" }, [
+    el("h2", {
+      className: "panel-title",
+      text: isEdit ? `Edit ${editing.name}` : isApiCredential
+        ? "New API Credential"
+        : draft.cipherType === "secureNote"
+          ? "New Secure Note"
+          : "New Login",
+    }),
+    el("div", { className: "card form-card" }, [
+      formField("Name", "item-name", nameInput),
+      loginFieldsBox,
+      folderSelect ? formField("Folder", "item-folder", folderSelect) : null,
+    ]),
+    el("div", { className: "card form-card" }, [
+      formField("Notes", "item-notes", notesInput),
+      el("label", { className: "section-header", attrs: { for: "item-favorite" } }, [
+        el("span", { className: "field-label", text: "Favorite" }),
+        favoriteCheck,
+      ]),
+    ]),
+    el("div", { className: "card form-card" }, [
+      el("div", { className: "section-header" }, [
+        el("span", { className: "field-label", text: "Custom Fields" }),
+        addFieldButton,
+      ]),
+      fieldsContainer,
+    ]),
+    el("div", { className: "row-btns" }, [
       el("button", {
         type: "button",
-        className: "btn btn-sm",
+        className: "btn",
         text: "Cancel",
         onClick: () => controller.cancelItemForm(),
       }),
-    ]),
-    el("label", { className: "field-label", text: "Name", attrs: { for: "item-name" } }),
-    nameInput,
-    loginFieldsBox,
-    folderSelect
-      ? el("label", { className: "field-label", text: "Folder", attrs: { for: "item-folder" } })
-      : null,
-    folderSelect,
-    el("label", { className: "field-label", text: "Notes", attrs: { for: "item-notes" } }),
-    notesInput,
-    el("div", { className: "section-header" }, [
-      el("span", { className: "field-label", text: "Custom Fields" }),
       el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "+ Add Field",
-        onClick: () => {
-          customFields.push({ name: "", fieldType: "text", value: "", linkedId: null });
-          renderFieldRows();
-        },
+        type: "submit",
+        className: "btn btn-primary",
+        text: state.busyAction === "saveItem" ? "Saving..." : isEdit ? "Save Changes" : "Create Item",
+        disabled: state.busyAction === "saveItem",
       }),
     ]),
-    fieldsContainer,
-    el("label", { className: "checkbox-row", attrs: { for: "item-favorite" } }, [
-      favoriteCheck,
-      el("span", { text: "Favorite" }),
-    ]),
-    el("button", {
-      type: "submit",
-      className: "btn btn-primary btn-block",
-      text: state.busyAction === "saveItem" ? "Saving..." : isEdit ? "Save Changes" : "Create Item",
-      disabled: state.busyAction === "saveItem",
-    }),
   ]);
 
   form.addEventListener("submit", (event) => {
@@ -808,5 +806,5 @@ function renderItemForm(state: PopupState, controller: PopupController): HTMLEle
     );
   });
 
-  return el("section", { className: "panel" }, [form]);
+  return form;
 }
