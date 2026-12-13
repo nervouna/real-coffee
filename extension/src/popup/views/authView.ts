@@ -2,12 +2,24 @@ import type { PopupController } from "../controller.ts";
 import { twoFactorProviderLabel } from "../format.ts";
 import { AUTHENTICATOR_PROVIDER, normalizeTotpCode } from "../totpCode.ts";
 import type { PopupState } from "../types.ts";
-import { el } from "./dom.ts";
+import { el, icon } from "./dom.ts";
+
+function serverHost(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).host || baseUrl;
+  } catch {
+    return baseUrl;
+  }
+}
+
+function authCard(children: HTMLElement[]): HTMLElement {
+  return el("section", { className: "panel auth-card" }, children);
+}
 
 export function renderAuthView(state: PopupState, controller: PopupController): HTMLElement {
   const status = state.status;
   if (!status) {
-    return el("section", { className: "panel" }, [
+    return authCard([
       el("p", { className: "muted", text: "Unable to load vault status." }),
       el("button", {
         type: "button",
@@ -26,31 +38,17 @@ export function renderAuthView(state: PopupState, controller: PopupController): 
 
 function renderLockedView(state: PopupState, controller: PopupController): HTMLElement {
   const status = state.status!;
-  const children: HTMLElement[] = [
-    el("h2", { className: "panel-title", text: "Vault Locked" }),
-    el("p", {
-      className: "muted",
-      text:
-        status.transport === "native"
-          ? "Unlock via Real Coffee desktop bridge with Touch ID or your Master Password."
-          : "Enter your Master Password to unlock the cached standalone vault.",
-    }),
-  ];
+  const children: HTMLElement[] = [];
 
-  if (status.transport === "native" && status.canUnlockWithBiometrics) {
+  if (status.email) {
     children.push(
-      el("div", { className: "stack-sm" }, [
-        el("button", {
-          type: "button",
-          className: "btn btn-primary btn-block",
-          text:
-            state.busyAction === "biometrics"
-              ? "Waiting for Touch ID..."
-              : "Unlock with Touch ID",
-          disabled: state.busyAction === "biometrics",
-          onClick: () => void controller.unlockWithBiometrics(),
-        }),
-      ]),
+      el("div", { className: "avatar-lg", text: status.email.charAt(0).toUpperCase() }),
+      el("div", { className: "who" }, [
+        el("span", { className: "who-email", text: status.email }),
+        status.baseUrl
+          ? el("span", { className: "who-server", text: serverHost(status.baseUrl) })
+          : null,
+      ] as HTMLElement[]),
     );
   }
 
@@ -58,26 +56,18 @@ function renderLockedView(state: PopupState, controller: PopupController): HTMLE
     id: "unlock-master-password",
     type: "password",
     className: "input",
-    placeholder: "Master Password",
     attrs: { autocomplete: "current-password", required: "true" },
   });
 
   const form = el("form", { className: "form-stack" }, [
-    el("label", { className: "field-label", text: "Master Password", attrs: { for: "unlock-master-password" } }),
+    el("label", { className: "field-label", text: "Master password", attrs: { for: "unlock-master-password" } }),
     passwordInput,
-    el("div", { className: "row-actions" }, [
-      el("button", {
-        type: "submit",
-        className: status.transport === "native" ? "btn btn-block" : "btn btn-primary btn-block",
-        text:
-          state.busyAction === "unlockPassword"
-            ? "Unlocking..."
-            : status.transport === "native"
-              ? "Unlock with Master Password"
-              : "Unlock Vault",
-        disabled: state.busyAction === "unlockPassword",
-      }),
-    ]),
+    el("button", {
+      type: "submit",
+      className: "btn btn-primary btn-block",
+      text: state.busyAction === "unlockPassword" ? "Unlocking..." : "Unlock",
+      disabled: state.busyAction === "unlockPassword",
+    }),
   ]);
 
   form.addEventListener("submit", (event) => {
@@ -87,27 +77,43 @@ function renderLockedView(state: PopupState, controller: PopupController): HTMLE
 
   children.push(form);
 
-  if (status.transport === "wasm") {
+  if (status.transport === "native" && status.canUnlockWithBiometrics) {
     children.push(
-      el("div", { className: "row-actions" }, [
-        el("button", {
+      el(
+        "button",
+        {
           type: "button",
-          className: "btn btn-ghost btn-sm",
-          text: "Sign Out",
-          onClick: () => void controller.signOut(),
-        }),
-      ]),
+          className: "btn btn-block",
+          disabled: state.busyAction === "biometrics",
+          onClick: () => void controller.unlockWithBiometrics(),
+        },
+        [
+          icon("finger"),
+          state.busyAction === "biometrics" ? "Waiting for Touch ID..." : "Unlock with Touch ID",
+        ],
+      ),
     );
   }
 
-  return el("section", { className: "panel" }, children);
+  if (status.transport === "wasm") {
+    children.push(
+      el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-sm",
+        text: "Sign Out",
+        onClick: () => void controller.signOut(),
+      }),
+    );
+  }
+
+  return authCard(children);
 }
 
 function renderSignedOutView(state: PopupState, controller: PopupController): HTMLElement {
   const status = state.status!;
 
   if (status.transport === "native" && state.settings.transportPreference === "native") {
-    return el("section", { className: "panel" }, [
+    return authCard([
       el("h2", { className: "panel-title", text: "Desktop Bridge Signed Out" }),
       el("p", {
         className: "muted",
@@ -154,16 +160,15 @@ function renderSignedOutView(state: PopupState, controller: PopupController): HT
     id: "signin-password",
     type: "password",
     className: "input",
-    placeholder: "Master Password",
     attrs: { autocomplete: "current-password", required: "true" },
   });
 
   const form = el("form", { className: "form-stack" }, [
-    el("label", { className: "field-label", text: "Server URL", attrs: { for: "signin-server" } }),
+    el("label", { className: "field-label", text: "Server", attrs: { for: "signin-server" } }),
     serverInput,
     el("label", { className: "field-label", text: "Email", attrs: { for: "signin-email" } }),
     emailInput,
-    el("label", { className: "field-label", text: "Master Password", attrs: { for: "signin-password" } }),
+    el("label", { className: "field-label", text: "Master password", attrs: { for: "signin-password" } }),
     passwordInput,
     el("button", {
       type: "submit",
@@ -183,7 +188,7 @@ function renderSignedOutView(state: PopupState, controller: PopupController): HT
   });
 
   const children: HTMLElement[] = [
-    el("h2", { className: "panel-title", text: "Sign In" }),
+    el("h2", { className: "panel-title", text: "Sign in" }),
   ];
 
   if (status.nativeAvailable) {
@@ -196,7 +201,7 @@ function renderSignedOutView(state: PopupState, controller: PopupController): HT
   }
 
   children.push(form);
-  return el("section", { className: "panel" }, children);
+  return authCard(children);
 }
 
 function renderTwoFactorView(state: PopupState, controller: PopupController): HTMLElement {
@@ -223,8 +228,7 @@ function renderTwoFactorView(state: PopupState, controller: PopupController): HT
     id: "twofa-code",
     type: "text",
     className: "input mono",
-    placeholder: "6-digit verification code",
-    attrs: {
+        attrs: {
       inputmode: "numeric",
       autocomplete: "one-time-code",
       required: "true",
@@ -238,16 +242,17 @@ function renderTwoFactorView(state: PopupState, controller: PopupController): HT
   });
 
   const form = el("form", { className: "form-stack" }, [
-    el("h2", { className: "panel-title", text: "Two-Factor Authentication" }),
-    el("p", {
-      className: "muted",
-      text:
-        challenge.errorDescription ??
-        "Enter the verification code from your authenticator app.",
-    }),
+    el("h2", { className: "panel-title", text: "Two-step login" }),
+    challenge.errorDescription
+      ? el("div", {
+          className: "notice notice-error",
+          text: challenge.errorDescription,
+          attrs: { role: "alert" },
+        })
+      : null,
     el("label", { className: "field-label", text: "Method", attrs: { for: "twofa-provider" } }),
     providerSelect,
-    el("label", { className: "field-label", text: "Verification Code", attrs: { for: "twofa-code" } }),
+    el("label", { className: "field-label", text: "Code", attrs: { for: "twofa-code" } }),
     codeInput,
     el("label", { className: "checkbox-row", attrs: { for: "twofa-remember" } }, [
       rememberCheckbox,
@@ -257,13 +262,13 @@ function renderTwoFactorView(state: PopupState, controller: PopupController): HT
       el("button", {
         type: "button",
         className: "btn",
-        text: "Back",
+        text: "Cancel",
         onClick: () => controller.cancelTwoFactor(),
       }),
       el("button", {
         type: "submit",
         className: "btn btn-primary",
-        text: state.busyAction === "signIn" ? "Verifying..." : "Verify",
+        text: state.busyAction === "signIn" ? "Verifying..." : "Continue",
         disabled: state.busyAction === "signIn",
       }),
     ]),
@@ -290,5 +295,5 @@ function renderTwoFactorView(state: PopupState, controller: PopupController): HT
     });
   });
 
-  return el("section", { className: "panel" }, [form]);
+  return authCard([form]);
 }
