@@ -1,21 +1,46 @@
 import type { PopupController } from "../controller.ts";
 import { formatUriHost, isWebUrl } from "../format.ts";
+import { requiresReprompt } from "../../shared/types.ts";
 import type { PopupState } from "../types.ts";
-import { createTotpWidget, el } from "./dom.ts";
+import { createInlineTotp, el, icon, type IconName } from "./dom.ts";
+
+function initialOf(text: string): string {
+  const first = Array.from(text.trim())[0];
+  return first ? first.toUpperCase() : "?";
+}
+
+function iconButton(
+  label: string,
+  glyph: IconName,
+  onClick: () => void,
+  disabled = false,
+): HTMLElement {
+  return el(
+    "button",
+    {
+      type: "button",
+      className: "ib",
+      attrs: { "aria-label": label, title: label },
+      disabled,
+      onClick,
+    },
+    [icon(glyph)],
+  );
+}
 
 export function renderMatchesView(state: PopupState, controller: PopupController): HTMLElement {
   const url = state.activeTab.url;
   const isWeb = isWebUrl(url);
   const hostText = isWeb ? formatUriHost(url) : "No web page in active tab";
+  const matches = state.matches.filter((item) => item.isApiCredential !== true);
+  const showCount = isWeb && !state.matchesLoading;
 
-  const header = el("div", { className: "section-header" }, [
-    el("div", { className: "site-pill", text: hostText }),
-    el("button", {
-      type: "button",
-      className: "btn btn-sm",
-      text: "Refresh",
-      onClick: () => void controller.refreshMatches(),
-    }),
+  const header = el("div", { className: "site" }, [
+    isWeb ? el("span", { className: "avatar avatar-sm", text: initialOf(hostText) }) : null,
+    el("span", { className: "site-host", text: hostText }),
+    showCount ? el("span", { className: "site-count", text: String(matches.length) }) : null,
+    el("span", { className: "spacer" }),
+    iconButton("Refresh", "refresh", () => void controller.refreshMatches()),
   ]);
 
   if (!isWeb) {
@@ -41,8 +66,6 @@ export function renderMatchesView(state: PopupState, controller: PopupController
     ]);
   }
 
-  const matches = state.matches.filter((item) => item.isApiCredential !== true);
-
   if (matches.length === 0) {
     return el("section", { className: "panel" }, [
       header,
@@ -67,78 +90,64 @@ export function renderMatchesView(state: PopupState, controller: PopupController
     ]);
   }
 
-  const cards = matches.map((item) => {
+  const rows = matches.map((item, index) => {
     const totpEntry = item.hasTotp ? state.totpByItemId[item.id] : undefined;
-    const cardChildren: HTMLElement[] = [
-      el("div", { className: "card-head" }, [
+    const filling = state.busyAction === `fill:${item.id}`;
+    const openDetail = () => {
+      void controller.setActiveViewTab("vault");
+      void controller.openItemDetail(item.id);
+    };
+
+    const meta: HTMLElement[] = [
+      el("div", { className: "name" }, [
         el("button", {
           type: "button",
           className: "item-link",
           text: item.favorite ? `★ ${item.name}` : item.name,
-          onClick: () => {
-            void controller.setActiveViewTab("vault");
-            void controller.openItemDetail(item.id);
-          },
+          onClick: openDetail,
         }),
+        requiresReprompt(item) ? icon("lock") : null,
         el("span", {
           className: "chip",
           text: item.domainMatched ? "Domain match" : "Match",
         }),
       ]),
-      el("div", {
-        className: "item-sub",
-        text: item.username ?? "No username",
-      }),
+      el("div", { className: "user", text: item.username ?? "No username" }),
     ];
-
     if (totpEntry) {
-      cardChildren.push(
-        createTotpWidget(totpEntry, (id) => {
+      meta.push(
+        createInlineTotp(totpEntry, (id) => {
           void controller.copyItemTotp(id);
         }),
       );
     }
 
-    cardChildren.push(
-      el("div", { className: "card-actions" }, [
-        el("button", {
-          type: "button",
-          className: "btn btn-primary btn-sm",
-          text: state.busyAction === `fill:${item.id}` ? "Filling..." : "Fill",
-          disabled: state.busyAction === `fill:${item.id}`,
-          onClick: () => void controller.fillItem(item.id),
-        }),
-        el("button", {
-          type: "button",
-          className: "btn btn-sm",
-          text: "Copy User",
-          disabled: !item.username,
-          onClick: () => {
+    return el("div", { className: "item" }, [
+      el("span", { className: "avatar", text: initialOf(item.name) }),
+      el("div", { className: "meta" }, meta),
+      el("div", { className: "acts" }, [
+        iconButton(
+          "Copy username",
+          "user",
+          () => {
             if (item.username) {
               void controller.copyText(item.username, "username", false, item.id);
             }
           },
-        }),
+          !item.username,
+        ),
+        iconButton("Copy password", "key", () => void controller.copyItemPassword(item.id)),
         el("button", {
           type: "button",
-          className: "btn btn-sm",
-          text: "Copy Pass",
-          onClick: () => void controller.copyItemPassword(item.id),
+          className: index === 0 ? "btn btn-primary btn-sm" : "btn btn-sm",
+          text: filling ? "Filling..." : "Fill",
+          disabled: filling,
+          onClick: () => void controller.fillItem(item.id),
         }),
-        el("button", {
-          type: "button",
-          className: "btn btn-ghost btn-sm",
-          text: "Details",
-          onClick: () => {
-            void controller.setActiveViewTab("vault");
-            void controller.openItemDetail(item.id);
-          },
-        }),
+        iconButton("Details", "chev", openDetail),
       ]),
-    );
-
-    return el("article", { className: "item-card" }, cardChildren);
+    ]);
   });
 
-  return el("section", { className: "panel" }, [header, el("div", { className: "card-list" }, cards)]);
+  return el("section", { className: "matches-view" }, [header, el("div", { className: "card list" }, rows)]);
 }

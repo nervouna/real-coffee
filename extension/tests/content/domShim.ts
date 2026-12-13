@@ -700,6 +700,10 @@ export class MockDocument extends MockNode {
     this.activeElement = this.body;
   }
 
+  createElementNS(_namespace: string, tagName: string): MockElement {
+    return new MockElement(tagName, this);
+  }
+
   createElement(tagName: string): MockElement {
     const lower = tagName.toLowerCase();
     if (lower === "input" || lower === "textarea") {

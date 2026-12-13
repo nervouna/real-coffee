@@ -104,10 +104,7 @@ export function clearEl(node: Element): void {
   }
 }
 
-export function createTotpWidget(
-  entry: TotpEntryState,
-  onCopy: (itemId: string) => void,
-): HTMLElement {
+function createTotpRing(entry: TotpEntryState): SVGElement {
   const svgNs = "http://www.w3.org/2000/svg";
   const countdown = formatTotpCountdown(entry.remainingSeconds, entry.periodSeconds);
   const circumference = 2 * Math.PI * 10;
@@ -134,27 +131,53 @@ export function createTotpWidget(
 
   svg.appendChild(track);
   svg.appendChild(progress);
+  return svg;
+}
 
+function createTotpDisplay(entry: TotpEntryState): HTMLElement {
+  const countdown = formatTotpCountdown(entry.remainingSeconds, entry.periodSeconds);
+  return el("div", { className: "totp-display" }, [
+    createTotpRing(entry),
+    el("span", {
+      className: "totp-code",
+      text: entry.code ? formatTotpCode(entry.code) : "--- ---",
+      attrs: { "data-totp-code": entry.itemId },
+    }),
+    el("span", {
+      className: "totp-seconds",
+      text: countdown.secondsLabel,
+      attrs: { "data-totp-seconds": entry.itemId },
+    }),
+  ]);
+}
+
+export function createTotpWidget(
+  entry: TotpEntryState,
+  onCopy: (itemId: string) => void,
+): HTMLElement {
   return el("div", { className: "totp-row", attrs: { "data-totp-item": entry.itemId } }, [
-    el("div", { className: "totp-display" }, [
-      svg,
-      el("span", {
-        className: "totp-code",
-        text: entry.code ? formatTotpCode(entry.code) : "--- ---",
-        attrs: { "data-totp-code": entry.itemId },
-      }),
-      el("span", {
-        className: "totp-seconds",
-        text: countdown.secondsLabel,
-        attrs: { "data-totp-seconds": entry.itemId },
-      }),
-    ]),
+    createTotpDisplay(entry),
     el("button", {
       type: "button",
       className: "btn btn-sm",
       text: "Copy TOTP",
       onClick: () => onCopy(entry.itemId),
     }),
+  ]);
+}
+
+export function createInlineTotp(
+  entry: TotpEntryState,
+  onCopy: (itemId: string) => void,
+): HTMLElement {
+  return el("div", { className: "totp-inline", attrs: { "data-totp-item": entry.itemId } }, [
+    createTotpDisplay(entry),
+    el("button", {
+      type: "button",
+      className: "ib",
+      attrs: { "aria-label": "Copy TOTP", title: "Copy TOTP" },
+      onClick: () => onCopy(entry.itemId),
+    }, [icon("copy")]),
   ]);
 }
 
