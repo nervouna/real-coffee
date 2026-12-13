@@ -328,8 +328,7 @@ body {
 }
 
 .row-actions,
-.card-actions,
-.detail-actions {
+.card-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -400,17 +399,6 @@ body {
 .chip-warn {
   background: var(--warn-bg);
   color: var(--warn-text);
-}
-
-.totp-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-  padding: 6px 8px;
 }
 
 .totp-display {
@@ -684,48 +672,13 @@ body {
   white-space: nowrap;
 }
 
-.detail-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  border-top: 1px solid var(--border);
-  padding-top: 8px;
-}
-
-.detail-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted);
-}
-
-.detail-value-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.detail-value {
-  font-size: 12px;
-  word-break: break-all;
-}
-
-.uri-list {
-  margin: 0;
-  padding-left: 16px;
-  font-size: 11px;
-}
-
 .notes-box {
   margin: 0;
   white-space: pre-wrap;
   word-break: break-word;
   font-family: inherit;
   font-size: 12px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-  padding: 8px;
+  color: var(--muted);
 }
 
 .custom-field-row {
@@ -1223,4 +1176,91 @@ body {
 .acts .ib .icon {
   width: 15px;
   height: 15px;
+}
+
+.detail-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.detail-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.dhead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dhead .avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  font-size: 15px;
+}
+
+.detail-name {
+  font-size: 15px;
+}
+
+.drow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 12px;
+  min-height: 50px;
+}
+
+.drow + .drow {
+  border-top: 1px solid var(--border);
+}
+
+.drow .k {
+  font-size: 11px;
+  color: var(--faint);
+  font-weight: 600;
+}
+
+.drow .v {
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.drow .v.mono {
+  letter-spacing: 0.02em;
+}
+
+.drow .v.big,
+.drow .v.big .totp-code {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+
+.drow .totp-ring {
+  flex: none;
+}
+
+.drow .ib .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.drow .ib {
+  flex: none;
+  text-decoration: none;
+}
+
+.notes-row {
+  align-items: flex-start;
+}
+
+.detail-fill {
+  margin-top: auto;
 }
