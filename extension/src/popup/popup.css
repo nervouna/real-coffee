@@ -355,8 +355,7 @@ body {
   white-space: nowrap;
 }
 
-.card-list,
-.vault-list {
+.card-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -480,31 +479,170 @@ body {
 
 .vault-toolbar {
   display: flex;
+  gap: 8px;
+}
+
+.vault-toolbar .input-wrap {
+  flex: 1;
+  min-width: 0;
+}
+
+.btn-square {
+  width: 34px;
+  padding: 0;
+}
+
+.new-item {
+  position: relative;
+  flex: none;
+}
+
+.new-item-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 10;
+  min-width: 160px;
+  padding: 4px;
+  display: flex;
   flex-direction: column;
-  gap: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow);
+}
+
+.menu-item {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.menu-item:hover {
+  background: var(--surface-2);
+}
+
+.menu-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--accent-soft);
 }
 
 .filter-chips {
   display: flex;
-  gap: 4px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
-.chip-btn {
+.chip-btn,
+.chip-select {
+  height: 26px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--muted);
-  border-radius: 999px;
-  padding: 4px 10px;
-  font-size: 11px;
+  border-radius: 13px;
+  font-size: 12px;
   font-weight: 600;
+}
+
+.chip-btn {
+  padding: 0 10px;
+  font-family: inherit;
   cursor: pointer;
 }
 
 .chip-btn.is-active {
-  background: var(--accent);
-  color: var(--accent-text);
-  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-soft);
+}
+
+.chip-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 140px;
+}
+
+.chip-select-input {
+  appearance: none;
+  height: 100%;
+  min-width: 0;
+  padding: 0 24px 0 10px;
+  border: 0;
+  border-radius: 13px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.chip-select-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+.chip-select .icon {
+  position: absolute;
+  right: 8px;
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+}
+
+.vault-view {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.item-btn {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.item-btn:hover {
+  background: var(--surface-2);
+}
+
+.item-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.item-btn .item-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.item-btn .user {
+  min-height: 1.3em;
+}
+
+.item-btn > .icon {
+  color: var(--faint);
+}
+
+.empty {
+  padding: 20px 12px;
+  text-align: center;
 }
 
 .vault-row {

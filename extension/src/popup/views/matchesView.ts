@@ -2,31 +2,7 @@ import type { PopupController } from "../controller.ts";
 import { formatUriHost, isWebUrl } from "../format.ts";
 import { requiresReprompt } from "../../shared/types.ts";
 import type { PopupState } from "../types.ts";
-import { createInlineTotp, el, icon, type IconName } from "./dom.ts";
-
-function initialOf(text: string): string {
-  const first = Array.from(text.trim())[0];
-  return first ? first.toUpperCase() : "?";
-}
-
-function iconButton(
-  label: string,
-  glyph: IconName,
-  onClick: () => void,
-  disabled = false,
-): HTMLElement {
-  return el(
-    "button",
-    {
-      type: "button",
-      className: "ib",
-      attrs: { "aria-label": label, title: label },
-      disabled,
-      onClick,
-    },
-    [icon(glyph)],
-  );
-}
+import { createInlineTotp, el, icon, iconButton, initialOf } from "./dom.ts";
 
 export function renderMatchesView(state: PopupState, controller: PopupController): HTMLElement {
   const url = state.activeTab.url;

@@ -9,7 +9,8 @@ import {
 import type { VaultItem } from "../../shared/types.ts";
 import { buildSaveVaultItemInput, createItemFormDraft } from "../itemForm.ts";
 import type { ItemFormFieldDraft, PopupState, VaultTypeFilter } from "../types.ts";
-import { clearEl, createTotpWidget, el } from "./dom.ts";
+import { requiresReprompt } from "../../shared/types.ts";
+import { clearEl, createTotpWidget, el, icon, initialOf } from "./dom.ts";
 
 const TYPE_FILTERS: Array<{ id: VaultTypeFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -41,14 +42,14 @@ export function renderVaultItemsListInto(
   );
 
   if (state.searchLoading) {
-    container.appendChild(el("p", { className: "muted", text: "Searching vault..." }));
+    container.appendChild(el("p", { className: "muted empty", text: "Searching vault..." }));
     return;
   }
 
   if (filtered.length === 0) {
     container.appendChild(
       el("p", {
-        className: "muted",
+        className: "muted empty",
         text: state.searchQuery
           ? "No items match your search."
           : "No items in this view.",
@@ -58,24 +59,27 @@ export function renderVaultItemsListInto(
   }
 
   for (const item of filtered) {
-    const typeLabel = itemTypeLabel(item);
-
-    const row = el("button", {
-      type: "button",
-      className: "vault-row",
-      onClick: () => void controller.openItemDetail(item.id),
-    }, [
-      el("div", { className: "vault-row-main" }, [
-        el("span", {
-          className: "vault-row-title",
-          text: item.favorite ? `★ ${item.name}` : item.name,
-        }),
-        el("span", { className: "vault-row-sub", text: item.subtitle ?? "" }),
+    container.appendChild(
+      el("button", {
+        type: "button",
+        className: "item compact item-btn",
+        onClick: () => void controller.openItemDetail(item.id),
+      }, [
+        el("span", { className: "avatar", text: initialOf(item.name) }),
+        el("div", { className: "meta" }, [
+          el("div", { className: "name" }, [
+            el("span", {
+              className: "item-title",
+              text: item.favorite ? `★ ${item.name}` : item.name,
+            }),
+            requiresReprompt(item) ? icon("lock") : null,
+          ]),
+          el("div", { className: "user", text: item.subtitle ?? "" }),
+        ]),
+        el("span", { className: "chip", text: itemTypeLabel(item) }),
+        icon("chev"),
       ]),
-      el("span", { className: "chip", text: typeLabel }),
-    ]);
-
-    container.appendChild(row);
+    );
   }
 }
 
@@ -91,11 +95,15 @@ const NEW_ITEM_ENTRIES: Array<{
 function renderNewItemEntry(controller: PopupController): HTMLElement {
   const toggle = el("button", {
     type: "button",
-    className: "btn btn-primary btn-sm",
-    text: "+ New",
-    attrs: { "aria-haspopup": "menu", "aria-expanded": "false" },
-  });
-  const wrapper = el("div", { className: "row-actions" }, [toggle]);
+    className: "btn btn-square",
+    attrs: {
+      "aria-haspopup": "menu",
+      "aria-expanded": "false",
+      "aria-label": "+ New",
+      title: "+ New",
+    },
+  }, [icon("plus")]);
+  const wrapper = el("div", { className: "new-item" }, [toggle]);
   let menu: HTMLElement | null = null;
 
   const close = (): void => {
@@ -110,7 +118,7 @@ function renderNewItemEntry(controller: PopupController): HTMLElement {
     const entries = NEW_ITEM_ENTRIES.map((entry) => {
       const button = el("button", {
         type: "button",
-        className: "btn btn-sm",
+        className: "menu-item",
         text: entry.label,
         attrs: { role: "menuitem" },
         onClick: () => {
@@ -150,11 +158,33 @@ function renderNewItemEntry(controller: PopupController): HTMLElement {
   return wrapper;
 }
 
+function renderFolderChip(state: PopupState, controller: PopupController): HTMLElement {
+  const folderSelect = el(
+    "select",
+    { id: "vault-folder-filter", className: "chip-select-input" },
+    [
+      el("option", { value: "", text: "All Folders" }),
+      ...state.folders.map((folder) => {
+        const opt = el("option", { value: folder.id, text: folder.name });
+        if (state.folderFilter === folder.id) {
+          opt.selected = true;
+        }
+        return opt;
+      }),
+    ],
+  );
+  folderSelect.addEventListener("change", () => {
+    controller.setFolderFilter(folderSelect.value || null);
+  });
+  return el("span", { className: "chip-select" }, [folderSelect, icon("down")]);
+}
+
 function renderVaultList(state: PopupState, controller: PopupController): HTMLElement {
   const searchInput = el("input", {
     id: "vault-search-input",
     type: "search",
     className: "input",
+    attrs: { "aria-label": "Search vault" },
     value: state.searchQuery,
     placeholder: "Search logins, notes...",
   });
@@ -162,8 +192,14 @@ function renderVaultList(state: PopupState, controller: PopupController): HTMLEl
     void controller.setSearchQuery(searchInput.value);
   });
 
+  const searchIcon = icon("search");
+  searchIcon.classList.add("icon-lead");
+
   const toolbar = el("div", { className: "vault-toolbar" }, [
-    searchInput,
+    el("div", { className: "input-wrap has-lead" }, [
+      searchIcon,
+      searchInput,
+    ]),
     renderNewItemEntry(controller),
   ]);
 
@@ -180,36 +216,17 @@ function renderVaultList(state: PopupState, controller: PopupController): HTMLEl
     ),
   );
 
-  const controls: HTMLElement[] = [toolbar, filterRow];
-
   if (!state.foldersUnsupported && state.folders.length > 0) {
-    const folderSelect = el(
-      "select",
-      { id: "vault-folder-filter", className: "input input-sm" },
-      [
-        el("option", { value: "", text: "All Folders" }),
-        ...state.folders.map((folder) => {
-          const opt = el("option", { value: folder.id, text: folder.name });
-          if (state.folderFilter === folder.id) {
-            opt.selected = true;
-          }
-          return opt;
-        }),
-      ],
-    );
-    folderSelect.addEventListener("change", () => {
-      controller.setFolderFilter(folderSelect.value || null);
-    });
-    controls.push(folderSelect);
+    filterRow.appendChild(renderFolderChip(state, controller));
   }
 
   const listContainer = el("div", {
     id: "vault-items-container",
-    className: "vault-list",
+    className: "card list",
   });
   renderVaultItemsListInto(listContainer, state, controller);
 
-  return el("section", { className: "panel" }, [...controls, listContainer]);
+  return el("section", { className: "vault-view" }, [toolbar, filterRow, listContainer]);
 }
 
 function renderSecretRow(
