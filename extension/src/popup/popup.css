@@ -925,3 +925,45 @@ body {
   mask-image: url("icons/ui/pencil.svg");
   -webkit-mask-image: url("icons/ui/pencil.svg");
 }
+
+.auth-card {
+  align-items: stretch;
+  gap: 12px;
+  padding: 20px 28px;
+}
+
+.auth-card > .panel-title,
+.auth-card .form-stack > .panel-title {
+  text-align: center;
+}
+
+.avatar-lg {
+  width: 52px;
+  height: 52px;
+  border-radius: 26px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 20px;
+  margin: 0 auto;
+}
+
+.who {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.who-email {
+  font-weight: 650;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.who-server {
+  color: var(--muted);
+  font-size: 12px;
+}
