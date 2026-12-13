@@ -88,89 +88,68 @@ body {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-card);
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.topbar-row {
+  padding: 8px 10px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
 }
 
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
+.brand-mark {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--accent-text);
+  display: grid;
+  place-items: center;
+  flex: none;
 }
 
-.brand h1 {
+.brand-mark .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.brand {
   margin: 0;
   font-size: 13px;
   font-weight: 700;
   white-space: nowrap;
 }
 
-.topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.account-line {
-  font-size: 11px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.badge {
-  border-radius: 999px;
-  padding: 2px 7px;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.badge-native {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.badge-wasm {
-  background: var(--info-bg);
-  color: var(--info-text);
+.spacer {
+  flex: 1;
 }
 
 .tabs {
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 4px;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-card);
-  padding: 4px;
+  padding: 0 8px;
 }
 
 .tab-btn {
   border: none;
+  border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  padding: 6px 2px;
-  border-radius: var(--radius-control);
+  padding: 9px 8px 8px;
   cursor: pointer;
 }
 
 .tab-btn.is-active {
-  background: var(--accent);
-  color: var(--accent-text);
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.tab-btn.tab-icon {
+  display: inline-grid;
+  place-items: center;
 }
 
 .panel {
