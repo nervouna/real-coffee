@@ -753,10 +753,7 @@ body {
 }
 
 .generator-output {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-  padding: 10px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -765,6 +762,53 @@ body {
 .generated-code {
   font-size: 13px;
   word-break: break-all;
+}
+
+.gen-digit {
+  color: var(--digit);
+}
+
+.gen-symbol {
+  color: var(--symbol);
+}
+
+.generator-output .row-actions {
+  flex-wrap: nowrap;
+}
+
+.generator-output .btn-primary {
+  flex: 1;
+}
+
+.slider-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.slider {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.slider-value {
+  min-width: 34px;
+  padding: 4px 0;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.toggles {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
 }
 
 .wt-grid {
