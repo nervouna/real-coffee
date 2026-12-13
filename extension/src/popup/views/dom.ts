@@ -67,6 +67,37 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+export const ICON_NAMES = [
+  "bean",
+  "gear",
+  "sync",
+  "lock",
+  "user",
+  "key",
+  "copy",
+  "eye",
+  "search",
+  "plus",
+  "back",
+  "chev",
+  "down",
+  "ext",
+  "refresh",
+  "check",
+  "finger",
+  "star",
+  "pencil",
+] as const;
+
+export type IconName = (typeof ICON_NAMES)[number];
+
+export function icon(name: IconName): HTMLSpanElement {
+  return el("span", {
+    className: `icon icon-${name}`,
+    attrs: { "aria-hidden": "true" },
+  });
+}
+
 export function clearEl(node: Element): void {
   while (node.firstChild) {
     node.removeChild(node.firstChild);

@@ -107,3 +107,14 @@ test("esbuild output contains valid MV3 manifest, entrypoints, and rc_wasm.wasm 
   assert.equal(wasmBytes[2], 0x73);
   assert.equal(wasmBytes[3], 0x6d);
 });
+
+test("build copies the bundled popup icon files", () => {
+  const distDir = path.join(resolveExtensionRoot(), "dist");
+  const srcDir = path.join(resolveExtensionRoot(), "src", "popup", "icons");
+  const names = fs.readdirSync(srcDir).filter((f) => f.endsWith(".svg"));
+  assert.ok(names.length > 0);
+  for (const name of names) {
+    const copied = path.join(distDir, "icons", "ui", name);
+    assert.equal(fs.existsSync(copied), true, `missing ${copied}`);
+  }
+});
