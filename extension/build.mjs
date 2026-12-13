@@ -85,6 +85,13 @@ const staticCopies = [
     path.join(extensionDir, "src", "reprompt", "reprompt.css"),
     path.join(distDir, "reprompt.css"),
   ],
+  ...fs
+    .readdirSync(path.join(extensionDir, "src", "popup", "icons"))
+    .filter((name) => name.endsWith(".svg"))
+    .map((name) => [
+      path.join(extensionDir, "src", "popup", "icons", name),
+      path.join(distDir, "icons", "ui", name),
+    ]),
   [wasmSrc, path.join(distDir, "wasm", "rc_wasm.wasm")],
   ...[16, 32, 48, 128].map((size) => [
     path.join(extensionDir, "icons", `icon-${size}.png`),
