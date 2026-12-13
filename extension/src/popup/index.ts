@@ -76,7 +76,6 @@ const NON_TEXT_INPUT_TYPES = new Set([
   "reset",
   "file",
   "image",
-  "range",
   "color",
 ]);
 
