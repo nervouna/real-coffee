@@ -10,7 +10,7 @@ import type { VaultItem } from "../../shared/types.ts";
 import { buildSaveVaultItemInput, createItemFormDraft } from "../itemForm.ts";
 import type { ItemFormFieldDraft, PopupState, VaultTypeFilter } from "../types.ts";
 import { requiresReprompt } from "../../shared/types.ts";
-import { clearEl, createTotpWidget, el, icon, initialOf } from "./dom.ts";
+import { clearEl, createDetailTotp, el, icon, iconButton, initialOf } from "./dom.ts";
 
 const TYPE_FILTERS: Array<{ id: VaultTypeFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -245,40 +245,38 @@ function renderSecretRow(
   const actions: HTMLElement[] = [];
   if (isSensitive) {
     actions.push(
-      el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: revealed ? "Hide" : "Reveal",
-        onClick: () => controller.toggleSecretReveal(fieldKey),
-      }),
+      iconButton(revealed ? "Hide" : "Reveal", "eye", () => controller.toggleSecretReveal(fieldKey)),
+    );
+  }
+  if (extras.openUri !== undefined && isWebUrl(extras.openUri)) {
+    actions.push(
+      el(
+        "a",
+        {
+          className: "ib",
+          attrs: {
+            href: extras.openUri,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            "aria-label": "Open",
+            title: "Open",
+          },
+        },
+        [icon("ext")],
+      ),
     );
   }
   actions.push(
-    el("button", {
-      type: "button",
-      className: "btn btn-sm",
-      text: "Copy",
-      onClick: () => void controller.copySelectedItemSecret(value, label, isSensitive),
-    }),
+    iconButton("Copy", "copy", () => void controller.copySelectedItemSecret(value, label, isSensitive)),
   );
 
-  if (extras.openUri !== undefined && isWebUrl(extras.openUri)) {
-    actions.push(
-      el("a", {
-        className: "btn btn-sm",
-        text: "Open",
-        attrs: { href: extras.openUri, target: "_blank", rel: "noopener noreferrer" },
-      }),
-    );
-  }
-
-  return el("div", { className: "detail-row" }, [
-    el("div", { className: "detail-label", text: label }),
-    el("div", { className: "detail-value-row" }, [
-      el("code", { className: "detail-value mono", text: shownText }),
-      el("div", { className: "detail-actions" }, actions),
+  return el("div", { className: "drow" }, [
+    el("div", { className: "meta" }, [
+      el("div", { className: "k detail-label", text: label }),
+      el("div", { className: isSensitive ? "v detail-value mono" : "v detail-value", text: shownText }),
+      extras.note ? el("div", { className: "muted", text: extras.note }) : null,
     ]),
-    extras.note ? el("div", { className: "muted", text: extras.note }) : null,
+    ...actions,
   ]);
 }
 
@@ -338,44 +336,38 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
   const isApiCredential = item.isApiCredential === true;
   const revealedSet = new Set(state.revealedSecrets);
 
-  const head = el("div", { className: "section-header" }, [
-    el("button", {
-      type: "button",
-      className: "btn btn-sm",
-      text: "Back",
-      onClick: () => controller.closeItemDetail(),
-    }),
-    el("div", { className: "row-actions" }, [
-      item.cipherType === "login" && !isApiCredential && isWebUrl(state.activeTab.url)
-        ? el("button", {
-            type: "button",
-            className: "btn btn-primary btn-sm",
-            text: "Fill",
-            onClick: () => void controller.fillItem(item.id),
-          })
-        : null,
-      el("button", {
+  const folderName = state.folders.find((f) => f.id === item.folderId)?.name ?? null;
+  const canFill =
+    item.cipherType === "login" && !isApiCredential && isWebUrl(state.activeTab.url);
+
+  const head = el("div", { className: "dhead" }, [
+    iconButton("Back", "back", () => controller.closeItemDetail()),
+    el("span", { className: "avatar", text: initialOf(item.name) }),
+    el("div", { className: "meta" }, [
+      el("div", {
+        className: "name detail-name",
+        text: item.favorite ? `★ ${item.name}` : item.name,
+      }),
+      folderName ? el("div", { className: "user", text: folderName }) : null,
+    ]),
+    el(
+      "button",
+      {
         type: "button",
         className: "btn btn-sm",
-        text: "Edit",
         onClick: () => controller.openEditItem(item),
-      }),
-    ]),
+      },
+      [icon("pencil"), "Edit"],
+    ),
   ]);
 
-  const title = el("h2", {
-    className: "panel-title",
-    text: item.favorite ? `★ ${item.name}` : item.name,
-  });
-
-  const blocks: HTMLElement[] = [head, title];
+  const rows: HTMLElement[] = [];
 
   if (isApiCredential) {
-    blocks.push(el("span", { className: "chip", text: itemTypeLabel(item) }));
-    blocks.push(...renderApiCredentialRows(item, state, controller));
+    rows.push(...renderApiCredentialRows(item, state, controller));
   } else if (item.login) {
     if (item.login.username) {
-      blocks.push(
+      rows.push(
         renderSecretRow(
           "Username",
           "login:username",
@@ -388,7 +380,7 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
       );
     }
     if (item.login.password) {
-      blocks.push(
+      rows.push(
         renderSecretRow(
           "Password",
           "login:password",
@@ -401,46 +393,41 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
       );
     }
     if (item.login.totp && state.totpByItemId[item.id]) {
-      blocks.push(
-        el("div", { className: "detail-row" }, [
-          el("div", { className: "detail-label", text: "Verification Code (TOTP)" }),
-          createTotpWidget(state.totpByItemId[item.id]!, (id) => {
-            void controller.copyItemTotp(id);
-          }),
-        ]),
+      rows.push(
+        createDetailTotp("Verification Code (TOTP)", state.totpByItemId[item.id]!, (id) => {
+          void controller.copyItemTotp(id);
+        }),
       );
     }
     if (item.login.uris.length > 0) {
-      blocks.push(
-        el("div", { className: "detail-row" }, [
-          el("div", { className: "detail-label", text: "URIs" }),
-          el(
-            "ul",
-            { className: "uri-list" },
-            item.login.uris
+      rows.push(
+        el("div", { className: "drow" }, [
+          el("div", { className: "meta" }, [
+            el("div", { className: "k detail-label", text: "URIs" }),
+            ...item.login.uris
               .filter((u) => u.uri)
-              .map((u) => el("li", { className: "mono", text: u.uri ?? "" })),
-          ),
+              .map((u) => el("div", { className: "v detail-value", text: u.uri ?? "" })),
+          ]),
         ]),
       );
     }
   } else if (item.card) {
     if (item.card.cardholderName) {
-      blocks.push(
+      rows.push(
         renderSecretRow("Cardholder", "card:holder", item.card.cardholderName, item.card.cardholderName, state, controller, false),
       );
     }
     if (item.card.number) {
-      blocks.push(
+      rows.push(
         renderSecretRow("Card Number", "card:number", item.card.number, "•••• •••• ••••", state, controller, true),
       );
     }
     if (item.card.expMonth || item.card.expYear) {
       const exp = `${item.card.expMonth ?? "MM"}/${item.card.expYear ?? "YYYY"}`;
-      blocks.push(renderSecretRow("Expiration", "card:exp", exp, exp, state, controller, false));
+      rows.push(renderSecretRow("Expiration", "card:exp", exp, exp, state, controller, false));
     }
     if (item.card.code) {
-      blocks.push(
+      rows.push(
         renderSecretRow("Security Code", "card:code", item.card.code, "•••", state, controller, true),
       );
     }
@@ -449,16 +436,16 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
       .filter(Boolean)
       .join(" ");
     if (fullName) {
-      blocks.push(renderSecretRow("Full Name", "id:name", fullName, fullName, state, controller, false));
+      rows.push(renderSecretRow("Full Name", "id:name", fullName, fullName, state, controller, false));
     }
     if (item.identity.email) {
-      blocks.push(renderSecretRow("Email", "id:email", item.identity.email, item.identity.email, state, controller, false));
+      rows.push(renderSecretRow("Email", "id:email", item.identity.email, item.identity.email, state, controller, false));
     }
     if (item.identity.phone) {
-      blocks.push(renderSecretRow("Phone", "id:phone", item.identity.phone, item.identity.phone, state, controller, false));
+      rows.push(renderSecretRow("Phone", "id:phone", item.identity.phone, item.identity.phone, state, controller, false));
     }
     if (item.identity.username) {
-      blocks.push(renderSecretRow("Username", "id:user", item.identity.username, item.identity.username, state, controller, false));
+      rows.push(renderSecretRow("Username", "id:user", item.identity.username, item.identity.username, state, controller, false));
     }
   }
 
@@ -468,7 +455,7 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
       const val = field.value ?? "";
       const isHidden = field.fieldType === "hidden";
       const key = `field:${idx}`;
-      blocks.push(
+      rows.push(
         renderSecretRow(
           field.name ?? `Field ${idx + 1}`,
           key,
@@ -482,24 +469,41 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
     });
   }
 
+  const cards: HTMLElement[] = [];
+  if (rows.length > 0) {
+    cards.push(el("div", { className: "card" }, rows));
+  }
   if (item.notes) {
-    blocks.push(
-      el("div", { className: "detail-row" }, [
-        el("div", { className: "detail-label", text: "Notes" }),
-        el("pre", { className: "notes-box", text: item.notes }),
-        el("div", { className: "detail-actions" }, [
-          el("button", {
-            type: "button",
-            className: "btn btn-sm",
-            text: "Copy Notes",
-            onClick: () => void controller.copySelectedItemSecret(item.notes ?? "", "notes", true),
-          }),
+    cards.push(
+      el("div", { className: "card" }, [
+        el("div", { className: "drow notes-row" }, [
+          el("div", { className: "meta" }, [
+            el("div", { className: "k detail-label", text: "Notes" }),
+            el("pre", { className: "notes-box", text: item.notes }),
+          ]),
+          iconButton(
+            "Copy Notes",
+            "copy",
+            () => void controller.copySelectedItemSecret(item.notes ?? "", "notes", true),
+          ),
         ]),
       ]),
     );
   }
 
-  return el("section", { className: "panel" }, blocks);
+  return el("section", { className: "vault-view detail-view" }, [
+    head,
+    isApiCredential ? el("span", { className: "chip", text: itemTypeLabel(item) }) : null,
+    ...cards,
+    canFill
+      ? el("button", {
+          type: "button",
+          className: "btn btn-primary btn-block detail-fill",
+          text: "Fill",
+          onClick: () => void controller.fillItem(item.id),
+        })
+      : null,
+  ]);
 }
 
 function fieldTypeLabel(fieldType: ItemFormFieldDraft["fieldType"]): string {

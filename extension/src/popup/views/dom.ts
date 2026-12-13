@@ -175,18 +175,30 @@ function createTotpDisplay(entry: TotpEntryState): HTMLElement {
   ]);
 }
 
-export function createTotpWidget(
+export function createDetailTotp(
+  label: string,
   entry: TotpEntryState,
   onCopy: (itemId: string) => void,
 ): HTMLElement {
-  return el("div", { className: "totp-row", attrs: { "data-totp-item": entry.itemId } }, [
-    createTotpDisplay(entry),
-    el("button", {
-      type: "button",
-      className: "btn btn-sm",
-      text: "Copy TOTP",
-      onClick: () => onCopy(entry.itemId),
+  const countdown = formatTotpCountdown(entry.remainingSeconds, entry.periodSeconds);
+  return el("div", { className: "drow totp-detail", attrs: { "data-totp-item": entry.itemId } }, [
+    el("div", { className: "meta" }, [
+      el("div", { className: "k detail-label", text: label }),
+      el("div", { className: "v mono big" }, [
+        el("span", {
+          className: "totp-code",
+          text: entry.code ? formatTotpCode(entry.code) : "--- ---",
+          attrs: { "data-totp-code": entry.itemId },
+        }),
+      ]),
+    ]),
+    el("span", {
+      className: "totp-seconds",
+      text: countdown.secondsLabel,
+      attrs: { "data-totp-seconds": entry.itemId },
     }),
+    createTotpRing(entry),
+    iconButton("Copy TOTP", "copy", () => onCopy(entry.itemId)),
   ]);
 }
 

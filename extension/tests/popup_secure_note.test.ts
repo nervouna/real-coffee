@@ -50,7 +50,7 @@ function labels(root: MockElement): string[] {
 
 function findButton(root: MockElement, text: string): MockElement {
   const found = allElements(root).find(
-    (node) => node.tagName === "BUTTON" && node.textContent === text,
+    (node) => node.tagName === "BUTTON" && (node.getAttribute("aria-label") ?? node.textContent) === text,
   );
   assert.ok(found, `button ${text} not rendered`);
   return found;

@@ -97,7 +97,7 @@ function labels(root: MockElement): string[] {
 function buttonTexts(root: MockElement): string[] {
   return allElements(root)
     .filter((node) => node.tagName === "BUTTON")
-    .map((node) => node.textContent);
+    .map((node) => node.getAttribute("aria-label") ?? node.textContent);
 }
 
 function withDom(run: () => Promise<void>): () => Promise<void> {
@@ -190,7 +190,7 @@ test(
     assert.ok(buttonTexts(view).includes("Reveal"));
     const open = allElements(view).find((node) => node.getAttribute("href") !== null);
     assert.equal(open?.getAttribute("href"), "https://api.stripe.example/v1");
-    assert.equal(open?.textContent, "Open");
+    assert.equal(open?.getAttribute("aria-label"), "Open");
   }),
 );
 
@@ -204,7 +204,7 @@ test(
     await controller.openItemDetail(item.id);
     const masked = renderVaultView(controller.getState(), controller) as unknown as MockElement;
     const reveal = allElements(masked).find(
-      (node) => node.tagName === "BUTTON" && node.textContent === "Reveal",
+      (node) => node.tagName === "BUTTON" && node.getAttribute("aria-label") === "Reveal",
     );
     reveal?.dispatchEvent(new MockEvent("click", { bubbles: true }));
     const revealed = renderVaultView(controller.getState(), controller) as unknown as MockElement;
