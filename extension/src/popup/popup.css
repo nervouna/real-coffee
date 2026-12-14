@@ -1346,3 +1346,93 @@ body {
 .detail-fill {
   margin-top: auto;
 }
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.set-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.set-row + .set-row {
+  border-top: 1px solid var(--border);
+}
+
+.set-row .lbl {
+  flex: 1;
+  min-width: 0;
+}
+
+.set-row .valtxt {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.set-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 10px 12px;
+}
+
+.set-row-stack .lbl {
+  flex: none;
+}
+
+.set-row .set-num {
+  width: 64px;
+  flex: none;
+}
+
+.set-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 190px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.set-select-input {
+  appearance: none;
+  -webkit-appearance: none;
+  min-width: 0;
+  padding: 6px 18px 6px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.set-select-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+.set-select .icon {
+  position: absolute;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+}
