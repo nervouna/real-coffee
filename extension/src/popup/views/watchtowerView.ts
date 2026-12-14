@@ -1,20 +1,20 @@
 import type { PopupController } from "../controller.ts";
 import { expiryRowText, formatWeakReasons } from "../format.ts";
 import type { PopupState } from "../types.ts";
-import { el } from "./dom.ts";
+import { el, icon } from "./dom.ts";
 
 export function renderWatchtowerView(state: PopupState, controller: PopupController): HTMLElement {
   if (state.watchtowerLoading) {
-    return el("section", { className: "panel" }, [
-      el("p", { className: "muted", text: "Analyzing vault security..." }),
+    return el("section", { className: "wt-view" }, [
+      el("p", { className: "notice notice-info", text: "Analyzing vault security..." }),
     ]);
   }
 
   if (state.watchtowerUnsupported) {
-    return el("section", { className: "panel" }, [
+    return el("section", { className: "wt-view" }, [
       el("h2", { className: "panel-title", text: "Watchtower" }),
       el("p", {
-        className: "info-box",
+        className: "notice notice-info",
         text: "Watchtower analysis runs in Standalone WASM mode. Use RealCoffee.app Watchtower when connected via Desktop Bridge, or switch transport in Settings.",
       }),
       el("button", {
@@ -28,7 +28,7 @@ export function renderWatchtowerView(state: PopupState, controller: PopupControl
 
   const report = state.watchtowerReport;
   if (!report) {
-    return el("section", { className: "panel" }, [
+    return el("section", { className: "wt-view" }, [
       el("h2", { className: "panel-title", text: "Watchtower" }),
       el("button", {
         type: "button",
@@ -39,11 +39,11 @@ export function renderWatchtowerView(state: PopupState, controller: PopupControl
     ]);
   }
 
-  const summaryGrid = el("div", { className: "wt-grid" }, [
-    metricCard("Total Logins", report.totalLogins),
-    metricCard("Weak Passwords", report.weakPasswords.length),
-    metricCard("Reused Passwords", report.reusedItemCount),
-    metricCard("Missing 2FA", report.missingTwoFactor.length),
+  const summary = el("div", { className: "card" }, [
+    summaryRow("Total Logins", report.totalLogins),
+    summaryRow("Weak Passwords", report.weakPasswords.length),
+    summaryRow("Reused Passwords", report.reusedItemCount),
+    summaryRow("Missing 2FA", report.missingTwoFactor.length),
   ]);
 
   const sections: HTMLElement[] = [
@@ -56,104 +56,76 @@ export function renderWatchtowerView(state: PopupState, controller: PopupControl
         onClick: () => void controller.loadWatchtower(),
       }),
     ]),
-    summaryGrid,
+    summary,
   ];
 
   if (report.weakPasswords.length > 0) {
     sections.push(
-      el("div", { className: "wt-section" }, [
-        el("h3", { className: "wt-heading", text: "Weak Passwords" }),
-        ...report.weakPasswords.map((finding) =>
-          el("button", {
-            type: "button",
-            className: "vault-row",
-            onClick: () => void controller.jumpToWatchtowerItem(finding.itemId),
-          }, [
-            el("div", { className: "vault-row-main" }, [
-              el("span", { className: "vault-row-title", text: finding.itemName }),
-              el("span", {
-                className: "vault-row-sub",
-                text: `${finding.username ?? "No username"} • ${formatWeakReasons(finding.assessment.reasons)}`,
-              }),
-            ]),
+      findingsSection(
+        "Weak Passwords",
+        report.weakPasswords.map((finding) =>
+          findingRow(
+            finding.itemId,
+            finding.itemName,
+            `${finding.username ?? "No username"} • ${formatWeakReasons(finding.assessment.reasons)}`,
             el("span", { className: "chip chip-warn", text: finding.assessment.strength }),
-          ]),
+            controller,
+          ),
         ),
-      ]),
+      ),
     );
   }
 
   if (report.reusedPasswordGroups.length > 0) {
     sections.push(
-      el("div", { className: "wt-section" }, [
-        el("h3", { className: "wt-heading", text: "Reused Passwords" }),
-        ...report.reusedPasswordGroups.flatMap((group, idx) =>
+      findingsSection(
+        "Reused Passwords",
+        report.reusedPasswordGroups.flatMap((group, idx) =>
           group.items.map((item) =>
-            el("button", {
-              type: "button",
-              className: "vault-row",
-              onClick: () => void controller.jumpToWatchtowerItem(item.itemId),
-            }, [
-              el("div", { className: "vault-row-main" }, [
-                el("span", { className: "vault-row-title", text: item.itemName }),
-                el("span", {
-                  className: "vault-row-sub",
-                  text: item.username ?? "No username",
-                }),
-              ]),
+            findingRow(
+              item.itemId,
+              item.itemName,
+              item.username ?? "No username",
               el("span", { className: "chip chip-warn", text: `Group ${idx + 1}` }),
-            ]),
+              controller,
+            ),
           ),
         ),
-      ]),
+      ),
     );
   }
 
   if (report.missingTwoFactor.length > 0) {
     sections.push(
-      el("div", { className: "wt-section" }, [
-        el("h3", { className: "wt-heading", text: "Missing 2FA" }),
-        ...report.missingTwoFactor.map((item) =>
-          el("button", {
-            type: "button",
-            className: "vault-row",
-            onClick: () => void controller.jumpToWatchtowerItem(item.itemId),
-          }, [
-            el("div", { className: "vault-row-main" }, [
-              el("span", { className: "vault-row-title", text: item.itemName }),
-              el("span", {
-                className: "vault-row-sub",
-                text: item.username ?? "No username",
-              }),
-            ]),
+      findingsSection(
+        "Missing 2FA",
+        report.missingTwoFactor.map((item) =>
+          findingRow(
+            item.itemId,
+            item.itemName,
+            item.username ?? "No username",
             el("span", { className: "chip", text: "No TOTP" }),
-          ]),
+            controller,
+          ),
         ),
-      ]),
+      ),
     );
   }
 
   if (report.expiringCredentials.length > 0) {
     sections.push(
-      el("div", { className: "wt-section" }, [
-        el("h3", { className: "wt-heading", text: "Expiring API Credentials" }),
-        ...report.expiringCredentials.map((credential) =>
-          el("button", {
-            type: "button",
-            className: "vault-row",
-            onClick: () => void controller.jumpToWatchtowerItem(credential.itemId),
-          }, [
-            el("div", { className: "vault-row-main" }, [
-              el("span", { className: "vault-row-title", text: credential.itemName }),
-              el("span", {
-                className: "vault-row-sub",
-                text: `${credential.username ?? "No key ID"} • ${credential.expiry}`,
-              }),
-            ]),
+      findingsSection(
+        "Expiring API Credentials",
+        report.expiringCredentials.map((credential) =>
+          findingRow(
+            credential.itemId,
+            credential.itemName,
+            `${credential.username ?? "No key ID"} • ${credential.expiry}`,
             el("span", { className: "chip chip-warn", text: expiryRowText(credential.expiry) }),
-          ]),
+            controller,
+          ),
         ),
-      ]),
+      ),
     );
   }
 
@@ -165,18 +137,46 @@ export function renderWatchtowerView(state: PopupState, controller: PopupControl
   ) {
     sections.push(
       el("p", {
-        className: "info-box",
+        className: "notice notice-success",
         text: "All inspected logins have strong, unique passwords with 2FA enabled.",
       }),
     );
   }
 
-  return el("section", { className: "panel" }, sections);
+  return el("section", { className: "wt-view" }, sections);
 }
 
-function metricCard(label: string, value: number): HTMLElement {
-  return el("div", { className: "wt-card" }, [
-    el("div", { className: "wt-value", text: String(value) }),
-    el("div", { className: "wt-label", text: label }),
+function summaryRow(label: string, value: number): HTMLElement {
+  return el("div", { className: "set-row" }, [
+    el("span", { className: "lbl", text: label }),
+    el("span", { className: "valtxt", text: String(value) }),
+  ]);
+}
+
+function findingsSection(caption: string, rows: HTMLElement[]): HTMLElement {
+  return el("div", {}, [
+    el("div", { className: "cap", text: caption }),
+    el("div", { className: "card list" }, rows),
+  ]);
+}
+
+function findingRow(
+  itemId: string,
+  name: string,
+  sub: string,
+  badge: HTMLElement,
+  controller: PopupController,
+): HTMLElement {
+  return el("button", {
+    type: "button",
+    className: "item compact item-btn",
+    onClick: () => void controller.jumpToWatchtowerItem(itemId),
+  }, [
+    el("div", { className: "meta" }, [
+      el("div", { className: "name" }, [el("span", { className: "item-title", text: name })]),
+      el("div", { className: "user", text: sub }),
+    ]),
+    badge,
+    icon("chev"),
   ]);
 }
