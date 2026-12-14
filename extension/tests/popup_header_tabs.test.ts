@@ -178,3 +178,39 @@ test("before unlock the header has one Settings button that toggles showSettings
     h.teardown();
   }
 });
+
+function topLevelClasses(root: MockElement): string[] {
+  return root.children.map((c) => (c as MockElement).tagName.toLowerCase() + "." + (c as MockElement).className);
+}
+
+test("header and tab row are full-width siblings above a padded content wrapper", async () => {
+  const h = mount(unlockedStatus);
+  try {
+    await settle();
+    assert.deepEqual(topLevelClasses(h.root), ["header.topbar", "nav.tabs", "div.content"]);
+    const content = h.root.querySelector(".content");
+    assert.ok(content);
+    assert.equal(content.children.length, 1);
+    for (const index of [1, 2, 3, 4]) {
+      tabs(h.root)[index]?.click();
+      await settle();
+      assert.deepEqual(topLevelClasses(h.root), ["header.topbar", "nav.tabs", "div.content"]);
+      assert.equal(h.root.querySelector(".content")?.children.length, 1);
+    }
+  } finally {
+    h.teardown();
+  }
+});
+
+test("locked auth view and settings sit inside the content wrapper", async () => {
+  const h = mount(lockedStatus);
+  try {
+    await settle();
+    assert.deepEqual(topLevelClasses(h.root), ["header.topbar", "div.content"]);
+    headerButtons(h.root)[0]?.click();
+    await settle();
+    assert.deepEqual(topLevelClasses(h.root), ["header.topbar", "div.content"]);
+  } finally {
+    h.teardown();
+  }
+});
