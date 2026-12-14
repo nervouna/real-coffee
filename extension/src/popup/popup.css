@@ -80,15 +80,20 @@ body {
 .app {
   display: flex;
   flex-direction: column;
+}
+
+.content {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
-  padding: 10px 12px 14px;
+  padding: 14px;
 }
 
 .topbar {
+  height: 48px;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  padding: 0 12px 0 14px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -126,8 +131,7 @@ body {
   align-items: stretch;
   gap: 2px;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
+  border-bottom: 1px solid var(--border);
   padding: 0 8px;
 }
 

@@ -167,3 +167,24 @@ test("type scale, mono stack, radii and width", () => {
     assert.ok(css.includes(`font-size: ${size}`), `no ${size}`);
   }
 });
+
+function rule(selector: string): string {
+  const escaped = selector.replace(/[.]/g, "\\.");
+  const match = css.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+  assert.ok(match, `no rule ${selector}`);
+  return match[1] as string;
+}
+
+test("header and tab row are flat full-width bars with a bottom border", () => {
+  for (const selector of [".topbar", ".tabs"]) {
+    const body = rule(selector);
+    assert.match(body, /background:\s*var\(--surface\)/);
+    assert.match(body, /border-bottom:\s*1px solid var\(--border\)/);
+    assert.ok(!/border-radius/.test(body), `${selector} has a radius`);
+    assert.ok(!/border:\s/.test(body), `${selector} has a card border`);
+  }
+  assert.match(rule(".topbar"), /height:\s*48px/);
+  const app = rule(".app");
+  assert.ok(!/padding/.test(app));
+  assert.match(rule(".content"), /padding:\s*14px/);
+});

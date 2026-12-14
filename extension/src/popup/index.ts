@@ -132,6 +132,13 @@ function buildPopup(
 ): void {
   root.appendChild(renderHeader(state, controller));
 
+  const content = el("div", { className: "content" });
+  const showTabs = !state.loading && state.status?.status === "unlocked" && !state.reprompt;
+  if (showTabs) {
+    root.appendChild(renderTabBar(state, controller));
+  }
+  root.appendChild(content);
+
   if (state.notice) {
     const noticeClass =
       state.notice.kind === "error"
@@ -139,7 +146,7 @@ function buildPopup(
         : state.notice.kind === "success"
           ? "notice notice-success"
           : "notice notice-info";
-    root.appendChild(
+    content.appendChild(
       el("div", { className: noticeClass, attrs: { role: "status" } }, [
         el("span", { text: state.notice.message }),
       ]),
@@ -147,7 +154,7 @@ function buildPopup(
   }
 
   if (state.loading) {
-    root.appendChild(
+    content.appendChild(
       el("section", { className: "panel" }, [
         el("p", { className: "muted", text: "Loading vault status..." }),
       ]),
@@ -157,7 +164,7 @@ function buildPopup(
 
   const unlocked = state.status?.status === "unlocked";
   if (!unlocked) {
-    root.appendChild(
+    content.appendChild(
       state.showSettingsInAuth
         ? renderSettingsView(state, controller)
         : renderAuthView(state, controller),
@@ -166,11 +173,9 @@ function buildPopup(
   }
 
   if (state.reprompt) {
-    root.appendChild(renderRepromptView(state, controller));
+    content.appendChild(renderRepromptView(state, controller));
     return;
   }
-
-  root.appendChild(renderTabBar(state, controller));
 
   let body: HTMLElement;
   switch (state.activeViewTab) {
@@ -190,7 +195,7 @@ function buildPopup(
       body = renderSettingsView(state, controller);
       break;
   }
-  root.appendChild(body);
+  content.appendChild(body);
 }
 
 export function mountPopup(
