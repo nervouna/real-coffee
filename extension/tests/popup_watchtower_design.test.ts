@@ -91,11 +91,11 @@ test("watchtower summary renders as a card of rows", async () => {
   await render(unlocked, { watchtowerReport: report }, (view) => {
     const first = view.querySelectorAll(".card")[0];
     assert.ok(first);
+    assert.equal(first.querySelectorAll(".set-row").length, 4);
     const text = first.textContent;
     for (const label of ["Total Logins", "Weak Passwords", "Reused Passwords", "Missing 2FA"]) {
       assert.ok(text.includes(label), label);
     }
-    assert.ok(first.querySelectorAll(".set-row").length === 4);
     assert.equal(view.querySelectorAll(".wt-card").length, 0);
   });
 });
@@ -109,9 +109,10 @@ test("watchtower findings are rows in cards under section captions", async () =>
       "Missing 2FA",
       "Expiring API Credentials",
     ]);
-    const finding = view.querySelectorAll(".card .item");
+    const finding = view.querySelectorAll(".item");
     assert.equal(finding.length, 5);
     for (const row of finding) {
+      assert.ok(row.parentElement?.className.split(" ").includes("card"));
       assert.ok(row.querySelector(".chip"));
     }
   });
@@ -119,7 +120,7 @@ test("watchtower findings are rows in cards under section captions", async () =>
 
 test("clicking a finding row opens its item", async () => {
   await render(unlocked, { watchtowerReport: report }, async (view, controller) => {
-    const rows = view.querySelectorAll(".card .item");
+    const rows = view.querySelectorAll(".item");
     click(rows[0]!);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(controller.getState().activeViewTab, "vault");
@@ -128,17 +129,26 @@ test("clicking a finding row opens its item", async () => {
 });
 
 test("analyze, refresh and the bridge notice use the system controls", async () => {
-  await render(unlocked, {}, (view) => {
-    const button = view.querySelector("button.btn.btn-primary");
+  await render(unlocked, {}, (_view, controller) => {
+    const idle = renderWatchtowerView(
+      { ...controller.getState(), watchtowerReport: null, watchtowerLoading: false },
+      controller,
+    ) as unknown as MockElement;
+    const button = idle.querySelector(".btn-primary");
     assert.equal(button?.textContent, "Analyze Vault");
+    const loading = renderWatchtowerView(
+      { ...controller.getState(), watchtowerLoading: true },
+      controller,
+    ) as unknown as MockElement;
+    assert.ok(loading.querySelector(".notice-info"));
   });
   await render(unlocked, { watchtowerReport: report }, (view) => {
-    const refresh = view.querySelector(".section-header button.btn");
+    const refresh = view.querySelector(".section-header")?.querySelector("button");
     assert.equal(refresh?.textContent, "Refresh");
   });
   await render(unlocked, { watchtowerUnsupported: true }, (view) => {
     assert.ok(view.querySelector(".notice.notice-info"));
     assert.equal(view.querySelector(".info-box"), null);
-    assert.equal(view.querySelector("button.btn")?.textContent, "Open Settings");
+    assert.equal(view.querySelector(".btn")?.textContent, "Open Settings");
   });
 });
