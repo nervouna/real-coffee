@@ -1,3 +1,4 @@
+import LocalAuthentication
 import RealCoffeeKit
 import SwiftUI
 
@@ -319,6 +320,23 @@ private struct iOSRepromptGateSection: View {
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
     @FocusState private var isPasswordFocused: Bool
+    @State private var biometryType = iOSRepromptGateSection.deviceBiometryType()
+
+    private var biometricAction: iOSRepromptBiometricAction {
+        iOSRepromptBiometricAction(
+            store: store,
+            splitViewModel: splitViewModel,
+            item: item,
+            biometryType: biometryType
+        )
+    }
+
+    private static func deviceBiometryType() -> LABiometryType {
+        let context = LAContext()
+        var error: NSError?
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        return context.biometryType
+    }
 
     var body: some View {
         Section {
@@ -337,6 +355,10 @@ private struct iOSRepromptGateSection: View {
                 }
             }
             .disabled(splitViewModel.isVerifyingReprompt || splitViewModel.repromptPassword.isEmpty)
+            if let offer = biometricAction.offer {
+                Button(offer.title, systemImage: offer.systemImage, action: submitBiometrics)
+                    .disabled(splitViewModel.isVerifyingReprompt)
+            }
         } header: {
             Text("Master Password Required")
         } footer: {
@@ -353,6 +375,13 @@ private struct iOSRepromptGateSection: View {
     private func submit() {
         Task {
             await splitViewModel.submitRepromptPassword(for: item, store: store)
+        }
+    }
+
+    private func submitBiometrics() {
+        let action = biometricAction
+        Task {
+            _ = await action.run()
         }
     }
 }
