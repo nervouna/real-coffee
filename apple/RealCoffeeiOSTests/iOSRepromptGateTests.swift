@@ -40,7 +40,34 @@ struct iOSRepromptGateTests {
 
     @MainActor
     private static func item(_ id: String, in store: VaultStore) throws -> FfiVaultItem {
-        try #require(store.items.first(where: { $0.id == id }))
+        try #require(
+            store.items.first(where: { $0.id == id })
+                ?? store.deletedItems.first(where: { $0.id == id })
+        )
+    }
+
+    @MainActor
+    private static func expectCorrectPasswordUnlocks(
+        _ id: String,
+        viewModel: VaultSplitViewModel,
+        harness: iOSTestStoreHarness
+    ) async throws {
+        let item = try Self.item(id, in: harness.store)
+        #expect(viewModel.selectedItemId == id)
+        Self.expectHidden(item, viewModel: viewModel, harness: harness)
+        viewModel.repromptPassword = Self.masterPassword
+        #expect(await viewModel.submitRepromptPassword(for: item, store: harness.store))
+        #expect(viewModel.repromptErrorMessage == nil)
+        let revealed = try #require(viewModel.revealedItem(item, store: harness.store))
+        #expect(revealed.login?.password == "bank-password-123")
+    }
+
+    @MainActor
+    private static func reveal(_ id: String, viewModel: VaultSplitViewModel, harness: iOSTestStoreHarness) async throws {
+        let item = try Self.item(id, in: harness.store)
+        viewModel.repromptPassword = Self.masterPassword
+        #expect(await viewModel.submitRepromptPassword(for: item, store: harness.store))
+        #expect(viewModel.isRevealed(item, store: harness.store))
     }
 
     @MainActor
@@ -132,6 +159,161 @@ struct iOSRepromptGateTests {
         try await harness.store.unlockWithPassword(Self.masterPassword)
         let bankAfterUnlock = try Self.item("bank", in: harness.store)
         Self.expectHidden(bankAfterUnlock, viewModel: viewModel, harness: harness)
+    }
+
+    @Test
+    @MainActor
+    func movingAShownItemToTrashKeepsItSelectedAndTheRightPasswordUnlocksIt() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.openItemDetail(id: "bank")
+        try await Self.reveal("bank", viewModel: viewModel, harness: harness)
+
+        await viewModel.softDelete(id: "bank", store: harness.store)
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
+
+        #expect(harness.store.deletedItems.contains(where: { $0.id == "bank" }))
+        try await Self.expectCorrectPasswordUnlocks("bank", viewModel: viewModel, harness: harness)
+    }
+
+    @Test
+    @MainActor
+    func aFailedMoveToTrashOrPermanentDeleteLeavesTheShownItemSelected() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.openItemDetail(id: "bank")
+
+        harness.engine.currentStatus = .locked
+        await viewModel.softDelete(id: "bank", store: harness.store)
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
+        await viewModel.deletePermanently(id: "bank", store: harness.store)
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
+        harness.engine.currentStatus = .unlocked
+        #expect(viewModel.errorMessage != nil)
+
+        try await Self.expectCorrectPasswordUnlocks("bank", viewModel: viewModel, harness: harness)
+    }
+
+    @Test
+    @MainActor
+    func aPermanentlyDeletedItemIsNotSelectedAgain() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.openItemDetail(id: "bank")
+
+        await viewModel.deletePermanently(id: "bank", store: harness.store)
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
+
+        #expect(viewModel.selectedItemId == nil)
+    }
+
+    @Test
+    @MainActor
+    func restoringAShownItemKeepsItSelectedAndTheRightPasswordUnlocksIt() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.openItemDetail(id: "bank")
+
+        await viewModel.softDelete(id: "bank", store: harness.store)
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
+        try await Self.reveal("bank", viewModel: viewModel, harness: harness)
+        await viewModel.restore(id: "bank", store: harness.store)
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
+
+        #expect(harness.store.items.contains(where: { $0.id == "bank" }))
+        try await Self.expectCorrectPasswordUnlocks("bank", viewModel: viewModel, harness: harness)
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor
+    func returningToAnItemAfterAnotherDetailWasPushedLetsTheRightPasswordUnlockIt(
+        returningAppearsFirst: Bool
+    ) async throws {
+        let harness = try await Self.signedInHarness(items: [
+            Self.repromptBank(),
+            iOSTestFixtures.login(id: "github", name: "GitHub"),
+        ])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.openItemDetail(id: "bank")
+        try await Self.reveal("bank", viewModel: viewModel, harness: harness)
+
+        viewModel.openItemDetail(id: "github")
+        viewModel.closeItemDetail(id: "bank")
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: false, store: harness.store)
+        #expect(viewModel.selectedItemId == "github")
+
+        if returningAppearsFirst {
+            viewModel.openItemDetail(id: "bank")
+            viewModel.closeItemDetail(id: "github")
+        } else {
+            viewModel.closeItemDetail(id: "github")
+            viewModel.keepItemDetailSelected(id: "github", isVisible: false, store: harness.store)
+            viewModel.keepItemDetailSelected(id: "bank", isVisible: false, store: harness.store)
+            #expect(viewModel.selectedItemId == nil)
+            viewModel.openItemDetail(id: "bank")
+        }
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
+
+        try await Self.expectCorrectPasswordUnlocks("bank", viewModel: viewModel, harness: harness)
+    }
+
+    @Test
+    @MainActor
+    func aCoveredDetailDoesNotTakeTheSelectionFromTheShownOne() async throws {
+        var github = iOSTestFixtures.login(id: "github", name: "GitHub", password: "bank-password-123")
+        github.reprompt = 1
+        let harness = try await Self.signedInHarness(items: [Self.repromptBank(), github])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.openItemDetail(id: "bank")
+        viewModel.openItemDetail(id: "github")
+        viewModel.closeItemDetail(id: "bank")
+
+        await viewModel.softDelete(id: "github", store: harness.store)
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: false, store: harness.store)
+        viewModel.keepItemDetailSelected(id: "github", isVisible: true, store: harness.store)
+
+        try await Self.expectCorrectPasswordUnlocks("github", viewModel: viewModel, harness: harness)
+    }
+
+    @Test
+    @MainActor
+    func lockingClearsTheSelectionAndAfterUnlockTheRightPasswordUnlocksTheShownItem() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.openItemDetail(id: "bank")
+        try await Self.reveal("bank", viewModel: viewModel, harness: harness)
+
+        try await harness.store.lock()
+        viewModel.selectedItemId = nil
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
+        #expect(viewModel.selectedItemId == nil)
+
+        try await harness.store.unlockWithPassword(Self.masterPassword)
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
+
+        try await Self.expectCorrectPasswordUnlocks("bank", viewModel: viewModel, harness: harness)
+    }
+
+    @Test
+    @MainActor
+    func syncingWhileAnItemIsShownKeepsItSelectedAndTheRightPasswordUnlocksIt() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.openItemDetail(id: "bank")
+
+        await viewModel.sync(store: harness.store)
+        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
+        #expect(harness.engine.syncCallCount > 0)
+
+        try await Self.expectCorrectPasswordUnlocks("bank", viewModel: viewModel, harness: harness)
     }
 
     @Test
