@@ -9,6 +9,7 @@ import {
 import {
   copyTotpAndToast,
   fillCredentials,
+  fillTotpField,
   fillVaultItem,
   type RuntimeSender,
 } from "./filler.ts";
@@ -216,10 +217,29 @@ export class ContentController {
     if (!this.settings.showInlineMenu) {
       return;
     }
-    if (input !== form.usernameField && input !== form.passwordField) {
+    if (
+      input !== form.usernameField &&
+      input !== form.passwordField &&
+      input !== form.totpField
+    ) {
       return;
     }
     void this.openDropdownForAnchor(input);
+  }
+
+  private menuItemsFor(
+    anchor: HTMLInputElement,
+    items: VaultItemSummary[],
+  ): VaultItemSummary[] {
+    const totpOnly = this.isTotpAnchor(anchor);
+    return items.filter((item) => item.cipherType === "login" && (!totpOnly || item.hasTotp));
+  }
+
+  private isTotpAnchor(anchor: HTMLInputElement | null): anchor is HTMLInputElement {
+    if (!anchor) {
+      return false;
+    }
+    return findFormForInput(anchor, this.forms)?.totpField === anchor;
   }
 
   private async openDropdownForAnchor(
@@ -258,7 +278,7 @@ export class ContentController {
     if (!listRes.ok) {
       return;
     }
-    const loginItems = listRes.result.items.filter((item) => item.cipherType === "login");
+    const loginItems = this.menuItemsFor(anchor, listRes.result.items);
     if (loginItems.length > 0) {
       this.dropdown.openForItems(anchor, loginItems);
     } else {
@@ -357,7 +377,7 @@ export class ContentController {
     }
 
     if (anchor) {
-      this.dropdown.openForItems(anchor, loginItems);
+      this.dropdown.openForItems(anchor, this.menuItemsFor(anchor, loginItems));
       return;
     }
 
@@ -394,7 +414,7 @@ export class ContentController {
   private async selectAndFillItem(summary: VaultItemSummary): Promise<void> {
     const anchor = this.dropdown.getAnchor() ?? this.activeInput;
     const form = anchor ? findFormForInput(anchor, this.forms) : this.resolveTargetFormAndInput().form;
-    await this.fillByItemId(summary.id, form, anchor, null, true);
+    await this.fillByItemId(summary.id, form, anchor, null, true, this.isTotpAnchor(anchor));
   }
 
   private async fillByItemId(
@@ -403,6 +423,7 @@ export class ContentController {
     anchor: HTMLInputElement | null,
     providedTotp: string | null = null,
     userInitiated = false,
+    totpOnly = false,
   ): Promise<void> {
     const itemRes = await this.sendRuntimeMessage({
       type: "vault:getItem",
@@ -415,6 +436,10 @@ export class ContentController {
         return;
       }
       this.toast.show("This item needs your master password. Fill it from the Real Coffee toolbar popup");
+      return;
+    }
+    if (totpOnly && anchor) {
+      await fillTotpField({ sendRuntimeMessage: this.sendRuntimeMessage }, anchor, itemId);
       return;
     }
     await fillVaultItem(
