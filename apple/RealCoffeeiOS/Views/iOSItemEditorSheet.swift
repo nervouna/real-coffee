@@ -50,6 +50,7 @@ struct iOSItemEditorSheet: View {
                         }
                     }
                     Toggle("Favorite", isOn: $viewModel.favorite)
+                    Toggle("Master password reprompt", isOn: $viewModel.reprompt)
                 }
 
                 switch viewModel.cipherType {
