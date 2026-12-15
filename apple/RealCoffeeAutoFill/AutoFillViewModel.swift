@@ -1,5 +1,6 @@
 import AuthenticationServices
 import Foundation
+import LocalAuthentication
 import Observation
 import RealCoffeeKit
 
@@ -12,6 +13,11 @@ protocol CredentialProviderExtensionResponding: AnyObject {
     func completeOneTimeCodeRequest(using credential: ASOneTimeCodeCredential)
     func cancelRequest(withError error: Error)
     func completeExtensionConfigurationRequest()
+}
+
+struct AutoFillRepromptBiometricOffer: Equatable {
+    let title: String
+    let systemImage: String
 }
 
 struct AutoFillPasskeyRequestParameters: Sendable, Equatable {
@@ -617,6 +623,20 @@ final class AutoFillViewModel {
         masterPassword = ""
         clearMasterPasswordPrompt()
         await resume(action, responder: responder)
+    }
+
+    func repromptBiometricOffer(biometryType: LABiometryType) -> AutoFillRepromptBiometricOffer? {
+        guard store.canVerifyWithBiometrics else {
+            return nil
+        }
+        switch biometryType {
+        case .faceID:
+            return AutoFillRepromptBiometricOffer(title: "Use Face ID", systemImage: "faceid")
+        case .touchID:
+            return AutoFillRepromptBiometricOffer(title: "Use Touch ID", systemImage: "touchid")
+        default:
+            return nil
+        }
     }
 
     func verifyRepromptWithBiometrics(responder: any CredentialProviderExtensionResponding) async {
