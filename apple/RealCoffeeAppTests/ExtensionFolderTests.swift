@@ -130,6 +130,26 @@ struct ExtensionFolderTests {
 
         #expect(try sandbox.folder.refresh() == .replaced)
         #expect(try sandbox.targetFiles() == Self.bundleA)
+        #expect(sandbox.stagingEntries().count == 1)
+    }
+
+    @Test
+    func swappedOutFolderSurvivesUntilTheNextRefresh() throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.cleanUp() }
+        try sandbox.writeBundle(Self.bundleA)
+        _ = try sandbox.folder.refresh()
+        try sandbox.writeBundle(Self.bundleB)
+        _ = try sandbox.folder.refresh()
+        let swappedOut = try #require(sandbox.stagingEntries().first)
+        #expect(try Sandbox.read(sandbox.parent.appendingPathComponent(swappedOut)) == Self.bundleA)
+
+        try sandbox.writeBundle(Self.bundleA)
+        #expect(try sandbox.folder.refresh() == .replaced)
+        #expect(sandbox.stagingEntries().count == 1)
+        #expect(sandbox.stagingEntries().first != swappedOut)
+
+        #expect(try sandbox.folder.refresh() == .unchanged)
         #expect(sandbox.stagingEntries().isEmpty)
     }
 
@@ -193,7 +213,8 @@ struct ExtensionFolderTests {
 
         #expect(try sandbox.folder.refresh() == .replaced)
         #expect(try sandbox.targetFiles() == Self.bundleB)
-        #expect(sandbox.stagingEntries().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: staging.path))
+        #expect(sandbox.stagingEntries().count == 1)
     }
 
     @Test
