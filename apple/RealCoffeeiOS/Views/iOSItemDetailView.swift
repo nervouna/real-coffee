@@ -7,6 +7,7 @@ struct iOSItemDetailContainerView: View {
     @Bindable var clipboardBanner: ClipboardBannerController
     let itemId: String
     @Environment(\.dismiss) private var dismiss
+    @State private var isVisible = false
 
     private var currentItem: FfiVaultItem? {
         store.items.first(where: { $0.id == itemId })
@@ -31,17 +32,29 @@ struct iOSItemDetailContainerView: View {
             }
         }
         .onAppear {
+            isVisible = true
             splitViewModel.openItemDetail(id: itemId)
             store.recordUserActivity()
         }
         .onDisappear {
+            isVisible = false
             splitViewModel.closeItemDetail(id: itemId)
+        }
+        .onChange(of: splitViewModel.selectedItemId) {
+            keepSelected()
+        }
+        .onChange(of: store.status) {
+            keepSelected()
         }
         .onChange(of: currentItem == nil) { _, missing in
             if missing {
                 dismiss()
             }
         }
+    }
+
+    private func keepSelected() {
+        splitViewModel.keepItemDetailSelected(id: itemId, isVisible: isVisible, store: store)
     }
 }
 
@@ -329,7 +342,6 @@ private struct iOSRepromptGateSection: View {
     }
 
     private func submit() {
-        splitViewModel.openItemDetail(id: item.id)
         Task {
             await splitViewModel.submitRepromptPassword(for: item, store: store)
         }

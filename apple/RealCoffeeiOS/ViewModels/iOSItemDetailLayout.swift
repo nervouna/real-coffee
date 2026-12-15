@@ -63,7 +63,16 @@ extension VaultSplitViewModel {
         }
     }
 
-    func keepItemDetailSelected(id: String, isVisible: Bool, store: VaultStore) {}
+    func keepItemDetailSelected(id: String, isVisible: Bool, store: VaultStore) {
+        guard isVisible,
+              selectedItemId == nil,
+              store.status == .unlocked,
+              store.items.contains(where: { $0.id == id }) || store.deletedItems.contains(where: { $0.id == id })
+        else {
+            return
+        }
+        selectedItemId = id
+    }
 }
 
 struct iOSCategoryChip: Identifiable {
