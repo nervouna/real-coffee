@@ -220,7 +220,6 @@ struct iOSRepromptGateTests {
 
         await viewModel.softDelete(id: "bank", store: harness.store)
         viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
-        try await Self.reveal("bank", viewModel: viewModel, harness: harness)
         await viewModel.restore(id: "bank", store: harness.store)
         viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: harness.store)
 
