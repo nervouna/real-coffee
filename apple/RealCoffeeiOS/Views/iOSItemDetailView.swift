@@ -228,7 +228,16 @@ struct iOSItemDetailView: View {
                     identity: identity
                 )
             }
-        case .secureNote, .sshKey, .other:
+        case .sshKey:
+            iOSSshKeyDetailSection(
+                actions: iOSSshKeyActions(
+                    store: store,
+                    splitViewModel: splitViewModel,
+                    clipboardBanner: clipboardBanner,
+                    item: item
+                )
+            )
+        case .secureNote, .other:
             EmptyView()
         }
 
@@ -764,6 +773,67 @@ private struct iOSTotpCodeRow: View {
             return "\(code[..<split]) \(code[split...])"
         }
         return code
+    }
+}
+
+private struct iOSSshKeyDetailSection: View {
+    let actions: iOSSshKeyActions
+
+    var body: some View {
+        Section("SSH Key") {
+            iOSSshPrivateKeyRow(actions: actions)
+            if let publicKey = actions.item.sshKey?.publicKey, !publicKey.isEmpty {
+                iOSDetailFieldRow(label: "Public Key", value: publicKey, isSecret: false, monospace: true) { _ in
+                    actions.copyPublicKey()
+                }
+            }
+            if let fingerprint = actions.item.sshKey?.keyFingerprint, !fingerprint.isEmpty {
+                iOSDetailFieldRow(label: "Fingerprint", value: fingerprint, isSecret: false, monospace: true) { _ in
+                    actions.copyFingerprint()
+                }
+            }
+        }
+    }
+}
+
+private struct iOSSshPrivateKeyRow: View {
+    let actions: iOSSshKeyActions
+
+    var body: some View {
+        let revealed = actions.revealedPrivateKey
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Private Key")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(revealed ?? "••••••••••••")
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+
+            Spacer()
+
+            Button {
+                if revealed != nil {
+                    actions.hidePrivateKey()
+                } else {
+                    Task {
+                        _ = await actions.revealPrivateKey()
+                    }
+                }
+            } label: {
+                Image(systemName: revealed != nil ? "eye.slash" : "eye")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(revealed != nil ? "Hide" : "Reveal")
+
+            if revealed != nil {
+                iOSCopyButton {
+                    actions.copyPrivateKey()
+                }
+            }
+        }
     }
 }
 

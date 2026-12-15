@@ -119,6 +119,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var storedProfile: FfiVaultProfile?
     var storedLastSyncAtMs: Int64?
     var storedItems: [FfiVaultItem] = []
+    var storedSshPrivateKeys: [String: String] = [:]
     var storedFolders: [FfiVaultFolder] = []
     var storedUserKey = Data(repeating: 0x3b, count: 64)
     var storedSessionTokens: FfiSessionTokens?
@@ -355,7 +356,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func sshPrivateKey(id: String, expectedEpoch: UInt64?) throws -> String? {
         try withLock {
             try requireUnlocked()
-            return nil
+            return storedSshPrivateKeys[id]
         }
     }
 
@@ -683,6 +684,19 @@ enum iOSTestFixtures {
             creationDate: nil,
             deletedDate: nil
         )
+    }
+
+    static func sshKey(
+        id: String,
+        name: String,
+        publicKey: String? = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakePublicKey",
+        fingerprint: String? = "SHA256:fakeFingerprint"
+    ) -> FfiVaultItem {
+        var item = login(id: id, name: name)
+        item.cipherType = .sshKey
+        item.login = nil
+        item.sshKey = FfiVaultSshKey(publicKey: publicKey, keyFingerprint: fingerprint)
+        return item
     }
 
     static func identity(
