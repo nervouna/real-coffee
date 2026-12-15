@@ -386,3 +386,64 @@ test("unlocking from a TOTP-anchored menu refreshes the list with the TOTP filte
     restore();
   }
 });
+
+test("choosing an item from the TOTP field of a login form fills only the code", async () => {
+  const restore = installDomGlobals();
+  const shadows = captureShadowRoots();
+  try {
+    const doc = new MockDocument();
+    const form = doc.createElement("form");
+    const user = doc.createElement("input");
+    user.setAttribute("type", "email");
+    const pass = doc.createElement("input");
+    pass.setAttribute("type", "password");
+    const code = doc.createElement("input");
+    code.setAttribute("type", "text");
+    code.setAttribute("autocomplete", "one-time-code");
+    form.appendChild(user);
+    form.appendChild(pass);
+    form.appendChild(code);
+    doc.body.appendChild(form);
+    const controller = new ContentController({
+      doc: doc as unknown as Document,
+      sendRuntimeMessage: sender([], unlockedReply()),
+    });
+
+    await controller.start();
+    code.focus();
+    await wait();
+    assert.deepEqual(rowNames(menuRows(shadows.roots)), ["Work", "Home"]);
+    userClick(menuRows(shadows.roots)[0]);
+    await wait();
+
+    assert.equal((code as unknown as HTMLInputElement).value, "code-work");
+    assert.equal((user as unknown as HTMLInputElement).value, "");
+    assert.equal((pass as unknown as HTMLInputElement).value, "");
+    controller.destroy();
+  } finally {
+    shadows.restore();
+    restore();
+  }
+});
+
+test("the quick-fill picker anchored on a TOTP field keeps the TOTP filter", async () => {
+  const restore = installDomGlobals();
+  const shadows = captureShadowRoots();
+  try {
+    const doc = new MockDocument();
+    const { code } = buildTotpStepPage(doc);
+    const controller = new ContentController({
+      doc: doc as unknown as Document,
+      sendRuntimeMessage: sender([], unlockedReply()),
+    });
+
+    code.focus();
+    await controller.handlePushMessage({ type: "content:quickFill" });
+
+    assert.deepEqual(rowNames(menuRows(shadows.roots)), ["Work", "Home"]);
+    controller.destroy();
+  } finally {
+    shadows.restore();
+    restore();
+  }
+});
