@@ -176,3 +176,16 @@ export async function fillVaultItem(
     copiedTotp,
   };
 }
+
+export async function fillTotpField(
+  deps: { sendRuntimeMessage: RuntimeSender },
+  field: HTMLInputElement,
+  itemId: string,
+): Promise<boolean> {
+  const totpRes = await deps.sendRuntimeMessage({ type: "vault:generateTotp", itemId });
+  if (!totpRes.ok || !totpRes.result.code) {
+    return false;
+  }
+  setNativeInputValue(field, totpRes.result.code);
+  return true;
+}
