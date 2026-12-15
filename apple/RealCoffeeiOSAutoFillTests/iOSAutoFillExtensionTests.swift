@@ -219,6 +219,7 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     private(set) var lastAssertPasskeyRequest: FfiAssertPasskeyRequest?
     var profileGate: iOSAutoFillCallGate?
     var unlockGate: iOSAutoFillCallGate?
+    var verifyGate: iOSAutoFillCallGate?
     var assertPasskeyGate: iOSAutoFillCallGate?
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
@@ -262,8 +263,12 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     }
 
     func verifyMasterPassword(masterPassword: String) throws {
-        try withLock {
+        let gate = withLock {
             verifyMasterPasswordCallCount += 1
+            return verifyGate
+        }
+        gate?.pass()
+        try withLock {
             switch currentStatus {
             case .signedOut:
                 throw FfiError.SignedOut
@@ -1141,6 +1146,7 @@ struct iOSAutoFillExtensionTests {
         )
         #expect(capabilities["ProvidesPasswords"] as? Bool == true)
         #expect(capabilities["ProvidesPasskeys"] as? Bool == true)
+        #expect(capabilities["ProvidesOneTimeCodes"] as? Bool == true)
         #expect(capabilities["ShowsConfigurationUI"] == nil)
         #expect(attributes["ASCredentialProviderExtensionShowsConfigurationUI"] as? Bool == false)
     }
@@ -1681,5 +1687,298 @@ struct iOSAutoFillRepromptBiometricTests {
         viewModel.select(Self.repromptBank(), responder: responder)
         #expect(responder.completedCredentials.isEmpty)
         #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+    }
+}
+
+@Suite
+struct iOSAutoFillOneTimeCodeTests {
+    private static let timestamp: UInt64 = 1_765_000_000
+    private static let githubServices = [ASCredentialServiceIdentifier(identifier: "github.com", type: .domain)]
+
+    private static func github() -> FfiVaultItem {
+        makeiOSAutoFillLogin(
+            id: "gh-1",
+            name: "GitHub",
+            totp: "GEZDGNBVGY3TQOJQ",
+            uris: [("https://github.com", nil)]
+        )
+    }
+
+    private static func plain() -> FfiVaultItem {
+        makeiOSAutoFillLogin(
+            id: "plain-1",
+            name: "Plain",
+            password: "PlainPassword",
+            uris: [("https://github.com", nil)]
+        )
+    }
+
+    private static func bank() -> FfiVaultItem {
+        makeiOSAutoFillLogin(
+            id: "bank-1",
+            name: "Bank",
+            username: "alice",
+            password: "BankPassword",
+            totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            uris: [("https://bank.example", nil)],
+            reprompt: 1
+        )
+    }
+
+    @available(iOS 18.0, *)
+    private static func request(
+        recordIdentifier: String?,
+        host: String = "bank.example"
+    ) -> ASOneTimeCodeCredentialRequest {
+        ASOneTimeCodeCredentialRequest(
+            credentialIdentity: ASOneTimeCodeCredentialIdentity(
+                serviceIdentifier: ASCredentialServiceIdentifier(identifier: host, type: .domain),
+                label: "alice",
+                recordIdentifier: recordIdentifier
+            )
+        )
+    }
+
+    @MainActor
+    private static func fixedClockViewModel(_ harness: iOSAutoFillTestHarness) -> AutoFillViewModel {
+        AutoFillViewModel(
+            store: harness.store,
+            now: { Date(timeIntervalSince1970: TimeInterval(timestamp)) }
+        )
+    }
+
+    @MainActor
+    private static func expectedCode(_ harness: iOSAutoFillTestHarness, _ item: FfiVaultItem) throws -> String {
+        try #require(try harness.store.totpCode(for: item, timestampSecs: timestamp)).code
+    }
+
+    @Test
+    @MainActor
+    @available(iOS 18.0, *)
+    func withoutInteractionOnlyAnUnlockedNonRepromptLoginGetsItsCurrentCode() async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.bank()]
+        let responder = MockiOSExtensionResponder()
+        let viewModel = Self.fixedClockViewModel(harness)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        try await harness.store.bootstrap()
+        #expect(harness.store.status == .locked)
+        controller.provideCredentialWithoutUserInteraction(
+            for: Self.request(recordIdentifier: "gh-1", host: "github.com")
+        )
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userInteractionRequired.rawValue])
+
+        try await harness.store.unlockWithBiometrics()
+        controller.provideCredentialWithoutUserInteraction(for: Self.request(recordIdentifier: "bank-1"))
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.last?.code == ASExtensionError.userInteractionRequired.rawValue)
+        #expect(viewModel.masterPasswordPrompt == nil)
+
+        controller.provideCredentialWithoutUserInteraction(
+            for: Self.request(recordIdentifier: "gh-1", host: "github.com")
+        )
+        #expect(responder.completedOneTimeCodes == [try Self.expectedCode(harness, Self.github())])
+        #expect(responder.cancelledErrors.count == 2)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string == nil)
+        #expect(harness.store.frecency["gh-1"]?.useCount == 1)
+    }
+
+    @Test
+    @MainActor
+    @available(iOS 18.0, *)
+    func aRepromptCodeRequestAfterAFaceIDUnlockNeedsTheMasterPasswordInEveryRequest() async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.bank()]
+        let responder = MockiOSExtensionResponder()
+        let viewModel = Self.fixedClockViewModel(harness)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareInterfaceToProvideCredential(for: Self.request(recordIdentifier: "bank-1"))
+        await controller.prepareTask?.value
+        #expect(harness.biometrics.callCount == 1)
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.isOneTimeCodeMode)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        viewModel.masterPassword = "WrongPassword"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.errorMessage == "Invalid master password")
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedOneTimeCodes == [try Self.expectedCode(harness, Self.bank())])
+        #expect(viewModel.masterPasswordPrompt == nil)
+
+        controller.prepareInterfaceToProvideCredential(for: Self.request(recordIdentifier: "bank-1"))
+        await controller.prepareTask?.value
+        #expect(responder.completedOneTimeCodes.count == 1)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+        #expect(harness.engine.verifyMasterPasswordCallCount == 2)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(harness.pasteboard.string == nil)
+    }
+
+    @Test
+    @MainActor
+    @available(iOS 18.0, *)
+    func theCodeListOffersOnlyLoginsWithATotpSecretAndARepromptOneWaitsForTheMasterPassword() async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.plain(), Self.bank()]
+        let responder = MockiOSExtensionResponder()
+        let viewModel = Self.fixedClockViewModel(harness)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareOneTimeCodeCredentialList(for: Self.githubServices)
+        await controller.prepareTask?.value
+        #expect(harness.store.status == .unlocked)
+        #expect(viewModel.isOneTimeCodeMode)
+        #expect(Set(viewModel.activeLoginItems.map(\.id)) == ["gh-1", "bank-1"])
+        #expect(viewModel.matchedItems.map(\.id) == ["gh-1"])
+        #expect(viewModel.otherItems.map(\.id) == ["bank-1"])
+        viewModel.searchQuery = "Plain"
+        #expect(viewModel.searchResultItems.isEmpty)
+        viewModel.searchQuery = ""
+
+        viewModel.select(Self.bank(), responder: responder)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        viewModel.masterPassword = "WrongPassword"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedOneTimeCodes == [try Self.expectedCode(harness, Self.bank())])
+
+        controller.prepareOneTimeCodeCredentialList(for: Self.githubServices)
+        await controller.prepareTask?.value
+        viewModel.select(Self.github(), responder: responder)
+        #expect(responder.completedOneTimeCodes == [
+            try Self.expectedCode(harness, Self.bank()),
+            try Self.expectedCode(harness, Self.github()),
+        ])
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(harness.pasteboard.string == nil)
+    }
+
+    @Test
+    @MainActor
+    @available(iOS 18.0, *)
+    func faceIDOnTheRepromptPromptReleasesTheCodeAndAnAbandonedOneReleasesNothing() async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.bank()]
+        let responder = MockiOSExtensionResponder()
+        let viewModel = Self.fixedClockViewModel(harness)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareOneTimeCodeCredentialList(
+            for: [ASCredentialServiceIdentifier(identifier: "bank.example", type: .domain)]
+        )
+        await controller.prepareTask?.value
+        #expect(harness.store.canVerifyWithBiometrics)
+        viewModel.select(Self.bank(), responder: responder)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        harness.keychainBackend.authenticationGate = { throw BiometricAuthError.cancelled }
+        await viewModel.verifyRepromptWithBiometrics(responder: responder)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        harness.biometrics.attach(to: harness.keychainBackend)
+        await viewModel.verifyRepromptWithBiometrics(responder: responder)
+        #expect(responder.completedOneTimeCodes == [try Self.expectedCode(harness, Self.bank())])
+        #expect(harness.keychainBackend.biometryOnlyReadReasons.count == 2)
+        #expect(harness.engine.verifyMasterPasswordCallCount == 0)
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    @available(iOS 18.0, *)
+    func aLockWhileACodeRequestIsPendingReleasesNoCode() async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.bank()]
+        let responder = MockiOSExtensionResponder()
+        let viewModel = Self.fixedClockViewModel(harness)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        controller.prepareInterfaceToProvideCredential(for: Self.request(recordIdentifier: "bank-1"))
+        await controller.prepareTask?.value
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        let gate = iOSAutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.verifyGate = gate
+        viewModel.masterPassword = "MasterPassword!2026"
+        let verifying = Task { await viewModel.verifyMasterPassword(responder: responder) }
+        try await gate.waitUntilEntered()
+        try await harness.store.lock()
+        gate.open()
+        await verifying.value
+        harness.engine.verifyGate = nil
+        #expect(harness.store.status == .locked)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+
+        await viewModel.unlockWithBiometrics(responder: responder)
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
+
+        controller.prepareOneTimeCodeCredentialList(for: Self.githubServices)
+        await controller.prepareTask?.value
+        #expect(viewModel.matchedItems.map(\.id) == ["gh-1"])
+        try await harness.store.lock()
+        viewModel.select(Self.github(), responder: responder)
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.cancelledErrors.last?.code == ASExtensionError.userInteractionRequired.rawValue)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(harness.pasteboard.string == nil)
+    }
+
+    @Test
+    @MainActor
+    @available(iOS 18.0, *)
+    func aRecordIdentifierForNoItemWithATotpSecretIsNotFound() async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.plain()]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+        let responder = MockiOSExtensionResponder()
+        let viewModel = Self.fixedClockViewModel(harness)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+
+        let recordIdentifiers: [String?] = ["missing", "plain-1", nil]
+        for recordIdentifier in recordIdentifiers {
+            let request = Self.request(recordIdentifier: recordIdentifier, host: "github.com")
+            controller.provideCredentialWithoutUserInteraction(for: request)
+            controller.prepareInterfaceToProvideCredential(for: request)
+            await controller.prepareTask?.value
+        }
+
+        #expect(responder.completedOneTimeCodes.isEmpty)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == Array(
+            repeating: ASExtensionError.credentialIdentityNotFound.rawValue,
+            count: 6
+        ))
+        #expect(viewModel.masterPasswordPrompt == nil)
+        #expect(harness.pasteboard.string == nil)
     }
 }
