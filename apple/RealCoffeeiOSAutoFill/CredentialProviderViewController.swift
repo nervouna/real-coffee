@@ -141,6 +141,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         )
     }
 
+    @available(iOS 18.0, *)
+    override func prepareOneTimeCodeCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
+        startPreparation(serviceIdentifiers: serviceIdentifiers, oneTimeCodeTarget: .list)
+    }
+
     override func provideCredentialWithoutUserInteraction(for credentialRequest: any ASCredentialRequest) {
         assertionTask?.cancel()
         assertionTask = viewModel.provideCredentialWithoutUserInteraction(
@@ -169,6 +174,16 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             startPreparation(
                 serviceIdentifiers: [serviceIdentifier],
                 passkeyAssertionRequest: passkeyRequest
+            )
+            return
+        }
+
+        if #available(iOS 18.0, *),
+           credentialRequest.type == .oneTimeCode,
+           let oneTimeCodeIdentity = credentialRequest.credentialIdentity as? ASOneTimeCodeCredentialIdentity {
+            startPreparation(
+                serviceIdentifiers: [oneTimeCodeIdentity.serviceIdentifier],
+                oneTimeCodeTarget: .record(oneTimeCodeIdentity.recordIdentifier)
             )
             return
         }
@@ -213,7 +228,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         requestedRecordId: String? = nil,
         passkeyParameters: AutoFillPasskeyRequestParameters? = nil,
         passkeyAssertionRequest: ASPasskeyCredentialRequest? = nil,
-        passkeyRegistrationRequest: ASPasskeyCredentialRequest? = nil
+        passkeyRegistrationRequest: ASPasskeyCredentialRequest? = nil,
+        oneTimeCodeTarget: AutoFillOneTimeCodeTarget? = nil
     ) {
         prepareTaskBox.cancel()
         let responder = activeResponder
@@ -225,6 +241,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 passkeyParameters: passkeyParameters,
                 passkeyAssertionRequest: passkeyAssertionRequest,
                 passkeyRegistrationRequest: passkeyRegistrationRequest,
+                oneTimeCodeTarget: oneTimeCodeTarget,
                 responder: responder
             )
         }
