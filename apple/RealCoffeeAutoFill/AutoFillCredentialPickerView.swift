@@ -1,10 +1,10 @@
 #if os(macOS)
 import AppKit
 #elseif os(iOS)
-import LocalAuthentication
 import UIKit
 #endif
 import AuthenticationServices
+import LocalAuthentication
 import RealCoffeeKit
 import SwiftUI
 
@@ -226,16 +226,14 @@ struct AutoFillCredentialPickerView: View {
                 }
 
                 HStack {
-                    #if os(macOS)
-                    if viewModel.store.canVerifyWithBiometrics {
-                        Button("Use Touch ID", systemImage: "touchid") {
+                    if let offer = viewModel.repromptBiometricOffer(biometryType: repromptBiometryType) {
+                        Button(offer.title, systemImage: offer.systemImage) {
                             Task {
                                 await viewModel.verifyRepromptWithBiometrics(responder: responder)
                             }
                         }
                         .disabled(viewModel.isLoading)
                     }
-                    #endif
                     Spacer()
                     Button {
                         Task {
@@ -754,6 +752,17 @@ struct AutoFillCredentialPickerView: View {
         return context.biometryType == .touchID ? "Unlock with Touch ID" : "Unlock with Face ID"
         #else
         return "Unlock with Touch ID"
+        #endif
+    }
+
+    private var repromptBiometryType: LABiometryType {
+        #if os(iOS)
+        let context = LAContext()
+        var error: NSError?
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        return context.biometryType
+        #else
+        return .touchID
         #endif
     }
 
