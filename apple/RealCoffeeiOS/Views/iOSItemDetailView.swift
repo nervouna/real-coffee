@@ -31,7 +31,11 @@ struct iOSItemDetailContainerView: View {
             }
         }
         .onAppear {
+            splitViewModel.openItemDetail(id: itemId)
             store.recordUserActivity()
+        }
+        .onDisappear {
+            splitViewModel.closeItemDetail(id: itemId)
         }
         .onChange(of: currentItem == nil) { _, missing in
             if missing {
@@ -104,116 +108,10 @@ struct iOSItemDetailView: View {
                 }
             }
 
-            switch item.cipherType {
-            case .login:
-                if !layout.showsLoginSections {
-                    iOSApiCredentialDetailSection(
-                        store: store,
-                        clipboardBanner: clipboardBanner,
-                        item: item,
-                        rows: layout.apiCredentialRows
-                    )
-                } else if let login = item.login {
-                    iOSLoginDetailSections(
-                        store: store,
-                        splitViewModel: splitViewModel,
-                        clipboardBanner: clipboardBanner,
-                        item: item,
-                        login: login,
-                        isInTrash: isInTrash
-                    )
-                }
-            case .card:
-                if let card = item.card {
-                    iOSCardDetailSection(
-                        store: store,
-                        clipboardBanner: clipboardBanner,
-                        item: item,
-                        card: card
-                    )
-                }
-            case .identity:
-                if let identity = item.identity {
-                    iOSIdentityDetailSection(
-                        store: store,
-                        clipboardBanner: clipboardBanner,
-                        item: item,
-                        identity: identity
-                    )
-                }
-            case .secureNote, .sshKey, .other:
-                EmptyView()
-            }
-
-            if !layout.customFields.isEmpty {
-                Section("Custom Fields") {
-                    ForEach(Array(layout.customFields.enumerated()), id: \.offset) { _, field in
-                        iOSDetailFieldRow(
-                            label: field.name ?? "Field",
-                            value: field.value ?? "",
-                            isSecret: field.fieldType == .hidden
-                        ) { value in
-                            clipboardBanner.copySensitive(
-                                value,
-                                label: field.name ?? "Field",
-                                forItemId: item.id,
-                                store: store
-                            )
-                        }
-                    }
-                }
-            }
-
-            if let notes = item.notes, !notes.isEmpty {
-                Section {
-                    Text(notes)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
-                        clipboardBanner.copySensitive(
-                            notes,
-                            label: "Notes",
-                            forItemId: item.id,
-                            store: store
-                        )
-                    } label: {
-                        Label("Copy Notes", systemImage: "doc.on.doc")
-                    }
-                } header: {
-                    Text("Notes")
-                }
-            }
-
-            if !item.passwordHistory.isEmpty {
-                Section("Password History (\(item.passwordHistory.count))") {
-                    ForEach(Array(item.passwordHistory.enumerated()), id: \.offset) { _, entry in
-                        iOSDetailFieldRow(
-                            label: entry.lastUsedDate ?? "Previous password",
-                            value: entry.password ?? "",
-                            isSecret: true,
-                            monospace: true
-                        ) { value in
-                            clipboardBanner.copySensitive(
-                                value,
-                                label: "Previous Password",
-                                forItemId: item.id,
-                                store: store
-                            )
-                        }
-                    }
-                }
-            }
-
-            Section("Details") {
-                if let revisionDate = item.revisionDate {
-                    LabeledContent("Updated", value: vaultDateDisplayText(revisionDate))
-                }
-                if let creationDate = item.creationDate {
-                    LabeledContent("Created", value: vaultDateDisplayText(creationDate))
-                }
-                if let deletedDate = item.deletedDate {
-                    LabeledContent("Deleted", value: deletedDate)
-                }
+            if splitViewModel.revealedItem(item, store: store) != nil {
+                fieldSections
+            } else {
+                iOSRepromptGateSection(store: store, splitViewModel: splitViewModel, item: item)
             }
 
             Section {
@@ -251,8 +149,10 @@ struct iOSItemDetailView: View {
                     }
                     .accessibilityLabel(item.favorite ? "Remove from Favorites" : "Add to Favorites")
 
-                    Button("Edit") {
-                        isEditingStandardItem = true
+                    if splitViewModel.canEdit(item, store: store) {
+                        Button("Edit") {
+                            isEditingStandardItem = true
+                        }
                     }
                 }
             }
@@ -273,6 +173,165 @@ struct iOSItemDetailView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This item will be permanently removed and cannot be recovered.")
+        }
+    }
+
+    @ViewBuilder
+    private var fieldSections: some View {
+        switch item.cipherType {
+        case .login:
+            if !layout.showsLoginSections {
+                iOSApiCredentialDetailSection(
+                    store: store,
+                    clipboardBanner: clipboardBanner,
+                    item: item,
+                    rows: layout.apiCredentialRows
+                )
+            } else if let login = item.login {
+                iOSLoginDetailSections(
+                    store: store,
+                    splitViewModel: splitViewModel,
+                    clipboardBanner: clipboardBanner,
+                    item: item,
+                    login: login,
+                    isInTrash: isInTrash
+                )
+            }
+        case .card:
+            if let card = item.card {
+                iOSCardDetailSection(
+                    store: store,
+                    clipboardBanner: clipboardBanner,
+                    item: item,
+                    card: card
+                )
+            }
+        case .identity:
+            if let identity = item.identity {
+                iOSIdentityDetailSection(
+                    store: store,
+                    clipboardBanner: clipboardBanner,
+                    item: item,
+                    identity: identity
+                )
+            }
+        case .secureNote, .sshKey, .other:
+            EmptyView()
+        }
+
+        if !layout.customFields.isEmpty {
+            Section("Custom Fields") {
+                ForEach(Array(layout.customFields.enumerated()), id: \.offset) { _, field in
+                    iOSDetailFieldRow(
+                        label: field.name ?? "Field",
+                        value: field.value ?? "",
+                        isSecret: field.fieldType == .hidden
+                    ) { value in
+                        clipboardBanner.copySensitive(
+                            value,
+                            label: field.name ?? "Field",
+                            forItemId: item.id,
+                            store: store
+                        )
+                    }
+                }
+            }
+        }
+
+        if let notes = item.notes, !notes.isEmpty {
+            Section {
+                Text(notes)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    clipboardBanner.copySensitive(
+                        notes,
+                        label: "Notes",
+                        forItemId: item.id,
+                        store: store
+                    )
+                } label: {
+                    Label("Copy Notes", systemImage: "doc.on.doc")
+                }
+            } header: {
+                Text("Notes")
+            }
+        }
+
+        if !item.passwordHistory.isEmpty {
+            Section("Password History (\(item.passwordHistory.count))") {
+                ForEach(Array(item.passwordHistory.enumerated()), id: \.offset) { _, entry in
+                    iOSDetailFieldRow(
+                        label: entry.lastUsedDate ?? "Previous password",
+                        value: entry.password ?? "",
+                        isSecret: true,
+                        monospace: true
+                    ) { value in
+                        clipboardBanner.copySensitive(
+                            value,
+                            label: "Previous Password",
+                            forItemId: item.id,
+                            store: store
+                        )
+                    }
+                }
+            }
+        }
+
+        Section("Details") {
+            if let revisionDate = item.revisionDate {
+                LabeledContent("Updated", value: vaultDateDisplayText(revisionDate))
+            }
+            if let creationDate = item.creationDate {
+                LabeledContent("Created", value: vaultDateDisplayText(creationDate))
+            }
+            if let deletedDate = item.deletedDate {
+                LabeledContent("Deleted", value: deletedDate)
+            }
+        }
+    }
+}
+
+private struct iOSRepromptGateSection: View {
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let item: FfiVaultItem
+    @FocusState private var isPasswordFocused: Bool
+
+    var body: some View {
+        Section {
+            SecureField("Master Password", text: $splitViewModel.repromptPassword)
+                .focused($isPasswordFocused)
+                .submitLabel(.go)
+                .onSubmit(submit)
+                .disabled(splitViewModel.isVerifyingReprompt)
+            Button(action: submit) {
+                HStack {
+                    Text("Unlock")
+                    if splitViewModel.isVerifyingReprompt {
+                        Spacer()
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(splitViewModel.isVerifyingReprompt || splitViewModel.repromptPassword.isEmpty)
+        } header: {
+            Text("Master Password Required")
+        } footer: {
+            if let message = splitViewModel.repromptErrorMessage {
+                Text(message)
+                    .foregroundStyle(.red)
+            }
+        }
+        .onAppear {
+            isPasswordFocused = true
+        }
+    }
+
+    private func submit() {
+        splitViewModel.openItemDetail(id: item.id)
+        Task {
+            await splitViewModel.submitRepromptPassword(for: item, store: store)
         }
     }
 }

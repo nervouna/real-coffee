@@ -261,7 +261,7 @@ struct iOSVaultListView: View {
                 Label("Trash", systemImage: "trash")
             }
 
-            if let secret = quickSecret(for: item) {
+            if let secret = iOSVaultRowAppearance.quickSecret(for: item) {
                 Button {
                     clipboardBanner.copySensitive(
                         secret.value,
@@ -306,19 +306,6 @@ struct iOSVaultListView: View {
                 .tint(.indigo)
             }
         }
-    }
-
-    private func quickSecret(for item: FfiVaultItem) -> (label: String, value: String)? {
-        if let password = item.login?.password, !password.isEmpty {
-            return ("Password", password)
-        }
-        if let number = item.card?.number, !number.isEmpty {
-            return ("Card Number", number)
-        }
-        if let notes = item.notes, !notes.isEmpty {
-            return ("Notes", notes)
-        }
-        return nil
     }
 }
 
@@ -374,6 +361,6 @@ private struct iOSVaultItemRow: View {
     }
 
     private var subtitle: String? {
-        VaultItemSubtitle.text(for: item)
+        iOSVaultRowAppearance.subtitle(of: item)
     }
 }

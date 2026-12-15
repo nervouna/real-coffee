@@ -23,6 +23,45 @@ enum iOSVaultRowAppearance {
     static func typeLabel(of item: FfiVaultItem) -> String {
         ApiCredentialPresentation.typeTitle(of: item)
     }
+
+    @MainActor
+    static func subtitle(of item: FfiVaultItem) -> String? {
+        if VaultSplitViewModel.requiresReprompt(item), item.cipherType != .login {
+            return nil
+        }
+        return VaultItemSubtitle.text(for: item)
+    }
+
+    @MainActor
+    static func quickSecret(for item: FfiVaultItem) -> (label: String, value: String)? {
+        guard !VaultSplitViewModel.requiresReprompt(item) else {
+            return nil
+        }
+        if let password = item.login?.password, !password.isEmpty {
+            return ("Password", password)
+        }
+        if let number = item.card?.number, !number.isEmpty {
+            return ("Card Number", number)
+        }
+        if let notes = item.notes, !notes.isEmpty {
+            return ("Notes", notes)
+        }
+        return nil
+    }
+}
+
+extension VaultSplitViewModel {
+    func openItemDetail(id: String) {
+        if selectedItemId != id {
+            selectedItemId = id
+        }
+    }
+
+    func closeItemDetail(id: String) {
+        if selectedItemId == id {
+            selectedItemId = nil
+        }
+    }
 }
 
 struct iOSCategoryChip: Identifiable {
