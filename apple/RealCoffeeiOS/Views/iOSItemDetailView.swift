@@ -7,6 +7,7 @@ struct iOSItemDetailContainerView: View {
     @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var clipboardBanner: ClipboardBannerController
     let itemId: String
+    var keepsSelectionWhenHidden = false
     @Environment(\.dismiss) private var dismiss
     @State private var isVisible = false
 
@@ -39,7 +40,11 @@ struct iOSItemDetailContainerView: View {
         }
         .onDisappear {
             isVisible = false
-            splitViewModel.leaveItemDetail(id: itemId, store: store)
+            if keepsSelectionWhenHidden {
+                splitViewModel.hideItemDetail(id: itemId, store: store)
+            } else {
+                splitViewModel.leaveItemDetail(id: itemId, store: store)
+            }
         }
         .onChange(of: splitViewModel.selectedItemId) {
             keepSelected()

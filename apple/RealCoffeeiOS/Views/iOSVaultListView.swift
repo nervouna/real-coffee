@@ -24,7 +24,7 @@ struct iOSVaultListView: View {
                 vaultList(selection: $splitViewModel.selectedItemId)
             } detail: {
                 if let itemId = splitViewModel.selectedItemId {
-                    itemDetail(itemId: itemId)
+                    itemDetail(itemId: itemId, keepsSelectionWhenHidden: true)
                         .id(itemId)
                 } else {
                     ContentUnavailableView("No Item Selected", systemImage: "lock.rectangle.stack")
@@ -35,18 +35,19 @@ struct iOSVaultListView: View {
             NavigationStack {
                 vaultList(selection: nil)
                     .navigationDestination(for: String.self) { itemId in
-                        itemDetail(itemId: itemId)
+                        itemDetail(itemId: itemId, keepsSelectionWhenHidden: false)
                     }
             }
         }
     }
 
-    private func itemDetail(itemId: String) -> some View {
+    private func itemDetail(itemId: String, keepsSelectionWhenHidden: Bool) -> some View {
         iOSItemDetailContainerView(
             store: store,
             splitViewModel: splitViewModel,
             clipboardBanner: clipboardBanner,
-            itemId: itemId
+            itemId: itemId,
+            keepsSelectionWhenHidden: keepsSelectionWhenHidden
         )
     }
 

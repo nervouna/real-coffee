@@ -49,8 +49,7 @@ final class VaultSplitViewModel {
     var selectedItemId: String? {
         didSet {
             if oldValue != selectedItemId {
-                detailRevealEpoch &+= 1
-                clearReprompt()
+                endDetailReveal()
             }
         }
     }
@@ -407,6 +406,11 @@ final class VaultSplitViewModel {
             detailRevealEpoch: detailRevealEpoch,
             sessionEpoch: store.sessionEpoch
         )
+    }
+
+    func endDetailReveal() {
+        detailRevealEpoch &+= 1
+        clearReprompt()
     }
 
     private func clearReprompt() {
