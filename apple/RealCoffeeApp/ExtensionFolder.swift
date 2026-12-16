@@ -100,9 +100,6 @@ struct ExtensionFolder: Sendable {
         guard renamex_np(staging.path, target.path, flag) == 0 else {
             throw ExtensionFolderError.swapFailed(errno)
         }
-        if targetExisted {
-            try? FileManager.default.removeItem(at: staging)
-        }
     }
 
     func removeStaleStaging() {
