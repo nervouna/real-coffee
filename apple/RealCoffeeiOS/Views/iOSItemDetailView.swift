@@ -174,6 +174,16 @@ struct iOSItemDetailView: View {
         .sheet(isPresented: $isEditingStandardItem) {
             iOSItemEditorSheet(store: store, mode: .edit(item))
         }
+        .fullScreenCover(isPresented: Binding(
+            get: { splitViewModel.presentedLargeType(store: store) != nil },
+            set: { if !$0 { splitViewModel.dismissLargeType() } }
+        )) {
+            if let value = splitViewModel.presentedLargeType(store: store) {
+                iOSLargeTypeView(value: value) {
+                    splitViewModel.dismissLargeType()
+                }
+            }
+        }
         .confirmationDialog(
             "Permanently delete \"\(item.name)\"?",
             isPresented: $isConfirmingPermanentDelete,
@@ -197,6 +207,7 @@ struct iOSItemDetailView: View {
             if !layout.showsLoginSections {
                 iOSApiCredentialDetailSection(
                     store: store,
+                    splitViewModel: splitViewModel,
                     clipboardBanner: clipboardBanner,
                     item: item,
                     rows: layout.apiCredentialRows
@@ -215,6 +226,7 @@ struct iOSItemDetailView: View {
             if let card = item.card {
                 iOSCardDetailSection(
                     store: store,
+                    splitViewModel: splitViewModel,
                     clipboardBanner: clipboardBanner,
                     item: item,
                     card: card
@@ -244,7 +256,7 @@ struct iOSItemDetailView: View {
 
         if !layout.customFields.isEmpty {
             Section("Custom Fields") {
-                ForEach(Array(layout.customFields.enumerated()), id: \.offset) { _, field in
+                ForEach(Array(layout.customFields.enumerated()), id: \.offset) { index, field in
                     iOSDetailFieldRow(
                         label: field.name ?? "Field",
                         value: field.value ?? "",
@@ -257,6 +269,7 @@ struct iOSItemDetailView: View {
                             store: store
                         )
                     }
+                    .iOSLargeTypeContextMenu("field-\(index)", item: item, store: store, splitViewModel: splitViewModel)
                 }
             }
         }
@@ -439,6 +452,7 @@ private struct iOSLoginDetailSections: View {
                             store: store
                         )
                     }
+                    .iOSLargeTypeContextMenu("password", item: item, store: store, splitViewModel: splitViewModel)
                     StrengthBadge(strength: RealCoffeeCore.assessPassword(password).strength)
                 }
             }
@@ -449,6 +463,7 @@ private struct iOSLoginDetailSections: View {
                     clipboardBanner: clipboardBanner,
                     item: item
                 )
+                .iOSLargeTypeContextMenu("totp", item: item, store: store, splitViewModel: splitViewModel)
             }
         }
 
@@ -525,6 +540,7 @@ private struct iOSLoginDetailSections: View {
 
 private struct iOSApiCredentialDetailSection: View {
     @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var clipboardBanner: ClipboardBannerController
     let item: FfiVaultItem
     let rows: [ApiCredentialRow]
@@ -555,6 +571,12 @@ private struct iOSApiCredentialDetailSection: View {
                                     store: store
                                 )
                             }
+                            .iOSLargeTypeContextMenu(
+                                row.title == "Credential" ? "password" : "",
+                                item: item,
+                                store: store,
+                                splitViewModel: splitViewModel
+                            )
                         }
                         if let note = row.note {
                             Text(note)
@@ -648,6 +670,7 @@ private struct iOSPasskeyDetailRow: View {
 
 private struct iOSCardDetailSection: View {
     @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var clipboardBanner: ClipboardBannerController
     let item: FfiVaultItem
     let card: FfiVaultCard
@@ -668,6 +691,7 @@ private struct iOSCardDetailSection: View {
                 iOSDetailFieldRow(label: "Number", value: number, isSecret: true, monospace: true) {
                     clipboardBanner.copySensitive($0, label: "Card Number", forItemId: item.id, store: store)
                 }
+                .iOSLargeTypeContextMenu("card-number", item: item, store: store, splitViewModel: splitViewModel)
             }
             let expiration = [card.expMonth, card.expYear]
                 .compactMap { $0 }
@@ -682,6 +706,7 @@ private struct iOSCardDetailSection: View {
                 iOSDetailFieldRow(label: "Security Code", value: code, isSecret: true, monospace: true) {
                     clipboardBanner.copySensitive($0, label: "Security Code", forItemId: item.id, store: store)
                 }
+                .iOSLargeTypeContextMenu("card-code", item: item, store: store, splitViewModel: splitViewModel)
             }
         }
     }
