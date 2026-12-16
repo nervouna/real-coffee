@@ -94,6 +94,10 @@ struct iOSSettingsView: View {
                     }
                 }
 
+                Section("Vault List") {
+                    Toggle("Hide empty categories", isOn: $splitViewModel.hidesEmptyCategories)
+                }
+
                 Section("Clipboard & TOTP") {
                     Picker("Clear clipboard after", selection: $store.clipboardClearTimeoutSeconds) {
                         Text("15 seconds").tag(TimeInterval(15))

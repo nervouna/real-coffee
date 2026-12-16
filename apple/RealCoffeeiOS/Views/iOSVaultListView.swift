@@ -165,10 +165,14 @@ struct iOSVaultListView: View {
         }
     }
 
+    private var visibleChips: [iOSCategoryChip] {
+        iOSVaultCategories.chips.filter { splitViewModel.isSidebarSectionVisible($0.section, in: store) }
+    }
+
     private var categoryFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(iOSVaultCategories.chips) { chip in
+                ForEach(visibleChips) { chip in
                     let isSelected = splitViewModel.selectedSection == chip.section
                     let count = splitViewModel.count(for: chip.section, in: store)
                     Button {
