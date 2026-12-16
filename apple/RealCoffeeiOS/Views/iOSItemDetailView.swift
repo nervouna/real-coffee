@@ -39,7 +39,7 @@ struct iOSItemDetailContainerView: View {
         }
         .onDisappear {
             isVisible = false
-            splitViewModel.closeItemDetail(id: itemId)
+            splitViewModel.leaveItemDetail(id: itemId, store: store)
         }
         .onChange(of: splitViewModel.selectedItemId) {
             keepSelected()

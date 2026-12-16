@@ -63,6 +63,13 @@ extension VaultSplitViewModel {
         }
     }
 
+    func leaveItemDetail(id: String, store: VaultStore) {
+        guard selectedItemId != id || presentedLargeType(store: store) == nil else {
+            return
+        }
+        closeItemDetail(id: id)
+    }
+
     func keepItemDetailSelected(id: String, isVisible: Bool, store: VaultStore) {
         guard isVisible,
               selectedItemId == nil,
