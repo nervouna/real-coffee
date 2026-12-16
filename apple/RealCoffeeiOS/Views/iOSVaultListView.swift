@@ -15,117 +15,150 @@ struct iOSVaultListView: View {
         return folder.name
     }
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    categoryFilterBar
-                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
-                        .listRowBackground(Color.clear)
-                }
-
-                if let errorMessage = splitViewModel.errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                    }
-                }
-
-                let displayed = splitViewModel.filteredItems(in: store)
-                if displayed.isEmpty {
-                    Section {
-                        ContentUnavailableView(
-                            splitViewModel.searchQuery.isEmpty ? "No Items" : "No Matches",
-                            systemImage: splitViewModel.searchQuery.isEmpty ? "tray" : "magnifyingglass",
-                            description: Text(
-                                splitViewModel.searchQuery.isEmpty
-                                    ? "Tap + to create an item or pull to sync."
-                                    : "Try a different search query or filter."
-                            )
-                        )
-                        .frame(maxWidth: .infinity)
-                        .listRowBackground(Color.clear)
-                    }
+        if horizontalSizeClass == .regular {
+            NavigationSplitView(columnVisibility: $columnVisibility) {
+                vaultList(selection: $splitViewModel.openVaultItemId)
+            } detail: {
+                if let itemId = splitViewModel.openVaultItemId {
+                    itemDetail(itemId: itemId)
+                        .id(itemId)
                 } else {
-                    Section {
-                        ForEach(displayed, id: \.id) { item in
-                            NavigationLink(value: item.id) {
-                                iOSVaultItemRow(item: item)
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                trailingSwipeActions(for: item)
-                            }
-                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                leadingSwipeActions(for: item)
-                            }
-                        }
-                    } header: {
-                        HStack {
-                            Text("\(displayed.count) \(displayed.count == 1 ? "item" : "items")")
-                            Spacer()
-                            if let lastSync = store.lastSyncAt {
-                                Text("Synced \(lastSync.formatted(date: .omitted, time: .shortened))")
-                            }
-                        }
-                    }
+                    ContentUnavailableView("No Item Selected", systemImage: "lock.rectangle.stack")
                 }
             }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Vault")
-            .searchable(text: $splitViewModel.searchQuery, prompt: "Search vault")
-            .refreshable {
-                await splitViewModel.sync(store: store)
-            }
-            .navigationDestination(for: String.self) { itemId in
-                iOSItemDetailContainerView(
-                    store: store,
-                    splitViewModel: splitViewModel,
-                    clipboardBanner: clipboardBanner,
-                    itemId: itemId
-                )
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    folderFilterMenu
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        Task {
-                            try? await store.lock()
-                        }
-                    } label: {
-                        Image(systemName: "lock.fill")
+            .navigationSplitViewStyle(.balanced)
+        } else {
+            NavigationStack(path: Binding(
+                get: { splitViewModel.compactVaultPath },
+                set: { splitViewModel.setCompactVaultPath($0, store: store) }
+            )) {
+                vaultList(selection: nil)
+                    .navigationDestination(for: String.self) { itemId in
+                        itemDetail(itemId: itemId)
                     }
-                    .accessibilityLabel("Lock Vault")
+            }
+        }
+    }
 
-                    sortMenu
-                    addMenu
+    private func itemDetail(itemId: String) -> some View {
+        iOSItemDetailContainerView(
+            store: store,
+            splitViewModel: splitViewModel,
+            clipboardBanner: clipboardBanner,
+            itemId: itemId,
+            showsVaultItem: true
+        )
+    }
+
+    private func vaultList(selection: Binding<String?>?) -> some View {
+        List(selection: selection) {
+            Section {
+                categoryFilterBar
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .listRowBackground(Color.clear)
+            }
+
+            if let errorMessage = splitViewModel.errorMessage {
+                Section {
+                    Text(errorMessage)
+                        .font(.callout)
+                        .foregroundStyle(.red)
                 }
             }
-            .alert("New Folder", isPresented: $splitViewModel.isNewFolderSheetPresented) {
-                TextField("Folder name", text: $splitViewModel.newFolderName)
-                Button("Cancel", role: .cancel) {
-                    splitViewModel.newFolderName = ""
+
+            let displayed = splitViewModel.filteredItems(in: store)
+            if displayed.isEmpty {
+                Section {
+                    ContentUnavailableView(
+                        splitViewModel.searchQuery.isEmpty ? "No Items" : "No Matches",
+                        systemImage: splitViewModel.searchQuery.isEmpty ? "tray" : "magnifyingglass",
+                        description: Text(
+                            splitViewModel.searchQuery.isEmpty
+                                ? "Tap + to create an item or pull to sync."
+                                : "Try a different search query or filter."
+                        )
+                    )
+                    .frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear)
                 }
-                Button("Create") {
-                    let targetName = splitViewModel.newFolderName
-                    Task {
-                        splitViewModel.newFolderName = targetName
-                        await splitViewModel.createFolder(store: store)
-                        if case .folder(let id) = splitViewModel.selectedSection {
-                            splitViewModel.selectedFolderId = id
-                            splitViewModel.selectedSection = .allItems
+            } else {
+                Section {
+                    ForEach(displayed, id: \.id) { item in
+                        NavigationLink(value: item.id) {
+                            iOSVaultItemRow(item: item)
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            trailingSwipeActions(for: item)
+                        }
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            leadingSwipeActions(for: item)
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("\(displayed.count) \(displayed.count == 1 ? "item" : "items")")
+                        Spacer()
+                        if let lastSync = store.lastSyncAt {
+                            Text("Synced \(lastSync.formatted(date: .omitted, time: .shortened))")
                         }
                     }
                 }
             }
-            .sheet(item: $splitViewModel.presentedEditorMode) { mode in
-                iOSItemEditorSheet(
-                    store: store,
-                    mode: mode,
-                    initialFolderId: splitViewModel.selectedFolderId
-                ) { saved in
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Vault")
+        .searchable(text: $splitViewModel.searchQuery, prompt: "Search vault")
+        .refreshable {
+            await splitViewModel.sync(store: store)
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                folderFilterMenu
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task {
+                        try? await store.lock()
+                    }
+                } label: {
+                    Image(systemName: "lock.fill")
+                }
+                .accessibilityLabel("Lock Vault")
+
+                sortMenu
+                addMenu
+            }
+        }
+        .alert("New Folder", isPresented: $splitViewModel.isNewFolderSheetPresented) {
+            TextField("Folder name", text: $splitViewModel.newFolderName)
+            Button("Cancel", role: .cancel) {
+                splitViewModel.newFolderName = ""
+            }
+            Button("Create") {
+                let targetName = splitViewModel.newFolderName
+                Task {
+                    splitViewModel.newFolderName = targetName
+                    await splitViewModel.createFolder(store: store)
+                    if case .folder(let id) = splitViewModel.selectedSection {
+                        splitViewModel.selectedFolderId = id
+                        splitViewModel.selectedSection = .allItems
+                    }
+                }
+            }
+        }
+        .sheet(item: $splitViewModel.presentedEditorMode) { mode in
+            iOSItemEditorSheet(
+                store: store,
+                mode: mode,
+                initialFolderId: splitViewModel.selectedFolderId
+            ) { saved in
+                if horizontalSizeClass == .regular {
+                    splitViewModel.openVaultItemId = saved.id
+                } else {
                     splitViewModel.selectedItemId = saved.id
                 }
             }

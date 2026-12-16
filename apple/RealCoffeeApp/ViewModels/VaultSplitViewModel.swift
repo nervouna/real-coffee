@@ -49,11 +49,11 @@ final class VaultSplitViewModel {
     var selectedItemId: String? {
         didSet {
             if oldValue != selectedItemId {
-                detailRevealEpoch &+= 1
-                clearReprompt()
+                endDetailReveal()
             }
         }
     }
+    var openVaultItemId: String?
     private(set) var detailRevealEpoch: Int = 0
     var searchQuery: String = ""
     var searchFocusRequestToken: Int = 0
@@ -407,6 +407,11 @@ final class VaultSplitViewModel {
             detailRevealEpoch: detailRevealEpoch,
             sessionEpoch: store.sessionEpoch
         )
+    }
+
+    func endDetailReveal() {
+        detailRevealEpoch &+= 1
+        clearReprompt()
     }
 
     private func clearReprompt() {

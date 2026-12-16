@@ -42,8 +42,7 @@ struct iOSRootView: View {
             if newStatus == .unlocked {
                 authViewModel.saveRememberedAccount(to: userDefaults)
             } else {
-                splitViewModel.selectedItemId = nil
-                splitViewModel.presentedEditorMode = nil
+                splitViewModel.closeLockedVault()
                 clipboardBanner.dismiss()
             }
         }
