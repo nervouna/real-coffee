@@ -6,7 +6,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 archive_only=false
 team_id="${DEVELOPMENT_TEAM:-T7976FL2LP}"
 keys_dir="${HOME}/.local/share/apple-keys"
-key_id="${RC_ASC_KEY_ID:-}"
+key_id="${RC_ASC_KEY_ID:-6N5CZ492QP}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -27,12 +27,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 auth_args=()
-if [[ -z "${key_id}" ]]; then
-    if [[ "${archive_only}" == false ]]; then
-        printf 'error: RC_ASC_KEY_ID is not set; export the App Store Connect API key ID, or pass --archive-only\n' >&2
-        exit 1
-    fi
-else
+if [[ "${archive_only}" == false ]]; then
     key_path="${keys_dir}/AuthKey_${key_id}.p8"
     issuer_path="${keys_dir}/Issuer_ID"
     if [[ ! -f "${key_path}" ]]; then
@@ -122,6 +117,13 @@ verify_bundle() {
 
 verify_bundle "${app_path}" "RealCoffeeiOS.app" "io.damao.realcoffee.ios"
 verify_bundle "${appex_path}" "RealCoffeeiOSAutoFill.appex" "io.damao.realcoffee.ios.autofill"
+
+encryption="$(/usr/libexec/PlistBuddy -c 'Print :ITSAppUsesNonExemptEncryption' "${app_path}/Info.plist" 2>/dev/null || true)"
+if [[ "${encryption}" != "false" ]]; then
+    printf 'error: RealCoffeeiOS.app Info.plist must set ITSAppUsesNonExemptEncryption to NO (got %s)\n' "${encryption}" >&2
+    exit 1
+fi
+printf 'RealCoffeeiOS.app: ITSAppUsesNonExemptEncryption false\n'
 
 if [[ "${archive_only}" == true ]]; then
     printf 'Archived %s\n' "${archive_path}"
