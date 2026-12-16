@@ -99,6 +99,7 @@ struct iOSVaultListView: View {
                     }
                     .accessibilityLabel("Lock Vault")
 
+                    sortMenu
                     addMenu
                 }
             }
@@ -136,24 +137,56 @@ struct iOSVaultListView: View {
             HStack(spacing: 8) {
                 ForEach(iOSVaultCategories.chips) { chip in
                     let isSelected = splitViewModel.selectedSection == chip.section
+                    let count = splitViewModel.count(for: chip.section, in: store)
                     Button {
                         splitViewModel.selectedSection = chip.section
                         store.recordUserActivity()
                     } label: {
-                        Label(chip.title, systemImage: chip.systemImage)
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(
-                                isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(isSelected ? .white : .primary)
+                        Label {
+                            HStack(spacing: 4) {
+                                Text(chip.title)
+                                if count > 0 {
+                                    Text("\(count)")
+                                        .monospacedDigit()
+                                        .opacity(0.7)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: chip.systemImage)
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(
+                            isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isSelected ? .white : .primary)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 16)
+        }
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            Picker("Sort By", selection: $splitViewModel.sortKeySelection) {
+                Text("Most Used").tag(VaultItemSort.Key.mostUsed)
+                Text("Name").tag(VaultItemSort.Key.name)
+                Text("Date Modified").tag(VaultItemSort.Key.modified)
+                Text("Date Created").tag(VaultItemSort.Key.created)
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Picker("Order", selection: $splitViewModel.itemListSort.ascending) {
+                Text("Ascending").tag(true)
+                Text("Descending").tag(false)
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label("Sort", systemImage: "arrow.up.arrow.down")
         }
     }
 
