@@ -53,6 +53,7 @@ final class VaultSplitViewModel {
             }
         }
     }
+    var openVaultItemId: String?
     private(set) var detailRevealEpoch: Int = 0
     var searchQuery: String = ""
     var searchFocusRequestToken: Int = 0

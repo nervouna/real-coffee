@@ -7,7 +7,7 @@ struct iOSItemDetailContainerView: View {
     @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var clipboardBanner: ClipboardBannerController
     let itemId: String
-    var keepsSelectionWhenHidden = false
+    var showsVaultItem = false
     @Environment(\.dismiss) private var dismiss
     @State private var isVisible = false
 
@@ -40,7 +40,7 @@ struct iOSItemDetailContainerView: View {
         }
         .onDisappear {
             isVisible = false
-            if keepsSelectionWhenHidden {
+            if showsVaultItem {
                 splitViewModel.hideItemDetail(id: itemId, store: store)
             } else {
                 splitViewModel.leaveItemDetail(id: itemId, store: store)
@@ -54,13 +54,21 @@ struct iOSItemDetailContainerView: View {
         }
         .onChange(of: currentItem == nil) { _, missing in
             if missing {
-                dismiss()
+                if showsVaultItem {
+                    splitViewModel.closeVaultItem(store: store)
+                } else {
+                    dismiss()
+                }
             }
         }
     }
 
     private func keepSelected() {
-        splitViewModel.keepItemDetailSelected(id: itemId, isVisible: isVisible, store: store)
+        if showsVaultItem {
+            splitViewModel.keepVaultItemDetailSelected(id: itemId, isVisible: isVisible, store: store)
+        } else {
+            splitViewModel.keepItemDetailSelected(id: itemId, isVisible: isVisible, store: store)
+        }
     }
 }
 

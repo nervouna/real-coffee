@@ -21,10 +21,10 @@ struct iOSVaultListView: View {
     var body: some View {
         if horizontalSizeClass == .regular {
             NavigationSplitView(columnVisibility: $columnVisibility) {
-                vaultList(selection: $splitViewModel.selectedItemId)
+                vaultList(selection: $splitViewModel.openVaultItemId)
             } detail: {
-                if let itemId = splitViewModel.selectedItemId {
-                    itemDetail(itemId: itemId, keepsSelectionWhenHidden: true)
+                if let itemId = splitViewModel.openVaultItemId {
+                    itemDetail(itemId: itemId)
                         .id(itemId)
                 } else {
                     ContentUnavailableView("No Item Selected", systemImage: "lock.rectangle.stack")
@@ -32,22 +32,25 @@ struct iOSVaultListView: View {
             }
             .navigationSplitViewStyle(.balanced)
         } else {
-            NavigationStack {
+            NavigationStack(path: Binding(
+                get: { splitViewModel.compactVaultPath },
+                set: { splitViewModel.setCompactVaultPath($0, store: store) }
+            )) {
                 vaultList(selection: nil)
                     .navigationDestination(for: String.self) { itemId in
-                        itemDetail(itemId: itemId, keepsSelectionWhenHidden: false)
+                        itemDetail(itemId: itemId)
                     }
             }
         }
     }
 
-    private func itemDetail(itemId: String, keepsSelectionWhenHidden: Bool) -> some View {
+    private func itemDetail(itemId: String) -> some View {
         iOSItemDetailContainerView(
             store: store,
             splitViewModel: splitViewModel,
             clipboardBanner: clipboardBanner,
             itemId: itemId,
-            keepsSelectionWhenHidden: keepsSelectionWhenHidden
+            showsVaultItem: true
         )
     }
 
@@ -153,7 +156,7 @@ struct iOSVaultListView: View {
                 mode: mode,
                 initialFolderId: splitViewModel.selectedFolderId
             ) { saved in
-                splitViewModel.selectedItemId = saved.id
+                splitViewModel.openVaultItemId = saved.id
             }
         }
     }

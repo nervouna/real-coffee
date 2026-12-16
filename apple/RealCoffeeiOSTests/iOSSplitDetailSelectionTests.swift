@@ -39,9 +39,9 @@ struct iOSSplitDetailSelectionTests {
         viewModel: VaultSplitViewModel,
         store: VaultStore
     ) {
-        viewModel.selectedItemId = id
+        viewModel.openVaultItemId = id
         if let shown {
-            viewModel.keepItemDetailSelected(id: shown, isVisible: true, store: store)
+            viewModel.keepVaultItemDetailSelected(id: shown, isVisible: true, store: store)
         }
         if newDetailAppearsFirst {
             viewModel.openItemDetail(id: id)
@@ -54,7 +54,24 @@ struct iOSSplitDetailSelectionTests {
             }
             viewModel.openItemDetail(id: id)
         }
-        viewModel.keepItemDetailSelected(id: id, isVisible: true, store: store)
+        viewModel.keepVaultItemDetailSelected(id: id, isVisible: true, store: store)
+    }
+
+    @MainActor
+    private static func moveDetail(
+        _ id: String,
+        newDetailAppearsFirst: Bool,
+        viewModel: VaultSplitViewModel,
+        store: VaultStore
+    ) {
+        if newDetailAppearsFirst {
+            viewModel.openItemDetail(id: id)
+            viewModel.hideItemDetail(id: id, store: store)
+        } else {
+            viewModel.hideItemDetail(id: id, store: store)
+            viewModel.openItemDetail(id: id)
+        }
+        viewModel.keepVaultItemDetailSelected(id: id, isVisible: true, store: store)
     }
 
     @MainActor
@@ -114,15 +131,19 @@ struct iOSSplitDetailSelectionTests {
         try await store.lock()
         viewModel.closeLockedVault()
         #expect(viewModel.selectedItemId == nil)
-        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: store)
+        #expect(viewModel.openVaultItemId == nil)
+        #expect(viewModel.compactVaultPath.isEmpty)
+        viewModel.keepVaultItemDetailSelected(id: "bank", isVisible: true, store: store)
         if !detailHiddenBeforeLock {
             viewModel.hideItemDetail(id: "bank", store: store)
         }
         #expect(viewModel.selectedItemId == nil)
+        #expect(viewModel.openVaultItemId == nil)
         #expect(viewModel.presentedEditorMode == nil)
 
         try await store.unlockWithPassword(Self.masterPassword)
         #expect(viewModel.selectedItemId == nil)
+        #expect(viewModel.openVaultItemId == nil)
         let bankAfterUnlock = try Self.bank(in: store)
         #expect(!viewModel.isRevealed(bankAfterUnlock, store: store))
 
@@ -150,8 +171,9 @@ struct iOSSplitDetailSelectionTests {
         #expect(harness.pasteboard.string == nil)
 
         viewModel.openItemDetail(id: "bank")
-        viewModel.keepItemDetailSelected(id: "bank", isVisible: true, store: store)
+        viewModel.keepVaultItemDetailSelected(id: "bank", isVisible: true, store: store)
         #expect(viewModel.selectedItemId == "bank")
+        #expect(viewModel.openVaultItemId == "bank")
         #expect(viewModel.selectedItem(in: store)?.id == "bank")
         #expect(viewModel.revealedItem(bank, store: store) == nil)
         await Self.revealWithMasterPassword(bank, viewModel: viewModel, store: store)
@@ -177,5 +199,133 @@ struct iOSSplitDetailSelectionTests {
         viewModel.hideItemDetail(id: "bank", store: store)
         #expect(viewModel.selectedItemId == "bank")
         #expect(!viewModel.isRevealed(bank, store: store))
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor
+    func goingFromRegularToCompactKeepsTheOpenItemPushedButHidesTheRepromptItemAgain(
+        newDetailAppearsFirst: Bool
+    ) async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        let bank = try Self.bank(in: store)
+        Self.selectRow("bank", replacing: nil, newDetailAppearsFirst: true, viewModel: viewModel, store: store)
+        await Self.revealWithMasterPassword(bank, viewModel: viewModel, store: store)
+
+        #expect(viewModel.compactVaultPath == ["bank"])
+        Self.moveDetail("bank", newDetailAppearsFirst: newDetailAppearsFirst, viewModel: viewModel, store: store)
+
+        #expect(viewModel.compactVaultPath == ["bank"])
+        #expect(viewModel.selectedItemId == "bank")
+        #expect(viewModel.revealedItem(bank, store: store) == nil)
+        #expect(!viewModel.copySecret("bank-password-123", of: bank, store: store))
+        await Self.revealWithMasterPassword(bank, viewModel: viewModel, store: store)
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor
+    func goingFromCompactToRegularKeepsTheOpenItemInTheDetailColumnButHidesTheRepromptItemAgain(
+        newDetailAppearsFirst: Bool
+    ) async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        let bank = try Self.bank(in: store)
+        viewModel.setCompactVaultPath(["bank"], store: store)
+        viewModel.openItemDetail(id: "bank")
+        await Self.revealWithMasterPassword(bank, viewModel: viewModel, store: store)
+
+        Self.moveDetail("bank", newDetailAppearsFirst: newDetailAppearsFirst, viewModel: viewModel, store: store)
+
+        #expect(viewModel.openVaultItemId == "bank")
+        #expect(viewModel.selectedItemId == "bank")
+        #expect(viewModel.revealedItem(bank, store: store) == nil)
+        await Self.revealWithMasterPassword(bank, viewModel: viewModel, store: store)
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor
+    func theCompactBackButtonClosesTheItemAndHidesTheRepromptItemAgain(
+        detailReactsBeforeDisappearing: Bool
+    ) async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        let bank = try Self.bank(in: store)
+        viewModel.setCompactVaultPath(["bank"], store: store)
+        viewModel.openItemDetail(id: "bank")
+        await Self.revealWithMasterPassword(bank, viewModel: viewModel, store: store)
+
+        viewModel.setCompactVaultPath([], store: store)
+        if detailReactsBeforeDisappearing {
+            viewModel.keepVaultItemDetailSelected(id: "bank", isVisible: true, store: store)
+            viewModel.hideItemDetail(id: "bank", store: store)
+        } else {
+            viewModel.hideItemDetail(id: "bank", store: store)
+            viewModel.keepVaultItemDetailSelected(id: "bank", isVisible: false, store: store)
+        }
+
+        #expect(viewModel.compactVaultPath.isEmpty)
+        #expect(viewModel.openVaultItemId == nil)
+        #expect(viewModel.selectedItemId == nil)
+        #expect(!viewModel.isRevealed(bank, store: store))
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor
+    func openingAnotherItemInWatchtowerDoesNotTakeTheVaultItemAway(compact: Bool) async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        let bank = try Self.bank(in: store)
+        if compact {
+            viewModel.setCompactVaultPath(["bank"], store: store)
+            viewModel.openItemDetail(id: "bank")
+        } else {
+            Self.selectRow("bank", replacing: nil, newDetailAppearsFirst: true, viewModel: viewModel, store: store)
+        }
+        await Self.revealWithMasterPassword(bank, viewModel: viewModel, store: store)
+
+        viewModel.hideItemDetail(id: "bank", store: store)
+        viewModel.openItemDetail(id: "github")
+        viewModel.keepVaultItemDetailSelected(id: "bank", isVisible: false, store: store)
+        viewModel.leaveItemDetail(id: "github", store: store)
+        viewModel.keepVaultItemDetailSelected(id: "bank", isVisible: false, store: store)
+        #expect(viewModel.openVaultItemId == "bank")
+        #expect(viewModel.compactVaultPath == ["bank"])
+
+        viewModel.openItemDetail(id: "bank")
+        viewModel.keepVaultItemDetailSelected(id: "bank", isVisible: true, store: store)
+        #expect(viewModel.selectedItemId == "bank")
+        #expect(viewModel.revealedItem(bank, store: store) == nil)
+        await Self.revealWithMasterPassword(bank, viewModel: viewModel, store: store)
+    }
+
+    @Test
+    @MainActor
+    func movingTheOpenItemToTrashKeepsItOpenAndDeletingItForGoodClosesIt() async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        viewModel.setCompactVaultPath(["bank"], store: store)
+        viewModel.openItemDetail(id: "bank")
+
+        await viewModel.softDelete(id: "bank", store: store)
+        viewModel.keepVaultItemDetailSelected(id: "bank", isVisible: true, store: store)
+        #expect(viewModel.compactVaultPath == ["bank"])
+        #expect(viewModel.selectedItemId == "bank")
+
+        await viewModel.deletePermanently(id: "bank", store: store)
+        viewModel.keepVaultItemDetailSelected(id: "bank", isVisible: true, store: store)
+        viewModel.closeVaultItem(store: store)
+        #expect(viewModel.compactVaultPath.isEmpty)
+        #expect(viewModel.openVaultItemId == nil)
+        #expect(viewModel.selectedItemId == nil)
     }
 }
