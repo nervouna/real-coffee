@@ -227,6 +227,29 @@ struct iOSRepromptGateTests {
         try await Self.expectCorrectPasswordUnlocks("bank", viewModel: viewModel, harness: harness)
     }
 
+    @Test
+    @MainActor
+    func coveringARevealedDetailWithLargeTypeKeepsItSelectedAndVerified() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.repromptBank()])
+        defer { harness.cleanup() }
+        let viewModel = VaultSplitViewModel()
+        viewModel.openItemDetail(id: "bank")
+        try await Self.reveal("bank", viewModel: viewModel, harness: harness)
+        let bank = try Self.item("bank", in: harness.store)
+        let password = try #require(viewModel.largeTypeField(id: "password", of: bank))
+
+        viewModel.showInLargeType(password, of: bank, store: harness.store)
+        viewModel.leaveItemDetail(id: "bank", store: harness.store)
+        #expect(viewModel.selectedItemId == "bank")
+        #expect(viewModel.presentedLargeType(store: harness.store) == LargeTypeValue(label: "Password", value: "bank-password-123"))
+        #expect(viewModel.isRevealed(bank, store: harness.store))
+
+        viewModel.dismissLargeType()
+        viewModel.leaveItemDetail(id: "bank", store: harness.store)
+        #expect(viewModel.selectedItemId == nil)
+        #expect(!viewModel.isRevealed(bank, store: harness.store))
+    }
+
     @Test(arguments: [true, false])
     @MainActor
     func returningToAnItemAfterAnotherDetailWasPushedLetsTheRightPasswordUnlockIt(
