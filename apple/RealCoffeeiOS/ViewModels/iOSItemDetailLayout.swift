@@ -107,7 +107,11 @@ extension VaultSplitViewModel {
         guard openVaultItemId == id else {
             return
         }
-        keepItemDetailSelected(id: id, isVisible: isVisible, store: store)
+        if isVisible, store.status == .unlocked, selectedItemId != nil {
+            openItemDetail(id: id)
+        } else {
+            keepItemDetailSelected(id: id, isVisible: isVisible, store: store)
+        }
     }
 
     func keepItemDetailSelected(id: String, isVisible: Bool, store: VaultStore) {

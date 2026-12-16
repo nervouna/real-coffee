@@ -328,4 +328,24 @@ struct iOSSplitDetailSelectionTests {
         #expect(viewModel.openVaultItemId == nil)
         #expect(viewModel.selectedItemId == nil)
     }
+
+    @Test
+    @MainActor
+    func restoringAnotherItemFromTheTrashListLetsTheRightPasswordUnlockTheShownItem() async throws {
+        let harness = try await Self.signedInHarness()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let viewModel = VaultSplitViewModel()
+        let bank = try Self.bank(in: store)
+        await viewModel.softDelete(id: "github", store: store)
+        Self.selectRow("bank", replacing: nil, newDetailAppearsFirst: true, viewModel: viewModel, store: store)
+
+        await viewModel.restore(id: "github", store: store)
+        viewModel.keepVaultItemDetailSelected(id: "bank", isVisible: true, store: store)
+
+        #expect(viewModel.openVaultItemId == "bank")
+        #expect(viewModel.selectedItemId == "bank")
+        #expect(viewModel.revealedItem(bank, store: store) == nil)
+        await Self.revealWithMasterPassword(bank, viewModel: viewModel, store: store)
+    }
 }

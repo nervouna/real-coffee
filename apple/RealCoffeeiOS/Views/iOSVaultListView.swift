@@ -156,7 +156,11 @@ struct iOSVaultListView: View {
                 mode: mode,
                 initialFolderId: splitViewModel.selectedFolderId
             ) { saved in
-                splitViewModel.openVaultItemId = saved.id
+                if horizontalSizeClass == .regular {
+                    splitViewModel.openVaultItemId = saved.id
+                } else {
+                    splitViewModel.selectedItemId = saved.id
+                }
             }
         }
     }
