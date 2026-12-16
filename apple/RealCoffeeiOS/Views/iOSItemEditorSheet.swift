@@ -40,6 +40,7 @@ struct iOSItemEditorSheet: View {
                             Text("Card").tag(FfiCipherType.card)
                             Text("Identity").tag(FfiCipherType.identity)
                             Text("Secure Note").tag(FfiCipherType.secureNote)
+                            Text("SSH Key").tag(FfiCipherType.sshKey)
                         }
                     }
                     TextField("Name", text: $viewModel.name)
@@ -62,7 +63,11 @@ struct iOSItemEditorSheet: View {
                     cardSection
                 case .identity:
                     identitySections
-                case .secureNote, .sshKey, .other:
+                case .sshKey:
+                    if !viewModel.isEditing {
+                        sshKeySection
+                    }
+                case .secureNote, .other:
                     EmptyView()
                 }
 
@@ -217,6 +222,55 @@ struct iOSItemEditorSheet: View {
             get: { viewModel.expiry.flatMap(ItemEditorViewModel.expiryDate(from:)) ?? .now },
             set: { viewModel.expiry = ItemEditorViewModel.expiryString(from: $0) }
         )
+    }
+
+    private var sshKeySection: some View {
+        Section("SSH Key") {
+            if viewModel.sshPrivateKey.isEmpty {
+                SecureField(
+                    "Private Key",
+                    text: Binding(
+                        get: { viewModel.sshPrivateKey },
+                        set: { viewModel.setSshPrivateKey($0) }
+                    )
+                )
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            } else {
+                HStack {
+                    LabeledContent("Private Key") {
+                        Text(String(repeating: "\u{2022}", count: 12))
+                            .lineLimit(1)
+                    }
+                    Button("Clear") {
+                        viewModel.setSshPrivateKey("")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            Button("Generate") {
+                viewModel.generateSshKey()
+            }
+            if let error = viewModel.sshKeyError {
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+            }
+            if let publicKey = viewModel.sshPublicKey {
+                LabeledContent("Public Key") {
+                    Text(publicKey)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            if let fingerprint = viewModel.sshFingerprint {
+                LabeledContent("Fingerprint") {
+                    Text(fingerprint)
+                        .textSelection(.enabled)
+                }
+            }
+        }
     }
 
     private var cardSection: some View {

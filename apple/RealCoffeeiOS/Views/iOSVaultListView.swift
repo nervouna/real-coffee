@@ -225,6 +225,11 @@ struct iOSVaultListView: View {
             } label: {
                 Label("New Secure Note", systemImage: "note.text")
             }
+            Button {
+                splitViewModel.presentedEditorMode = .create(.sshKey)
+            } label: {
+                Label("New SSH Key", systemImage: "terminal")
+            }
             Divider()
             Button {
                 splitViewModel.newFolderName = ""
