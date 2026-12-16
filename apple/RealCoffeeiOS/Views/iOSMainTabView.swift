@@ -57,6 +57,9 @@ struct iOSMainTabView: View {
             }
             .tag(iOSTab.settings)
         }
+        .onAppear {
+            splitViewModel.refreshUsageSnapshot(in: store)
+        }
         .safeAreaInset(edge: .bottom) {
             ClipboardCountdownBanner(store: store, controller: clipboardBanner)
         }
