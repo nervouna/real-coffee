@@ -483,6 +483,41 @@ test("standalone: a capture from the signed-in server's origin is refused and ne
   assert.equal(stashed.ok, true);
 });
 
+for (const refusedStatus of ["locked", "unlocked"] as const) {
+  test(`standalone: a capture is refused when the status is ${refusedStatus} with no server url`, async () => {
+    const status: { current: VaultStatus } = {
+      current: { ...unlockedStatus(), status: refusedStatus, baseUrl: null },
+    };
+    const { router } = await makeRouter({ status });
+    const capture = { title: "Login", username: "octocat", password: "captured-secret" };
+
+    const refused = await router.handleRuntimeMessage(
+      { type: "vault:stashCapture", capture },
+      contentSender(),
+    );
+    assert.equal(refused.ok, false);
+    if (!refused.ok) {
+      assert.equal(refused.error.code, "forbidden");
+    }
+    const taken = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, contentSender());
+    assert.equal(taken.ok && taken.result.capture, null);
+  });
+}
+
+test("standalone: a capture is accepted when the status is signedOut with no server url", async () => {
+  const status: { current: VaultStatus } = {
+    current: { ...unlockedStatus(), status: "signedOut", email: null, baseUrl: null },
+  };
+  const { router } = await makeRouter({ status });
+  const capture = { title: "Login", username: "octocat", password: "captured-secret" };
+
+  const stashed = await router.handleRuntimeMessage(
+    { type: "vault:stashCapture", capture },
+    contentSender(),
+  );
+  assert.equal(stashed.ok, true);
+});
+
 test("standalone: a capture kept while signed out is dropped once that origin becomes the signed-in server", async () => {
   const status: { current: VaultStatus } = {
     current: { ...unlockedStatus(), status: "signedOut", email: null, baseUrl: null },

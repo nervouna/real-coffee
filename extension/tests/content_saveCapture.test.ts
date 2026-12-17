@@ -513,6 +513,35 @@ test("a disabled capture keeps nothing typed and sends nothing when the form goe
   }
 });
 
+test("switching capture off clears the tracked form so re-enabling never sends it", async () => {
+  const restore = installDomGlobals();
+  try {
+    const doc = new MockDocument();
+    const { form, pass, passNode } = buildPasswordOnlyForm(doc);
+    const requests: RuntimeRequest[] = [];
+    let enabled = true;
+    const controller = new SaveCaptureController(doc as unknown as Document, {
+      sendRuntimeMessage: recordingSender(requests, () => ({ ok: true, result: { stashed: true } })),
+      isEnabled: () => enabled,
+    });
+    controller.attach();
+
+    pass.value = "master-password-canary";
+    passNode.dispatchEvent(new MockEvent("input", { bubbles: true }));
+    enabled = false;
+    form.remove();
+    await settle();
+    enabled = true;
+    doc.body.appendChild(doc.createElement("div"));
+    await settle();
+
+    assert.deepEqual(requests.map((r) => r.type), []);
+    controller.destroy();
+  } finally {
+    restore();
+  }
+});
+
 function itemsSender(items: VaultItem[]) {
   return async <K extends RuntimeRequest["type"]>(
     request: Extract<RuntimeRequest, { type: K }>,
