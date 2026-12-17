@@ -26,6 +26,7 @@ struct ItemDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .moveToTrashConfirmation(splitViewModel, store: store, origin: .detail)
         .confirmationDialog(
             "Permanently delete \"\(item.name)\"?",
             isPresented: $isConfirmingPermanentDelete,
@@ -175,9 +176,7 @@ private struct ItemDetailHeader: View {
                     .disabled(!splitViewModel.canEdit(item, store: store))
 
                     Button(role: .destructive) {
-                        Task {
-                            await splitViewModel.softDelete(id: item.id, store: store)
-                        }
+                        splitViewModel.requestTrash(item, from: .detail)
                     } label: {
                         Image(systemName: "trash")
                     }

@@ -35,6 +35,17 @@ enum ItemEditorMode: Identifiable {
     }
 }
 
+enum TrashRequestOrigin: Equatable {
+    case list
+    case detail
+}
+
+struct PendingTrash: Equatable {
+    let id: String
+    let name: String
+    let origin: TrashRequestOrigin
+}
+
 @MainActor
 @Observable
 final class VaultSplitViewModel {
@@ -62,6 +73,7 @@ final class VaultSplitViewModel {
     var isGeneratorPresented: Bool = false
     var presentedEditorMode: ItemEditorMode?
     var errorMessage: String?
+    private(set) var pendingTrash: PendingTrash?
     var repromptPassword: String = ""
     private(set) var repromptErrorMessage: String?
     private(set) var isVerifyingReprompt: Bool = false
@@ -587,6 +599,19 @@ final class VaultSplitViewModel {
         } catch {
             errorMessage = AuthViewModel.describeError(error)
         }
+    }
+
+    func requestTrash(_ item: FfiVaultItem, from origin: TrashRequestOrigin) {
+        pendingTrash = PendingTrash(id: item.id, name: item.name, origin: origin)
+    }
+
+    func cancelTrash() {
+        pendingTrash = nil
+    }
+
+    func takePendingTrash() -> PendingTrash? {
+        defer { pendingTrash = nil }
+        return pendingTrash
     }
 
     func softDelete(id: String, store: VaultStore) async {

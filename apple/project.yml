@@ -165,6 +165,7 @@ targets:
       - path: RealCoffeeApp/ViewModels/ItemEditorViewModel.swift
       - path: RealCoffeeApp/ViewModels/ApiCredentialPresentation.swift
       - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift
+      - path: RealCoffeeApp/Views/MoveToTrashConfirmation.swift
     dependencies:
       - package: RealCoffeeKit
       - target: RealCoffeeiOSAutoFill
