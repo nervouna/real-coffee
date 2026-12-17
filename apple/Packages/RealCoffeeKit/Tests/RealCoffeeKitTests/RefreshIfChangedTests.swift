@@ -442,6 +442,169 @@ struct RefreshIfChangedTests {
 
     @Test
     @MainActor
+    func aRefreshStartedWhileAnotherOpensTheEngineIsRefusedAndTheEngineSeesOneRefresh() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        _ = try await Self.unlockedStore(fixture, engine: engine)
+        engine.serverItems = [Self.login("new")]
+        let factoryGate = OneShotGate()
+        defer { factoryGate.open() }
+        let store = fixture.makeStore(engine: engine, factoryGate: factoryGate)
+
+        let first = Task { @MainActor in
+            try await store.refreshIfChanged()
+        }
+        try await factoryGate.waitUntilEntered()
+        let watchdog = Watchdog(after: 2) { factoryGate.open() }
+        await #expect(throws: VaultStoreError.syncAlreadyInProgress) {
+            try await store.refreshIfChanged()
+        }
+        let refusalWaited = watchdog.cancel()
+        factoryGate.open()
+
+        #expect(try await first.value)
+        #expect(!refusalWaited)
+        #expect(factoryGate.enteredCount == 1)
+        #expect(engine.syncIfChangedCallCount == 1)
+        #expect(!store.syncInProgress)
+    }
+
+    @Test
+    @MainActor
+    func aManualSyncStartedWhileARefreshOpensTheEngineWaitsForItAfterARefusedRefreshAndThenSyncsOnce() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        _ = try await Self.unlockedStore(fixture, engine: engine)
+        engine.serverItems = [Self.login("new")]
+        let factoryGate = OneShotGate()
+        defer { factoryGate.open() }
+        let store = fixture.makeStore(engine: engine, factoryGate: factoryGate)
+
+        let first = Task { @MainActor in
+            try await store.refreshIfChanged()
+        }
+        try await factoryGate.waitUntilEntered()
+        let refusalWatchdog = Watchdog(after: 2) { factoryGate.open() }
+        await #expect(throws: VaultStoreError.syncAlreadyInProgress) {
+            try await store.refreshIfChanged()
+        }
+        let refusalWaited = refusalWatchdog.cancel()
+        let watchdog = Watchdog(after: 0.3) { factoryGate.open() }
+        defer { watchdog.cancel() }
+        let summary = try await store.sync()
+
+        #expect(try await first.value)
+        #expect(!refusalWaited)
+        #expect(summary.ciphers == 1)
+        #expect(engine.syncIfChangedCallCount == 1)
+        #expect(engine.syncCallCount == 1)
+        #expect(!store.syncInProgress)
+    }
+
+    @Test
+    @MainActor
+    func aRefreshStartedWhileAManualSyncOpensTheEngineIsRefusedAndCallsNothing() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        _ = try await Self.unlockedStore(fixture, engine: engine)
+        let factoryGate = OneShotGate()
+        defer { factoryGate.open() }
+        let store = fixture.makeStore(engine: engine, factoryGate: factoryGate)
+
+        let sync = Task { @MainActor in
+            try await store.sync()
+        }
+        try await factoryGate.waitUntilEntered()
+        let watchdog = Watchdog(after: 2) { factoryGate.open() }
+        await #expect(throws: VaultStoreError.syncAlreadyInProgress) {
+            try await store.refreshIfChanged()
+        }
+        let refusalWaited = watchdog.cancel()
+        factoryGate.open()
+        _ = try await sync.value
+
+        #expect(!refusalWaited)
+        #expect(factoryGate.enteredCount == 1)
+        #expect(engine.syncIfChangedCallCount == 0)
+        #expect(engine.syncCallCount == 1)
+        #expect(!store.syncInProgress)
+    }
+
+    @Test
+    @MainActor
+    func aRefreshWhoseEngineOpeningOutlivesASignOutAndASignInLeavesTheNextSessionFreeToSync() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        _ = try await Self.unlockedStore(fixture, engine: engine)
+        let factoryGate = OneShotGate(holdsFirstPassOnly: true)
+        defer { factoryGate.open() }
+        let store = fixture.makeStore(engine: engine, factoryGate: factoryGate)
+
+        let oldRefresh = Task { @MainActor in
+            try await store.refreshIfChanged()
+        }
+        try await factoryGate.waitUntilEntered()
+        try await store.signOut()
+        try await fixture.signIn(store)
+        factoryGate.open()
+
+        await #expect(throws: FfiError.SignedOut) {
+            try await oldRefresh.value
+        }
+        #expect(!store.syncInProgress)
+        _ = try await store.sync()
+        #expect(engine.syncIfChangedCallCount == 0)
+        #expect(engine.syncCallCount == 1)
+        #expect(!store.syncInProgress)
+    }
+
+    @Test
+    @MainActor
+    func aRefreshWhoseEngineOpeningEndsDuringTheNextSessionsRefreshDoesNotFreeIt() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        _ = try await Self.unlockedStore(fixture, engine: engine)
+        let factoryGate = OneShotGate(holdsFirstPassOnly: true)
+        let newRefreshGate = OneShotGate()
+        defer {
+            factoryGate.open()
+            newRefreshGate.open()
+        }
+        let store = fixture.makeStore(engine: engine, factoryGate: factoryGate)
+
+        let oldRefresh = Task { @MainActor in
+            try await store.refreshIfChanged()
+        }
+        try await factoryGate.waitUntilEntered()
+        try await store.signOut()
+        try await fixture.signIn(store)
+        engine.syncIfChangedGate = newRefreshGate
+        let newRefresh = Task { @MainActor in
+            try await store.refreshIfChanged()
+        }
+        try await newRefreshGate.waitUntilEntered()
+        factoryGate.open()
+        await #expect(throws: FfiError.SignedOut) {
+            try await oldRefresh.value
+        }
+
+        try #require(store.syncInProgress)
+        await #expect(throws: VaultStoreError.syncAlreadyInProgress) {
+            try await store.refreshIfChanged()
+        }
+        newRefreshGate.open()
+        _ = try await newRefresh.value
+        #expect(engine.syncIfChangedCallCount == 1)
+        #expect(!store.syncInProgress)
+    }
+
+    @Test
+    @MainActor
     func anUnlockReturnsWhileARefreshHangs() async throws {
         let fixture = SharedStoreFixture()
         defer { fixture.tearDown() }

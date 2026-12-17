@@ -1116,12 +1116,20 @@ public final class VaultStore {
         }
         let epoch = sessionEpoch
         let session = accountSession
-        let activeEngine = try await resolveEngineForSession()
-        guard session == accountSession, status != .signedOut else {
-            throw FfiError.SignedOut
+        syncInProgress = true
+        let activeEngine: any FfiVaultEngineProtocol
+        do {
+            activeEngine = try await resolveEngineForSession()
+            guard session == accountSession, status != .signedOut else {
+                throw FfiError.SignedOut
+            }
+        } catch {
+            if session == accountSession {
+                syncInProgress = false
+            }
+            throw error
         }
 
-        syncInProgress = true
         defer {
             if session == accountSession {
                 syncInProgress = false

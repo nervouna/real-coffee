@@ -6,6 +6,11 @@ final class OneShotGate: @unchecked Sendable {
     private let condition = NSCondition()
     private var isOpen = false
     private var entered = 0
+    private let holdsFirstPassOnly: Bool
+
+    init(holdsFirstPassOnly: Bool = false) {
+        self.holdsFirstPassOnly = holdsFirstPassOnly
+    }
 
     var enteredCount: Int {
         condition.withLock { entered }
@@ -16,6 +21,9 @@ final class OneShotGate: @unchecked Sendable {
         defer { condition.unlock() }
         entered += 1
         condition.broadcast()
+        if holdsFirstPassOnly && entered > 1 {
+            return
+        }
         while !isOpen {
             condition.wait()
         }
