@@ -77,15 +77,22 @@ struct RealCoffeeiOSApp: App {
                 authViewModel.syncFromStore(store)
                 await lifecycleCoordinator.triggerAutoBiometricUnlockIfActive(authViewModel: authViewModel)
             }
-            .onChange(of: scenePhase) { _, newPhase in
+            .onChange(of: scenePhase, initial: true) { oldPhase, newPhase in
                 guard !isRunningUnitTests else {
                     return
                 }
                 Task {
-                    await lifecycleCoordinator.handleScenePhaseChange(
-                        newPhase,
-                        authViewModel: authViewModel
-                    )
+                    if oldPhase == newPhase {
+                        await lifecycleCoordinator.handleInitialScenePhase(
+                            newPhase,
+                            authViewModel: authViewModel
+                        )
+                    } else {
+                        await lifecycleCoordinator.handleScenePhaseChange(
+                            newPhase,
+                            authViewModel: authViewModel
+                        )
+                    }
                 }
             }
         }

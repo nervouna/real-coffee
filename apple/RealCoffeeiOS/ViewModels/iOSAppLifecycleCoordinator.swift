@@ -176,6 +176,14 @@ final class iOSAppLifecycleCoordinator {
         }
     }
 
+    func handleInitialScenePhase(_ phase: ScenePhase, authViewModel: AuthViewModel) async {
+        guard phaseGeneration == 0 else {
+            return
+        }
+        isSceneActive = phase == .active
+        await triggerAutoBiometricUnlockIfActive(authViewModel: authViewModel)
+    }
+
     func triggerAutoBiometricUnlockIfActive(authViewModel: AuthViewModel) async {
         guard isSceneActive, let store, store.status == .locked else {
             return

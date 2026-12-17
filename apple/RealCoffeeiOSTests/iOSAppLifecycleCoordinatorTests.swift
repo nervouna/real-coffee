@@ -379,6 +379,123 @@ struct iOSAppLifecycleCoordinatorTests {
     }
 
     @Test
+    @MainActor
+    func coldLaunchWhoseBootstrapFinishesBeforeTheSceneBecomesActivePromptsOnceOnActivation() async throws {
+        let launch = try await LockedVaultLaunch.make()
+        defer { launch.cleanup() }
+        let auth = AuthViewModel()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: launch.store,
+            userDefaults: launch.harness.userDefaults
+        )
+
+        await coordinator.handleInitialScenePhase(.inactive, authViewModel: auth)
+        try await launch.store.bootstrap()
+        #expect(launch.store.status == .locked)
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+        #expect(auth.biometricUnlockAttemptCount == 0)
+
+        await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+
+        #expect(auth.biometricUnlockAttemptCount == 1)
+        #expect(launch.store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func coldLaunchWhoseSceneBecomesActiveBeforeBootstrapFinishesPromptsOnceAfterBootstrap() async throws {
+        let launch = try await LockedVaultLaunch.make()
+        defer { launch.cleanup() }
+        let auth = AuthViewModel()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: launch.store,
+            userDefaults: launch.harness.userDefaults
+        )
+
+        await coordinator.handleInitialScenePhase(.inactive, authViewModel: auth)
+        await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+        #expect(auth.biometricUnlockAttemptCount == 0)
+
+        try await launch.store.bootstrap()
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+
+        #expect(auth.biometricUnlockAttemptCount == 1)
+        #expect(launch.store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func coldLaunchIntoAnAlreadyActiveScenePromptsOnceWithoutAnyPhaseChange() async throws {
+        let launch = try await LockedVaultLaunch.make()
+        defer { launch.cleanup() }
+        let cover = RecordingPrivacyCover()
+        let auth = AuthViewModel()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: launch.store,
+            userDefaults: launch.harness.userDefaults,
+            privacyCover: cover
+        )
+
+        await coordinator.handleInitialScenePhase(.active, authViewModel: auth)
+        #expect(auth.biometricUnlockAttemptCount == 0)
+
+        try await launch.store.bootstrap()
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+
+        #expect(auth.biometricUnlockAttemptCount == 1)
+        #expect(launch.store.status == .unlocked)
+        #expect(cover.showCount == 0)
+        #expect(!coordinator.isPrivacyCoverVisible)
+        #expect(coordinator.backgroundedAt == nil)
+    }
+
+    @Test
+    @MainActor
+    func activeInitialPhaseDeliveredAfterBootstrapPromptsOnce() async throws {
+        let launch = try await LockedVaultLaunch.make()
+        defer { launch.cleanup() }
+        let auth = AuthViewModel()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: launch.store,
+            userDefaults: launch.harness.userDefaults
+        )
+
+        try await launch.store.bootstrap()
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+        #expect(auth.biometricUnlockAttemptCount == 0)
+
+        await coordinator.handleInitialScenePhase(.active, authViewModel: auth)
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+
+        #expect(auth.biometricUnlockAttemptCount == 1)
+        #expect(launch.store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func initialPhaseArrivingAfterAPhaseChangeIsIgnored() async throws {
+        let launch = try await LockedVaultLaunch.make()
+        defer { launch.cleanup() }
+        let auth = AuthViewModel()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: launch.store,
+            userDefaults: launch.harness.userDefaults
+        )
+        try await launch.store.bootstrap()
+
+        await coordinator.handleScenePhaseChange(.background, authViewModel: auth)
+        await coordinator.handleInitialScenePhase(.active, authViewModel: auth)
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+
+        #expect(auth.biometricUnlockAttemptCount == 0)
+        #expect(!coordinator.isSceneActive)
+        #expect(launch.store.status == .locked)
+    }
+
+    @Test
     func hostBundleEmitsRCAppIdentifierPrefixInfoPlistKey() {
         #expect((Bundle.main.infoDictionary?["RCAppIdentifierPrefix"] as? String) != nil)
     }
@@ -387,6 +504,37 @@ struct iOSAppLifecycleCoordinatorTests {
     func unsignedTestBuildEnablesStorageFallbackThroughInfoPlist() {
         #expect(Bundle.main.infoDictionary?["RCAllowStorageFallback"] as? String == "YES")
         #expect(StorageFallbackPolicy.bundleDefault == .allowed)
+    }
+}
+
+private struct LockedVaultLaunch {
+    let previousRun: iOSTestStoreHarness
+    let harness: iOSTestStoreHarness
+
+    var store: VaultStore { harness.store }
+
+    @MainActor
+    static func make() async throws -> LockedVaultLaunch {
+        let previousRun = iOSTestStoreHarness.make()
+        _ = try await previousRun.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await previousRun.store.lock()
+        let harness = iOSTestStoreHarness.make(
+            engine: previousRun.engine,
+            keychainBackend: previousRun.keychainBackend,
+            biometrics: previousRun.biometrics,
+            defaultsSuiteName: previousRun.defaultsSuiteName
+        )
+        return LockedVaultLaunch(previousRun: previousRun, harness: harness)
+    }
+
+    @MainActor
+    func cleanup() {
+        harness.cleanup()
+        previousRun.cleanup()
     }
 }
 
