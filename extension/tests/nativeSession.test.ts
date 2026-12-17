@@ -52,7 +52,7 @@ function standaloneVault(standaloneStatus: "signedOut" | "locked" = "signedOut")
     transport: "wasm",
     nativeAvailable: false,
     email: null,
-    baseUrl: null,
+    baseUrl: standaloneStatus === "signedOut" ? null : "https://standalone.example",
     canUnlockWithBiometrics: false,
     lastSyncAt: null,
     version: null,
@@ -451,7 +451,7 @@ test("in auto mode without a native host a stashed capture survives the failed p
     }
     await flushMicrotasks();
   }
-  assert.equal(factory.hosts.length, 2);
+  assert.equal(factory.hosts.length, 3);
   assert.equal(nativeClient.isConnected(), false);
   assert.equal(await takeCapturedUsername(router), "octocat");
 });
@@ -508,4 +508,42 @@ test("in native mode a status read alone makes host disconnects clear pending ca
   factory.current.port.exit();
   await flushMicrotasks();
   assert.equal(await takeCapturedUsername(router), null);
+});
+
+test("native: a capture from the signed-in server's origin is refused and never kept", async () => {
+  const { router } = await makeRouter("native");
+  const capture = { title: "Vaultwarden", username: "", password: SECRET };
+  const server = pageSender("https://native.example/#/lock");
+
+  const policy = await router.handleRuntimeMessage({ type: "vault:getCapturePolicy" }, server);
+  assert.equal(policy.ok && policy.result.allowed, false);
+  const refused = await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, server);
+  assert.equal(refused.ok, false);
+  if (!refused.ok) {
+    assert.equal(refused.error.code, "forbidden");
+  }
+  const taken = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, server);
+  assert.equal(taken.ok && taken.result.capture, null);
+
+  const allowed = await router.handleRuntimeMessage({ type: "vault:getCapturePolicy" }, pageSender());
+  assert.equal(allowed.ok && allowed.result.allowed, true);
+  await stashCapture(router);
+  assert.equal(await takeCapturedUsername(router), "octocat");
+});
+
+test("native: captures are refused while the native status cannot be read", async () => {
+  const factory = new FakeNativeHostFactory({ items: [loginItem()] });
+  factory.available = false;
+  const { router } = await makeRouter("native", factory);
+
+  const policy = await router.handleRuntimeMessage({ type: "vault:getCapturePolicy" }, pageSender());
+  assert.equal(policy.ok && policy.result.allowed, false);
+  const refused = await router.handleRuntimeMessage(
+    {
+      type: "vault:stashCapture",
+      capture: { title: "GitHub", username: "octocat", password: SECRET },
+    },
+    pageSender(),
+  );
+  assert.equal(refused.ok, false);
 });

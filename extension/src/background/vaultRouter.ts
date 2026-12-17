@@ -59,6 +59,7 @@ import {
   assertSameOrigin,
   classifySender,
   defaultRuntimeIdentity,
+  parseWebUrl,
   sanitizeSettings,
   sanitizeStatus,
   toFillItem,
@@ -282,6 +283,20 @@ export class VaultRouter {
       return toVaultStatus(raw, "native", true);
     }
     return this.standaloneVault.getStatus(route.nativeAvailable);
+  }
+
+  private async captureAllowedFor(caller: ContentCaller, native: NativeClient): Promise<boolean> {
+    let status: VaultStatus;
+    try {
+      status = await this.getStatus(native);
+    } catch {
+      return false;
+    }
+    if (status.baseUrl === null) {
+      return status.status === "signedOut";
+    }
+    const server = parseWebUrl(status.baseUrl);
+    return server !== null && server.origin !== caller.origin;
   }
 
   async getSettings(): Promise<ExtensionSettings> {
@@ -874,6 +889,8 @@ export class VaultRouter {
           ),
         );
       }
+      case "vault:getCapturePolicy":
+        return { allowed: await this.captureAllowedFor(caller, native) };
       case "vault:stashCapture": {
         const capture = message.capture;
         if (
@@ -884,6 +901,9 @@ export class VaultRouter {
           typeof capture.title !== "string"
         ) {
           throw new VaultError("invalidRequest", "capture payload is required");
+        }
+        if (!(await this.captureAllowedFor(caller, native))) {
+          throw new VaultError("forbidden", "Logins are not captured on this page");
         }
         this.pruneCaptures();
         this.pendingCaptures.set(caller.tabId, {
@@ -903,7 +923,7 @@ export class VaultRouter {
           return { capture: null };
         }
         this.pendingCaptures.delete(caller.tabId);
-        if (entry.expiresAt <= this.now()) {
+        if (entry.expiresAt <= this.now() || !(await this.captureAllowedFor(caller, native))) {
           return { capture: null };
         }
         return {
@@ -1347,6 +1367,7 @@ export class VaultRouter {
         await this.standaloneVault.verifyMasterPassword(message.masterPassword);
         return { verified: true as const };
       }
+      case "vault:getCapturePolicy":
       case "vault:stashCapture":
       case "vault:takeCapture":
       case "vault:discardCapture":

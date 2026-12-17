@@ -64,9 +64,12 @@ export async function evaluateCaptureDecision(
 
   const loginItems = listRes.result.items.filter((item) => item.cipherType === "login");
   const normalizedTarget = normalizeUsername(captured.username);
-  const matchingSummary = loginItems.find(
-    (item) => normalizeUsername(item.username) === normalizedTarget,
-  );
+  if (!normalizedTarget && loginItems.length !== 1) {
+    return { action: "none" };
+  }
+  const matchingSummary = normalizedTarget
+    ? loginItems.find((item) => normalizeUsername(item.username) === normalizedTarget)
+    : loginItems[0];
 
   if (!matchingSummary) {
     return { action: "save", captured };
@@ -256,7 +259,19 @@ export class SaveCaptureController {
     return loc?.href ?? "";
   }
 
+  private captureDisabled(): boolean {
+    if (this.isEnabled()) {
+      return false;
+    }
+    this.lastTracked = null;
+    this.pendingUsername = "";
+    return true;
+  }
+
   private recordInputChange(input: HTMLInputElement): void {
+    if (this.captureDisabled()) {
+      return;
+    }
     const forms = detectForms(this.doc);
     const matched = findFormForInput(input, forms);
     if (!matched) {
@@ -277,7 +292,7 @@ export class SaveCaptureController {
   }
 
   private checkTrackedFormRemoved(): void {
-    if (!this.lastTracked) {
+    if (!this.lastTracked || this.captureDisabled()) {
       return;
     }
     const passField = capturedPasswordField(this.lastTracked.form);
@@ -294,6 +309,9 @@ export class SaveCaptureController {
   }
 
   private async captureFromForm(form: DetectedForm): Promise<void> {
+    if (this.captureDisabled()) {
+      return;
+    }
     const usernameFromField = form.usernameField?.value?.trim() ?? "";
     if (usernameFromField) {
       this.pendingUsername = usernameFromField;
@@ -354,16 +372,16 @@ export class SaveCaptureController {
     const seq = this.captureSeq;
 
     try {
-      try {
-        await this.sendRuntimeMessage({
-          type: "vault:stashCapture",
-          capture: {
-            title: captured.title,
-            username: captured.username,
-            password: captured.password,
-          },
-        });
-      } catch {
+      const stashed = await this.sendRuntimeMessage({
+        type: "vault:stashCapture",
+        capture: {
+          title: captured.title,
+          username: captured.username,
+          password: captured.password,
+        },
+      });
+      if (!stashed.ok) {
+        return;
       }
       const decision = await evaluateCaptureDecision(this.sendRuntimeMessage, captured);
       if (seq !== this.captureSeq) {

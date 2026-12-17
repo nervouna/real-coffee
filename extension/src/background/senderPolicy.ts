@@ -53,6 +53,7 @@ export const CONTENT_ALLOWED_TYPES: ReadonlySet<string> = new Set([
   "vault:listPasskeysForRp",
   "vault:createPasskey",
   "vault:assertPasskey",
+  "vault:getCapturePolicy",
   "vault:stashCapture",
   "vault:takeCapture",
   "vault:discardCapture",
