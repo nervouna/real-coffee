@@ -220,6 +220,9 @@ public final class VaultStore {
     @ObservationIgnored private var automaticSyncTimerTask: Task<Void, Never>?
     @ObservationIgnored private var automaticSyncRun: (epoch: UInt64, token: UInt64, task: Task<Void, Never>)?
     @ObservationIgnored private var automaticSyncRunCounter: UInt64 = 0
+    @ObservationIgnored private var refreshRun: (token: UInt64, done: Task<Void, Never>)?
+    @ObservationIgnored private var refreshRunCounter: UInt64 = 0
+    @ObservationIgnored private var completedSyncCount: UInt64 = 0
     private let sessionGeneration = SessionGeneration()
     private nonisolated static let itemReads = ItemReadClock()
     @ObservationIgnored private var confirmedItemsStamp: UInt64 = 0
@@ -575,6 +578,7 @@ public final class VaultStore {
     public func unlockWithPassword(_ masterPassword: String) async throws {
         let attempt = beginUnlockAttempt()
         let epoch = sessionEpoch
+        let syncsBeforeSnapshot = completedSyncCount
         let activeEngine = try await resolveEngineForSession()
         guard epoch == sessionEpoch else {
             return
@@ -600,6 +604,9 @@ public final class VaultStore {
 
         status = .unlocked
         applyUnlockedSnapshot(snapshot)
+        if completedSyncCount != syncsBeforeSnapshot {
+            await reloadUnlockedSnapshot(epoch: epoch)
+        }
         await syncCredentialIdentitiesIfUnlocked()
         scheduleIdleAutoLockTimer()
         armAutomaticSyncTimer()
@@ -652,6 +659,7 @@ public final class VaultStore {
     ) async throws {
         let attempt = beginUnlockAttempt()
         let epoch = sessionEpoch
+        let syncsBeforeSnapshot = completedSyncCount
         let activeEngine = try await resolveEngineForSession()
         guard epoch == sessionEpoch else {
             return
@@ -702,6 +710,9 @@ public final class VaultStore {
         hasBiometricKeyStored = true
         status = .unlocked
         applyUnlockedSnapshot(snapshot)
+        if completedSyncCount != syncsBeforeSnapshot {
+            await reloadUnlockedSnapshot(epoch: epoch)
+        }
         await syncCredentialIdentitiesIfUnlocked()
         scheduleIdleAutoLockTimer()
         armAutomaticSyncTimer()
@@ -1055,10 +1066,44 @@ public final class VaultStore {
 
     @discardableResult
     public func sync() async throws -> FfiSyncSummary {
-        try await performSync(recordsUserActivity: true)
+        while let run = refreshRun {
+            await run.done.value
+        }
+        return try await performSync(recordsUserActivity: true)
+    }
+
+    @discardableResult
+    public func refreshIfChanged() async throws -> Bool {
+        guard !syncInProgress else {
+            throw VaultStoreError.syncAlreadyInProgress
+        }
+        refreshRunCounter &+= 1
+        let token = refreshRunCounter
+        let (finished, finish) = AsyncStream<Void>.makeStream()
+        refreshRun = (token, Task { for await _ in finished {} })
+        defer {
+            finish.finish()
+            if refreshRun?.token == token {
+                refreshRun = nil
+            }
+        }
+        return try await performSync(recordsUserActivity: false, adoptsStoredSession: true) { engine in
+            if case .synced = try engine.syncIfChanged() {
+                return true
+            }
+            return false
+        }
     }
 
     private func performSync(recordsUserActivity: Bool) async throws -> FfiSyncSummary {
+        try await performSync(recordsUserActivity: recordsUserActivity, adoptsStoredSession: false) { try $0.sync() }
+    }
+
+    private func performSync<Outcome: Sendable>(
+        recordsUserActivity: Bool,
+        adoptsStoredSession: Bool,
+        _ operation: @escaping @Sendable (any FfiVaultEngineProtocol) throws -> Outcome
+    ) async throws -> Outcome {
         guard !syncInProgress else {
             throw VaultStoreError.syncAlreadyInProgress
         }
@@ -1069,21 +1114,27 @@ public final class VaultStore {
         }
 
         syncInProgress = true
-        defer { syncInProgress = false }
+        defer {
+            syncInProgress = false
+            completedSyncCount &+= 1
+        }
 
         let generation = sessionGeneration
         let account = sessionAccount
         let keychain = keychainStore
         let lock = userKeyLock
         let result = try await runSessionBound { () -> (
-            summary: FfiSyncSummary,
+            summary: Outcome,
             profile: FfiVaultProfile?,
             lastSyncAt: Date?,
             snapshot: UnlockedSnapshot?
         ) in
+            if adoptsStoredSession {
+                try Self.adoptStoredSession(on: activeEngine, for: account, keychain: keychain, lock: lock)
+            }
             try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
             try generation.require(epoch)
-            let summary = try activeEngine.sync()
+            let summary = try operation(activeEngine)
             try Self.saveRefreshedSession(from: activeEngine, for: account, keychain: keychain, lock: lock)
             if activeEngine.status() == .unlocked {
                 let snapshot = try Self.loadUnlockedSnapshot(from: activeEngine)
@@ -1528,6 +1579,17 @@ public final class VaultStore {
         publishItemCollections()
     }
 
+    private func reloadUnlockedSnapshot(epoch: UInt64) async {
+        guard let activeEngine = engine,
+              let snapshot = try? await runBlocking({ try Self.loadUnlockedSnapshot(from: activeEngine) }),
+              epoch == sessionEpoch,
+              status == .unlocked
+        else {
+            return
+        }
+        applyUnlockedSnapshot(snapshot)
+    }
+
     private func confirmItems(stamp: UInt64, active: [FfiVaultItem], trashed: [FfiVaultItem]) {
         guard stamp > confirmedItemsStamp else {
             return
@@ -1724,6 +1786,24 @@ public final class VaultStore {
             }
             try keychain.saveSessionTokens(tokens)
         }
+    }
+
+    private nonisolated static func adoptStoredSession(
+        on engine: any FfiVaultEngineProtocol,
+        for account: KeychainAccountMetadata?,
+        keychain: KeychainStore,
+        lock: UserKeyMutationLock
+    ) throws {
+        let stored = try lock.withLock { () -> FfiSessionTokens? in
+            guard let account, try keychain.loadAccountMetadata() == account else {
+                return nil
+            }
+            return try keychain.loadSessionTokens()
+        }
+        guard let stored, (try? engine.exportSessionForKeystore()) != stored else {
+            return
+        }
+        try engine.attachSession(tokens: stored)
     }
 
     private nonisolated static func ensureSessionAttached(
