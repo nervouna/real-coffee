@@ -255,12 +255,35 @@ export class VaultRouter {
       return;
     }
     const settings = await this.settingsStore.load();
+    if (await this.followsDesktopIdleLock(settings.transportPreference)) {
+      await this.alarms.clear(IDLE_LOCK_ALARM);
+      return;
+    }
     if (settings.lockTimeoutMinutes > 0) {
       await this.alarms.create(IDLE_LOCK_ALARM, {
         delayInMinutes: settings.lockTimeoutMinutes,
       });
     } else {
       await this.alarms.clear(IDLE_LOCK_ALARM);
+    }
+  }
+
+  private async followsDesktopIdleLock(
+    preference: ExtensionSettings["transportPreference"],
+  ): Promise<boolean> {
+    if (preference === "wasm") {
+      return false;
+    }
+    if (preference === "native") {
+      return true;
+    }
+    if (this.lastRouteTransport !== null) {
+      return this.lastRouteTransport === "native";
+    }
+    try {
+      return (await this.resolveRoute()).transport === "native";
+    } catch {
+      return false;
     }
   }
 
@@ -305,6 +328,9 @@ export class VaultRouter {
 
   async updateSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
     const next = await this.settingsStore.save(patch);
+    if (patch.transportPreference !== undefined) {
+      this.lastRouteTransport = null;
+    }
     await this.scheduleIdleLockIfEnabled();
     return next;
   }

@@ -543,3 +543,55 @@ test("standalone: captures are refused while the server origin cannot be read", 
   const refused = await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, contentSender());
   assert.equal(refused.ok, false);
 });
+
+test("in desktop bridge mode no idle-lock alarm exists after unlock and activity, and a stale one is cleared", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms } = await makeRouter({ transport: "native", connectNative: hosts.connect });
+  await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  await router.handleRuntimeMessage(
+    { type: "vault:unlockWithPassword", masterPassword: "correct-master-password" },
+    popupSender,
+  );
+  assert.equal(idleAlarms(alarms), 0);
+  assert.ok(alarms.cleared.includes("rc.idle-lock"));
+});
+
+test("switching the transport moves the idle-lock alarm in both directions", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms } = await makeRouter({ transport: "native", connectNative: hosts.connect });
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  assert.equal(idleAlarms(alarms), 0);
+
+  await router.updateSettings({ transportPreference: "wasm" });
+  assert.equal(idleAlarms(alarms), 1);
+  assert.ok(alarms.created.some((a) => a.name === "rc.idle-lock" && a.delayInMinutes === 10));
+
+  const clearedBefore = alarms.cleared.filter((n) => n === "rc.idle-lock").length;
+  await router.updateSettings({ transportPreference: "native" });
+  assert.equal(idleAlarms(alarms), 1);
+  assert.equal(alarms.cleared.filter((n) => n === "rc.idle-lock").length, clearedBefore + 1);
+
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  assert.equal(idleAlarms(alarms), 1);
+
+  await router.updateSettings({ transportPreference: "wasm" });
+  assert.equal(idleAlarms(alarms), 2);
+});
+
+test("auto transport with the desktop app reachable schedules no idle-lock alarm", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms } = await makeRouter({ transport: "wasm", connectNative: hosts.connect });
+  await router.updateSettings({ transportPreference: "auto" });
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  assert.equal(idleAlarms(alarms), 0);
+});
+
+test("a lock from the host still clears pending state in bridge mode", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms } = await makeRouter({ transport: "native", connectNative: hosts.connect });
+  await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
+  const res = await router.handleRuntimeMessage({ type: "vault:lock" }, popupSender);
+  assert.equal(res.ok, true);
+  assert.equal(idleAlarms(alarms), 0);
+});

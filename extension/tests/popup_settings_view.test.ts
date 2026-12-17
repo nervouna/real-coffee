@@ -190,3 +190,25 @@ test("transport and server stay reachable and editable before unlock", async () 
     h.teardown();
   }
 });
+
+test("idle lock timeout is shown in standalone mode and replaced by a note in bridge mode", async () => {
+  const standalone = mount(unlockedStatus);
+  try {
+    await standalone.controller.setActiveViewTab("settings");
+    await settle();
+    assert.ok(standalone.root.querySelector("#set-lock-timeout"));
+    assert.equal(standalone.root.querySelector("#set-lock-note"), null);
+  } finally {
+    standalone.teardown();
+  }
+  const bridge = mount({ ...unlockedStatus, transport: "native", nativeAvailable: true });
+  try {
+    await bridge.controller.setActiveViewTab("settings");
+    await settle();
+    assert.equal(bridge.root.querySelector("#set-lock-timeout"), null);
+    const note = byId(bridge.root, "set-lock-note");
+    assert.ok(note.textContent.includes("Mac app"));
+  } finally {
+    bridge.teardown();
+  }
+});
