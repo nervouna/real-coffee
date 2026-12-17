@@ -329,11 +329,12 @@ struct iOSVaultListView: View {
             }
             .tint(.blue)
         } else {
-            Button(role: .destructive) {
+            Button {
                 splitViewModel.requestTrash(item, from: .list)
             } label: {
                 Label("Trash", systemImage: "trash")
             }
+            .tint(.red)
 
             if let secret = iOSVaultRowAppearance.quickSecret(for: item) {
                 Button {
