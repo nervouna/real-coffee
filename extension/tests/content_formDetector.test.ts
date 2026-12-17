@@ -270,6 +270,43 @@ for (const name of ["otp_user", "otp_email"]) {
   });
 }
 
+test("detectForms reads the username veto from the id as well as the name", () => {
+  const restore = installDomGlobals();
+  try {
+    const doc = new MockDocument();
+    const form = doc.createElement("form");
+    const field = doc.createElement("input");
+    field.setAttribute("type", "text");
+    field.setAttribute("id", "otp_user");
+    const pass = doc.createElement("input");
+    pass.setAttribute("type", "password");
+    form.appendChild(field);
+    form.appendChild(pass);
+    doc.body.appendChild(form);
+    const forms = detectForms(doc as unknown as Document);
+    assert.equal(forms.length, 1);
+    assert.equal(forms[0]?.kind, "login");
+    assert.equal(forms[0]?.usernameField, field as unknown as HTMLInputElement);
+    assert.equal(forms[0]?.totpField ?? null, null);
+  } finally {
+    restore();
+  }
+});
+
+test("detectForms treats a lone field with id login_otp as a totpStep", () => {
+  const restore = installDomGlobals();
+  try {
+    const doc = new MockDocument();
+    const input = singleFieldForm(doc, { type: "text", id: "login_otp" });
+    const forms = detectForms(doc as unknown as Document);
+    assert.equal(forms.length, 1);
+    assert.equal(forms[0]?.kind, "totpStep");
+    assert.equal(forms[0]?.totpField, input);
+  } finally {
+    restore();
+  }
+});
+
 test("detectForms keeps otp_user a username field and snake_case search and captcha fields unclassified", () => {
   const restore = installDomGlobals();
   try {
