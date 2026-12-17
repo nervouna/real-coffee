@@ -171,7 +171,9 @@ function nativeRouterFixture(
     {},
     {
       get: (_target, name) => async () => {
-        standaloneCalls.push(String(name));
+        if (name !== "lock") {
+          standaloneCalls.push(String(name));
+        }
         throw new VaultError("notSignedIn", "standalone must not be reached");
       },
     },

@@ -68,7 +68,7 @@ async function bridgeSetup() {
   const copies: string[] = [];
   const router = new VaultRouter({
     nativeClient: new NativeClient({ connectNative: hosts.connect }),
-    standaloneVault: {} as StandaloneVault,
+    standaloneVault: { lock: async () => ({ status: "signedOut" }) } as unknown as StandaloneVault,
     wasmClient: {} as WasmClient,
     settingsStore,
     alarms,

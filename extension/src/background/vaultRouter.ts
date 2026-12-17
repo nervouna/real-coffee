@@ -173,6 +173,7 @@ export class VaultRouter {
   private readonly pendingQuickFill = new Map<number, number>();
   private readonly pendingCaptures = new Map<number, StoredCapture>();
   private lastRouteTransport: ActiveVaultTransport | null = null;
+  private standaloneHandedToDesktop = false;
   readonly repromptGate: RepromptVerificationGate | null;
   private readonly sendToFrame: (
     tabId: number,
@@ -256,15 +257,30 @@ export class VaultRouter {
     }
     const settings = await this.settingsStore.load();
     if (await this.followsDesktopIdleLock(settings.transportPreference)) {
+      if (!this.standaloneHandedToDesktop) {
+        await this.lockStandaloneVault();
+        this.standaloneHandedToDesktop = true;
+      }
       await this.alarms.clear(IDLE_LOCK_ALARM);
       return;
     }
+    this.standaloneHandedToDesktop = false;
     if (settings.lockTimeoutMinutes > 0) {
       await this.alarms.create(IDLE_LOCK_ALARM, {
         delayInMinutes: settings.lockTimeoutMinutes,
       });
     } else {
       await this.alarms.clear(IDLE_LOCK_ALARM);
+    }
+  }
+
+  private async lockStandaloneVault(): Promise<void> {
+    try {
+      await this.standaloneVault.lock();
+    } catch (error) {
+      if (!(error instanceof VaultError && error.code === "notSignedIn")) {
+        throw error;
+      }
     }
   }
 
@@ -372,6 +388,7 @@ export class VaultRouter {
       twoFactor,
     });
     if (result.status === "unlocked") {
+      this.lastRouteTransport = null;
       await this.syncAfterUnlock();
       await this.scheduleIdleLockIfEnabled();
     }
@@ -427,6 +444,9 @@ export class VaultRouter {
   async lock(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
     this.repromptGate?.locked();
     const route = await this.resolveRoute(native);
+    if (route.transport === "native") {
+      await this.lockStandaloneVault();
+    }
     await this.alarms?.clear(IDLE_LOCK_ALARM);
     this.pendingCaptures.clear();
     if (route.transport === "native") {
@@ -750,13 +770,7 @@ export class VaultRouter {
       this.repromptGate?.locked();
       this.pendingCaptures.clear();
       await this.lockConnectedNativeHost();
-      try {
-        await this.standaloneVault.lock();
-      } catch (error) {
-        if (!(error instanceof VaultError && error.code === "notSignedIn")) {
-          throw error;
-        }
-      }
+      await this.lockStandaloneVault();
       return;
     }
     if (alarmName === CLIPBOARD_CLEAR_ALARM) {
