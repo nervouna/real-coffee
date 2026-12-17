@@ -33,10 +33,22 @@ const IGNORED_INPUT_TYPES = new Set([
 
 const SEARCH_TEXT_RE = /\b(search|query|filter|keyword)\b/i;
 const TOTP_TEXT_RE =
-  /\b(totp|otp|2fa|mfa|two.?factor|verification.?code|auth.?code|passcode|pin.?code)\b/i;
+  /\b(totp|otp|2fa|mfa|two.?factor|verification.?code|auth.?code|passcode|pin.?code|one.?time.?(?:code|pass(?:word|code)?|pin))\b/i;
 const USERNAME_TEXT_RE =
   /\b(user(?:name|id|_name|_id)?|e-?mail|login(?:_?id)?|account|identifier|sign.?in|handle)\b/i;
 const CAPTCHA_TEXT_RE = /\b(captcha|recaptcha|turnstile|hcaptcha)\b/i;
+
+function separatorFolded(text: string): string {
+  return text.replace(/_/g, " ");
+}
+
+function matchesTotpText(meta: string): boolean {
+  if (TOTP_TEXT_RE.test(meta)) {
+    return true;
+  }
+  const folded = separatorFolded(meta);
+  return TOTP_TEXT_RE.test(folded) && !USERNAME_TEXT_RE.test(folded);
+}
 
 function inputMetadataText(input: HTMLInputElement): string {
   const parts = [
@@ -128,7 +140,7 @@ export function isSearchInput(input: HTMLInputElement): boolean {
   }
 
   const meta = inputMetadataText(input);
-  if (SEARCH_TEXT_RE.test(meta)) {
+  if (SEARCH_TEXT_RE.test(separatorFolded(meta))) {
     return true;
   }
 
@@ -160,7 +172,7 @@ export function classifyInputField(
   }
 
   const meta = inputMetadataText(input);
-  if (CAPTCHA_TEXT_RE.test(meta)) {
+  if (CAPTCHA_TEXT_RE.test(separatorFolded(meta))) {
     return null;
   }
 
@@ -178,7 +190,7 @@ export function classifyInputField(
     return "password";
   }
 
-  if (TOTP_TEXT_RE.test(meta)) {
+  if (matchesTotpText(meta)) {
     return "totp";
   }
 

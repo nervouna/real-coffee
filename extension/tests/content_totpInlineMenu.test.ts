@@ -447,3 +447,37 @@ test("the quick-fill picker anchored on a TOTP field keeps the TOTP filter", asy
     restore();
   }
 });
+
+test("focusing the GitHub two-factor field opens the TOTP-filtered menu", async () => {
+  const restore = installDomGlobals();
+  const shadows = captureShadowRoots();
+  try {
+    const doc = new MockDocument();
+    const form = doc.createElement("form");
+    const code = doc.createElement("input");
+    code.setAttribute("type", "text");
+    code.setAttribute("name", "app_otp");
+    code.setAttribute("id", "app_totp");
+    code.setAttribute("autocomplete", "off");
+    code.setAttribute("inputmode", "numeric");
+    code.setAttribute("placeholder", "XXXXXX");
+    form.appendChild(code);
+    doc.body.appendChild(form);
+    const requests: RuntimeRequest[] = [];
+    const controller = new ContentController({
+      doc: doc as unknown as Document,
+      sendRuntimeMessage: sender(requests, unlockedReply()),
+    });
+
+    await controller.start();
+    code.focus();
+    await wait();
+
+    assert.equal(controller.isDropdownOpen(), true);
+    assert.deepEqual(rowNames(menuRows(shadows.roots)), ["Work", "Home"]);
+    controller.destroy();
+  } finally {
+    shadows.restore();
+    restore();
+  }
+});

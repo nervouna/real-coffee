@@ -138,3 +138,116 @@ test("observeForms debounces dynamic SPA form insertions", async () => {
     restore();
   }
 });
+
+const GITHUB_TOTP_MARKUP: Record<string, string> = {
+  type: "text",
+  name: "app_otp",
+  id: "app_totp",
+  autocomplete: "off",
+  inputmode: "numeric",
+  placeholder: "XXXXXX",
+};
+
+function singleFieldForm(doc: MockDocument, attributes: Record<string, string>) {
+  const form = doc.createElement("form");
+  const input = doc.createElement("input");
+  for (const [key, value] of Object.entries(attributes)) {
+    input.setAttribute(key, value);
+  }
+  form.appendChild(input);
+  doc.body.appendChild(form);
+  return input as unknown as HTMLInputElement;
+}
+
+test("detectForms treats the GitHub two-factor field as a totpStep", () => {
+  const restore = installDomGlobals();
+  try {
+    const doc = new MockDocument();
+    const input = singleFieldForm(doc, GITHUB_TOTP_MARKUP);
+    const forms = detectForms(doc as unknown as Document);
+    assert.equal(forms.length, 1);
+    assert.equal(forms[0]?.kind, "totpStep");
+    assert.equal(forms[0]?.totpField, input);
+  } finally {
+    restore();
+  }
+});
+
+for (const name of [
+  "otp_code",
+  "mfa_token",
+  "sms_otp",
+  "one_time_password",
+  "one-time-code",
+  "onetimecode",
+  "OneTimePassword",
+]) {
+  test(`detectForms treats a text field named ${name} as a totpStep`, () => {
+    const restore = installDomGlobals();
+    try {
+      const doc = new MockDocument();
+      const input = singleFieldForm(doc, { type: "text", name, autocomplete: "off" });
+      const forms = detectForms(doc as unknown as Document);
+      assert.equal(forms.length, 1);
+      assert.equal(forms[0]?.kind, "totpStep");
+      assert.equal(forms[0]?.totpField, input);
+    } finally {
+      restore();
+    }
+  });
+}
+
+test("detectForms keeps otp_user a username field and snake_case search and captcha fields unclassified", () => {
+  const restore = installDomGlobals();
+  try {
+    const doc = new MockDocument();
+    const form = doc.createElement("form");
+    const otpUser = doc.createElement("input");
+    otpUser.setAttribute("type", "text");
+    otpUser.setAttribute("name", "otp_user");
+    const search = doc.createElement("input");
+    search.setAttribute("type", "text");
+    search.setAttribute("name", "search_query");
+    const captcha = doc.createElement("input");
+    captcha.setAttribute("type", "text");
+    captcha.setAttribute("name", "captcha_response");
+    const pass = doc.createElement("input");
+    pass.setAttribute("type", "password");
+    form.appendChild(otpUser);
+    form.appendChild(search);
+    form.appendChild(captcha);
+    form.appendChild(pass);
+    doc.body.appendChild(form);
+
+    const forms = detectForms(doc as unknown as Document);
+    assert.equal(forms.length, 1);
+    assert.equal(forms[0]?.kind, "login");
+    assert.equal(forms[0]?.usernameField, otpUser as unknown as HTMLInputElement);
+    assert.equal(forms[0]?.totpField ?? null, null);
+  } finally {
+    restore();
+  }
+});
+
+for (const name of ["search_query", "captcha_response", "recaptcha_token"]) {
+  test(`detectForms does not take a ${name} field beside a password field as the username`, () => {
+    const restore = installDomGlobals();
+    try {
+      const doc = new MockDocument();
+      const form = doc.createElement("form");
+      const noise = doc.createElement("input");
+      noise.setAttribute("type", "text");
+      noise.setAttribute("name", name);
+      const pass = doc.createElement("input");
+      pass.setAttribute("type", "password");
+      form.appendChild(noise);
+      form.appendChild(pass);
+      doc.body.appendChild(form);
+      const forms = detectForms(doc as unknown as Document);
+      assert.equal(forms.length, 1);
+      assert.equal(forms[0]?.usernameField ?? null, null);
+    } finally {
+      restore();
+    }
+  });
+}
