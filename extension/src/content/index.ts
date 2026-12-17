@@ -84,16 +84,24 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     }
     if (push.type === "content:quickFill" || push.type === "content:fillCredentials") {
       if (!controller) {
-        sendResponse({ ok: false });
+        sendResponse(
+          push.type === "content:fillCredentials" ? { ok: false, filled: false } : { ok: false },
+        );
         return false;
       }
       void controller
         .handlePushMessage(push)
-        .then(() => {
-          sendResponse({ ok: true });
+        .then((filled) => {
+          sendResponse(
+            push.type === "content:fillCredentials" ? { ok: true, filled } : { ok: true },
+          );
         })
         .catch(() => {
-          sendResponse({ ok: false });
+          sendResponse(
+            push.type === "content:fillCredentials"
+              ? { ok: false, filled: false }
+              : { ok: false },
+          );
         });
       return true;
     }

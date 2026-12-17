@@ -157,6 +157,11 @@ export type ContentScriptPushMessage =
   | { type: "content:copyToClipboard"; text: string }
   | { type: "content:clearClipboard" };
 
+export interface ContentFillAnswer {
+  ok: boolean;
+  filled: boolean;
+}
+
 export type OffscreenMessage =
   | { type: "offscreen:copyToClipboard"; text: string }
   | { type: "offscreen:clearClipboard" };

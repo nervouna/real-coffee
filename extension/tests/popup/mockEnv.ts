@@ -1,4 +1,5 @@
 import type {
+  ContentFillAnswer,
   ContentScriptPushMessage,
   RuntimeRequest,
   RuntimeResponse,
@@ -30,6 +31,7 @@ export interface MockEnvConfig {
   foldersUnsupported?: boolean;
   watchtowerReport?: WatchtowerReport;
   watchtowerUnsupported?: boolean;
+  fillAnswer?: (frameId: number) => ContentFillAnswer | null;
   onMessage?: (
     request: RuntimeRequest,
   ) => Promise<RuntimeResponse | undefined> | RuntimeResponse | undefined;
@@ -383,6 +385,7 @@ export function createMockPopupEnv(config: MockEnvConfig): {
     },
     async sendTabMessage(tabId, message, frameId) {
       calls.tabMessages.push({ tabId, frameId, message });
+      return config.fillAnswer ? config.fillAnswer(frameId) : { ok: true, filled: true };
     },
     async loadPreferences() {
       return structuredClone(preferences);

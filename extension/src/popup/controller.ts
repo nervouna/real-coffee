@@ -793,6 +793,7 @@ export class PopupController {
       });
       return;
     }
+    let filledAny = false;
     try {
       const frames = await this.env.getTabFrames(tabId);
       const frameIds = await selectMatchingFrameIds(frames, async (url) => {
@@ -813,7 +814,7 @@ export class PopupController {
         return;
       }
       for (const frameId of frameIds) {
-        await this.env.sendTabMessage(
+        const answer = await this.env.sendTabMessage(
           tabId,
           {
             type: "content:fillCredentials",
@@ -824,6 +825,9 @@ export class PopupController {
           },
           frameId,
         );
+        if (answer?.filled === true) {
+          filledAny = true;
+        }
       }
     } catch (error) {
       this.setState({
@@ -844,14 +848,24 @@ export class PopupController {
       });
     }
 
+    const copiedTotp = this.state.preferences.autoCopyTotp && Boolean(totpValue);
+    if (!filledAny) {
+      this.setState({
+        busyAction: null,
+        notice: {
+          kind: "error",
+          message: copiedTotp
+            ? "No field on this page could be filled; TOTP copied"
+            : "No field on this page could be filled",
+        },
+      });
+      return;
+    }
     this.setState({
       busyAction: null,
       notice: {
         kind: "success",
-        message:
-          this.state.preferences.autoCopyTotp && totpValue
-            ? `Filled ${item.name} and copied TOTP`
-            : `Filled ${item.name}`,
+        message: copiedTotp ? `Filled ${item.name} and copied TOTP` : `Filled ${item.name}`,
       },
     });
   }
