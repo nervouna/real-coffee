@@ -272,7 +272,8 @@ struct iOSItemDetailView: View {
                     iOSDetailFieldRow(
                         label: field.name ?? "Field",
                         value: field.value ?? "",
-                        isSecret: field.fieldType == .hidden
+                        isSecret: field.fieldType == .hidden,
+                        largeType: splitViewModel.iOSLargeTypeAction("field-\(index)", item: item, store: store)
                     ) { value in
                         clipboardBanner.copySensitive(
                             value,
@@ -281,7 +282,6 @@ struct iOSItemDetailView: View {
                             store: store
                         )
                     }
-                    .iOSLargeTypeContextMenu("field-\(index)", item: item, store: store, splitViewModel: splitViewModel)
                 }
             }
         }
@@ -432,6 +432,10 @@ private struct iOSLoginDetailSections: View {
         return rpId
     }
 
+    private func copyWebsite(_ uri: String) {
+        clipboardBanner.copySensitive(uri, label: "URL", forItemId: item.id, store: store)
+    }
+
     var body: some View {
         Section("Credentials") {
             if let username = login.username, !username.isEmpty {
@@ -455,7 +459,8 @@ private struct iOSLoginDetailSections: View {
                         label: "Password",
                         value: password,
                         isSecret: true,
-                        monospace: true
+                        monospace: true,
+                        largeType: splitViewModel.iOSLargeTypeAction("password", item: item, store: store)
                     ) { value in
                         clipboardBanner.copySensitive(
                             value,
@@ -464,7 +469,6 @@ private struct iOSLoginDetailSections: View {
                             store: store
                         )
                     }
-                    .iOSLargeTypeContextMenu("password", item: item, store: store, splitViewModel: splitViewModel)
                     StrengthBadge(strength: RealCoffeeCore.assessPassword(password).strength)
                 }
             }
@@ -526,7 +530,6 @@ private struct iOSLoginDetailSections: View {
                         HStack {
                             Text(uri)
                                 .lineLimit(2)
-                                .textSelection(.enabled)
                             Spacer()
                             if let parsed = URL(string: uri), parsed.scheme != nil {
                                 Link(destination: parsed) {
@@ -535,14 +538,13 @@ private struct iOSLoginDetailSections: View {
                                 .buttonStyle(.borderless)
                             }
                             iOSCopyButton {
-                                clipboardBanner.copySensitive(
-                                    uri,
-                                    label: "URL",
-                                    forItemId: item.id,
-                                    store: store
-                                )
+                                copyWebsite(uri)
                             }
                         }
+                        .detailRowMenu(
+                            iOSDetailRowMenu(kind: .link, value: uri),
+                            handlers: iOSDetailRowMenuHandlers(copy: { copyWebsite(uri) })
+                        )
                     }
                 }
             }
@@ -574,7 +576,12 @@ private struct iOSApiCredentialDetailSection: View {
                                 label: row.title,
                                 value: row.value,
                                 isSecret: row.isSecret,
-                                monospace: row.isSecret
+                                monospace: row.isSecret,
+                                largeType: splitViewModel.iOSLargeTypeAction(
+                                    row.title == "Credential" ? "password" : "",
+                                    item: item,
+                                    store: store
+                                )
                             ) { value in
                                 clipboardBanner.copySensitive(
                                     value,
@@ -583,12 +590,6 @@ private struct iOSApiCredentialDetailSection: View {
                                     store: store
                                 )
                             }
-                            .iOSLargeTypeContextMenu(
-                                row.title == "Credential" ? "password" : "",
-                                item: item,
-                                store: store,
-                                splitViewModel: splitViewModel
-                            )
                         }
                         if let note = row.note {
                             Text(note)
@@ -616,7 +617,6 @@ private struct iOSEndpointRow: View {
                     .foregroundStyle(.secondary)
                 Text(uri)
                     .lineLimit(2)
-                    .textSelection(.enabled)
             }
             Spacer()
             if let parsed = URL(string: uri), parsed.scheme != nil {
@@ -627,14 +627,17 @@ private struct iOSEndpointRow: View {
                 .accessibilityLabel("Open URL")
             }
             iOSCopyButton {
-                clipboardBanner.copySensitive(
-                    uri,
-                    label: "Endpoint",
-                    forItemId: item.id,
-                    store: store
-                )
+                copyEndpoint()
             }
         }
+        .detailRowMenu(
+            iOSDetailRowMenu(kind: .link, value: uri),
+            handlers: iOSDetailRowMenuHandlers(copy: copyEndpoint)
+        )
+    }
+
+    private func copyEndpoint() {
+        clipboardBanner.copySensitive(uri, label: "Endpoint", forItemId: item.id, store: store)
     }
 }
 
@@ -700,10 +703,15 @@ private struct iOSCardDetailSection: View {
                 }
             }
             if let number = card.number, !number.isEmpty {
-                iOSDetailFieldRow(label: "Number", value: number, isSecret: true, monospace: true) {
+                iOSDetailFieldRow(
+                    label: "Number",
+                    value: number,
+                    isSecret: true,
+                    monospace: true,
+                    largeType: splitViewModel.iOSLargeTypeAction("card-number", item: item, store: store)
+                ) {
                     clipboardBanner.copySensitive($0, label: "Card Number", forItemId: item.id, store: store)
                 }
-                .iOSLargeTypeContextMenu("card-number", item: item, store: store, splitViewModel: splitViewModel)
             }
             let expiration = [card.expMonth, card.expYear]
                 .compactMap { $0 }
@@ -715,10 +723,15 @@ private struct iOSCardDetailSection: View {
                 }
             }
             if let code = card.code, !code.isEmpty {
-                iOSDetailFieldRow(label: "Security Code", value: code, isSecret: true, monospace: true) {
+                iOSDetailFieldRow(
+                    label: "Security Code",
+                    value: code,
+                    isSecret: true,
+                    monospace: true,
+                    largeType: splitViewModel.iOSLargeTypeAction("card-code", item: item, store: store)
+                ) {
                     clipboardBanner.copySensitive($0, label: "Security Code", forItemId: item.id, store: store)
                 }
-                .iOSLargeTypeContextMenu("card-code", item: item, store: store, splitViewModel: splitViewModel)
             }
         }
     }
@@ -908,6 +921,7 @@ private struct iOSDetailFieldRow: View {
     let value: String
     let isSecret: Bool
     var monospace: Bool = false
+    var largeType: (() -> Void)?
     let onCopy: (String) -> Void
     @State private var isRevealed = false
 
@@ -919,7 +933,6 @@ private struct iOSDetailFieldRow: View {
                     .foregroundStyle(.secondary)
                 Text(displayValue)
                     .font(monospace ? .system(.body, design: .monospaced) : .body)
-                    .textSelection(.enabled)
             }
 
             Spacer()
@@ -939,6 +952,19 @@ private struct iOSDetailFieldRow: View {
                 onCopy(value)
             }
         }
+        .detailRowMenu(
+            iOSDetailRowMenu(
+                value: value,
+                isSecret: isSecret,
+                isRevealed: isRevealed,
+                offersLargeType: largeType != nil
+            ),
+            handlers: iOSDetailRowMenuHandlers(
+                copy: { onCopy(value) },
+                toggleReveal: { isRevealed.toggle() },
+                showInLargeType: largeType
+            )
+        )
     }
 
     private var displayValue: String {
