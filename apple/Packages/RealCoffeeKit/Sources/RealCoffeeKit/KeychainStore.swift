@@ -88,6 +88,7 @@ public extension KeychainBackend {
 
 public enum KeychainStoreError: Error, Sendable, Equatable {
     case osStatus(OSStatus)
+    case interactionNotAllowed
     case unexpectedResult
     case invalidData
     case encodingFailed
@@ -458,7 +459,11 @@ public final class KeychainStore: Sendable {
     public func loadUserKey() throws -> Data? {
         let query = lookupQuery(account: Self.userKeyAccount)
         return try Self.readUserKey {
-            try backend.loadAuthenticated(query, reason: Self.userKeyUnlockReason)
+            do {
+                return try backend.loadAuthenticated(query, reason: Self.userKeyUnlockReason)
+            } catch KeychainStoreError.osStatus(errSecInteractionNotAllowed) {
+                throw KeychainStoreError.interactionNotAllowed
+            }
         }
     }
 

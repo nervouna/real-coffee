@@ -5,6 +5,7 @@ import SwiftUI
 struct iOSLockView: View {
     @Bindable var store: VaultStore
     @Bindable var authViewModel: AuthViewModel
+    let lifecycleCoordinator: iOSAppLifecycleCoordinator
     @State private var isConfirmingSignOut = false
 
     private var biometricButtonTitle: String {
@@ -100,10 +101,7 @@ struct iOSLockView: View {
             .navigationTitle("Locked")
             .navigationBarTitleDisplayMode(.inline)
             .task(id: store.status) {
-                guard store.status == .locked else {
-                    return
-                }
-                await authViewModel.triggerAutoBiometricUnlockIfNeeded(store: store)
+                await lifecycleCoordinator.triggerAutoBiometricUnlockIfActive(authViewModel: authViewModel)
             }
             .confirmationDialog(
                 "Sign out of this account?",

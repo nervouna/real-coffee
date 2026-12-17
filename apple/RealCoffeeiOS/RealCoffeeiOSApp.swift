@@ -75,9 +75,7 @@ struct RealCoffeeiOSApp: App {
                 authViewModel.loadRememberedAccount(from: userDefaults)
                 try? await store.bootstrap()
                 authViewModel.syncFromStore(store)
-                if store.status == .locked {
-                    await authViewModel.triggerAutoBiometricUnlockIfNeeded(store: store)
-                }
+                await lifecycleCoordinator.triggerAutoBiometricUnlockIfActive(authViewModel: authViewModel)
             }
             .onChange(of: scenePhase) { _, newPhase in
                 guard !isRunningUnitTests else {

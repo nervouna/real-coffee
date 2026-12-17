@@ -1,5 +1,6 @@
 import Foundation
 import RealCoffeeKit
+import Security
 import SwiftUI
 import Testing
 @testable import RealCoffeeiOS
@@ -247,6 +248,134 @@ struct iOSAppLifecycleCoordinatorTests {
 
         try await Task.sleep(for: .milliseconds(100))
         #expect(harness.store.status == .locked)
+    }
+
+    @Test
+    @MainActor
+    func automaticFaceIdWaitsUntilTheSceneIsActiveAfterABackgroundLock() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let auth = AuthViewModel()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults
+        )
+        coordinator.setLockTimeout(.immediately)
+
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+        await coordinator.handleScenePhaseChange(.inactive, authViewModel: auth)
+        await coordinator.handleScenePhaseChange(.background, authViewModel: auth)
+        #expect(harness.store.status == .locked)
+
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+        await coordinator.handleScenePhaseChange(.inactive, authViewModel: auth)
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+        #expect(auth.biometricUnlockAttemptCount == 0)
+        #expect(harness.keychainBackend.authenticatedReadReasons.isEmpty)
+        #expect(!auth.hasAttemptedAutoBiometricUnlock)
+
+        await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+        #expect(auth.biometricUnlockAttemptCount == 1)
+        #expect(harness.store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func automaticFaceIdIsNotStartedBeforeTheSceneFirstBecomesActive() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await harness.store.lock()
+        let auth = AuthViewModel()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults
+        )
+
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+        #expect(auth.biometricUnlockAttemptCount == 0)
+
+        await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+        #expect(auth.biometricUnlockAttemptCount == 1)
+        #expect(harness.store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func lockWhileTheSceneIsActivePromptsAutomaticFaceIdAtOnce() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let auth = AuthViewModel()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults
+        )
+        await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+
+        try await harness.store.lock()
+        await coordinator.triggerAutoBiometricUnlockIfActive(authViewModel: auth)
+
+        #expect(auth.biometricUnlockAttemptCount == 1)
+        #expect(harness.store.status == .unlocked)
+    }
+
+    @Test
+    @MainActor
+    func interactionNotAllowedWhileTheSceneLeavesActiveRetriesOnTheNextActivation() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let auth = AuthViewModel()
+        let coordinator = iOSAppLifecycleCoordinator(
+            store: harness.store,
+            userDefaults: harness.userDefaults
+        )
+        coordinator.setLockTimeout(.immediately)
+        await coordinator.handleScenePhaseChange(.background, authViewModel: auth)
+        #expect(harness.store.status == .locked)
+
+        let gate = BiometricGate()
+        harness.keychainBackend.authenticationGate = {
+            gate.pass()
+            throw KeychainStoreError.osStatus(errSecInteractionNotAllowed)
+        }
+        let resume = Task { @MainActor in
+            await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+        }
+        try await gate.waitUntilEntered()
+        await coordinator.handleScenePhaseChange(.inactive, authViewModel: auth)
+        gate.open()
+        await resume.value
+
+        #expect(auth.biometricUnlockAttemptCount == 1)
+        #expect(auth.errorMessage == nil)
+        #expect(!auth.hasAttemptedAutoBiometricUnlock)
+        #expect(harness.store.status == .locked)
+
+        harness.biometrics.attach(to: harness.keychainBackend)
+        await coordinator.handleScenePhaseChange(.active, authViewModel: auth)
+
+        #expect(auth.biometricUnlockAttemptCount == 2)
+        #expect(auth.errorMessage == nil)
+        #expect(harness.store.status == .unlocked)
     }
 
     @Test
