@@ -415,6 +415,33 @@ struct RefreshIfChangedTests {
 
     @Test
     @MainActor
+    func aSignOutWhileARefreshOpensTheEngineLeavesTheStoreSignedOut() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        _ = try await Self.unlockedStore(fixture, engine: engine)
+        let factoryGate = OneShotGate()
+        defer { factoryGate.open() }
+        let store = fixture.makeStore(engine: engine, factoryGate: factoryGate)
+
+        let refresh = Task { @MainActor in
+            try await store.refreshIfChanged()
+        }
+        try await factoryGate.waitUntilEntered()
+        try await store.signOut()
+        factoryGate.open()
+
+        await #expect(throws: FfiError.SignedOut) {
+            try await refresh.value
+        }
+        #expect(store.status == .signedOut)
+        #expect(store.email == nil)
+        #expect(!store.syncInProgress)
+        #expect(engine.syncIfChangedCallCount == 0)
+    }
+
+    @Test
+    @MainActor
     func anUnlockReturnsWhileARefreshHangs() async throws {
         let fixture = SharedStoreFixture()
         defer { fixture.tearDown() }
