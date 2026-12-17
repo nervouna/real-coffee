@@ -508,6 +508,92 @@ struct VaultSplitViewModelTests {
 
     @Test
     @MainActor
+    func requestingTrashOnlyStagesTheItemAndLeavesItInPlace() async throws {
+        let (harness, vm, _) = try await trashFixture()
+        defer { harness.cleanup() }
+        let alpha = try #require(harness.store.items.first { $0.id == "a" })
+        vm.selectedItemId = "a"
+        vm.requestTrash(alpha, from: .detail)
+        #expect(vm.pendingTrash == PendingTrash(id: "a", name: "Alpha", origin: .detail))
+        #expect(harness.store.items.map(\.id).sorted() == ["a", "b"])
+        #expect(vm.selectedItemId == "a")
+        #expect(harness.store.deletedItems.map(\.id) == ["t"])
+    }
+
+    @Test
+    @MainActor
+    func cancellingTrashLeavesTheItemInPlace() async throws {
+        let (harness, vm, _) = try await trashFixture()
+        defer { harness.cleanup() }
+        let alpha = try #require(harness.store.items.first { $0.id == "a" })
+        vm.selectedItemId = "a"
+        vm.requestTrash(alpha, from: .list)
+        vm.cancelTrash()
+        if let pending = vm.takePendingTrash() {
+            await vm.softDelete(id: pending.id, store: harness.store)
+        }
+        #expect(vm.pendingTrash == nil)
+        #expect(harness.store.items.map(\.id).sorted() == ["a", "b"])
+        #expect(vm.selectedItemId == "a")
+        #expect(harness.store.deletedItems.map(\.id) == ["t"])
+    }
+
+    @Test
+    @MainActor
+    func confirmingTrashMovesOnlyTheStagedItem() async throws {
+        let (harness, vm, gate) = try await trashFixture()
+        defer { harness.cleanup() }
+        gate.open()
+        let alpha = try #require(harness.store.items.first { $0.id == "a" })
+        vm.selectedItemId = "a"
+        vm.requestTrash(alpha, from: .detail)
+        if let pending = vm.takePendingTrash() {
+            await vm.softDelete(id: pending.id, store: harness.store)
+        }
+        #expect(vm.pendingTrash == nil)
+        #expect(harness.store.items.map(\.id) == ["b"])
+        #expect(harness.store.deletedItems.map(\.id).sorted() == ["a", "t"])
+        #expect(vm.selectedItemId == nil)
+    }
+
+    @Test
+    @MainActor
+    func aSecondRequestReplacesTheStagedItemSoOnlyTheLatestIsMoved() async throws {
+        let (harness, vm, gate) = try await trashFixture()
+        defer { harness.cleanup() }
+        gate.open()
+        let alpha = try #require(harness.store.items.first { $0.id == "a" })
+        let bravo = try #require(harness.store.items.first { $0.id == "b" })
+        vm.requestTrash(alpha, from: .detail)
+        vm.requestTrash(bravo, from: .list)
+        #expect(vm.pendingTrash == PendingTrash(id: "b", name: "Bravo", origin: .list))
+        if let pending = vm.takePendingTrash() {
+            await vm.softDelete(id: pending.id, store: harness.store)
+        }
+        #expect(harness.store.items.map(\.id) == ["a"])
+    }
+
+    @Test
+    @MainActor
+    func confirmingTwiceMovesTheItemOnce() async throws {
+        let (harness, vm, gate) = try await trashFixture()
+        defer { harness.cleanup() }
+        gate.open()
+        let alpha = try #require(harness.store.items.first { $0.id == "a" })
+        vm.requestTrash(alpha, from: .detail)
+        let first = vm.takePendingTrash()
+        let second = vm.takePendingTrash()
+        #expect(first != nil)
+        #expect(second == nil)
+        if let first {
+            await vm.softDelete(id: first.id, store: harness.store)
+        }
+        #expect(harness.store.items.map(\.id) == ["b"])
+        #expect(harness.store.deletedItems.map(\.id).sorted() == ["a", "t"])
+    }
+
+    @Test
+    @MainActor
     func softDeleteClearsTheSelectionBeforeTheStoreAnswers() async throws {
         let (harness, vm, gate) = try await trashFixture()
         defer { harness.cleanup() }

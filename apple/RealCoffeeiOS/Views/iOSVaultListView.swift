@@ -110,6 +110,7 @@ struct iOSVaultListView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .moveToTrashConfirmation(splitViewModel, store: store, origin: .list)
         .navigationTitle("Vault")
         .searchable(text: $splitViewModel.searchQuery, prompt: "Search vault")
         .refreshable {
@@ -328,13 +329,12 @@ struct iOSVaultListView: View {
             }
             .tint(.blue)
         } else {
-            Button(role: .destructive) {
-                Task {
-                    await splitViewModel.softDelete(id: item.id, store: store)
-                }
+            Button {
+                splitViewModel.requestTrash(item, from: .list)
             } label: {
                 Label("Trash", systemImage: "trash")
             }
+            .tint(.red)
 
             if let secret = iOSVaultRowAppearance.quickSecret(for: item) {
                 Button {

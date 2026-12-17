@@ -153,9 +153,7 @@ struct iOSItemDetailView: View {
                     }
                 } else {
                     Button("Move to Trash", role: .destructive) {
-                        Task {
-                            await splitViewModel.softDelete(id: item.id, store: store)
-                        }
+                        splitViewModel.requestTrash(item, from: .detail)
                     }
                 }
             }
@@ -197,6 +195,7 @@ struct iOSItemDetailView: View {
                 }
             }
         }
+        .moveToTrashConfirmation(splitViewModel, store: store, origin: .detail)
         .confirmationDialog(
             "Permanently delete \"\(item.name)\"?",
             isPresented: $isConfirmingPermanentDelete,

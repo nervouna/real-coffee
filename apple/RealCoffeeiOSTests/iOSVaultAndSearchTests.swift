@@ -150,6 +150,39 @@ struct iOSVaultAndSearchTests {
 
     @Test
     @MainActor
+    func trashNeedsConfirmationAndCancelKeepsTheItem() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [iOSTestFixtures.login(id: "login-1", name: "GitHub")]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        let vm = VaultSplitViewModel()
+        let item = try #require(harness.store.items.first)
+
+        vm.requestTrash(item, from: .list)
+        #expect(vm.pendingTrash == PendingTrash(id: "login-1", name: "GitHub", origin: .list))
+        #expect(harness.store.items.map(\.id) == ["login-1"])
+
+        vm.cancelTrash()
+        if let pending = vm.takePendingTrash() {
+            await vm.softDelete(id: pending.id, store: harness.store)
+        }
+        #expect(harness.store.items.map(\.id) == ["login-1"])
+
+        vm.requestTrash(item, from: .detail)
+        if let pending = vm.takePendingTrash() {
+            await vm.softDelete(id: pending.id, store: harness.store)
+        }
+        #expect(vm.pendingTrash == nil)
+        #expect(harness.store.items.isEmpty)
+        #expect(harness.store.deletedItems.map(\.id) == ["login-1"])
+    }
+
+    @Test
+    @MainActor
     func crudTrashRestoreDeleteAndSyncFlow() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }
