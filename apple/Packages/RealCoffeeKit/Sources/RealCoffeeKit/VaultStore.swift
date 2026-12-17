@@ -1129,11 +1129,11 @@ public final class VaultStore {
             lastSyncAt: Date?,
             snapshot: UnlockedSnapshot?
         ) in
+            try generation.require(epoch)
             if adoptsStoredSession {
                 try Self.adoptStoredSession(on: activeEngine, for: account, keychain: keychain, lock: lock)
             }
             try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
-            try generation.require(epoch)
             let summary = try operation(activeEngine)
             try Self.saveRefreshedSession(from: activeEngine, for: account, keychain: keychain, lock: lock)
             if activeEngine.status() == .unlocked {
@@ -1146,6 +1146,10 @@ public final class VaultStore {
         }
 
         guard epoch == sessionEpoch else {
+            if status == .unlocked {
+                await reloadUnlockedSnapshot(epoch: sessionEpoch)
+                await syncCredentialIdentitiesIfUnlocked()
+            }
             return result.summary
         }
 

@@ -106,6 +106,102 @@ struct RefreshIfChangedTests {
 
     @Test
     @MainActor
+    func aRefreshThatLandsBeforeAHeldUnlockReadsItsSnapshotLeavesTheStoredItems() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        let store = try await Self.lockedStore(fixture, engine: engine)
+        engine.serverItems = [Self.login("new")]
+        let unlockGate = OneShotGate()
+        engine.unlockGate = unlockGate
+
+        let unlock = Task { @MainActor in
+            try await store.unlockWithPassword(Self.masterPassword)
+        }
+        try await unlockGate.waitUntilEntered()
+        let synced = try await store.refreshIfChanged()
+        unlockGate.open()
+        try await unlock.value
+
+        #expect(synced)
+        #expect(store.status == .unlocked)
+        #expect(store.items.map(\.id) == ["new"])
+    }
+
+    @Test
+    @MainActor
+    func aRefreshThatLandsAfterABiometricUnlockReadItsSnapshotStillLeavesTheStoredItems() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        let store = try await Self.lockedStore(fixture, engine: engine)
+        engine.serverItems = [Self.login("new")]
+        let snapshotRead = OneShotGate()
+        engine.holdNextListFolders(at: snapshotRead)
+
+        let unlock = Task { @MainActor in
+            try await store.unlockWithBiometrics()
+        }
+        try await snapshotRead.waitUntilEntered()
+        let synced = try await store.refreshIfChanged()
+        snapshotRead.open()
+        try await unlock.value
+
+        #expect(synced)
+        #expect(store.status == .unlocked)
+        #expect(store.items.map(\.id) == ["new"])
+    }
+
+    @Test
+    @MainActor
+    func aRefreshStartedBeforeALockLandingAfterTheNextUnlockLeavesTheStoredItems() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        let store = try await Self.unlockedStore(fixture, engine: engine)
+        engine.serverItems = [Self.login("new")]
+        let gate = OneShotGate()
+        engine.syncIfChangedGate = gate
+
+        let refresh = Task { @MainActor in
+            try await store.refreshIfChanged()
+        }
+        try await gate.waitUntilEntered()
+        try await store.lock()
+        try await store.unlockWithPassword(Self.masterPassword)
+        #expect(store.items.map(\.id) == ["old"])
+        gate.open()
+        _ = try? await refresh.value
+
+        #expect(store.status == .unlocked)
+        #expect(store.items.map(\.id) == ["new"])
+    }
+
+    @Test
+    @MainActor
+    func aRefreshDuringASyncThrowsSyncAlreadyInProgressAndCallsNothing() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        let store = try await Self.unlockedStore(fixture, engine: engine)
+        let gate = OneShotGate()
+        engine.syncGate = gate
+
+        let sync = Task { @MainActor in
+            try await store.sync()
+        }
+        try await gate.waitUntilEntered()
+        await #expect(throws: VaultStoreError.syncAlreadyInProgress) {
+            try await store.refreshIfChanged()
+        }
+        gate.open()
+        _ = try await sync.value
+
+        #expect(engine.syncIfChangedCallCount == 0)
+    }
+
+    @Test
+    @MainActor
     func anUnchangedAnswerStillShowsWhatAnotherStoreSyncedIntoSharedStorage() async throws {
         let fixture = SharedStoreFixture()
         defer { fixture.tearDown() }
@@ -277,5 +373,30 @@ struct RefreshIfChangedTests {
 
         #expect(engine.sessionTokensSeenBySyncIfChanged == [newer])
         #expect(try store.keychainStore.loadSessionTokens() == newer)
+    }
+
+    @Test
+    @MainActor
+    func aRefreshNeverAdoptsSessionTokensStoredForAnotherAccount() async throws {
+        let fixture = SharedStoreFixture()
+        defer { fixture.tearDown() }
+        let engine = MockVaultEngine()
+        let store = try await Self.lockedStore(fixture, engine: engine)
+        let original = try #require(try store.keychainStore.loadSessionTokens())
+        let foreign = FfiSessionTokens(
+            accessToken: "access-token-bob",
+            tokenType: "Bearer",
+            refreshToken: "refresh-token-bob",
+            twoFactorToken: nil
+        )
+        try store.keychainStore.saveAccountMetadata(
+            KeychainAccountMetadata(baseUrl: "https://vault.example", email: "bob@example.com", deviceId: "device-bob")
+        )
+        try store.keychainStore.saveSessionTokens(foreign)
+
+        _ = try await store.refreshIfChanged()
+
+        #expect(engine.sessionTokensSeenBySyncIfChanged == [original])
+        #expect(!engine.attachSessionCalls.contains(foreign))
     }
 }
