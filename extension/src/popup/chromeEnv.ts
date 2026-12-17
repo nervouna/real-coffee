@@ -1,4 +1,5 @@
 import type {
+  ContentFillAnswer,
   ContentScriptPushMessage,
   RuntimeRequest,
   RuntimeResponseFor,
@@ -39,8 +40,17 @@ export function createChromePopupEnvironment(): PopupEnvironment {
       tabId: number,
       message: ContentScriptPushMessage,
       frameId: number,
-    ): Promise<void> {
-      await chrome.tabs.sendMessage(tabId, message, { frameId });
+    ): Promise<ContentFillAnswer | null> {
+      const answer: unknown = await chrome.tabs.sendMessage(tabId, message, { frameId });
+      if (
+        answer !== null &&
+        typeof answer === "object" &&
+        "filled" in answer &&
+        typeof answer.filled === "boolean"
+      ) {
+        return { ok: "ok" in answer && answer.ok === true, filled: answer.filled };
+      }
+      return null;
     },
 
     async loadPreferences(): Promise<PopupPreferences> {

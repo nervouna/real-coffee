@@ -155,15 +155,15 @@ export class ContentController {
       ContentScriptPushMessage,
       { type: "content:quickFill" | "content:fillCredentials" }
     >,
-  ): Promise<void> {
+  ): Promise<boolean> {
     this.forms = detectForms(this.doc);
 
     if (message.type === "content:quickFill") {
       await this.handleQuickFill();
-      return;
+      return false;
     }
 
-    await this.handleFillCredentialsMessage(message);
+    return this.handleFillCredentialsMessage(message);
   }
 
   private async loadSettings(): Promise<void> {
@@ -388,14 +388,13 @@ export class ContentController {
 
   private async handleFillCredentialsMessage(
     message: Extract<ContentScriptPushMessage, { type: "content:fillCredentials" }>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const { form, anchor } = this.resolveTargetFormAndInput();
     if (message.username === undefined && message.password === undefined) {
-      await this.fillByItemId(message.itemId, form, anchor, message.totp ?? null, true);
-      return;
+      return this.fillByItemId(message.itemId, form, anchor, message.totp ?? null, true);
     }
 
-    fillCredentials({
+    const filled = fillCredentials({
       form,
       focusedInput: anchor,
       username: message.username,
@@ -409,6 +408,7 @@ export class ContentController {
         message.totp,
       );
     }
+    return filled.filledUsername || filled.filledPassword || filled.filledTotp;
   }
 
   private async selectAndFillItem(summary: VaultItemSummary): Promise<void> {
@@ -424,7 +424,7 @@ export class ContentController {
     providedTotp: string | null = null,
     userInitiated = false,
     totpOnly = false,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const itemRes = await this.sendRuntimeMessage({
       type: "vault:getItem",
       id: itemId,
@@ -433,21 +433,21 @@ export class ContentController {
     });
     if (!itemRes.ok || isRepromptSummary(itemRes.result.item)) {
       if (!itemRes.ok && itemRes.error.code !== "repromptRequired") {
-        return;
+        return false;
       }
       this.toast.show("This item needs your master password. Fill it from the Real Coffee toolbar popup");
-      return;
+      return false;
     }
     if (totpOnly && anchor) {
-      await fillTotpField({ sendRuntimeMessage: this.sendRuntimeMessage }, anchor, itemId);
-      return;
+      return fillTotpField({ sendRuntimeMessage: this.sendRuntimeMessage }, anchor, itemId);
     }
-    await fillVaultItem(
+    const result = await fillVaultItem(
       { sendRuntimeMessage: this.sendRuntimeMessage, toast: this.toast },
       form,
       itemRes.result.item,
       { focusedInput: anchor, providedTotp },
     );
+    return result.filledUsername || result.filledPassword || result.filledTotp;
   }
 
   private async maybeAutofillOnPageLoad(): Promise<void> {

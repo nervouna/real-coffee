@@ -1,5 +1,6 @@
 import type { TabFrame } from "../shared/frames.ts";
 import type {
+  ContentFillAnswer,
   ContentScriptPushMessage,
   RuntimeRequest,
   RuntimeResponseFor,
@@ -156,7 +157,7 @@ export interface PopupEnvironment {
     tabId: number,
     message: ContentScriptPushMessage,
     frameId: number,
-  ): Promise<void>;
+  ): Promise<ContentFillAnswer | null>;
   loadPreferences(): Promise<PopupPreferences>;
   savePreferences(prefs: PopupPreferences): Promise<void>;
   getExtensionId(): string;
