@@ -125,6 +125,11 @@ export class ContentController {
     void this.saveCapture.resumePendingCapture();
 
     await this.maybeAutofillOnPageLoad();
+
+    const focused = this.doc.activeElement;
+    if (focused instanceof HTMLInputElement && !isOwnUiElement(focused)) {
+      this.handleInputFocus(focused);
+    }
   }
 
   destroy(): void {
