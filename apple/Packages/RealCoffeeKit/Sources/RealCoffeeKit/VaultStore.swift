@@ -223,6 +223,7 @@ public final class VaultStore {
     @ObservationIgnored private var refreshRun: (token: UInt64, done: Task<Void, Never>)?
     @ObservationIgnored private var refreshRunCounter: UInt64 = 0
     @ObservationIgnored private var completedSyncCount: UInt64 = 0
+    @ObservationIgnored private var accountSession: UInt64 = 0
     private let sessionGeneration = SessionGeneration()
     private nonisolated static let itemReads = ItemReadClock()
     @ObservationIgnored private var confirmedItemsStamp: UInt64 = 0
@@ -1011,7 +1012,9 @@ public final class VaultStore {
         clearDecryptedCollections()
         profile = nil
         lastSyncAt = nil
+        accountSession &+= 1
         syncInProgress = false
+        refreshRun = nil
         frecency = [:]
         baseUrl = nil
         email = nil
@@ -1066,8 +1069,12 @@ public final class VaultStore {
 
     @discardableResult
     public func sync() async throws -> FfiSyncSummary {
+        let session = accountSession
         while let run = refreshRun {
             await run.done.value
+        }
+        guard session == accountSession else {
+            throw FfiError.SignedOut
         }
         return try await performSync(recordsUserActivity: true)
     }
@@ -1108,15 +1115,18 @@ public final class VaultStore {
             throw VaultStoreError.syncAlreadyInProgress
         }
         let epoch = sessionEpoch
+        let session = accountSession
         let activeEngine = try await resolveEngineForSession()
-        guard status != .signedOut else {
+        guard session == accountSession, status != .signedOut else {
             throw FfiError.SignedOut
         }
 
         syncInProgress = true
         defer {
-            syncInProgress = false
-            completedSyncCount &+= 1
+            if session == accountSession {
+                syncInProgress = false
+                completedSyncCount &+= 1
+            }
         }
 
         let generation = sessionGeneration
@@ -1146,7 +1156,7 @@ public final class VaultStore {
         }
 
         guard epoch == sessionEpoch else {
-            if status == .unlocked {
+            if session == accountSession, status == .unlocked {
                 await reloadUnlockedSnapshot(epoch: sessionEpoch)
                 await syncCredentialIdentitiesIfUnlocked()
             }
@@ -1722,6 +1732,7 @@ public final class VaultStore {
         let factory = engineFactory
         let dbPath = environment.storagePaths.databaseURL.path
         let deviceName = environment.deviceName
+        let session = accountSession
 
         let resolved = try await runBlocking { () -> (engine: any FfiVaultEngineProtocol, metadata: KeychainAccountMetadata) in
             guard let metadata = try keychain.loadAccountMetadata() else {
@@ -1734,6 +1745,9 @@ public final class VaultStore {
             return (opened, metadata)
         }
 
+        guard session == accountSession else {
+            return resolved.engine
+        }
         engine = resolved.engine
         activeEngineBaseUrl = resolved.metadata.baseUrl
         sessionAccount = resolved.metadata
