@@ -17,6 +17,7 @@ use std::fmt;
 use std::time::Duration;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const REVISION_DATE_TIMEOUT: Duration = Duration::from_secs(3);
 const USER_AGENT: &str = concat!("real-coffee/", env!("CARGO_PKG_VERSION"));
 pub(crate) const BITWARDEN_CLIENT_VERSION: &str = "2026.11.1";
 const CLIENT_VERSION_HEADER: &str = "bitwarden-client-version";
@@ -185,6 +186,22 @@ impl VaultwardenClient {
             .http
             .get(url)
             .bearer_auth(token)
+            .send()
+            .await
+            .map_err(map_transport_error)?;
+        decode_json_response(response, false).await
+    }
+
+    pub async fn revision_date(&self, access_token: &SecretString) -> Result<i64, CoreError> {
+        let token = validate_access_token(access_token)?;
+        let url = self
+            .base_url
+            .endpoint(&["api", "accounts", "revision-date"])?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(token)
+            .timeout(REVISION_DATE_TIMEOUT)
             .send()
             .await
             .map_err(map_transport_error)?;

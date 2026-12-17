@@ -294,6 +294,10 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         FfiSyncSummary(ciphers: 0, folders: 0, collections: 0, syncedAtMs: 0)
     }
 
+    func syncIfChanged() throws -> FfiSyncIfChangedOutcome {
+        .synced(summary: try sync())
+    }
+
     func lastSyncAtMs() throws -> Int64? { withLock { storedLastSyncAtMs } }
     func profile() throws -> FfiVaultProfile? {
         let gate = withLock { profileGate }

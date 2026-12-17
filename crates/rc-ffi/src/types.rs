@@ -17,7 +17,10 @@ use rc_core::search::{FrecencyEntry, MatchedField, SearchHit};
 use rc_core::secret::{SecretBytes, SecretString};
 use rc_core::totp::TotpCode;
 use rc_core::uri::UriMatchMode;
-use rc_core::vault::{SessionTokens, SignInOutcome as CoreSignInOutcome, SyncSummary, VaultStatus};
+use rc_core::vault::{
+    SessionTokens, SignInOutcome as CoreSignInOutcome, SyncIfChangedOutcome, SyncSummary,
+    VaultStatus,
+};
 use rc_core::watchtower::{
     ExpiringCredential, PasswordAssessment, PasswordStrength, ReusedPasswordGroup,
     WatchtowerItemRef, WatchtowerReport, WeakPasswordFinding, WeakPasswordReason,
@@ -1034,6 +1037,23 @@ impl From<SyncSummary> for FfiSyncSummary {
             folders: usize_to_u64(value.folders),
             collections: usize_to_u64(value.collections),
             synced_at_ms: value.synced_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSyncIfChangedOutcome {
+    Unchanged { checked_at_ms: i64 },
+    Synced { summary: FfiSyncSummary },
+}
+
+impl From<SyncIfChangedOutcome> for FfiSyncIfChangedOutcome {
+    fn from(value: SyncIfChangedOutcome) -> Self {
+        match value {
+            SyncIfChangedOutcome::Unchanged { checked_at_ms } => Self::Unchanged { checked_at_ms },
+            SyncIfChangedOutcome::Synced(summary) => Self::Synced {
+                summary: FfiSyncSummary::from(summary),
+            },
         }
     }
 }

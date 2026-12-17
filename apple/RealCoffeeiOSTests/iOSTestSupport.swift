@@ -317,6 +317,10 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    func syncIfChanged() throws -> FfiSyncIfChangedOutcome {
+        .synced(summary: try sync())
+    }
+
     func lastSyncAtMs() throws -> Int64? {
         try withLock {
             guard currentStatus != .signedOut else {

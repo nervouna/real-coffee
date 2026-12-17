@@ -793,9 +793,23 @@ async fn setup_synced_engine(
     email: &str,
     password: &str,
 ) -> (VaultEngine, UserKey) {
+    setup_synced_engine_on(
+        server,
+        email,
+        password,
+        VaultStorage::open_in_memory().unwrap(),
+    )
+    .await
+}
+
+async fn setup_synced_engine_on(
+    server: &MockServer,
+    email: &str,
+    password: &str,
+    storage: VaultStorage,
+) -> (VaultEngine, UserKey) {
     let kdf = KdfConfig::Pbkdf2 { iterations: 5000 };
     let (pw_hash, wrapped_user_key, user_key) = setup_user_crypto(email, password, kdf);
-    let storage = VaultStorage::open_in_memory().unwrap();
     let engine = VaultEngine::new(storage, test_client(server)).unwrap();
     sign_in_with_mock(
         &engine,
@@ -2681,4 +2695,313 @@ async fn locked_engine_still_fails_every_list_and_unreadable_item_ids() {
         engine.unreadable_item_ids(),
         Err(CoreError::VaultLocked)
     ));
+}
+
+fn empty_sync_json() -> Value {
+    json!({
+        "object": "sync",
+        "folders": [],
+        "collections": [],
+        "ciphers": [],
+        "sends": [],
+        "policies": []
+    })
+}
+
+async fn mount_revision(server: &MockServer, revision: i64) {
+    Mock::given(method("GET"))
+        .and(path("/api/accounts/revision-date"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(revision)))
+        .mount(server)
+        .await;
+}
+
+async fn mount_counted_sync(server: &MockServer, expected: u64) {
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(empty_sync_json()))
+        .expect(expected)
+        .mount(server)
+        .await;
+}
+
+async fn sync_request_count(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|req| req.url.path() == "/api/sync")
+        .count()
+}
+
+#[tokio::test]
+async fn sync_if_changed_skips_the_sync_request_only_while_the_stored_revision_matches() {
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine(&server, "rev@example.com", "pw-rev").await;
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), None);
+
+    mount_revision(&server, 100).await;
+    mount_counted_sync(&server, 1).await;
+    let first = engine.sync_if_changed().await.unwrap();
+    assert!(
+        matches!(first, SyncIfChangedOutcome::Synced(_)),
+        "{first:?}"
+    );
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), Some(100));
+    server.verify().await;
+    server.reset().await;
+
+    let before = engine.last_sync_at_ms().unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    mount_revision(&server, 100).await;
+    mount_counted_sync(&server, 0).await;
+    let SyncIfChangedOutcome::Unchanged { checked_at_ms } = engine.sync_if_changed().await.unwrap()
+    else {
+        panic!("expected an unchanged revision to skip the sync");
+    };
+    assert!(checked_at_ms > before);
+    assert_eq!(engine.last_sync_at_ms().unwrap(), Some(checked_at_ms));
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), Some(100));
+    server.verify().await;
+    server.reset().await;
+
+    mount_revision(&server, 200).await;
+    mount_counted_sync(&server, 1).await;
+    let changed = engine.sync_if_changed().await.unwrap();
+    assert!(
+        matches!(changed, SyncIfChangedOutcome::Synced(_)),
+        "{changed:?}"
+    );
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), Some(200));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn sync_succeeds_and_stores_no_revision_when_the_revision_request_fails() {
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine(&server, "revfail@example.com", "pw-revfail").await;
+    mount_revision(&server, 100).await;
+    mount_counted_sync(&server, 1).await;
+    engine.sync().await.unwrap();
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), Some(100));
+    server.reset().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/accounts/revision-date"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    mount_counted_sync(&server, 2).await;
+    engine.sync().await.unwrap();
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), None);
+
+    let outcome = engine.sync_if_changed().await.unwrap();
+    assert!(
+        matches!(outcome, SyncIfChangedOutcome::Synced(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), None);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn sync_if_changed_works_on_a_locked_engine() {
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine(&server, "revlock@example.com", "pw-revlock").await;
+    engine.lock().unwrap();
+    assert_eq!(engine.status(), VaultStatus::Locked);
+
+    mount_revision(&server, 100).await;
+    mount_counted_sync(&server, 1).await;
+    let synced = engine.sync_if_changed().await.unwrap();
+    assert!(
+        matches!(synced, SyncIfChangedOutcome::Synced(_)),
+        "{synced:?}"
+    );
+    let unchanged = engine.sync_if_changed().await.unwrap();
+    assert!(
+        matches!(unchanged, SyncIfChangedOutcome::Unchanged { .. }),
+        "{unchanged:?}"
+    );
+    assert_eq!(engine.status(), VaultStatus::Locked);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn sync_if_changed_refreshes_an_expired_access_token_once() {
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine(&server, "revauth@example.com", "pw-revauth").await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/accounts/revision-date"))
+        .and(header("authorization", "Bearer token-access-1"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "Message": "Unauthorized"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains("refresh_token=token-refresh-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "token-access-2",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "token-refresh-2"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/accounts/revision-date"))
+        .and(header("authorization", "Bearer token-access-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(100)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .and(header("authorization", "Bearer token-access-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(empty_sync_json()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let outcome = engine.sync_if_changed().await.unwrap();
+    assert!(
+        matches!(outcome, SyncIfChangedOutcome::Synced(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), Some(100));
+    assert_eq!(
+        engine
+            .export_session_for_keystore()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose_secret(),
+        "token-access-2"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_vault_change_between_the_revision_read_and_the_sync_is_synced_again_next_time() {
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine(&server, "revrace@example.com", "pw-revrace").await;
+
+    let remote = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(100));
+    let read_remote = std::sync::Arc::clone(&remote);
+    Mock::given(method("GET"))
+        .and(path("/api/accounts/revision-date"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(200).set_body_json(json!(read_remote.load(Ordering::SeqCst)))
+        })
+        .mount(&server)
+        .await;
+    let other_client = std::sync::Arc::clone(&remote);
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(move |_: &wiremock::Request| {
+            let _ = other_client.compare_exchange(100, 200, Ordering::SeqCst, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(empty_sync_json())
+        })
+        .mount(&server)
+        .await;
+
+    let first = engine.sync_if_changed().await.unwrap();
+    assert!(
+        matches!(first, SyncIfChangedOutcome::Synced(_)),
+        "{first:?}"
+    );
+    assert_eq!(remote.load(Ordering::SeqCst), 200);
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), Some(100));
+    assert_eq!(sync_request_count(&server).await, 1);
+
+    let second = engine.sync_if_changed().await.unwrap();
+    assert!(
+        matches!(second, SyncIfChangedOutcome::Synced(_)),
+        "{second:?}"
+    );
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), Some(200));
+    assert_eq!(sync_request_count(&server).await, 2);
+
+    let third = engine.sync_if_changed().await.unwrap();
+    assert!(
+        matches!(third, SyncIfChangedOutcome::Unchanged { .. }),
+        "{third:?}"
+    );
+    assert_eq!(sync_request_count(&server).await, 2);
+}
+
+const PREVIOUS_BUILD_SYNC_META_UPSERT: &str = "INSERT INTO sync_meta (
+        id,
+        last_sync_at_ms,
+        object_name,
+        profile_json,
+        domains_json,
+        sends_json,
+        policies_json,
+        extra_json
+    ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+    ON CONFLICT(id) DO UPDATE SET
+        last_sync_at_ms = excluded.last_sync_at_ms,
+        object_name = excluded.object_name,
+        profile_json = excluded.profile_json,
+        domains_json = excluded.domains_json,
+        sends_json = excluded.sends_json,
+        policies_json = excluded.policies_json,
+        extra_json = excluded.extra_json";
+
+#[tokio::test]
+async fn a_sync_applied_by_the_previous_build_after_a_revision_was_stored_makes_the_next_check_sync()
+ {
+    let temp = TempVaultDir::new("previous-build-writer");
+    let server = MockServer::start().await;
+    let (engine, _key) = setup_synced_engine_on(
+        &server,
+        "revold@example.com",
+        "pw-revold",
+        VaultStorage::open(temp.db_path()).unwrap(),
+    )
+    .await;
+    mount_revision(&server, 100).await;
+    mount_counted_sync(&server, 1).await;
+    engine.sync().await.unwrap();
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), Some(100));
+    let ours = engine.last_sync_at_ms().unwrap().unwrap();
+    server.verify().await;
+    server.reset().await;
+
+    {
+        let previous_build = rusqlite::Connection::open(temp.db_path()).unwrap();
+        previous_build
+            .execute(
+                PREVIOUS_BUILD_SYNC_META_UPSERT,
+                rusqlite::params![
+                    ours + 1,
+                    "sync",
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    "[]",
+                    "[]",
+                    "{}"
+                ],
+            )
+            .unwrap();
+    }
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), None);
+
+    mount_revision(&server, 100).await;
+    mount_counted_sync(&server, 1).await;
+    let outcome = engine.sync_if_changed().await.unwrap();
+    assert!(
+        matches!(outcome, SyncIfChangedOutcome::Synced(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), Some(100));
+    server.verify().await;
 }

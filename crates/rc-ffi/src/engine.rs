@@ -1,9 +1,9 @@
 use crate::error::FfiError;
 use crate::types::{
     FfiAssertPasskeyOutcome, FfiAssertPasskeyRequest, FfiCreatePasskeyOutcome,
-    FfiCreatePasskeyRequest, FfiSessionTokens, FfiSignInOutcome, FfiSyncSummary,
-    FfiTwoFactorProvider, FfiVaultFolder, FfiVaultItem, FfiVaultPasskeyEntry, FfiVaultProfile,
-    FfiVaultStatus, NewFfiVaultItem,
+    FfiCreatePasskeyRequest, FfiSessionTokens, FfiSignInOutcome, FfiSyncIfChangedOutcome,
+    FfiSyncSummary, FfiTwoFactorProvider, FfiVaultFolder, FfiVaultItem, FfiVaultPasskeyEntry,
+    FfiVaultProfile, FfiVaultStatus, NewFfiVaultItem,
 };
 use rc_core::api::{
     AuthSession, DeviceType, ServerUrl, TwoFactorAuth, TwoFactorProvider, VaultwardenClient,
@@ -220,6 +220,11 @@ impl FfiVaultEngine {
     pub fn sync(&self) -> Result<FfiSyncSummary, FfiError> {
         let summary = self.block_on(self.engine.sync())?;
         Ok(FfiSyncSummary::from(summary))
+    }
+
+    pub fn sync_if_changed(&self) -> Result<FfiSyncIfChangedOutcome, FfiError> {
+        let outcome = self.block_on(self.engine.sync_if_changed())?;
+        Ok(FfiSyncIfChangedOutcome::from(outcome))
     }
 
     pub fn last_sync_at_ms(&self) -> Result<Option<i64>, FfiError> {

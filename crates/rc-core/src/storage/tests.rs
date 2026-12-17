@@ -174,7 +174,7 @@ fn sqlite_persists_losslessly_and_never_stores_plaintext_secrets_on_disk() {
     {
         let storage = VaultStorage::open(temp.path()).unwrap();
         storage.save_account(&account).unwrap();
-        storage.apply_sync(&sync, 1_770_000_000_000).unwrap();
+        storage.apply_sync(&sync, 1_770_000_000_000, None).unwrap();
     }
 
     let raw_bytes = std::fs::read(temp.path()).unwrap();
@@ -215,14 +215,14 @@ fn sqlite_sync_update_is_atomic_and_rolls_back_on_error() {
     let user_key = UserKey::generate().unwrap();
 
     let initial = sample_sync(&user_key, "cipher-initial", "folder-initial");
-    storage.apply_sync(&initial, 1_000).unwrap();
+    storage.apply_sync(&initial, 1_000, None).unwrap();
 
     let mut invalid_sync = sample_sync(&user_key, "cipher-new", "folder-new");
     let mut invalid_cipher = invalid_sync.ciphers[0].clone();
     invalid_cipher.id = String::new();
     invalid_sync.ciphers.push(invalid_cipher);
 
-    assert!(storage.apply_sync(&invalid_sync, 2_000).is_err());
+    assert!(storage.apply_sync(&invalid_sync, 2_000, None).is_err());
 
     assert_eq!(storage.last_sync_at_ms().unwrap(), Some(1_000));
     let ciphers = storage.list_ciphers().unwrap();
@@ -249,7 +249,7 @@ fn sqlite_clear_all_removes_all_cached_records() {
     };
     storage.save_account(&account).unwrap();
     storage
-        .apply_sync(&sample_sync(&user_key, "cipher-1", "folder-1"), 5_000)
+        .apply_sync(&sample_sync(&user_key, "cipher-1", "folder-1"), 5_000, None)
         .unwrap();
 
     storage.clear_all().unwrap();
@@ -284,7 +284,11 @@ fn commit_sign_in_resets_cache_and_writes_account_and_first_sync_in_one_transact
         ))
         .unwrap();
     storage
-        .apply_sync(&sample_sync(&user_key, "cipher-old", "folder-old"), 1_000)
+        .apply_sync(
+            &sample_sync(&user_key, "cipher-old", "folder-old"),
+            1_000,
+            None,
+        )
         .unwrap();
 
     let bob = account_for("bob@example.com", Some("https://a.example/"));
@@ -369,4 +373,126 @@ fn account_state_without_server_url_column_is_migrated_in_place() {
             .as_deref(),
         Some("https://a.example/")
     );
+}
+
+const PREVIOUS_BUILD_SYNC_META_SQL: &str = "CREATE TABLE sync_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_sync_at_ms INTEGER NOT NULL,
+    object_name TEXT,
+    profile_json TEXT,
+    domains_json TEXT,
+    sends_json TEXT NOT NULL,
+    policies_json TEXT NOT NULL,
+    extra_json TEXT NOT NULL
+)";
+
+fn sync_meta_columns(path: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_table_info('sync_meta') ORDER BY cid")
+        .unwrap();
+    stmt.query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn sync_meta_written_by_the_previous_build_gains_the_revision_columns_with_its_data_intact() {
+    let temp = TempDb::new("legacy-sync-meta");
+    {
+        let conn = rusqlite::Connection::open(temp.path()).unwrap();
+        conn.execute_batch(PREVIOUS_BUILD_SYNC_META_SQL).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ciphers (
+                id TEXT PRIMARY KEY CHECK (length(id) > 0),
+                folder_id TEXT,
+                organization_id TEXT,
+                cipher_type INTEGER NOT NULL,
+                revision_date TEXT,
+                deleted_date TEXT,
+                payload_json TEXT NOT NULL
+            );
+            INSERT INTO sync_meta (id, last_sync_at_ms, object_name, sends_json, policies_json, extra_json)
+            VALUES (1, 1234, 'sync', '[]', '[]', '{\"futureSyncAttr\":\"kept\"}');
+            INSERT INTO ciphers (id, cipher_type, payload_json)
+            VALUES ('cipher-legacy', 1, '{\"id\":\"cipher-legacy\",\"type\":1,\"name\":\"2.x|y|z\",\"favorite\":false}');",
+        )
+        .unwrap();
+    }
+
+    let storage = VaultStorage::open(temp.path()).unwrap();
+    assert_eq!(storage.last_sync_at_ms().unwrap(), Some(1234));
+    let ids: Vec<String> = storage
+        .list_ciphers()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec!["cipher-legacy".to_owned()]);
+    let loaded = storage.load_sync_response().unwrap().unwrap();
+    assert_eq!(loaded.extra.get("futureSyncAttr"), Some(&json!("kept")));
+    drop(storage);
+
+    let columns = sync_meta_columns(temp.path());
+    assert!(columns.contains(&"remote_revision_ms".to_owned()));
+    assert!(columns.contains(&"remote_revision_sync_at_ms".to_owned()));
+
+    let reopened = VaultStorage::open(temp.path()).unwrap();
+    assert_eq!(reopened.last_sync_at_ms().unwrap(), Some(1234));
+}
+
+#[test]
+fn stored_revision_counts_as_absent_once_a_previous_build_write_moves_last_sync() {
+    let temp = TempDb::new("revision-companion");
+    let user_key = UserKey::generate().unwrap();
+    let storage = VaultStorage::open(temp.path()).unwrap();
+    storage
+        .apply_sync(
+            &sample_sync(&user_key, "cipher-1", "folder-1"),
+            1_000,
+            Some(7),
+        )
+        .unwrap();
+    assert_eq!(storage.remote_revision_ms().unwrap(), Some(7));
+    assert!(storage.confirm_remote_revision(7, 1_500).unwrap());
+    assert_eq!(storage.last_sync_at_ms().unwrap(), Some(1_500));
+    assert_eq!(storage.remote_revision_ms().unwrap(), Some(7));
+    assert!(!storage.confirm_remote_revision(8, 1_600).unwrap());
+    assert_eq!(storage.last_sync_at_ms().unwrap(), Some(1_500));
+
+    {
+        let previous_build = rusqlite::Connection::open(temp.path()).unwrap();
+        previous_build
+            .execute(
+                "INSERT INTO sync_meta (id, last_sync_at_ms, object_name, profile_json, domains_json, sends_json, policies_json, extra_json)
+                VALUES (1, ?1, 'sync', NULL, NULL, '[]', '[]', '{}')
+                ON CONFLICT(id) DO UPDATE SET
+                    last_sync_at_ms = excluded.last_sync_at_ms,
+                    object_name = excluded.object_name,
+                    profile_json = excluded.profile_json,
+                    domains_json = excluded.domains_json,
+                    sends_json = excluded.sends_json,
+                    policies_json = excluded.policies_json,
+                    extra_json = excluded.extra_json",
+                rusqlite::params![2_000_i64],
+            )
+            .unwrap();
+    }
+    assert_eq!(storage.remote_revision_ms().unwrap(), None);
+    assert!(!storage.confirm_remote_revision(7, 3_000).unwrap());
+    assert_eq!(storage.last_sync_at_ms().unwrap(), Some(2_000));
+
+    storage
+        .apply_sync(
+            &sample_sync(&user_key, "cipher-1", "folder-1"),
+            4_000,
+            Some(9),
+        )
+        .unwrap();
+    assert_eq!(storage.remote_revision_ms().unwrap(), Some(9));
+    storage
+        .apply_sync(&sample_sync(&user_key, "cipher-1", "folder-1"), 5_000, None)
+        .unwrap();
+    assert_eq!(storage.remote_revision_ms().unwrap(), None);
 }

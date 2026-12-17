@@ -781,3 +781,43 @@ async fn validation_and_serialization_errors_are_mapped() {
         Err(CoreError::InvalidInput(_))
     ));
 }
+
+#[tokio::test]
+async fn revision_date_returns_the_number_and_gives_up_after_three_seconds() {
+    let server = MockServer::start().await;
+    let client = start_client(&server);
+    Mock::given(method("GET"))
+        .and(path("/api/accounts/revision-date"))
+        .and(header("authorization", "Bearer access-rev"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1765000000123"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        client
+            .revision_date(&SecretString::new("access-rev"))
+            .await
+            .unwrap(),
+        1_765_000_000_123
+    );
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api/accounts/revision-date"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("1")
+                .set_delay(std::time::Duration::from_secs(10)),
+        )
+        .mount(&server)
+        .await;
+    let started = std::time::Instant::now();
+    let result = client.revision_date(&SecretString::new("access-rev")).await;
+    let elapsed = started.elapsed();
+    assert!(matches!(result, Err(CoreError::Network(_))), "{result:?}");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2_900),
+        "{elapsed:?}"
+    );
+    assert!(elapsed < std::time::Duration::from_secs(6), "{elapsed:?}");
+}
