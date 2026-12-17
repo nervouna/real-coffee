@@ -78,3 +78,18 @@ extension View {
         }
     }
 }
+
+extension VaultSplitViewModel {
+    func iOSLargeTypeAction(
+        _ fieldId: String,
+        item: FfiVaultItem,
+        store: VaultStore
+    ) -> (() -> Void)? {
+        guard let field = largeTypeField(id: fieldId, of: item) else {
+            return nil
+        }
+        return { [self] in
+            showInLargeType(field, of: item, store: store)
+        }
+    }
+}
