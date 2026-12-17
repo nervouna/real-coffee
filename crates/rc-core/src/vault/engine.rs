@@ -76,6 +76,12 @@ pub struct SyncSummary {
     pub synced_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncIfChangedOutcome {
+    Unchanged { checked_at_ms: i64 },
+    Synced(SyncSummary),
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionTokens {
     pub access_token: SecretString,
@@ -542,8 +548,67 @@ impl VaultEngine {
     }
 
     pub async fn sync(&self) -> Result<SyncSummary, CoreError> {
-        let (epoch, access_token, refresh_token) = self.signed_in_tokens()?;
+        let (epoch, mut access_token, mut refresh_token) = self.signed_in_tokens()?;
         let generation = self.write_generation.load(Ordering::SeqCst);
+        let revision = self
+            .read_remote_revision(epoch, &mut access_token, &mut refresh_token)
+            .await?;
+        self.sync_with_revision(epoch, generation, access_token, refresh_token, revision)
+            .await
+    }
+
+    pub async fn sync_if_changed(&self) -> Result<SyncIfChangedOutcome, CoreError> {
+        let (epoch, mut access_token, mut refresh_token) = self.signed_in_tokens()?;
+        let generation = self.write_generation.load(Ordering::SeqCst);
+        let revision = self
+            .read_remote_revision(epoch, &mut access_token, &mut refresh_token)
+            .await?;
+        if let Some(remote) = revision
+            && self.storage.remote_revision_ms()? == Some(remote)
+        {
+            let checked_at_ms = now_epoch_ms();
+            let guard = self.write_state()?;
+            if guard.epoch != epoch || matches!(guard.session, SessionState::SignedOut) {
+                return Err(CoreError::SignedOut);
+            }
+            if self
+                .storage
+                .confirm_remote_revision(remote, checked_at_ms)?
+            {
+                return Ok(SyncIfChangedOutcome::Unchanged { checked_at_ms });
+            }
+        }
+        self.sync_with_revision(epoch, generation, access_token, refresh_token, revision)
+            .await
+            .map(SyncIfChangedOutcome::Synced)
+    }
+
+    async fn read_remote_revision(
+        &self,
+        epoch: u64,
+        access_token: &mut SecretString,
+        refresh_token: &mut Option<SecretString>,
+    ) -> Result<Option<i64>, CoreError> {
+        match self.client.revision_date(access_token).await {
+            Ok(revision) => Ok(Some(revision)),
+            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
+                *access_token = self
+                    .refresh_access_token(epoch, refresh_token.take())
+                    .await?;
+                Ok(self.client.revision_date(access_token).await.ok())
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn sync_with_revision(
+        &self,
+        epoch: u64,
+        generation: u64,
+        access_token: SecretString,
+        refresh_token: Option<SecretString>,
+        revision: Option<i64>,
+    ) -> Result<SyncSummary, CoreError> {
         let sync_response = match self.client.sync(&access_token).await {
             Ok(resp) => resp,
             Err(CoreError::Auth(_)) if refresh_token.is_some() => {
@@ -563,7 +628,8 @@ impl VaultEngine {
                 "a local change completed while syncing; sync again".to_owned(),
             ));
         }
-        self.storage.apply_sync(&sync_response, synced_at_ms)?;
+        self.storage
+            .apply_sync(&sync_response, synced_at_ms, revision)?;
         if let Some(profile) = &sync_response.profile {
             match &mut guard.session {
                 SessionState::Locked { account, .. } | SessionState::Unlocked { account, .. } => {

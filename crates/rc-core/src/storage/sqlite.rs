@@ -31,7 +31,9 @@ CREATE TABLE IF NOT EXISTS sync_meta (
     domains_json TEXT,
     sends_json TEXT NOT NULL,
     policies_json TEXT NOT NULL,
-    extra_json TEXT NOT NULL
+    extra_json TEXT NOT NULL,
+    remote_revision_ms INTEGER,
+    remote_revision_sync_at_ms INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS ciphers (
@@ -141,7 +143,7 @@ impl VaultStorage {
         }
         upsert_account(&tx, account)?;
         if let Some((sync, synced_at_ms)) = initial_sync {
-            save_sync_meta(&tx, sync, synced_at_ms)?;
+            save_sync_meta(&tx, sync, synced_at_ms, None)?;
             replace_ciphers(&tx, &sync.ciphers)?;
             replace_folders(&tx, &sync.folders)?;
             replace_collections(&tx, &sync.collections)?;
@@ -239,13 +241,18 @@ impl VaultStorage {
         Ok(())
     }
 
-    pub fn apply_sync(&self, sync: &SyncResponse, synced_at_ms: i64) -> Result<(), CoreError> {
+    pub fn apply_sync(
+        &self,
+        sync: &SyncResponse,
+        synced_at_ms: i64,
+        remote_revision_ms: Option<i64>,
+    ) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_sqlite()?;
 
-        save_sync_meta(&tx, sync, synced_at_ms)?;
+        save_sync_meta(&tx, sync, synced_at_ms, remote_revision_ms)?;
         if let Some(profile) = &sync.profile {
             update_account_from_profile(&tx, profile)?;
         }
@@ -266,6 +273,39 @@ impl VaultStorage {
         )
         .optional()
         .map_sqlite()
+    }
+
+    pub fn remote_revision_ms(&self) -> Result<Option<i64>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT remote_revision_ms FROM sync_meta
+                WHERE id = 1 AND remote_revision_sync_at_ms = last_sync_at_ms",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map_sqlite()?;
+        Ok(row.flatten())
+    }
+
+    pub fn confirm_remote_revision(
+        &self,
+        remote_revision_ms: i64,
+        checked_at_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock_conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE sync_meta
+                SET last_sync_at_ms = ?1, remote_revision_sync_at_ms = ?1
+                WHERE id = 1
+                    AND remote_revision_ms = ?2
+                    AND remote_revision_sync_at_ms = last_sync_at_ms",
+                params![checked_at_ms, remote_revision_ms],
+            )
+            .map_sqlite()?;
+        Ok(updated == 1)
     }
 
     pub fn load_profile(&self) -> Result<Option<Profile>, CoreError> {
@@ -544,7 +584,9 @@ fn save_sync_meta(
     tx: &Transaction<'_>,
     sync: &SyncResponse,
     synced_at_ms: i64,
+    remote_revision_ms: Option<i64>,
 ) -> Result<(), CoreError> {
+    let remote_revision_sync_at_ms = remote_revision_ms.map(|_| synced_at_ms);
     let profile_json = sync
         .profile
         .as_ref()
@@ -570,8 +612,10 @@ fn save_sync_meta(
             domains_json,
             sends_json,
             policies_json,
-            extra_json
-        ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            extra_json,
+            remote_revision_ms,
+            remote_revision_sync_at_ms
+        ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         ON CONFLICT(id) DO UPDATE SET
             last_sync_at_ms = excluded.last_sync_at_ms,
             object_name = excluded.object_name,
@@ -579,7 +623,9 @@ fn save_sync_meta(
             domains_json = excluded.domains_json,
             sends_json = excluded.sends_json,
             policies_json = excluded.policies_json,
-            extra_json = excluded.extra_json",
+            extra_json = excluded.extra_json,
+            remote_revision_ms = excluded.remote_revision_ms,
+            remote_revision_sync_at_ms = excluded.remote_revision_sync_at_ms",
         params![
             synced_at_ms,
             sync.object,
@@ -588,6 +634,8 @@ fn save_sync_meta(
             sends_json,
             policies_json,
             extra_json,
+            remote_revision_ms,
+            remote_revision_sync_at_ms,
         ],
     )
     .map_sqlite()?;
@@ -667,7 +715,47 @@ fn configure_connection(conn: &Connection, file_backed: bool) -> Result<(), Core
             .map_sqlite()?;
     }
     conn.execute_batch(SCHEMA_SQL).map_sqlite()?;
-    migrate_account_server_url(conn)
+    migrate_account_server_url(conn)?;
+    migrate_sync_meta_remote_revision(conn)
+}
+
+const SYNC_META_REMOTE_REVISION_COLUMNS: [&str; 2] =
+    ["remote_revision_ms", "remote_revision_sync_at_ms"];
+
+fn sync_meta_has_column(conn: &Connection, column: &str) -> Result<bool, CoreError> {
+    conn.prepare("SELECT 1 FROM pragma_table_info('sync_meta') WHERE name = ?1")
+        .map_sqlite()?
+        .exists(params![column])
+        .map_sqlite()
+}
+
+fn migrate_sync_meta_remote_revision(conn: &Connection) -> Result<(), CoreError> {
+    let mut complete = true;
+    for column in SYNC_META_REMOTE_REVISION_COLUMNS {
+        complete &= sync_meta_has_column(conn, column)?;
+    }
+    if complete {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE").map_sqlite()?;
+    let result = SYNC_META_REMOTE_REVISION_COLUMNS
+        .iter()
+        .try_for_each(|column| {
+            if sync_meta_has_column(conn, column)? {
+                return Ok(());
+            }
+            conn.execute_batch(&format!(
+                "ALTER TABLE sync_meta ADD COLUMN {column} INTEGER"
+            ))
+            .map_sqlite()
+        });
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT").map_sqlite(),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 fn migrate_account_server_url(conn: &Connection) -> Result<(), CoreError> {

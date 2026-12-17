@@ -265,7 +265,7 @@ fn populate_encrypted_cache(data_dir: &Path) -> TestResult<UserKey> {
         extra: BTreeMap::new(),
     };
 
-    storage.apply_sync(&sync, 1_770_000_000_000)?;
+    storage.apply_sync(&sync, 1_770_000_000_000, None)?;
     Ok(user_key)
 }
 

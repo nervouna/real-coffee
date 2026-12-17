@@ -2003,3 +2003,54 @@ fn watchtower_report_lists_expiring_api_credentials_in_core_order() {
     assert_eq!(listed, [("sooner", "2000-01-01"), ("later", "2000-03-01")]);
     assert_eq!(report.expiring_credentials[0].item.item_name, "Token");
 }
+
+#[test]
+fn sync_if_changed_reports_unchanged_without_a_sync_request_and_synced_after_a_change() {
+    let fixture = ssh_key_engine_fixture("sync-if-changed");
+    let engine = &fixture.engine;
+    let sync_requests = || {
+        fixture
+            .rt
+            .block_on(fixture.server.received_requests())
+            .unwrap()
+            .iter()
+            .filter(|req| req.url.path() == "/api/sync")
+            .count()
+    };
+    fixture.rt.block_on(
+        Mock::given(method("GET"))
+            .and(path("/api/accounts/revision-date"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(1_000)))
+            .up_to_n_times(2)
+            .mount(&fixture.server),
+    );
+    fixture.rt.block_on(
+        Mock::given(method("GET"))
+            .and(path("/api/accounts/revision-date"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(2_000)))
+            .mount(&fixture.server),
+    );
+
+    let before = sync_requests();
+    let FfiSyncIfChangedOutcome::Synced { summary } = engine.sync_if_changed().unwrap() else {
+        panic!("a database without a stored revision must sync");
+    };
+    assert_eq!(summary.ciphers, 1);
+    assert_eq!(sync_requests(), before + 1);
+
+    engine.lock().unwrap();
+    let FfiSyncIfChangedOutcome::Unchanged { checked_at_ms } = engine.sync_if_changed().unwrap()
+    else {
+        panic!("an unchanged revision must not sync");
+    };
+    assert_eq!(engine.last_sync_at_ms().unwrap(), Some(checked_at_ms));
+    assert_eq!(sync_requests(), before + 1);
+
+    let changed = engine.sync_if_changed().unwrap();
+    assert!(
+        matches!(changed, FfiSyncIfChangedOutcome::Synced { .. }),
+        "{changed:?}"
+    );
+    assert_eq!(sync_requests(), before + 2);
+    assert_eq!(engine.status(), FfiVaultStatus::Locked);
+}

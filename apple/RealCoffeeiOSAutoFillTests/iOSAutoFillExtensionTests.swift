@@ -335,6 +335,10 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
         }
     }
 
+    func syncIfChanged() throws -> FfiSyncIfChangedOutcome {
+        .synced(summary: try sync())
+    }
+
     func lastSyncAtMs() throws -> Int64? { withLock { storedLastSyncAtMs } }
     func profile() throws -> FfiVaultProfile? {
         let gate = withLock { profileGate }
