@@ -42,12 +42,27 @@ function separatorFolded(text: string): string {
   return text.replace(/_/g, " ");
 }
 
-function matchesTotpText(meta: string): boolean {
+function usernameWordFollowsCode(identifier: string): boolean {
+  const folded = separatorFolded(identifier);
+  const codeWords = new RegExp(TOTP_TEXT_RE.source, "gi");
+  let codeEnd = -1;
+  for (const match of folded.matchAll(codeWords)) {
+    codeEnd = match.index + match[0].length;
+  }
+  return codeEnd >= 0 && USERNAME_TEXT_RE.test(folded.slice(codeEnd));
+}
+
+function matchesTotpText(input: HTMLInputElement, meta: string): boolean {
   if (TOTP_TEXT_RE.test(meta)) {
     return true;
   }
-  const folded = separatorFolded(meta);
-  return TOTP_TEXT_RE.test(folded) && !USERNAME_TEXT_RE.test(folded);
+  if (!TOTP_TEXT_RE.test(separatorFolded(meta))) {
+    return false;
+  }
+  return !(
+    usernameWordFollowsCode(input.getAttribute("name") ?? "") ||
+    usernameWordFollowsCode(input.id ?? "")
+  );
 }
 
 function inputMetadataText(input: HTMLInputElement): string {
@@ -190,7 +205,7 @@ export function classifyInputField(
     return "password";
   }
 
-  if (matchesTotpText(meta)) {
+  if (matchesTotpText(input, meta)) {
     return "totp";
   }
 
