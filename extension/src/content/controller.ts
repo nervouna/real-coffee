@@ -104,7 +104,7 @@ export class ContentController {
     }
     this.started = true;
     await this.loadSettings();
-    await this.loadCapturePolicy();
+    const capturePolicy = this.loadCapturePolicy();
     this.forms = detectForms(this.doc);
     this.doc.addEventListener("focusin", this.onFocusInBound, true);
     this.doc.addEventListener("keydown", this.onKeyDownBound, true);
@@ -124,7 +124,7 @@ export class ContentController {
       );
     }
 
-    void this.saveCapture.resumePendingCapture();
+    void capturePolicy.then(() => this.saveCapture.resumePendingCapture());
 
     await this.maybeAutofillOnPageLoad();
 

@@ -401,6 +401,53 @@ test("a submitted password form on the vault server's origin sends nothing and s
   }
 });
 
+test("a page where the background allows captures stashes a submitted password", async () => {
+  const restore = installDomGlobals();
+  try {
+    const doc = new MockDocument();
+    const { form, pass } = buildPasswordOnlyForm(doc);
+    const requests: RuntimeRequest[] = [];
+    const reply: Reply = (req) => {
+      switch (req.type) {
+        case "vault:getSettings":
+          return { ok: true, result: DEFAULT_SETTINGS };
+        case "vault:getCapturePolicy":
+          return { ok: true, result: { allowed: true } };
+        case "vault:takeCapture":
+          return { ok: true, result: { capture: null } };
+        case "vault:stashCapture":
+          return { ok: true, result: { stashed: true } };
+        case "vault:discardCapture":
+          return { ok: true, result: { discarded: true } };
+        case "vault:listItemsForUri":
+          return { ok: true, result: { items: [] } };
+        default:
+          return undefined;
+      }
+    };
+    const controller = new ContentController({
+      doc: doc as unknown as Document,
+      sendRuntimeMessage: recordingSender(requests, reply),
+      mutationDebounceMs: 0,
+    });
+    await controller.start();
+    await settle();
+    requests.length = 0;
+
+    pass.value = "site-password";
+    form.dispatchEvent(new MockEvent("submit", { bubbles: true, cancelable: true }));
+    await settle();
+
+    assert.deepEqual(
+      requests.map((r) => r.type),
+      ["vault:stashCapture", "vault:listItemsForUri", "vault:discardCapture"],
+    );
+    controller.destroy();
+  } finally {
+    restore();
+  }
+});
+
 test("a capture the background refuses is dropped without a lookup or a banner", async () => {
   const restore = installDomGlobals();
   try {
