@@ -195,6 +195,9 @@ final class AuthViewModel {
                 errorMessage = message
             }
             hasAttemptedAutoBiometricUnlock = true
+        } catch KeychainStoreError.interactionNotAllowed {
+            errorMessage = nil
+            hasAttemptedAutoBiometricUnlock = false
         } catch {
             errorMessage = Self.describeError(error)
             hasAttemptedAutoBiometricUnlock = true
@@ -261,6 +264,16 @@ final class AuthViewModel {
                 return "Touch ID cancelled."
                 #endif
             case .userFallback: return "Enter master password to unlock."
+            }
+        }
+        if let keychainError = error as? KeychainStoreError {
+            switch keychainError {
+            case .osStatus(let status): return "The keychain could not complete the request (status \(status))."
+            case .interactionNotAllowed: return "The keychain needs the app to be in front. Try again."
+            case .unexpectedResult: return "The keychain returned an unexpected result."
+            case .invalidData: return "The keychain item is missing or invalid."
+            case .encodingFailed: return "The keychain item could not be encoded."
+            case .decodingFailed: return "The keychain item could not be decoded."
             }
         }
         return error.localizedDescription

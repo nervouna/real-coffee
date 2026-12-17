@@ -87,6 +87,7 @@ final class iOSAppLifecycleCoordinator {
     @ObservationIgnored private var phaseGeneration = 0
     private(set) var backgroundedAt: Date?
     private(set) var isPrivacyCoverVisible = false
+    private(set) var isSceneActive = false
     var lockTimeoutOption: VaultLockTimeoutOption
 
     init(
@@ -128,6 +129,7 @@ final class iOSAppLifecycleCoordinator {
 
         phaseGeneration &+= 1
         let generation = phaseGeneration
+        isSceneActive = phase == .active
 
         switch phase {
         case .background:
@@ -160,7 +162,7 @@ final class iOSAppLifecycleCoordinator {
             if store.status == .unlocked {
                 store.recordUserActivity()
             } else if store.status == .locked {
-                await authViewModel.triggerAutoBiometricUnlockIfNeeded(store: store)
+                await triggerAutoBiometricUnlockIfActive(authViewModel: authViewModel)
             }
 
             store.appDidBecomeActive()
@@ -172,6 +174,21 @@ final class iOSAppLifecycleCoordinator {
         @unknown default:
             showPrivacyCover()
         }
+    }
+
+    func handleInitialScenePhase(_ phase: ScenePhase, authViewModel: AuthViewModel) async {
+        guard phaseGeneration == 0 else {
+            return
+        }
+        isSceneActive = phase == .active
+        await triggerAutoBiometricUnlockIfActive(authViewModel: authViewModel)
+    }
+
+    func triggerAutoBiometricUnlockIfActive(authViewModel: AuthViewModel) async {
+        guard isSceneActive, let store, store.status == .locked else {
+            return
+        }
+        await authViewModel.triggerAutoBiometricUnlockIfNeeded(store: store)
     }
 
     private func showPrivacyCover() {

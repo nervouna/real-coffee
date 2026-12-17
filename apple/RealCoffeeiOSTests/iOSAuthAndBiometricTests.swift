@@ -1,5 +1,6 @@
 import Foundation
 import RealCoffeeKit
+import Security
 import Testing
 import UIKit
 @testable import RealCoffeeiOS
@@ -107,6 +108,43 @@ struct iOSAuthAndBiometricTests {
         #expect(auth.unlockPassword.isEmpty)
 
         #expect(AuthViewModel.describeError(BiometricAuthError.cancelled) == "Face ID cancelled.")
+    }
+
+    @Test
+    @MainActor
+    func faceIdReadRefusedForMissingInteractionShowsNoErrorAndKeepsTheAutomaticAttempt() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await harness.store.lock()
+        let auth = AuthViewModel()
+        harness.keychainBackend.authenticationGate = {
+            throw KeychainStoreError.osStatus(errSecInteractionNotAllowed)
+        }
+
+        await auth.triggerAutoBiometricUnlockIfNeeded(store: harness.store)
+        #expect(auth.biometricUnlockAttemptCount == 1)
+        #expect(auth.errorMessage == nil)
+        #expect(!auth.hasAttemptedAutoBiometricUnlock)
+        #expect(harness.store.status == .locked)
+        #expect(harness.store.hasBiometricKeyStored)
+
+        await auth.unlockWithBiometrics(store: harness.store)
+        #expect(auth.errorMessage == nil)
+        #expect(!auth.hasAttemptedAutoBiometricUnlock)
+
+        harness.biometrics.attach(to: harness.keychainBackend)
+        await auth.triggerAutoBiometricUnlockIfNeeded(store: harness.store)
+        #expect(auth.biometricUnlockAttemptCount == 3)
+        #expect(harness.store.status == .unlocked)
+        #expect(
+            AuthViewModel.describeError(KeychainStoreError.interactionNotAllowed)
+                == "The keychain needs the app to be in front. Try again."
+        )
     }
 
     @Test

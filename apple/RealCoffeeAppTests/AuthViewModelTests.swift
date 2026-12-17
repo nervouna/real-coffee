@@ -1,5 +1,6 @@
 import Foundation
 import RealCoffeeKit
+import Security
 import Testing
 @testable import RealCoffee
 
@@ -104,5 +105,34 @@ struct AuthViewModelTests {
         #expect(auth.biometricUnlockAttemptCount == 0)
         #expect(harness.biometrics.callCount == 0)
         #expect(harness.store.status == .locked)
+    }
+
+    @Test
+    @MainActor
+    func keychainErrorsDescribeThemselvesWithTheNumericStatus() {
+        #expect(
+            AuthViewModel.describeError(KeychainStoreError.osStatus(errSecInteractionNotAllowed))
+                == "The keychain could not complete the request (status -25308)."
+        )
+        #expect(
+            AuthViewModel.describeError(KeychainStoreError.osStatus(errSecIO))
+                == "The keychain could not complete the request (status -36)."
+        )
+        #expect(
+            AuthViewModel.describeError(KeychainStoreError.unexpectedResult)
+                == "The keychain returned an unexpected result."
+        )
+        #expect(
+            AuthViewModel.describeError(KeychainStoreError.invalidData)
+                == "The keychain item is missing or invalid."
+        )
+        #expect(
+            AuthViewModel.describeError(KeychainStoreError.encodingFailed)
+                == "The keychain item could not be encoded."
+        )
+        #expect(
+            AuthViewModel.describeError(KeychainStoreError.decodingFailed)
+                == "The keychain item could not be decoded."
+        )
     }
 }

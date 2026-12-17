@@ -21,7 +21,8 @@ struct iOSRootView: View {
             case .locked:
                 iOSLockView(
                     store: store,
-                    authViewModel: authViewModel
+                    authViewModel: authViewModel,
+                    lifecycleCoordinator: lifecycleCoordinator
                 )
             case .unlocked:
                 iOSMainTabView(

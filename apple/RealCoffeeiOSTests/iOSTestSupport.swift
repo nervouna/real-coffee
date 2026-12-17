@@ -526,9 +526,10 @@ struct iOSTestStoreHarness {
     static func make(
         engine: iOSTestVaultEngine = iOSTestVaultEngine(),
         keychainBackend: iOSTestKeychainBackend = iOSTestKeychainBackend(),
-        biometrics: iOSTestBiometricAuthenticator = iOSTestBiometricAuthenticator()
+        biometrics: iOSTestBiometricAuthenticator = iOSTestBiometricAuthenticator(),
+        defaultsSuiteName: String? = nil
     ) -> iOSTestStoreHarness {
-        let suiteName = "io.damao.realcoffee.iostest.\(UUID().uuidString)"
+        let suiteName = defaultsSuiteName ?? "io.damao.realcoffee.iostest.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-iostests-\(UUID().uuidString)", isDirectory: true)

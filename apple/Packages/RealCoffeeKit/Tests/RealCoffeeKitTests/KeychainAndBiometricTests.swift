@@ -555,6 +555,9 @@ struct KeychainAndBiometricTests {
             try store.loadUserKey()
         }
 
+        backend.authenticatedLoadError = KeychainStoreError.osStatus(errSecInteractionNotAllowed)
+        #expect(throws: KeychainStoreError.interactionNotAllowed) { try store.loadUserKey() }
+
         backend.authenticatedLoadError = KeychainStoreError.osStatus(errSecIO)
         #expect(throws: KeychainStoreError.osStatus(errSecIO)) { try store.loadUserKey() }
 
