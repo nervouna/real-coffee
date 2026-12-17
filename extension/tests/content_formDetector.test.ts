@@ -197,6 +197,79 @@ for (const name of [
   });
 }
 
+for (const name of ["login_otp", "email_otp", "user_otp", "account_otp"]) {
+  test(`detectForms treats a lone field named ${name} as a totpStep`, () => {
+    const restore = installDomGlobals();
+    try {
+      const doc = new MockDocument();
+      const input = singleFieldForm(doc, { type: "text", name });
+      const forms = detectForms(doc as unknown as Document);
+      assert.equal(forms.length, 1);
+      assert.equal(forms[0]?.kind, "totpStep");
+      assert.equal(forms[0]?.totpField, input);
+    } finally {
+      restore();
+    }
+  });
+}
+
+test("detectForms treats otp_code with an email placeholder as a totpStep", () => {
+  const restore = installDomGlobals();
+  try {
+    const doc = new MockDocument();
+    const input = singleFieldForm(doc, {
+      type: "text",
+      name: "otp_code",
+      placeholder: "Code sent to your email",
+    });
+    const forms = detectForms(doc as unknown as Document);
+    assert.equal(forms.length, 1);
+    assert.equal(forms[0]?.kind, "totpStep");
+    assert.equal(forms[0]?.totpField, input);
+  } finally {
+    restore();
+  }
+});
+
+for (const name of ["otp_user", "otp_email"]) {
+  test(`detectForms keeps ${name} a username field beside a password field`, () => {
+    const restore = installDomGlobals();
+    try {
+      const doc = new MockDocument();
+      const form = doc.createElement("form");
+      const field = doc.createElement("input");
+      field.setAttribute("type", "text");
+      field.setAttribute("name", name);
+      const pass = doc.createElement("input");
+      pass.setAttribute("type", "password");
+      form.appendChild(field);
+      form.appendChild(pass);
+      doc.body.appendChild(form);
+      const forms = detectForms(doc as unknown as Document);
+      assert.equal(forms.length, 1);
+      assert.equal(forms[0]?.kind, "login");
+      assert.equal(forms[0]?.usernameField, field as unknown as HTMLInputElement);
+      assert.equal(forms[0]?.totpField ?? null, null);
+    } finally {
+      restore();
+    }
+  });
+
+  test(`detectForms does not take a lone ${name} field as a totpField`, () => {
+    const restore = installDomGlobals();
+    try {
+      const doc = new MockDocument();
+      singleFieldForm(doc, { type: "text", name });
+      const forms = detectForms(doc as unknown as Document);
+      for (const f of forms) {
+        assert.equal(f.totpField ?? null, null);
+      }
+    } finally {
+      restore();
+    }
+  });
+}
+
 test("detectForms keeps otp_user a username field and snake_case search and captcha fields unclassified", () => {
   const restore = installDomGlobals();
   try {
