@@ -40,6 +40,7 @@ export class ContentController {
   private readonly saveCapture: SaveCaptureController;
   private readonly mutationDebounceMs: number;
   private settings: ExtensionSettings = DEFAULT_SETTINGS;
+  private captureAllowedHere = false;
   private forms: DetectedForm[] = [];
   private activeInput: HTMLInputElement | null = null;
   private formObserver: FormObserverHandle | null = null;
@@ -74,7 +75,7 @@ export class ContentController {
     this.saveCapture = new SaveCaptureController(this.doc, {
       sendRuntimeMessage: this.sendRuntimeMessage,
       toast: this.toast,
-      isEnabled: () => this.settings.askToSaveLogins,
+      isEnabled: () => this.settings.askToSaveLogins && this.captureAllowedHere,
     });
 
     this.onFocusInBound = (event: Event) => {
@@ -103,6 +104,7 @@ export class ContentController {
     }
     this.started = true;
     await this.loadSettings();
+    const capturePolicy = this.loadCapturePolicy();
     this.forms = detectForms(this.doc);
     this.doc.addEventListener("focusin", this.onFocusInBound, true);
     this.doc.addEventListener("keydown", this.onKeyDownBound, true);
@@ -122,7 +124,7 @@ export class ContentController {
       );
     }
 
-    void this.saveCapture.resumePendingCapture();
+    void capturePolicy.then(() => this.saveCapture.resumePendingCapture());
 
     await this.maybeAutofillOnPageLoad();
 
@@ -178,6 +180,15 @@ export class ContentController {
         this.settings = res.result;
       }
     } catch {
+    }
+  }
+
+  private async loadCapturePolicy(): Promise<void> {
+    try {
+      const res = await this.sendRuntimeMessage({ type: "vault:getCapturePolicy" });
+      this.captureAllowedHere = res.ok && res.result.allowed === true;
+    } catch {
+      this.captureAllowedHere = false;
     }
   }
 

@@ -84,7 +84,12 @@ function unlockedStatus(): VaultStatus {
 }
 
 async function makeRouter(
-  options: { transport?: "wasm" | "native"; nowRef?: { ms: number }; connectNative?: ConnectNativeFn } = {},
+  options: {
+    transport?: "wasm" | "native";
+    nowRef?: { ms: number };
+    connectNative?: ConnectNativeFn;
+    status?: { current: VaultStatus };
+  } = {},
 ) {
   const localStorage = new MemoryStorageArea();
   const settingsStore = new SettingsStore(localStorage);
@@ -100,7 +105,7 @@ async function makeRouter(
   ]);
   const verified: string[] = [];
   const standalone = {
-    getStatus: async () => unlockedStatus(),
+    getStatus: async () => (options.status ? options.status.current : unlockedStatus()),
     listItemsForUri: async () =>
       Array.from(items.values()).map((item) =>
         summarize(item.id === "stale-summary" ? { ...item, reprompt: null } : item),
@@ -452,4 +457,54 @@ test("pending captures are dropped on lock, sign-out and the idle alarm", async 
     const taken = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, contentSender());
     assert.equal(taken.ok && taken.result.capture, null);
   }
+});
+
+test("standalone: a capture from the signed-in server's origin is refused and never kept", async () => {
+  const status = { current: unlockedStatus() };
+  const { router } = await makeRouter({ status });
+  const capture = { title: "Vaultwarden", username: "", password: "master-password-canary" };
+  const server = contentSender("https://vault.example.test/#/lock");
+
+  const policy = await router.handleRuntimeMessage({ type: "vault:getCapturePolicy" }, server);
+  assert.equal(policy.ok && policy.result.allowed, false);
+  const refused = await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, server);
+  assert.equal(refused.ok, false);
+  if (!refused.ok) {
+    assert.equal(refused.error.code, "forbidden");
+    assert.ok(!JSON.stringify(refused.error).includes(capture.password));
+  }
+  const taken = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, server);
+  assert.equal(taken.ok && taken.result.capture, null);
+
+  const elsewhere = contentSender();
+  const allowed = await router.handleRuntimeMessage({ type: "vault:getCapturePolicy" }, elsewhere);
+  assert.equal(allowed.ok && allowed.result.allowed, true);
+  const stashed = await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, elsewhere);
+  assert.equal(stashed.ok, true);
+});
+
+test("standalone: a capture kept while signed out is dropped once that origin becomes the signed-in server", async () => {
+  const status: { current: VaultStatus } = {
+    current: { ...unlockedStatus(), status: "signedOut", email: null, baseUrl: null },
+  };
+  const { router } = await makeRouter({ status });
+  const capture = { title: "Vaultwarden", username: "", password: "master-password-canary" };
+  const server = contentSender("https://vault.example.test/#/login");
+
+  const stashed = await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, server);
+  assert.equal(stashed.ok, true);
+  status.current = unlockedStatus();
+  const taken = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, server);
+  assert.equal(taken.ok && taken.result.capture, null);
+});
+
+test("standalone: captures are refused while the server origin cannot be read", async () => {
+  const status = { current: { ...unlockedStatus(), baseUrl: "not a url" } };
+  const { router } = await makeRouter({ status });
+  const capture = { title: "Login", username: "octocat", password: "captured-secret" };
+
+  const policy = await router.handleRuntimeMessage({ type: "vault:getCapturePolicy" }, contentSender());
+  assert.equal(policy.ok && policy.result.allowed, false);
+  const refused = await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, contentSender());
+  assert.equal(refused.ok, false);
 });
