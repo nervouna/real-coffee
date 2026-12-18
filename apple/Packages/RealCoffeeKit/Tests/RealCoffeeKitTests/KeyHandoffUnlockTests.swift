@@ -66,21 +66,25 @@ private final class AckDroppingRelay: @unchecked Sendable {
 
     func relayOnce(to appPath: String, holdingAt gate: OneShotGate, ending: HandoverEnding) -> Bool {
         do {
-            let socket = try KeyHandoffSocket.accept(on: descriptor)
-            try socket.configure()
-            let hello = try socket.receiveHello()
-            try socket.sendHello(hello)
-            let key = try socket.readKey()
-            let app = KeyHandoffClient(socketPath: appPath, verifier: admitting)
+            let host = try KeyHandoffSocket.accept(on: descriptor)
+            try host.configure()
+            let hello = try host.receiveHello()
+            let app = try KeyHandoffSocket.connect(to: appPath)
+            try app.sendHello(hello)
+            try host.sendHello(try app.receiveHello())
+            let key = try host.readKey()
+            defer { key.wipe() }
+            try app.writeKey(key)
+            guard try app.readHeader(expecting: .done, maximumLength: 0) == 0 else {
+                return false
+            }
             switch ending {
             case .beforeTheLock:
-                _ = consume socket
+                _ = consume host
                 gate.pass()
-                try app.handOver(key, for: hello.account)
             case .afterTheLock:
                 gate.pass()
-                try app.handOver(key, for: hello.account)
-                _ = consume socket
+                _ = consume host
             }
             return true
         } catch {
@@ -275,42 +279,31 @@ struct KeyHandoffUnlockTests {
     func invariant1LockDuringAHandoverWhoseAcknowledgementIsLostLocksTheAppAgain() async throws {
         for ending in HandoverEnding.allCases {
             let relay = try AckDroppingRelay()
-            let pair = try await Pair(sharedNotifier: ending == .afterTheLock, linkPath: relay.path)
+            let pair = try await Pair(linkPath: relay.path)
             defer { pair.tearDown() }
             try await pair.lockQuietly(pair.host)
-            if ending == .beforeTheLock {
-                try await pair.lockQuietly(pair.app)
-                pair.appNotifier.post(.lock, origin: 0xBEEF)
-                await pair.app.settleCrossProcessSignals()
-            }
-            #expect(pair.app.status == .locked)
+            try await pair.lockQuietly(pair.app)
+            pair.appNotifier.post(.lock, origin: 0xBEEF)
+            await pair.app.settleCrossProcessSignals()
             let appPath = pair.socketPath
             let gate = OneShotGate()
             let relaying = Task.detached { relay.relayOnce(to: appPath, holdingAt: gate, ending: ending) }
 
             try await pair.host.unlockWithPassword("MasterPassword!2026")
             try await gate.waitUntilEntered()
-            let locksBefore: Int
-            switch ending {
-            case .afterTheLock:
-                locksBefore = pair.hostNotifier.postedCount(.lock)
-                pair.hostNotifier.post(.lock, origin: 0xBEEF)
-                await pair.host.settleCrossProcessSignals()
-                await pair.app.settleCrossProcessSignals()
-                #expect(pair.host.status == .locked)
-                gate.open()
-                #expect(await relaying.value)
+            #expect(pair.app.status == .unlocked)
+            if ending == .beforeTheLock {
                 await pair.link.settle()
-            case .beforeTheLock:
-                await pair.link.settle()
-                gate.open()
-                #expect(await relaying.value)
-                locksBefore = pair.hostNotifier.postedCount(.lock)
-                pair.hostNotifier.post(.lock, origin: 0xBEEF)
-                await pair.host.settleCrossProcessSignals()
-                #expect(pair.host.status == .locked)
-                pair.forwardLocks(from: pair.hostNotifier, after: locksBefore + 1, to: pair.appNotifier)
             }
+            let locksBefore = pair.hostNotifier.postedCount(.lock)
+            pair.hostNotifier.post(.lock, origin: 0xBEEF)
+            await pair.host.settleCrossProcessSignals()
+            #expect(pair.host.status == .locked)
+            gate.open()
+            #expect(await relaying.value)
+            await pair.link.settle()
+            await pair.host.settleCrossProcessSignals()
+            pair.forwardLocks(from: pair.hostNotifier, after: locksBefore + 1, to: pair.appNotifier)
             await pair.app.settleCrossProcessSignals()
 
             #expect(pair.appEngine.unlockWithUserKeyCalls == [pair.hostEngine.storedUserKey])
