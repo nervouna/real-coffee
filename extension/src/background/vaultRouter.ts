@@ -786,6 +786,9 @@ export class VaultRouter {
     if (settings.transportPreference === "wasm") {
       return;
     }
+    if (await this.followsDesktopIdleLock(settings.transportPreference)) {
+      return;
+    }
     try {
       await this.nativeClient.lock();
     } catch (error) {

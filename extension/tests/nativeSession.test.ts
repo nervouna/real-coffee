@@ -344,20 +344,15 @@ test("only requests that count as activity carry userActivity to the host", asyn
   assert.ok(sent(mark).every((frame) => !("userActivity" in frame)));
 });
 
-test("the idle alarm sends lock to a connected native host and never starts one", async () => {
+test("the idle alarm never sends lock to a native host that owns the idle lock and never starts one", async () => {
   const { router, factory } = await makeRouter("native");
   await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
   assert.equal(factory.current.status, "unlocked");
 
   const mark = factory.frames.length;
   await router.handleAlarm(IDLE_LOCK_ALARM);
-  const sent = framesSince(factory, mark);
-  assert.deepEqual(
-    sent.map((frame) => frame.method),
-    ["lock"],
-  );
-  assert.equal(sent[0]?.userActivity, undefined);
-  assert.equal(factory.current.status, "locked");
+  assert.equal(framesSince(factory, mark).length, 0);
+  assert.equal(factory.current.status, "unlocked");
 
   const idle = await makeRouter("auto");
   await idle.router.handleAlarm(IDLE_LOCK_ALARM);

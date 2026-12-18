@@ -152,7 +152,7 @@ async function makeRouter(
     runtimeIdentity: { id: EXT_ID, baseUrl: EXT_BASE },
     now: () => nowRef.ms,
   });
-  return { router, alarms, verified, nowRef, standaloneLocks };
+  return { router, alarms, verified, nowRef, standaloneLocks, settingsStore };
 }
 
 function idleAlarms(alarms: MockAlarms): number {
@@ -785,4 +785,55 @@ test("a fresh router on the desktop route locks the standalone vault on its firs
   await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
   assert.equal(standaloneLocks.length, 1);
   assert.equal(idleAlarms(alarms), 0);
+});
+
+function countingHostFactory() {
+  const hostLocks = { count: 0 };
+  const hosts = new FakeNativeHostFactory({
+    items: [makeItem("plain", null)],
+    handlers: {
+      lock: async (_frame, host) => {
+        hostLocks.count += 1;
+        host.status = "locked";
+        return host.statusResult();
+      },
+    },
+  });
+  return { hosts, hostLocks };
+}
+
+test("under auto, an idle alarm set while standalone locks the standalone vault and not the Mac app once the route moved to the desktop", async () => {
+  const { hosts, hostLocks } = countingHostFactory();
+  hosts.available = false;
+  const { router, alarms, standaloneLocks } = await makeRouter({ connectNative: hosts.connect });
+  await router.updateSettings({ transportPreference: "auto" });
+  assert.equal(idleAlarms(alarms), 1);
+
+  hosts.available = true;
+  const status = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+  assert.equal(status.ok && status.result.transport, "native");
+  const locksBefore = standaloneLocks.length;
+  const capture = { title: "Login", username: "octocat", password: "captured-secret" };
+  await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, contentSender());
+
+  await router.handleAlarm("rc.idle-lock");
+  assert.equal(hostLocks.count, 0);
+  assert.equal(standaloneLocks.length, locksBefore + 1);
+  const taken = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, contentSender());
+  assert.equal(taken.ok && taken.result.capture, null);
+});
+
+test("under auto, with the route on the standalone vault and a connected host, the idle alarm locks both", async () => {
+  const { hosts, hostLocks } = countingHostFactory();
+  hosts.config.initialStatus = "signedOut";
+  const { router, alarms, standaloneLocks } = await makeRouter({ connectNative: hosts.connect });
+  await router.updateSettings({ transportPreference: "auto" });
+  const status = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+  assert.equal(status.ok && status.result.transport, "wasm");
+  assert.equal(idleAlarms(alarms) > 0, true);
+  const locksBefore = standaloneLocks.length;
+
+  await router.handleAlarm("rc.idle-lock");
+  assert.equal(hostLocks.count, 1);
+  assert.equal(standaloneLocks.length, locksBefore + 1);
 });
