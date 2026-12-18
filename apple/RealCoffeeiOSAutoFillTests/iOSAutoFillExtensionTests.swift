@@ -311,8 +311,11 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
         }
     }
 
+    private(set) var exportUserKeyForKeystoreCallCount = 0
+
     func exportUserKeyForKeystore() throws -> Data {
         try withLock {
+            exportUserKeyForKeystoreCallCount += 1
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             return storedUserKey
         }
@@ -1144,6 +1147,43 @@ struct iOSAutoFillExtensionTests {
         #expect(harness.store.status == .locked)
         #expect(harness.engine.status() == .locked)
         #expect(responder.completedCredentials.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func aFaceIDUnlockTakesNoKeyOutForAnotherProcessOniOS() async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [
+            makeiOSAutoFillLogin(
+                id: "quick-1",
+                name: "Quick Site",
+                username: "quickuser",
+                password: "QuickPassword",
+                uris: [("https://quick.example", nil)]
+            ),
+        ]
+        let responder = MockiOSExtensionResponder()
+        let controller = CredentialProviderViewController(
+            viewModel: AutoFillViewModel(store: harness.store),
+            responder: responder
+        )
+
+        controller.prepareInterfaceToProvideCredential(
+            for: ASPasswordCredentialRequest(
+                credentialIdentity: ASPasswordCredentialIdentity(
+                    serviceIdentifier: ASCredentialServiceIdentifier(identifier: "quick.example", type: .domain),
+                    user: "quickuser",
+                    recordIdentifier: "quick-1"
+                )
+            )
+        )
+        await controller.prepareTask?.value
+
+        #expect(harness.biometrics.callCount == 1)
+        #expect(harness.store.status == .unlocked)
+        #expect(responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        #expect(harness.engine.exportUserKeyForKeystoreCallCount == 0)
     }
 
     @Test

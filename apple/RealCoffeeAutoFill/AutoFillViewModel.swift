@@ -458,6 +458,15 @@ final class AutoFillViewModel {
         return true
     }
 
+    private func offerKeyToApp(ifNoLockSince lockMark: UInt64) {
+        #if os(macOS)
+        guard store.status == .unlocked, store.lockArrivals == lockMark else {
+            return
+        }
+        appKeyLink?.offerKeyToApp()
+        #endif
+    }
+
     @discardableResult
     func provideCredentialWithoutUserInteraction(
         for credentialRequest: any ASCredentialRequest,
@@ -593,6 +602,7 @@ final class AutoFillViewModel {
             return
         }
         let generation = requestGeneration
+        let lockMark = store.lockArrivals
         isLoading = true
         errorMessage = nil
         var unlocked = false
@@ -602,6 +612,7 @@ final class AutoFillViewModel {
             guard isLive(generation) else {
                 return
             }
+            offerKeyToApp(ifNoLockSince: lockMark)
             masterPassword = ""
             hasAttemptedAutoBiometrics = false
             unlocked = true
@@ -639,6 +650,7 @@ final class AutoFillViewModel {
             return
         }
         let generation = requestGeneration
+        let lockMark = store.lockArrivals
         isLoading = true
         errorMessage = nil
         var unlocked = false
@@ -648,6 +660,7 @@ final class AutoFillViewModel {
             guard isLive(generation) else {
                 return
             }
+            offerKeyToApp(ifNoLockSince: lockMark)
             masterPassword = ""
             hasAttemptedAutoBiometrics = false
             unlocked = true

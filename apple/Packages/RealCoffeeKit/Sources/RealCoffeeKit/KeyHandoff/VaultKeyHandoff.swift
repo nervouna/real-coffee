@@ -189,7 +189,7 @@ public final class KeyHandoffHostLink {
         return store.completeKeyIntake(intake, snapshot: isWanted() ? taken?.snapshot : nil)
     }
 
-    func offerKeyToApp() {
+    public func offerKeyToApp() {
         guard let account = store.keyHandoffAccount,
               let key = try? store.giveKey(for: account)
         else {
