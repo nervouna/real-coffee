@@ -44,7 +44,9 @@ public final class VaultKeyHandoffEndpoint: KeyHandoffEndpoint, @unchecked Senda
 
     public func exportUserKey(for account: KeychainAccountMetadata) throws -> KeyHandoffSecret {
         try onMainActor { [store] in
-            try store.giveKey(for: account)
+            let key = try store.giveKey(for: account)
+            store.noteKeyGiven()
+            return key
         }
     }
 
@@ -207,6 +209,8 @@ public final class KeyHandoffHostLink {
             }
             if self.store.lockArrivals != mark || self.store.status != .unlocked {
                 self.store.rebroadcastLock()
+            } else {
+                self.store.noteKeyGiven()
             }
         }
     }

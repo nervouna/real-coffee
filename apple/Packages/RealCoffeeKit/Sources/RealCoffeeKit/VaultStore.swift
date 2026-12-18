@@ -243,6 +243,7 @@ public final class VaultStore {
     @ObservationIgnored private var isApplyingSharedPolicy = false
     @ObservationIgnored public private(set) var lockArrivals: UInt64 = 0
     @ObservationIgnored private var locksInFlight = 0
+    @ObservationIgnored private var keyGivenSinceLockSignal = false
     @ObservationIgnored public var onPromptedUnlock: (@MainActor () -> Void)?
 
     private var userKeyLock: UserKeyMutationLock {
@@ -957,6 +958,10 @@ public final class VaultStore {
             try? await performLock(broadcast: false)
         } else {
             invalidateSessionAfterSharedLock()
+        }
+        if keyGivenSinceLockSignal {
+            keyGivenSinceLockSignal = false
+            broadcastLock()
         }
     }
 
@@ -1997,6 +2002,10 @@ extension VaultStore {
 
     public func rebroadcastLock() {
         broadcastLock()
+    }
+
+    func noteKeyGiven() {
+        keyGivenSinceLockSignal = true
     }
 
     func giveKey(for account: KeychainAccountMetadata) throws -> KeyHandoffSecret {
