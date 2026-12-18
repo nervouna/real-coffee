@@ -77,12 +77,19 @@ public struct KeyHandoffClient: Sendable {
 }
 
 public final class KeyHandoffListener: @unchecked Sendable {
+    private struct Binding {
+        let source: any DispatchSourceRead
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    private static let bindings = NSLock()
+
     public let socketPath: String
     private let verifier: KeyHandoffPeerVerifier
     private let endpoint: any KeyHandoffEndpoint
     private let queue = DispatchQueue(label: "io.damao.realcoffee.key-handoff")
-    private let lock = NSLock()
-    private var source: (any DispatchSourceRead)?
+    private var binding: Binding?
 
     public init(socketPath: String, verifier: KeyHandoffPeerVerifier, endpoint: any KeyHandoffEndpoint) {
         self.socketPath = socketPath
@@ -95,53 +102,77 @@ public final class KeyHandoffListener: @unchecked Sendable {
     }
 
     public func start() throws {
-        var address = try KeyHandoffSocket.address(for: socketPath)
+        let address = try KeyHandoffSocket.address(for: socketPath)
+        try Self.bindings.withLock {
+            relinquish()
+            binding = try bind(address)
+        }
+    }
+
+    public func stop() {
+        Self.bindings.withLock { relinquish() }
+    }
+
+    private func relinquish() {
+        guard let current = binding else {
+            return
+        }
+        binding = nil
+        removeSocketFile(device: current.device, inode: current.inode)
+        current.source.cancel()
+    }
+
+    private func removeSocketFile(device: dev_t, inode: ino_t) {
+        var info = stat()
+        guard lstat(socketPath, &info) == 0, info.st_dev == device, info.st_ino == inode else {
+            return
+        }
+        unlink(socketPath)
+    }
+
+    private func bind(_ address: sockaddr_un) throws -> Binding {
+        var address = address
         let descriptor = try KeyHandoffSocket.makeStream()
         unlink(socketPath)
         let bound = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
-                bind(descriptor, generic, socklen_t(MemoryLayout<sockaddr_un>.size))
+                Darwin.bind(descriptor, generic, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard bound == 0,
+        var info = stat()
+        let identified = bound == 0 && lstat(socketPath, &info) == 0
+        guard identified,
               chmod(socketPath, 0o600) == 0,
               listen(descriptor, 8) == 0,
               fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK) == 0
         else {
             let failure = errno
+            if identified {
+                removeSocketFile(device: info.st_dev, inode: info.st_ino)
+            }
             close(descriptor)
             throw KeyHandoffError.socketFailure(errno: failure)
         }
         let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
-        let path = socketPath
         source.setEventHandler { [weak self] in
             self?.acceptPending(on: descriptor)
         }
         source.setCancelHandler {
             close(descriptor)
-            unlink(path)
         }
-        lock.withLock { self.source = source }
         source.resume()
-    }
-
-    public func stop() {
-        let current = lock.withLock { () -> (any DispatchSourceRead)? in
-            let current = source
-            source = nil
-            return current
-        }
-        current?.cancel()
+        return Binding(source: source, device: info.st_dev, inode: info.st_ino)
     }
 
     private func acceptPending(on listening: Int32) {
         while true {
-            let accepted = accept(listening, nil, nil)
-            guard accepted >= 0 else {
+            let socket: KeyHandoffSocket
+            do {
+                socket = try KeyHandoffSocket.accept(on: listening)
+            } catch {
                 return
             }
-            _ = fcntl(accepted, F_SETFL, fcntl(accepted, F_GETFL) & ~O_NONBLOCK)
-            let socket = KeyHandoffSocket(descriptor: accepted)
+            _ = fcntl(socket.descriptor, F_SETFL, fcntl(socket.descriptor, F_GETFL) & ~O_NONBLOCK)
             try? serve(socket)
         }
     }

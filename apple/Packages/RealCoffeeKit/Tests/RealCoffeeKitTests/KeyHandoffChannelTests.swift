@@ -89,20 +89,150 @@ private func selfAdmittingVerifier(pids: Recorder<pid_t> = Recorder()) throws ->
     )
 }
 
+private func signature(
+    _ identifier: String,
+    team: String?,
+    hardenedRuntime: Bool = true,
+    getTaskAllow: Bool = false
+) -> KeyHandoffPeerSignature {
+    KeyHandoffPeerSignature(
+        identifier: identifier,
+        teamIdentifier: team,
+        hardenedRuntime: hardenedRuntime,
+        getTaskAllow: getTaskAllow
+    )
+}
+
+private func signedVerifier(reading peer: KeyHandoffPeerSignature) -> KeyHandoffPeerVerifier {
+    KeyHandoffPeerVerifier(policy: .signed(teamIdentifier: signedTeam), reader: FixedReader(signature: peer))
+}
+
 private func rejectingVerifiers() -> [KeyHandoffPeerVerifier] {
     [
         KeyHandoffPeerVerifier(policy: .signed(teamIdentifier: signedTeam), reader: FailingReader()),
-        KeyHandoffPeerVerifier(
-            policy: .signed(teamIdentifier: signedTeam),
-            reader: FixedReader(signature: KeyHandoffPeerSignature(identifier: "io.damao.realcoffee.dev", teamIdentifier: nil))
-        ),
-        KeyHandoffPeerVerifier(
-            policy: .signed(teamIdentifier: signedTeam),
-            reader: FixedReader(
-                signature: KeyHandoffPeerSignature(identifier: "io.damao.realcoffee.dev.autofill", teamIdentifier: signedTeam)
-            )
+        signedVerifier(reading: signature("io.damao.realcoffee.dev", team: nil, hardenedRuntime: false, getTaskAllow: true)),
+        signedVerifier(reading: signature("io.damao.realcoffee.dev.autofill", team: signedTeam)),
+    ]
+}
+
+private func debuggableVerifiers() -> [KeyHandoffPeerVerifier] {
+    [
+        signedVerifier(reading: signature("io.damao.realcoffee", team: signedTeam, hardenedRuntime: false)),
+        signedVerifier(reading: signature("io.damao.realcoffee.native-messaging-host", team: signedTeam, getTaskAllow: true)),
+        signedVerifier(
+            reading: signature("io.damao.realcoffee.autofill", team: signedTeam, hardenedRuntime: false, getTaskAllow: true)
         ),
     ]
+}
+
+private func localPath(_ descriptor: Int32, peer: Bool) -> String? {
+    var address = sockaddr_un()
+    var length = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let status = withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+            peer ? getpeername(descriptor, generic, &length) : getsockname(descriptor, generic, &length)
+        }
+    }
+    guard status == 0, address.sun_family == sa_family_t(AF_UNIX) else {
+        return nil
+    }
+    return withUnsafeBytes(of: &address.sun_path) { raw in
+        String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+    }
+}
+
+private func channelDescriptors(at path: String) -> (listening: [Int32], connected: [Int32]) {
+    var listening: [Int32] = []
+    var connected: [Int32] = []
+    for descriptor in 0..<getdtablesize() {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK else {
+            continue
+        }
+        let local = localPath(descriptor, peer: false)
+        let remote = localPath(descriptor, peer: true)
+        if local == path, remote == nil {
+            listening.append(descriptor)
+        } else if local == path || remote == path {
+            connected.append(descriptor)
+        }
+    }
+    return (listening, connected)
+}
+
+private func waitUntil(_ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(3)
+    while Date() < deadline {
+        if condition() {
+            return true
+        }
+        usleep(1000)
+    }
+    return condition()
+}
+
+private func socketFileExists(at path: String) -> Bool {
+    var info = stat()
+    return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFSOCK
+}
+
+private func expectExchange(through client: KeyHandoffClient) {
+    do {
+        let received = try client.requestKey(for: accountA) { key in
+            key.withUnsafeBytes { Data($0) }
+        }
+        #expect(received == keyBytes)
+    } catch {
+        Issue.record("exchange failed: \(error)")
+    }
+}
+
+private func expectRejectedOnBothEnds(_ verifiers: [KeyHandoffPeerVerifier]) throws {
+    for rejecting in verifiers {
+        let path = makeSocketPath()
+        let endpoint = TestEndpoint(account: accountA)
+        let listener = KeyHandoffListener(socketPath: path, verifier: rejecting, endpoint: endpoint)
+        try listener.start()
+        defer { listener.stop() }
+        let client = KeyHandoffClient(socketPath: path, verifier: try selfAdmittingVerifier())
+
+        var used = false
+        #expect(throws: (any Error).self) {
+            try client.requestKey(for: accountA) { _ in used = true }
+        }
+        #expect(!used)
+        #expect(endpoint.exported.values.isEmpty)
+
+        let handed = KeyHandoffSecret(copying: keyBytes)
+        #expect(throws: (any Error).self) {
+            try client.handOver(handed, for: accountA)
+        }
+        #expect(endpoint.imported.values.isEmpty)
+        #expect(handed.isWiped)
+    }
+
+    for rejecting in verifiers {
+        let path = makeSocketPath()
+        let endpoint = TestEndpoint(account: accountA)
+        let listener = KeyHandoffListener(socketPath: path, verifier: try selfAdmittingVerifier(), endpoint: endpoint)
+        try listener.start()
+        defer { listener.stop() }
+        let client = KeyHandoffClient(socketPath: path, verifier: rejecting)
+
+        var used = false
+        #expect(throws: KeyHandoffError.peerRejected) {
+            try client.requestKey(for: accountA) { _ in used = true }
+        }
+        #expect(!used)
+
+        let handed = KeyHandoffSecret(copying: keyBytes)
+        #expect(throws: KeyHandoffError.peerRejected) {
+            try client.handOver(handed, for: accountA)
+        }
+        #expect(handed.isWiped)
+        #expect(endpoint.exported.values.isEmpty)
+        #expect(endpoint.imported.values.isEmpty)
+    }
 }
 
 private func errorText(_ error: any Error) -> String {
@@ -190,78 +320,161 @@ struct KeyHandoffChannelTests {
 
     @Test
     func invariant1RejectedPeerGetsNoKeyAndSendsNoneThatIsUsed() throws {
-        for rejecting in rejectingVerifiers() {
-            let path = makeSocketPath()
-            let endpoint = TestEndpoint(account: accountA)
-            let listener = KeyHandoffListener(socketPath: path, verifier: rejecting, endpoint: endpoint)
-            try listener.start()
-            defer { listener.stop() }
-            let client = KeyHandoffClient(socketPath: path, verifier: try selfAdmittingVerifier())
-
-            var used = false
-            #expect(throws: (any Error).self) {
-                try client.requestKey(for: accountA) { _ in used = true }
-            }
-            #expect(!used)
-            #expect(endpoint.exported.values.isEmpty)
-
-            let handed = KeyHandoffSecret(copying: keyBytes)
-            #expect(throws: (any Error).self) {
-                try client.handOver(handed, for: accountA)
-            }
-            #expect(endpoint.imported.values.isEmpty)
-            #expect(handed.isWiped)
-        }
-
-        for rejecting in rejectingVerifiers() {
-            let path = makeSocketPath()
-            let endpoint = TestEndpoint(account: accountA)
-            let listener = KeyHandoffListener(socketPath: path, verifier: try selfAdmittingVerifier(), endpoint: endpoint)
-            try listener.start()
-            defer { listener.stop() }
-            let client = KeyHandoffClient(socketPath: path, verifier: rejecting)
-
-            var used = false
-            #expect(throws: KeyHandoffError.peerRejected) {
-                try client.requestKey(for: accountA) { _ in used = true }
-            }
-            #expect(!used)
-
-            let handed = KeyHandoffSecret(copying: keyBytes)
-            #expect(throws: KeyHandoffError.peerRejected) {
-                try client.handOver(handed, for: accountA)
-            }
-            #expect(handed.isWiped)
-            #expect(endpoint.exported.values.isEmpty)
-            #expect(endpoint.imported.values.isEmpty)
-        }
+        try expectRejectedOnBothEnds(rejectingVerifiers())
     }
 
     @Test
     func invariant1PolicyTrustsDevIdentitiesOnlyBetweenUnsignedBuilds() throws {
         let signed = KeyHandoffPeerPolicy.signed(teamIdentifier: signedTeam)
-        let canonical = KeyHandoffPeerSignature(identifier: "io.damao.realcoffee.autofill", teamIdentifier: signedTeam)
+        let canonical = signature("io.damao.realcoffee.autofill", team: signedTeam)
         #expect(signed.admits(canonical))
-        #expect(!signed.admits(KeyHandoffPeerSignature(identifier: "io.damao.realcoffee", teamIdentifier: "OTHERTEAM1")))
-        #expect(!signed.admits(KeyHandoffPeerSignature(identifier: "io.damao.realcoffee", teamIdentifier: nil)))
+        #expect(!signed.admits(signature("io.damao.realcoffee", team: "OTHERTEAM1")))
+        #expect(!signed.admits(signature("io.damao.realcoffee", team: nil)))
         for dev in KeyHandoffPeerPolicy.developmentIdentifiers {
-            #expect(!signed.admits(KeyHandoffPeerSignature(identifier: dev, teamIdentifier: signedTeam)))
-            #expect(!signed.admits(KeyHandoffPeerSignature(identifier: dev, teamIdentifier: nil)))
-            #expect(KeyHandoffPeerPolicy.unsigned.admits(KeyHandoffPeerSignature(identifier: dev, teamIdentifier: nil)))
-            #expect(!KeyHandoffPeerPolicy.unsigned.admits(KeyHandoffPeerSignature(identifier: dev, teamIdentifier: signedTeam)))
+            #expect(!signed.admits(signature(dev, team: signedTeam)))
+            #expect(!signed.admits(signature(dev, team: nil)))
+            #expect(KeyHandoffPeerPolicy.unsigned.admits(signature(dev, team: nil)))
+            #expect(KeyHandoffPeerPolicy.unsigned.admits(signature(dev, team: nil, hardenedRuntime: false, getTaskAllow: true)))
+            #expect(!KeyHandoffPeerPolicy.unsigned.admits(signature(dev, team: signedTeam)))
         }
-        #expect(!KeyHandoffPeerPolicy.unsigned.admits(KeyHandoffPeerSignature(identifier: "io.damao.realcoffee", teamIdentifier: nil)))
+        #expect(!KeyHandoffPeerPolicy.unsigned.admits(signature("io.damao.realcoffee", team: nil)))
         #expect(throws: KeyHandoffError.peerRejected) {
-            try KeyHandoffPeerPolicy.forOwnSignature(
-                KeyHandoffPeerSignature(identifier: "io.damao.realcoffee.dev", teamIdentifier: signedTeam)
-            )
+            try KeyHandoffPeerPolicy.forOwnSignature(signature("io.damao.realcoffee.dev", team: signedTeam))
         }
         #expect(throws: KeyHandoffError.peerRejected) {
-            try KeyHandoffPeerPolicy.forOwnSignature(KeyHandoffPeerSignature(identifier: "io.damao.realcoffee", teamIdentifier: nil))
+            try KeyHandoffPeerPolicy.forOwnSignature(signature("io.damao.realcoffee", team: nil))
         }
         #expect(try KeyHandoffPeerPolicy.forOwnSignature(canonical) == signed)
         #expect(throws: KeyHandoffError.peerRejected) {
             try KeyHandoffPeerVerifier.forCurrentProcess()
+        }
+    }
+
+    @Test
+    func invariant4DebuggableSignedPeerGetsNoKeyAndSendsNoneThatIsUsed() throws {
+        let signed = KeyHandoffPeerPolicy.signed(teamIdentifier: signedTeam)
+        for identifier in KeyHandoffPeerPolicy.canonicalIdentifiers {
+            #expect(signed.admits(signature(identifier, team: signedTeam)))
+            #expect(!signed.admits(signature(identifier, team: signedTeam, hardenedRuntime: false)))
+            #expect(!signed.admits(signature(identifier, team: signedTeam, getTaskAllow: true)))
+        }
+        try expectRejectedOnBothEnds(debuggableVerifiers())
+    }
+
+    @Test
+    func invariant4RuntimePropertiesFailClosed() throws {
+        let runtime = UInt32(0x10000)
+        let getTaskAllow = UInt32(0x4)
+        let clean: [String: Any] = ["com.apple.security.application-groups": ["group.io.damao.realcoffee"]]
+        let read = CodeSignaturePeerReader.runtimeProperties
+        #expect(read(runtime, runtime, clean) == (true, false))
+        #expect(read(runtime, runtime, clean.merging(["com.apple.security.get-task-allow": false]) { $1 }) == (true, false))
+        #expect(read(runtime, runtime, clean.merging(["com.apple.security.get-task-allow": true]) { $1 }) == (true, true))
+        #expect(read(runtime, runtime, clean.merging(["com.apple.security.get-task-allow": "yes"]) { $1 }) == (true, true))
+        #expect(read(runtime, runtime | getTaskAllow, clean) == (true, true))
+        #expect(read(runtime, runtime, nil) == (true, true))
+        #expect(read(runtime, nil, clean) == (false, true))
+        #expect(read(nil, runtime, clean) == (false, false))
+        #expect(read(0, runtime, clean) == (false, false))
+        #expect(read(runtime, 0, clean) == (false, false))
+
+        let own = try CodeSignaturePeerReader().ownSignature()
+        #expect(!own.hardenedRuntime)
+        #expect(own.getTaskAllow)
+    }
+
+    @Test
+    func invariant4ChannelDescriptorsCloseOnExec() throws {
+        let path = makeSocketPath()
+        let listener = KeyHandoffListener(
+            socketPath: path,
+            verifier: try selfAdmittingVerifier(),
+            endpoint: TestEndpoint(account: accountA)
+        )
+        try listener.start()
+        defer { listener.stop() }
+        let client = try KeyHandoffSocket.connect(to: path)
+
+        #expect(waitUntil { channelDescriptors(at: path).connected.count == 2 })
+        let descriptors = channelDescriptors(at: path)
+        #expect(descriptors.listening.count == 1)
+        #expect(descriptors.connected.contains(client.descriptor))
+        for descriptor in descriptors.listening + descriptors.connected {
+            #expect(fcntl(descriptor, F_GETFD) & FD_CLOEXEC != 0)
+        }
+    }
+
+    @Test
+    func invariant5ListenerStoppedAndStartedAgainStaysReachable() throws {
+        let path = makeSocketPath()
+        let listener = KeyHandoffListener(
+            socketPath: path,
+            verifier: try selfAdmittingVerifier(),
+            endpoint: TestEndpoint(account: accountA)
+        )
+        let client = KeyHandoffClient(socketPath: path, verifier: try selfAdmittingVerifier())
+        try listener.start()
+        for _ in 0..<300 {
+            listener.stop()
+            try listener.start()
+            expectExchange(through: client)
+        }
+        for _ in 0..<50 {
+            try listener.start()
+            expectExchange(through: client)
+        }
+        listener.stop()
+        #expect(waitUntil { channelDescriptors(at: path).listening.isEmpty })
+        #expect(!socketFileExists(at: path))
+    }
+
+    @Test
+    func invariant5StoppedListenerLeavesALaterOneReachable() throws {
+        for released in [false, true] {
+            for _ in 0..<20 {
+                let path = makeSocketPath()
+                var first: KeyHandoffListener? = KeyHandoffListener(
+                    socketPath: path,
+                    verifier: try selfAdmittingVerifier(),
+                    endpoint: TestEndpoint(account: accountA)
+                )
+                try first?.start()
+                let second = KeyHandoffListener(
+                    socketPath: path,
+                    verifier: try selfAdmittingVerifier(),
+                    endpoint: TestEndpoint(account: accountA)
+                )
+                try second.start()
+                defer { second.stop() }
+                if released {
+                    first = nil
+                } else {
+                    first?.stop()
+                }
+                #expect(waitUntil { channelDescriptors(at: path).listening.count == 1 })
+                #expect(socketFileExists(at: path))
+                expectExchange(through: KeyHandoffClient(socketPath: path, verifier: try selfAdmittingVerifier()))
+            }
+        }
+
+        for _ in 0..<20 {
+            let path = makeSocketPath()
+            let listener = KeyHandoffListener(
+                socketPath: path,
+                verifier: try selfAdmittingVerifier(),
+                endpoint: TestEndpoint(account: accountA)
+            )
+            try listener.start()
+            let other = try RogueListener(path: path)
+            listener.stop()
+            #expect(waitUntil { channelDescriptors(at: path).listening.count == 1 })
+            #expect(socketFileExists(at: path))
+            let served = other.serveOnce { socket in
+                _ = try socket.receiveHello()
+            }
+            let connected = try KeyHandoffSocket.connect(to: path)
+            try connected.sendHello(KeyHandoffHello(exchange: .requestKey, account: accountA))
+            served.wait()
         }
     }
 

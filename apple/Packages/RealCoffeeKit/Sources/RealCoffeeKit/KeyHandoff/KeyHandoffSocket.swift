@@ -49,9 +49,21 @@ struct KeyHandoffSocket: ~Copyable {
     }
 
     static func makeStream() throws -> Int32 {
-        let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        try closingOnExec(Darwin.socket(AF_UNIX, SOCK_STREAM, 0))
+    }
+
+    static func accept(on listening: Int32) throws -> KeyHandoffSocket {
+        KeyHandoffSocket(descriptor: try closingOnExec(Darwin.accept(listening, nil, nil)))
+    }
+
+    private static func closingOnExec(_ descriptor: Int32) throws -> Int32 {
         guard descriptor >= 0 else {
             throw KeyHandoffError.socketFailure(errno: errno)
+        }
+        guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+            let failure = errno
+            Darwin.close(descriptor)
+            throw KeyHandoffError.socketFailure(errno: failure)
         }
         return descriptor
     }

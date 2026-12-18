@@ -5,10 +5,14 @@ import Security
 public struct KeyHandoffPeerSignature: Sendable, Equatable {
     public let identifier: String
     public let teamIdentifier: String?
+    public let hardenedRuntime: Bool
+    public let getTaskAllow: Bool
 
-    public init(identifier: String, teamIdentifier: String?) {
+    public init(identifier: String, teamIdentifier: String?, hardenedRuntime: Bool, getTaskAllow: Bool) {
         self.identifier = identifier
         self.teamIdentifier = teamIdentifier
+        self.hardenedRuntime = hardenedRuntime
+        self.getTaskAllow = getTaskAllow
     }
 }
 
@@ -49,7 +53,13 @@ public struct KeyHandoffPeerPolicy: Sendable, Equatable {
     }
 
     public func admits(_ peer: KeyHandoffPeerSignature) -> Bool {
-        peer.teamIdentifier == teamIdentifier && identifiers.contains(peer.identifier)
+        guard peer.teamIdentifier == teamIdentifier, identifiers.contains(peer.identifier) else {
+            return false
+        }
+        guard teamIdentifier != nil else {
+            return true
+        }
+        return peer.hardenedRuntime && !peer.getTaskAllow
     }
 }
 
@@ -77,16 +87,19 @@ public struct CodeSignaturePeerReader: KeyHandoffPeerSignatureReading {
         return try Self.signature(of: own)
     }
 
+    static let runtimeFlag = UInt32(SecCodeSignatureFlags.runtime.rawValue)
+    static let getTaskAllowStatus = UInt32(0x4)
+    static let getTaskAllowEntitlement = "com.apple.security.get-task-allow"
+
     static func signature(of code: SecCode) throws -> KeyHandoffPeerSignature {
         guard CodeSignatureCheck.satisfies(code, requirement: nil) else {
             throw KeyHandoffError.peerRejected
         }
-        var staticCode: SecStaticCode?
-        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else {
-            throw KeyHandoffError.peerRejected
-        }
         var info: CFDictionary?
-        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info)
+        let flags = SecCSFlags(
+            rawValue: kSecCSSigningInformation | kSecCSDynamicInformation | kSecCSRequirementInformation
+        )
+        guard SecCodeCopySigningInformation(unsafeBitCast(code, to: SecStaticCode.self), flags, &info)
             == errSecSuccess,
             let info = info as? [String: Any],
             let identifier = info[kSecCodeInfoIdentifier as String] as? String,
@@ -105,7 +118,33 @@ public struct CodeSignaturePeerReader: KeyHandoffPeerSignatureReading {
         guard CodeSignatureCheck.satisfies(code, requirement: requirement) else {
             throw KeyHandoffError.peerRejected
         }
-        return KeyHandoffPeerSignature(identifier: identifier, teamIdentifier: team)
+        let runtime = runtimeProperties(
+            flags: (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value,
+            status: (info[kSecCodeInfoStatus as String] as? NSNumber)?.uint32Value,
+            entitlements: info[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
+        )
+        return KeyHandoffPeerSignature(
+            identifier: identifier,
+            teamIdentifier: team,
+            hardenedRuntime: runtime.hardenedRuntime,
+            getTaskAllow: runtime.getTaskAllow
+        )
+    }
+
+    static func runtimeProperties(
+        flags: UInt32?,
+        status: UInt32?,
+        entitlements: [String: Any]?
+    ) -> (hardenedRuntime: Bool, getTaskAllow: Bool) {
+        guard let status else {
+            return (false, true)
+        }
+        let hardened = (flags ?? 0) & runtimeFlag != 0 && status & runtimeFlag != 0
+        guard let entitlements else {
+            return (hardened, true)
+        }
+        let entitled = entitlements[getTaskAllowEntitlement].map { ($0 as? Bool) != false } ?? false
+        return (hardened, entitled || status & getTaskAllowStatus != 0)
     }
 
     private static func isPlainToken(_ value: String) -> Bool {
