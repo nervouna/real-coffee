@@ -292,28 +292,7 @@ struct AutoFillAppKeyTests {
     }
 
     @Test
-    func invariant1KeyForARequestSupersededInAReusedProcessIsDiscarded() async throws {
-        let gate = AutoFillCallGate()
-        let rig = try await AppKeyRig(app: { FakeApp(account: $0, key: $1, gate: gate) })
-        defer { rig.tearDown() }
-        rig.harness.biometrics.nextResult = .failure(.cancelled)
-
-        rig.requestPassword()
-        let superseded = try #require(rig.controller.prepareTask)
-        try await gate.waitUntilEntered()
-        rig.requestPassword()
-        let current = try #require(rig.controller.prepareTask)
-        gate.open()
-        await superseded.value
-        await current.value
-
-        rig.expectLockedWithNothingCompleted()
-        #expect(rig.harness.engine.unlockWithUserKeyCallCount == 2)
-        #expect(rig.harness.biometrics.callCount == 1)
-    }
-
-    @Test
-    func invariant1KeyForARequestSupersededInAReusedProcessIsDiscardedWhenTheCurrentRequestResolvesFirst() async throws {
+    func invariant1KeyForARequestSupersededInAReusedProcessChangesNothingWhenTheCurrentRequestResolvesFirst() async throws {
         let supersededTake = AutoFillCallGate()
         let rig = try await AppKeyRig(app: { FakeApp(account: $0, key: $1) })
         defer { rig.tearDown() }
@@ -326,12 +305,19 @@ struct AutoFillAppKeyTests {
         rig.requestPassword()
         let current = try #require(rig.controller.prepareTask)
         await current.value
+
+        #expect(rig.harness.store.status == .unlocked)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        #expect(rig.harness.biometrics.callCount == 0)
+
         supersededTake.open()
         await superseded.value
 
-        rig.expectLockedWithNothingCompleted()
+        #expect(rig.harness.store.status == .unlocked)
+        #expect(rig.harness.engine.status() == .unlocked)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
         #expect(rig.harness.engine.unlockWithUserKeyCallCount == 2)
-        #expect(rig.harness.biometrics.callCount == 1)
+        #expect(rig.harness.biometrics.callCount == 0)
     }
 
     @Test

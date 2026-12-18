@@ -243,7 +243,6 @@ public final class VaultStore {
     @ObservationIgnored private var isApplyingSharedPolicy = false
     @ObservationIgnored public private(set) var lockArrivals: UInt64 = 0
     @ObservationIgnored private var locksInFlight = 0
-    @ObservationIgnored private var keyIntakesInFlight = 0
     @ObservationIgnored private var keyGivenSinceLockSignal = false
     @ObservationIgnored public var onPromptedUnlock: (@MainActor () -> Void)?
 
@@ -2030,7 +2029,6 @@ extension VaultStore {
         else {
             return nil
         }
-        keyIntakesInFlight += 1
         return KeyHandoffIntake(
             engine: activeEngine,
             keychain: keychainStore,
@@ -2054,9 +2052,7 @@ extension VaultStore {
     }
 
     func completeKeyIntake(_ intake: KeyHandoffIntake, snapshot: UnlockedSnapshot?) -> Bool {
-        keyIntakesInFlight -= 1
         guard let snapshot,
-              keyIntakesInFlight == 0,
               intake.epoch == sessionEpoch,
               intake.lockMark == lockArrivals,
               locksInFlight == 0,
