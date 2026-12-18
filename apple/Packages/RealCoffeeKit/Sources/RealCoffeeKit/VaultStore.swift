@@ -1758,6 +1758,9 @@ public final class VaultStore {
         guard session == accountSession else {
             return resolved.engine
         }
+        if let installed = engine {
+            return installed
+        }
         engine = resolved.engine
         activeEngineBaseUrl = resolved.metadata.baseUrl
         sessionAccount = resolved.metadata
