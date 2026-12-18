@@ -610,6 +610,7 @@ struct NativeMessagingSessionTests {
         let sleepsAfterUnlock = host.sleeper.sleepCount
         try host.send("activity", "getStatus", userActivity: true)
         _ = try await host.response("activity")
+        _ = try await eventually { host.sleeper.sleepCount > sleepsAfterUnlock ? true : nil }
         #expect(host.sleeper.sleepCount == sleepsAfterUnlock + 1)
         #expect(host.store.idleTimerResetCount > storeResetsBefore)
 
