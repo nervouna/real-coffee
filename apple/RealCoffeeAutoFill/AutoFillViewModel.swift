@@ -63,6 +63,40 @@ enum AutoFillOneTimeCodeTarget: Equatable {
     case record(String?)
 }
 
+private final class AutoFillRefreshWait: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var timer: Task<Void, Never>?
+    private var ended = false
+
+    func arm(_ continuation: CheckedContinuation<Void, Never>, timer: Task<Void, Never>) {
+        let endedBeforeArming = lock.withLock {
+            guard !ended else {
+                return true
+            }
+            self.continuation = continuation
+            self.timer = timer
+            return false
+        }
+        if endedBeforeArming {
+            timer.cancel()
+            continuation.resume()
+        }
+    }
+
+    func end() {
+        let (continuation, timer) = lock.withLock {
+            ended = true
+            let pending = (self.continuation, self.timer)
+            self.continuation = nil
+            self.timer = nil
+            return pending
+        }
+        timer?.cancel()
+        continuation?.resume()
+    }
+}
+
 private enum AutoFillSecretAction {
     case password(itemId: String, boundTo: [ASCredentialServiceIdentifier]?)
     case oneTimeCode(itemId: String, boundTo: [ASCredentialServiceIdentifier]?)
@@ -90,7 +124,11 @@ final class AutoFillViewModel {
     private(set) var hasAttemptedAutoBiometrics: Bool = false
     private(set) var masterPasswordPrompt: AutoFillMasterPasswordPrompt?
     private(set) var oneTimeCodeTarget: AutoFillOneTimeCodeTarget?
-    private let now: @MainActor () -> Date
+    nonisolated static let refreshWaitCap: Duration = .milliseconds(1500)
+    private let clock: VaultStoreClock
+    @ObservationIgnored private var refresh: (token: UInt64, task: Task<Void, Never>)?
+    @ObservationIgnored private var refreshCounter: UInt64 = 0
+    @ObservationIgnored private var pickTask: Task<Void, Never>?
     private var pendingSecretAction: AutoFillSecretAction?
     private var requestGeneration: UInt64 = 0
     private var promptGeneration: UInt64 = 0
@@ -109,12 +147,12 @@ final class AutoFillViewModel {
     init(
         store: VaultStore,
         configurationFailure: String? = nil,
-        now: @escaping @MainActor () -> Date = { Date.now }
+        clock: VaultStoreClock = .live
     ) {
         self.store = store
         self.configurationFailure = configurationFailure
         self.errorMessage = configurationFailure
-        self.now = now
+        self.clock = clock
     }
 
     private func failForConfiguration(
@@ -371,6 +409,8 @@ final class AutoFillViewModel {
             isLoading = false
         }
 
+        startRefreshIfIdle()
+
         if store.status == .locked && store.canUnlockWithBiometrics && !hasAttemptedAutoBiometrics {
             hasAttemptedAutoBiometrics = true
             await unlockWithBiometrics(responder: responder)
@@ -390,6 +430,7 @@ final class AutoFillViewModel {
             failForConfiguration(configurationFailure, responder: responder)
             return nil
         }
+        startRefreshIfIdle()
         guard store.status == .unlocked else {
             responder.cancelRequest(
                 withError: NSError(
@@ -679,12 +720,81 @@ final class AutoFillViewModel {
         await resume(action, responder: responder)
     }
 
-    func select(_ item: FfiVaultItem, responder: any CredentialProviderExtensionResponding) {
+    @discardableResult
+    func select(
+        _ item: FfiVaultItem,
+        responder: any CredentialProviderExtensionResponding
+    ) -> Task<Void, Never>? {
+        cancelPendingPick()
+        let itemId = item.id
+        guard refresh != nil else {
+            completePick(itemId: itemId, responder: responder)
+            return nil
+        }
+        let generation = requestGeneration
+        isLoading = true
+        let task = Task { @MainActor in
+            await self.waitForRefresh()
+            guard self.isLive(generation) else {
+                return
+            }
+            self.isLoading = false
+            self.completePick(itemId: itemId, responder: responder)
+        }
+        pickTask = task
+        return task
+    }
+
+    func cancelPendingPick() {
+        pickTask?.cancel()
+        pickTask = nil
+    }
+
+    private func completePick(itemId: String, responder: any CredentialProviderExtensionResponding) {
         if isOneTimeCodeMode {
-            provideOneTimeCode(itemId: item.id, boundTo: nil, responder: responder)
+            provideOneTimeCode(itemId: itemId, boundTo: nil, responder: responder)
             return
         }
-        select(itemId: item.id, boundTo: nil, responder: responder)
+        select(itemId: itemId, boundTo: nil, responder: responder)
+    }
+
+    private func startRefreshIfIdle() {
+        guard refresh == nil, store.status != .signedOut else {
+            return
+        }
+        refreshCounter &+= 1
+        let token = refreshCounter
+        let store = store
+        let task = Task { @MainActor [weak self] in
+            _ = try? await store.refreshIfChanged()
+            if let self, self.refresh?.token == token {
+                self.refresh = nil
+            }
+        }
+        refresh = (token, task)
+    }
+
+    private func waitForRefresh() async {
+        guard let running = refresh?.task else {
+            return
+        }
+        let sleep = clock.sleep
+        let wait = AutoFillRefreshWait()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let timer = Task {
+                    try? await sleep(Self.refreshWaitCap)
+                    wait.end()
+                }
+                wait.arm(continuation, timer: timer)
+                Task {
+                    await running.value
+                    wait.end()
+                }
+            }
+        } onCancel: {
+            wait.end()
+        }
     }
 
     private func select(
@@ -788,7 +898,7 @@ final class AutoFillViewModel {
         of item: FfiVaultItem,
         responder: any CredentialProviderExtensionResponding
     ) {
-        let timestamp = UInt64(max(0, now().timeIntervalSince1970))
+        let timestamp = UInt64(max(0, clock.now().timeIntervalSince1970))
         guard let code = (try? store.totpCode(for: item, timestampSecs: timestamp)) ?? nil else {
             responder.cancelRequest(
                 withError: NSError(
@@ -978,11 +1088,34 @@ final class AutoFillViewModel {
         return item.reprompt == 1
     }
 
+    private var hasPendingCompletion: Bool {
+        if pendingSecretAction != nil || pendingRecordId != nil || pendingPasskeyAssertionRequest != nil {
+            return true
+        }
+        if case .record = oneTimeCodeTarget {
+            return true
+        }
+        return false
+    }
+
     private func completePendingCredentialIfPresent(
         responder: any CredentialProviderExtensionResponding
     ) async {
         guard store.status == .unlocked else {
             return
+        }
+
+        if refresh != nil && hasPendingCompletion {
+            let generation = requestGeneration
+            isLoading = true
+            await waitForRefresh()
+            guard isLive(generation) else {
+                return
+            }
+            isLoading = false
+            guard store.status == .unlocked else {
+                return
+            }
         }
 
         if let action = pendingSecretAction {

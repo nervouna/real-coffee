@@ -253,5 +253,6 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         prepareTask?.cancel()
         prepareTask = nil
         prepareTaskBox.cancel()
+        viewModel.cancelPendingPick()
     }
 }
