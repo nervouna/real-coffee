@@ -3,6 +3,15 @@
   <channel>
     <title>Real Coffee</title>
     <item>
+      <title>v0.1.0-m7.37</title>
+      <pubDate>Fri, 18 Dec 2026 01:51:35 GMT</pubDate>
+      <sparkle:version>253</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:channel>prerelease</sparkle:channel>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/nervouna/real-coffee/releases/download/v0.1.0-m7.37/RealCoffee-0.1.0-macos-arm64.dmg" length="32758789" type="application/octet-stream" sparkle:edSignature="OXR7sjsF4gI/eS+6nt569zn/18AtPHuukJTznRP7+PIqxq2ja9LfUNGXboFcAUoMzfC9vfiLPG0ys08zE0zEBA==" />
+    </item>
+    <item>
       <title>v0.1.0-m7.36</title>
       <pubDate>Thu, 17 Dec 2026 01:49:28 GMT</pubDate>
       <sparkle:version>241</sparkle:version>
@@ -82,15 +91,6 @@
       <sparkle:channel>prerelease</sparkle:channel>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
       <enclosure url="https://github.com/nervouna/real-coffee/releases/download/v0.1.0-m7.28/RealCoffee-0.1.0-macos-arm64.dmg" length="32544384" type="application/octet-stream" sparkle:edSignature="t637SGpTvDW3Yq7AnNW1S2jCW2lEhWGhbdFQEiTktQAeFzrhU9xLNNdlJPDZzDA3B2NPXoseoS2hzdcnqVCOBw==" />
-    </item>
-    <item>
-      <title>v0.1.0-m7.27</title>
-      <pubDate>Fri, 11 Dec 2026 04:51:25 GMT</pubDate>
-      <sparkle:version>180</sparkle:version>
-      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
-      <sparkle:channel>prerelease</sparkle:channel>
-      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <enclosure url="https://github.com/nervouna/real-coffee/releases/download/v0.1.0-m7.27/RealCoffee-0.1.0-macos-arm64.dmg" length="32529964" type="application/octet-stream" sparkle:edSignature="j3OQpKB5j9pscqtIWD5QjSFc3jSRDlv5xO8BGBDu2wNOghdITtPoR4hamU8VYjnvEo+Kh4xLEojHXQnL/PYlAw==" />
     </item>
   </channel>
 </rss>
