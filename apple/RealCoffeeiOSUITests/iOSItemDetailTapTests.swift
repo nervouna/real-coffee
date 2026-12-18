@@ -96,6 +96,18 @@ final class iOSItemDetailTapTests: XCTestCase {
         attachScreenshot("card-number-revealed")
     }
 
+    func testCardWithoutANumberShowsItsBrandRow() {
+        openItem("Fixture Numberless Card")
+        let brand = app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH 'Brand' AND label CONTAINS 'Mastercard'")
+        ).firstMatch
+        XCTAssertTrue(brand.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Number"].exists)
+        XCTAssertFalse(app.staticTexts["Number"].exists)
+        XCTAssertFalse(app.staticTexts["card-brand-badge"].exists)
+        attachScreenshot("card-without-number-brand-row")
+    }
+
     func testTappingTheNumberRowShowsTheCopiedBanner() {
         openItem("Fixture Card")
         let number = app.buttons["Number"]
