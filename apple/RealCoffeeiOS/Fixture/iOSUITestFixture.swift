@@ -82,8 +82,8 @@ enum iOSUITestFixture {
                 sshKey: nil,
                 passwordHistory: [],
                 collectionIds: [],
-                revisionDate: nil,
-                creationDate: nil,
+                revisionDate: "2026-12-10T09:30:00.000Z",
+                creationDate: "2026-11-02T14:05:00.000Z",
                 deletedDate: nil
             ),
             FfiVaultItem(
