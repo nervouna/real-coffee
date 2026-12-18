@@ -78,6 +78,51 @@ final class iOSItemDetailTapTests: XCTestCase {
         assertNameAndTypeOnce(name: "Fixture Note", type: "Secure Note")
     }
 
+    func testLoginShowsNoDetailsSection() {
+        openItem("Fixture Login")
+        assertNoDetailsSection(type: "Login")
+    }
+
+    func testCardShowsNoDetailsSection() {
+        openItem("Fixture Card")
+        assertNoDetailsSection(type: "Card")
+    }
+
+    func testSecureNoteShowsNoDetailsSection() {
+        openItem("Fixture Note")
+        assertNoDetailsSection(type: "Secure Note")
+    }
+
+    func testLoginWithDatesShowsUpdatedAndCreatedFootnote() {
+        openItem("Fixture Login")
+        let updated = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Updated'")).firstMatch
+        let created = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Created'")).firstMatch
+        for _ in 0..<5 where !updated.exists || !created.exists {
+            app.swipeUp()
+        }
+        XCTAssertTrue(updated.waitForExistence(timeout: 10))
+        XCTAssertTrue(created.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["Details"].exists)
+        XCTAssertFalse(app.otherElements["Details"].exists)
+        attachScreenshot("login-dates")
+    }
+
+    func testCardWithoutDatesShowsNoFootnote() {
+        openItem("Fixture Card")
+        XCTAssertTrue(app.buttons["Number"].waitForExistence(timeout: 10))
+        app.swipeUp()
+        XCTAssertFalse(app.staticTexts["Details"].exists)
+        XCTAssertFalse(app.otherElements["Details"].exists)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Updated'")).firstMatch.exists)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Created'")).firstMatch.exists)
+    }
+
+    private func assertNoDetailsSection(type: String) {
+        XCTAssertTrue(app.staticTexts[type].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["Details"].exists)
+        XCTAssertFalse(app.otherElements["Details"].exists)
+    }
+
     private func assertNameAndTypeOnce(name: String, type: String) {
         XCTAssertTrue(app.staticTexts[type].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1)
