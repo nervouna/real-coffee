@@ -41,6 +41,45 @@ private final class SilentListener {
     }
 }
 
+private final class AckDroppingRelay: @unchecked Sendable {
+    let path: String
+    private let descriptor: Int32
+
+    init() throws {
+        path = "/tmp/rcdr-\(UUID().uuidString.prefix(8)).sock"
+        var address = try KeyHandoffSocket.address(for: path)
+        descriptor = try KeyHandoffSocket.makeStream()
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                bind(descriptor, generic, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, listen(descriptor, 4) == 0 else {
+            throw KeyHandoffError.socketFailure(errno: errno)
+        }
+    }
+
+    deinit {
+        close(descriptor)
+        unlink(path)
+    }
+
+    func relayOnce(to appPath: String, holdingAt gate: OneShotGate) -> Bool {
+        do {
+            let socket = try KeyHandoffSocket.accept(on: descriptor)
+            try socket.configure()
+            let hello = try socket.receiveHello()
+            try socket.sendHello(hello)
+            let key = try socket.readKey()
+            gate.pass()
+            try KeyHandoffClient(socketPath: appPath, verifier: admitting).handOver(key, for: hello.account)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
 @MainActor
 private final class BuildCount {
     var value = 0
@@ -205,6 +244,37 @@ struct KeyHandoffUnlockTests {
         #expect(pair.app.status == .locked)
         #expect(pair.app.items.isEmpty)
         #expect(pair.appEngine.status() == .locked)
+    }
+
+    @Test
+    func invariant1LockDuringAHandoverWhoseAcknowledgementIsLostLocksTheAppAgain() async throws {
+        let relay = try AckDroppingRelay()
+        let pair = try await Pair(sharedNotifier: true, linkPath: relay.path)
+        defer { pair.tearDown() }
+        try await pair.lockQuietly(pair.host)
+        #expect(pair.app.status == .locked)
+        let appPath = pair.socketPath
+        let gate = OneShotGate()
+        let relaying = Task.detached { relay.relayOnce(to: appPath, holdingAt: gate) }
+
+        try await pair.host.unlockWithPassword("MasterPassword!2026")
+        try await gate.waitUntilEntered()
+        let locksBefore = pair.hostNotifier.postedSignals.filter { $0 == .lock }.count
+        pair.hostNotifier.post(.lock, origin: 0xBEEF)
+        await pair.host.settleCrossProcessSignals()
+        await pair.app.settleCrossProcessSignals()
+        #expect(pair.host.status == .locked)
+        gate.open()
+
+        #expect(await relaying.value)
+        #expect(pair.appEngine.unlockWithUserKeyCalls == [pair.hostEngine.storedUserKey])
+        await pair.link.settle()
+        await pair.app.settleCrossProcessSignals()
+        #expect(pair.hostNotifier.postedSignals.filter { $0 == .lock }.count == locksBefore + 2)
+        #expect(pair.app.status == .locked)
+        #expect(pair.app.items.isEmpty)
+        #expect(pair.appEngine.status() == .locked)
+        #expect(pair.host.status == .locked)
     }
 
     @Test

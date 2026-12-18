@@ -199,10 +199,10 @@ public final class KeyHandoffHostLink {
         let mark = store.lockArrivals
         let client = self.client
         track { [weak self] in
-            let handed = await Task.detached {
-                (try? client.handOver(key, for: account)) != nil
+            await Task.detached {
+                try? client.handOver(key, for: account)
             }.value
-            guard let self, handed else {
+            guard let self else {
                 return
             }
             if self.store.lockArrivals != mark || self.store.status != .unlocked {
