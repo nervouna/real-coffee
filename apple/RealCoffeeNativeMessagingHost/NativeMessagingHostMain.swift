@@ -21,7 +21,11 @@ struct NativeMessagingHostMain {
             }
             try? await store.bootstrap()
             dispatcher = await MainActor.run {
-                NativeMessagingDispatcher(store: store)
+                let link = KeyHandoffHostLink.live(store: store)
+                link?.start()
+                return NativeMessagingDispatcher(store: store, unlockFromApp: link.map { link in
+                    { await link.unlockFromApp() }
+                })
             }
         } catch {
             await drainWithStartupError()

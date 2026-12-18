@@ -1,0 +1,293 @@
+#if os(macOS)
+import Darwin
+import Foundation
+import Testing
+@testable import RealCoffeeKit
+
+private struct AdmittingReader: KeyHandoffPeerSignatureReading {
+    func signature(ofPeer token: audit_token_t) throws -> KeyHandoffPeerSignature {
+        KeyHandoffPeerSignature(
+            identifier: "io.damao.realcoffee",
+            teamIdentifier: "T7976FL2LP",
+            hardenedRuntime: true,
+            getTaskAllow: false
+        )
+    }
+}
+
+private let admitting = KeyHandoffPeerVerifier(policy: .signed(teamIdentifier: "T7976FL2LP"), reader: AdmittingReader())
+
+private final class SilentListener {
+    let path: String
+    private let descriptor: Int32
+
+    init() throws {
+        path = "/tmp/rcsl-\(UUID().uuidString.prefix(8)).sock"
+        var address = try KeyHandoffSocket.address(for: path)
+        descriptor = try KeyHandoffSocket.makeStream()
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                bind(descriptor, generic, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, listen(descriptor, 4) == 0 else {
+            throw KeyHandoffError.socketFailure(errno: errno)
+        }
+    }
+
+    deinit {
+        close(descriptor)
+        unlink(path)
+    }
+}
+
+private enum LockActor: CaseIterable {
+    case broadcast
+    case ownLock
+    case sleepOrScreenTrigger
+}
+
+@MainActor
+private struct Pair {
+    let fixture = SharedStoreFixture()
+    let appEngine = MockVaultEngine()
+    let hostEngine = MockVaultEngine()
+    let appNotifier = InProcessCrossProcessNotifier()
+    let hostNotifier: InProcessCrossProcessNotifier
+    let app: VaultStore
+    let host: VaultStore
+    let socketPath = "/tmp/rcku-\(UUID().uuidString.prefix(8)).sock"
+    let listener: KeyHandoffListener
+    let link: KeyHandoffHostLink
+    let dispatcher: NativeMessagingDispatcher
+
+    init(sharedNotifier: Bool = false, deadline: Duration = .seconds(5), linkPath: String? = nil) async throws {
+        hostNotifier = sharedNotifier ? appNotifier : InProcessCrossProcessNotifier()
+        app = fixture.makeStore(engine: appEngine, notifier: appNotifier)
+        host = fixture.makeStore(engine: hostEngine, notifier: hostNotifier)
+        try await fixture.signIn(app)
+        try await fixture.signIn(host)
+        listener = try #require(KeyHandoffAppLink.start(store: app, socketPath: socketPath, verifier: admitting))
+        link = KeyHandoffHostLink(
+            store: host,
+            client: KeyHandoffClient(socketPath: linkPath ?? socketPath, verifier: admitting),
+            deadline: deadline
+        )
+        link.start()
+        let link = self.link
+        dispatcher = NativeMessagingDispatcher(store: host, unlockFromApp: { await link.unlockFromApp() })
+    }
+
+    var hostBiometrics: MockBiometricAuthenticator {
+        host.biometricAuthenticator as! MockBiometricAuthenticator
+    }
+
+    func lockQuietly(_ store: VaultStore) async throws {
+        try await store.lock()
+        await app.settleCrossProcessSignals()
+        await host.settleCrossProcessSignals()
+    }
+
+    func tearDown() {
+        listener.stop()
+        fixture.tearDown()
+    }
+
+    func unlockRequest() async -> NativeMessagingResponse {
+        await dispatcher.dispatch(NativeMessagingRequest(id: "u", method: "unlockWithBiometrics"))
+    }
+
+    func apply(_ actor: LockActor, to store: VaultStore, through notifier: InProcessCrossProcessNotifier) async throws {
+        switch actor {
+        case .broadcast:
+            notifier.post(.lock, origin: 0xBEEF)
+        case .ownLock:
+            try await store.lock()
+        case .sleepOrScreenTrigger:
+            store.noteLockTrigger()
+        }
+    }
+}
+
+private func handOver(_ key: Data, to path: String, account: KeychainAccountMetadata) async -> Bool {
+    await Task.detached {
+        let client = KeyHandoffClient(socketPath: path, verifier: admitting)
+        return (try? client.handOver(KeyHandoffSecret(copying: key), for: account)) != nil
+    }.value
+}
+
+@Suite(.serialized)
+@MainActor
+struct KeyHandoffUnlockTests {
+    @Test
+    func invariant1KeyArrivingAfterALockLeavesTheHostLocked() async throws {
+        for actor in LockActor.allCases {
+            let pair = try await Pair()
+            defer { pair.tearDown() }
+            try await pair.lockQuietly(pair.host)
+            let gate = OneShotGate()
+            pair.hostEngine.userKeyGate = gate
+
+            let pulling = Task { await pair.link.unlockFromApp() }
+            try await gate.waitUntilEntered()
+            try await pair.apply(actor, to: pair.host, through: pair.hostNotifier)
+            gate.open()
+
+            #expect(await pulling.value == false)
+            await pair.host.settleCrossProcessSignals()
+            #expect(pair.host.status == .locked)
+            #expect(pair.host.items.isEmpty)
+            #expect(pair.hostEngine.status() == .locked)
+            #expect(pair.app.status == .unlocked)
+        }
+    }
+
+    @Test
+    func invariant1KeyArrivingAfterALockLeavesTheAppLocked() async throws {
+        for actor in LockActor.allCases {
+            let pair = try await Pair()
+            defer { pair.tearDown() }
+            try await pair.lockQuietly(pair.app)
+            let account = try #require(pair.app.keyHandoffAccount)
+            let gate = OneShotGate()
+            pair.appEngine.userKeyGate = gate
+
+            let pushing = Task { await handOver(pair.hostEngine.storedUserKey, to: pair.socketPath, account: account) }
+            try await gate.waitUntilEntered()
+            try await pair.apply(actor, to: pair.app, through: pair.appNotifier)
+            gate.open()
+
+            #expect(await pushing.value == false)
+            await pair.app.settleCrossProcessSignals()
+            #expect(pair.app.status == .locked)
+            #expect(pair.app.items.isEmpty)
+            #expect(pair.appEngine.status() == .locked)
+        }
+    }
+
+    @Test
+    func invariant2LockedAppAnswersNoKeyAndTheHostPrompts() async throws {
+        let pair = try await Pair()
+        defer { pair.tearDown() }
+        try await pair.lockQuietly(pair.app)
+        try await pair.lockQuietly(pair.host)
+
+        #expect(await pair.link.unlockFromApp() == false)
+        #expect(pair.host.status == .locked)
+        #expect(pair.hostEngine.unlockWithUserKeyCalls.isEmpty)
+
+        let response = await pair.unlockRequest()
+        #expect(response.ok)
+        #expect(pair.hostBiometrics.callCount == 1)
+        #expect(pair.host.status == .unlocked)
+    }
+
+    @Test
+    func invariant2AppTakesAKeyOnlyWhileLockedAndAWrongOneChangesNothing() async throws {
+        let pair = try await Pair()
+        defer { pair.tearDown() }
+        let account = try #require(pair.app.keyHandoffAccount)
+
+        #expect(await handOver(pair.hostEngine.storedUserKey, to: pair.socketPath, account: account) == false)
+        #expect(pair.appEngine.unlockWithUserKeyCalls.isEmpty)
+
+        try await pair.lockQuietly(pair.app)
+        let epoch = pair.app.sessionEpoch
+        let locks = pair.appEngine.lockCallCount
+        let wrong = Data(repeating: 0x17, count: 64)
+
+        #expect(await handOver(wrong, to: pair.socketPath, account: account) == false)
+        await pair.app.settleCrossProcessSignals()
+        #expect(pair.appEngine.unlockWithUserKeyCalls == [wrong])
+        #expect(pair.app.status == .locked)
+        #expect(pair.app.sessionEpoch == epoch)
+        #expect(pair.appEngine.lockCallCount == locks)
+        #expect(pair.appEngine.status() == .locked)
+        #expect(pair.app.items.isEmpty)
+    }
+
+    @Test
+    func invariant3HostWithNoAppFallsThroughToThePromptWithinTheLimit() async throws {
+        let deadline = Duration.milliseconds(300)
+        let pair = try await Pair(deadline: deadline, linkPath: "/tmp/rcnone-\(UUID().uuidString.prefix(8)).sock")
+        defer { pair.tearDown() }
+        try await pair.lockQuietly(pair.host)
+
+        let started = ContinuousClock.now
+        let response = await pair.unlockRequest()
+        #expect(ContinuousClock.now - started < deadline)
+        #expect(response.ok)
+        #expect(pair.hostBiometrics.callCount == 1)
+        #expect(pair.host.status == .unlocked)
+    }
+
+    @Test
+    func invariant3HostWithASilentAppFallsThroughToThePromptWithinTheLimit() async throws {
+        let silent = try SilentListener()
+        let deadline = Duration.milliseconds(300)
+        let pair = try await Pair(deadline: deadline, linkPath: silent.path)
+        defer { pair.tearDown() }
+        try await pair.lockQuietly(pair.host)
+
+        let started = ContinuousClock.now
+        let response = await pair.unlockRequest()
+        let elapsed = ContinuousClock.now - started
+        #expect(elapsed >= deadline)
+        #expect(elapsed < deadline + .milliseconds(700))
+        #expect(response.ok)
+        #expect(pair.hostBiometrics.callCount == 1)
+        #expect(pair.host.status == .unlocked)
+        #expect(pair.hostEngine.unlockWithUserKeyCalls.count == 1)
+    }
+
+    @Test
+    func unlockedAppUnlocksTheHostWithoutAPrompt() async throws {
+        let pair = try await Pair()
+        defer { pair.tearDown() }
+        try await pair.lockQuietly(pair.host)
+        pair.hostBiometrics.nextResult = .failure(.cancelled)
+
+        let response = await pair.unlockRequest()
+        #expect(response.ok)
+        #expect(try response.decodeResult(NativeVaultStatusResult.self).status == "unlocked")
+        #expect(pair.host.status == .unlocked)
+        #expect(pair.hostBiometrics.callCount == 0)
+        #expect(pair.hostBiometrics.authenticateCallCount == 0)
+    }
+
+    @Test
+    func hostPasswordUnlockUnlocksTheApp() async throws {
+        let pair = try await Pair()
+        defer { pair.tearDown() }
+        try await pair.lockQuietly(pair.app)
+        try await pair.lockQuietly(pair.host)
+
+        let response = await pair.dispatcher.dispatch(
+            NativeMessagingRequest(
+                id: "p",
+                method: "unlockWithPassword",
+                params: .object(["masterPassword": .string("MasterPassword!2026")])
+            )
+        )
+        #expect(response.ok)
+        await pair.link.settle()
+        #expect(pair.host.status == .unlocked)
+        #expect(pair.app.status == .unlocked)
+        #expect(pair.appEngine.unlockWithUserKeyCalls == [pair.hostEngine.storedUserKey])
+    }
+
+    @Test
+    func appUnlockOffersTheKeyToALockedHost() async throws {
+        let pair = try await Pair(sharedNotifier: true)
+        defer { pair.tearDown() }
+        try await pair.lockQuietly(pair.host)
+        #expect(pair.app.status == .locked)
+
+        try await pair.app.unlockWithPassword("MasterPassword!2026")
+        await pair.link.settle()
+        #expect(pair.app.status == .unlocked)
+        #expect(pair.host.status == .unlocked)
+        #expect(pair.hostBiometrics.authenticateCallCount == 0)
+    }
+}
+#endif

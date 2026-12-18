@@ -70,7 +70,7 @@ private final class ItemReadClock: @unchecked Sendable {
     }
 }
 
-private struct UnlockedSnapshot: Sendable {
+struct UnlockedSnapshot: Sendable {
     let itemsStamp: UInt64
     let items: [FfiVaultItem]
     let deletedItems: [FfiVaultItem]
@@ -241,6 +241,8 @@ public final class VaultStore {
     @ObservationIgnored private let signalOrigin = UInt64.random(in: 1...UInt64.max)
     @ObservationIgnored private var unlockAttemptCounter: UInt64 = 0
     @ObservationIgnored private var isApplyingSharedPolicy = false
+    @ObservationIgnored public private(set) var lockArrivals: UInt64 = 0
+    @ObservationIgnored public var onPromptedUnlock: (@MainActor () -> Void)?
 
     private var userKeyLock: UserKeyMutationLock {
         UserKeyMutationLock(directory: environment.storagePaths.baseDirectory)
@@ -618,6 +620,9 @@ public final class VaultStore {
         scheduleIdleAutoLockTimer()
         armAutomaticSyncTimer()
         startAutomaticRefresh(.unlock)
+        if epoch == sessionEpoch, status == .unlocked {
+            onPromptedUnlock?()
+        }
     }
 
     public func verifyMasterPassword(_ masterPassword: String) async throws {
@@ -724,6 +729,9 @@ public final class VaultStore {
         scheduleIdleAutoLockTimer()
         armAutomaticSyncTimer()
         startAutomaticRefresh(.unlock)
+        if epoch == sessionEpoch, status == .unlocked {
+            onPromptedUnlock?()
+        }
     }
 
     private func advanceBiometricKeyGeneration() {
@@ -888,6 +896,9 @@ public final class VaultStore {
     }
 
     private func enqueueCrossProcessSignal(_ signal: CrossProcessSignal, origin: UInt64?) {
+        if signal == .lock, origin != signalOrigin {
+            noteLockTrigger()
+        }
         let previous = crossProcessSignalTail
         crossProcessSignalTail = Task { @MainActor [weak self] in
             await previous?.value
@@ -899,6 +910,8 @@ public final class VaultStore {
                 await self.handleLockSignal(origin: origin)
             case .policyChanged:
                 await self.handlePolicySignal()
+            case .keyOffered:
+                return
             }
         }
     }
@@ -988,7 +1001,12 @@ public final class VaultStore {
         try await performLock(broadcast: true)
     }
 
+    public func noteLockTrigger() {
+        lockArrivals &+= 1
+    }
+
     private func performLock(broadcast: Bool) async throws {
+        noteLockTrigger()
         cancelIdleAutoLockTimer()
         cancelAutomaticSyncTimer()
         sessionGeneration.advance()
@@ -1030,6 +1048,7 @@ public final class VaultStore {
     }
 
     private func applySharedSignOut() async {
+        noteLockTrigger()
         cancelIdleAutoLockTimer()
         cancelAutomaticSyncTimer()
         sessionGeneration.advance()
@@ -1042,6 +1061,7 @@ public final class VaultStore {
     }
 
     public func signOut() async throws {
+        noteLockTrigger()
         cancelIdleAutoLockTimer()
         cancelAutomaticSyncTimer()
         sessionGeneration.advance()
@@ -1935,3 +1955,104 @@ private enum AutomaticRefreshTrigger {
         self == .activation || other == .activation ? .activation : self
     }
 }
+
+#if os(macOS)
+struct KeyHandoffIntake: Sendable {
+    let engine: any FfiVaultEngineProtocol
+    let keychain: KeychainStore
+    let epoch: UInt64
+    let lockMark: UInt64
+    let attempt: UInt64
+}
+
+extension VaultStore {
+    public var keyHandoffAccount: KeychainAccountMetadata? {
+        status == .signedOut || engine == nil ? nil : sessionAccount
+    }
+
+    public func postKeyOffer() {
+        crossProcessNotifier?.post(.keyOffered, origin: signalOrigin)
+    }
+
+    public func observeKeyOffers(_ handler: @escaping @MainActor () -> Void) {
+        guard let crossProcessNotifier else {
+            return
+        }
+        let origin = signalOrigin
+        crossProcessObservations.append(
+            crossProcessNotifier.observe(.keyOffered) { delivered in
+                guard delivered != origin else {
+                    return
+                }
+                MainActor.assumeIsolated { handler() }
+            }
+        )
+    }
+
+    public func rebroadcastLock() {
+        broadcastLock()
+    }
+
+    func giveKey(for account: KeychainAccountMetadata) throws -> KeyHandoffSecret {
+        guard status == .unlocked, let activeEngine = engine, sessionAccount == account else {
+            throw KeyHandoffError.refused
+        }
+        var bytes = try activeEngine.exportUserKeyForKeystore()
+        defer { bytes.resetBytes(in: 0..<bytes.count) }
+        guard !bytes.isEmpty else {
+            throw KeyHandoffError.refused
+        }
+        return KeyHandoffSecret(copying: bytes)
+    }
+
+    func beginKeyIntake(for account: KeychainAccountMetadata, lockMark: UInt64? = nil) -> KeyHandoffIntake? {
+        guard status == .locked,
+              let activeEngine = engine,
+              sessionAccount == account,
+              lockMark.map({ $0 == lockArrivals }) ?? true
+        else {
+            return nil
+        }
+        return KeyHandoffIntake(
+            engine: activeEngine,
+            keychain: keychainStore,
+            epoch: sessionEpoch,
+            lockMark: lockArrivals,
+            attempt: beginUnlockAttempt()
+        )
+    }
+
+    nonisolated static func takeKey(_ key: KeyHandoffSecret, into intake: KeyHandoffIntake) throws -> UnlockedSnapshot? {
+        var bytes = key.withUnsafeBytes { Data($0) }
+        defer { bytes.resetBytes(in: 0..<bytes.count) }
+        try intake.engine.unlockWithUserKey(bytes: bytes)
+        do {
+            try ensureSessionAttached(on: intake.engine, keychain: intake.keychain)
+            return try loadUnlockedSnapshot(from: intake.engine)
+        } catch {
+            return nil
+        }
+    }
+
+    func completeKeyIntake(_ intake: KeyHandoffIntake, snapshot: UnlockedSnapshot?) -> Bool {
+        guard let snapshot,
+              intake.epoch == sessionEpoch,
+              intake.lockMark == lockArrivals,
+              status == .locked,
+              engine === intake.engine
+        else {
+            discardStaleUnlock(engine: intake.engine, attempt: intake.attempt)
+            return false
+        }
+        status = .unlocked
+        applyUnlockedSnapshot(snapshot)
+        scheduleIdleAutoLockTimer()
+        armAutomaticSyncTimer()
+        startAutomaticRefresh(.unlock)
+        Task { [weak self] in
+            await self?.syncCredentialIdentitiesIfUnlocked()
+        }
+        return true
+    }
+}
+#endif

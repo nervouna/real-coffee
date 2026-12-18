@@ -163,7 +163,11 @@ final class AppLifecycleCoordinator {
     }
 
     func handleLockTrigger() {
-        guard let store, store.status == .unlocked else {
+        guard let store else {
+            return
+        }
+        guard store.status == .unlocked else {
+            store.noteLockTrigger()
             return
         }
         Task { @MainActor [weak store] in

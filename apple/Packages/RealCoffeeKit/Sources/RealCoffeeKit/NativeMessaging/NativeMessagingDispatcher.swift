@@ -132,10 +132,12 @@ public final class NativeMessagingDispatcher {
     }
 
     private let store: VaultStore
+    private let unlockFromApp: (@MainActor () async -> Bool)?
     private let decoder = JSONDecoder()
 
-    public init(store: VaultStore) {
+    public init(store: VaultStore, unlockFromApp: (@MainActor () async -> Bool)? = nil) {
         self.store = store
+        self.unlockFromApp = unlockFromApp
     }
 
     public func dispatch(requestData: Data) async -> Data {
@@ -184,7 +186,7 @@ public final class NativeMessagingDispatcher {
                 if store.status == .signedOut {
                     throw DispatchError.notSignedIn
                 }
-                if store.status != .unlocked {
+                if store.status != .unlocked, await unlockFromApp?() != true {
                     try await store.unlockWithBiometrics(reason: Self.unlockReason)
                 }
                 return try NativeMessagingResponse.success(id: request.id, result: currentStatusResult())

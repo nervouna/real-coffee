@@ -44,6 +44,37 @@ struct AppLifecycleCoordinatorTests {
 
     @Test
     @MainActor
+    func sleepAndScreenTriggersCountAsLocksWhileLocked() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let center = NotificationCenter()
+        let coordinator = AppLifecycleCoordinator(
+            store: harness.store,
+            workspaceNotificationCenter: center
+        )
+        _ = coordinator
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "MasterPassword!2026"
+        )
+        try await harness.store.lock()
+
+        for name in [
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+        ] {
+            let before = harness.store.lockArrivals
+            center.post(name: name, object: nil)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(harness.store.lockArrivals != before)
+            #expect(harness.store.status == .locked)
+        }
+    }
+
+    @Test
+    @MainActor
     func becomingActiveReportsActivationToAutomaticSyncOnce() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }
