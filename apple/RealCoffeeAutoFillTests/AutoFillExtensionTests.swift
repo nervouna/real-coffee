@@ -223,7 +223,11 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         }
     }
 
+    var passwordUnlockGate: AutoFillCallGate?
+
     func unlockWithPassword(masterPassword: String) throws {
+        let gate = withLock { passwordUnlockGate }
+        gate?.pass()
         try withLock {
             guard currentStatus != .signedOut else { throw FfiError.SignedOut }
             guard masterPassword == expectedMasterPassword else {
@@ -266,8 +270,11 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         }
     }
 
+    private(set) var exportUserKeyForKeystoreCallCount = 0
+
     func exportUserKeyForKeystore() throws -> Data {
         try withLock {
+            exportUserKeyForKeystoreCallCount += 1
             guard currentStatus == .unlocked else { throw FfiError.VaultLocked }
             return storedUserKey
         }

@@ -23,13 +23,19 @@ private func shortSocketPath() -> String {
 
 private final class FakeApp: KeyHandoffEndpoint, @unchecked Sendable {
     private let account: KeychainAccountMetadata
-    private let key: Data
+    private let key: Data?
     private let gate: AutoFillCallGate?
+    private let lock = NSLock()
+    private var imported: [Data] = []
 
-    init(account: KeychainAccountMetadata, key: Data, gate: AutoFillCallGate? = nil) {
+    init(account: KeychainAccountMetadata, key: Data?, gate: AutoFillCallGate? = nil) {
         self.account = account
         self.key = key
         self.gate = gate
+    }
+
+    var importedKeys: [Data] {
+        lock.withLock { imported }
     }
 
     func currentAccount() -> KeychainAccountMetadata? {
@@ -38,11 +44,15 @@ private final class FakeApp: KeyHandoffEndpoint, @unchecked Sendable {
 
     func exportUserKey(for account: KeychainAccountMetadata) throws -> KeyHandoffSecret {
         gate?.pass()
+        guard let key else {
+            throw KeyHandoffError.refused
+        }
         return KeyHandoffSecret(copying: key)
     }
 
     func importUserKey(_ key: KeyHandoffSecret, for account: KeychainAccountMetadata) throws {
-        throw KeyHandoffError.refused
+        let bytes = key.withUnsafeBytes { Data($0) }
+        lock.withLock { imported.append(bytes) }
     }
 }
 
@@ -130,6 +140,8 @@ private struct AppKeyRig {
     let viewModel: AutoFillViewModel
     let controller: CredentialProviderViewController
     let listener: KeyHandoffListener?
+    let app: FakeApp?
+    let link: KeyHandoffHostLink
 
     init(
         app: (KeychainAccountMetadata, Data) -> FakeApp?,
@@ -150,14 +162,16 @@ private struct AppKeyRig {
         try await harness.store.bootstrap()
         let account = try #require(harness.store.keyHandoffAccount)
         let path = shortSocketPath()
-        if let endpoint = app(account, harness.engine.storedUserKey) {
+        let endpoint = app(account, harness.engine.storedUserKey)
+        self.app = endpoint
+        if let endpoint {
             let listener = KeyHandoffListener(socketPath: path, verifier: admitting, endpoint: endpoint)
             try listener.start()
             self.listener = listener
         } else {
             listener = nil
         }
-        let link = KeyHandoffHostLink(
+        link = KeyHandoffHostLink(
             store: harness.store,
             client: KeyHandoffClient(socketPath: linkPath ?? path, verifier: admitting),
             deadline: deadline
@@ -193,6 +207,24 @@ private struct AppKeyRig {
             try await Task.sleep(for: .milliseconds(5))
         }
         throw POSIXError(.ETIMEDOUT)
+    }
+
+    func gateTheBiometricKeyRead(_ gate: AutoFillCallGate) {
+        let biometrics = harness.biometrics
+        harness.keychainBackend.authenticationGate = {
+            gate.pass()
+            try biometrics.gateKeychainRead()
+        }
+    }
+
+    func unlockWithMasterPassword() async {
+        viewModel.masterPassword = harness.engine.expectedMasterPassword
+        await viewModel.unlockWithPassword(responder: responder)
+    }
+
+    func expectNothingOffered() async {
+        await link.settle()
+        #expect(app?.importedKeys == [])
     }
 
     func tearDown() {
@@ -356,5 +388,160 @@ struct AutoFillAppKeyTests {
         #expect(!rig.viewModel.hasAttemptedAutoBiometrics)
         #expect(rig.viewModel.errorMessage == nil)
         #expect(!rig.viewModel.isLoading)
+    }
+
+    @Test
+    func aTouchIDUnlockOffersTheKeyToTheAppOnce() async throws {
+        let rig = try await AppKeyRig(app: { account, _ in FakeApp(account: account, key: nil) })
+        defer { rig.tearDown() }
+
+        rig.requestPassword()
+        await rig.controller.prepareTask?.value
+        await rig.link.settle()
+
+        #expect(rig.harness.biometrics.callCount == 1)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        #expect(rig.app?.importedKeys == [rig.harness.engine.storedUserKey])
+        #expect(rig.harness.engine.exportUserKeyForKeystoreCallCount == 1)
+    }
+
+    @Test
+    func aMasterPasswordUnlockOffersTheKeyToTheAppOnce() async throws {
+        let rig = try await AppKeyRig(app: { account, _ in FakeApp(account: account, key: nil) })
+        defer { rig.tearDown() }
+        rig.harness.store.isBiometricUnlockEnabled = false
+
+        rig.requestPassword()
+        await rig.controller.prepareTask?.value
+        await rig.unlockWithMasterPassword()
+        await rig.link.settle()
+
+        #expect(rig.harness.store.status == .unlocked)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        #expect(rig.app?.importedKeys == [rig.harness.engine.storedUserKey])
+    }
+
+    @Test
+    func anUnlockByTheAppsKeyOffersNothingBack() async throws {
+        let rig = try await AppKeyRig(app: { FakeApp(account: $0, key: $1) })
+        defer { rig.tearDown() }
+
+        rig.requestPassword()
+        await rig.controller.prepareTask?.value
+
+        #expect(rig.harness.store.status == .unlocked)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        await rig.expectNothingOffered()
+        #expect(rig.harness.engine.exportUserKeyForKeystoreCallCount == 0)
+    }
+
+    @Test
+    func invariant1ATouchIDUnlockThatCompletesAfterAHandledLockSignalOffersNothing() async throws {
+        let gate = AutoFillCallGate()
+        let notifier = TestLockNotifier()
+        let rig = try await AppKeyRig(app: { account, _ in FakeApp(account: account, key: nil) }, notifier: notifier)
+        defer { rig.tearDown() }
+        rig.gateTheBiometricKeyRead(gate)
+
+        rig.requestPassword()
+        try await gate.waitUntilEntered()
+        let epoch = rig.harness.store.sessionEpoch
+        notifier.post(.lock, origin: 0xBEEF)
+        try await rig.waitUntilSessionEpochMoves(from: epoch)
+        gate.open()
+        await rig.controller.prepareTask?.value
+
+        rig.expectLockedWithNothingCompleted()
+        await rig.expectNothingOffered()
+    }
+
+    @Test
+    func invariant1ATouchIDUnlockThatCompletesAfterALockArrivedOffersNothing() async throws {
+        let gate = AutoFillCallGate()
+        let rig = try await AppKeyRig(app: { account, _ in FakeApp(account: account, key: nil) })
+        defer { rig.tearDown() }
+        rig.gateTheBiometricKeyRead(gate)
+
+        rig.requestPassword()
+        try await gate.waitUntilEntered()
+        rig.harness.store.noteLockTrigger()
+        gate.open()
+        await rig.controller.prepareTask?.value
+
+        #expect(rig.harness.engine.unlockWithUserKeyCallCount == 1)
+        await rig.expectNothingOffered()
+    }
+
+    @Test
+    func invariant1ATouchIDUnlockThatCompletesAfterCancelPendingTasksOffersNothing() async throws {
+        let gate = AutoFillCallGate()
+        let rig = try await AppKeyRig(app: { account, _ in FakeApp(account: account, key: nil) })
+        defer { rig.tearDown() }
+        rig.gateTheBiometricKeyRead(gate)
+
+        rig.requestPassword()
+        let pending = try #require(rig.controller.prepareTask)
+        try await gate.waitUntilEntered()
+        pending.cancel()
+        rig.viewModel.abandonPendingCompletions()
+        gate.open()
+        await pending.value
+
+        #expect(rig.harness.engine.unlockWithUserKeyCallCount == 1)
+        #expect(rig.responder.completedCredentials.isEmpty)
+        await rig.expectNothingOffered()
+    }
+
+    @Test
+    func invariant1AMasterPasswordUnlockThatCompletesAfterTheRequestWasAbandonedOffersNothing() async throws {
+        let gate = AutoFillCallGate()
+        let rig = try await AppKeyRig(app: { account, _ in FakeApp(account: account, key: nil) })
+        defer { rig.tearDown() }
+        rig.harness.store.isBiometricUnlockEnabled = false
+        rig.requestPassword()
+        await rig.controller.prepareTask?.value
+        rig.harness.engine.passwordUnlockGate = gate
+
+        let unlock = Task { await rig.unlockWithMasterPassword() }
+        try await gate.waitUntilEntered()
+        rig.viewModel.abandonPendingCompletions()
+        gate.open()
+        await unlock.value
+
+        #expect(rig.responder.completedCredentials.isEmpty)
+        await rig.expectNothingOffered()
+    }
+
+    @Test
+    func invariant2WithNoAppListeningTheOfferLeavesTheFillWithinTwoSeconds() async throws {
+        let rig = try await AppKeyRig(app: { _, _ in nil })
+        defer { rig.tearDown() }
+
+        let started = ContinuousClock.now
+        rig.requestPassword()
+        await rig.controller.prepareTask?.value
+        let elapsed = ContinuousClock.now - started
+
+        #expect(elapsed < .seconds(2))
+        #expect(rig.harness.biometrics.callCount == 1)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        #expect(rig.harness.engine.exportUserKeyForKeystoreCallCount == 1)
+    }
+
+    @Test
+    func invariant2WithAnAppThatNeverAnswersTheOfferLeavesTheFillWithinTwoSeconds() async throws {
+        let silent = try SilentApp()
+        let rig = try await AppKeyRig(app: { _, _ in nil }, linkPath: silent.path, deadline: .milliseconds(300))
+        defer { rig.tearDown() }
+
+        let started = ContinuousClock.now
+        rig.requestPassword()
+        await rig.controller.prepareTask?.value
+        let elapsed = ContinuousClock.now - started
+
+        #expect(elapsed < .seconds(2))
+        #expect(rig.harness.biometrics.callCount == 1)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        #expect(rig.harness.engine.exportUserKeyForKeystoreCallCount == 1)
     }
 }
