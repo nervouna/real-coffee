@@ -212,7 +212,7 @@ public final class KeyHandoffHostLink {
         }
     }
 
-    public func settle() async {
+    func settle() async {
         while let pending = offers.values.first {
             await pending.value
         }

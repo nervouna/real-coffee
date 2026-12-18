@@ -1,7 +1,7 @@
 import AuthenticationServices
 import Darwin
 import Foundation
-import RealCoffeeKit
+@testable import RealCoffeeKit
 import Testing
 
 private struct AdmittingReader: KeyHandoffPeerSignatureReading {
@@ -543,5 +543,47 @@ struct AutoFillAppKeyTests {
         #expect(rig.harness.biometrics.callCount == 1)
         #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
         #expect(rig.harness.engine.exportUserKeyForKeystoreCallCount == 1)
+    }
+
+    @Test
+    func invariant1AMasterPasswordUnlockThatCompletesAfterALockArrivedOffersNothing() async throws {
+        let gate = AutoFillCallGate()
+        let rig = try await AppKeyRig(app: { account, _ in FakeApp(account: account, key: nil) })
+        defer { rig.tearDown() }
+        rig.harness.store.isBiometricUnlockEnabled = false
+        rig.requestPassword()
+        await rig.controller.prepareTask?.value
+        rig.harness.engine.passwordUnlockGate = gate
+
+        let unlock = Task { await rig.unlockWithMasterPassword() }
+        try await gate.waitUntilEntered()
+        rig.harness.store.noteLockTrigger()
+        gate.open()
+        await unlock.value
+
+        await rig.expectNothingOffered()
+    }
+
+    @Test
+    func invariant1InAReusedProcessOnlyTheLiveRequestOffersTheKey() async throws {
+        let gate = AutoFillCallGate()
+        let rig = try await AppKeyRig(app: { account, _ in FakeApp(account: account, key: nil) })
+        defer { rig.tearDown() }
+        rig.gateTheBiometricKeyRead(gate)
+
+        rig.requestPassword()
+        let superseded = try #require(rig.controller.prepareTask)
+        try await gate.waitUntilEntered()
+        rig.requestPassword()
+        let current = try #require(rig.controller.prepareTask)
+        try await gate.waitUntilEntered(times: 2)
+        gate.open()
+        await superseded.value
+        await current.value
+        await rig.link.settle()
+
+        #expect(rig.harness.biometrics.callCount == 2)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        #expect(rig.app?.importedKeys == [rig.harness.engine.storedUserKey])
     }
 }
