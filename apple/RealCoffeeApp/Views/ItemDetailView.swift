@@ -384,9 +384,11 @@ private struct LoginDetailSection: View {
                             }
                         )
                         .largeTypeContextMenu("password", item: item, store: store, splitViewModel: splitViewModel)
-                        HStack {
-                            Spacer()
-                            StrengthBadge(strength: RealCoffeeCore.assessPassword(password).strength)
+                        if let weakStrength = WeakPasswordDisclosure.strength(for: password) {
+                            HStack {
+                                Spacer()
+                                StrengthBadge(strength: weakStrength)
+                            }
                         }
                     }
                 }

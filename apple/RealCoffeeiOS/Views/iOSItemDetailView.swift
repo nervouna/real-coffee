@@ -491,7 +491,9 @@ private struct iOSLoginDetailSections: View {
                             store: store
                         )
                     }
-                    StrengthBadge(strength: RealCoffeeCore.assessPassword(password).strength)
+                    if let weakStrength = WeakPasswordDisclosure.strength(for: password) {
+                        StrengthBadge(strength: weakStrength)
+                    }
                 }
             }
 
