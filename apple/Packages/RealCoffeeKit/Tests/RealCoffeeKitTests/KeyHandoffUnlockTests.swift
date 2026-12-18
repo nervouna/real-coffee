@@ -262,6 +262,72 @@ struct KeyHandoffUnlockTests {
     }
 
     @Test
+    func invariant4KeylessIntakeThenALockLeavesTheEarlierIntakesEngineLocked() async throws {
+        let pair = try await Pair()
+        defer { pair.tearDown() }
+        try await pair.lockQuietly(pair.host)
+        let gate = OneShotGate()
+        pair.hostEngine.holdNextListFolders(at: gate)
+
+        let earlier = Task { await pair.link.unlockFromApp() }
+        try await gate.waitUntilEntered()
+        #expect(pair.hostEngine.status() == .unlocked)
+        try await pair.lockQuietly(pair.app)
+        #expect(await pair.link.unlockFromApp() == false)
+        pair.hostNotifier.post(.lock, origin: 0xBEEF)
+        await pair.host.settleCrossProcessSignals()
+        gate.open()
+
+        #expect(await earlier.value == false)
+        #expect(pair.host.status == .locked)
+        #expect(pair.host.items.isEmpty)
+        #expect(pair.hostEngine.status() == .locked)
+    }
+
+    @Test
+    func invariant4LaterIntakeFailingAfterTheEngineUnlockedLeavesStoreAndEngineAgreeing() async throws {
+        let pair = try await Pair()
+        defer { pair.tearDown() }
+        try await pair.lockQuietly(pair.app)
+        let account = try #require(pair.app.keyHandoffAccount)
+
+        let earlier = try #require(pair.app.beginKeyIntake(for: account))
+        let snapshot = try VaultStore.takeKey(KeyHandoffSecret(copying: pair.hostEngine.storedUserKey), into: earlier)
+        #expect(snapshot != nil)
+        pair.appEngine.failNextListFolders(with: .VaultLocked)
+        #expect(await handOver(pair.hostEngine.storedUserKey, to: pair.socketPath, account: account) == false)
+        _ = pair.app.completeKeyIntake(earlier, snapshot: snapshot)
+        await pair.app.settleCrossProcessSignals()
+
+        #expect(pair.appEngine.unlockWithUserKeyCalls.count == 2)
+        #expect((pair.app.status == .unlocked) == (pair.appEngine.status() == .unlocked))
+    }
+
+    @Test
+    func invariant4FailedPasswordUnlockDuringAnIntakeThatALockRejectsLeavesTheEngineLocked() async throws {
+        let pair = try await Pair()
+        defer { pair.tearDown() }
+        try await pair.lockQuietly(pair.host)
+        let gate = OneShotGate()
+        pair.hostEngine.holdNextListFolders(at: gate)
+
+        let intake = Task { await pair.link.unlockFromApp() }
+        try await gate.waitUntilEntered()
+        #expect(pair.hostEngine.status() == .unlocked)
+        await #expect(throws: FfiError.self) {
+            try await pair.host.unlockWithPassword("not the master password")
+        }
+        pair.hostNotifier.post(.lock, origin: 0xBEEF)
+        await pair.host.settleCrossProcessSignals()
+        gate.open()
+
+        #expect(await intake.value == false)
+        #expect(pair.host.status == .locked)
+        #expect(pair.host.items.isEmpty)
+        #expect(pair.hostEngine.status() == .locked)
+    }
+
+    @Test
     func unlockedAppUnlocksTheHostWithoutAPrompt() async throws {
         let pair = try await Pair()
         defer { pair.tearDown() }

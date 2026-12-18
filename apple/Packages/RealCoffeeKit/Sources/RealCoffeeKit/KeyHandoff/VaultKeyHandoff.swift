@@ -57,6 +57,7 @@ public final class VaultKeyHandoffEndpoint: KeyHandoffEndpoint, @unchecked Senda
         do {
             snapshot = try VaultStore.takeKey(key, into: intake)
         } catch {
+            _ = onMainActor { [store] in store.completeKeyIntake(intake, snapshot: nil) }
             throw KeyHandoffError.refused
         }
         guard onMainActor({ [store] in store.completeKeyIntake(intake, snapshot: snapshot) }) else {
@@ -184,7 +185,7 @@ public final class KeyHandoffHostLink {
             }
         }
         guard let taken else {
-            return false
+            return store.completeKeyIntake(intake, snapshot: nil)
         }
         return store.completeKeyIntake(intake, snapshot: taken.snapshot)
     }

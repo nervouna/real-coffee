@@ -67,6 +67,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var softDeleteGate: OneShotGate?
     var softDeleteGates: [String: OneShotGate] = [:]
     private var nextListFoldersHold: OneShotGate?
+    private var nextListFoldersFailure: FfiError?
     var restoreGate: OneShotGate?
     var deleteGate: OneShotGate?
     var trashMoveFailure: FfiError?
@@ -95,6 +96,10 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func holdNextListFolders(at gate: OneShotGate) {
         withLock { nextListFoldersHold = gate }
+    }
+
+    func failNextListFolders(with error: FfiError) {
+        withLock { nextListFoldersFailure = error }
     }
 
     var trashMoveCalls: [String] {
@@ -400,6 +405,10 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         hold?.pass()
         return try withLock {
             try requireUnlocked()
+            if let failure = nextListFoldersFailure {
+                nextListFoldersFailure = nil
+                throw failure
+            }
             return storedFolders
         }
     }

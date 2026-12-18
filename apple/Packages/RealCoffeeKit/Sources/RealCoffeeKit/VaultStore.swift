@@ -239,7 +239,7 @@ public final class VaultStore {
     @ObservationIgnored private var crossProcessObservations: [any CrossProcessObservation] = []
     @ObservationIgnored private var crossProcessSignalTail: Task<Void, Never>?
     @ObservationIgnored private let signalOrigin = UInt64.random(in: 1...UInt64.max)
-    @ObservationIgnored private var unlockAttemptCounter: UInt64 = 0
+    @ObservationIgnored private var engineRelocks: UInt64 = 0
     @ObservationIgnored private var isApplyingSharedPolicy = false
     @ObservationIgnored public private(set) var lockArrivals: UInt64 = 0
     @ObservationIgnored private var locksInFlight = 0
@@ -573,23 +573,25 @@ public final class VaultStore {
         return result.outcome
     }
 
-    private func beginUnlockAttempt() -> UInt64 {
-        unlockAttemptCounter &+= 1
-        return unlockAttemptCounter
-    }
-
-    private func discardStaleUnlock(engine: any FfiVaultEngineProtocol, attempt: UInt64) {
-        guard attempt == unlockAttemptCounter, status != .unlocked else {
+    private func relockUnlessUnlocked(_ attemptEngine: (any FfiVaultEngineProtocol)?) {
+        guard let attemptEngine,
+              !(status == .unlocked && engine === attemptEngine),
+              attemptEngine.status() != .locked
+        else {
             return
         }
-        try? engine.lock()
+        engineRelocks &+= 1
+        try? attemptEngine.lock()
     }
 
     public func unlockWithPassword(_ masterPassword: String) async throws {
-        let attempt = beginUnlockAttempt()
+        let relocks = engineRelocks
+        var attemptEngine: (any FfiVaultEngineProtocol)?
+        defer { relockUnlessUnlocked(attemptEngine) }
         let epoch = sessionEpoch
         let syncsBeforeSnapshot = completedSyncCount
         let activeEngine = try await resolveEngineForSession()
+        attemptEngine = activeEngine
         guard epoch == sessionEpoch else {
             return
         }
@@ -601,14 +603,12 @@ public final class VaultStore {
             return try Self.loadUnlockedSnapshot(from: activeEngine)
         }
 
-        guard epoch == sessionEpoch else {
-            discardStaleUnlock(engine: activeEngine, attempt: attempt)
+        guard epoch == sessionEpoch, relocks == engineRelocks else {
             return
         }
 
         await reconcileBiometricKeyAfterUnlock(engine: activeEngine)
-        guard epoch == sessionEpoch else {
-            discardStaleUnlock(engine: activeEngine, attempt: attempt)
+        guard epoch == sessionEpoch, relocks == engineRelocks else {
             return
         }
 
@@ -670,10 +670,13 @@ public final class VaultStore {
         reason: String = "Unlock Real Coffee",
         allowDevicePasscodeFallback: Bool? = nil
     ) async throws {
-        let attempt = beginUnlockAttempt()
+        let relocks = engineRelocks
+        var attemptEngine: (any FfiVaultEngineProtocol)?
+        defer { relockUnlessUnlocked(attemptEngine) }
         let epoch = sessionEpoch
         let syncsBeforeSnapshot = completedSyncCount
         let activeEngine = try await resolveEngineForSession()
+        attemptEngine = activeEngine
         guard epoch == sessionEpoch else {
             return
         }
@@ -715,8 +718,7 @@ public final class VaultStore {
             throw VaultStoreError.missingBiometricKey
         }
 
-        guard epoch == sessionEpoch else {
-            discardStaleUnlock(engine: activeEngine, attempt: attempt)
+        guard epoch == sessionEpoch, relocks == engineRelocks else {
             return
         }
 
@@ -1965,7 +1967,7 @@ struct KeyHandoffIntake: Sendable {
     let keychain: KeychainStore
     let epoch: UInt64
     let lockMark: UInt64
-    let attempt: UInt64
+    let relocks: UInt64
     let syncs: UInt64
 }
 
@@ -2023,7 +2025,7 @@ extension VaultStore {
             keychain: keychainStore,
             epoch: sessionEpoch,
             lockMark: lockArrivals,
-            attempt: beginUnlockAttempt(),
+            relocks: engineRelocks,
             syncs: completedSyncCount
         )
     }
@@ -2046,9 +2048,10 @@ extension VaultStore {
               intake.lockMark == lockArrivals,
               locksInFlight == 0,
               status == .locked,
-              engine === intake.engine
+              engine === intake.engine,
+              intake.relocks == engineRelocks
         else {
-            discardStaleUnlock(engine: intake.engine, attempt: intake.attempt)
+            relockUnlessUnlocked(intake.engine)
             return false
         }
         status = .unlocked
