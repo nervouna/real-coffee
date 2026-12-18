@@ -160,7 +160,7 @@ public final class KeyHandoffHostLink {
         }
     }
 
-    public func unlockFromApp() async -> Bool {
+    public func unlockFromApp(while isWanted: () -> Bool = { true }) async -> Bool {
         guard store.status == .locked,
               let account = store.keyHandoffAccount,
               let intake = store.beginKeyIntake(for: account)
@@ -186,10 +186,7 @@ public final class KeyHandoffHostLink {
                 race.expire()
             }
         }
-        guard let taken else {
-            return store.completeKeyIntake(intake, snapshot: nil)
-        }
-        return store.completeKeyIntake(intake, snapshot: taken.snapshot)
+        return store.completeKeyIntake(intake, snapshot: isWanted() ? taken?.snapshot : nil)
     }
 
     func offerKeyToApp() {

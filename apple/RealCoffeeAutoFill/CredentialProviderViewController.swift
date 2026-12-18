@@ -50,7 +50,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         let liveResponder = LiveExtensionResponder()
         self.viewModel = AutoFillViewModel(
             store: live.store,
-            configurationFailure: live.configurationFailure
+            configurationFailure: live.configurationFailure,
+            appKeyLink: KeyHandoffHostLink.live(store: live.store)
         )
         self.activeResponder = liveResponder
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)

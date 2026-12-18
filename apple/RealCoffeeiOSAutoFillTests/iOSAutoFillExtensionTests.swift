@@ -294,8 +294,13 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
         }
     }
 
+    private(set) var unlockWithUserKeyCallCount = 0
+
     func unlockWithUserKey(bytes: Data) throws {
-        let gate = withLock { unlockGate }
+        let gate = withLock {
+            unlockWithUserKeyCallCount += 1
+            return unlockGate
+        }
         gate?.pass()
         try withLock {
             guard currentStatus != .signedOut else { throw FfiError.SignedOut }
@@ -1100,6 +1105,45 @@ struct iOSAutoFillExtensionTests {
         controller.viewDidDisappear(false)
         #expect(pendingTask?.isCancelled == true)
         #expect(controller.prepareTask == nil)
+    }
+
+    @Test
+    @MainActor
+    func aLockedStoreAsksFaceIDAndTakesNoKeyFromAnotherProcessOniOS() async throws {
+        let harness = try iOSAutoFillTestHarness.make(prepopulateSignedInLocked: true)
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [
+            makeiOSAutoFillLogin(
+                id: "quick-1",
+                name: "Quick Site",
+                username: "quickuser",
+                password: "QuickPassword",
+                uris: [("https://quick.example", nil)]
+            ),
+        ]
+        harness.biometrics.nextResult = .failure(.cancelled)
+        let responder = MockiOSExtensionResponder()
+        let controller = CredentialProviderViewController(
+            viewModel: AutoFillViewModel(store: harness.store),
+            responder: responder
+        )
+
+        controller.prepareInterfaceToProvideCredential(
+            for: ASPasswordCredentialRequest(
+                credentialIdentity: ASPasswordCredentialIdentity(
+                    serviceIdentifier: ASCredentialServiceIdentifier(identifier: "quick.example", type: .domain),
+                    user: "quickuser",
+                    recordIdentifier: "quick-1"
+                )
+            )
+        )
+        await controller.prepareTask?.value
+
+        #expect(harness.biometrics.callCount == 1)
+        #expect(harness.engine.unlockWithUserKeyCallCount == 0)
+        #expect(harness.store.status == .locked)
+        #expect(harness.engine.status() == .locked)
+        #expect(responder.completedCredentials.isEmpty)
     }
 
     @Test
