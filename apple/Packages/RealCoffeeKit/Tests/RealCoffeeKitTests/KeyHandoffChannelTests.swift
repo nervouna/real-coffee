@@ -276,15 +276,19 @@ private final class RogueListener: @unchecked Sendable {
     func serveOnce(_ body: @escaping @Sendable (borrowing KeyHandoffSocket) throws -> Void) -> DispatchGroup {
         let group = DispatchGroup()
         let listening = descriptor
-        DispatchQueue.global().async(group: group) {
+        group.enter()
+        Thread {
+            defer { group.leave() }
             let accepted = accept(listening, nil, nil)
             guard accepted >= 0 else {
                 return
             }
             let socket = KeyHandoffSocket(descriptor: accepted)
-            try? socket.configure()
+            guard (try? socket.configure()) != nil else {
+                return
+            }
             try? body(socket)
-        }
+        }.start()
         return group
     }
 }
@@ -561,6 +565,24 @@ struct KeyHandoffChannelTests {
         taken.wait()
         #expect(keyFrames.values.isEmpty)
         #expect(handed.isWiped)
+    }
+
+    @Test
+    func rogueListenerAcceptingAClientThatAlreadyLeftWritesNothing() throws {
+        let path = makeSocketPath()
+        let rogue = try RogueListener(path: path)
+        do {
+            let gone = try KeyHandoffSocket.connect(to: path)
+            try gone.sendHello(KeyHandoffHello(exchange: .requestKey, account: accountA))
+        }
+        let replies = Recorder<KeyHandoffExchange>()
+        let served = rogue.serveOnce { socket in
+            let hello = try socket.receiveHello()
+            replies.append(hello.exchange)
+            try socket.sendHello(KeyHandoffHello(exchange: hello.exchange, account: accountB))
+        }
+        served.wait()
+        #expect(replies.values.isEmpty)
     }
 
     @Test
