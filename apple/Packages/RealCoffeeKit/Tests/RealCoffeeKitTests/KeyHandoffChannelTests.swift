@@ -603,10 +603,10 @@ struct KeyHandoffChannelTests {
         #expect(received.values.count == 1)
         #expect(received.values.allSatisfy { $0.isWiped })
         #expect(endpoint.exported.values.count == 1)
-        #expect(endpoint.exported.values.allSatisfy { $0.isWiped })
 
         let handed = KeyHandoffSecret(copying: keyBytes)
         try client.handOver(handed, for: accountA)
+        #expect(endpoint.exported.values.allSatisfy { $0.isWiped })
         #expect(handed.isWiped)
         #expect(endpoint.importedBytes.values == [Array(keyBytes)])
         #expect(endpoint.imported.values.count == 1)
@@ -631,17 +631,6 @@ struct KeyHandoffChannelTests {
         try listener.start()
         defer { listener.stop() }
         let client = KeyHandoffClient(socketPath: path, verifier: try selfAdmittingVerifier())
-        let refused = KeyHandoffSecret(copying: keyBytes)
-        do {
-            try client.handOver(refused, for: accountA)
-            Issue.record("refused hand-over succeeded")
-        } catch {
-            expectNoKeyText(in: error)
-        }
-        #expect(refused.isWiped)
-        #expect(endpoint.imported.values.count == 1)
-        #expect(endpoint.imported.values.allSatisfy { $0.isWiped })
-
         let received = Recorder<KeyHandoffSecret>()
         do {
             try client.requestKey(for: accountA) { key in
@@ -654,7 +643,19 @@ struct KeyHandoffChannelTests {
         }
         #expect(received.values.count == 1)
         #expect(received.values.allSatisfy { $0.isWiped })
+        #expect(endpoint.exported.values.count == 1)
+
+        let refused = KeyHandoffSecret(copying: keyBytes)
+        do {
+            try client.handOver(refused, for: accountA)
+            Issue.record("refused hand-over succeeded")
+        } catch {
+            expectNoKeyText(in: error)
+        }
         #expect(endpoint.exported.values.allSatisfy { $0.isWiped })
+        #expect(refused.isWiped)
+        #expect(endpoint.imported.values.count == 1)
+        #expect(endpoint.imported.values.allSatisfy { $0.isWiped })
 
         for rejecting in rejectingVerifiers() {
             let rejectingClient = KeyHandoffClient(socketPath: path, verifier: rejecting)

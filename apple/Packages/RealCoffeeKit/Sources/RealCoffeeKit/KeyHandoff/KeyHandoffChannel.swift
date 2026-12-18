@@ -194,11 +194,15 @@ public final class KeyHandoffListener: @unchecked Sendable {
             defer { key.wipe() }
             try socket.writeKey(key)
         case .handOverKey:
-            let key = try socket.readKey()
-            defer { key.wipe() }
-            try endpoint.importUserKey(key, for: own)
+            try importKey(from: socket, for: own)
             try socket.writeFrame(.done, data: Data())
         }
+    }
+
+    private func importKey(from socket: borrowing KeyHandoffSocket, for own: KeychainAccountMetadata) throws {
+        let key = try socket.readKey()
+        defer { key.wipe() }
+        try endpoint.importUserKey(key, for: own)
     }
 }
 #endif
