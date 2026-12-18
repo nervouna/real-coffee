@@ -3792,4 +3792,154 @@ struct AutoFillRefreshBeforeFillTests {
         #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
         #expect(sleep.elapsedCount == 0)
     }
+
+    private static func work(password: String = "WorkPassword") -> FfiVaultItem {
+        makeAutoFillLogin(
+            id: "gh-2",
+            name: "GitHub Work",
+            username: "hubot",
+            password: password,
+            uris: [("https://github.com", nil)]
+        )
+    }
+
+    @Test
+    @MainActor
+    func aPickDuringTheAutomaticWaitIsIgnoredAndTheRequestedRecordFills() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.work()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword"), Self.work(password: "WorkServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: responder)
+        try await sleep.waitUntilSleeping()
+        let pick = viewModel.select(Self.work(), responder: responder)
+        gate.open()
+        await fill.value
+        await pick?.value
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+
+        #expect(responder.completedCredentials.map(\.password) == ["ServerPassword"])
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test
+    @MainActor
+    func aSecondPickDuringAPickWaitSupersedesTheFirst() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.work()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword"), Self.work(password: "WorkServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+        await viewModel.prepare(serviceIdentifiers: Self.services, responder: responder)
+
+        let first = viewModel.select(Self.github(), responder: responder)
+        try await sleep.waitUntilSleeping()
+        let second = viewModel.select(Self.work(), responder: responder)
+        await first?.value
+        #expect(viewModel.isLoading)
+        #expect(responder.completedCredentials.isEmpty)
+        gate.open()
+        await second?.value
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+
+        #expect(responder.completedCredentials.map(\.password) == ["WorkServerPassword"])
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test(.serialized, arguments: AutoFillRefreshWaitKind.allCases, AutoFillRefreshWaitEnding.allCases)
+    @MainActor
+    func cancelDuringAWaitLeavesNothingThatCompletesLater(
+        wait: AutoFillRefreshWaitKind,
+        ending: AutoFillRefreshWaitEnding
+    ) async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+        let pending: Task<Void, Never>?
+        switch wait {
+        case .automatic:
+            pending = Self.requestFill(viewModel, responder: responder)
+        case .pick:
+            await viewModel.prepare(serviceIdentifiers: Self.services, responder: responder)
+            pending = viewModel.select(Self.github(), responder: responder)
+        }
+        try await sleep.waitUntilSleeping()
+
+        viewModel.cancel(responder: responder)
+        switch ending {
+        case .refreshLands:
+            gate.open()
+        case .capExpires:
+            sleep.elapse()
+        }
+        await pending?.value
+        gate.open()
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test
+    @MainActor
+    func anAutomaticWaitWhoseTaskIsCancelledLeavesNothingLoading() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: responder)
+        try await sleep.waitUntilSleeping()
+        #expect(viewModel.isLoading)
+        fill.cancel()
+        await fill.value
+
+        #expect(!viewModel.isLoading)
+        gate.open()
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+    }
+}
+
+enum AutoFillRefreshWaitKind: CaseIterable, Sendable {
+    case automatic
+    case pick
+}
+
+enum AutoFillRefreshWaitEnding: CaseIterable, Sendable {
+    case refreshLands
+    case capExpires
 }

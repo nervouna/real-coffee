@@ -2434,4 +2434,165 @@ struct iOSAutoFillRefreshBeforeFillTests {
         #expect(responder.cancelledErrors.isEmpty)
         #expect(sleep.elapsedCount == 0)
     }
+
+    private static func work(password: String = "WorkPassword") -> FfiVaultItem {
+        makeiOSAutoFillLogin(
+            id: "gh-2",
+            name: "GitHub Work",
+            username: "hubot",
+            password: password,
+            uris: [("https://github.com", nil)]
+        )
+    }
+
+    @Test
+    @MainActor
+    func aPickDuringTheAutomaticWaitIsIgnoredAndTheRequestedRecordFills() async throws {
+        let harness = try iOSAutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.work()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword"), Self.work(password: "WorkServerPassword")]
+        let gate = iOSAutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = iOSAutoFillManualSleep()
+        let responder = MockiOSExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: responder)
+        try await sleep.waitUntilSleeping()
+        let pick = viewModel.select(Self.work(), responder: responder)
+        gate.open()
+        await fill.value
+        await pick?.value
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+
+        #expect(responder.completedCredentials.map(\.password) == ["ServerPassword"])
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test
+    @MainActor
+    func aSecondPickDuringAPickWaitSupersedesTheFirst() async throws {
+        let harness = try iOSAutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.work()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword"), Self.work(password: "WorkServerPassword")]
+        let gate = iOSAutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = iOSAutoFillManualSleep()
+        let responder = MockiOSExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+        await viewModel.prepare(serviceIdentifiers: Self.services, responder: responder)
+
+        let first = viewModel.select(Self.github(), responder: responder)
+        try await sleep.waitUntilSleeping()
+        let second = viewModel.select(Self.work(), responder: responder)
+        await first?.value
+        #expect(viewModel.isLoading)
+        #expect(responder.completedCredentials.isEmpty)
+        gate.open()
+        await second?.value
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+
+        #expect(responder.completedCredentials.map(\.password) == ["WorkServerPassword"])
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test(.serialized, arguments: iOSAutoFillRefreshWaitKind.allCases, iOSAutoFillRefreshWaitEnding.allCases)
+    @MainActor
+    func cancelDuringAWaitLeavesNothingThatCompletesLater(
+        wait: iOSAutoFillRefreshWaitKind,
+        ending: iOSAutoFillRefreshWaitEnding
+    ) async throws {
+        let harness = try iOSAutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = iOSAutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = iOSAutoFillManualSleep()
+        let responder = MockiOSExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+        let pending: Task<Void, Never>?
+        switch wait {
+        case .automatic:
+            pending = Self.requestFill(viewModel, responder: responder)
+        case .pick:
+            await viewModel.prepare(serviceIdentifiers: Self.services, responder: responder)
+            pending = viewModel.select(Self.github(), responder: responder)
+        }
+        try await sleep.waitUntilSleeping()
+
+        viewModel.cancel(responder: responder)
+        switch ending {
+        case .refreshLands:
+            gate.open()
+        case .capExpires:
+            sleep.elapse()
+        }
+        await pending?.value
+        gate.open()
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test(.serialized, arguments: iOSAutoFillRefreshWaitKind.allCases)
+    @MainActor
+    func tearingDownTheExtensionDuringAWaitLeavesNothingLoading(wait: iOSAutoFillRefreshWaitKind) async throws {
+        let harness = try iOSAutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = iOSAutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = iOSAutoFillManualSleep()
+        let responder = MockiOSExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+        let controller = CredentialProviderViewController(viewModel: viewModel, responder: responder)
+        controller.loadViewIfNeeded()
+        let pending: Task<Void, Never>?
+        switch wait {
+        case .automatic:
+            controller.prepareInterfaceToProvideCredential(for: Self.passwordRequest())
+            pending = controller.prepareTask
+        case .pick:
+            controller.prepareCredentialList(for: Self.services)
+            await controller.prepareTask?.value
+            pending = viewModel.select(Self.github(), responder: responder)
+        }
+        try await sleep.waitUntilSleeping()
+        #expect(viewModel.isLoading)
+
+        controller.viewDidDisappear(false)
+        await pending?.value
+
+        #expect(!viewModel.isLoading)
+        gate.open()
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+    }
+}
+
+enum iOSAutoFillRefreshWaitKind: CaseIterable, Sendable {
+    case automatic
+    case pick
+}
+
+enum iOSAutoFillRefreshWaitEnding: CaseIterable, Sendable {
+    case refreshLands
+    case capExpires
 }

@@ -720,6 +720,7 @@ struct AutoFillCredentialPickerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(viewModel.isAwaitingRequestedCredential)
     }
 
     private func rowSubtitle(for item: FfiVaultItem) -> String? {

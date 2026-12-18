@@ -124,6 +124,7 @@ final class AutoFillViewModel {
     private(set) var hasAttemptedAutoBiometrics: Bool = false
     private(set) var masterPasswordPrompt: AutoFillMasterPasswordPrompt?
     private(set) var oneTimeCodeTarget: AutoFillOneTimeCodeTarget?
+    private(set) var isAwaitingRequestedCredential = false
     nonisolated static let refreshWaitCap: Duration = .milliseconds(1500)
     private let clock: VaultStoreClock
     @ObservationIgnored private var refresh: (token: UInt64, task: Task<Void, Never>)?
@@ -725,6 +726,9 @@ final class AutoFillViewModel {
         _ item: FfiVaultItem,
         responder: any CredentialProviderExtensionResponding
     ) -> Task<Void, Never>? {
+        guard !isAwaitingRequestedCredential else {
+            return nil
+        }
         cancelPendingPick()
         let itemId = item.id
         guard refresh != nil else {
@@ -738,6 +742,7 @@ final class AutoFillViewModel {
             guard self.isLive(generation) else {
                 return
             }
+            self.pickTask = nil
             self.isLoading = false
             self.completePick(itemId: itemId, responder: responder)
         }
@@ -745,9 +750,17 @@ final class AutoFillViewModel {
         return task
     }
 
-    func cancelPendingPick() {
-        pickTask?.cancel()
-        pickTask = nil
+    func abandonPendingCompletions() {
+        invalidatePendingAuthorizations()
+    }
+
+    private func cancelPendingPick() {
+        guard let pickTask else {
+            return
+        }
+        pickTask.cancel()
+        self.pickTask = nil
+        isLoading = false
     }
 
     private func completePick(itemId: String, responder: any CredentialProviderExtensionResponding) {
@@ -988,6 +1001,8 @@ final class AutoFillViewModel {
 
     private func invalidatePendingAuthorizations() {
         requestGeneration &+= 1
+        cancelPendingPick()
+        isAwaitingRequestedCredential = false
         isLoading = false
         verifiedWithMasterPassword = false
         verifiedWithBiometrics = false
@@ -1107,13 +1122,15 @@ final class AutoFillViewModel {
 
         if refresh != nil && hasPendingCompletion {
             let generation = requestGeneration
+            cancelPendingPick()
             isLoading = true
+            isAwaitingRequestedCredential = true
             await waitForRefresh()
-            guard isLive(generation) else {
-                return
+            if generation == requestGeneration {
+                isAwaitingRequestedCredential = false
+                isLoading = false
             }
-            isLoading = false
-            guard store.status == .unlocked else {
+            guard isLive(generation), store.status == .unlocked else {
                 return
             }
         }
