@@ -313,6 +313,53 @@ struct AutoFillAppKeyTests {
     }
 
     @Test
+    func invariant1KeyForARequestSupersededInAReusedProcessIsDiscardedWhenTheCurrentRequestResolvesFirst() async throws {
+        let supersededTake = AutoFillCallGate()
+        let rig = try await AppKeyRig(app: { FakeApp(account: $0, key: $1) })
+        defer { rig.tearDown() }
+        rig.harness.biometrics.nextResult = .failure(.cancelled)
+        rig.harness.engine.userKeyUnlockGates = [supersededTake]
+
+        rig.requestPassword()
+        let superseded = try #require(rig.controller.prepareTask)
+        try await supersededTake.waitUntilEntered()
+        rig.requestPassword()
+        let current = try #require(rig.controller.prepareTask)
+        await current.value
+        supersededTake.open()
+        await superseded.value
+
+        rig.expectLockedWithNothingCompleted()
+        #expect(rig.harness.engine.unlockWithUserKeyCallCount == 2)
+        #expect(rig.harness.biometrics.callCount == 1)
+    }
+
+    @Test
+    func invariant1KeyForARequestSupersededInAReusedProcessIsDiscardedWhenItResolvesFirst() async throws {
+        let supersededTake = AutoFillCallGate()
+        let currentTake = AutoFillCallGate()
+        let rig = try await AppKeyRig(app: { FakeApp(account: $0, key: $1) })
+        defer { rig.tearDown() }
+        rig.harness.biometrics.nextResult = .failure(.cancelled)
+        rig.harness.engine.userKeyUnlockGates = [supersededTake, currentTake]
+
+        rig.requestPassword()
+        let superseded = try #require(rig.controller.prepareTask)
+        try await supersededTake.waitUntilEntered()
+        rig.requestPassword()
+        let current = try #require(rig.controller.prepareTask)
+        try await currentTake.waitUntilEntered()
+        supersededTake.open()
+        await superseded.value
+        currentTake.open()
+        await current.value
+
+        rig.expectLockedWithNothingCompleted()
+        #expect(rig.harness.engine.unlockWithUserKeyCallCount == 2)
+        #expect(rig.harness.biometrics.callCount == 1)
+    }
+
+    @Test
     func invariant2WithNoAppListeningTheBiometricUnlockStartsWithinTheLimit() async throws {
         let deadline = KeyHandoffHostLink.defaultDeadline
         let rig = try await AppKeyRig(app: { _, _ in nil }, deadline: deadline)
