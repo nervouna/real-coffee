@@ -98,7 +98,6 @@ public final class VaultStore {
 
     public static let defaultIdleAutoLockTimeoutSeconds: TimeInterval = 300
     public static let automaticSyncInterval: Duration = .seconds(30 * 60)
-    public static let automaticSyncStaleAfter: TimeInterval = 5 * 60
 
     public private(set) var status: VaultStatus = .signedOut
     public private(set) var items: [FfiVaultItem] = []
@@ -220,6 +219,8 @@ public final class VaultStore {
     @ObservationIgnored private var automaticSyncTimerTask: Task<Void, Never>?
     @ObservationIgnored private var automaticSyncRun: (epoch: UInt64, token: UInt64, task: Task<Void, Never>)?
     @ObservationIgnored private var automaticSyncRunCounter: UInt64 = 0
+    @ObservationIgnored private var bootstrapsInFlight = 0
+    @ObservationIgnored private var automaticRefreshAfterBootstrap: AutomaticRefreshTrigger?
     @ObservationIgnored private var refreshRun: (token: UInt64, done: Task<Void, Never>)?
     @ObservationIgnored private var refreshRunCounter: UInt64 = 0
     @ObservationIgnored private var completedSyncCount: UInt64 = 0
@@ -363,6 +364,8 @@ public final class VaultStore {
     }
 
     public func bootstrap() async throws {
+        bootstrapsInFlight += 1
+        defer { finishBootstrap() }
         sessionGeneration.advance()
         let epoch = sessionEpoch
         let keychain = keychainStore
@@ -611,7 +614,7 @@ public final class VaultStore {
         await syncCredentialIdentitiesIfUnlocked()
         scheduleIdleAutoLockTimer()
         armAutomaticSyncTimer()
-        startAutomaticSync()
+        startAutomaticRefresh(.unlock)
     }
 
     public func verifyMasterPassword(_ masterPassword: String) async throws {
@@ -717,7 +720,7 @@ public final class VaultStore {
         await syncCredentialIdentitiesIfUnlocked()
         scheduleIdleAutoLockTimer()
         armAutomaticSyncTimer()
-        startAutomaticSync()
+        startAutomaticRefresh(.unlock)
     }
 
     private func advanceBiometricKeyGeneration() {
@@ -1518,13 +1521,7 @@ public final class VaultStore {
     }
 
     public func appDidBecomeActive() {
-        guard automaticSyncEnabled, status == .unlocked else {
-            return
-        }
-        if let lastSyncAt, clock.now().timeIntervalSince(lastSyncAt) < Self.automaticSyncStaleAfter {
-            return
-        }
-        startAutomaticSync()
+        startAutomaticRefresh(.activation)
     }
 
     func settleAutomaticSync() async {
@@ -1533,8 +1530,15 @@ public final class VaultStore {
         }
     }
 
-    private func startAutomaticSync() {
-        guard automaticSyncEnabled, status == .unlocked else {
+    private func startAutomaticRefresh(_ trigger: AutomaticRefreshTrigger) {
+        guard automaticSyncEnabled else {
+            return
+        }
+        guard bootstrapsInFlight == 0 else {
+            deferAutomaticRefreshUntilBootstrapReturns(trigger)
+            return
+        }
+        guard trigger.allows(status) else {
             return
         }
         let epoch = sessionEpoch
@@ -1546,18 +1550,33 @@ public final class VaultStore {
         let token = automaticSyncRunCounter
         let task = Task { [weak self] in
             await previous?.value
-            await self?.runAutomaticSync(epoch: epoch, token: token)
+            await self?.runAutomaticRefresh(trigger, epoch: epoch, token: token)
         }
         automaticSyncRun = (epoch, token, task)
     }
 
-    private func runAutomaticSync(epoch: UInt64, token: UInt64) async {
-        if automaticSyncEnabled, epoch == sessionEpoch, status == .unlocked {
-            _ = try? await performSync(recordsUserActivity: false)
+    private func runAutomaticRefresh(_ trigger: AutomaticRefreshTrigger, epoch: UInt64, token: UInt64) async {
+        if bootstrapsInFlight > 0 {
+            deferAutomaticRefreshUntilBootstrapReturns(trigger)
+        } else if automaticSyncEnabled, epoch == sessionEpoch, trigger.allows(status) {
+            _ = try? await refreshIfChanged()
         }
         if automaticSyncRun?.token == token {
             automaticSyncRun = nil
         }
+    }
+
+    private func deferAutomaticRefreshUntilBootstrapReturns(_ trigger: AutomaticRefreshTrigger) {
+        automaticRefreshAfterBootstrap = automaticRefreshAfterBootstrap.map { $0.merged(with: trigger) } ?? trigger
+    }
+
+    private func finishBootstrap() {
+        bootstrapsInFlight -= 1
+        guard bootstrapsInFlight == 0, let trigger = automaticRefreshAfterBootstrap else {
+            return
+        }
+        automaticRefreshAfterBootstrap = nil
+        startAutomaticRefresh(trigger)
     }
 
     private func armAutomaticSyncTimer() {
@@ -1578,7 +1597,7 @@ public final class VaultStore {
                 guard !Task.isCancelled, let self, epoch == self.sessionEpoch else {
                     return
                 }
-                self.startAutomaticSync()
+                self.startAutomaticRefresh(.timer)
             }
         }
     }
@@ -1892,5 +1911,24 @@ public final class VaultStore {
             lastSyncAt: lastSync,
             watchtowerReport: report
         )
+    }
+}
+
+private enum AutomaticRefreshTrigger {
+    case activation
+    case unlock
+    case timer
+
+    func allows(_ status: VaultStatus) -> Bool {
+        switch self {
+        case .activation:
+            status != .signedOut
+        case .unlock, .timer:
+            status == .unlocked
+        }
+    }
+
+    func merged(with other: AutomaticRefreshTrigger) -> AutomaticRefreshTrigger {
+        self == .activation || other == .activation ? .activation : self
     }
 }
