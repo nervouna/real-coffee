@@ -117,6 +117,10 @@ private final class DeadlineRace<Value: Sendable>: @unchecked Sendable {
     }
 }
 
+private func onOwnThread(_ work: @escaping @Sendable () -> Void) {
+    Thread(block: work).start()
+}
+
 private struct TakenKey: @unchecked Sendable {
     let snapshot: UnlockedSnapshot?
 }
@@ -180,7 +184,7 @@ public final class KeyHandoffHostLink {
             race.finish(value)
         }
         let taken = await race.wait {
-            Thread(block: request).start()
+            onOwnThread(request)
             Task.detached {
                 try? await Task.sleep(for: deadline)
                 race.expire()
@@ -198,9 +202,12 @@ public final class KeyHandoffHostLink {
         let mark = store.lockArrivals
         let client = self.client
         track { [weak self] in
-            await Task.detached {
-                try? client.handOver(key, for: account)
-            }.value
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                onOwnThread {
+                    try? client.handOver(key, for: account)
+                    continuation.resume()
+                }
+            }
             guard let self else {
                 return
             }

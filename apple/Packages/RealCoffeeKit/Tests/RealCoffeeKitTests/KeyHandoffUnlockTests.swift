@@ -93,6 +93,63 @@ private final class AckDroppingRelay: @unchecked Sendable {
     }
 }
 
+private final class StallingListener: @unchecked Sendable {
+    let path: String
+    private let descriptor: Int32
+
+    init() throws {
+        path = "/tmp/rcst-\(UUID().uuidString.prefix(8)).sock"
+        var address = try KeyHandoffSocket.address(for: path)
+        descriptor = try KeyHandoffSocket.makeStream()
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                bind(descriptor, generic, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, listen(descriptor, 64) == 0 else {
+            throw KeyHandoffError.socketFailure(errno: errno)
+        }
+    }
+
+    deinit {
+        close(descriptor)
+        unlink(path)
+    }
+
+    func stall(_ count: Int, until gate: OneShotGate) {
+        let listening = descriptor
+        for _ in 0..<count {
+            Thread {
+                let accepted = accept(listening, nil, nil)
+                guard accepted >= 0 else {
+                    return
+                }
+                let socket = KeyHandoffSocket(descriptor: accepted)
+                guard (try? socket.configure()) != nil else {
+                    return
+                }
+                gate.pass()
+                _ = consume socket
+            }.start()
+        }
+    }
+}
+
+private final class TaskRecordingReader: KeyHandoffPeerSignatureReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var inTask: [Bool] = []
+
+    var calls: [Bool] {
+        lock.withLock { inTask }
+    }
+
+    func signature(ofPeer token: audit_token_t) throws -> KeyHandoffPeerSignature {
+        let running = withUnsafeCurrentTask { $0 != nil }
+        lock.withLock { inTask.append(running) }
+        return try AdmittingReader().signature(ofPeer: token)
+    }
+}
+
 private enum HandoverEnding: CaseIterable {
     case beforeTheLock
     case afterTheLock
@@ -597,6 +654,34 @@ struct KeyHandoffUnlockTests {
         #expect(offered.host.status == .unlocked)
         #expect(offered.hostEngine.status() == .unlocked)
         #expect(offered.hostBiometrics.authenticateCallCount == 0)
+    }
+
+    @Test
+    func offersStalledByASilentAppHoldNoCooperativeThread() async throws {
+        let stalling = try StallingListener()
+        let pair = try await Pair()
+        defer { pair.tearDown() }
+        let reader = TaskRecordingReader()
+        let link = KeyHandoffHostLink(
+            store: pair.host,
+            client: KeyHandoffClient(
+                socketPath: stalling.path,
+                verifier: KeyHandoffPeerVerifier(policy: .signed(teamIdentifier: "T7976FL2LP"), reader: reader)
+            )
+        )
+        let offers = 2
+        let gate = OneShotGate()
+        defer { gate.open() }
+        stalling.stall(offers, until: gate)
+
+        for _ in 0..<offers {
+            link.offerKeyToApp()
+        }
+        try await gate.waitUntilEntered(count: offers)
+        gate.open()
+        await link.settle()
+        #expect(reader.calls == Array(repeating: false, count: offers))
+        #expect(pair.host.status == .unlocked)
     }
 
     @Test
