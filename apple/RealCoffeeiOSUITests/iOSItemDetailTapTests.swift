@@ -77,6 +77,33 @@ final class iOSItemDetailTapTests: XCTestCase {
         attachScreenshot("card")
     }
 
+    func testCardNumberIsGroupedAndBrandIsABadgeOnTheNumberRow() {
+        openItem("Fixture Card")
+        let number = app.buttons["Number"]
+        XCTAssertTrue(number.waitForExistence(timeout: 10))
+        let badge = app.staticTexts["card-brand-badge"]
+        XCTAssertTrue(badge.exists)
+        XCTAssertEqual(badge.label, "Visa")
+        XCTAssertFalse(app.buttons["Brand"].exists)
+        XCTAssertFalse(app.staticTexts["Brand"].exists)
+        XCTAssertGreaterThan(badge.frame.minX, number.frame.midX)
+        attachScreenshot("card-number-hidden")
+        XCTAssertFalse(app.staticTexts["4111 1111 1111 4242"].exists)
+        app.buttons["Reveal"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["4111 1111 1111 4242"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["4111111111114242"].exists)
+        XCTAssertEqual(badge.label, "Visa")
+        attachScreenshot("card-number-revealed")
+    }
+
+    func testTappingTheNumberRowShowsTheCopiedBanner() {
+        openItem("Fixture Card")
+        let number = app.buttons["Number"]
+        XCTAssertTrue(number.waitForExistence(timeout: 10))
+        number.tap()
+        XCTAssertTrue(app.staticTexts["Card Number copied"].waitForExistence(timeout: 5))
+    }
+
     func testSecureNoteScreenshot() {
         openItem("Fixture Note")
         XCTAssertTrue(app.staticTexts["Secure Note"].waitForExistence(timeout: 10))
