@@ -86,17 +86,9 @@ public struct ChromeCodeSignatureParentChecker: NativeMessagingParentProcessChec
     public init() {}
 
     public func verifyParentProcess() throws {
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(Self.requirementString as CFString, [], &requirement) == errSecSuccess,
-              let requirement
-        else {
-            throw NativeMessagingCallerRejection.parentSignatureInvalid
-        }
-        let attributes = [kSecGuestAttributePid: NSNumber(value: getppid())] as CFDictionary
-        var guest: SecCode?
-        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &guest) == errSecSuccess,
-              let guest,
-              SecCodeCheckValidity(guest, [], requirement) == errSecSuccess
+        let attributes: [CFString: Any] = [kSecGuestAttributePid: NSNumber(value: getppid())]
+        guard let guest = CodeSignatureCheck.guest(attributes: attributes),
+              CodeSignatureCheck.satisfies(guest, requirement: Self.requirementString)
         else {
             throw NativeMessagingCallerRejection.parentSignatureInvalid
         }
