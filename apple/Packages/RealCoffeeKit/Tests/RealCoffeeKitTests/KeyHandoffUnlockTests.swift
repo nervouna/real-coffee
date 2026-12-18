@@ -198,11 +198,17 @@ private struct Pair {
     }
 }
 
+private func onOwnThread<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+    await withCheckedContinuation { continuation in
+        Thread { continuation.resume(returning: work()) }.start()
+    }
+}
+
 private func handOver(_ key: Data, to path: String, account: KeychainAccountMetadata) async -> Bool {
-    await Task.detached {
+    await onOwnThread {
         let client = KeyHandoffClient(socketPath: path, verifier: admitting)
         return (try? client.handOver(KeyHandoffSecret(copying: key), for: account)) != nil
-    }.value
+    }
 }
 
 @Suite(.serialized)
@@ -287,7 +293,9 @@ struct KeyHandoffUnlockTests {
             await pair.app.settleCrossProcessSignals()
             let appPath = pair.socketPath
             let gate = OneShotGate()
-            let relaying = Task.detached { relay.relayOnce(to: appPath, holdingAt: gate, ending: ending) }
+            let relaying = Task.detached {
+                await onOwnThread { relay.relayOnce(to: appPath, holdingAt: gate, ending: ending) }
+            }
 
             try await pair.host.unlockWithPassword("MasterPassword!2026")
             try await gate.waitUntilEntered()
