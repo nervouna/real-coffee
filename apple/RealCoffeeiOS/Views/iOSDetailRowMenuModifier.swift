@@ -61,3 +61,44 @@ extension View {
         modifier(iOSDetailRowMenuModifier(menu: menu, handlers: handlers))
     }
 }
+
+struct iOSDetailRowTap<Content: View>: View {
+    let menu: iOSDetailRowMenu
+    let title: String
+    let spokenValue: String
+    let handlers: iOSDetailRowMenuHandlers
+    @ViewBuilder let content: Content
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        if let action = menu.tapAction {
+            Button {
+                perform(action)
+            } label: {
+                content
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(spokenValue)
+            .accessibilityHint(hint(for: action))
+        } else {
+            content
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func perform(_ action: iOSDetailRowMenu.Action) {
+        if action == .open, let url = menu.openURL {
+            openURL(url)
+        } else {
+            handlers.copy()
+        }
+    }
+
+    private func hint(for action: iOSDetailRowMenu.Action) -> String {
+        action == .open ? "Opens the address" : "Copies the value"
+    }
+}

@@ -72,6 +72,13 @@ struct iOSDetailRowMenu: Equatable {
         return isRevealed ? .hide : .reveal
     }
 
+    var tapAction: Action? {
+        guard !value.isEmpty else {
+            return nil
+        }
+        return openURL != nil ? .open : .copy
+    }
+
     func action(_ action: Action) -> Action? {
         actions.contains(action) ? action : nil
     }

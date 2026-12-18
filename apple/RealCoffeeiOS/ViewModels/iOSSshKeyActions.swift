@@ -20,6 +20,17 @@ struct iOSSshKeyActions {
         splitViewModel.hideSshPrivateKey()
     }
 
+    func copyPrivateKeyWithoutRevealing() async {
+        if revealedPrivateKey != nil {
+            copyPrivateKey()
+            return
+        }
+        guard let key = await splitViewModel.sshPrivateKeyForCopy(of: item, store: store) else {
+            return
+        }
+        clipboardBanner.copySensitive(key, label: "Private Key", forItemId: item.id, store: store)
+    }
+
     func copyPublicKey() {
         copy(item.sshKey?.publicKey, label: "Public Key")
     }

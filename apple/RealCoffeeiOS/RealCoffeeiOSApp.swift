@@ -12,16 +12,25 @@ struct RealCoffeeiOSApp: App {
     @State private var lifecycleCoordinator: iOSAppLifecycleCoordinator
     @State private var clipboardBanner = ClipboardBannerController()
     private let userDefaults: UserDefaults
-    private let isRunningUnitTests: Bool
+    private let skipsLiveLifecycle: Bool
 
     init() {
         let runningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-        self.isRunningUnitTests = runningTests
+        var fixture: (store: VaultStore, userDefaults: UserDefaults)?
+        #if DEBUG
+        if iOSUITestFixture.isActive {
+            fixture = iOSUITestFixture.makeStore()
+        }
+        #endif
+        self.skipsLiveLifecycle = runningTests || fixture != nil
 
         let resolvedStore: VaultStore
         let resolvedDefaults: UserDefaults
         var failure: String?
-        if runningTests {
+        if let fixture {
+            resolvedStore = fixture.store
+            resolvedDefaults = fixture.userDefaults
+        } else if runningTests {
             let tempRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("realcoffee-iostesthost-\(UUID().uuidString)", isDirectory: true)
             let environment = AppEnvironment(
@@ -69,7 +78,13 @@ struct RealCoffeeiOSApp: App {
                 }
             }
             .task {
-                guard !isRunningUnitTests, startupFailure == nil else {
+                #if DEBUG
+                if iOSUITestFixture.isActive {
+                    await iOSUITestFixture.signIn(store)
+                    return
+                }
+                #endif
+                guard !skipsLiveLifecycle, startupFailure == nil else {
                     return
                 }
                 authViewModel.loadRememberedAccount(from: userDefaults)
@@ -78,7 +93,7 @@ struct RealCoffeeiOSApp: App {
                 await lifecycleCoordinator.triggerAutoBiometricUnlockIfActive(authViewModel: authViewModel)
             }
             .onChange(of: scenePhase, initial: true) { oldPhase, newPhase in
-                guard !isRunningUnitTests else {
+                guard !skipsLiveLifecycle else {
                     return
                 }
                 Task {

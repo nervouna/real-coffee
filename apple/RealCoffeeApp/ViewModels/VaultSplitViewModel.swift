@@ -299,6 +299,10 @@ final class VaultSplitViewModel {
         return true
     }
 
+    func sshPrivateKeyForCopy(of item: FfiVaultItem, store: VaultStore) async -> String? {
+        await fetchSshPrivateKey(of: item, store: store)?.0
+    }
+
     private func fetchSshPrivateKey(
         of item: FfiVaultItem,
         store: VaultStore
