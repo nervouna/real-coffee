@@ -185,6 +185,16 @@ private struct AppKeyRig {
         #expect(responder.completedCredentials.isEmpty)
     }
 
+    func waitUntilSessionEpochMoves(from epoch: UInt64) async throws {
+        for _ in 0..<400 {
+            if harness.store.sessionEpoch != epoch {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        throw POSIXError(.ETIMEDOUT)
+    }
+
     func tearDown() {
         listener?.stop()
         harness.cleanup()
@@ -219,7 +229,9 @@ struct AutoFillAppKeyTests {
 
         rig.requestPassword()
         try await gate.waitUntilEntered()
+        let epoch = rig.harness.store.sessionEpoch
         notifier.post(.lock, origin: 0xBEEF)
+        try await rig.waitUntilSessionEpochMoves(from: epoch)
         gate.open()
         await rig.controller.prepareTask?.value
 
