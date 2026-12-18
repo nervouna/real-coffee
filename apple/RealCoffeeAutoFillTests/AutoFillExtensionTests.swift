@@ -253,8 +253,11 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         }
     }
 
+    private(set) var unlockWithUserKeyCallCount = 0
+
     func unlockWithUserKey(bytes: Data) throws {
         try withLock {
+            unlockWithUserKeyCallCount += 1
             guard currentStatus != .signedOut else { throw FfiError.SignedOut }
             guard bytes == storedUserKey else {
                 throw FfiError.Auth(message: "Invalid user key")
@@ -556,7 +559,7 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     }
 }
 
-private actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
+actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
     private(set) var replacedIdentityCounts: [Int] = []
     private(set) var replacedServices: [Set<String>] = []
     private(set) var replacedPasskeyCredentialIds: [Set<Data>] = []
@@ -577,7 +580,7 @@ private actor RecordingCredentialIdentityStore: CredentialIdentityStoreClient {
     }
 }
 
-private struct AutoFillTestHarness {
+struct AutoFillTestHarness {
     let store: VaultStore
     let engine: AutoFillMockVaultEngine
     let environment: AppEnvironment
@@ -591,7 +594,10 @@ private struct AutoFillTestHarness {
     let tempDir: URL
 
     @MainActor
-    static func make(prepopulateSignedInLocked: Bool = true) throws -> AutoFillTestHarness {
+    static func make(
+        prepopulateSignedInLocked: Bool = true,
+        crossProcessNotifier: (any CrossProcessNotifying)? = nil
+    ) throws -> AutoFillTestHarness {
         let suiteName = "io.damao.realcoffee.autofill.test.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard
         let tempDir = FileManager.default.temporaryDirectory
@@ -637,7 +643,8 @@ private struct AutoFillTestHarness {
             userDefaults: defaults,
             engine: engine,
             engineFactory: { _, _, _, _ in engine },
-            credentialIdentitySyncService: CredentialIdentitySyncService(store: identityStore)
+            credentialIdentitySyncService: CredentialIdentitySyncService(store: identityStore),
+            crossProcessNotifier: crossProcessNotifier
         )
         return AutoFillTestHarness(
             store: store,
@@ -677,7 +684,7 @@ private struct AutoFillTestHarness {
     }
 }
 
-private func makeAutoFillLogin(
+func makeAutoFillLogin(
     id: String,
     name: String,
     username: String? = "octocat",

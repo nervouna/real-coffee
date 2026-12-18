@@ -136,6 +136,9 @@ final class AutoFillViewModel {
     private var verifiedWithMasterPassword = false
     private var verifiedWithBiometrics = false
     private var verifiedRepromptWithBiometrics = false
+    #if os(macOS)
+    @ObservationIgnored private var appKeyLink: KeyHandoffHostLink?
+    #endif
 
     private var isRepromptVerified: Bool {
         verifiedWithMasterPassword || verifiedRepromptWithBiometrics
@@ -155,6 +158,18 @@ final class AutoFillViewModel {
         self.errorMessage = configurationFailure
         self.clock = clock
     }
+
+    #if os(macOS)
+    convenience init(
+        store: VaultStore,
+        configurationFailure: String? = nil,
+        clock: VaultStoreClock = .live,
+        appKeyLink: KeyHandoffHostLink?
+    ) {
+        self.init(store: store, configurationFailure: configurationFailure, clock: clock)
+        self.appKeyLink = appKeyLink
+    }
+    #endif
 
     private func failForConfiguration(
         _ message: String,
@@ -414,10 +429,33 @@ final class AutoFillViewModel {
 
         if store.status == .locked && store.canUnlockWithBiometrics && !hasAttemptedAutoBiometrics {
             hasAttemptedAutoBiometrics = true
-            await unlockWithBiometrics(responder: responder)
-        } else if store.status == .unlocked {
+            guard await unlockWithAppKey() else {
+                return
+            }
+            if store.status == .locked {
+                await unlockWithBiometrics(responder: responder)
+                return
+            }
+        }
+        if store.status == .unlocked {
             await completePendingCredentialIfPresent(responder: responder)
         }
+    }
+
+    private func unlockWithAppKey() async -> Bool {
+        #if os(macOS)
+        guard let appKeyLink else {
+            return true
+        }
+        let generation = requestGeneration
+        isLoading = true
+        _ = await appKeyLink.unlockFromApp { self.isLive(generation) }
+        guard isLive(generation) else {
+            return false
+        }
+        isLoading = false
+        #endif
+        return true
     }
 
     @discardableResult
