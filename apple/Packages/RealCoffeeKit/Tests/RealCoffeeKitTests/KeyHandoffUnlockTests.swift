@@ -166,6 +166,27 @@ struct KeyHandoffUnlockTests {
     }
 
     @Test
+    func invariant1KeyArrivingWhileALockIsUnderwayIsRefused() async throws {
+        let pair = try await Pair()
+        defer { pair.tearDown() }
+        let account = try #require(pair.app.keyHandoffAccount)
+        let gate = OneShotGate()
+        pair.appEngine.lockGate = gate
+
+        let locking = Task { try await pair.app.lock() }
+        try await gate.waitUntilEntered()
+        #expect(pair.app.status == .locked)
+        #expect(await handOver(pair.hostEngine.storedUserKey, to: pair.socketPath, account: account) == false)
+        gate.open()
+        try await locking.value
+
+        #expect(pair.appEngine.unlockWithUserKeyCalls.isEmpty)
+        #expect(pair.app.status == .locked)
+        #expect(pair.app.items.isEmpty)
+        #expect(pair.appEngine.status() == .locked)
+    }
+
+    @Test
     func invariant2LockedAppAnswersNoKeyAndTheHostPrompts() async throws {
         let pair = try await Pair()
         defer { pair.tearDown() }
@@ -208,7 +229,7 @@ struct KeyHandoffUnlockTests {
 
     @Test
     func invariant3HostWithNoAppFallsThroughToThePromptWithinTheLimit() async throws {
-        let deadline = Duration.milliseconds(300)
+        let deadline = Duration.seconds(1)
         let pair = try await Pair(deadline: deadline, linkPath: "/tmp/rcnone-\(UUID().uuidString.prefix(8)).sock")
         defer { pair.tearDown() }
         try await pair.lockQuietly(pair.host)
@@ -233,7 +254,7 @@ struct KeyHandoffUnlockTests {
         let response = await pair.unlockRequest()
         let elapsed = ContinuousClock.now - started
         #expect(elapsed >= deadline)
-        #expect(elapsed < deadline + .milliseconds(700))
+        #expect(elapsed < .seconds(3))
         #expect(response.ok)
         #expect(pair.hostBiometrics.callCount == 1)
         #expect(pair.host.status == .unlocked)

@@ -125,7 +125,8 @@ public final class KeyHandoffHostLink {
     private let store: VaultStore
     private let client: KeyHandoffClient
     private let deadline: Duration
-    private var offers: [Task<Void, Never>] = []
+    private var offers: [UInt64: Task<Void, Never>] = [:]
+    private var nextOffer: UInt64 = 0
 
     public init(store: VaultStore, client: KeyHandoffClient, deadline: Duration = KeyHandoffHostLink.defaultDeadline) {
         self.store = store
@@ -150,7 +151,9 @@ public final class KeyHandoffHostLink {
             guard let self else {
                 return
             }
-            self.track(Task { _ = await self.unlockFromApp() })
+            self.track { [weak self] in
+                _ = await self?.unlockFromApp()
+            }
         }
     }
 
@@ -194,7 +197,7 @@ public final class KeyHandoffHostLink {
         }
         let mark = store.lockArrivals
         let client = self.client
-        track(Task { [weak self] in
+        track { [weak self] in
             let handed = await Task.detached {
                 (try? client.handOver(key, for: account)) != nil
             }.value
@@ -204,21 +207,22 @@ public final class KeyHandoffHostLink {
             if self.store.lockArrivals != mark || self.store.status != .unlocked {
                 self.store.rebroadcastLock()
             }
-        })
-    }
-
-    func settle() async {
-        while !offers.isEmpty {
-            let pending = offers
-            offers = []
-            for task in pending {
-                await task.value
-            }
         }
     }
 
-    private func track(_ task: Task<Void, Never>) {
-        offers.append(task)
+    func settle() async {
+        while let pending = offers.values.first {
+            await pending.value
+        }
+    }
+
+    private func track(_ work: @escaping @MainActor @Sendable () async -> Void) {
+        nextOffer &+= 1
+        let token = nextOffer
+        offers[token] = Task { [weak self] in
+            await work()
+            self?.offers[token] = nil
+        }
     }
 }
 

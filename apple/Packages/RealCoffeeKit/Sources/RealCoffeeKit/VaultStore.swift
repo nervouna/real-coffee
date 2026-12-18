@@ -242,6 +242,7 @@ public final class VaultStore {
     @ObservationIgnored private var unlockAttemptCounter: UInt64 = 0
     @ObservationIgnored private var isApplyingSharedPolicy = false
     @ObservationIgnored public private(set) var lockArrivals: UInt64 = 0
+    @ObservationIgnored private var locksInFlight = 0
     @ObservationIgnored public var onPromptedUnlock: (@MainActor () -> Void)?
 
     private var userKeyLock: UserKeyMutationLock {
@@ -1007,6 +1008,8 @@ public final class VaultStore {
 
     private func performLock(broadcast: Bool) async throws {
         noteLockTrigger()
+        locksInFlight += 1
+        defer { locksInFlight -= 1 }
         cancelIdleAutoLockTimer()
         cancelAutomaticSyncTimer()
         sessionGeneration.advance()
@@ -1963,6 +1966,7 @@ struct KeyHandoffIntake: Sendable {
     let epoch: UInt64
     let lockMark: UInt64
     let attempt: UInt64
+    let syncs: UInt64
 }
 
 extension VaultStore {
@@ -2007,6 +2011,7 @@ extension VaultStore {
 
     func beginKeyIntake(for account: KeychainAccountMetadata, lockMark: UInt64? = nil) -> KeyHandoffIntake? {
         guard status == .locked,
+              locksInFlight == 0,
               let activeEngine = engine,
               sessionAccount == account,
               lockMark.map({ $0 == lockArrivals }) ?? true
@@ -2018,7 +2023,8 @@ extension VaultStore {
             keychain: keychainStore,
             epoch: sessionEpoch,
             lockMark: lockArrivals,
-            attempt: beginUnlockAttempt()
+            attempt: beginUnlockAttempt(),
+            syncs: completedSyncCount
         )
     }
 
@@ -2038,6 +2044,7 @@ extension VaultStore {
         guard let snapshot,
               intake.epoch == sessionEpoch,
               intake.lockMark == lockArrivals,
+              locksInFlight == 0,
               status == .locked,
               engine === intake.engine
         else {
@@ -2049,7 +2056,12 @@ extension VaultStore {
         scheduleIdleAutoLockTimer()
         armAutomaticSyncTimer()
         startAutomaticRefresh(.unlock)
+        let epoch = sessionEpoch
+        let stale = completedSyncCount != intake.syncs
         Task { [weak self] in
+            if stale {
+                await self?.reloadUnlockedSnapshot(epoch: epoch)
+            }
             await self?.syncCredentialIdentitiesIfUnlocked()
         }
         return true

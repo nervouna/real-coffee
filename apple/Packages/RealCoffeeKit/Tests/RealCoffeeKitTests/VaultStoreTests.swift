@@ -51,6 +51,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var requireTwoFactorOnFirstSignIn = false
     var signInGate: OneShotGate?
     var unlockGate: OneShotGate?
+    var lockGate: OneShotGate?
     var userKeyGate: OneShotGate?
     var assertPasskeyGate: OneShotGate?
     var createItemGate: OneShotGate?
@@ -250,6 +251,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func lock() throws {
+        lockGate?.pass()
         try withLock {
             guard currentStatus != .signedOut else {
                 throw FfiError.SignedOut
