@@ -44,6 +44,27 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertTrue(app.buttons["Hide"].exists)
     }
 
+    func testEditToolbarButtonOpensTheEditor() {
+        openItem("Fixture Login")
+        let edit = app.navigationBars["Fixture Login"].buttons["Edit"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 10))
+        edit.tap()
+        XCTAssertTrue(app.navigationBars["Edit Item"].waitForExistence(timeout: 10))
+    }
+
+    func testToolbarShowsTwoIconsForFavoriteOffAndOn() {
+        openItem("Fixture Login")
+        let bar = app.navigationBars["Fixture Login"]
+        let add = bar.buttons["Add to Favorites"]
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        XCTAssertTrue(bar.buttons["Edit"].exists)
+        XCTAssertEqual(bar.staticTexts.matching(identifier: "Edit").count, 0)
+        attachScreenshot("toolbar-favorite-off")
+        add.tap()
+        XCTAssertTrue(bar.buttons["Remove from Favorites"].waitForExistence(timeout: 10))
+        attachScreenshot("toolbar-favorite-on")
+    }
+
     func testLoginScreenshot() {
         openItem("Fixture Login")
         XCTAssertTrue(app.buttons["Website"].firstMatch.waitForExistence(timeout: 10))

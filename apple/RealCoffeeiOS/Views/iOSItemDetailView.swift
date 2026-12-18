@@ -160,15 +160,22 @@ struct iOSItemDetailView: View {
                             await splitViewModel.toggleFavorite(item, store: store)
                         }
                     } label: {
-                        Image(systemName: item.favorite ? "star.fill" : "star")
-                            .foregroundStyle(item.favorite ? .yellow : .secondary)
+                        if item.favorite {
+                            Image(systemName: "star.fill")
+                                .foregroundStyle(.yellow)
+                        } else {
+                            Image(systemName: "star")
+                        }
                     }
                     .accessibilityLabel(item.favorite ? "Remove from Favorites" : "Add to Favorites")
 
                     if splitViewModel.canEdit(item, store: store) {
-                        Button("Edit") {
+                        Button {
                             isEditingStandardItem = true
+                        } label: {
+                            Image(systemName: "pencil")
                         }
+                        .accessibilityLabel("Edit")
                     }
                 }
             }
