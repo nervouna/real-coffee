@@ -7,6 +7,7 @@ enum iOSUITestFixture {
     static let launchArgument = "-rcUITestFixture"
     static let loginName = "Fixture Login"
     static let cardName = "Fixture Card"
+    static let numberlessCardName = "Fixture Numberless Card"
     static let noteName = "Fixture Note"
     static let username = "alice@example.com"
     static let password = "Str0ng!Pass#99"
@@ -105,6 +106,34 @@ enum iOSUITestFixture {
                     expMonth: "12",
                     expYear: "2029",
                     code: "123"
+                ),
+                identity: nil,
+                sshKey: nil,
+                passwordHistory: [],
+                collectionIds: [],
+                revisionDate: nil,
+                creationDate: nil,
+                deletedDate: nil
+            ),
+            FfiVaultItem(
+                id: "fixture-numberless-card",
+                organizationId: nil,
+                folderId: nil,
+                cipherType: .card,
+                name: numberlessCardName,
+                notes: nil,
+                favorite: false,
+                reprompt: nil,
+                fields: [],
+                login: nil,
+                secureNote: nil,
+                card: FfiVaultCard(
+                    cardholderName: "Bob Example",
+                    brand: "Mastercard",
+                    number: nil,
+                    expMonth: "06",
+                    expYear: "2030",
+                    code: nil
                 ),
                 identity: nil,
                 sshKey: nil,

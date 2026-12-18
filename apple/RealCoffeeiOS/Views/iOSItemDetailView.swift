@@ -708,21 +708,21 @@ private struct iOSCardDetailSection: View {
                     clipboardBanner.copySensitive($0, label: "Cardholder", forItemId: item.id, store: store)
                 }
             }
-            if let brand = card.brand, !brand.isEmpty {
-                iOSDetailFieldRow(label: "Brand", value: brand, isSecret: false) {
-                    clipboardBanner.copySensitive($0, label: "Brand", forItemId: item.id, store: store)
-                }
-            }
             if let number = card.number, !number.isEmpty {
                 iOSDetailFieldRow(
                     label: "Number",
                     value: number,
                     isSecret: true,
                     monospace: true,
+                    badge: card.brand.flatMap { $0.isEmpty ? nil : $0 },
+                    format: CardNumberGrouping.grouped,
                     largeType: splitViewModel.iOSLargeTypeAction("card-number", item: item, store: store)
                 ) {
                     clipboardBanner.copySensitive($0, label: "Card Number", forItemId: item.id, store: store)
                 }
+            }
+            if let brand = iOSCardBrandFallback.brandRow(brand: card.brand, number: card.number) {
+                iOSPlainDetailRow(label: "Brand", value: brand)
             }
             let expiration = [card.expMonth, card.expYear]
                 .compactMap { $0 }
@@ -946,15 +946,38 @@ private struct iOSRevealButton: View {
     }
 }
 
+private struct iOSPlainDetailRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.body)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct iOSDetailFieldRow: View {
     let label: String
     let value: String
     let isSecret: Bool
     var isCopyable: Bool = true
     var monospace: Bool = false
+    var badge: String?
+    var format: (String) -> String = { $0 }
     var largeType: (() -> Void)?
     let onCopy: (String) -> Void
     @State private var isRevealed = false
+
+    private var presentation: iOSDetailFieldPresentation {
+        iOSDetailFieldPresentation(value: value, format: format)
+    }
 
     private var menu: iOSDetailRowMenu {
         iOSDetailRowMenu(
@@ -967,7 +990,7 @@ private struct iOSDetailFieldRow: View {
 
     private var handlers: iOSDetailRowMenuHandlers {
         iOSDetailRowMenuHandlers(
-            copy: { onCopy(value) },
+            copy: { onCopy(presentation.copied) },
             toggleReveal: { isRevealed.toggle() },
             showInLargeType: largeType
         )
@@ -978,7 +1001,7 @@ private struct iOSDetailFieldRow: View {
             iOSDetailRowTap(
                 menu: menu,
                 title: label,
-                spokenValue: isSecret && !isRevealed ? "hidden" : value,
+                spokenValue: isSecret && !isRevealed ? "hidden" : presentation.displayed,
                 handlers: handlers
             ) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -988,6 +1011,16 @@ private struct iOSDetailFieldRow: View {
                     Text(displayValue)
                         .font(monospace ? .system(.body, design: .monospaced) : .body)
                 }
+            }
+
+            if let badge {
+                Text(badge)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(.quaternary, in: Capsule())
+                    .accessibilityIdentifier("card-brand-badge")
             }
 
             if isSecret {
@@ -1001,7 +1034,7 @@ private struct iOSDetailFieldRow: View {
 
     private var displayValue: String {
         if !isSecret || isRevealed {
-            return value
+            return presentation.displayed
         }
         return hiddenValueMask
     }
