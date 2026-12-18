@@ -445,6 +445,9 @@ public final class VaultStore {
             cancelAutomaticSyncTimer()
         }
         await reconcileBiometricKeyWithStalePolicySignature()
+        if epoch == sessionEpoch {
+            startAutomaticRefresh(.activation)
+        }
     }
 
     private func reconcileBiometricKeyWithStalePolicySignature() async {

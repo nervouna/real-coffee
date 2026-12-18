@@ -43,7 +43,7 @@ struct RealCoffeeiOSApp: App {
             )
             resolvedDefaults = UserDefaults(suiteName: "io.damao.realcoffee.iostesthost") ?? .standard
         } else {
-            let live = VaultStore.liveOrUnavailable()
+            let live = SharedLiveVaultStore.live
             resolvedStore = live.store
             live.store.automaticSyncEnabled = true
             resolvedDefaults = live.store.userDefaults ?? .standard

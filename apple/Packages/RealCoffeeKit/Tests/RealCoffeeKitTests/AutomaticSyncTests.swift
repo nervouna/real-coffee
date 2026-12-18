@@ -435,6 +435,159 @@ struct AutomaticSyncTests {
 
     @Test
     @MainActor
+    func bootstrapThatEndsLockedRefreshesOnceAfterItReturnsWithoutAnActivation() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        let opening = fixture.lockedOpening()
+        let factoryGate = OneShotGate()
+        factoryGate.open()
+        let store = fixture.makeStore(opening: [opening], factoryGate: factoryGate)
+        store.automaticSyncEnabled = true
+
+        try await store.bootstrap()
+        #expect(opening.syncIfChangedCallCount == 0)
+        await store.settleAutomaticSync()
+
+        #expect(store.status == .locked)
+        #expect(store.items.isEmpty)
+        #expect(opening.syncIfChangedCallCount == 1)
+        #expect(opening.syncCallCount == 0)
+        #expect(store.lastSyncAt == AutomaticSyncFixture.lastSyncOrigin)
+    }
+
+    @Test
+    @MainActor
+    func bootstrapThatEndsUnlockedRefreshesOnceAfterItReturns() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        let opening = fixture.lockedOpening()
+        opening.currentStatus = .unlocked
+        let factoryGate = OneShotGate()
+        factoryGate.open()
+        let store = fixture.makeStore(opening: [opening], factoryGate: factoryGate)
+        store.automaticSyncEnabled = true
+
+        try await store.bootstrap()
+        await store.settleAutomaticSync()
+
+        #expect(store.status == .unlocked)
+        #expect(opening.syncIfChangedCallCount == 1)
+        #expect(opening.syncCallCount == 0)
+        #expect(store.items.map(\.id) == ["new"])
+    }
+
+    @Test
+    @MainActor
+    func activationBeforeBootstrapLeavesOneRefreshAfterBootstrapReturns() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        let opening = fixture.lockedOpening()
+        let factoryGate = OneShotGate()
+        factoryGate.open()
+        let store = fixture.makeStore(opening: [opening], factoryGate: factoryGate)
+        store.automaticSyncEnabled = true
+
+        store.appDidBecomeActive()
+        await store.settleAutomaticSync()
+        #expect(factoryGate.enteredCount == 0)
+        try await store.bootstrap()
+        await store.settleAutomaticSync()
+
+        #expect(store.status == .locked)
+        #expect(opening.syncIfChangedCallCount == 1)
+    }
+
+    @Test
+    @MainActor
+    func activationDuringASuspendedBootstrapAndAnUnlockRightAfterItRefreshOnceOnTheEngineTheStoreHolds() async throws {
+        let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let fixture = AutomaticSyncFixture(userDefaults: defaults)
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        let bootstrapOpening = fixture.lockedOpening()
+        let laterOpening = fixture.lockedOpening()
+        let refreshGate = OneShotGate()
+        defer { refreshGate.open() }
+        bootstrapOpening.syncIfChangedGate = refreshGate
+        let factoryGate = OneShotGate(holdsFirstPassOnly: true)
+        defer { factoryGate.open() }
+        let store = fixture.makeStore(opening: [bootstrapOpening, laterOpening], factoryGate: factoryGate)
+        store.automaticSyncEnabled = true
+
+        let bootstrap = Task { @MainActor in
+            try await store.bootstrap()
+        }
+        try await factoryGate.waitUntilEntered()
+        store.appDidBecomeActive()
+        await store.settleAutomaticSync()
+        #expect(refreshGate.enteredCount == 0)
+
+        factoryGate.open()
+        try await bootstrap.value
+        try await store.unlockWithBiometrics()
+        store.appDidBecomeActive()
+        try await refreshGate.waitUntilEntered()
+        refreshGate.open()
+        await store.settleAutomaticSync()
+
+        #expect(store.status == .unlocked)
+        #expect(refreshGate.enteredCount == 1)
+        #expect(bootstrapOpening.syncIfChangedCallCount == 1)
+        #expect(laterOpening.syncIfChangedCallCount == 0)
+        #expect(factoryGate.enteredCount == 1)
+        #expect(store.items.map(\.id) == ["new"])
+    }
+
+    @Test
+    @MainActor
+    func bootstrapThatEndsSignedOutDoesNotRefresh() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        let opening = fixture.lockedOpening()
+        opening.currentStatus = .signedOut
+        let factoryGate = OneShotGate()
+        factoryGate.open()
+        let store = fixture.makeStore(opening: [opening], factoryGate: factoryGate)
+        store.automaticSyncEnabled = true
+
+        store.appDidBecomeActive()
+        try await store.bootstrap()
+        await store.settleAutomaticSync()
+
+        #expect(store.status == .signedOut)
+        #expect(factoryGate.enteredCount == 1)
+        #expect(opening.syncIfChangedCallCount == 0)
+        #expect(opening.syncCallCount == 0)
+    }
+
+    @Test
+    @MainActor
+    func bootstrapOfAStoreThatHasNotOptedInDoesNotRefresh() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        let opening = fixture.lockedOpening()
+        let factoryGate = OneShotGate()
+        factoryGate.open()
+        let store = fixture.makeStore(opening: [opening], factoryGate: factoryGate)
+
+        try await store.bootstrap()
+        await store.settleAutomaticSync()
+
+        #expect(!store.automaticSyncEnabled)
+        #expect(store.status == .locked)
+        #expect(opening.syncIfChangedCallCount == 0)
+        #expect(opening.syncCallCount == 0)
+    }
+
+    @Test
+    @MainActor
     func periodicRefreshRunsOnlyWhileUnlockedAndStopsAfterLockAndSignOut() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }
