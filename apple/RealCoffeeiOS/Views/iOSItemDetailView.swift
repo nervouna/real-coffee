@@ -98,30 +98,24 @@ struct iOSItemDetailView: View {
     var body: some View {
         List {
             Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(item.name)
-                        .font(.title2.weight(.semibold))
-                        .textSelection(.enabled)
+                HStack(spacing: 8) {
+                    Text(layout.typeTitle)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.tint)
 
-                    HStack(spacing: 8) {
-                        Text(layout.typeTitle)
+                    if let folderName {
+                        Label(folderName, systemImage: "folder")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if isInTrash {
+                        Text("In Trash")
                             .font(.caption.weight(.medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.tint)
-
-                        if let folderName {
-                            Label(folderName, systemImage: "folder")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        if isInTrash {
-                            Text("In Trash")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.red)
-                        }
+                            .foregroundStyle(.red)
                     }
                 }
                 .padding(.vertical, 4)
@@ -564,7 +558,7 @@ private struct iOSApiCredentialDetailSection: View {
 
     var body: some View {
         if !rows.isEmpty {
-            Section("API Credential") {
+            Section {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     VStack(alignment: .leading, spacing: 4) {
                         if row.isEndpoint {
@@ -688,7 +682,7 @@ private struct iOSCardDetailSection: View {
     let card: FfiVaultCard
 
     var body: some View {
-        Section("Card") {
+        Section {
             if let name = card.cardholderName, !name.isEmpty {
                 iOSDetailFieldRow(label: "Cardholder", value: name, isSecret: false) {
                     clipboardBanner.copySensitive($0, label: "Cardholder", forItemId: item.id, store: store)
@@ -741,7 +735,7 @@ private struct iOSIdentityDetailSection: View {
     let identity: FfiVaultIdentity
 
     var body: some View {
-        Section("Identity") {
+        Section {
             let rows: [(String, String?, Bool)] = [
                 ("Title", identity.title, false),
                 ("First Name", identity.firstName, false),
@@ -860,7 +854,7 @@ private struct iOSSshKeyDetailSection: View {
     let actions: iOSSshKeyActions
 
     var body: some View {
-        Section("SSH Key") {
+        Section {
             iOSSshPrivateKeyRow(actions: actions)
             if let publicKey = actions.item.sshKey?.publicKey, !publicKey.isEmpty {
                 iOSDetailFieldRow(label: "Public Key", value: publicKey, isSecret: false, monospace: true) { _ in
