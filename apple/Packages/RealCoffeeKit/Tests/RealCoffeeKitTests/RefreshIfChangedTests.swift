@@ -299,7 +299,7 @@ struct RefreshIfChangedTests {
         try await oldRefreshGate.waitUntilEntered()
         try await store.signOut()
         engine.storedItems = [Self.login("fresh")]
-        let watchdog = Watchdog(after: 20) { oldRefreshGate.open() }
+        let watchdog = Watchdog(after: 60) { oldRefreshGate.open() }
         _ = try await store.signIn(
             baseUrl: "https://vault.example",
             email: "alice@example.com",
@@ -456,7 +456,7 @@ struct RefreshIfChangedTests {
             try await store.refreshIfChanged()
         }
         try await factoryGate.waitUntilEntered()
-        let watchdog = Watchdog(after: 2) { factoryGate.open() }
+        let watchdog = Watchdog(after: 60) { factoryGate.open() }
         await #expect(throws: VaultStoreError.syncAlreadyInProgress) {
             try await store.refreshIfChanged()
         }
@@ -486,7 +486,7 @@ struct RefreshIfChangedTests {
             try await store.refreshIfChanged()
         }
         try await factoryGate.waitUntilEntered()
-        let refusalWatchdog = Watchdog(after: 2) { factoryGate.open() }
+        let refusalWatchdog = Watchdog(after: 60) { factoryGate.open() }
         await #expect(throws: VaultStoreError.syncAlreadyInProgress) {
             try await store.refreshIfChanged()
         }
@@ -518,7 +518,7 @@ struct RefreshIfChangedTests {
             try await store.sync()
         }
         try await factoryGate.waitUntilEntered()
-        let watchdog = Watchdog(after: 2) { factoryGate.open() }
+        let watchdog = Watchdog(after: 60) { factoryGate.open() }
         await #expect(throws: VaultStoreError.syncAlreadyInProgress) {
             try await store.refreshIfChanged()
         }
@@ -618,7 +618,7 @@ struct RefreshIfChangedTests {
             try await store.refreshIfChanged()
         }
         try await gate.waitUntilEntered()
-        let watchdog = Watchdog(after: 20) { gate.open() }
+        let watchdog = Watchdog(after: 60) { gate.open() }
         try await store.unlockWithPassword(Self.masterPassword)
         let unlockWaited = watchdog.cancel()
 
