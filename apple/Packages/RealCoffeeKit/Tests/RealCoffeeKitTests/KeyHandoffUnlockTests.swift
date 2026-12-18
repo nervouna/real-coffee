@@ -41,6 +41,18 @@ private final class SilentListener {
     }
 }
 
+@MainActor
+private final class BuildCount {
+    var value = 0
+}
+
+private let otherCallerOrigins: [String?] = [
+    "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+    String(NativeMessagingManifestInstaller.fixedAllowedOrigin.dropLast()),
+    "",
+    nil,
+]
+
 private enum LockActor: CaseIterable {
     case broadcast
     case ownLock
@@ -59,9 +71,15 @@ private struct Pair {
     let socketPath = "/tmp/rcku-\(UUID().uuidString.prefix(8)).sock"
     let listener: KeyHandoffListener
     let link: KeyHandoffHostLink
+    let linkBuilds = BuildCount()
     let dispatcher: NativeMessagingDispatcher
 
-    init(sharedNotifier: Bool = false, deadline: Duration = .seconds(5), linkPath: String? = nil) async throws {
+    init(
+        sharedNotifier: Bool = false,
+        deadline: Duration = .seconds(5),
+        linkPath: String? = nil,
+        callerOrigin: String? = NativeMessagingManifestInstaller.fixedAllowedOrigin
+    ) async throws {
         hostNotifier = sharedNotifier ? appNotifier : InProcessCrossProcessNotifier()
         app = fixture.makeStore(engine: appEngine, notifier: appNotifier)
         host = fixture.makeStore(engine: hostEngine, notifier: hostNotifier)
@@ -73,9 +91,12 @@ private struct Pair {
             client: KeyHandoffClient(socketPath: linkPath ?? socketPath, verifier: admitting),
             deadline: deadline
         )
-        link.start()
         let link = self.link
-        dispatcher = NativeMessagingDispatcher(store: host, unlockFromApp: { await link.unlockFromApp() })
+        let linkBuilds = self.linkBuilds
+        dispatcher = NativeMessagingDispatcher.host(store: host, callerOrigin: callerOrigin) {
+            linkBuilds.value += 1
+            return link
+        }
     }
 
     var hostBiometrics: MockBiometricAuthenticator {
@@ -361,6 +382,67 @@ struct KeyHandoffUnlockTests {
         #expect(pair.host.status == .unlocked)
         #expect(pair.app.status == .unlocked)
         #expect(pair.appEngine.unlockWithUserKeyCalls == [pair.hostEngine.storedUserKey])
+    }
+
+    @Test
+    func invariant5HostForAnotherOriginUnlocksByTouchIDWithoutAskingTheApp() async throws {
+        for origin in otherCallerOrigins {
+            let pair = try await Pair(callerOrigin: origin)
+            defer { pair.tearDown() }
+            try await pair.lockQuietly(pair.host)
+            #expect(pair.app.status == .unlocked)
+            let exports = pair.appEngine.exportUserKeyCallCount
+
+            let response = await pair.unlockRequest()
+            #expect(response.ok)
+            #expect(pair.hostBiometrics.callCount == 1)
+            #expect(pair.host.status == .unlocked)
+            #expect(pair.linkBuilds.value == 0)
+            #expect(pair.appEngine.exportUserKeyCallCount == exports)
+        }
+    }
+
+    @Test
+    func invariant5HostForAnotherOriginTakesNoKeyTheAppOffers() async throws {
+        for origin in otherCallerOrigins {
+            let pair = try await Pair(sharedNotifier: true, callerOrigin: origin)
+            defer { pair.tearDown() }
+            try await pair.lockQuietly(pair.host)
+            #expect(pair.app.status == .locked)
+
+            try await pair.app.unlockWithPassword("MasterPassword!2026")
+            await pair.host.settleCrossProcessSignals()
+            await pair.link.settle()
+            #expect(pair.app.status == .unlocked)
+            #expect(pair.host.status == .locked)
+            #expect(pair.host.items.isEmpty)
+            #expect(pair.hostEngine.status() == .locked)
+            #expect(pair.hostEngine.unlockWithUserKeyCalls.isEmpty)
+            #expect(pair.hostBiometrics.authenticateCallCount == 0)
+            #expect(pair.linkBuilds.value == 0)
+        }
+    }
+
+    @Test
+    func invariant5HostForTheFixedOriginExchangesTheKeyBothWays() async throws {
+        let pulling = try await Pair(callerOrigin: NativeMessagingManifestInstaller.fixedAllowedOrigin)
+        defer { pulling.tearDown() }
+        try await pulling.lockQuietly(pulling.host)
+        let response = await pulling.unlockRequest()
+        #expect(response.ok)
+        #expect(pulling.host.status == .unlocked)
+        #expect(pulling.hostBiometrics.callCount == 0)
+        #expect(pulling.linkBuilds.value == 1)
+
+        let offered = try await Pair(sharedNotifier: true, callerOrigin: NativeMessagingManifestInstaller.fixedAllowedOrigin)
+        defer { offered.tearDown() }
+        try await offered.lockQuietly(offered.host)
+        try await offered.app.unlockWithPassword("MasterPassword!2026")
+        await offered.link.settle()
+        #expect(offered.app.status == .unlocked)
+        #expect(offered.host.status == .unlocked)
+        #expect(offered.hostEngine.status() == .unlocked)
+        #expect(offered.hostBiometrics.authenticateCallCount == 0)
     }
 
     @Test

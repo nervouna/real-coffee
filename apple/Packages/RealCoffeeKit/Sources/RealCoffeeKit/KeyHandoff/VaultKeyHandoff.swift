@@ -227,6 +227,23 @@ public final class KeyHandoffHostLink {
     }
 }
 
+extension NativeMessagingDispatcher {
+    @MainActor
+    public static func host(
+        store: VaultStore,
+        callerOrigin: String?,
+        link: () -> KeyHandoffHostLink?
+    ) -> NativeMessagingDispatcher {
+        guard callerOrigin == NativeMessagingManifestInstaller.fixedAllowedOrigin, let link = link() else {
+            return NativeMessagingDispatcher(store: store)
+        }
+        link.start()
+        return NativeMessagingDispatcher(store: store) {
+            await link.unlockFromApp()
+        }
+    }
+}
+
 @MainActor
 public enum KeyHandoffAppLink {
     public static func live(store: VaultStore) -> KeyHandoffListener? {

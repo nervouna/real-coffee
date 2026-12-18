@@ -11,12 +11,16 @@ public enum NativeMessagingHostServer {
         Data("{\"ok\":false,\"error\":\"\(code.rawValue)\"}".utf8)
     }
 
+    public static func callerOrigin(in arguments: [String]) -> String? {
+        arguments.count > 1 ? arguments[1] : nil
+    }
+
     public static func admit(
         arguments: [String],
         verifier: any NativeMessagingCallerVerifier,
         output: FileHandle
     ) -> Bool {
-        let callerOrigin = arguments.count > 1 ? arguments[1] : nil
+        let callerOrigin = callerOrigin(in: arguments)
         do {
             try verifier.verify(callerOrigin: callerOrigin)
             return true

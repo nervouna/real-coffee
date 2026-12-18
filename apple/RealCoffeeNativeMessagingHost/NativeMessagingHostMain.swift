@@ -21,7 +21,12 @@ struct NativeMessagingHostMain {
             }
             try? await store.bootstrap()
             dispatcher = await MainActor.run {
-                makeDispatcher(store: store)
+                NativeMessagingDispatcher.host(
+                    store: store,
+                    callerOrigin: NativeMessagingHostServer.callerOrigin(in: CommandLine.arguments)
+                ) {
+                    KeyHandoffHostLink.live(store: store)
+                }
             }
         } catch {
             await drainWithStartupError()
@@ -38,17 +43,6 @@ struct NativeMessagingHostMain {
             output: FileHandle.standardOutput,
             lockEvents: lockEvents
         )
-    }
-
-    @MainActor
-    private static func makeDispatcher(store: VaultStore) -> NativeMessagingDispatcher {
-        guard let link = KeyHandoffHostLink.live(store: store) else {
-            return NativeMessagingDispatcher(store: store)
-        }
-        link.start()
-        return NativeMessagingDispatcher(store: store) {
-            await link.unlockFromApp()
-        }
     }
 
     private static func readNextFrame() async throws -> Data? {
