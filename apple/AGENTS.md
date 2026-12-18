@@ -16,3 +16,4 @@ Run from repo root:
 - Place all UniFFI-generated `.swift`, `.h`, and `module.modulemap` files under lowercase `generated/` directories (`Sources/RealCoffeeFFI/generated/` and `Sources/RealCoffeeKit/generated/`).
 - Never commit generated UniFFI bindings, `.a` static libraries, `.xcframework`, `.build/`, or `.xcodeproj` artifacts (`apple/.rust-artifacts/` and `generated/` are gitignored).
 - Keep secret material out of logs and errors; bridge secret operations into `rc-core` via `RealCoffeeKit` / `rc-ffi`.
+- A toolbar group is all icon-only buttons or all text-only buttons, never a mix (lint cannot see inside composed menus and helper views, so this stays a review rule).
