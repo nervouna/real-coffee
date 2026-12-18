@@ -14,7 +14,7 @@ import type { StandaloneVault } from "../src/vault/standaloneVault.ts";
 import { SettingsStore } from "../src/vault/storage.ts";
 import type { WasmClient } from "../src/wasm/client.ts";
 import { MemoryStorageArea, MockAlarms } from "./testHelpers.ts";
-import { FakeNativeHostFactory, unavailableNativeHost } from "./fakeNativeHost.ts";
+import { FakeNativeHostFactory, flushMicrotasks, unavailableNativeHost } from "./fakeNativeHost.ts";
 import type { ConnectNativeFn } from "../src/bridge/nativeClient.ts";
 
 const EXT_ID = "extensionidextensionidextension";
@@ -104,6 +104,8 @@ async function makeRouter(
     ["stale-summary", makeItem("stale-summary", 1)],
   ]);
   const verified: string[] = [];
+  const nowRef = options.nowRef ?? { ms: 1_000_000 };
+  const standaloneLocks: number[] = [];
   const standalone = {
     getStatus: async () => (options.status ? options.status.current : unlockedStatus()),
     listItemsForUri: async () =>
@@ -120,13 +122,21 @@ async function makeRouter(
         throw new VaultError("authFailed", "Invalid master password", [password]);
       }
     },
-    lock: async () => ({ ...unlockedStatus(), status: "locked" as const }),
+    lock: async () => {
+      standaloneLocks.push(nowRef.ms);
+      return { ...unlockedStatus(), status: "locked" as const };
+    },
+    signIn: async () => {
+      if (options.status) {
+        options.status.current = unlockedStatus();
+      }
+      return { status: "unlocked" as const };
+    },
     signOut: async () => ({ ...unlockedStatus(), status: "signedOut" as const }),
   } as unknown as StandaloneVault;
   const nativeClient = new NativeClient({
     connectNative: options.connectNative ?? unavailableNativeHost(),
   });
-  const nowRef = options.nowRef ?? { ms: 1_000_000 };
   const router = new VaultRouter({
     nativeClient,
     standaloneVault: standalone,
@@ -142,7 +152,7 @@ async function makeRouter(
     runtimeIdentity: { id: EXT_ID, baseUrl: EXT_BASE },
     now: () => nowRef.ms,
   });
-  return { router, alarms, verified, nowRef };
+  return { router, alarms, verified, nowRef, standaloneLocks };
 }
 
 function idleAlarms(alarms: MockAlarms): number {
@@ -542,4 +552,237 @@ test("standalone: captures are refused while the server origin cannot be read", 
   assert.equal(policy.ok && policy.result.allowed, false);
   const refused = await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, contentSender());
   assert.equal(refused.ok, false);
+});
+
+test("in desktop bridge mode no idle-lock alarm exists after unlock and activity, and a stale one is cleared", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms } = await makeRouter({ transport: "native", connectNative: hosts.connect });
+  await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  await router.handleRuntimeMessage(
+    { type: "vault:unlockWithPassword", masterPassword: "correct-master-password" },
+    popupSender,
+  );
+  assert.equal(idleAlarms(alarms), 0);
+  assert.ok(alarms.cleared.includes("rc.idle-lock"));
+});
+
+test("switching the transport moves the idle-lock alarm in both directions", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms } = await makeRouter({ transport: "native", connectNative: hosts.connect });
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  assert.equal(idleAlarms(alarms), 0);
+
+  await router.updateSettings({ transportPreference: "wasm" });
+  assert.equal(idleAlarms(alarms), 1);
+  assert.ok(alarms.created.some((a) => a.name === "rc.idle-lock" && a.delayInMinutes === 10));
+
+  const clearedBefore = alarms.cleared.filter((n) => n === "rc.idle-lock").length;
+  await router.updateSettings({ transportPreference: "native" });
+  assert.equal(idleAlarms(alarms), 1);
+  assert.equal(alarms.cleared.filter((n) => n === "rc.idle-lock").length, clearedBefore + 1);
+
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  assert.equal(idleAlarms(alarms), 1);
+
+  await router.updateSettings({ transportPreference: "wasm" });
+  assert.equal(idleAlarms(alarms), 2);
+});
+
+test("auto transport with the desktop app reachable schedules no idle-lock alarm", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms } = await makeRouter({ transport: "wasm", connectNative: hosts.connect });
+  await router.updateSettings({ transportPreference: "auto" });
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  assert.equal(idleAlarms(alarms), 0);
+});
+
+test("a lock pushed by the host clears pending captures in bridge mode and schedules no idle-lock alarm", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms } = await makeRouter({ transport: "native", connectNative: hosts.connect });
+  await router.handleRuntimeMessage({ type: "vault:unlockWithBiometrics" }, popupSender);
+  const capture = { title: "Login", username: "octocat", password: "captured-secret" };
+
+  await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, contentSender());
+  const kept = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, contentSender());
+  assert.equal(kept.ok && kept.result.capture?.password, capture.password);
+
+  await router.handleRuntimeMessage({ type: "vault:stashCapture", capture }, contentSender());
+  hosts.current.pushLocked();
+  await flushMicrotasks();
+  const dropped = await router.handleRuntimeMessage({ type: "vault:takeCapture" }, contentSender());
+  assert.equal(dropped.ok && dropped.result.capture, null);
+  assert.equal(idleAlarms(alarms), 0);
+});
+
+test("switching the preference to Desktop Bridge locks an unlocked standalone vault", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms, standaloneLocks } = await makeRouter({ connectNative: hosts.connect });
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  assert.equal(idleAlarms(alarms), 1);
+
+  await router.handleRuntimeMessage(
+    { type: "vault:updateSettings", settings: { transportPreference: "native" } },
+    popupSender,
+  );
+  assert.equal(standaloneLocks.length, 1);
+  assert.equal(idleAlarms(alarms), 1);
+  assert.equal(alarms.cleared.at(-1), "rc.idle-lock");
+});
+
+test("a second switch to Desktop Bridge after a standalone unlock locks the standalone vault again", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const status = { current: unlockedStatus() };
+  const { router, alarms, standaloneLocks } = await makeRouter({ connectNative: hosts.connect, status });
+  const switchTo = (transportPreference: "wasm" | "native") =>
+    router.handleRuntimeMessage(
+      { type: "vault:updateSettings", settings: { transportPreference } },
+      popupSender,
+    );
+
+  await switchTo("native");
+  assert.equal(standaloneLocks.length, 1);
+  assert.equal(idleAlarms(alarms), 0);
+  status.current = { ...unlockedStatus(), status: "locked" };
+
+  await switchTo("wasm");
+  const signIn = await router.handleRuntimeMessage(
+    {
+      type: "vault:signIn",
+      baseUrl: "https://vault.example.test",
+      email: "alice@example.com",
+      masterPassword: "correct-master-password",
+    },
+    popupSender,
+  );
+  assert.equal(signIn.ok, true);
+  assert.equal(status.current.status, "unlocked");
+  const alarmsBefore = idleAlarms(alarms);
+  assert.ok(alarmsBefore > 0);
+
+  await switchTo("native");
+  assert.equal(standaloneLocks.length, 2);
+  assert.equal(idleAlarms(alarms), alarmsBefore);
+  assert.equal(alarms.cleared.at(-1), "rc.idle-lock");
+});
+
+test("under auto, a second move of the route to the desktop after a standalone unlock locks the standalone vault again", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  hosts.available = false;
+  const status = { current: unlockedStatus() };
+  const { router, alarms, standaloneLocks } = await makeRouter({ connectNative: hosts.connect, status });
+  await router.updateSettings({ transportPreference: "auto" });
+  assert.equal(standaloneLocks.length, 0);
+
+  hosts.available = true;
+  const first = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+  assert.equal(first.ok && first.result.transport, "native");
+  assert.equal(standaloneLocks.length, 1);
+  status.current = { ...unlockedStatus(), status: "locked" };
+
+  hosts.available = false;
+  hosts.current.port.exit();
+  await flushMicrotasks();
+  const signIn = await router.handleRuntimeMessage(
+    {
+      type: "vault:signIn",
+      baseUrl: "https://vault.example.test",
+      email: "alice@example.com",
+      masterPassword: "correct-master-password",
+    },
+    popupSender,
+  );
+  assert.equal(signIn.ok, true);
+  assert.equal(status.current.status, "unlocked");
+  const alarmsBefore = idleAlarms(alarms);
+  assert.ok(alarmsBefore > 1);
+
+  hosts.available = true;
+  const second = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+  assert.equal(second.ok && second.result.transport, "native");
+  assert.equal(standaloneLocks.length, 2);
+  assert.equal(idleAlarms(alarms), alarmsBefore);
+  assert.equal(alarms.cleared.at(-1), "rc.idle-lock");
+});
+
+test("switching to auto forgets the standalone route, so a reachable desktop takes the idle lock", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms, standaloneLocks } = await makeRouter({ connectNative: hosts.connect });
+  await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+  assert.equal(idleAlarms(alarms), 1);
+
+  await router.updateSettings({ transportPreference: "auto" });
+  assert.equal(idleAlarms(alarms), 1);
+  assert.equal(alarms.cleared.at(-1), "rc.idle-lock");
+  assert.equal(standaloneLocks.length, 1);
+});
+
+test("under auto, the standalone vault is locked once when the route moves to the desktop", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  hosts.available = false;
+  const { router, alarms, standaloneLocks } = await makeRouter({ connectNative: hosts.connect });
+  await router.updateSettings({ transportPreference: "auto" });
+  assert.equal(idleAlarms(alarms), 1);
+  assert.equal(standaloneLocks.length, 0);
+
+  hosts.available = true;
+  const status = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+  assert.equal(status.ok && status.result.transport, "native");
+  assert.equal(alarms.cleared.at(-1), "rc.idle-lock");
+  assert.equal(standaloneLocks.length, 1);
+
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+  assert.equal(standaloneLocks.length, 1);
+  assert.equal(idleAlarms(alarms), 1);
+});
+
+test("under auto, a lock on the desktop route also locks the standalone vault", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  hosts.available = false;
+  const { router, alarms, standaloneLocks } = await makeRouter({ connectNative: hosts.connect });
+  await router.updateSettings({ transportPreference: "auto" });
+  assert.equal(idleAlarms(alarms), 1);
+
+  hosts.available = true;
+  const res = await router.handleRuntimeMessage({ type: "vault:lock" }, popupSender);
+  assert.equal(res.ok && res.result.transport, "native");
+  assert.equal(alarms.cleared.at(-1), "rc.idle-lock");
+  assert.equal(standaloneLocks.length, 1);
+});
+
+test("under auto, a standalone sign-in after a desktop route keeps its own idle-lock alarm", async () => {
+  const hosts = new FakeNativeHostFactory({ initialStatus: "signedOut" });
+  const status = { current: { ...unlockedStatus(), status: "signedOut" as const } };
+  const { router, alarms, standaloneLocks } = await makeRouter({ connectNative: hosts.connect, status });
+  await router.updateSettings({ transportPreference: "auto" });
+  const before = await router.handleRuntimeMessage({ type: "vault:getStatus" }, popupSender);
+  assert.equal(before.ok && before.result.transport, "native");
+  assert.equal(idleAlarms(alarms), 0);
+  const locksBefore = standaloneLocks.length;
+  const clearsBefore = alarms.cleared.length;
+
+  const signIn = await router.handleRuntimeMessage(
+    {
+      type: "vault:signIn",
+      baseUrl: "https://vault.example.test",
+      email: "alice@example.com",
+      masterPassword: "correct-master-password",
+    },
+    popupSender,
+  );
+  assert.equal(signIn.ok, true);
+  assert.equal(standaloneLocks.length, locksBefore);
+  assert.ok(idleAlarms(alarms) > 0);
+  assert.equal(alarms.cleared.length, clearsBefore);
+});
+
+test("a fresh router on the desktop route locks the standalone vault on its first activity only", async () => {
+  const hosts = new FakeNativeHostFactory({ items: [makeItem("plain", null)] });
+  const { router, alarms, standaloneLocks } = await makeRouter({ transport: "native", connectNative: hosts.connect });
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  assert.equal(standaloneLocks.length, 1);
+  await router.handleRuntimeMessage({ type: "vault:touchActivity" }, popupSender);
+  assert.equal(standaloneLocks.length, 1);
+  assert.equal(idleAlarms(alarms), 0);
 });

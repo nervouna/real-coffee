@@ -394,7 +394,7 @@ test("MAIN-world interception + Shadow DOM prompt handles Touch ID unlock, passk
     const extensionId = "extensionidextensionidextension";
     const router = new VaultRouter({
       nativeClient: new NativeClient({ connectNative: nativeHosts.connect }),
-      standaloneVault: {} as StandaloneVault,
+      standaloneVault: { lock: async () => ({ status: "signedOut" }) } as unknown as StandaloneVault,
       wasmClient: wasm,
       settingsStore,
       alarms: new MockAlarms(),
@@ -939,7 +939,7 @@ test("over the desktop bridge an unlocked vault asks the host to verify the user
     const extensionId = "extensionidextensionidextension";
     const router = new VaultRouter({
       nativeClient,
-      standaloneVault: {} as StandaloneVault,
+      standaloneVault: { lock: async () => ({ status: "signedOut" }) } as unknown as StandaloneVault,
       wasmClient: {} as WasmClient,
       settingsStore,
       alarms: new MockAlarms(),

@@ -5,6 +5,9 @@ import { el, icon } from "./dom.ts";
 
 export function renderSettingsView(state: PopupState, controller: PopupController): HTMLElement {
   const settings = state.settings;
+  const bridgeMode = state.status
+    ? state.status.transport === "native"
+    : settings.transportPreference === "native";
 
   const transportSelect = el("select", { id: "set-transport", className: "set-select-input" }, [
     el("option", { value: "auto", text: "Auto (Prefer Desktop Touch ID)" }),
@@ -163,7 +166,15 @@ export function renderSettingsView(state: PopupState, controller: PopupControlle
         row("Default URI Match Mode", "set-uri-match", selectValue(uriMatchSelect)),
       ]),
       section("Security", [
-        row("Idle lock timeout (min)", "set-lock-timeout", lockTimeoutInput),
+        bridgeMode
+          ? el("div", { className: "set-row" }, [
+              el("span", {
+                id: "set-lock-note",
+                className: "lbl",
+                text: "Idle lock follows the Mac app's Auto-lock setting",
+              }),
+            ])
+          : row("Idle lock timeout (min)", "set-lock-timeout", lockTimeoutInput),
         row("Clipboard clear (sec)", "set-clipboard-clear", clipboardClearInput),
       ]),
       section("Browser Bridge", [
