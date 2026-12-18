@@ -61,6 +61,7 @@ struct iOSVaultListView: View {
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
             }
+            .fullWidthSectionMargins()
 
             if let errorMessage = splitViewModel.errorMessage {
                 Section {
@@ -204,8 +205,9 @@ struct iOSVaultListView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 16)
         }
+        .contentMargins(.horizontal, 16, for: .scrollContent)
+        .accessibilityIdentifier("categoryFilterBar")
     }
 
     private var sortMenu: some View {
@@ -437,5 +439,16 @@ private struct iOSVaultItemRow: View {
 
     private var subtitle: String? {
         iOSVaultRowAppearance.subtitle(of: item)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func fullWidthSectionMargins() -> some View {
+        if #available(iOS 26.0, *) {
+            self.listSectionMargins(.horizontal, 0)
+        } else {
+            self
+        }
     }
 }
