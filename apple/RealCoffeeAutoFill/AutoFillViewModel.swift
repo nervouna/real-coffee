@@ -726,7 +726,7 @@ final class AutoFillViewModel {
         _ item: FfiVaultItem,
         responder: any CredentialProviderExtensionResponding
     ) -> Task<Void, Never>? {
-        guard !isAwaitingRequestedCredential else {
+        guard !isAwaitingRequestedCredential, !isLoading || pickTask != nil else {
             return nil
         }
         cancelPendingPick()

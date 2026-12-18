@@ -3932,6 +3932,168 @@ struct AutoFillRefreshBeforeFillTests {
         #expect(responder.completedCredentials.isEmpty)
         #expect(responder.cancelledErrors.isEmpty)
     }
+
+    @MainActor
+    private static func unlockedViewModelWithGatedVerification(
+        _ harness: AutoFillTestHarness,
+        items: [FfiVaultItem],
+        refreshRunning: Bool
+    ) async throws -> (viewModel: AutoFillViewModel, sleep: AutoFillManualSleep, refreshGate: AutoFillCallGate, verificationGate: AutoFillCallGate) {
+        harness.engine.storedItems = items
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+        let refreshGate = AutoFillCallGate()
+        if refreshRunning {
+            harness.engine.refreshGate = refreshGate
+        }
+        let verificationGate = AutoFillCallGate()
+        harness.biometrics.authenticateGate = verificationGate
+        let sleep = AutoFillManualSleep()
+        return (AutoFillViewModel(store: harness.store, clock: sleep.clock), sleep, refreshGate, verificationGate)
+    }
+
+    @MainActor
+    private static func settleRefresh(
+        _ harness: AutoFillTestHarness,
+        refreshGate: AutoFillCallGate,
+        refreshRunning: Bool
+    ) async throws {
+        guard !refreshRunning else {
+            try await refreshGate.waitUntilEntered()
+            return
+        }
+        try await waitUntilRefreshEnds(harness)
+        await Task.yield()
+    }
+
+    @MainActor
+    private static func pickWhileAPasskeyOperationWaitsForVerification(
+        _ item: FfiVaultItem,
+        viewModel: AutoFillViewModel,
+        responder: MockExtensionResponder,
+        harness: AutoFillTestHarness,
+        refreshGate: AutoFillCallGate,
+        sleep: AutoFillManualSleep
+    ) async throws {
+        #expect(viewModel.isLoading)
+        let pick = viewModel.select(item, responder: responder)
+        #expect(viewModel.isLoading)
+        refreshGate.open()
+        try await waitUntilRefreshEnds(harness)
+        await pick?.value
+        await Task.yield()
+
+        #expect(viewModel.isLoading)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.completedPasskeyAssertions.isEmpty)
+        #expect(responder.completedPasskeyRegistrations.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(sleep.requestedDurations.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func aPickWhileAPasskeyAssertionWaitsForVerificationIsIgnored(refreshRunning: Bool) async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        let fixture = try makeAutoFillPasskeyFixture(rpId: "github.com", itemId: "gh-1", itemName: "GitHub")
+        let setup = try await Self.unlockedViewModelWithGatedVerification(
+            harness,
+            items: [fixture.item],
+            refreshRunning: refreshRunning
+        )
+        defer { setup.refreshGate.open() }
+        defer { setup.verificationGate.open() }
+        let responder = MockExtensionResponder()
+        let viewModel = setup.viewModel
+        await viewModel.prepare(
+            serviceIdentifiers: [fixture.serviceIdentifier],
+            passkeyParameters: AutoFillPasskeyRequestParameters(
+                relyingPartyIdentifier: fixture.rpId,
+                clientDataHash: fixture.clientDataHash,
+                userVerificationPreference: .required,
+                allowedCredentials: []
+            ),
+            responder: responder
+        )
+        try await Self.settleRefresh(harness, refreshGate: setup.refreshGate, refreshRunning: refreshRunning)
+        let entry = try #require(viewModel.matchingPasskeys.first)
+        let assertion = Task { @MainActor in
+            await viewModel.selectPasskey(entry, responder: responder)
+        }
+        try await setup.verificationGate.waitUntilEntered()
+
+        try await Self.pickWhileAPasskeyOperationWaitsForVerification(
+            fixture.item,
+            viewModel: viewModel,
+            responder: responder,
+            harness: harness,
+            refreshGate: setup.refreshGate,
+            sleep: setup.sleep
+        )
+        setup.verificationGate.open()
+        await assertion.value
+
+        #expect(responder.completedPasskeyAssertions.count == 1)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.completedPasskeyRegistrations.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func aPickWhileAPasskeyRegistrationWaitsForVerificationIsIgnored(refreshRunning: Bool) async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        let setup = try await Self.unlockedViewModelWithGatedVerification(
+            harness,
+            items: [Self.github()],
+            refreshRunning: refreshRunning
+        )
+        defer { setup.refreshGate.open() }
+        defer { setup.verificationGate.open() }
+        let responder = MockExtensionResponder()
+        let viewModel = setup.viewModel
+        await viewModel.prepare(
+            serviceIdentifiers: [orphanService],
+            passkeyRegistrationRequest: ASPasskeyCredentialRequest(
+                credentialIdentity: ASPasskeyCredentialIdentity(
+                    relyingPartyIdentifier: orphanRpId,
+                    userName: "alice",
+                    credentialID: Data(),
+                    userHandle: orphanUserHandle,
+                    recordIdentifier: nil
+                ),
+                clientDataHash: orphanClientDataHash,
+                userVerificationPreference: .required,
+                supportedAlgorithms: [.ES256]
+            ),
+            responder: responder
+        )
+        try await Self.settleRefresh(harness, refreshGate: setup.refreshGate, refreshRunning: refreshRunning)
+        let registration = Task { @MainActor in
+            await viewModel.registerPasskeyAsNewLogin(responder: responder)
+        }
+        try await setup.verificationGate.waitUntilEntered()
+
+        try await Self.pickWhileAPasskeyOperationWaitsForVerification(
+            Self.github(),
+            viewModel: viewModel,
+            responder: responder,
+            harness: harness,
+            refreshGate: setup.refreshGate,
+            sleep: setup.sleep
+        )
+        setup.verificationGate.open()
+        await registration.value
+
+        #expect(responder.completedPasskeyRegistrations.count == 1)
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.completedPasskeyAssertions.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(!viewModel.isLoading)
+    }
 }
 
 enum AutoFillRefreshWaitKind: CaseIterable, Sendable {
