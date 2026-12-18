@@ -21,7 +21,12 @@ struct NativeMessagingHostMain {
             }
             try? await store.bootstrap()
             dispatcher = await MainActor.run {
-                NativeMessagingDispatcher(store: store)
+                NativeMessagingDispatcher.host(
+                    store: store,
+                    callerOrigin: NativeMessagingHostServer.callerOrigin(in: CommandLine.arguments)
+                ) {
+                    KeyHandoffHostLink.live(store: store)
+                }
             }
         } catch {
             await drainWithStartupError()

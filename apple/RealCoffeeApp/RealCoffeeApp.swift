@@ -16,6 +16,7 @@ struct RealCoffeeApp: App {
     @State private var quickAccessController: QuickAccessPanelController?
     @State private var largeTypeController: LargeTypeWindowController?
     @State private var appUpdater: AppUpdater
+    @State private var keyHandoffListener: KeyHandoffListener? = nil
     private let isRunningUnitTests: Bool
 
     init() {
@@ -43,6 +44,9 @@ struct RealCoffeeApp: App {
             live.store.automaticSyncEnabled = true
             resolvedDefaults = live.store.userDefaults ?? .standard
             failure = live.configurationFailure
+            if failure == nil {
+                _keyHandoffListener = State(initialValue: KeyHandoffAppLink.live(store: live.store))
+            }
         }
 
         _startupFailure = State(initialValue: failure)

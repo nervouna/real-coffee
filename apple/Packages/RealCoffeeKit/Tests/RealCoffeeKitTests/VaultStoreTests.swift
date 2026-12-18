@@ -51,6 +51,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var requireTwoFactorOnFirstSignIn = false
     var signInGate: OneShotGate?
     var unlockGate: OneShotGate?
+    var lockGate: OneShotGate?
     var userKeyGate: OneShotGate?
     var assertPasskeyGate: OneShotGate?
     var createItemGate: OneShotGate?
@@ -66,6 +67,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var softDeleteGate: OneShotGate?
     var softDeleteGates: [String: OneShotGate] = [:]
     private var nextListFoldersHold: OneShotGate?
+    private var nextListFoldersFailure: FfiError?
     var restoreGate: OneShotGate?
     var deleteGate: OneShotGate?
     var trashMoveFailure: FfiError?
@@ -82,6 +84,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private var sessionExportHold: (gate: OneShotGate, matches: @Sendable (FfiSessionTokens?) -> Bool)?
     private(set) var createItemCallCount = 0
     private(set) var unlockWithUserKeyCalls: [Data] = []
+    private(set) var exportUserKeyCallCount = 0
     private(set) var attachSessionCalls: [FfiSessionTokens] = []
     private(set) var lockCallCount = 0
     private(set) var signOutCallCount = 0
@@ -94,6 +97,10 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func holdNextListFolders(at gate: OneShotGate) {
         withLock { nextListFoldersHold = gate }
+    }
+
+    func failNextListFolders(with error: FfiError) {
+        withLock { nextListFoldersFailure = error }
     }
 
     var trashMoveCalls: [String] {
@@ -209,6 +216,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func exportUserKeyForKeystore() throws -> Data {
         try withLock {
+            exportUserKeyCallCount += 1
             switch currentStatus {
             case .signedOut: throw FfiError.SignedOut
             case .locked: throw FfiError.VaultLocked
@@ -250,6 +258,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func lock() throws {
+        lockGate?.pass()
         try withLock {
             guard currentStatus != .signedOut else {
                 throw FfiError.SignedOut
@@ -398,6 +407,10 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         hold?.pass()
         return try withLock {
             try requireUnlocked()
+            if let failure = nextListFoldersFailure {
+                nextListFoldersFailure = nil
+                throw failure
+            }
             return storedFolders
         }
     }

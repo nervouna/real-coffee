@@ -4,6 +4,7 @@ import notify
 public enum CrossProcessSignal: String, Sendable, CaseIterable {
     case lock
     case policyChanged
+    case keyOffered
 
     public static let defaultNamespace = "io.damao.realcoffee"
 
