@@ -80,10 +80,47 @@ private struct AutomaticSyncFixture {
     let keychainBackend = MockKeychainBackend()
     let clock = ManualClock(origin: lastSyncOrigin)
     let store: VaultStore
+    private let userDefaults: UserDefaults?
 
     init(idleAutoLockTimeoutSeconds: TimeInterval = 0, userDefaults: UserDefaults? = nil) {
         tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-autosync-\(UUID().uuidString)", isDirectory: true)
+        self.userDefaults = userDefaults
+        let engine = engine
+        store = Self.makeStore(
+            tempDir: tempDir,
+            keychainBackend: keychainBackend,
+            clock: clock,
+            userDefaults: userDefaults,
+            engineFactory: { _, _, _, _ in engine }
+        )
+        store.idleAutoLockTimeoutSeconds = idleAutoLockTimeoutSeconds
+    }
+
+    func makeStore(opening engines: [MockVaultEngine], factoryGate: OneShotGate) -> VaultStore {
+        let openings = EngineOpenings(engines)
+        let store = Self.makeStore(
+            tempDir: tempDir,
+            keychainBackend: keychainBackend,
+            clock: clock,
+            userDefaults: userDefaults,
+            engineFactory: { _, _, _, _ in
+                let opened = openings.next()
+                factoryGate.pass()
+                return opened
+            }
+        )
+        store.idleAutoLockTimeoutSeconds = 0
+        return store
+    }
+
+    private static func makeStore(
+        tempDir: URL,
+        keychainBackend: MockKeychainBackend,
+        clock: ManualClock,
+        userDefaults: UserDefaults?,
+        engineFactory: @escaping VaultStore.EngineFactory
+    ) -> VaultStore {
         let environment = AppEnvironment(
             keychainService: "io.damao.realcoffee.test",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
@@ -95,16 +132,25 @@ private struct AutomaticSyncFixture {
         )
         let biometrics = MockBiometricAuthenticator()
         biometrics.attach(to: keychainBackend)
-        let engine = engine
-        store = VaultStore(
+        return VaultStore(
             environment: environment,
             keychainStore: keychain,
             biometricAuthenticator: biometrics,
             userDefaults: userDefaults,
-            engineFactory: { _, _, _, _ in engine },
+            engineFactory: engineFactory,
             clock: clock.vaultStoreClock
         )
-        store.idleAutoLockTimeoutSeconds = idleAutoLockTimeoutSeconds
+    }
+
+    func lockedOpening() -> MockVaultEngine {
+        let opened = MockVaultEngine()
+        opened.currentStatus = .locked
+        opened.storedProfile = engine.storedProfile
+        opened.storedSessionTokens = engine.storedSessionTokens
+        opened.storedItems = [makeLogin("old")]
+        opened.serverItems = [makeLogin("new")]
+        opened.storedSshPrivateKeys = ["new": "ssh-key-new"]
+        return opened
     }
 
     func signInAndLock() async throws {
@@ -127,56 +173,62 @@ private struct AutomaticSyncFixture {
 struct AutomaticSyncTests {
     @Test
     @MainActor
-    func passwordUnlockStartsOneSyncAndReturnsWhileItIsPending() async throws {
+    func passwordUnlockStartsOneRefreshAndReturnsWhileItIsPending() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }
         try await fixture.signInAndLock()
         fixture.store.automaticSyncEnabled = true
+        fixture.engine.serverItems = [makeLogin("new")]
         let gate = OneShotGate()
-        fixture.engine.syncGate = gate
+        fixture.engine.syncIfChangedGate = gate
 
         try await fixture.store.unlockWithPassword("MasterPassword!2026")
 
         #expect(fixture.store.status == .unlocked)
         try await gate.waitUntilEntered()
-        #expect(fixture.engine.syncCallCount == 0)
+        #expect(fixture.engine.syncIfChangedCallCount == 0)
         gate.open()
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 1)
+        #expect(gate.enteredCount == 1)
+        #expect(fixture.engine.syncIfChangedCallCount == 1)
+        #expect(fixture.engine.syncCallCount == 0)
+        #expect(fixture.store.items.map(\.id) == ["new"])
         #expect(fixture.store.lastSyncAt == AutomaticSyncFixture.lastSyncOrigin)
     }
 
     @Test
     @MainActor
-    func biometricUnlockStartsOneSyncAndReturnsWhileItIsPending() async throws {
+    func biometricUnlockStartsOneRefreshAndReturnsWhileItIsPending() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }
         try await fixture.signInAndLock()
         fixture.store.automaticSyncEnabled = true
         let gate = OneShotGate()
-        fixture.engine.syncGate = gate
+        fixture.engine.syncIfChangedGate = gate
 
         try await fixture.store.unlockWithBiometrics()
 
         #expect(fixture.store.status == .unlocked)
         try await gate.waitUntilEntered()
-        #expect(fixture.engine.syncCallCount == 0)
+        #expect(fixture.engine.syncIfChangedCallCount == 0)
         gate.open()
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 1)
+        #expect(gate.enteredCount == 1)
+        #expect(fixture.engine.syncIfChangedCallCount == 1)
+        #expect(fixture.engine.syncCallCount == 0)
     }
 
     @Test
     @MainActor
-    func failingAutomaticSyncLeavesTheVaultUnlocked() async throws {
+    func failingAutomaticRefreshLeavesTheVaultUnlocked() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }
         try await fixture.signInAndLock()
         fixture.store.automaticSyncEnabled = true
-        fixture.engine.syncFailure = FfiError.Auth(message: "offline")
+        fixture.engine.syncIfChangedFailure = FfiError.Auth(message: "offline")
         let attempts = OneShotGate()
         attempts.open()
-        fixture.engine.syncGate = attempts
+        fixture.engine.syncIfChangedGate = attempts
 
         try await fixture.store.unlockWithPassword("MasterPassword!2026")
         await fixture.store.settleAutomaticSync()
@@ -188,7 +240,7 @@ struct AutomaticSyncTests {
         #expect(fixture.store.items.count == fixture.engine.storedItems.count)
         #expect(fixture.store.lastSyncAt == nil)
         #expect(attempts.enteredCount == 2)
-        #expect(fixture.engine.syncCallCount == 0)
+        #expect(fixture.engine.syncIfChangedCallCount == 0)
         #expect(!fixture.store.syncInProgress)
     }
 
@@ -200,6 +252,8 @@ struct AutomaticSyncTests {
         try await fixture.signInAndLock()
         #expect(!fixture.store.automaticSyncEnabled)
 
+        fixture.store.appDidBecomeActive()
+        await fixture.store.settleAutomaticSync()
         try await fixture.store.unlockWithPassword("MasterPassword!2026")
         try await fixture.store.lock()
         try await fixture.store.unlockWithBiometrics()
@@ -211,138 +265,240 @@ struct AutomaticSyncTests {
 
         #expect(fixture.store.status == .unlocked)
         #expect(fixture.engine.syncCallCount == 0)
+        #expect(fixture.engine.syncIfChangedCallCount == 0)
         #expect(fixture.store.lastSyncAt == nil)
     }
 
     @Test
     @MainActor
-    func activationSyncsOnlyWhenTheLastSyncIsAtLeastFiveMinutesOld() async throws {
+    func activationWhileLockedRefreshesAndLeavesTheVaultLocked() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        fixture.engine.serverItems = [makeLogin("new")]
+
+        fixture.store.appDidBecomeActive()
+        await fixture.store.settleAutomaticSync()
+
+        #expect(fixture.engine.syncIfChangedCallCount == 1)
+        #expect(fixture.engine.syncCallCount == 0)
+        #expect(fixture.store.status == .locked)
+        #expect(fixture.store.items.isEmpty)
+        #expect(fixture.store.lastSyncAt == AutomaticSyncFixture.lastSyncOrigin)
+        try await fixture.store.unlockWithPassword("MasterPassword!2026")
+        await fixture.store.settleAutomaticSync()
+        #expect(fixture.store.items.map(\.id) == ["new"])
+    }
+
+    @Test
+    @MainActor
+    func activationRefreshesRightAfterAnotherRefresh() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }
         try await fixture.signInAndLock()
         fixture.store.automaticSyncEnabled = true
         try await fixture.store.unlockWithPassword("MasterPassword!2026")
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 1)
-        #expect(fixture.store.lastSyncAt == AutomaticSyncFixture.lastSyncOrigin)
+        #expect(fixture.engine.syncIfChangedCallCount == 1)
 
-        fixture.clock.advance(by: .seconds(299))
         fixture.store.appDidBecomeActive()
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 1)
+        #expect(fixture.engine.syncIfChangedCallCount == 2)
 
         fixture.clock.advance(by: .seconds(1))
         fixture.store.appDidBecomeActive()
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 2)
-    }
-
-    @Test
-    @MainActor
-    func activationSyncsWhenNoSyncEverHappened() async throws {
-        let fixture = AutomaticSyncFixture()
-        defer { fixture.cleanUp() }
-        try await fixture.signInAndLock()
-        fixture.store.automaticSyncEnabled = true
-        fixture.engine.syncFailure = FfiError.Auth(message: "offline")
-        try await fixture.store.unlockWithPassword("MasterPassword!2026")
-        await fixture.store.settleAutomaticSync()
-        #expect(fixture.store.lastSyncAt == nil)
-
-        fixture.engine.syncFailure = nil
-        fixture.store.appDidBecomeActive()
-        await fixture.store.settleAutomaticSync()
-
-        #expect(fixture.engine.syncCallCount == 1)
-        #expect(fixture.store.lastSyncAt == AutomaticSyncFixture.lastSyncOrigin)
-    }
-
-    @Test
-    @MainActor
-    func activationDoesNothingWhileLockedOrSignedOut() async throws {
-        let fixture = AutomaticSyncFixture()
-        defer { fixture.cleanUp() }
-        try await fixture.signInAndLock()
-        fixture.store.automaticSyncEnabled = true
-        fixture.clock.advance(by: .seconds(3600))
-
-        fixture.store.appDidBecomeActive()
-        await fixture.store.settleAutomaticSync()
-        #expect(fixture.store.status == .locked)
+        #expect(fixture.engine.syncIfChangedCallCount == 3)
         #expect(fixture.engine.syncCallCount == 0)
+    }
 
+    @Test
+    @MainActor
+    func twoActivationsInARowRunOneRefreshAtATime() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
+        let gate = OneShotGate()
+        defer { gate.open() }
+        fixture.engine.syncIfChangedGate = gate
+
+        fixture.store.appDidBecomeActive()
+        try await gate.waitUntilEntered()
+        fixture.store.appDidBecomeActive()
+        await Task.yield()
+        #expect(gate.enteredCount == 1)
+        gate.open()
+        await fixture.store.settleAutomaticSync()
+
+        #expect(gate.enteredCount == 1)
+        #expect(fixture.engine.syncIfChangedCallCount == 1)
+        #expect(!fixture.store.syncInProgress)
+    }
+
+    @Test
+    @MainActor
+    func activationWhileSignedOutDoesNothing() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        fixture.store.automaticSyncEnabled = true
         try await fixture.store.signOut()
+
         fixture.store.appDidBecomeActive()
         await fixture.store.settleAutomaticSync()
+
         #expect(fixture.store.status == .signedOut)
+        #expect(fixture.engine.syncIfChangedCallCount == 0)
         #expect(fixture.engine.syncCallCount == 0)
+        #expect(fixture.keychainBackend.itemCount == 0)
     }
 
     @Test
     @MainActor
-    func periodicSyncRunsOnlyWhileUnlockedAndStopsAfterLockAndSignOut() async throws {
+    func activationDuringASuspendedBootstrapRefreshesOnceAfterItReturnsOnTheEngineItInstalled() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        let bootstrapOpening = fixture.lockedOpening()
+        let laterOpening = fixture.lockedOpening()
+        let factoryGate = OneShotGate(holdsFirstPassOnly: true)
+        defer { factoryGate.open() }
+        let store = fixture.makeStore(opening: [bootstrapOpening, laterOpening], factoryGate: factoryGate)
+        store.automaticSyncEnabled = true
+
+        let bootstrap = Task { @MainActor in
+            try await store.bootstrap()
+        }
+        try await factoryGate.waitUntilEntered()
+        store.appDidBecomeActive()
+        store.appDidBecomeActive()
+        await store.settleAutomaticSync()
+        #expect(factoryGate.enteredCount == 1)
+        #expect(bootstrapOpening.syncIfChangedCallCount == 0)
+        #expect(laterOpening.syncIfChangedCallCount == 0)
+
+        factoryGate.open()
+        try await bootstrap.value
+        await store.settleAutomaticSync()
+
+        #expect(store.status == .locked)
+        #expect(factoryGate.enteredCount == 1)
+        #expect(bootstrapOpening.syncIfChangedCallCount == 1)
+        #expect(laterOpening.syncIfChangedCallCount == 0)
+        try await store.unlockWithPassword("MasterPassword!2026")
+        await store.settleAutomaticSync()
+        #expect(store.items.map(\.id) == ["new"])
+        #expect(try await store.sshPrivateKey(forItemId: "new") == "ssh-key-new")
+        #expect(factoryGate.enteredCount == 1)
+    }
+
+    @Test
+    @MainActor
+    func activationAndUnlockDuringASuspendedBootstrapRefreshOnceAfterItReturnsOnTheEngineTheStoreHolds() async throws {
+        let fixture = AutomaticSyncFixture()
+        defer { fixture.cleanUp() }
+        try await fixture.signInAndLock()
+        let bootstrapOpening = fixture.lockedOpening()
+        let unlockOpening = fixture.lockedOpening()
+        let factoryGate = OneShotGate(holdsFirstPassOnly: true)
+        defer { factoryGate.open() }
+        let store = fixture.makeStore(opening: [bootstrapOpening, unlockOpening], factoryGate: factoryGate)
+        store.automaticSyncEnabled = true
+
+        let bootstrap = Task { @MainActor in
+            try await store.bootstrap()
+        }
+        try await factoryGate.waitUntilEntered()
+        store.appDidBecomeActive()
+        try await store.unlockWithPassword("MasterPassword!2026")
+        store.appDidBecomeActive()
+        await store.settleAutomaticSync()
+        #expect(factoryGate.enteredCount == 2)
+        #expect(bootstrapOpening.syncIfChangedCallCount == 0)
+        #expect(unlockOpening.syncIfChangedCallCount == 0)
+
+        factoryGate.open()
+        try await bootstrap.value
+        await store.settleAutomaticSync()
+
+        #expect(bootstrapOpening.syncIfChangedCallCount == 1)
+        #expect(unlockOpening.syncIfChangedCallCount == 0)
+        #expect(factoryGate.enteredCount == 2)
+        try await store.unlockWithPassword("MasterPassword!2026")
+        await store.settleAutomaticSync()
+        #expect(store.items.map(\.id) == ["new"])
+        #expect(try await store.sshPrivateKey(forItemId: "new") == "ssh-key-new")
+        #expect(unlockOpening.syncIfChangedCallCount == 0)
+    }
+
+    @Test
+    @MainActor
+    func periodicRefreshRunsOnlyWhileUnlockedAndStopsAfterLockAndSignOut() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }
         try await fixture.signInAndLock()
         fixture.store.automaticSyncEnabled = true
         try await fixture.store.unlockWithPassword("MasterPassword!2026")
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 1)
+        #expect(fixture.engine.syncIfChangedCallCount == 1)
 
         try await fixture.clock.waitForPendingSleepers(1)
         fixture.clock.advance(by: VaultStore.automaticSyncInterval)
         try await fixture.clock.waitForPendingSleepers(1)
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 2)
+        #expect(fixture.engine.syncIfChangedCallCount == 2)
 
         try await fixture.store.lock()
         try await fixture.clock.waitForPendingSleepers(0)
         fixture.clock.advance(by: VaultStore.automaticSyncInterval * 3)
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 2)
+        #expect(fixture.engine.syncIfChangedCallCount == 2)
 
         try await fixture.store.unlockWithBiometrics()
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 3)
+        #expect(fixture.engine.syncIfChangedCallCount == 3)
         try await fixture.clock.waitForPendingSleepers(1)
         fixture.clock.advance(by: VaultStore.automaticSyncInterval)
         try await fixture.clock.waitForPendingSleepers(1)
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 4)
+        #expect(fixture.engine.syncIfChangedCallCount == 4)
 
         try await fixture.store.signOut()
         try await fixture.clock.waitForPendingSleepers(0)
         fixture.clock.advance(by: VaultStore.automaticSyncInterval * 3)
         await fixture.store.settleAutomaticSync()
         #expect(fixture.store.status == .signedOut)
-        #expect(fixture.engine.syncCallCount == 4)
+        #expect(fixture.engine.syncIfChangedCallCount == 4)
+        #expect(fixture.engine.syncCallCount == 0)
     }
 
     @Test
     @MainActor
-    func automaticSyncsNeverPostponeTheIdleAutoLock() async throws {
+    func automaticRefreshesNeverPostponeTheIdleAutoLock() async throws {
         let fixture = AutomaticSyncFixture(idleAutoLockTimeoutSeconds: 45 * 60)
         defer { fixture.cleanUp() }
         try await fixture.signInAndLock()
         fixture.store.automaticSyncEnabled = true
         try await fixture.store.unlockWithPassword("MasterPassword!2026")
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 1)
+        #expect(fixture.engine.syncIfChangedCallCount == 1)
         let resetsAfterUnlock = fixture.store.idleTimerResetCount
 
         try await fixture.clock.waitForPendingSleepers(2)
         fixture.clock.advance(by: .seconds(30 * 60))
         try await fixture.clock.waitForPendingSleepers(2)
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 2)
+        #expect(fixture.engine.syncIfChangedCallCount == 2)
 
-        fixture.clock.advance(by: .seconds(5 * 60))
+        fixture.clock.advance(by: .seconds(60))
         fixture.store.appDidBecomeActive()
         await fixture.store.settleAutomaticSync()
-        #expect(fixture.engine.syncCallCount == 3)
+        #expect(fixture.engine.syncIfChangedCallCount == 3)
         #expect(fixture.store.idleTimerResetCount == resetsAfterUnlock)
 
-        fixture.clock.advance(by: .seconds(10 * 60 - 1))
+        fixture.clock.advance(by: .seconds(14 * 60 - 1))
         #expect(fixture.store.status == .unlocked)
         fixture.clock.advance(by: .seconds(1))
         _ = try await eventually { fixture.store.status == .locked ? true : nil }
@@ -352,7 +508,7 @@ struct AutomaticSyncTests {
 
     @Test
     @MainActor
-    func automaticSyncSettlingAnAbandonedPasskeyDoesNotRearmTheIdleAutoLock() async throws {
+    func automaticRefreshSettlingAnAbandonedPasskeyDoesNotRearmTheIdleAutoLock() async throws {
         let suiteName = "io.damao.realcoffee.test.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -370,14 +526,14 @@ struct AutomaticSyncTests {
         ]
         fixture.store.automaticSyncEnabled = true
         let gate = OneShotGate()
-        fixture.engine.syncGate = gate
+        fixture.engine.syncIfChangedGate = gate
 
         try await fixture.store.unlockWithPassword("MasterPassword!2026")
         let resetsAfterUnlock = fixture.store.idleTimerResetCount
         gate.open()
         await fixture.store.settleAutomaticSync()
 
-        #expect(fixture.engine.syncCallCount == 1)
+        #expect(fixture.engine.syncIfChangedCallCount == 1)
         #expect(fixture.engine.storedItems.isEmpty)
         #expect(PasskeyRegistrationLedger(defaults: defaults).records.isEmpty)
         #expect(fixture.store.idleTimerResetCount == resetsAfterUnlock)
@@ -385,13 +541,13 @@ struct AutomaticSyncTests {
 
     @Test
     @MainActor
-    func optingOutDropsAnAutomaticSyncQueuedBehindAnInFlightOne() async throws {
+    func optingOutDropsAnAutomaticRefreshQueuedBehindAnInFlightOne() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }
         try await fixture.signInAndLock()
         fixture.store.automaticSyncEnabled = true
         let gate = OneShotGate()
-        fixture.engine.syncGate = gate
+        fixture.engine.syncIfChangedGate = gate
         try await fixture.store.unlockWithPassword("MasterPassword!2026")
         try await gate.waitUntilEntered()
         try await fixture.store.lock()
@@ -402,18 +558,20 @@ struct AutomaticSyncTests {
         await fixture.store.settleAutomaticSync()
 
         #expect(fixture.store.status == .unlocked)
-        #expect(fixture.engine.syncCallCount == 1)
+        #expect(gate.enteredCount == 1)
+        #expect(fixture.engine.syncIfChangedCallCount == 1)
     }
 
     @Test
     @MainActor
-    func automaticSyncFinishingAfterLockLeavesTheVaultLocked() async throws {
+    func automaticRefreshFinishingAfterLockLeavesTheVaultLocked() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }
         try await fixture.signInAndLock()
         fixture.store.automaticSyncEnabled = true
+        fixture.engine.serverItems = [makeLogin("new")]
         let gate = OneShotGate()
-        fixture.engine.syncGate = gate
+        fixture.engine.syncIfChangedGate = gate
         try await fixture.store.unlockWithPassword("MasterPassword!2026")
         try await gate.waitUntilEntered()
 
@@ -429,13 +587,14 @@ struct AutomaticSyncTests {
 
     @Test
     @MainActor
-    func automaticSyncFinishingAfterSignOutLeavesTheStoreSignedOut() async throws {
+    func automaticRefreshFinishingAfterSignOutLeavesTheStoreSignedOut() async throws {
         let fixture = AutomaticSyncFixture()
         defer { fixture.cleanUp() }
         try await fixture.signInAndLock()
         fixture.store.automaticSyncEnabled = true
+        fixture.engine.serverItems = [makeLogin("new")]
         let gate = OneShotGate()
-        fixture.engine.syncGate = gate
+        fixture.engine.syncIfChangedGate = gate
         try await fixture.store.unlockWithPassword("MasterPassword!2026")
         try await gate.waitUntilEntered()
 
@@ -448,6 +607,37 @@ struct AutomaticSyncTests {
         #expect(fixture.store.lastSyncAt == nil)
         #expect(fixture.keychainBackend.itemCount == 0)
     }
+}
+
+private func makeLogin(_ id: String) -> FfiVaultItem {
+    FfiVaultItem(
+        id: id,
+        organizationId: nil,
+        folderId: nil,
+        cipherType: .login,
+        name: id,
+        notes: nil,
+        favorite: false,
+        reprompt: nil,
+        fields: [],
+        login: FfiVaultLogin(
+            username: "alice",
+            password: "password-\(id)",
+            totp: nil,
+            uris: [],
+            passwordRevisionDate: nil,
+            fido2Credentials: []
+        ),
+        secureNote: nil,
+        card: nil,
+        identity: nil,
+        sshKey: nil,
+        passwordHistory: [],
+        collectionIds: [],
+        revisionDate: nil,
+        creationDate: nil,
+        deletedDate: nil
+    )
 }
 
 private func makeAbandonedPasskeyItem(userHandle: String, creationDate: String) -> FfiVaultItem {

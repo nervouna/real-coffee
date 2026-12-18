@@ -59,6 +59,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var syncFailure: FfiError?
     var sessionRefreshedBySync: FfiSessionTokens?
     var syncIfChangedGate: OneShotGate?
+    var syncIfChangedFailure: FfiError?
     var serverItems: [FfiVaultItem]?
     private(set) var syncIfChangedCallCount = 0
     private(set) var sessionTokensSeenBySyncIfChanged: [FfiSessionTokens?] = []
@@ -307,6 +308,9 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
             }
             guard storedSessionTokens != nil else {
                 throw FfiError.Auth(message: "missing session")
+            }
+            if let syncIfChangedFailure {
+                throw syncIfChangedFailure
             }
             syncIfChangedCallCount += 1
             sessionTokensSeenBySyncIfChanged.append(storedSessionTokens)

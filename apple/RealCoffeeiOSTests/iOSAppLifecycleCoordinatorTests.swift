@@ -65,7 +65,7 @@ struct iOSAppLifecycleCoordinatorTests {
 
     @Test
     @MainActor
-    func becomingActiveWhileLockedDoesNotSync() async throws {
+    func becomingActiveWhileLockedRefreshesOnceAndLeavesTheVaultLocked() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }
         _ = try await harness.store.signIn(
@@ -83,10 +83,13 @@ struct iOSAppLifecycleCoordinatorTests {
         let before = harness.engine.syncCallCount
 
         await coordinator.handleScenePhaseChange(.active, authViewModel: AuthViewModel())
-        try await Task.sleep(for: .milliseconds(300))
+        let deadline = ContinuousClock.now + .seconds(60)
+        while harness.engine.syncCallCount == before, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
 
         #expect(harness.store.status == .locked)
-        #expect(harness.engine.syncCallCount == before)
+        #expect(harness.engine.syncCallCount == before + 1)
     }
 
     @Test
