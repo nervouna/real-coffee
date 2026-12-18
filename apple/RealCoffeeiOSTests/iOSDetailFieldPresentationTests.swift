@@ -32,4 +32,17 @@ struct iOSDetailFieldPresentationTests {
         #expect(harness.pasteboard.string == Self.stored)
         #expect(harness.pasteboard.string != presentation.displayed)
     }
+
+    @Test
+    func aCardWithABrandAndNoNumberShowsTheBrandRow() {
+        #expect(iOSCardBrandFallback.brandRow(brand: "Visa", number: nil) == "Visa")
+        #expect(iOSCardBrandFallback.brandRow(brand: "Visa", number: "") == "Visa")
+    }
+
+    @Test
+    func aCardWithANumberOrWithoutABrandShowsNoBrandRow() {
+        #expect(iOSCardBrandFallback.brandRow(brand: "Visa", number: Self.stored) == nil)
+        #expect(iOSCardBrandFallback.brandRow(brand: nil, number: nil) == nil)
+        #expect(iOSCardBrandFallback.brandRow(brand: "", number: "") == nil)
+    }
 }

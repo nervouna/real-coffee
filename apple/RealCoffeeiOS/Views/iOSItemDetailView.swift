@@ -721,6 +721,9 @@ private struct iOSCardDetailSection: View {
                     clipboardBanner.copySensitive($0, label: "Card Number", forItemId: item.id, store: store)
                 }
             }
+            if let brand = iOSCardBrandFallback.brandRow(brand: card.brand, number: card.number) {
+                iOSPlainDetailRow(label: "Brand", value: brand)
+            }
             let expiration = [card.expMonth, card.expYear]
                 .compactMap { $0 }
                 .filter { !$0.isEmpty }
@@ -940,6 +943,23 @@ private struct iOSRevealButton: View {
         }
         .buttonStyle(.borderless)
         .accessibilityLabel(isRevealed ? "Hide" : "Reveal")
+    }
+}
+
+private struct iOSPlainDetailRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.body)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 
