@@ -98,6 +98,32 @@ private final class TestLockNotifier: CrossProcessNotifying, @unchecked Sendable
 }
 
 @MainActor
+private final class LoadingTrace {
+    private(set) var values: [Bool] = []
+    private let viewModel: AutoFillViewModel
+
+    init(_ viewModel: AutoFillViewModel) {
+        self.viewModel = viewModel
+        watch()
+    }
+
+    private func watch() {
+        withObservationTracking {
+            _ = viewModel.isLoading
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.record()
+            }
+        }
+    }
+
+    private func record() {
+        values.append(viewModel.isLoading)
+        watch()
+    }
+}
+
+@MainActor
 private struct AppKeyRig {
     let harness: AutoFillTestHarness
     let responder = MockExtensionResponder()
@@ -276,5 +302,47 @@ struct AutoFillAppKeyTests {
         #expect(rig.harness.biometrics.callCount == 1)
         #expect(rig.harness.store.status == .unlocked)
         #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+    }
+
+    @Test
+    func withoutBiometricUnlockAPasswordRequestCompletesWithTheAppsKey() async throws {
+        let rig = try await AppKeyRig(app: { FakeApp(account: $0, key: $1) })
+        defer { rig.tearDown() }
+        rig.harness.biometrics.available = false
+        #expect(!rig.harness.store.canUnlockWithBiometrics)
+
+        rig.requestPassword()
+        await rig.controller.prepareTask?.value
+
+        #expect(rig.harness.store.status == .unlocked)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        #expect(rig.harness.engine.unlockWithUserKeyCallCount == 1)
+        #expect(rig.harness.biometrics.callCount == 0)
+        #expect(rig.harness.biometrics.authenticateCallCount == 0)
+        #expect(!rig.viewModel.isLoading)
+    }
+
+    @Test
+    func withoutBiometricUnlockAndNoAppListeningTheRequestAsksThenEndsAtTheMasterPasswordForm() async throws {
+        let rig = try await AppKeyRig(app: { _, _ in nil })
+        defer { rig.tearDown() }
+        rig.harness.store.isBiometricUnlockEnabled = false
+        #expect(!rig.harness.store.canUnlockWithBiometrics)
+
+        rig.requestPassword()
+        let trace = LoadingTrace(rig.viewModel)
+        let started = ContinuousClock.now
+        await rig.controller.prepareTask?.value
+        let elapsed = ContinuousClock.now - started
+
+        #expect(trace.values.contains(true))
+        #expect(elapsed < KeyHandoffHostLink.defaultDeadline)
+        rig.expectLockedWithNothingCompleted()
+        #expect(rig.harness.engine.unlockWithUserKeyCallCount == 0)
+        #expect(rig.harness.biometrics.callCount == 0)
+        #expect(rig.harness.biometrics.authenticateCallCount == 0)
+        #expect(!rig.viewModel.hasAttemptedAutoBiometrics)
+        #expect(rig.viewModel.errorMessage == nil)
+        #expect(!rig.viewModel.isLoading)
     }
 }

@@ -427,12 +427,12 @@ final class AutoFillViewModel {
 
         startRefreshIfIdle()
 
-        if store.status == .locked && store.canUnlockWithBiometrics && !hasAttemptedAutoBiometrics {
-            hasAttemptedAutoBiometrics = true
+        if store.status == .locked {
             guard await unlockWithAppKey() else {
                 return
             }
-            if store.status == .locked {
+            if store.status == .locked && store.canUnlockWithBiometrics && !hasAttemptedAutoBiometrics {
+                hasAttemptedAutoBiometrics = true
                 await unlockWithBiometrics(responder: responder)
                 return
             }
