@@ -57,6 +57,10 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var verifyGate: OneShotGate?
     var syncGate: OneShotGate?
     var syncFailure: FfiError?
+    var syncIfChangedGate: OneShotGate?
+    var serverItems: [FfiVaultItem]?
+    private(set) var syncIfChangedCallCount = 0
+    private(set) var sessionTokensSeenBySyncIfChanged: [FfiSessionTokens?] = []
     var softDeleteGate: OneShotGate?
     var softDeleteGates: [String: OneShotGate] = [:]
     private var nextListFoldersHold: OneShotGate?
@@ -291,7 +295,32 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func syncIfChanged() throws -> FfiSyncIfChangedOutcome {
-        .synced(summary: try sync())
+        syncIfChangedGate?.pass()
+        return try withLock {
+            guard currentStatus != .signedOut else {
+                throw FfiError.SignedOut
+            }
+            guard storedSessionTokens != nil else {
+                throw FfiError.Auth(message: "missing session")
+            }
+            syncIfChangedCallCount += 1
+            sessionTokensSeenBySyncIfChanged.append(storedSessionTokens)
+            let nowMs: Int64 = 1_765_000_000_000
+            guard let changed = serverItems else {
+                return .unchanged(checkedAtMs: nowMs)
+            }
+            serverItems = nil
+            storedItems = changed
+            storedLastSyncAtMs = nowMs
+            return .synced(
+                summary: FfiSyncSummary(
+                    ciphers: UInt64(changed.count),
+                    folders: UInt64(storedFolders.count),
+                    collections: 0,
+                    syncedAtMs: nowMs
+                )
+            )
+        }
     }
 
     func lastSyncAtMs() throws -> Int64? {
