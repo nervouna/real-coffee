@@ -101,10 +101,7 @@ struct iOSItemDetailView: View {
                 HStack(spacing: 8) {
                     Text(layout.typeTitle)
                         .font(.caption.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(.secondary)
 
                     if let folderName {
                         Label(folderName, systemImage: "folder")
@@ -328,17 +325,34 @@ struct iOSItemDetailView: View {
             }
         }
 
-        Section("Details") {
-            if let revisionDate = item.revisionDate {
-                LabeledContent("Updated", value: vaultDateDisplayText(revisionDate))
-            }
-            if let creationDate = item.creationDate {
-                LabeledContent("Created", value: vaultDateDisplayText(creationDate))
-            }
-            if let deletedDate = item.deletedDate {
-                LabeledContent("Deleted", value: deletedDate)
+        if !dateLines.isEmpty {
+            Section {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(dateLines, id: \.self) { line in
+                        Text(line)
+                    }
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
             }
         }
+    }
+
+    private var dateLines: [String] {
+        var lines: [String] = []
+        if let revisionDate = item.revisionDate {
+            lines.append("Updated \(vaultDateDisplayText(revisionDate))")
+        }
+        if let creationDate = item.creationDate {
+            lines.append("Created \(vaultDateDisplayText(creationDate))")
+        }
+        if let deletedDate = item.deletedDate {
+            lines.append("Deleted \(deletedDate)")
+        }
+        return lines
     }
 }
 

@@ -78,6 +78,27 @@ final class iOSItemDetailTapTests: XCTestCase {
         assertNameAndTypeOnce(name: "Fixture Note", type: "Secure Note")
     }
 
+    func testLoginShowsNoDetailsSection() {
+        openItem("Fixture Login")
+        assertNoDetailsSection(type: "Login")
+    }
+
+    func testCardShowsNoDetailsSection() {
+        openItem("Fixture Card")
+        assertNoDetailsSection(type: "Card")
+    }
+
+    func testSecureNoteShowsNoDetailsSection() {
+        openItem("Fixture Note")
+        assertNoDetailsSection(type: "Secure Note")
+    }
+
+    private func assertNoDetailsSection(type: String) {
+        XCTAssertTrue(app.staticTexts[type].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["Details"].exists)
+        XCTAssertFalse(app.otherElements["Details"].exists)
+    }
+
     private func assertNameAndTypeOnce(name: String, type: String) {
         XCTAssertTrue(app.staticTexts[type].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1)
