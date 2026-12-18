@@ -294,8 +294,34 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         FfiSyncSummary(ciphers: 0, folders: 0, collections: 0, syncedAtMs: 0)
     }
 
+    var refreshGate: AutoFillCallGate?
+    var refreshedItems: [FfiVaultItem]?
+    var refreshFailure: FfiError?
+    private(set) var refreshCallCount = 0
+
     func syncIfChanged() throws -> FfiSyncIfChangedOutcome {
-        .synced(summary: try sync())
+        let gate = withLock {
+            refreshCallCount += 1
+            return refreshGate
+        }
+        gate?.pass()
+        return try withLock {
+            if let refreshFailure {
+                throw refreshFailure
+            }
+            guard let refreshedItems else {
+                return .unchanged(checkedAtMs: 0)
+            }
+            storedItems = refreshedItems
+            return .synced(
+                summary: FfiSyncSummary(
+                    ciphers: UInt64(refreshedItems.count),
+                    folders: 0,
+                    collections: 0,
+                    syncedAtMs: 0
+                )
+            )
+        }
     }
 
     func lastSyncAtMs() throws -> Int64? { withLock { storedLastSyncAtMs } }
@@ -807,7 +833,10 @@ private func makeOneTimeCodeRequest(
 private func makeFixedClockViewModel(store: VaultStore) -> AutoFillViewModel {
     AutoFillViewModel(
         store: store,
-        now: { Date(timeIntervalSince1970: TimeInterval(oneTimeCodeTimestamp)) }
+        clock: VaultStoreClock(
+            now: { Date(timeIntervalSince1970: TimeInterval(oneTimeCodeTimestamp)) },
+            sleep: VaultStoreClock.live.sleep
+        )
     )
 }
 
@@ -1164,7 +1193,7 @@ struct AutoFillExtensionTests {
         #expect(viewModel.masterPassword.isEmpty)
         #expect(viewModel.matchedItems.map(\.id) == ["alpha"])
 
-        viewModel.select(login, responder: responder)
+        await viewModel.select(login, responder: responder)?.value
         #expect(responder.completedCredentials.count == 1)
         #expect(responder.completedCredentials.first?.user == "user1")
         #expect(responder.completedCredentials.first?.password == "AlphaPassword")
@@ -1719,7 +1748,7 @@ struct AutoFillExtensionTests {
         let services = [ASCredentialServiceIdentifier(identifier: "bank.example", type: .domain)]
 
         await viewModel.prepare(serviceIdentifiers: services, responder: responder)
-        viewModel.select(bank, responder: responder)
+        await viewModel.select(bank, responder: responder)?.value
         #expect(responder.completedCredentials.isEmpty)
         #expect(harness.pasteboard.string(forType: .string) == nil)
         #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
@@ -1738,7 +1767,7 @@ struct AutoFillExtensionTests {
         #expect(viewModel.masterPassword.isEmpty)
 
         await viewModel.prepare(serviceIdentifiers: services, responder: responder)
-        viewModel.select(bank, responder: responder)
+        await viewModel.select(bank, responder: responder)?.value
         #expect(responder.completedCredentials.count == 1)
         #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
 
@@ -2000,7 +2029,7 @@ struct AutoFillExtensionTests {
             serviceIdentifiers: [ASCredentialServiceIdentifier(identifier: "bank.example", type: .domain)],
             responder: responder
         )
-        viewModel.select(bank, responder: responder)
+        await viewModel.select(bank, responder: responder)?.value
         #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
 
         let gate = AutoFillCallGate()
@@ -2271,7 +2300,7 @@ struct AutoFillExtensionTests {
         await controller.prepareTask?.value
         #expect(viewModel.matchedItems.map(\.id) == ["gh-1"])
         try await harness.store.lock()
-        viewModel.select(github, responder: responder)
+        await viewModel.select(github, responder: responder)?.value
         #expect(responder.completedOneTimeCodes.isEmpty)
         #expect(responder.cancelledErrors.last?.code == ASExtensionError.userInteractionRequired.rawValue)
         #expect(responder.completedCredentials.isEmpty)
@@ -2359,11 +2388,11 @@ struct AutoFillExtensionTests {
         #expect(viewModel.searchResultItems.isEmpty)
         viewModel.searchQuery = ""
 
-        viewModel.select(bank, responder: responder)
+        await viewModel.select(bank, responder: responder)?.value
         #expect(responder.completedOneTimeCodes.isEmpty)
         #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
 
-        viewModel.select(github, responder: responder)
+        await viewModel.select(github, responder: responder)?.value
         let expected = try #require(try harness.store.totpCode(for: github, timestampSecs: oneTimeCodeTimestamp))
         #expect(responder.completedOneTimeCodes == [expected.code])
         #expect(responder.completedCredentials.isEmpty)
@@ -2531,7 +2560,7 @@ struct AutoFillExtensionTests {
             serviceIdentifiers: [ASCredentialServiceIdentifier(identifier: "unrelated.example", type: .domain)],
             responder: responder
         )
-        viewModel.select(moved, responder: responder)
+        await viewModel.select(moved, responder: responder)?.value
         #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
         viewModel.masterPassword = "MasterPassword!2026"
         await viewModel.verifyMasterPassword(responder: responder)
@@ -2659,7 +2688,7 @@ struct AutoFillExtensionTests {
             for: [ASCredentialServiceIdentifier(identifier: "unrelated.example", type: .domain)]
         )
         await controller.prepareTask?.value
-        viewModel.select(moved, responder: responder)
+        await viewModel.select(moved, responder: responder)?.value
         #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
         viewModel.masterPassword = "MasterPassword!2026"
         await viewModel.verifyMasterPassword(responder: responder)
@@ -3119,7 +3148,7 @@ struct AutoFillExtensionTests {
         let responder = MockExtensionResponder()
         let viewModel = AutoFillViewModel(store: harness.store)
         await viewModel.prepare(serviceIdentifiers: bankServices, responder: responder)
-        viewModel.select(bank, responder: responder)
+        await viewModel.select(bank, responder: responder)?.value
         #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
         #expect(harness.store.canVerifyWithBiometrics)
         return (viewModel, responder)
@@ -3283,7 +3312,7 @@ struct AutoFillExtensionTests {
         #expect(viewModel.masterPasswordPrompt == nil)
 
         await viewModel.prepare(serviceIdentifiers: Self.bankServices, responder: responder)
-        viewModel.select(Self.repromptBank(), responder: responder)
+        await viewModel.select(Self.repromptBank(), responder: responder)?.value
         #expect(responder.completedCredentials.isEmpty)
         #expect(viewModel.masterPasswordPrompt?.itemName == "Bank")
     }
@@ -3379,4 +3408,538 @@ struct AutoFillExtensionTests {
         #expect(harness.biometrics.authenticateCallCount == 1)
         #expect(viewModel.masterPasswordPrompt == nil)
     }
+}
+
+final class AutoFillManualSleep: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextId = 0
+    private var sleepers: [Int: CheckedContinuation<Void, any Error>] = [:]
+    private var requested: [Duration] = []
+    private var elapsed = 0
+
+    var clock: VaultStoreClock {
+        VaultStoreClock(now: { Date() }, sleep: { [self] duration in try await sleep(duration) })
+    }
+
+    var requestedDurations: [Duration] {
+        lock.withLock { requested }
+    }
+
+    var elapsedCount: Int {
+        lock.withLock { elapsed }
+    }
+
+    func sleep(_ duration: Duration) async throws {
+        let id = lock.withLock {
+            nextId += 1
+            requested.append(duration)
+            return nextId
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                let cancelled = lock.withLock {
+                    guard !Task.isCancelled else {
+                        return true
+                    }
+                    sleepers[id] = continuation
+                    return false
+                }
+                if cancelled {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let continuation = lock.withLock { sleepers.removeValue(forKey: id) }
+            continuation?.resume(throwing: CancellationError())
+        }
+    }
+
+    func elapse() {
+        let due = lock.withLock {
+            let due = Array(sleepers.values)
+            sleepers = [:]
+            elapsed += due.count
+            return due
+        }
+        due.forEach { $0.resume() }
+    }
+
+    func waitUntilSleeping() async throws {
+        for _ in 0..<2000 {
+            if lock.withLock({ !sleepers.isEmpty }) {
+                return
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        throw POSIXError(.ETIMEDOUT)
+    }
+}
+
+@Suite
+struct AutoFillRefreshBeforeFillTests {
+    private static let services = [ASCredentialServiceIdentifier(identifier: "github.com", type: .domain)]
+
+    private static func github(password: String = "LocalPassword", reprompt: UInt8? = nil) -> FfiVaultItem {
+        makeAutoFillLogin(
+            id: "gh-1",
+            name: "GitHub",
+            username: "octocat",
+            password: password,
+            uris: [("https://github.com", nil)],
+            reprompt: reprompt
+        )
+    }
+
+    private static func passwordRequest() -> ASPasswordCredentialRequest {
+        ASPasswordCredentialRequest(
+            credentialIdentity: ASPasswordCredentialIdentity(
+                serviceIdentifier: services[0],
+                user: "octocat",
+                recordIdentifier: "gh-1"
+            )
+        )
+    }
+
+    @MainActor
+    private static func waitUntilRefreshEnds(_ harness: AutoFillTestHarness) async throws {
+        for _ in 0..<2000 {
+            if harness.engine.refreshCallCount > 0 && !harness.store.syncInProgress {
+                return
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        throw POSIXError(.ETIMEDOUT)
+    }
+
+    @MainActor
+    private static func requestFill(
+        _ viewModel: AutoFillViewModel,
+        responder: MockExtensionResponder
+    ) -> Task<Void, Never> {
+        Task { @MainActor in
+            await viewModel.prepare(serviceIdentifiers: services, requestedRecordId: "gh-1", responder: responder)
+        }
+    }
+
+    @Test
+    @MainActor
+    func anUnchangedVaultFillsAtTheEndOfTheUnlockWithoutWaiting() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        await viewModel.prepare(serviceIdentifiers: Self.services, requestedRecordId: "gh-1", responder: responder)
+
+        #expect(harness.engine.refreshCallCount == 1)
+        #expect(responder.completedCredentials.map(\.password) == ["LocalPassword"])
+        #expect(sleep.elapsedCount == 0)
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test
+    @MainActor
+    func aChangeThatLandsInsideTheCapFillsTheNewPassword() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: responder)
+        try await sleep.waitUntilSleeping()
+        #expect(harness.store.status == .unlocked)
+        #expect(viewModel.isLoading)
+        #expect(responder.completedCredentials.isEmpty)
+        gate.open()
+        await fill.value
+
+        #expect(responder.completedCredentials.map(\.password) == ["ServerPassword"])
+        #expect(sleep.elapsedCount == 0)
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test
+    @MainActor
+    func aRefreshThatOutlastsTheCapFillsTheLocalPasswordAtTheCap() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: responder)
+        try await sleep.waitUntilSleeping()
+        #expect(sleep.requestedDurations == [AutoFillViewModel.refreshWaitCap])
+        #expect(responder.completedCredentials.isEmpty)
+        sleep.elapse()
+        await fill.value
+
+        #expect(responder.completedCredentials.map(\.password) == ["LocalPassword"])
+        gate.open()
+        try await Self.waitUntilRefreshEnds(harness)
+        #expect(responder.completedCredentials.count == 1)
+        #expect(responder.cancelledErrors.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func aFailedRefreshEndsTheWaitAtOnce() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshFailure = .Network(message: "offline")
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: responder)
+        try await sleep.waitUntilSleeping()
+        gate.open()
+        await fill.value
+
+        #expect(responder.completedCredentials.map(\.password) == ["LocalPassword"])
+        #expect(sleep.elapsedCount == 0)
+    }
+
+    @Test
+    @MainActor
+    func aPickWhileTheRefreshIsInFlightFillsTheNewPasswordWhenItLandsInsideTheCap() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        await viewModel.prepare(serviceIdentifiers: Self.services, responder: responder)
+        #expect(harness.store.status == .unlocked)
+        #expect(viewModel.matchedItems.map(\.login?.password) == ["LocalPassword"])
+        #expect(sleep.requestedDurations.isEmpty)
+
+        let pick = viewModel.select(Self.github(), responder: responder)
+        #expect(viewModel.isLoading)
+        try await sleep.waitUntilSleeping()
+        #expect(responder.completedCredentials.isEmpty)
+        gate.open()
+        await pick?.value
+
+        #expect(responder.completedCredentials.map(\.password) == ["ServerPassword"])
+        #expect(viewModel.matchedItems.map(\.login?.password) == ["ServerPassword"])
+        #expect(sleep.elapsedCount == 0)
+    }
+
+    @Test
+    @MainActor
+    func theNoInteractionPathAnswersAtOnceAndLeavesARefreshForTheNextRequest() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        try await harness.store.bootstrap()
+        try await harness.store.unlockWithBiometrics()
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        viewModel.provideCredentialWithoutUserInteraction(for: Self.passwordRequest(), responder: responder)
+
+        #expect(responder.completedCredentials.map(\.password) == ["LocalPassword"])
+        try await gate.waitUntilEntered()
+        #expect(sleep.requestedDurations.isEmpty)
+        gate.open()
+        try await Self.waitUntilRefreshEnds(harness)
+
+        viewModel.provideCredentialWithoutUserInteraction(for: Self.passwordRequest(), responder: responder)
+        #expect(responder.completedCredentials.map(\.password) == ["LocalPassword", "ServerPassword"])
+    }
+
+    @Test
+    @MainActor
+    func aHangingRefreshDelaysAPickByTheCapAndNoMore() async throws {
+        #expect(AutoFillViewModel.refreshWaitCap == .milliseconds(1500))
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+        await viewModel.prepare(serviceIdentifiers: Self.services, responder: responder)
+        try await gate.waitUntilEntered()
+        #expect(sleep.requestedDurations.isEmpty)
+
+        let pick = viewModel.select(Self.github(), responder: responder)
+        try await sleep.waitUntilSleeping()
+        #expect(sleep.requestedDurations == [AutoFillViewModel.refreshWaitCap])
+        #expect(responder.completedCredentials.isEmpty)
+        sleep.elapse()
+        await pick?.value
+
+        #expect(responder.completedCredentials.map(\.password) == ["LocalPassword"])
+        #expect(!viewModel.isLoading)
+        gate.open()
+        try await Self.waitUntilRefreshEnds(harness)
+        #expect(responder.completedCredentials.count == 1)
+    }
+
+    @Test
+    @MainActor
+    func aRepromptFlagTurnedOnByTheRefreshAsksForTheMasterPassword() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword", reprompt: 1)]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: responder)
+        try await sleep.waitUntilSleeping()
+        gate.open()
+        await fill.value
+
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(viewModel.masterPasswordPrompt?.itemName == "GitHub")
+
+        viewModel.masterPassword = "MasterPassword!2026"
+        await viewModel.verifyMasterPassword(responder: responder)
+        #expect(responder.completedCredentials.map(\.password) == ["ServerPassword"])
+    }
+
+    @Test
+    @MainActor
+    func aRefreshThatLandsAfterASecondRequestBeganAnswersNeither() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let first = MockExtensionResponder()
+        let second = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: first)
+        try await sleep.waitUntilSleeping()
+        await viewModel.prepare(serviceIdentifiers: Self.services, responder: second)
+        #expect(!viewModel.isLoading)
+        gate.open()
+        await fill.value
+        try await Self.waitUntilRefreshEnds(harness)
+
+        #expect(first.completedCredentials.isEmpty)
+        #expect(first.cancelledErrors.isEmpty)
+        #expect(second.completedCredentials.isEmpty)
+        #expect(second.cancelledErrors.isEmpty)
+        #expect(harness.engine.refreshCallCount == 1)
+        #expect(viewModel.matchedItems.map(\.login?.password) == ["ServerPassword"])
+    }
+
+    @Test
+    @MainActor
+    func aRefreshThatLandsAfterTheRequestWasCancelledCompletesNothing() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: responder)
+        try await sleep.waitUntilSleeping()
+        viewModel.cancel(responder: responder)
+        gate.open()
+        await fill.value
+        try await Self.waitUntilRefreshEnds(harness)
+
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
+        #expect(sleep.elapsedCount == 0)
+    }
+
+    private static func work(password: String = "WorkPassword") -> FfiVaultItem {
+        makeAutoFillLogin(
+            id: "gh-2",
+            name: "GitHub Work",
+            username: "hubot",
+            password: password,
+            uris: [("https://github.com", nil)]
+        )
+    }
+
+    @Test
+    @MainActor
+    func aPickDuringTheAutomaticWaitIsIgnoredAndTheRequestedRecordFills() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.work()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword"), Self.work(password: "WorkServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: responder)
+        try await sleep.waitUntilSleeping()
+        let pick = viewModel.select(Self.work(), responder: responder)
+        gate.open()
+        await fill.value
+        await pick?.value
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+
+        #expect(responder.completedCredentials.map(\.password) == ["ServerPassword"])
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test
+    @MainActor
+    func aSecondPickDuringAPickWaitSupersedesTheFirst() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github(), Self.work()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword"), Self.work(password: "WorkServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+        await viewModel.prepare(serviceIdentifiers: Self.services, responder: responder)
+
+        let first = viewModel.select(Self.github(), responder: responder)
+        try await sleep.waitUntilSleeping()
+        let second = viewModel.select(Self.work(), responder: responder)
+        await first?.value
+        #expect(viewModel.isLoading)
+        #expect(responder.completedCredentials.isEmpty)
+        gate.open()
+        await second?.value
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+
+        #expect(responder.completedCredentials.map(\.password) == ["WorkServerPassword"])
+        #expect(responder.cancelledErrors.isEmpty)
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test(.serialized, arguments: AutoFillRefreshWaitKind.allCases, AutoFillRefreshWaitEnding.allCases)
+    @MainActor
+    func cancelDuringAWaitLeavesNothingThatCompletesLater(
+        wait: AutoFillRefreshWaitKind,
+        ending: AutoFillRefreshWaitEnding
+    ) async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+        let pending: Task<Void, Never>?
+        switch wait {
+        case .automatic:
+            pending = Self.requestFill(viewModel, responder: responder)
+        case .pick:
+            await viewModel.prepare(serviceIdentifiers: Self.services, responder: responder)
+            pending = viewModel.select(Self.github(), responder: responder)
+        }
+        try await sleep.waitUntilSleeping()
+
+        viewModel.cancel(responder: responder)
+        switch ending {
+        case .refreshLands:
+            gate.open()
+        case .capExpires:
+            sleep.elapse()
+        }
+        await pending?.value
+        gate.open()
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.map(\.code) == [ASExtensionError.userCanceled.rawValue])
+        #expect(!viewModel.isLoading)
+    }
+
+    @Test
+    @MainActor
+    func anAutomaticWaitWhoseTaskIsCancelledLeavesNothingLoading() async throws {
+        let harness = try AutoFillTestHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [Self.github()]
+        harness.engine.refreshedItems = [Self.github(password: "ServerPassword")]
+        let gate = AutoFillCallGate()
+        defer { gate.open() }
+        harness.engine.refreshGate = gate
+        let sleep = AutoFillManualSleep()
+        let responder = MockExtensionResponder()
+        let viewModel = AutoFillViewModel(store: harness.store, clock: sleep.clock)
+
+        let fill = Self.requestFill(viewModel, responder: responder)
+        try await sleep.waitUntilSleeping()
+        #expect(viewModel.isLoading)
+        fill.cancel()
+        await fill.value
+
+        #expect(!viewModel.isLoading)
+        gate.open()
+        try await Self.waitUntilRefreshEnds(harness)
+        await Task.yield()
+        #expect(responder.completedCredentials.isEmpty)
+        #expect(responder.cancelledErrors.isEmpty)
+    }
+}
+
+enum AutoFillRefreshWaitKind: CaseIterable, Sendable {
+    case automatic
+    case pick
+}
+
+enum AutoFillRefreshWaitEnding: CaseIterable, Sendable {
+    case refreshLands
+    case capExpires
 }
