@@ -57,6 +57,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var verifyGate: OneShotGate?
     var syncGate: OneShotGate?
     var syncFailure: FfiError?
+    var sessionRefreshedBySync: FfiSessionTokens?
     var syncIfChangedGate: OneShotGate?
     var serverItems: [FfiVaultItem]?
     private(set) var syncIfChangedCallCount = 0
@@ -72,6 +73,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var assertPasskeyFailure: FfiError?
     private var trashMoveLog: [String] = []
     var sessionRefreshedByWrites: FfiSessionTokens?
+    var createItemFailure: FfiError?
     var nextItemNumber = 100
     var nextFolderNumber = 100
 
@@ -279,6 +281,9 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
             guard storedSessionTokens != nil else {
                 throw FfiError.Auth(message: "missing session")
             }
+            if let sessionRefreshedBySync {
+                storedSessionTokens = sessionRefreshedBySync
+            }
             if let syncFailure {
                 throw syncFailure
             }
@@ -411,6 +416,9 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
             try requireSessionEpoch(expectedEpoch)
             if let sessionRefreshedByWrites {
                 storedSessionTokens = sessionRefreshedByWrites
+            }
+            if let createItemFailure {
+                throw createItemFailure
             }
             nextItemNumber += 1
             let created = FfiVaultItem(
