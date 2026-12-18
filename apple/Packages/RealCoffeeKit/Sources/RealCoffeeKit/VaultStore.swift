@@ -1152,8 +1152,9 @@ public final class VaultStore {
                 try Self.adoptStoredSession(on: activeEngine, for: account, keychain: keychain, lock: lock)
             }
             try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
-            let summary = try operation(activeEngine)
-            try Self.saveRefreshedSession(from: activeEngine, for: account, keychain: keychain, lock: lock)
+            let summary = try Self.savingRefreshedSession(from: activeEngine, for: account, keychain: keychain, lock: lock) {
+                try operation(activeEngine)
+            }
             if activeEngine.status() == .unlocked {
                 let snapshot = try Self.loadUnlockedSnapshot(from: activeEngine)
                 return (summary, snapshot.profile, snapshot.lastSyncAt, snapshot)
@@ -1417,8 +1418,9 @@ public final class VaultStore {
         let result = try await runSessionBound { () -> (value: T, snapshot: UnlockedSnapshot) in
             try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
             try generation.require(epoch)
-            let value = try operation(captured)
-            try Self.saveRefreshedSession(from: activeEngine, for: account, keychain: keychain, lock: lock)
+            let value = try Self.savingRefreshedSession(from: activeEngine, for: account, keychain: keychain, lock: lock) {
+                try operation(captured)
+            }
             let snapshot = try Self.loadUnlockedSnapshot(from: activeEngine)
             return (value, snapshot)
         }
@@ -1795,6 +1797,24 @@ public final class VaultStore {
         } catch is SessionSuperseded {
             throw status == .signedOut ? FfiError.SignedOut : FfiError.VaultLocked
         }
+    }
+
+    private nonisolated static func savingRefreshedSession<T>(
+        from engine: any FfiVaultEngineProtocol,
+        for account: KeychainAccountMetadata?,
+        keychain: KeychainStore,
+        lock: UserKeyMutationLock,
+        _ operation: () throws -> T
+    ) throws -> T {
+        let value: T
+        do {
+            value = try operation()
+        } catch {
+            try? saveRefreshedSession(from: engine, for: account, keychain: keychain, lock: lock)
+            throw error
+        }
+        try saveRefreshedSession(from: engine, for: account, keychain: keychain, lock: lock)
+        return value
     }
 
     private nonisolated static func saveRefreshedSession(
