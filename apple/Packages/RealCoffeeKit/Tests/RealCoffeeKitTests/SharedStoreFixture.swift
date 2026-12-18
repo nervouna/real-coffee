@@ -160,6 +160,24 @@ final class InProcessCrossProcessNotifier: CrossProcessNotifying, @unchecked Sen
     }
 }
 
+final class EngineOpenings: @unchecked Sendable {
+    private let lock = NSLock()
+    private let engines: [MockVaultEngine]
+    private var opened = 0
+
+    init(_ engines: [MockVaultEngine]) {
+        precondition(!engines.isEmpty)
+        self.engines = engines
+    }
+
+    func next() -> MockVaultEngine {
+        lock.withLock {
+            defer { opened += 1 }
+            return engines[min(opened, engines.count - 1)]
+        }
+    }
+}
+
 @MainActor
 struct SharedStoreFixture {
     let tempDir: URL
@@ -185,6 +203,16 @@ struct SharedStoreFixture {
         notifier: (any CrossProcessNotifying)? = nil,
         legacyDirectories: [URL] = []
     ) -> VaultStore {
+        makeStore(opening: [engine], factoryGate: factoryGate, notifier: notifier, legacyDirectories: legacyDirectories)
+    }
+
+    func makeStore(
+        opening engines: [MockVaultEngine],
+        factoryGate: OneShotGate? = nil,
+        notifier: (any CrossProcessNotifying)? = nil,
+        legacyDirectories: [URL] = []
+    ) -> VaultStore {
+        let openings = EngineOpenings(engines)
         var environment = AppEnvironment(
             keychainService: "io.damao.realcoffee.test",
             storagePaths: StoragePaths(baseDirectory: tempDir, source: .custom)
@@ -203,8 +231,9 @@ struct SharedStoreFixture {
             biometricAuthenticator: biometrics,
             userDefaults: defaults,
             engineFactory: { _, _, _, _ in
+                let opened = openings.next()
                 factoryGate?.pass()
-                return engine
+                return opened
             },
             crossProcessNotifier: notifier
         )
