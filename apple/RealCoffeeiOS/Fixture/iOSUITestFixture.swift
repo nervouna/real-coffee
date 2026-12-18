@@ -7,6 +7,7 @@ enum iOSUITestFixture {
     static let launchArgument = "-rcUITestFixture"
     static let loginName = "Fixture Login"
     static let cardName = "Fixture Card"
+    static let noteName = "Fixture Note"
     static let username = "alice@example.com"
     static let password = "Str0ng!Pass#99"
     static let webAddress = "https://example.com/login"
@@ -105,6 +106,27 @@ enum iOSUITestFixture {
                     expYear: "2029",
                     code: "123"
                 ),
+                identity: nil,
+                sshKey: nil,
+                passwordHistory: [],
+                collectionIds: [],
+                revisionDate: nil,
+                creationDate: nil,
+                deletedDate: nil
+            ),
+            FfiVaultItem(
+                id: "fixture-note",
+                organizationId: nil,
+                folderId: nil,
+                cipherType: .secureNote,
+                name: noteName,
+                notes: "Door code 4821",
+                favorite: false,
+                reprompt: nil,
+                fields: [],
+                login: nil,
+                secureNote: FfiVaultSecureNote(noteType: 0),
+                card: nil,
                 identity: nil,
                 sshKey: nil,
                 passwordHistory: [],

@@ -55,4 +55,32 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertTrue(app.buttons["Number"].waitForExistence(timeout: 10))
         attachScreenshot("card")
     }
+
+    func testSecureNoteScreenshot() {
+        openItem("Fixture Note")
+        XCTAssertTrue(app.staticTexts["Secure Note"].waitForExistence(timeout: 10))
+        attachScreenshot("note")
+    }
+
+    func testLoginStatesNameAndTypeOnce() {
+        openItem("Fixture Login")
+        assertNameAndTypeOnce(name: "Fixture Login", type: "Login")
+    }
+
+    func testCardStatesNameAndTypeOnce() {
+        openItem("Fixture Card")
+        XCTAssertTrue(app.buttons["Number"].waitForExistence(timeout: 10))
+        assertNameAndTypeOnce(name: "Fixture Card", type: "Card")
+    }
+
+    func testSecureNoteStatesNameAndTypeOnce() {
+        openItem("Fixture Note")
+        assertNameAndTypeOnce(name: "Fixture Note", type: "Secure Note")
+    }
+
+    private func assertNameAndTypeOnce(name: String, type: String) {
+        XCTAssertTrue(app.staticTexts[type].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1)
+        XCTAssertEqual(app.staticTexts.matching(identifier: type).count, 1)
+    }
 }
