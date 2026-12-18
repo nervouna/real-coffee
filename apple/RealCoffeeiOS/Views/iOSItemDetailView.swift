@@ -273,6 +273,7 @@ struct iOSItemDetailView: View {
                         label: field.name ?? "Field",
                         value: field.value ?? "",
                         isSecret: field.fieldType == .hidden,
+                        isCopyable: field.fieldType != .boolean,
                         largeType: splitViewModel.iOSLargeTypeAction("field-\(index)", item: item, store: store)
                     ) { value in
                         clipboardBanner.copySensitive(
@@ -288,19 +289,26 @@ struct iOSItemDetailView: View {
 
         if let notes = item.notes, !notes.isEmpty {
             Section {
-                Text(notes)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
+                let copyNotes = {
                     clipboardBanner.copySensitive(
                         notes,
                         label: "Notes",
                         forItemId: item.id,
                         store: store
                     )
-                } label: {
-                    Label("Copy Notes", systemImage: "doc.on.doc")
                 }
+                iOSDetailRowTap(
+                    menu: iOSDetailRowMenu(value: notes),
+                    title: "Notes",
+                    spokenValue: notes,
+                    handlers: iOSDetailRowMenuHandlers(copy: copyNotes)
+                ) {
+                    Text(notes)
+                }
+                .detailRowMenu(
+                    iOSDetailRowMenu(value: notes),
+                    handlers: iOSDetailRowMenuHandlers(copy: copyNotes)
+                )
             } header: {
                 Text("Notes")
             }
@@ -527,19 +535,14 @@ private struct iOSLoginDetailSections: View {
             Section("Websites") {
                 ForEach(Array(login.uris.enumerated()), id: \.offset) { _, entry in
                     if let uri = entry.uri, !uri.isEmpty {
-                        HStack {
+                        iOSDetailRowTap(
+                            menu: iOSDetailRowMenu(kind: .link, value: uri),
+                            title: "Website",
+                            spokenValue: uri,
+                            handlers: iOSDetailRowMenuHandlers(copy: { copyWebsite(uri) })
+                        ) {
                             Text(uri)
                                 .lineLimit(2)
-                            Spacer()
-                            if let parsed = URL(string: uri), parsed.scheme != nil {
-                                Link(destination: parsed) {
-                                    Image(systemName: "arrow.up.right.square")
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                            iOSCopyButton {
-                                copyWebsite(uri)
-                            }
                         }
                         .detailRowMenu(
                             iOSDetailRowMenu(kind: .link, value: uri),
@@ -610,24 +613,18 @@ private struct iOSEndpointRow: View {
     let uri: String
 
     var body: some View {
-        HStack {
+        iOSDetailRowTap(
+            menu: iOSDetailRowMenu(kind: .link, value: uri),
+            title: "Endpoint",
+            spokenValue: uri,
+            handlers: iOSDetailRowMenuHandlers(copy: copyEndpoint)
+        ) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Endpoint")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Text(uri)
                     .lineLimit(2)
-            }
-            Spacer()
-            if let parsed = URL(string: uri), parsed.scheme != nil {
-                Link(destination: parsed) {
-                    Image(systemName: "arrow.up.right.square")
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Open URL")
-            }
-            iOSCopyButton {
-                copyEndpoint()
             }
         }
         .detailRowMenu(
@@ -798,40 +795,44 @@ private struct iOSTotpCodeRow: View {
                 let progress = totp.periodSeconds > 0
                     ? Double(totp.remainingSeconds) / Double(totp.periodSeconds)
                     : 0
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Verification Code (TOTP)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(formatTotp(totp.code))
-                            .font(.system(.title3, design: .monospaced).weight(.semibold))
-                            .textSelection(.enabled)
-                    }
-
-                    Spacer()
-
-                    ZStack {
-                        Circle()
-                            .stroke(Color.secondary.opacity(0.2), lineWidth: 3)
-                        Circle()
-                            .trim(from: 0, to: progress)
-                            .stroke(
-                                totp.remainingSeconds <= 5 ? Color.red : Color.accentColor,
-                                style: StrokeStyle(lineWidth: 3, lineCap: .round)
-                            )
-                            .rotationEffect(.degrees(-90))
-                        Text("\(totp.remainingSeconds)")
-                            .font(.caption2.monospacedDigit())
-                    }
-                    .frame(width: 28, height: 28)
-
-                    iOSCopyButton {
+                iOSDetailRowTap(
+                    menu: iOSDetailRowMenu(value: totp.code),
+                    title: "Verification Code",
+                    spokenValue: formatTotp(totp.code),
+                    handlers: iOSDetailRowMenuHandlers(copy: {
                         try? clipboardBanner.copyTotp(
                             for: item,
                             timestampSecs: timestamp,
                             store: store,
                             now: context.date
                         )
+                    })
+                ) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Verification Code (TOTP)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text(formatTotp(totp.code))
+                                .font(.system(.title3, design: .monospaced).weight(.semibold))
+                        }
+
+                        Spacer()
+
+                        ZStack {
+                            Circle()
+                                .stroke(Color.secondary.opacity(0.2), lineWidth: 3)
+                            Circle()
+                                .trim(from: 0, to: progress)
+                                .stroke(
+                                    totp.remainingSeconds <= 5 ? Color.red : Color.accentColor,
+                                    style: StrokeStyle(lineWidth: 3, lineCap: .round)
+                                )
+                                .rotationEffect(.degrees(-90))
+                            Text("\(totp.remainingSeconds)")
+                                .font(.caption2.monospacedDigit())
+                        }
+                        .frame(width: 28, height: 28)
                     }
                 }
             } else {
@@ -880,19 +881,27 @@ private struct iOSSshPrivateKeyRow: View {
 
     var body: some View {
         let revealed = actions.revealedPrivateKey
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Private Key")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text(revealed ?? "••••••••••••")
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
+        HStack(alignment: .center, spacing: 0) {
+            iOSDetailRowTap(
+                menu: iOSDetailRowMenu(value: revealed ?? hiddenValueMask, isSecret: true, isRevealed: revealed != nil),
+                title: "Private Key",
+                spokenValue: revealed ?? "hidden",
+                handlers: iOSDetailRowMenuHandlers(copy: {
+                    Task {
+                        await actions.copyPrivateKeyWithoutRevealing()
+                    }
+                })
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Private Key")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(revealed ?? hiddenValueMask)
+                        .font(.system(.body, design: .monospaced))
+                }
             }
 
-            Spacer()
-
-            Button {
+            iOSRevealButton(isRevealed: revealed != nil) {
                 if revealed != nil {
                     actions.hidePrivateKey()
                 } else {
@@ -900,19 +909,26 @@ private struct iOSSshPrivateKeyRow: View {
                         _ = await actions.revealPrivateKey()
                     }
                 }
-            } label: {
-                Image(systemName: revealed != nil ? "eye.slash" : "eye")
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel(revealed != nil ? "Hide" : "Reveal")
-
-            if revealed != nil {
-                iOSCopyButton {
-                    actions.copyPrivateKey()
-                }
             }
         }
+    }
+}
+
+private let hiddenValueMask = "••••••••••••"
+
+private struct iOSRevealButton: View {
+    let isRevealed: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: isRevealed ? "eye.slash" : "eye")
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(isRevealed ? "Hide" : "Reveal")
     }
 }
 
@@ -920,78 +936,59 @@ private struct iOSDetailFieldRow: View {
     let label: String
     let value: String
     let isSecret: Bool
+    var isCopyable: Bool = true
     var monospace: Bool = false
     var largeType: (() -> Void)?
     let onCopy: (String) -> Void
     @State private var isRevealed = false
 
-    var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text(displayValue)
-                    .font(monospace ? .system(.body, design: .monospaced) : .body)
-            }
+    private var menu: iOSDetailRowMenu {
+        iOSDetailRowMenu(
+            value: isCopyable ? value : "",
+            isSecret: isSecret,
+            isRevealed: isRevealed,
+            offersLargeType: largeType != nil
+        )
+    }
 
-            Spacer()
+    private var handlers: iOSDetailRowMenuHandlers {
+        iOSDetailRowMenuHandlers(
+            copy: { onCopy(value) },
+            toggleReveal: { isRevealed.toggle() },
+            showInLargeType: largeType
+        )
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 0) {
+            iOSDetailRowTap(
+                menu: menu,
+                title: label,
+                spokenValue: isSecret && !isRevealed ? "hidden" : value,
+                handlers: handlers
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(displayValue)
+                        .font(monospace ? .system(.body, design: .monospaced) : .body)
+                }
+            }
 
             if isSecret {
-                Button {
+                iOSRevealButton(isRevealed: isRevealed) {
                     isRevealed.toggle()
-                } label: {
-                    Image(systemName: isRevealed ? "eye.slash" : "eye")
-                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(isRevealed ? "Hide" : "Reveal")
-            }
-
-            iOSCopyButton {
-                onCopy(value)
             }
         }
-        .detailRowMenu(
-            iOSDetailRowMenu(
-                value: value,
-                isSecret: isSecret,
-                isRevealed: isRevealed,
-                offersLargeType: largeType != nil
-            ),
-            handlers: iOSDetailRowMenuHandlers(
-                copy: { onCopy(value) },
-                toggleReveal: { isRevealed.toggle() },
-                showInLargeType: largeType
-            )
-        )
+        .detailRowMenu(menu, handlers: handlers)
     }
 
     private var displayValue: String {
         if !isSecret || isRevealed {
             return value
         }
-        return "••••••••••••"
-    }
-}
-
-private struct iOSCopyButton: View {
-    let action: () -> Void
-    @State private var didCopy = false
-
-    var body: some View {
-        Button {
-            action()
-            didCopy = true
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(1.5))
-                didCopy = false
-            }
-        } label: {
-            Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                .foregroundStyle(didCopy ? .green : .secondary)
-        }
-        .buttonStyle(.borderless)
-        .accessibilityLabel("Copy")
+        return hiddenValueMask
     }
 }

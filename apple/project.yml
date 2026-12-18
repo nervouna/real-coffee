@@ -251,6 +251,19 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+  RealCoffeeiOSUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: RealCoffeeiOSUITests
+    dependencies:
+      - target: RealCoffeeiOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.ios.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
 schemes:
   RealCoffee:
     build:
@@ -271,7 +284,9 @@ schemes:
         RealCoffeeiOSAutoFill: all
         RealCoffeeiOSTests: [test]
         RealCoffeeiOSAutoFillTests: [test]
+        RealCoffeeiOSUITests: [test]
     test:
       targets:
         - RealCoffeeiOSTests
         - RealCoffeeiOSAutoFillTests
+        - RealCoffeeiOSUITests

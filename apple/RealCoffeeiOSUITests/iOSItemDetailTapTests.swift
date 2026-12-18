@@ -1,0 +1,58 @@
+import XCTest
+
+final class iOSItemDetailTapTests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func setUp() {
+        continueAfterFailure = false
+        app = XCUIApplication()
+        app.launchArguments = ["-rcUITestFixture"]
+        app.launch()
+    }
+
+    private func openItem(_ name: String) {
+        let row = app.staticTexts[name]
+        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        row.tap()
+        XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 10))
+    }
+
+    private func attachScreenshot(_ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testTappingAUsernameRowCopiesItAndShowsTheBanner() {
+        openItem("Fixture Login")
+        let username = app.buttons["Username"]
+        XCTAssertTrue(username.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["Username copied"].exists)
+        username.tap()
+        XCTAssertTrue(app.staticTexts["Username copied"].waitForExistence(timeout: 5))
+    }
+
+    func testTappingTheEyeRevealsThePasswordWithoutCopying() {
+        openItem("Fixture Login")
+        let reveal = app.buttons["Reveal"]
+        XCTAssertTrue(reveal.waitForExistence(timeout: 10))
+        reveal.tap()
+        XCTAssertTrue(app.staticTexts["Str0ng!Pass#99"].waitForExistence(timeout: 5))
+        let banner = app.staticTexts["Password copied"]
+        XCTAssertFalse(banner.waitForExistence(timeout: 2))
+        XCTAssertTrue(app.buttons["Hide"].exists)
+    }
+
+    func testLoginScreenshot() {
+        openItem("Fixture Login")
+        XCTAssertTrue(app.buttons["Website"].firstMatch.waitForExistence(timeout: 10))
+        attachScreenshot("login")
+    }
+
+    func testCardScreenshot() {
+        openItem("Fixture Card")
+        XCTAssertTrue(app.buttons["Number"].waitForExistence(timeout: 10))
+        attachScreenshot("card")
+    }
+}

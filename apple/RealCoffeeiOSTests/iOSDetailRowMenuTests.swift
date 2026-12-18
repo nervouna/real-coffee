@@ -64,4 +64,31 @@ struct iOSDetailRowMenuTests {
         let plain = iOSDetailRowMenu(value: "4111", offersLargeType: true)
         #expect(plain.actions == [.copy, .showInLargeType])
     }
+
+    @Test
+    func tappingAWebsiteWithAnHttpOrHttpsAddressOpensIt() {
+        #expect(iOSDetailRowMenu(kind: .link, value: "https://example.com").tapAction == .open)
+        #expect(iOSDetailRowMenu(kind: .link, value: "http://example.com").tapAction == .open)
+        #expect(iOSDetailRowMenu(kind: .link, value: "HTTPS://example.com").tapAction == .open)
+    }
+
+    @Test
+    func tappingAWebsiteWithAnyOtherStringCopiesIt() {
+        #expect(iOSDetailRowMenu(kind: .link, value: "ssh://host").tapAction == .copy)
+        #expect(iOSDetailRowMenu(kind: .link, value: "ftp://host").tapAction == .copy)
+        #expect(iOSDetailRowMenu(kind: .link, value: "example.com").tapAction == .copy)
+        #expect(iOSDetailRowMenu(kind: .link, value: "androidapp://io.example").tapAction == .copy)
+    }
+
+    @Test
+    func tappingAFieldCopiesEvenWhenTheValueIsAWebAddressOrHidden() {
+        #expect(iOSDetailRowMenu(kind: .field, value: "https://example.com").tapAction == .copy)
+        #expect(iOSDetailRowMenu(value: "hunter2", isSecret: true, isRevealed: false).tapAction == .copy)
+    }
+
+    @Test
+    func tappingARowWithoutAValueDoesNothing() {
+        #expect(iOSDetailRowMenu(value: "").tapAction == nil)
+        #expect(iOSDetailRowMenu(kind: .link, value: "").tapAction == nil)
+    }
 }

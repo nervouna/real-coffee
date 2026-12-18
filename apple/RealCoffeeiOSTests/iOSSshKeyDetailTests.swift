@@ -81,6 +81,43 @@ struct iOSSshKeyDetailTests {
 
     @Test
     @MainActor
+    func tappingAHiddenPrivateKeyCopiesItWithoutRevealingIt() async throws {
+        let (harness, viewModel, item) = try await Self.harness(reprompt: false)
+        defer { harness.cleanup() }
+        let banner = ClipboardBannerController()
+        let actions = iOSSshKeyActions(
+            store: harness.store,
+            splitViewModel: viewModel,
+            clipboardBanner: banner,
+            item: item
+        )
+
+        await actions.copyPrivateKeyWithoutRevealing()
+        #expect(harness.pasteboard.string == Self.privateKey)
+        #expect(banner.copiedLabel == "Private Key")
+        #expect(actions.revealedPrivateKey == nil)
+    }
+
+    @Test
+    @MainActor
+    func tappingAHiddenPrivateKeyBehindAnUnansweredRepromptCopiesNothing() async throws {
+        let (harness, viewModel, item) = try await Self.harness(reprompt: true)
+        defer { harness.cleanup() }
+        let banner = ClipboardBannerController()
+        let actions = iOSSshKeyActions(
+            store: harness.store,
+            splitViewModel: viewModel,
+            clipboardBanner: banner,
+            item: item
+        )
+
+        await actions.copyPrivateKeyWithoutRevealing()
+        #expect(harness.pasteboard.string == nil)
+        #expect(!banner.isVisible)
+    }
+
+    @Test
+    @MainActor
     func aRepromptItemExposesNoSshValueUntilTheRepromptSucceeds() async throws {
         let (harness, viewModel, item) = try await Self.harness(reprompt: true)
         defer { harness.cleanup() }
