@@ -434,23 +434,8 @@ private struct iOSVaultItemRow: View {
                 .frame(width: 28)
                 .accessibilityLabel(iOSVaultRowAppearance.typeLabel(of: item))
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(item.name)
-                        .font(.body.weight(.medium))
-                        .lineLimit(1)
-                    if item.favorite {
-                        Image(systemName: "star.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.yellow)
-                    }
-                }
-
-                Text(subtitle ?? " ")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            VaultRowLabel(item: item, subtitle: subtitle, subtitleStyle: .secondary)
+                .font(.body)
 
             Spacer()
 
