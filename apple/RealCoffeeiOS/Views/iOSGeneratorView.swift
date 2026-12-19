@@ -20,6 +20,19 @@ struct iOSGeneratorView: View {
         _viewModel = State(initialValue: GeneratorViewModel(defaults: defaults))
     }
 
+    private var longestValueLength: Int {
+        switch viewModel.mode {
+        case .password:
+            return GeneratorViewModel.lengthRange.upperBound
+        case .passphrase:
+            let words = GeneratorViewModel.wordCountRange.upperBound
+            let longestWordLength = 9
+            let separators = words - 1
+            let extraDigit = 1
+            return words * longestWordLength + separators + extraDigit
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -38,10 +51,10 @@ struct iOSGeneratorView: View {
                 Section("Generated Output") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .center, spacing: 10) {
-                            Text(viewModel.generatedValue)
-                                .font(.system(.title3, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            GeneratorOutputText(
+                                value: viewModel.generatedValue,
+                                reservedLength: longestValueLength
+                            )
 
                             Button {
                                 viewModel.regenerate()
@@ -119,6 +132,7 @@ struct iOSGeneratorView: View {
     private var passwordControls: some View {
         Section("Length") {
             Stepper("Length: \(viewModel.length)", value: $viewModel.length, in: 8...128)
+                .accessibilityIdentifier("generatorLengthStepper")
             Slider(
                 value: Binding(
                     get: { Double(viewModel.length) },
@@ -127,6 +141,7 @@ struct iOSGeneratorView: View {
                 in: 8...64,
                 step: 1
             )
+            .accessibilityIdentifier("generatorLengthSlider")
         }
         .onChange(of: viewModel.length) { _, _ in viewModel.regenerate() }
 
@@ -174,6 +189,7 @@ struct iOSGeneratorView: View {
     private var passphraseControls: some View {
         Section("Passphrase Options") {
             Stepper("Words: \(viewModel.wordCount)", value: $viewModel.wordCount, in: 3...20)
+                .accessibilityIdentifier("generatorWordsStepper")
                 .onChange(of: viewModel.wordCount) { _, _ in viewModel.regenerate() }
 
             Slider(
@@ -200,5 +216,42 @@ struct iOSGeneratorView: View {
             Toggle("Include a number", isOn: $viewModel.includeNumber)
                 .onChange(of: viewModel.includeNumber) { _, _ in viewModel.regenerate() }
         }
+    }
+}
+
+private struct GeneratorOutputText: UIViewRepresentable {
+    let value: String
+    let reservedLength: Int
+    @ScaledMetric(relativeTo: .title3) var fontSize: CGFloat = 20
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = false
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.accessibilityIdentifier = "generatorOutput"
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        guard view.text != value || view.font != font else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byCharWrapping
+        view.attributedText = NSAttributedString(
+            string: value,
+            attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph]
+        )
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, let font = uiView.font else { return nil }
+        let characterWidth = ("W" as NSString).size(withAttributes: [.font: font]).width
+        let columns = max(1, floor((width - 1) / characterWidth))
+        let lines = ceil(CGFloat(reservedLength) / columns)
+        return CGSize(width: width, height: lines * ceil(font.lineHeight))
     }
 }
