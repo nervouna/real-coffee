@@ -51,17 +51,23 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         Int(stepper.label.filter(\.isNumber)) ?? 0
     }
 
+    private func offsetsBelowTheOutputHeader() -> (slider: CGFloat, stepper: CGFloat, height: CGFloat) {
+        let header = app.staticTexts["Generated Output"].frame.minY
+        let slider = lengthSlider().frame
+        return (slider.minY - header, lengthStepper().frame.minY - header, slider.height)
+    }
+
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() {
         setLength(8)
-        let shortSlider = lengthSlider().frame
-        let shortStepper = lengthStepper().frame
+        let short = offsetsBelowTheOutputHeader()
         attachScreenshot("generator-length-8")
 
         setLength(128)
-        XCTAssertEqual(lengthSlider().frame.minY, shortSlider.minY, accuracy: 0.5)
-        XCTAssertEqual(lengthSlider().frame.height, shortSlider.height, accuracy: 0.5)
-        XCTAssertEqual(lengthStepper().frame.minY, shortStepper.minY, accuracy: 0.5)
         attachScreenshot("generator-length-max")
+        let long = offsetsBelowTheOutputHeader()
+        XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
+        XCTAssertEqual(long.stepper, short.stepper, accuracy: 0.5)
+        XCTAssertEqual(long.height, short.height, accuracy: 0.5)
     }
 
     func testSliderPositionHoldsWhileTheSliderIsDragged() {

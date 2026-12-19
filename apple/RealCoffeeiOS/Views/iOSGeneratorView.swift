@@ -20,6 +20,17 @@ struct iOSGeneratorView: View {
         _viewModel = State(initialValue: GeneratorViewModel(defaults: defaults))
     }
 
+    private var longestValue: String {
+        switch viewModel.mode {
+        case .password:
+            return String(repeating: "W", count: GeneratorViewModel.lengthRange.upperBound)
+        case .passphrase:
+            let word = String(repeating: "W", count: 10)
+            let words = Array(repeating: word, count: GeneratorViewModel.wordCountRange.upperBound)
+            return words.joined(separator: "-") + "\n"
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -38,10 +49,15 @@ struct iOSGeneratorView: View {
                 Section("Generated Output") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .center, spacing: 10) {
-                            Text(viewModel.generatedValue)
-                                .font(.system(.title3, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            ZStack(alignment: .topLeading) {
+                                Text(longestValue)
+                                    .hidden()
+                                    .accessibilityHidden(true)
+                                Text(viewModel.generatedValue)
+                                    .textSelection(.enabled)
+                            }
+                            .font(.system(.title3, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                             Button {
                                 viewModel.regenerate()
