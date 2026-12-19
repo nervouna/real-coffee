@@ -258,8 +258,11 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
     }
 
     private(set) var unlockWithUserKeyCallCount = 0
+    var userKeyUnlockGates: [AutoFillCallGate] = []
 
     func unlockWithUserKey(bytes: Data) throws {
+        let gate = withLock { userKeyUnlockGates.isEmpty ? nil : userKeyUnlockGates.removeFirst() }
+        gate?.pass()
         try withLock {
             unlockWithUserKeyCallCount += 1
             guard currentStatus != .signedOut else { throw FfiError.SignedOut }

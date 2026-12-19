@@ -292,19 +292,52 @@ struct AutoFillAppKeyTests {
     }
 
     @Test
-    func invariant1KeyForARequestSupersededInAReusedProcessIsDiscarded() async throws {
-        let gate = AutoFillCallGate()
-        let rig = try await AppKeyRig(app: { FakeApp(account: $0, key: $1, gate: gate) })
+    func invariant1KeyForARequestSupersededInAReusedProcessChangesNothingWhenTheCurrentRequestResolvesFirst() async throws {
+        let supersededTake = AutoFillCallGate()
+        let rig = try await AppKeyRig(app: { FakeApp(account: $0, key: $1) })
         defer { rig.tearDown() }
         rig.harness.biometrics.nextResult = .failure(.cancelled)
+        rig.harness.engine.userKeyUnlockGates = [supersededTake]
 
         rig.requestPassword()
         let superseded = try #require(rig.controller.prepareTask)
-        try await gate.waitUntilEntered()
+        try await supersededTake.waitUntilEntered()
         rig.requestPassword()
         let current = try #require(rig.controller.prepareTask)
-        gate.open()
+        await current.value
+
+        #expect(rig.harness.store.status == .unlocked)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        #expect(rig.harness.biometrics.callCount == 0)
+
+        supersededTake.open()
         await superseded.value
+
+        #expect(rig.harness.store.status == .unlocked)
+        #expect(rig.harness.engine.status() == .unlocked)
+        #expect(rig.responder.completedCredentials.map(\.password) == ["QuickPassword"])
+        #expect(rig.harness.engine.unlockWithUserKeyCallCount == 2)
+        #expect(rig.harness.biometrics.callCount == 0)
+    }
+
+    @Test
+    func invariant1KeyForARequestSupersededInAReusedProcessIsDiscardedWhenItResolvesFirst() async throws {
+        let supersededTake = AutoFillCallGate()
+        let currentTake = AutoFillCallGate()
+        let rig = try await AppKeyRig(app: { FakeApp(account: $0, key: $1) })
+        defer { rig.tearDown() }
+        rig.harness.biometrics.nextResult = .failure(.cancelled)
+        rig.harness.engine.userKeyUnlockGates = [supersededTake, currentTake]
+
+        rig.requestPassword()
+        let superseded = try #require(rig.controller.prepareTask)
+        try await supersededTake.waitUntilEntered()
+        rig.requestPassword()
+        let current = try #require(rig.controller.prepareTask)
+        try await currentTake.waitUntilEntered()
+        supersededTake.open()
+        await superseded.value
+        currentTake.open()
         await current.value
 
         rig.expectLockedWithNothingCompleted()
