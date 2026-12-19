@@ -24,7 +24,8 @@ enum iOSUITestFixture {
     }
 
     static func filler() -> [FfiVaultItem] {
-        (1...15).map { index in
+        let trashedNoteIndex = 16
+        return (1...trashedNoteIndex).map { index in
             FfiVaultItem(
                 id: "fixture-filler-\(index)",
                 organizationId: nil,
@@ -44,7 +45,7 @@ enum iOSUITestFixture {
                 collectionIds: [],
                 revisionDate: nil,
                 creationDate: nil,
-                deletedDate: nil
+                deletedDate: index == trashedNoteIndex ? "2026-12-05T01:00:00Z" : nil
             )
         }
     }

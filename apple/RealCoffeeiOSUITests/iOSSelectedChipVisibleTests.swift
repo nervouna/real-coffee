@@ -30,7 +30,7 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         let deadline = Date().addingTimeInterval(5)
         repeat {
             let frame = element.frame
-            if element.isHittable && frame.minX >= bar.minX && frame.maxX <= bar.maxX {
+            if frame.minX >= bar.minX && frame.maxX <= bar.maxX && element.isHittable {
                 return true
             }
             Thread.sleep(forTimeInterval: 0.25)
@@ -56,6 +56,28 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         openItemAndGoBack("Fixture Card")
         XCTAssertTrue(chip("Cards").waitForExistence(timeout: 10))
         XCTAssertTrue(isFullyVisible(chip("Cards")))
+    }
+
+    func testReturningFromAnItemRevealsTheManuallyScrolledAwayLastChip() {
+        app.terminate()
+        app.launchArguments = ["-rcUITestLongFixture"]
+        app.launch()
+        scrollBarToEnd()
+        let trash = chip("Trash")
+        XCTAssertTrue(isFullyVisible(trash))
+        trash.tap()
+        let trashedNote = app.staticTexts["Filler Note 16"]
+        XCTAssertTrue(trashedNote.waitForExistence(timeout: 10))
+
+        let bar = filterBar()
+        for _ in 0..<4 { bar.swipeRight() }
+        XCTAssertTrue(isFullyVisible(chip("All")))
+        XCTAssertFalse(trash.frame.intersects(bar.frame))
+        XCTAssertTrue(trashedNote.isHittable)
+
+        openItemAndGoBack("Filler Note 16")
+        XCTAssertTrue(trashedNote.waitForExistence(timeout: 10))
+        XCTAssertTrue(isFullyVisible(chip("Trash")))
     }
 
     func testSelectingAChipScrollsItFullyIntoView() {
