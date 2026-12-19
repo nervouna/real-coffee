@@ -1,4 +1,5 @@
 import { CARD_FIELD_KINDS, type CardFieldKind } from "../shared/card.ts";
+import { authenticationHint } from "./authFields.ts";
 
 export type CardControl = HTMLInputElement | HTMLSelectElement;
 
@@ -25,6 +26,9 @@ export function cardFieldKind(control: CardControl): CardFieldKind | null {
   if (autocomplete && autocomplete !== "on" && autocomplete !== "off") {
     const token = autocomplete.replace(/^(?:section-\S+\s+)?(?:(?:billing|shipping)\s+)?/, "");
     return CARD_FIELD_KINDS.find((kind) => token === kind) ?? null;
+  }
+  if (control instanceof HTMLInputElement && authenticationHint(control)) {
+    return null;
   }
   const placeholder = control.getAttribute("placeholder") ?? "";
   const metadata = [

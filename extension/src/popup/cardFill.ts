@@ -24,11 +24,11 @@ function validField(field: unknown): field is CardField {
 }
 
 async function queryFields(env: PopupEnvironment, tabId: number, frame: TabFrame | CardFrame): Promise<CardField[]> {
-  if (!frame.documentId) {
+  if (!Number.isSafeInteger(frame.frameId) || frame.frameId < 0 || !frame.documentId) {
     return [];
   }
   try {
-    const answer = await env.sendCardMessage(tabId, frame.documentId, {
+    const answer = await env.sendCardMessage(tabId, frame.frameId, frame.documentId, {
       type: "content:cardFields",
       url: frame.url,
     });
@@ -123,7 +123,7 @@ export async function fillCardFrames(
       return 0;
     }
     try {
-      const answer = await env.sendCardMessage(tabId, frame.documentId, {
+      const answer = await env.sendCardMessage(tabId, frame.frameId, frame.documentId, {
         type: "content:fillCard",
         url: frame.url,
         fields,

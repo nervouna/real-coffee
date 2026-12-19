@@ -156,7 +156,7 @@ export interface PopupEnvironment {
   ): Promise<RuntimeResponseFor<K>>;
   getActiveTab(): Promise<ActiveTabInfo>;
   getTabFrames(tabId: number): Promise<TabFrame[]>;
-  sendCardMessage(tabId: number, documentId: string, message: CardMessage): Promise<unknown>;
+  sendCardMessage(tabId: number, frameId: number, documentId: string, message: CardMessage): Promise<unknown>;
   sendTabMessage(
     tabId: number,
     message: ContentScriptPushMessage,

@@ -62,13 +62,17 @@ function input(doc: MockDocument, attrs: Record<string, string>): MockHTMLInputE
   return doc.body.appendChild(field);
 }
 
-function select(doc: MockDocument, autocomplete: string, value: string, label: string) {
-  const field = doc.createElement("select") as MockHTMLSelectElement;
-  field.setAttribute("autocomplete", autocomplete);
+function addOption(doc: MockDocument, field: MockHTMLSelectElement, value: string, label: string) {
   const option = doc.createElement("option");
   option.setAttribute("value", value);
   option.textContent = label;
-  field.appendChild(option);
+  return field.appendChild(option);
+}
+
+function select(doc: MockDocument, autocomplete: string, value: string, label: string) {
+  const field = doc.createElement("select") as MockHTMLSelectElement;
+  field.setAttribute("autocomplete", autocomplete);
+  addOption(doc, field, value, label);
   return doc.body.appendChild(field);
 }
 
@@ -116,7 +120,7 @@ async function checkout(t: TestContext, docs: MockDocument[], selected = item) {
     const url = "https://checkout" + index + ".example/payment";
     Object.assign(doc.location, { href: url, origin: new URL(url).origin });
     return {
-      frameId: index,
+      frameId: index * 11,
       parentFrameId: index ? 0 : -1,
       url,
       documentId: "document-" + index,
@@ -126,7 +130,8 @@ async function checkout(t: TestContext, docs: MockDocument[], selected = item) {
   });
   const tab = { id: 7, url: frames[0]!.url };
   const listeners = new Map<string, Listener>();
-  const sends: Array<{ documentId: string; message: Record<string, unknown> }> = [];
+  type Target = { frameId: number; documentId: string };
+  const sends: Array<Target & { message: Record<string, unknown> }> = [];
   const hooks: { onStatus?: () => void; latest?: VaultItem } = {};
   const mock = createMockPopupEnv({
     status,
@@ -168,9 +173,9 @@ async function checkout(t: TestContext, docs: MockDocument[], selected = item) {
     webNavigation: { getAllFrames: async () => structuredClone(frames) },
     tabs: {
       query: async () => [{ ...tab }],
-      sendMessage(tabId: number, message: Record<string, unknown>, target: { documentId: string }) {
+      sendMessage(tabId: number, message: Record<string, unknown>, target: Target) {
         assert.equal(tabId, 7);
-        sends.push({ documentId: target.documentId, message });
+        sends.push({ frameId: target.frameId, documentId: target.documentId, message });
         const listener = listeners.get(target.documentId);
         if (!listener) {
           throw new Error("Missing document");
@@ -239,6 +244,24 @@ test("one popup click fills three payment frames and sends only each document's 
   assert.deepEqual(detectForms(docs[2] as unknown as Document), []);
 });
 
+test("discovery, recheck and fill target the same frame and document together", async (t) => {
+  const top = new MockDocument();
+  const child = new MockDocument();
+  input(top, { autocomplete: "cc-name" });
+  input(child, { autocomplete: "cc-csc" });
+  const page = await checkout(t, [top, child]);
+  await page.clickFill();
+  const targets = page.sends.map(({ frameId, documentId, message }) => [message.type, frameId, documentId]);
+  assert.deepEqual(targets, [
+    ["content:cardFields", 0, "document-0"],
+    ["content:cardFields", 11, "document-1"],
+    ["content:cardFields", 0, "document-0"],
+    ["content:cardFields", 11, "document-1"],
+    ["content:fillCard", 0, "document-0"],
+    ["content:fillCard", 11, "document-1"],
+  ]);
+});
+
 test("all seven payment autocomplete tokens use the native setter and framework events", async (t) => {
   const doc = new MockDocument();
   const number = input(doc, { autocomplete: "cc-number" });
@@ -302,6 +325,59 @@ test("split expiry selects match numeric options and a brand without a matching 
   assert.match(page.controller.getState().notice!.message, /\b2 fields\b/);
 });
 
+test("March uses its displayed month for zero-based and ordinary expiry selects", async (t) => {
+  const doc = new MockDocument();
+  const names = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+  ];
+  const zeroBased = select(doc, "cc-exp-month", "", "Month");
+  const ordinary = select(doc, "cc-exp-month", "", "Month");
+  const numeric = select(doc, "cc-exp-month", "", "Month");
+  for (const [index, name] of names.entries()) {
+    addOption(doc, zeroBased, String(index), name);
+    addOption(doc, ordinary, String(index + 1), name);
+    addOption(doc, numeric, String(index), String(index + 1).padStart(2, "0"));
+  }
+  const page = await checkout(t, [doc]);
+  await page.clickFill();
+  assert.deepEqual([zeroBased.value, ordinary.value, numeric.value], ["2", "3", "2"]);
+  assert.equal(page.controller.getState().notice?.message, "Filled 3 fields");
+});
+
+test("a month number and name on the same option must agree", async (t) => {
+  const doc = new MockDocument();
+  const ordinary = select(doc, "cc-exp-month", "3", "03 - March");
+  const zeroBased = select(doc, "cc-exp-month", "2", "Mar (03)");
+  addOption(doc, zeroBased, "3", "Apr (04)");
+  const conflicting = select(doc, "cc-exp-month", "3", "03 - April");
+  const page = await checkout(t, [doc]);
+  await page.clickFill();
+  assert.deepEqual([ordinary.value, zeroBased.value, conflicting.value], ["3", "2", ""]);
+  assert.equal(page.controller.getState().notice?.message, "Filled 2 fields");
+});
+
+test("ambiguous, disabled and mismatched month options do not count as filled", async (t) => {
+  const doc = new MockDocument();
+  const duplicateMonth = select(doc, "cc-exp-month", "2", "March");
+  addOption(doc, duplicateMonth, "3", "03");
+  const duplicateKey = select(doc, "cc-exp-month", "3", "April");
+  addOption(doc, duplicateKey, "3", "March");
+  const unavailable = select(doc, "cc-exp-month", "3", "April");
+  const march = addOption(doc, unavailable, "2", "March");
+  Object.assign(march, { disabled: true });
+  const mismatch = select(doc, "cc-exp-month", "3", "April");
+  const months = [duplicateMonth, duplicateKey, unavailable, mismatch];
+  for (const month of months) {
+    addOption(doc, month, "1", "February");
+    month.value = "1";
+  }
+  const page = await checkout(t, [doc]);
+  await page.clickFill();
+  assert.deepEqual(months.map((field) => field.value), ["1", "1", "1", "1"]);
+  assert.equal(page.controller.getState().notice?.kind, "error");
+});
+
 test("hidden, obscured, disabled, readonly and non-payment fields cannot enable Fill", async (t) => {
   const doc = new MockDocument();
   input(doc, { autocomplete: "cc-number", type: "hidden" });
@@ -352,7 +428,9 @@ test("a reprompt card requires fresh authorization for Fill, including after vie
   assert.equal(number.value, card.number);
 });
 
-for (const change of ["tab", "top document", "frame document", "field", "cancel", "lock", "sign out"]) {
+for (const change of [
+  "tab", "top document", "frame document", "frame ID", "navigation", "field", "cancel", "lock", "sign out",
+]) {
   test("no card release after a change during verification: " + change, async (t) => {
     const doc = new MockDocument();
     const number = input(doc, { autocomplete: "cc-number" });
@@ -369,6 +447,12 @@ for (const change of ["tab", "top document", "frame document", "field", "cancel"
         break;
       case "frame document":
         page.frames[1]!.documentId = "new-frame";
+        break;
+      case "frame ID":
+        page.frames[1]!.frameId++;
+        break;
+      case "navigation":
+        doc.location.href += "?step=confirm";
         break;
       case "field":
         number.remove();
@@ -441,6 +525,37 @@ test("other cards and login security codes are not payment fields", async (t) =>
   input(doc, { id: "login_otp", placeholder: "Security code" });
   const page = await checkout(t, [doc]);
   assert.ok(page.fillButton() === null);
+});
+
+test("authentication hints take precedence over a generic security code placeholder", async (t) => {
+  const doc = new MockDocument();
+  const code = input(doc, { name: "verification_code", placeholder: "Security code" });
+  const page = await checkout(t, [doc]);
+  const forms = detectForms(doc as unknown as Document);
+  assert.equal(forms[0]?.kind, "totpStep");
+  assert.equal(forms[0]?.totpField, code as unknown as HTMLInputElement);
+  assert.ok(page.fillButton() === null);
+});
+
+test("only payment codes receive the card value alongside authentication fields", async (t) => {
+  const doc = new MockDocument();
+  const fields = [
+    input(doc, { name: "verification_code", placeholder: "Security code" }),
+    input(doc, { id: "auth-code", placeholder: "Security code", autocomplete: "off" }),
+    input(doc, { name: "pin_code", placeholder: "Security code" }),
+    input(doc, { "aria-label": "Two factor", placeholder: "Security code" }),
+    input(doc, { name: "username", placeholder: "Security code" }),
+    input(doc, { type: "password", placeholder: "Security code" }),
+  ];
+  const explicit = input(doc, { name: "verification_code", autocomplete: "cc-csc" });
+  const inferred = input(doc, { placeholder: "Security code" });
+  const page = await checkout(t, [doc]);
+  await page.clickFill();
+  assert.ok(fields.every((field) => field.value === ""));
+  assert.deepEqual([explicit.value, inferred.value], [card.code, card.code]);
+  const [form] = detectForms(doc as unknown as Document);
+  assert.equal(form?.allFields.length, fields.length);
+  assert.equal(page.controller.getState().notice?.message, "Filled 2 fields");
 });
 
 test("a lock during delivery prevents the receiving document from writing", async (t) => {

@@ -106,6 +106,15 @@ function brandKey(text: string): string {
   return name === "mastercard" ? "mc" : name;
 }
 
+const monthNames = [
+  "january", "february", "march", "april", "may", "june",
+  "july", "august", "september", "october", "november", "december",
+];
+
+function optionKey(option: HTMLOptionElement): string {
+  return option.getAttribute("value") ?? option.textContent.trim();
+}
+
 function optionMatches(kind: CardFieldKind, value: string, text: string): boolean {
   if (kind === "cc-type") {
     return brandKey(value) === brandKey(text);
@@ -113,20 +122,41 @@ function optionMatches(kind: CardFieldKind, value: string, text: string): boolea
   if (kind === "cc-exp-year") {
     return text === value || text === value.slice(-2);
   }
-  return text.padStart(2, "0") === value;
+  const month = monthNames[Number(value) - 1];
+  const parts = text.toLowerCase().match(/\p{L}+|\d+/gu) ?? [];
+  return parts.length > 0 && parts.every((part) =>
+    part.padStart(2, "0") === value || part === month || part === month?.slice(0, 3),
+  );
 }
 
 function matchingOption(control: HTMLSelectElement, kind: CardFieldKind, value: string): string | null {
-  for (const option of control.querySelectorAll("option")) {
+  const options = Array.from(control.querySelectorAll("option"));
+  let monthKey: string | null = null;
+  for (const option of options) {
     if (option.disabled || option.closest("optgroup[disabled]")) {
       continue;
     }
-    const text = option.textContent.trim();
-    const key = option.getAttribute("value") ?? text;
-    const label = option.getAttribute("label") ?? text;
-    if (key && (optionMatches(kind, value, key) || optionMatches(kind, value, label))) {
-      return key;
+    const label = option.getAttribute("label")?.trim() || option.textContent.trim();
+    const key = optionKey(option);
+    if (!key) {
+      continue;
     }
+    if (kind !== "cc-exp-month") {
+      if (optionMatches(kind, value, key) || optionMatches(kind, value, label)) {
+        return key;
+      }
+      continue;
+    }
+    if (!optionMatches(kind, value, label)) {
+      continue;
+    }
+    if (monthKey !== null) {
+      return null;
+    }
+    monthKey = key;
+  }
+  if (monthKey && options.filter((option) => optionKey(option) === monthKey).length === 1) {
+    return monthKey;
   }
   return null;
 }
