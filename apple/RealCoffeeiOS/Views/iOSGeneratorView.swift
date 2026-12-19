@@ -26,7 +26,10 @@ struct iOSGeneratorView: View {
             return GeneratorViewModel.lengthRange.upperBound
         case .passphrase:
             let words = GeneratorViewModel.wordCountRange.upperBound
-            return words * 10 + (words - 1) + 8
+            let longestWordLength = 9
+            let separators = words - 1
+            let extraDigit = 1
+            return words * longestWordLength + separators + extraDigit
         }
     }
 
@@ -216,57 +219,39 @@ struct iOSGeneratorView: View {
     }
 }
 
-private struct GeneratorOutputText: View {
+private struct GeneratorOutputText: UIViewRepresentable {
     let value: String
     let reservedLength: Int
-    @State private var availableWidth: CGFloat = 0
+    @ScaledMetric(relativeTo: .title3) var fontSize: CGFloat = 20
 
-    private static let font = Font.system(.title3, design: .monospaced)
-
-    private var characterWidth: CGFloat {
-        let size = UIFont.preferredFont(forTextStyle: .title3).pointSize
-        let font = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
-        return ("W" as NSString).size(withAttributes: [.font: font]).width
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = false
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.accessibilityIdentifier = "generatorOutput"
+        return view
     }
 
-    private var charactersPerLine: Int {
-        max(1, Int(((availableWidth - 1) / characterWidth).rounded(.down)))
-    }
-
-    private func rows(of text: String) -> [String] {
-        let characters = Array(text)
-        let width = charactersPerLine
-        return stride(from: 0, to: max(characters.count, 1), by: width).map {
-            String(characters[$0..<min($0 + width, characters.count)])
-        }
-    }
-
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            lines(rows(of: String(repeating: "W", count: reservedLength)))
-                .hidden()
-                .accessibilityHidden(true)
-            lines(rows(of: value))
-                .textSelection(.enabled)
-        }
-        .font(Self.font)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            GeometryReader { proxy in
-                Color.clear
-                    .onAppear { availableWidth = proxy.size.width }
-                    .onChange(of: proxy.size.width) { _, width in availableWidth = width }
-            }
+    func updateUIView(_ view: UITextView, context: Context) {
+        let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        guard view.text != value || view.font != font else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byCharWrapping
+        view.attributedText = NSAttributedString(
+            string: value,
+            attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph]
         )
     }
 
-    private func lines(_ rows: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                Text(row.isEmpty ? " " : row)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-        }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, let font = uiView.font else { return nil }
+        let characterWidth = ("W" as NSString).size(withAttributes: [.font: font]).width
+        let columns = max(1, floor((width - 1) / characterWidth))
+        let lines = ceil(CGFloat(reservedLength) / columns)
+        return CGSize(width: width, height: lines * ceil(font.lineHeight))
     }
 }
