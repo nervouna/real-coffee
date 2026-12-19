@@ -114,7 +114,7 @@ def log_cases(kind, output):
             print(f"Python {name} {result}")
     if not re.search(r"error:|FAILED|✖|✘", output):
         return
-    for file, line in re.findall(r"([\w.-]+\.(?:rs|swift|ts|py)):(\d+)", output):
+    for file, line in re.findall(r'([\w.-]+\.(?:rs|swift|ts|py))(?::|", line )(\d+)', output):
         print(f"Diagnostic location {file}:{line}")
 
 
