@@ -93,4 +93,48 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         app.alerts["New Folder"].buttons["Create"].tap()
         XCTAssertTrue(isFullyVisible(chip("All")))
     }
+
+    func testSelectedChipStaysOnScreenAfterScrollingTheListFarEnoughToReleaseTheBarAndBack() {
+        app.terminate()
+        app.launchArguments = ["-rcUITestLongFixture"]
+        app.launch()
+        scrollBarToEnd()
+        let notes = chip("Notes")
+        XCTAssertTrue(notes.waitForExistence(timeout: 10))
+        notes.tap()
+        XCTAssertTrue(app.staticTexts["Filler Note 15"].waitForExistence(timeout: 10) || app.staticTexts["Filler Note 1"].exists)
+        let list = app.collectionViews.firstMatch
+        for _ in 0..<6 { list.swipeUp() }
+        for _ in 0..<8 { list.swipeDown() }
+        XCTAssertTrue(filterBar().waitForExistence(timeout: 10))
+        XCTAssertTrue(isFullyVisible(chip("Notes")))
+    }
+
+    private func launchLongFixtureWithNotesSelectedAndListScrolledDown() {
+        app.terminate()
+        app.launchArguments = ["-rcUITestLongFixture"]
+        app.launch()
+        scrollBarToEnd()
+        let notes = chip("Notes")
+        XCTAssertTrue(notes.waitForExistence(timeout: 10))
+        notes.tap()
+        XCTAssertTrue(app.staticTexts["Filler Note 1"].waitForExistence(timeout: 10))
+        for _ in 0..<6 { app.collectionViews.firstMatch.swipeUp() }
+    }
+
+    func testSelectedChipStaysOnScreenAfterOpeningAnItemFromTheScrolledListAndGoingBack() {
+        launchLongFixtureWithNotesSelectedAndListScrolledDown()
+        openItemAndGoBack("Filler Note 15")
+        for _ in 0..<8 { app.collectionViews.firstMatch.swipeDown() }
+        XCTAssertTrue(isFullyVisible(chip("Notes")))
+    }
+
+    func testSelectedChipStaysOnScreenAfterTabSwitchWhileTheListIsScrolled() {
+        launchLongFixtureWithNotesSelectedAndListScrolledDown()
+        app.tabBars.buttons["Settings"].tap()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
+        app.tabBars.buttons["Vault"].tap()
+        for _ in 0..<8 { app.collectionViews.firstMatch.swipeDown() }
+        XCTAssertTrue(isFullyVisible(chip("Notes")))
+    }
 }

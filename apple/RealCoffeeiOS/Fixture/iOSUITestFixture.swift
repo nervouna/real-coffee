@@ -5,6 +5,7 @@ import RealCoffeeKit
 
 enum iOSUITestFixture {
     static let launchArgument = "-rcUITestFixture"
+    static let longLaunchArgument = "-rcUITestLongFixture"
     static let loginName = "Fixture Login"
     static let cardName = "Fixture Card"
     static let numberlessCardName = "Fixture Numberless Card"
@@ -15,13 +16,43 @@ enum iOSUITestFixture {
     static let otherAddress = "ssh://build.example.com"
 
     static var isActive: Bool {
-        CommandLine.arguments.contains(launchArgument)
+        CommandLine.arguments.contains(launchArgument) || isLong
+    }
+
+    static var isLong: Bool {
+        CommandLine.arguments.contains(longLaunchArgument)
+    }
+
+    static func filler() -> [FfiVaultItem] {
+        (1...15).map { index in
+            FfiVaultItem(
+                id: "fixture-filler-\(index)",
+                organizationId: nil,
+                folderId: nil,
+                cipherType: .secureNote,
+                name: "Filler Note \(index)",
+                notes: "Filler",
+                favorite: false,
+                reprompt: nil,
+                fields: [],
+                login: nil,
+                secureNote: FfiVaultSecureNote(noteType: 0),
+                card: nil,
+                identity: nil,
+                sshKey: nil,
+                passwordHistory: [],
+                collectionIds: [],
+                revisionDate: nil,
+                creationDate: nil,
+                deletedDate: nil
+            )
+        }
     }
 
     @MainActor
     static func makeStore() -> (store: VaultStore, userDefaults: UserDefaults) {
         let engine = iOSTestVaultEngine()
-        engine.storedItems = items()
+        engine.storedItems = isLong ? items() + filler() : items()
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-uitest-\(UUID().uuidString)", isDirectory: true)
         let environment = AppEnvironment(
