@@ -119,6 +119,7 @@ struct iOSGeneratorView: View {
     private var passwordControls: some View {
         Section("Length") {
             Stepper("Length: \(viewModel.length)", value: $viewModel.length, in: 8...128)
+                .accessibilityIdentifier("generatorLengthStepper")
             Slider(
                 value: Binding(
                     get: { Double(viewModel.length) },
@@ -127,6 +128,7 @@ struct iOSGeneratorView: View {
                 in: 8...64,
                 step: 1
             )
+            .accessibilityIdentifier("generatorLengthSlider")
         }
         .onChange(of: viewModel.length) { _, _ in viewModel.regenerate() }
 
