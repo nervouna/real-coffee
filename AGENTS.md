@@ -6,7 +6,7 @@ Developed with the `orchestrate` skill (`/Users/damao/.agents/skills/orchestrate
 
 ## How This Repo Moves
 
-- Claude maintains this repository. On 2026-12-07 the owner handed over technical and product decisions, except those the roadmap (#168) reserves for them: their real vault and the builds installed on their devices, security semantics, accounts, signing and money, and store submissions.
+- Codex maintains this repository. On 2026-12-07 the owner handed over technical and product decisions, except those the roadmap (#168) reserves for them: their real vault and the builds installed on their devices, security semantics, accounts, signing and money, and store submissions.
 - Interactive sessions and unattended scheduled runs both work with the `orchestrate` skill. Unattended runs keep their state in the driver log (#170); the label `paused` on it stops every unattended run. A step only the owner can take goes to the owner queue (#24), with the default the work proceeds on meanwhile.
 - In an interactive session the person typing is the owner, and what they say comes first.
 - The repository is public: an unfixed security hole in a released build is described in issues, PRs and commits only as far as its fix needs, and a P0 or P1 hole goes to a draft security advisory.
@@ -16,7 +16,7 @@ Developed with the `orchestrate` skill (`/Users/damao/.agents/skills/orchestrate
 `nervouna/real-coffee` is public (since 2026-12-06). The orchestrator has standing permission to:
 - create and edit milestones, issues, labels, and comments
 - push branches
-- dispatch implementers without pre-approving individual specs
+- dispatch implementers without pre-approving individual specs. Use automatic approval review for native workers and `codex exec --approve-for-me` for CLI workers.
 - squash-merge accepted PRs (`orch.py merge --method squash`)
 - tag and publish pre-releases; a release never attaches an ad hoc IPA, because its provisioning profiles list registered device UDIDs
 
@@ -41,7 +41,7 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 
 ## Entrypoints
 
-- Full local gate (format, lint, zero-comment, tests): `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/simq/bin/simq" run --device <iOS Simulator UDID> -- ./scripts/check` (the iOS tests use `$SIMQ_DEVICE`; parallel runs need distinct devices; Xcode builds go to `build/DerivedData/`)
+- Full local gate (format, lint, zero-comment, tests): `"$HOME/.agents/skills/simq/bin/simq" run --device <iOS Simulator UDID> -- ./scripts/check` (the iOS tests use `$SIMQ_DEVICE`; parallel runs need distinct devices; Xcode builds go to `build/DerivedData/`)
 - Apple Rust FFI & XCFramework build (macOS + iOS): `./scripts/build-apple-rust.sh --all`
 - Local Vaultwarden E2E harness (Apple `container` CLI): `./scripts/vw-test.sh`
 - Live Vaultwarden E2E suite (`rc-core` + extension WASM): `./scripts/test-e2e.sh`
