@@ -414,22 +414,13 @@ private struct QuickAccessResultRow: View {
                 .foregroundStyle(isSelected ? Color.white : Color.accentColor)
                 .frame(width: 26)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(item.name)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                    if item.favorite {
-                        Image(systemName: "star.fill")
-                            .font(.caption2)
-                            .foregroundStyle(isSelected ? .white.opacity(0.9) : .yellow)
-                    }
-                }
-                Text(subtitle ?? " ")
-                    .font(.caption)
-                    .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
-                    .lineLimit(1)
-            }
+            VaultRowLabel(
+                item: item,
+                subtitle: subtitle,
+                subtitleStyle: isSelected ? Color.white.opacity(0.85) : Color.secondary,
+                favoriteColor: isSelected ? .white.opacity(0.9) : .yellow,
+                titleSpacing: 5
+            )
 
             Spacer()
 
