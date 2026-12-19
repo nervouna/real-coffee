@@ -103,6 +103,50 @@ class ResultTests(unittest.TestCase):
                 apple.check_results("RealCoffeeiOS", self.tests)
         self.assertNotIn("private value", self.output.getvalue())
 
+    def test_failure_reports_only_bounded_case_information(self):
+        first, second, third, fourth = self.tests[-1]["children"][:4]
+        first.update(result="Failed", durationInSeconds=60.017, children=[
+            {"nodeType": "Failure Message", "name": "Exceeded execution time allowance (private)"},
+        ])
+        second.update(result="Failed", duration="2.5s", children=[
+            {"nodeType": "Failure Message", "name": "/Users/private/private.swift:4: XCTAssertEqual failed: private"},
+        ])
+        third.update(result="Failed", duration="private", children=[
+            {"nodeType": "Failure Message", "name": "iOSItemDetailTapTests.swift:999999: private"},
+        ])
+        fourth.update(durationInSeconds=1.25)
+        with patch("sys.stdout", new_callable=io.StringIO) as log, self.assertRaises(apple.EvidenceError):
+            apple.check_results("RealCoffeeiOS", self.tests)
+        output = self.output.getvalue() + log.getvalue()
+        self.assertIn(f"{first['nodeIdentifier']} Failed duration=60.017s failure=timeout", output)
+        self.assertIn(f"{second['nodeIdentifier']} Failed duration=2.500s failure=assertion", output)
+        self.assertIn(f"{third['nodeIdentifier']} Failed duration=unknown failure=unknown", output)
+        self.assertIn(f"{fourth['nodeIdentifier']} Passed duration=1.250s", output)
+        self.assertNotIn("private", output)
+        self.assertNotIn("999999", output)
+
+    def test_xctest_output_supplements_only_the_matching_case_and_preserves_exit(self):
+        name = "iOSItemDetailTapTests/testCardScreenshot()"
+        cases = self.tests[-1]["children"]
+        case = next(item for item in cases if item["nodeIdentifier"] == name)
+        case.update(result="Failed", durationInSeconds=-1)
+        identifier = "-[RealCoffeeiOSUITests.iOSItemDetailTapTests testCardScreenshot]"
+        console = (
+            "/Users/private/Other.swift:2: error: -[private testOther] : Timed out\n"
+            f"/Users/private/iOSItemDetailTapTests.swift:17: error: {identifier} : XCTAssertTrue failed - private\n"
+            f"Test Case '{identifier}' failed (12.456 seconds).\n"
+        )
+        with patch("hosted_apple.subprocess.run") as run, patch("hosted_apple.captures") as captures:
+            run.return_value.stdout = json.dumps({"testNodes": self.tests})
+            with patch("sys.stdout", new_callable=io.StringIO) as log:
+                self.assertEqual(apple.finish("RealCoffeeiOS", Path("failed"), 65, console), 65)
+            captures.assert_not_called()
+        output = self.output.getvalue() + log.getvalue()
+        self.assertIn(f"{name} Failed duration=12.456s failure=assertion at iOSItemDetailTapTests.swift:17", output)
+        self.assertNotIn("private", output)
+        self.assertNotIn("XCTAssertTrue", output)
+        self.assertNotIn("Other.swift", output)
+
     def test_focus_tests_are_required_even_when_other_tests_pass(self):
         app = bundle("RealCoffeeAppTests", *apple.WINDOW_CASES)
         autofill = bundle("RealCoffeeAutoFillTests", "AutoFill/testOne()")

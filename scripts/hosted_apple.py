@@ -4,7 +4,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from hosted import report
@@ -61,7 +61,61 @@ def walk(nodes):
         yield from walk(node.get("children", []))
 
 
-def check_results(scheme, nodes):
+def xctest_lines(console, expected):
+    lines = defaultdict(list)
+    for line in console.splitlines():
+        if " error: " not in line and "Test Case '" not in line:
+            continue
+        match = re.search(r"-\[(?:RealCoffeeiOSUITests\.)?(\w+) (test\w*)\]", line)
+        if match:
+            name = f"{match[1]}/{match[2]}()"
+            if name in expected:
+                lines[name].append(line)
+    return lines
+
+
+def duration(case, lines):
+    seconds = case.get("durationInSeconds")
+    if type(seconds) in (float, int) and 0 <= seconds <= 1800:
+        return f"{seconds:.3f}s"
+    for line in lines:
+        match = re.search(r"\b(?:passed|failed) \(([0-9]{1,4}(?:\.[0-9]+)?) seconds\)\.$", line)
+        if match and float(match[1]) <= 1800:
+            return f"{float(match[1]):.3f}s"
+    match = re.fullmatch(r"([0-9]{1,4}(?:\.[0-9]+)?)s", str(case.get("duration")))
+    if match and float(match[1]) <= 1800:
+        return f"{float(match[1]):.3f}s"
+    return "unknown"
+
+
+def source_location(target, message):
+    directory = ROOT / "apple" / target
+    if target == "RealCoffeeKitTests":
+        directory = ROOT / "apple/Packages/RealCoffeeKit/Tests" / target
+    sources = {path.name: path for path in directory.glob("*.swift") if not path.is_symlink()}
+    for filename, line in re.findall(r"(?<![\w.-])(\w+\.swift):([1-9][0-9]{0,5})\b", message):
+        path = sources.get(filename)
+        if path and path.is_file() and int(line) <= len(path.read_text().splitlines()):
+            return f"{filename}:{line}"
+    return None
+
+
+def ui_failure(case, lines):
+    messages = [node.get("name", "") for node in walk([case]) if node["nodeType"] == "Failure Message"]
+    messages.extend(line for line in lines if " error: " in line)
+    details = "\n".join(messages)
+    kind = "unknown"
+    if re.search(r"\b(timeout|timed out|execution time allowance|time limit exceeded)\b", details, re.I):
+        kind = "timeout"
+    elif re.search(r"\b(XCTAssert\w*|XCTFail|assertion failed)\b", details, re.I):
+        kind = "assertion"
+    location = source_location(UI, details)
+    if location:
+        return f" failure={kind} at {location}"
+    return f" failure={kind}"
+
+
+def check_results(scheme, nodes, console=""):
     for target in BUNDLES[scheme]:
         bundles = [
             node for node in walk(nodes)
@@ -74,12 +128,12 @@ def check_results(scheme, nodes):
         passed = counts["Passed"]
         skipped = counts["Skipped"]
         report(f"{target} passed {passed}, skipped {skipped}, other {len(cases) - passed - skipped}")
-        for node in walk(bundles):
-            if node["nodeType"] == "Failure Message":
-                location = re.search(r"(\w+\.swift):(\d+)", node.get("name", ""))
-                if location:
-                    print(f"{target} failure at {location[1]}:{location[2]}")
         if target != UI:
+            for node in walk(bundles):
+                if node["nodeType"] == "Failure Message":
+                    location = source_location(target, node.get("name", ""))
+                    if location:
+                        print(f"{target} failure at {location}")
             for case in cases:
                 name = case.get("nodeIdentifier", "")
                 status = case.get("result")
@@ -87,6 +141,7 @@ def check_results(scheme, nodes):
                     print(f"{target} {name} {status}")
         if target == UI:
             expected = ui_cases()
+            logs = xctest_lines(console, expected)
             actual = Counter(case.get("nodeIdentifier") for case in cases)
             for case in cases:
                 name = case.get("nodeIdentifier")
@@ -94,7 +149,11 @@ def check_results(scheme, nodes):
                     status = case.get("result")
                     if status not in ("Passed", "Skipped", "Failed"):
                         status = "Unknown"
-                    report(f"{name} {status}")
+                    lines = logs[name]
+                    summary = f"{name} {status} duration={duration(case, lines)}"
+                    if status == "Failed":
+                        summary += ui_failure(case, lines)
+                    report(summary)
             if actual != Counter(expected) or passed != len(expected):
                 raise EvidenceError("Incomplete UI target")
         if not passed or passed + skipped != len(cases):
@@ -152,21 +211,21 @@ def captures(result):
             report(f"Collected {name}.png")
 
 
-def collect(scheme, result, successful):
+def collect(scheme, result, successful, console):
     tests = subprocess.run(
         ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result],
         check=True, capture_output=True,
     )
-    check_results(scheme, json.loads(tests.stdout)["testNodes"])
+    check_results(scheme, json.loads(tests.stdout)["testNodes"], console)
     if successful and scheme == "RealCoffeeiOS":
         captures(result)
 
 
-def finish(scheme, result, status):
+def finish(scheme, result, status, console=""):
     if status:
         report(f"{scheme} xcodebuild exit {status}")
     try:
-        collect(scheme, result, status == 0)
+        collect(scheme, result, status == 0, console)
     except EvidenceError as error:
         report(str(error))
         return status or 1
@@ -196,8 +255,11 @@ def run(scheme, simulator=None):
         "-default-test-execution-time-allowance", "60",
         "-maximum-test-execution-time-allowance", "180", "CODE_SIGNING_ALLOWED=NO",
     ])
-    proc = subprocess.run(command, cwd=directory, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-    return finish(scheme, result, proc.returncode)
+    stdout = subprocess.PIPE if scheme == "RealCoffeeiOS" else subprocess.DEVNULL
+    proc = subprocess.run(
+        command, cwd=directory, stdout=stdout, stderr=subprocess.STDOUT, text=True, errors="replace",
+    )
+    return finish(scheme, result, proc.returncode, proc.stdout or "")
 
 
 if __name__ == "__main__":
