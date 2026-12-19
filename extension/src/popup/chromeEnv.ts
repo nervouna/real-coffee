@@ -36,6 +36,10 @@ export function createChromePopupEnvironment(): PopupEnvironment {
 
     getTabFrames,
 
+    async sendCardMessage(tabId, documentId, message) {
+      return chrome.tabs.sendMessage(tabId, message, { documentId });
+    },
+
     async sendTabMessage(
       tabId: number,
       message: ContentScriptPushMessage,

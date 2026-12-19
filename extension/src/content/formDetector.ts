@@ -1,3 +1,4 @@
+import { cardFieldKind } from "./cardFields.ts";
 import { isOwnUiElement } from "./shadowUi.ts";
 
 export type DetectedFieldKind = "username" | "password" | "totp";
@@ -179,7 +180,7 @@ export function classifyInputField(
   }
 
   const type = (input.getAttribute("type") ?? input.type ?? "text").toLowerCase();
-  if (IGNORED_INPUT_TYPES.has(type)) {
+  if (IGNORED_INPUT_TYPES.has(type) || cardFieldKind(input)) {
     return null;
   }
   if (isSearchInput(input)) {
@@ -231,11 +232,8 @@ function isPasswordCandidate(input: HTMLInputElement): boolean {
   }
   const type = (input.getAttribute("type") ?? input.type ?? "text").toLowerCase();
   const tokens = autocompleteTokens(input);
-  return (
-    type === "password" ||
-    tokens.includes("current-password") ||
-    tokens.includes("new-password")
-  );
+  const password = type === "password" || tokens.includes("current-password") || tokens.includes("new-password");
+  return password && !cardFieldKind(input);
 }
 
 function findFormlessGroupKey(input: HTMLInputElement): Element {

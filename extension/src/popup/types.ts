@@ -1,3 +1,5 @@
+import type { CardMessage } from "../shared/card.ts";
+import type { CardPage } from "./cardFill.ts";
 import type { TabFrame } from "../shared/frames.ts";
 import type {
   ContentFillAnswer,
@@ -132,6 +134,7 @@ export interface PopupState {
   searchResults: VaultItemSummary[];
   searchLoading: boolean;
   selectedItem: VaultItem | null;
+  cardPage: CardPage | null;
   revealedSecrets: string[];
   itemFormMode: ItemFormMode;
   editingItem: VaultItem | null;
@@ -153,6 +156,7 @@ export interface PopupEnvironment {
   ): Promise<RuntimeResponseFor<K>>;
   getActiveTab(): Promise<ActiveTabInfo>;
   getTabFrames(tabId: number): Promise<TabFrame[]>;
+  sendCardMessage(tabId: number, documentId: string, message: CardMessage): Promise<unknown>;
   sendTabMessage(
     tabId: number,
     message: ContentScriptPushMessage,

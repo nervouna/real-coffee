@@ -1,0 +1,196 @@
+import type { CardField, CardFieldKind, CardMessage } from "../shared/card.ts";
+import { cardFieldKind, type CardControl } from "./cardFields.ts";
+import { setNativeInputValue, type RuntimeSender } from "./filler.ts";
+import { isElementVisible, isSearchInput } from "./formDetector.ts";
+
+interface Target extends CardField {
+  control: CardControl;
+}
+
+const controlIds = new WeakMap<CardControl, number>();
+let nextId = 1;
+
+function eligibleKind(control: CardControl): CardFieldKind | null {
+  if (
+    !control.isConnected || control.disabled || control.matches?.(":disabled") ||
+    control.closest("[inert]") || !isElementVisible(control)
+  ) {
+    return null;
+  }
+  const doc = control.ownerDocument;
+  if (doc.elementFromPoint) {
+    const rect = control.getBoundingClientRect();
+    const hit = doc.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    if (hit !== control) {
+      return null;
+    }
+  }
+  const kind = cardFieldKind(control);
+  if (!kind) {
+    return null;
+  }
+  if (!(control instanceof HTMLInputElement)) {
+    return kind === "cc-exp-month" || kind === "cc-exp-year" || kind === "cc-type" ? kind : null;
+  }
+  if (control.readOnly || isSearchInput(control)) {
+    return null;
+  }
+  switch (control.type) {
+    case "text":
+    case "tel":
+    case "number":
+      return kind;
+    case "month":
+      return kind === "cc-exp" ? kind : null;
+    case "password":
+      return kind === "cc-csc" || kind === "cc-number" ? kind : null;
+    default:
+      return null;
+  }
+}
+
+async function visibleTargets(doc: Document): Promise<Target[]> {
+  const targets: Target[] = [];
+  for (const control of doc.querySelectorAll<CardControl>("input, select")) {
+    const kind = eligibleKind(control);
+    if (!kind) {
+      continue;
+    }
+    let id = controlIds.get(control);
+    if (!id) {
+      id = nextId++;
+      controlIds.set(control, id);
+    }
+    targets.push({ control, id, kind });
+  }
+  if (!targets.length || typeof IntersectionObserver === "undefined") {
+    return [];
+  }
+  return new Promise((resolve) => {
+    const options = { trackVisibility: true, delay: 100, threshold: 0.5 };
+    const visible = new Set<Element>();
+    const pending = new Set<Element>(targets.map(({ control }) => control));
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        pending.delete(entry.target);
+        if (
+          entry.isIntersecting && entry.intersectionRatio >= options.threshold &&
+          "isVisible" in entry && entry.isVisible === true
+        ) {
+          visible.add(entry.target);
+        } else {
+          visible.delete(entry.target);
+        }
+      }
+      if (!pending.size) {
+        clearTimeout(timeout);
+        observer.disconnect();
+        resolve(targets.filter(({ control }) => visible.has(control)));
+      }
+    }, options);
+    const timeout = setTimeout(() => {
+      observer.disconnect();
+      resolve([]);
+    }, 1000);
+    for (const target of targets) {
+      observer.observe(target.control);
+    }
+  });
+}
+
+function brandKey(text: string): string {
+  const name = text.toLowerCase().replace(/[\s-]/g, "");
+  if (name === "americanexpress") {
+    return "amex";
+  }
+  return name === "mastercard" ? "mc" : name;
+}
+
+function optionMatches(kind: CardFieldKind, value: string, text: string): boolean {
+  if (kind === "cc-type") {
+    return brandKey(value) === brandKey(text);
+  }
+  if (kind === "cc-exp-year") {
+    return text === value || text === value.slice(-2);
+  }
+  return text.padStart(2, "0") === value;
+}
+
+function matchingOption(control: HTMLSelectElement, kind: CardFieldKind, value: string): string | null {
+  for (const option of control.querySelectorAll("option")) {
+    if (option.disabled || option.closest("optgroup[disabled]")) {
+      continue;
+    }
+    const text = option.textContent.trim();
+    const key = option.getAttribute("value") ?? text;
+    const label = option.getAttribute("label") ?? text;
+    if (key && (optionMatches(kind, value, key) || optionMatches(kind, value, label))) {
+      return key;
+    }
+  }
+  return null;
+}
+
+function fieldValue({ control, kind }: Target, value: string): string | null {
+  if (!(control instanceof HTMLInputElement)) {
+    return matchingOption(control, kind, value);
+  }
+  if (kind !== "cc-exp" && kind !== "cc-exp-year") {
+    return value;
+  }
+  const limit = Number(control.getAttribute("maxlength"));
+  const hint = [
+    control.placeholder,
+    control.getAttribute("aria-label"),
+    ...Array.from(control.labels ?? [], (label) => label.textContent),
+  ].join(" ").toLowerCase();
+  if (kind === "cc-exp-year") {
+    return limit === 2 || /\byy\b/.test(hint) ? value.slice(-2) : value;
+  }
+  const month = value.slice(0, 2);
+  const year = value.slice(-4);
+  if (control.type === "month") {
+    return year + "-" + month;
+  }
+  const mask = hint.match(/\bmm\s*([/-]?)\s*(yyyy|yy)\b/);
+  const compact = limit === 4 || limit === 6 || control.type === "number";
+  const fullYear = mask ? mask[2] === "yyyy" : limit === 6 || limit === 7;
+  const separator = compact ? "" : mask?.[1] ?? "/";
+  return month + separator + (fullYear ? year : year.slice(-2));
+}
+
+export async function handleCardMessage(doc: Document, message: CardMessage, send: RuntimeSender) {
+  const current = () => doc.visibilityState === "visible" && doc.location.href === message.url;
+  if (!current()) {
+    return null;
+  }
+  const targets = await visibleTargets(doc);
+  if (message.type === "content:cardFields") {
+    if (!current()) {
+      return [];
+    }
+    return targets
+      .filter(({ control, kind }) => control.ownerDocument === doc && eligibleKind(control) === kind)
+      .map(({ id, kind }) => ({ id, kind }));
+  }
+  const status = await send({ type: "vault:getStatus" });
+  if (!status.ok || status.result.status !== "unlocked") {
+    return 0;
+  }
+  let filled = 0;
+  for (const target of targets) {
+    const { id, kind, control } = target;
+    const field = message.fields.find((entry) => entry.id === id && entry.kind === kind);
+    if (!field || !current() || control.ownerDocument !== doc || eligibleKind(control) !== kind) {
+      continue;
+    }
+    const value = fieldValue(target, field.value);
+    if (value) {
+      setNativeInputValue(control, value);
+      if (control.value) {
+        filled++;
+      }
+    }
+  }
+  return filled;
+}
