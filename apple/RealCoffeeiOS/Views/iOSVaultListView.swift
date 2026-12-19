@@ -17,6 +17,7 @@ struct iOSVaultListView: View {
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var filterBarSectionMargin: CGFloat?
 
     var body: some View {
         if horizontalSizeClass == .regular {
@@ -54,13 +55,18 @@ struct iOSVaultListView: View {
         )
     }
 
+    fileprivate static let listSpace = "vaultList"
+
     private func vaultList(selection: Binding<String?>?) -> some View {
         List(selection: selection) {
             Section {
                 categoryFilterBar
+                    .measuringSectionMargin($filterBarSectionMargin)
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             }
+            .fullWidthSectionMargins(isActive: filterBarSectionMargin != nil)
 
             if let errorMessage = splitViewModel.errorMessage {
                 Section {
@@ -110,6 +116,8 @@ struct iOSVaultListView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .coordinateSpace(.named(Self.listSpace))
+        .resettingSectionMargin($filterBarSectionMargin)
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .list)
         .navigationTitle("Vault")
         .searchable(text: $splitViewModel.searchQuery, prompt: "Search vault")
@@ -206,6 +214,8 @@ struct iOSVaultListView: View {
             }
             .padding(.horizontal, 16)
         }
+        .contentMargins(.horizontal, filterBarSectionMargin ?? 0, for: .scrollContent)
+        .accessibilityIdentifier("categoryFilterBar")
     }
 
     private var sortMenu: some View {
@@ -437,5 +447,44 @@ private struct iOSVaultItemRow: View {
 
     private var subtitle: String? {
         iOSVaultRowAppearance.subtitle(of: item)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func fullWidthSectionMargins(isActive: Bool) -> some View {
+        if #available(iOS 26.0, *), isActive {
+            self.listSectionMargins(.horizontal, 0)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func measuringSectionMargin(_ margin: Binding<CGFloat?>) -> some View {
+        if #available(iOS 26.0, *) {
+            self.onGeometryChange(for: CGFloat.self) {
+                $0.frame(in: .named(iOSVaultListView.listSpace)).minX
+            } action: { leading in
+                if margin.wrappedValue == nil {
+                    margin.wrappedValue = leading
+                }
+            }
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func resettingSectionMargin(_ margin: Binding<CGFloat?>) -> some View {
+        if #available(iOS 26.0, *) {
+            self.onGeometryChange(for: CGFloat.self) {
+                $0.size.width
+            } action: { _ in
+                margin.wrappedValue = nil
+            }
+        } else {
+            self
+        }
     }
 }
