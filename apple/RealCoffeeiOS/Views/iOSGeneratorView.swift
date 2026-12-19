@@ -20,14 +20,13 @@ struct iOSGeneratorView: View {
         _viewModel = State(initialValue: GeneratorViewModel(defaults: defaults))
     }
 
-    private var longestValue: String {
+    private var longestValueLength: Int {
         switch viewModel.mode {
         case .password:
-            return String(repeating: "W", count: GeneratorViewModel.lengthRange.upperBound)
+            return GeneratorViewModel.lengthRange.upperBound
         case .passphrase:
-            let word = String(repeating: "W", count: 10)
-            let words = Array(repeating: word, count: GeneratorViewModel.wordCountRange.upperBound)
-            return words.joined(separator: "-") + "\n"
+            let words = GeneratorViewModel.wordCountRange.upperBound
+            return words * 10 + (words - 1) + 8
         }
     }
 
@@ -49,15 +48,10 @@ struct iOSGeneratorView: View {
                 Section("Generated Output") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .center, spacing: 10) {
-                            ZStack(alignment: .topLeading) {
-                                Text(longestValue)
-                                    .hidden()
-                                    .accessibilityHidden(true)
-                                Text(viewModel.generatedValue)
-                                    .textSelection(.enabled)
-                            }
-                            .font(.system(.title3, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            GeneratorOutputText(
+                                value: viewModel.generatedValue,
+                                reservedLength: longestValueLength
+                            )
 
                             Button {
                                 viewModel.regenerate()
@@ -192,6 +186,7 @@ struct iOSGeneratorView: View {
     private var passphraseControls: some View {
         Section("Passphrase Options") {
             Stepper("Words: \(viewModel.wordCount)", value: $viewModel.wordCount, in: 3...20)
+                .accessibilityIdentifier("generatorWordsStepper")
                 .onChange(of: viewModel.wordCount) { _, _ in viewModel.regenerate() }
 
             Slider(
@@ -217,6 +212,61 @@ struct iOSGeneratorView: View {
 
             Toggle("Include a number", isOn: $viewModel.includeNumber)
                 .onChange(of: viewModel.includeNumber) { _, _ in viewModel.regenerate() }
+        }
+    }
+}
+
+private struct GeneratorOutputText: View {
+    let value: String
+    let reservedLength: Int
+    @State private var availableWidth: CGFloat = 0
+
+    private static let font = Font.system(.title3, design: .monospaced)
+
+    private var characterWidth: CGFloat {
+        let size = UIFont.preferredFont(forTextStyle: .title3).pointSize
+        let font = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        return ("W" as NSString).size(withAttributes: [.font: font]).width
+    }
+
+    private var charactersPerLine: Int {
+        max(1, Int(((availableWidth - 1) / characterWidth).rounded(.down)))
+    }
+
+    private func rows(of text: String) -> [String] {
+        let characters = Array(text)
+        let width = charactersPerLine
+        return stride(from: 0, to: max(characters.count, 1), by: width).map {
+            String(characters[$0..<min($0 + width, characters.count)])
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            lines(rows(of: String(repeating: "W", count: reservedLength)))
+                .hidden()
+                .accessibilityHidden(true)
+            lines(rows(of: value))
+                .textSelection(.enabled)
+        }
+        .font(Self.font)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { availableWidth = proxy.size.width }
+                    .onChange(of: proxy.size.width) { _, width in availableWidth = width }
+            }
+        )
+    }
+
+    private func lines(_ rows: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                Text(row.isEmpty ? " " : row)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
         }
     }
 }

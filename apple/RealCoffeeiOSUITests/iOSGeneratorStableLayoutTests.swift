@@ -68,6 +68,28 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
         XCTAssertEqual(long.stepper, short.stepper, accuracy: 0.5)
         XCTAssertEqual(long.height, short.height, accuracy: 0.5)
+
+        let regenerate = app.buttons["Regenerate"]
+        for attempt in 1...20 {
+            regenerate.tap()
+            let after = offsetsBelowTheOutputHeader()
+            XCTAssertEqual(after.slider, short.slider, accuracy: 0.5, "regeneration \(attempt)")
+            XCTAssertEqual(after.stepper, short.stepper, accuracy: 0.5, "regeneration \(attempt)")
+            XCTAssertEqual(after.height, short.height, accuracy: 0.5, "regeneration \(attempt)")
+        }
+    }
+
+    func testPassphraseControlsStayPutAcrossRegenerations() {
+        app.segmentedControls.buttons["Passphrase"].tap()
+        let words = app.steppers["generatorWordsStepper"]
+        XCTAssertTrue(words.waitForExistence(timeout: 10))
+        let header = app.staticTexts["Generated Output"].frame.minY
+        let rest = words.frame.minY - header
+        let regenerate = app.buttons["Regenerate"]
+        for attempt in 1...20 {
+            regenerate.tap()
+            XCTAssertEqual(words.frame.minY - header, rest, accuracy: 0.5, "regeneration \(attempt)")
+        }
     }
 
     func testSliderPositionHoldsWhileTheSliderIsDragged() {
