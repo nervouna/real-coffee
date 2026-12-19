@@ -337,8 +337,9 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
   const revealedSet = new Set(state.revealedSecrets);
 
   const folderName = state.folders.find((f) => f.id === item.folderId)?.name ?? null;
-  const canFill =
-    item.cipherType === "login" && !isApiCredential && isWebUrl(state.activeTab.url);
+  const isCard = item.cipherType === "card";
+  const canFill = !isApiCredential && isWebUrl(state.activeTab.url) &&
+    (item.cipherType === "login" || (isCard && state.cardPage !== null));
 
   const head = el("div", { className: "dhead" }, [
     iconButton("Back", "back", () => controller.closeItemDetail()),
@@ -500,7 +501,12 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
           type: "button",
           className: "btn btn-primary btn-block detail-fill",
           text: "Fill",
-          onClick: () => void controller.fillItem(item.id),
+          disabled: isCard && state.busyAction !== null,
+          onClick: (event) => {
+            if (!isCard || event.isTrusted) {
+              void controller.fillItem(item.id);
+            }
+          },
         })
       : null,
   ]);

@@ -383,6 +383,9 @@ export function createMockPopupEnv(config: MockEnvConfig): {
       const tab = config.activeTab ?? { id: 42, url: "https://github.com/login", title: "GitHub" };
       return tab.url ? [{ frameId: 0, parentFrameId: -1, url: tab.url }] : [];
     },
+    async sendCardMessage() {
+      return null;
+    },
     async sendTabMessage(tabId, message, frameId) {
       calls.tabMessages.push({ tabId, frameId, message });
       return config.fillAnswer ? config.fillAnswer(frameId) : { ok: true, filled: true };
