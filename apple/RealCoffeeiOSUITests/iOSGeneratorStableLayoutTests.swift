@@ -36,14 +36,18 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     private func setLength(_ target: Int, slider: XCUIElement, stepper: XCUIElement) throws {
-        slider.adjust(toNormalizedSliderPosition: target == 8 ? 0 : 1)
-        if target == 8 {
-            let length = try XCTUnwrap(Int(stepper.label.filter(\.isNumber)))
-            for _ in stride(from: length, to: target, by: -1) {
-                stepper.buttons.element(boundBy: 0).tap()
-            }
-        } else {
-            stepper.buttons.element(boundBy: 1).press(forDuration: 8)
+        let increasing = target == 128
+        slider.adjust(toNormalizedSliderPosition: increasing ? 1 : 0)
+        let button = stepper.buttons.element(boundBy: increasing ? 1 : 0)
+        if increasing {
+            button.press(forDuration: 8)
+        }
+        let length = try XCTUnwrap(Int(stepper.label.filter(\.isNumber)))
+        guard (8...128).contains(length) else {
+            return XCTFail("Unexpected generator length: \(length)")
+        }
+        for _ in stride(from: length, to: target, by: increasing ? 1 : -1) {
+            button.tap()
         }
         XCTAssertEqual(stepper.label, "Length: \(target)")
         assertSingleOutput(length: target)
