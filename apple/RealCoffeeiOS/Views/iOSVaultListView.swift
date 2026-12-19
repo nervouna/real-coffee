@@ -18,6 +18,7 @@ struct iOSVaultListView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var filterBarSectionMargin: CGFloat?
+    @State private var listAppearances = 0
 
     var body: some View {
         if horizontalSizeClass == .regular {
@@ -116,6 +117,7 @@ struct iOSVaultListView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .onAppear { listAppearances += 1 }
         .coordinateSpace(.named(Self.listSpace))
         .resettingSectionMargin($filterBarSectionMargin)
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .list)
@@ -179,6 +181,32 @@ struct iOSVaultListView: View {
     }
 
     private var categoryFilterBar: some View {
+        ScrollViewReader { proxy in
+            categoryChipScroller
+                .onAppear { revealSelectedChip(proxy) }
+                .onChange(of: splitViewModel.selectedSection) { _, _ in
+                    revealSelectedChip(proxy)
+                }
+                .onChange(of: listAppearances) { _, _ in
+                    revealSelectedChip(proxy)
+                }
+                .onChange(of: splitViewModel.compactVaultPath.isEmpty) { _, isEmpty in
+                    if isEmpty { revealSelectedChip(proxy) }
+                }
+        }
+    }
+
+    private func revealSelectedChip(_ proxy: ScrollViewProxy) {
+        let selected = splitViewModel.selectedSection
+        guard visibleChips.contains(where: { $0.section == selected }) else { return }
+        Task { @MainActor in
+            withAnimation {
+                proxy.scrollTo(selected, anchor: .center)
+            }
+        }
+    }
+
+    private var categoryChipScroller: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(visibleChips) { chip in
@@ -210,6 +238,7 @@ struct iOSVaultListView: View {
                         .foregroundStyle(isSelected ? .white : .primary)
                     }
                     .buttonStyle(.plain)
+                    .id(chip.section)
                 }
             }
             .padding(.horizontal, 16)
