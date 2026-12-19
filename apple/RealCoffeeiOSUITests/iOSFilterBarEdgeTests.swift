@@ -15,6 +15,11 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
+
+        let review = XCTAttachment(data: filterBar().screenshot().pngRepresentation, uniformTypeIdentifier: "public.png")
+        review.name = "review-\(name)"
+        review.lifetime = .keepAlways
+        add(review)
     }
 
     private func filterBar() -> XCUIElement {
