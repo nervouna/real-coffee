@@ -6,7 +6,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launchArguments = ["-rcUITestFixture"]
+        app.launchArguments = ["-rcUITestFixture", "-generator.separator", "_"]
         app.launch()
         let tab = app.tabBars.buttons["Generator"]
         XCTAssertTrue(tab.exists || tab.waitForExistence(timeout: 20))
@@ -29,9 +29,38 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         return slider
     }
 
+    private func dragToEndpoint(
+        _ slider: XCUIElement,
+        readout: XCUIElement,
+        in range: ClosedRange<Int>,
+        target: Int
+    ) {
+        guard let current = Int(readout.label), range.contains(current) else {
+            XCTFail("Expected a numeric readout in the slider range")
+            return
+        }
+        let fraction = CGFloat(current - range.lowerBound) / CGFloat(range.upperBound - range.lowerBound)
+        let frame = slider.frame
+        let inset = frame.height / 2
+        let thumbX = inset + fraction * (frame.width - 2 * inset)
+        let endX = target == range.lowerBound ? -inset : frame.width + inset
+        let start = slider.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+        let thumb = start.withOffset(CGVector(dx: thumbX, dy: 0))
+        let end = start.withOffset(CGVector(dx: endX, dy: 0))
+        thumb.press(forDuration: 0.25, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.5)
+        XCTAssertEqual(readout.label, String(target))
+    }
+
     private func setLength(_ target: Int, slider: XCUIElement) {
-        slider.adjust(toNormalizedSliderPosition: target == 8 ? 0 : 1)
-        XCTAssertEqual(app.staticTexts["generatorLengthValue"].label, String(target))
+        let readout = app.staticTexts["generatorLengthValue"]
+        dragToEndpoint(slider, readout: readout, in: 8...128, target: target)
+        XCTAssertEqual(singleOutput()?.count, target)
+    }
+
+    private func setWordCount(_ target: Int, slider: XCUIElement) {
+        let readout = app.staticTexts["generatorWordsValue"]
+        dragToEndpoint(slider, readout: readout, in: 3...20, target: target)
+        XCTAssertEqual(singleOutput()?.split(separator: "_").count, target)
     }
 
     private func offsetsBelowTheOutputHeader(
@@ -43,22 +72,19 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         return (sliderFrame.minY - header, number.minY - header, sliderFrame.height)
     }
 
-    private func assertSingleOutput(length: Int) {
+    private func singleOutput() -> String? {
         let outputs = app.textViews.matching(identifier: "generatorOutput")
         XCTAssertEqual(outputs.count, 1)
-        let value = outputs.firstMatch.value as? String
-        XCTAssertEqual(value?.count, length)
+        return outputs.firstMatch.value as? String
     }
 
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() {
         let slider = lengthSlider()
         setLength(8, slider: slider)
-        assertSingleOutput(length: 8)
         let short = offsetsBelowTheOutputHeader(slider: slider)
         attachScreenshot("generator-length-8")
 
         setLength(128, slider: slider)
-        assertSingleOutput(length: 128)
         attachScreenshot("generator-length-max")
         let long = offsetsBelowTheOutputHeader(slider: slider)
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
@@ -81,11 +107,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertTrue(words.exists || words.waitForExistence(timeout: 10))
         let header = app.staticTexts["Generated Output"].frame.minY
         let rest = words.frame.minY - header
-        words.adjust(toNormalizedSliderPosition: 0)
-        XCTAssertEqual(app.staticTexts["generatorWordsValue"].label, "3")
+        setWordCount(3, slider: words)
         XCTAssertEqual(words.frame.minY - header, rest, accuracy: 0.5)
-        words.adjust(toNormalizedSliderPosition: 1)
-        XCTAssertEqual(app.staticTexts["generatorWordsValue"].label, "20")
+        setWordCount(20, slider: words)
         XCTAssertEqual(words.frame.minY - header, rest, accuracy: 0.5)
         attachScreenshot("generator-passphrase-max")
         let regenerate = app.buttons["Regenerate"]
