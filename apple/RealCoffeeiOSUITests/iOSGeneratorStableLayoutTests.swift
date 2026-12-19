@@ -35,12 +35,18 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         return stepper
     }
 
-    private func setLength(_ target: Int, slider: XCUIElement, stepper: XCUIElement) {
+    private func setLength(_ target: Int, slider: XCUIElement, stepper: XCUIElement) throws {
         slider.adjust(toNormalizedSliderPosition: target == 8 ? 0 : 1)
-        if target == 128 {
+        if target == 8 {
+            let length = try XCTUnwrap(Int(stepper.label.filter(\.isNumber)))
+            for _ in stride(from: length, to: target, by: -1) {
+                stepper.buttons.element(boundBy: 0).tap()
+            }
+        } else {
             stepper.buttons.element(boundBy: 1).press(forDuration: 8)
         }
-        XCTAssertEqual(Int(stepper.label.filter(\.isNumber)), target)
+        XCTAssertEqual(stepper.label, "Length: \(target)")
+        assertSingleOutput(length: target)
     }
 
     private func offsetsBelowTheOutputHeader(
@@ -59,15 +65,14 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertEqual(value?.count, length)
     }
 
-    func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() {
+    func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {
         let slider = lengthSlider()
         let stepper = lengthStepper()
-        setLength(8, slider: slider, stepper: stepper)
+        try setLength(8, slider: slider, stepper: stepper)
         let short = offsetsBelowTheOutputHeader(slider: slider, stepper: stepper)
         attachScreenshot("generator-length-8")
 
-        setLength(128, slider: slider, stepper: stepper)
-        assertSingleOutput(length: 128)
+        try setLength(128, slider: slider, stepper: stepper)
         attachScreenshot("generator-length-max")
         let long = offsetsBelowTheOutputHeader(slider: slider, stepper: stepper)
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
@@ -97,13 +102,21 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
     }
 
-    func testSliderPositionHoldsWhileTheSliderIsDragged() {
+    func testSliderPositionHoldsWhileTheSliderIsDragged() throws {
         let slider = lengthSlider()
-        setLength(8, slider: slider, stepper: lengthStepper())
+        let stepper = lengthStepper()
+        try setLength(8, slider: slider, stepper: stepper)
+        var intermediateLengths = Set<Int>()
         let restY = slider.frame.minY
         for position in stride(from: 0.0, through: 1.0, by: 0.125) {
             slider.adjust(toNormalizedSliderPosition: CGFloat(position))
+            let length = try XCTUnwrap(Int(stepper.label.filter(\.isNumber)))
+            assertSingleOutput(length: length)
+            if position > 0 && position < 1 {
+                intermediateLengths.insert(length)
+            }
             XCTAssertEqual(slider.frame.minY, restY, accuracy: 0.5)
         }
+        XCTAssertGreaterThan(intermediateLengths.count, 1)
     }
 }
