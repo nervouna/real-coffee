@@ -20,9 +20,9 @@ REQUIRED = {LENGTH_CASE, PASSPHRASE_CASE, SLIDER_CASE}
 PHASES = {
     LENGTH_CASE: (
         "length",
-        rb"controls|minimum|capture-8|maximum|press|measure|correct|capture-128|regenerate-(?:1|6|11|16)|complete",
+        rb"controls|minimum|capture-8|maximum|press|measure|correct|capture-128|regenerate-(?:[1-9]|1[0-9]|20)|complete",
     ),
-    PASSPHRASE_CASE: ("passphrase", rb"controls|regenerate-(?:1|6|11|16)|complete"),
+    PASSPHRASE_CASE: ("passphrase", rb"controls|regenerate-(?:[1-9]|1[0-9]|20)|complete"),
     SLIDER_CASE: ("slider", rb"controls|drag-[048]|complete"),
 }
 
@@ -173,10 +173,15 @@ def run(phone, expected, primary):
 
 
 def simctl(command, *arguments, timeout):
+    output = subprocess.PIPE if command in ("list", "getenv", "bootstatus") else subprocess.DEVNULL
     started = time.monotonic()
     try:
         result = subprocess.run(
-            ["xcrun", "simctl", command, *arguments], check=True, capture_output=True, timeout=timeout,
+            ["xcrun", "simctl", command, *arguments],
+            check=True,
+            stdout=output,
+            stderr=subprocess.STDOUT if command == "bootstatus" else subprocess.DEVNULL,
+            timeout=timeout,
         )
         if time.monotonic() - started > timeout:
             raise subprocess.TimeoutExpired(command, timeout)
@@ -231,22 +236,25 @@ def start_secondary_fixture(secondary):
 def boot_secondary(secondary):
     print("Primary iPhone shut down, waiting for secondary iPhone boot")
     boot_timeout = 180
-    identity_timeout = 30
-    boot_deadline = time.monotonic() + boot_timeout
-    simctl("bootstatus", secondary, "-b", timeout=boot_timeout)
-    settle = min(30, boot_deadline - time.monotonic())
-    if settle <= 0:
-        raise subprocess.TimeoutExpired("bootstatus", boot_timeout)
-    print(f"Letting secondary iPhone settle for {settle:.3f}s within the boot allowance")
-    time.sleep(settle)
-    print("Checking booted secondary iPhone identity")
-    remaining = boot_deadline + identity_timeout - time.monotonic()
+    deadline = time.monotonic() + boot_timeout
+    simctl("boot", secondary, timeout=boot_timeout)
+    print("Checking secondary iPhone identity")
+    remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise subprocess.TimeoutExpired("getenv", identity_timeout)
-    identity = simctl("getenv", secondary, "SIMULATOR_UDID", timeout=min(identity_timeout, remaining))
+        raise subprocess.TimeoutExpired("boot", boot_timeout)
+    identity = simctl("getenv", secondary, "SIMULATOR_UDID", timeout=min(30, remaining))
     if identity.strip() != secondary.encode("ascii"):
         print("Secondary iPhone identity mismatch")
         raise ValueError("Unexpected simulator")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("bootstatus", boot_timeout)
+    status = simctl("bootstatus", secondary, timeout=remaining)
+    if time.monotonic() > deadline:
+        raise subprocess.TimeoutExpired("bootstatus", boot_timeout)
+    if any(line.strip() == b"Data Migration Failed" for line in status.splitlines()):
+        print("Secondary iPhone migration failed")
+        raise ValueError("Incomplete simulator boot")
     print("Secondary iPhone ready")
 
 

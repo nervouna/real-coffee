@@ -7,9 +7,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     private var snapshotSeconds: TimeInterval = 0
 
     @MainActor
-    private func boundButton(_ query: XCUIElementQuery, timeout: TimeInterval? = nil) throws -> XCUIElement {
+    private func boundButton(_ query: XCUIElementQuery, timeout: TimeInterval) throws -> XCUIElement {
         let buttons = query.allElementsBoundByAccessibilityElement
-        if buttons.isEmpty, let timeout {
+        if buttons.isEmpty {
             let button = query.element
             XCTAssertTrue(button.waitForExistence(timeout: timeout))
             return button
@@ -166,19 +166,14 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func regenerateTarget() throws -> XCUICoordinate {
-        let button = try boundButton(app.buttons.matching(identifier: "Regenerate"))
-        return button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-    }
-
-    @MainActor
-    private func regenerate(_ output: GeneratedOutput, at target: XCUICoordinate) throws -> GeneratorSnapshot {
+    private func regenerate(_ output: GeneratedOutput) throws -> GeneratorSnapshot {
         XCTAssertTrue(output.canRegenerate)
         XCTAssertFalse(output.regenerate.isEmpty)
         XCTAssertTrue(output.appFrame.contains(output.regenerate))
         return try autoreleasepool {
+            let center = output.coordinateOffset(x: output.regenerate.midX, y: output.regenerate.midY)
             let start = ProcessInfo.processInfo.systemUptime
-            target.tap()
+            app.coordinate(withNormalizedOffset: center).tap()
             let tapped = ProcessInfo.processInfo.systemUptime
             tapSeconds += tapped - start
             let snapshot = try GeneratorSnapshot(app)
@@ -294,13 +289,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertEqual(long.stepper, short.stepper, accuracy: 0.5)
         XCTAssertEqual(long.height, short.height, accuracy: 0.5)
 
-        let target = try regenerateTarget()
+        XCTAssertEqual(app.buttons.matching(identifier: "Regenerate").count, 1)
         for attempt in 1...20 {
-            if (attempt - 1).isMultiple(of: 5) {
-                recordPhase("length regenerate-\(attempt)")
-            }
+            recordPhase("length regenerate-\(attempt)")
             let previous = layout.output.value
-            let snapshot = try regenerate(layout.output, at: target)
+            let snapshot = try regenerate(layout.output)
             layout = try PasswordLayout(snapshot)
             layout.assertSingleOutput(length: 128)
             let changed = layout.output.value != previous
@@ -327,13 +320,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         var output = try GeneratedOutput(snapshot)
         let header = output.header
         let rest = try snapshot.wordsY() - header
-        let target = try regenerateTarget()
+        XCTAssertEqual(app.buttons.matching(identifier: "Regenerate").count, 1)
         for attempt in 1...20 {
-            if (attempt - 1).isMultiple(of: 5) {
-                recordPhase("passphrase regenerate-\(attempt)")
-            }
+            recordPhase("passphrase regenerate-\(attempt)")
             let previous = output.value
-            snapshot = try regenerate(output, at: target)
+            snapshot = try regenerate(output)
             output = try GeneratedOutput(snapshot)
             let changed = output.value != previous
             XCTAssertTrue(changed, "regeneration \(attempt)")
