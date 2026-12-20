@@ -64,13 +64,17 @@ def test_activities(result, case):
 def report_phases(activities, output, case):
     name, phases = PHASES[case]
     prefix = f"Generator {name} ".encode("ascii")
-    pattern = re.compile(prefix + rb"(" + phases + rb") ([0-9]{1,6})ms\b")
+    totals = rb"(?: taps ([0-9]{1,6})ms snapshots ([0-9]{1,6})ms\b)?"
+    pattern = re.compile(prefix + rb"(" + phases + rb") ([0-9]{1,6})ms\b" + totals)
     checkpoints = set(pattern.findall(output))
     checkpoints.update(pattern.findall(activities))
     if not checkpoints:
         print(f"No {name} phase timing recorded")
-    for phase, elapsed in sorted(checkpoints, key=lambda item: int(item[1])):
-        print(f"{name.title()} phase {phase.decode('ascii')} at {int(elapsed)}ms from setup")
+    for phase, elapsed, taps, snapshots in sorted(checkpoints, key=lambda item: int(item[1])):
+        line = f"{name.title()} phase {phase.decode('ascii')} at {int(elapsed)}ms from setup"
+        if taps:
+            line += f", cumulative taps {int(taps)}ms and snapshots {int(snapshots)}ms"
+        print(line)
 
 
 def report(result, expected, primary, output):

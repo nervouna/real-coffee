@@ -3,8 +3,8 @@ import XCTest
 final class iOSGeneratorStableLayoutTests: XCTestCase {
     private var app: XCUIApplication!
     private var startedAt = Date()
-    @MainActor
-    private var regenerateTarget: (offset: CGVector, coordinate: XCUICoordinate)?
+    private var tapSeconds: TimeInterval = 0
+    private var snapshotSeconds: TimeInterval = 0
 
     override func setUp() {
         startedAt = Date()
@@ -149,19 +149,19 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func tapRegenerate(_ output: GeneratedOutput) {
+    private func regenerate(_ output: GeneratedOutput, using button: XCUIElement) throws -> GeneratorSnapshot {
         XCTAssertTrue(output.canRegenerate)
-        let button = output.regenerate
-        XCTAssertFalse(button.isEmpty)
-        XCTAssertTrue(output.appFrame.contains(button))
-        let offset = output.coordinateOffset(x: button.midX, y: button.midY)
-        if let target = regenerateTarget, target.offset == offset {
-            target.coordinate.tap()
-            return
+        XCTAssertFalse(output.regenerate.isEmpty)
+        XCTAssertTrue(output.appFrame.contains(output.regenerate))
+        return try autoreleasepool {
+            let start = ProcessInfo.processInfo.systemUptime
+            button.tap()
+            let tapped = ProcessInfo.processInfo.systemUptime
+            tapSeconds += tapped - start
+            let snapshot = try GeneratorSnapshot(app)
+            snapshotSeconds += ProcessInfo.processInfo.systemUptime - tapped
+            return snapshot
         }
-        let coordinate = app.coordinate(withNormalizedOffset: offset)
-        regenerateTarget = (offset, coordinate)
-        coordinate.tap()
     }
 
     @MainActor
@@ -215,7 +215,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     @MainActor
     private func recordPhase(_ phase: String) {
         let elapsed = Int(Date().timeIntervalSince(startedAt) * 1000)
-        XCTContext.runActivity(named: "Generator \(phase) \(elapsed)ms") { _ in }
+        var name = "Generator \(phase) \(elapsed)ms"
+        if tapSeconds > 0 {
+            name += " taps \(Int(tapSeconds * 1000))ms snapshots \(Int(snapshotSeconds * 1000))ms"
+        }
+        XCTContext.runActivity(named: name) { _ in }
     }
 
     @MainActor
@@ -264,13 +268,14 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertEqual(long.stepper, short.stepper, accuracy: 0.5)
         XCTAssertEqual(long.height, short.height, accuracy: 0.5)
 
+        let button = app.buttons.matching(identifier: "Regenerate").firstMatch
         for attempt in 1...20 {
             if (attempt - 1).isMultiple(of: 5) {
                 recordPhase("length regenerate-\(attempt)")
             }
             let previous = layout.output.value
-            tapRegenerate(layout.output)
-            layout = try PasswordLayout(app)
+            let snapshot = try regenerate(layout.output, using: button)
+            layout = try PasswordLayout(snapshot)
             layout.assertSingleOutput(length: 128)
             let changed = layout.output.value != previous
             XCTAssertTrue(changed, "regeneration \(attempt)")
@@ -296,13 +301,13 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         var output = try GeneratedOutput(snapshot)
         let header = output.header
         let rest = try snapshot.wordsY() - header
+        let button = app.buttons.matching(identifier: "Regenerate").firstMatch
         for attempt in 1...20 {
             if (attempt - 1).isMultiple(of: 5) {
                 recordPhase("passphrase regenerate-\(attempt)")
             }
             let previous = output.value
-            tapRegenerate(output)
-            snapshot = try GeneratorSnapshot(app)
+            snapshot = try regenerate(output, using: button)
             output = try GeneratedOutput(snapshot)
             let changed = output.value != previous
             XCTAssertTrue(changed, "regeneration \(attempt)")
