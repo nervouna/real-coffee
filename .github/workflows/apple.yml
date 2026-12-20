@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.detect.outputs.run }}
+      generator: ${{ steps.detect.outputs.generator }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,6 +44,11 @@ jobs:
             exit 0
           fi
           files="$(git diff --name-only --no-renames "${from}" "${to}")"
+          if grep -Eq '^(apple/.*Generator|crates/.*generator|scripts/(check|generator_widths\.py)$|\.github/workflows/apple\.yml$)' <<< "${files}"; then
+            echo "generator=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "generator=false" >> "$GITHUB_OUTPUT"
+          fi
           if grep -Eq "${surface}" <<< "${files}"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -90,9 +96,23 @@ jobs:
       - name: Select iPhone simulator
         id: sim
         shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          SECOND_WIDTH: ${{ needs.changes.outputs.generator != 'false' }}
         run: |
-          udid="$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tree="$(git rev-parse HEAD^{tree})"
+          echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT commit $GITHUB_SHA tree $tree"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            parents="$(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p')"
+            test "$parents" = "$(printf '%s\n%s' "$PR_BASE" "$PR_HEAD")"
+            echo "PR head $PR_HEAD base $PR_BASE"
+          fi
+          xcodebuild -version
+          xcrun simctl list devices available -j | python3 -c '
+          import json, os, sys
 
           data = json.load(sys.stdin)["devices"]
           prefix = "com.apple.CoreSimulator.SimRuntime.iOS-"
@@ -102,24 +122,33 @@ jobs:
               reverse=True,
           )
           candidates = [
-              dev
+              (rt, dev)
               for rt in runtimes
               for dev in data[rt]
-              if dev.get("isAvailable") and "iPhone" in dev.get("name", "")
+              if dev.get("isAvailable") and dev.get("udid") and "iPhone" in dev.get("name", "")
           ]
           if not candidates:
               sys.stderr.write("error: no available iPhone iOS Simulator found\n")
               sys.exit(1)
-          chosen = next((d for d in candidates if d["name"] == "iPhone 17"), candidates[0])
-          print(chosen["udid"])
-          ')"
-          if [[ -z "${udid}" ]]; then
-            echo "error: no iPhone simulator UDID selected" >&2
-            exit 1
-          fi
-          echo "udid=${udid}" >> "$GITHUB_OUTPUT"
+          runtime, chosen = next((pair for pair in candidates if pair[1]["name"] == "iPhone 17"), candidates[0])
+          print("Runtime", runtime, "primary", chosen["name"])
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("udid=" + chosen["udid"], file=output)
+              if os.environ["SECOND_WIDTH"] == "true":
+                  for rt, phone in candidates:
+                      if rt != runtime or phone["udid"] == chosen["udid"]:
+                          continue
+                      if phone["name"].endswith("Pro Max") != chosen["name"].endswith("Pro Max"):
+                          print("Secondary", phone["name"])
+                          print("secondary=" + phone["udid"], file=output)
+                          break
+          '
       - name: Test RealCoffeeKit on iOS Simulator
         working-directory: apple/Packages/RealCoffeeKit
         run: xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" -derivedDataPath "${{ github.workspace }}/build/DerivedData/RealCoffeeKit" CODE_SIGNING_ALLOWED=NO
       - name: Test RealCoffeeiOS on iOS Simulator
-        run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
+        env:
+          PRIMARY: ${{ steps.sim.outputs.udid }}
+          SECONDARY: ${{ steps.sim.outputs.secondary }}
+          SECOND_WIDTH: ${{ needs.changes.outputs.generator != 'false' }}
+        run: python3 -u scripts/generator_widths.py

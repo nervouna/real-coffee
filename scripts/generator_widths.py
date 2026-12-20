@@ -1,0 +1,149 @@
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+UI = "RealCoffeeiOSUITests"
+GENERATOR = "iOSGeneratorStableLayoutTests"
+WIDTH_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
+REQUIRED = {
+    f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()",
+    WIDTH_CASE,
+    f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()",
+}
+
+
+def expected_cases():
+    cases = set()
+    for path in Path("apple", UI).rglob("*.swift"):
+        suite = None
+        for line in path.read_text().splitlines():
+            declaration = re.search(r"\b(?:class|extension)\s+(\w+)", line)
+            if declaration:
+                suite = declaration[1]
+            method = re.search(r"\bfunc\s+(test\w*)\s*\(", line)
+            if method:
+                cases.add(f"{suite}/{method[1]}()")
+    if not REQUIRED <= cases:
+        sys.exit("Missing required generator cases")
+    return cases
+
+
+def walk(nodes):
+    for node in nodes:
+        yield node
+        yield from walk(node.get("children", []))
+
+
+def failure(case):
+    details = " ".join(node["name"] for node in walk([case]) if node["nodeType"] == "Failure Message")
+    if re.search(r"timeout|timed out|execution time allowance|time limit exceeded", details, re.I):
+        return " timeout"
+    if re.search(r"XCTAssert|XCTFail|assertion failed", details, re.I):
+        return " assertion"
+    return ""
+
+
+def report(result, expected, primary):
+    data = subprocess.check_output(
+        ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result],
+        stderr=subprocess.PIPE,
+    )
+    nodes = json.loads(data)["testNodes"]
+    targets = [UI]
+    if primary:
+        targets.extend(["RealCoffeeiOSTests", "RealCoffeeiOSAutoFillTests"])
+    valid = True
+    if not primary and any(node["nodeType"] == "Unit test bundle" and node.get("children") for node in walk(nodes)):
+        print("Unexpected secondary unit tests")
+        valid = False
+    for target in targets:
+        bundles = [
+            node for node in walk(nodes)
+            if node["nodeType"] in ("Unit test bundle", "UI test bundle") and node["name"] == target
+        ]
+        cases = [node for node in walk(bundles) if node["nodeType"] == "Test Case"]
+        passed = sum(case.get("result") == "Passed" for case in cases)
+        print(f"{target} passed {passed}/{len(cases)}")
+        if len(bundles) != 1 or not cases or passed != len(cases):
+            valid = False
+        if target != UI:
+            continue
+        if Counter(case["nodeIdentifier"] for case in cases) != Counter(expected):
+            print("Incomplete or unexpected UI case inventory")
+            valid = False
+        for case in cases:
+            name = case["nodeIdentifier"]
+            if name not in expected:
+                continue
+            status = case.get("result")
+            if status not in ("Passed", "Skipped", "Failed"):
+                status = "Unknown"
+            seconds = case.get("durationInSeconds")
+            duration = f" {seconds:.3f}s" if isinstance(seconds, (float, int)) else ""
+            reason = failure(case) if status == "Failed" else ""
+            print(f"{name} {status}{duration}{reason}")
+    return valid
+
+
+def run(phone, expected, primary):
+    if not phone:
+        print("Missing required iPhone on the primary runtime")
+        return 1, None
+    command = [
+        "xcodebuild", "test", "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffeeiOS",
+        "-destination", f"id={phone}", "-derivedDataPath", "build/DerivedData/RealCoffee",
+        "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
+        "-default-test-execution-time-allowance", "60", "-maximum-test-execution-time-allowance", "180",
+    ]
+    if not primary:
+        command.append(f"-only-testing:{UI}/{GENERATOR}")
+    with tempfile.TemporaryDirectory() as directory:
+        result = Path(directory) / "tests.xcresult"
+        command.extend(["-resultBundlePath", result, "CODE_SIGNING_ALLOWED=NO"])
+        process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        print(f"xcodebuild exit {process.returncode}")
+        if process.returncode:
+            locations = re.findall(rb"iOSGeneratorStableLayoutTests\.swift:(\d{1,5}):(?:\d+:)? error:", process.stdout)
+            for line in sorted(set(locations)):
+                print(f"Generator diagnostic at {GENERATOR}.swift:{int(line)}")
+        try:
+            valid = report(result, expected, primary)
+            activities = subprocess.check_output(
+                ["xcrun", "xcresulttool", "get", "test-results", "activities", "--path", result,
+                 "--test-id", WIDTH_CASE],
+                stderr=subprocess.PIPE,
+            )
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            print("Missing or invalid test evidence")
+            return process.returncode or 1, None
+        widths = set(re.findall(rb"Generator width ([1-9]\d{2,3}) pt\b", activities))
+        if len(widths) != 1:
+            print("Missing or ambiguous generator width")
+            return process.returncode or 1, None
+        width = int(widths.pop())
+        print(f"Generator width {width} pt")
+        return process.returncode or int(not valid), width
+
+
+def main():
+    expected = expected_cases()
+    print("Primary iPhone")
+    status, first = run(os.environ["PRIMARY"], expected, primary=True)
+    if os.environ["SECOND_WIDTH"] == "false":
+        return status
+    print("Secondary iPhone")
+    generator = {name for name in expected if name.startswith(f"{GENERATOR}/")}
+    other, second = run(os.environ["SECONDARY"], generator, primary=False)
+    if not first or not second or first == second:
+        print("Expected different logical widths")
+        return status or other or 1
+    return status or other
+
+
+if __name__ == "__main__":
+    sys.exit(main())
