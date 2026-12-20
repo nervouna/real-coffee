@@ -334,7 +334,7 @@ export class ContentController {
     if (anchor === this.cardAnchor) {
       const field = cardField(anchor);
       if (field && this.doc.activeElement === anchor) {
-        await this.openCards(anchor, field, revision);
+        await this.offerCardChooser(anchor, field, revision);
       }
       return;
     }
@@ -356,29 +356,29 @@ export class ContentController {
     }
   }
 
-  private async openCards(anchor: CardControl, field: CardField, revision: number): Promise<void> {
+  private async offerCardChooser(anchor: CardControl, field: CardField, revision: number): Promise<void> {
     const current = () => {
       const target = cardField(anchor);
       return this.started && this.menuRevision === revision && this.doc.activeElement === anchor &&
         anchor.ownerDocument === this.doc && target?.id === field.id && target.kind === field.kind;
     };
-    const list = await this.sendRuntimeMessage({ type: "vault:inlineCards", anchor: field });
-    if (!list.ok || !list.result || !current()) {
+    const offer = await this.sendRuntimeMessage({ type: "vault:inlineCards", anchor: field });
+    if (!offer.ok || !offer.result || !current()) {
       return;
     }
-    const { cards, menu } = list.result;
-    this.dropdown.openForCards(anchor, cards, (index) => {
+    const { menu } = offer.result;
+    this.dropdown.openForCardChooser(anchor, () => {
       if (!current()) {
         return;
       }
       this.pendingCard = anchor;
-      void this.selectCard(menu, index, revision);
+      void this.chooseCard(menu, revision);
     });
   }
 
-  private async selectCard(menu: string, index: number, revision: number): Promise<void> {
+  private async chooseCard(menu: string, revision: number): Promise<void> {
     try {
-      const reply = await this.sendRuntimeMessage({ type: "vault:fillInlineCard", menu, index });
+      const reply = await this.sendRuntimeMessage({ type: "vault:chooseInlineCard", menu });
       if (this.menuRevision !== revision || !reply.ok) {
         return;
       }

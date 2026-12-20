@@ -1,4 +1,3 @@
-import type { CardSuggestion } from "../shared/card.ts";
 import type { CardControl } from "./cardFields.ts";
 import type { VaultItemSummary } from "../shared/types.ts";
 import {
@@ -18,7 +17,7 @@ export interface InlineDropdownCallbacks {
 }
 
 type DropdownRow =
-  | { kind: "card"; suggestion: CardSuggestion; select: () => void }
+  | { kind: "card"; openChooser: () => void }
   | { kind: "item"; item: VaultItemSummary }
   | { kind: "locked"; mode: LockedDropdownMode; title: string; subtitle: string };
 
@@ -62,13 +61,9 @@ export class InlineDropdown {
     this.reposition();
   }
 
-  openForCards(anchor: CardControl, cards: CardSuggestion[], choose: (index: number) => void): void {
-    if (!cards.length) {
-      this.close();
-      return;
-    }
+  openForCardChooser(anchor: CardControl, openChooser: () => void): void {
     this.anchor = anchor;
-    this.rows = cards.map((suggestion, index) => ({ kind: "card", suggestion, select: () => choose(index) }));
+    this.rows = [{ kind: "card", openChooser }];
     this.activeIndex = 0;
     this.open = true;
     this.render();
@@ -202,7 +197,7 @@ export class InlineDropdown {
     }
     this.close();
     if (row.kind === "card") {
-      row.select();
+      row.openChooser();
       return;
     }
     if (row.kind === "item") {
@@ -273,9 +268,8 @@ export class InlineDropdown {
       sub.className = "rc-sub";
 
       if (row.kind === "card") {
-        title.textContent = row.suggestion.name;
-        const lastFour = row.suggestion.lastFour;
-        sub.textContent = lastFour && /^\d{4}$/.test(lastFour) ? "•••• " + lastFour : "Payment card";
+        title.textContent = "Choose a payment card";
+        sub.textContent = "Open Real Coffee";
         main.appendChild(title);
         main.appendChild(sub);
         btn.appendChild(main);

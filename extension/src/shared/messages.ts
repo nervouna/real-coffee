@@ -1,4 +1,4 @@
-import type { CardField, CardSuggestion, CardValue } from "./card.ts";
+import type { CardField, CardValue } from "./card.ts";
 import type {
   ExtensionSettings,
   NewApiCredential,
@@ -57,7 +57,7 @@ export type RuntimeRequest =
   | { type: "vault:lock" }
   | { type: "vault:requestQuickFill" }
   | { type: "vault:inlineCards"; anchor: CardField }
-  | { type: "vault:fillInlineCard"; menu: string; index: number }
+  | { type: "vault:chooseInlineCard"; menu: string }
   | { type: "vault:receiveInlineCard"; delivery: string; fields: CardField[] }
   | { type: "vault:sync" }
   | { type: "vault:listItemsForUri"; uri: string; matchMode?: UriMatchMode }
@@ -115,8 +115,8 @@ export type RuntimeResultMap = {
   "vault:unlockWithBiometrics": VaultStatus;
   "vault:lock": VaultStatus;
   "vault:requestQuickFill": { frameIds: number[] };
-  "vault:inlineCards": { menu: string; cards: CardSuggestion[] } | null;
-  "vault:fillInlineCard": { filled: number; reprompt?: true };
+  "vault:inlineCards": { menu: string } | null;
+  "vault:chooseInlineCard": { filled: number; reprompt?: true };
   "vault:receiveInlineCard": CardValue[];
   "vault:sync": SyncResult;
   "vault:listItemsForUri": { items: VaultItemSummary[] };

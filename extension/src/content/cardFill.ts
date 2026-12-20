@@ -217,7 +217,8 @@ export async function handleCardMessage(doc: Document, message: CardMessage | In
   const visible = targets.filter(({ control, kind }) => control.ownerDocument === doc && eligibleKind(control) === kind);
   if (message.type === "content:inlineCardFields" && message.anchor) {
     const { id, kind } = message.anchor;
-    if (!visible.some((target) => target.control === doc.activeElement && target.id === id && target.kind === kind)) {
+    const focused = visible.find((target) => target.control === doc.activeElement);
+    if (!doc.hasFocus() || focused?.id !== id || focused.kind !== kind) {
       return null;
     }
   }

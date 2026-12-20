@@ -18,7 +18,7 @@ import {
   type VaultItem,
   type VaultItemSummary,
 } from "../shared/types.ts";
-import { confirmCardOrigins } from "./cardConsent.ts";
+import { chooseCard } from "./cardConsent.ts";
 import type { ContentCaller } from "./senderPolicy.ts";
 
 interface CardVault {
@@ -37,11 +37,11 @@ interface Menu {
   caller: ContentCaller;
   page: CardPage;
   anchor: CardField;
-  selections: Selection[];
 }
 
 interface Attempt {
   controller: AbortController;
+  expiresAt: number;
   account?: string;
   watchedFrames?: Set<number>;
   menu?: Menu;
@@ -70,7 +70,15 @@ function hasAnchor(caller: ContentCaller, page: CardPage, anchor: CardField): bo
 async function activeTab() {
   const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const tab = tabs.length === 1 ? tabs[0] : undefined;
-  return { id: tab?.id ?? null, url: tab?.url ?? null, windowId: tab?.windowId, title: null };
+  const url = tab?.pendingUrl ? null : tab?.url ?? null;
+  return { id: tab?.id ?? null, url, windowId: tab?.windowId, title: null };
+}
+
+function fresh(attempt: Attempt): boolean {
+  if (Date.now() >= attempt.expiresAt) {
+    attempt.controller.abort();
+  }
+  return !attempt.controller.signal.aborted;
 }
 
 function watchPage(tabId: number, windowId: number, attempt: Attempt): void {
@@ -101,7 +109,8 @@ function watchPage(tabId: number, windowId: number, attempt: Attempt): void {
   }
   chrome.tabs.onActivated.addListener(activated);
   chrome.tabs.onRemoved.addListener(removed);
-  const expiry = setTimeout(() => controller.abort(), 60_000);
+  chrome.tabs.onDetached.addListener(removed);
+  const expiry = setTimeout(() => controller.abort(), attempt.expiresAt - Date.now());
   if (typeof expiry === "object") {
     expiry.unref();
   }
@@ -112,6 +121,7 @@ function watchPage(tabId: number, windowId: number, attempt: Attempt): void {
     }
     chrome.tabs.onActivated.removeListener(activated);
     chrome.tabs.onRemoved.removeListener(removed);
+    chrome.tabs.onDetached.removeListener(removed);
   }, { once: true });
 }
 
@@ -209,17 +219,17 @@ export class InlineCards {
       return false;
     }
     const [tab, frames] = await Promise.all([activeTab(), getTabFrames(page.tabId)]);
-    return !signal.aborted && sameCardPage(page, tab, frames);
+    return fresh(attempt) && sameCardPage(page, tab, frames);
   }
 
-  async list(caller: ContentCaller, anchor: CardField): Promise<RuntimeResultMap["vault:inlineCards"]> {
+  async prepare(caller: ContentCaller, anchor: CardField): Promise<RuntimeResultMap["vault:inlineCards"]> {
     if (!caller.documentId || !validField(anchor)) {
       return null;
     }
     this.cancel();
     const controller = new AbortController();
     const { signal } = controller;
-    const attempt: Attempt = { controller, deliveries: new Map() };
+    const attempt: Attempt = { controller, expiresAt: Date.now() + 60_000, deliveries: new Map() };
     this.active = attempt;
     signal.addEventListener("abort", () => {
       this.active = null;
@@ -237,27 +247,12 @@ export class InlineCards {
         return null;
       }
       attempt.watchedFrames = new Set(page.frames.map((frame) => frame.frameId));
-      const summaries = (await this.vault.search())
-        .filter((entry) => entry.cipherType === "card" && !("deletedDate" in entry && entry.deletedDate))
-        .sort((a, b) => usage(b) - usage(a));
-      const cards: CardSuggestion[] = [];
-      const selections: Selection[] = [];
-      for (const summary of summaries) {
-        if (signal.aborted) {
-          return null;
-        }
-        const offer = await describe(this.vault, summary);
-        if (offer) {
-          selections.push(offer.selection);
-          cards.push(offer.card);
-        }
-      }
-      if (!cards.length || !await this.current(page, attempt)) {
+      if (!await this.current(page, attempt)) {
         return null;
       }
       const key = crypto.randomUUID();
-      attempt.menu = { key, caller, anchor, page, selections };
-      return { menu: key, cards };
+      attempt.menu = { key, caller, anchor, page };
+      return { menu: key };
     } catch {
       return null;
     } finally {
@@ -267,7 +262,29 @@ export class InlineCards {
     }
   }
 
+  private async offers(attempt: Attempt) {
+    const summaries = (await this.vault.search())
+      .filter((entry) => entry.cipherType === "card" && !("deletedDate" in entry && entry.deletedDate))
+      .sort((a, b) => usage(b) - usage(a));
+    const cards: CardSuggestion[] = [];
+    const selections: Selection[] = [];
+    for (const summary of summaries) {
+      if (!fresh(attempt)) {
+        return null;
+      }
+      const offer = await describe(this.vault, summary);
+      if (offer) {
+        selections.push(offer.selection);
+        cards.push(offer.selection.version === null ? { ...offer.card, reprompt: true } : offer.card);
+      }
+    }
+    return { cards, selections };
+  }
+
   private async selectedCard(selection: Selection): Promise<VaultCard | "reprompt" | null> {
+    if (selection.version === null) {
+      return "reprompt";
+    }
     const item = await this.vault.read(selection.id, false);
     if (item.id !== selection.id || item.cipherType !== "card") {
       return null;
@@ -281,57 +298,69 @@ export class InlineCards {
     return item.card;
   }
 
-  async fill(caller: ContentCaller, key: string, index: number): Promise<RuntimeResultMap["vault:fillInlineCard"]> {
+  private async checkSelection(attempt: Attempt, selection?: Selection): Promise<"ready" | "reprompt" | null> {
+    if (!selection || !fresh(attempt)) {
+      return null;
+    }
+    const card = await this.selectedCard(selection);
+    if (!card || card === "reprompt") {
+      return card;
+    }
+    return "ready";
+  }
+
+  async choose(caller: ContentCaller, key: string): Promise<RuntimeResultMap["vault:chooseInlineCard"]> {
     const attempt = this.active;
     const menu = attempt?.menu;
     if (
-      !attempt || !menu || menu.key !== key || !Number.isSafeInteger(index) ||
+      !attempt || !menu || menu.key !== key || !fresh(attempt) ||
       caller.frameId !== menu.caller.frameId || !hasAnchor(caller, menu.page, menu.anchor)
     ) {
       return { filled: 0 };
     }
     attempt.menu = undefined;
     const { signal } = attempt.controller;
-    const selection = menu.selections[index];
-    if (!selection || !selection.version) {
-      attempt.controller.abort();
-      return selection ? { filled: 0, reprompt: true } : { filled: 0 };
-    }
     const env = this.environment(caller, menu.anchor, attempt);
     const recheck = async (page: CardPage) => {
       const { frames } = await currentCardFrames(env, page);
       const target = { ...page, frames };
-      return !signal.aborted && hasAnchor(caller, target, menu.anchor) ? target : null;
+      return fresh(attempt) && hasAnchor(caller, target, menu.anchor) ? target : null;
     };
     try {
-      let target = await recheck(menu.page);
-      if (!target) {
+      if (!await this.current(menu.page, attempt)) {
+        return { filled: 0 };
+      }
+      const offers = await this.offers(attempt);
+      if (!offers) {
+        return { filled: 0 };
+      }
+      const page = await recheck(menu.page);
+      if (!page) {
         return { filled: 0 };
       }
       const origins = new Set<string>();
-      for (const frame of target.frames) {
-        if (frame.fields.length && frame.origin !== target.origin) {
+      for (const frame of page.frames) {
+        if (frame.fields.length && frame.origin !== page.origin) {
           origins.add(frame.origin);
         }
       }
-      let approved: ReadonlySet<string> = new Set();
-      if (origins.size) {
-        const initial = await this.selectedCard(selection);
-        if (!initial || signal.aborted) {
-          return { filled: 0 };
-        }
-        if (initial === "reprompt") {
-          return { filled: 0, reprompt: true };
-        }
-        const choice = await confirmCardOrigins(target.origin, origins, signal);
-        if (choice === null || signal.aborted) {
-          return { filled: 0 };
-        }
-        approved = choice;
-        target = await recheck(target);
-        if (!target) {
-          return { filled: 0 };
-        }
+      const choice = await chooseCard(
+        page.origin,
+        offers.cards,
+        origins,
+        (index) => this.checkSelection(attempt, offers.selections[index]),
+        signal,
+      );
+      if (!choice || !fresh(attempt)) {
+        return { filled: 0 };
+      }
+      if (choice === "reprompt") {
+        return { filled: 0, reprompt: true };
+      }
+      const selection = offers.selections[choice.index];
+      const target = await recheck(page);
+      if (!selection || !target) {
+        return { filled: 0 };
       }
       const card = await this.selectedCard(selection);
       if (card === "reprompt") {
@@ -340,8 +369,19 @@ export class InlineCards {
       if (!card || !await this.current(target, attempt)) {
         return { filled: 0 };
       }
-      const delivery = { ...env, sendCardMessage: this.delivery(attempt, target, selection) };
-      const filled = await fillCardFrames(delivery, target, card, approved);
+      const current = async () => {
+        if (!caller.documentId || await this.checkSelection(attempt, selection) !== "ready") {
+          return false;
+        }
+        const fields = await env.sendCardMessage(caller.tabId, caller.frameId, caller.documentId, {
+          type: "content:cardFields", url: caller.url,
+        });
+        return Array.isArray(fields) && fields.some((field) =>
+          validField(field) && field.id === menu.anchor.id && field.kind === menu.anchor.kind,
+        ) && this.current(target, attempt);
+      };
+      const delivery = { ...env, sendCardMessage: this.delivery(attempt, target, current) };
+      const filled = await fillCardFrames(delivery, target, card, choice.approved);
       if (filled && !signal.aborted) {
         await this.vault.read(selection.id, true).catch(() => {});
       }
@@ -353,7 +393,7 @@ export class InlineCards {
     }
   }
 
-  private delivery(attempt: Attempt, page: CardPage, selection: Selection): CardEnvironment["sendCardMessage"] {
+  private delivery(attempt: Attempt, page: CardPage, current: Delivery["current"]): CardEnvironment["sendCardMessage"] {
     return async (tabId, frameId, documentId, message) => {
       const frame = page.frames.find((entry) => entry.documentId === documentId && entry.frameId === frameId);
       if (!frame || attempt.controller.signal.aborted || message.type !== "content:fillCard") {
@@ -365,10 +405,7 @@ export class InlineCards {
         frame,
         values: message.fields,
         released: 0,
-        current: async () => {
-          const latest = await this.selectedCard(selection);
-          return latest !== null && latest !== "reprompt" && this.current(page, attempt);
-        },
+        current,
       };
       attempt.deliveries.set(delivery, entry);
       try {

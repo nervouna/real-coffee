@@ -37,7 +37,12 @@ export interface CardValue extends CardField {
 export interface CardSuggestion {
   name: string;
   lastFour: string | null;
+  reprompt?: true;
 }
+
+export type CardPrompt =
+  | { topOrigin: string; cards: CardSuggestion[] }
+  | { topOrigin: string; origins: string[] };
 
 export type InlineCardMessage =
   | { type: "content:inlineCardFields"; url: string; anchor?: CardField }

@@ -966,9 +966,12 @@ export class VaultRouter {
         if (!(await this.getSettings()).showInlineMenu) {
           return null;
         }
-        return this.inlineCards.list(caller, message.anchor);
-      case "vault:fillInlineCard":
-        return this.inlineCards.fill(caller, message.menu, message.index);
+        return this.inlineCards.prepare(caller, message.anchor);
+      case "vault:chooseInlineCard":
+        if ("index" in message || typeof message.menu !== "string") {
+          throw new VaultError("invalidRequest", "Expected a card chooser request");
+        }
+        return this.inlineCards.choose(caller, message.menu);
       case "vault:receiveInlineCard":
         return this.inlineCards.receive(caller, message.delivery, message.fields);
       case "vault:getStatus":
@@ -1213,7 +1216,7 @@ export class VaultRouter {
       };
     }
     if (
-      message.type === "vault:inlineCards" || message.type === "vault:fillInlineCard" ||
+      message.type === "vault:inlineCards" || message.type === "vault:chooseInlineCard" ||
       message.type === "vault:receiveInlineCard"
     ) {
       if (
@@ -1485,7 +1488,7 @@ export class VaultRouter {
         return { verified: true as const };
       }
       case "vault:inlineCards":
-      case "vault:fillInlineCard":
+      case "vault:chooseInlineCard":
       case "vault:receiveInlineCard":
         throw new VaultError("forbidden", "Inline card actions require a payment document");
       case "vault:getCapturePolicy":

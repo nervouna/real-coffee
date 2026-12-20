@@ -45,7 +45,7 @@ export const CONTENT_ALLOWED_TYPES: ReadonlySet<string> = new Set([
   "vault:unlockWithBiometrics",
   "vault:requestQuickFill",
   "vault:inlineCards",
-  "vault:fillInlineCard",
+  "vault:chooseInlineCard",
   "vault:receiveInlineCard",
   "vault:listItemsForUri",
   "vault:listPasskeyTargets",
