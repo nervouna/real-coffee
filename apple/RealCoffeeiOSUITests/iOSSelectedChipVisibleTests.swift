@@ -3,10 +3,10 @@ import XCTest
 final class iOSSelectedChipVisibleTests: XCTestCase {
     private var app: XCUIApplication!
 
-    override func setUp() {
+    private func launchFixture(long: Bool = false) {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launchArguments = ["-rcUITestFixture"]
+        app.launchArguments = [long ? "-rcUITestLongFixture" : "-rcUITestFixture"]
         app.launch()
     }
 
@@ -49,6 +49,7 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
     }
 
     func testSelectedLastChipStaysOnScreenAfterOpeningAnItemAndGoingBack() {
+        launchFixture()
         scrollBarToEnd()
         let cards = chip("Cards")
         XCTAssertTrue(cards.waitForExistence(timeout: 10))
@@ -59,9 +60,7 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
     }
 
     func testReturningFromAnItemRevealsTheManuallyScrolledAwayLastChip() {
-        app.terminate()
-        app.launchArguments = ["-rcUITestLongFixture"]
-        app.launch()
+        launchFixture(long: true)
         scrollBarToEnd()
         let trash = chip("Trash")
         XCTAssertTrue(isFullyVisible(trash))
@@ -81,6 +80,7 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
     }
 
     func testSelectingAChipScrollsItFullyIntoView() {
+        launchFixture()
         scrollBarToEnd()
         let cards = chip("Cards")
         XCTAssertTrue(cards.waitForExistence(timeout: 10))
@@ -89,6 +89,7 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
     }
 
     func testSelectedLastChipStaysOnScreenAfterLeavingTheVaultTabAndComingBack() {
+        launchFixture()
         scrollBarToEnd()
         let cards = chip("Cards")
         XCTAssertTrue(cards.waitForExistence(timeout: 10))
@@ -101,6 +102,7 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
     }
 
     func testSelectionChangedByCreatingAFolderBringsTheFirstChipBackIntoView() {
+        launchFixture()
         scrollBarToEnd()
         let cards = chip("Cards")
         XCTAssertTrue(cards.waitForExistence(timeout: 10))
@@ -116,15 +118,29 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         XCTAssertTrue(isFullyVisible(chip("All")))
     }
 
+    private func waitForEitherFillerNote() -> Bool {
+        let note15 = app.staticTexts["Filler Note 15"]
+        let note1 = app.staticTexts["Filler Note 1"]
+        let deadline = Date().addingTimeInterval(10)
+        repeat {
+            if note15.exists || note1.exists {
+                return true
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining > 0 {
+                Thread.sleep(forTimeInterval: min(0.25, remaining))
+            }
+        } while Date() < deadline
+        return false
+    }
+
     func testSelectedChipStaysOnScreenAfterScrollingTheListFarEnoughToReleaseTheBarAndBack() {
-        app.terminate()
-        app.launchArguments = ["-rcUITestLongFixture"]
-        app.launch()
+        launchFixture(long: true)
         scrollBarToEnd()
         let notes = chip("Notes")
         XCTAssertTrue(notes.waitForExistence(timeout: 10))
         notes.tap()
-        XCTAssertTrue(app.staticTexts["Filler Note 15"].waitForExistence(timeout: 10) || app.staticTexts["Filler Note 1"].exists)
+        XCTAssertTrue(waitForEitherFillerNote())
         let list = app.collectionViews.firstMatch
         for _ in 0..<6 { list.swipeUp() }
         for _ in 0..<8 { list.swipeDown() }
@@ -133,9 +149,7 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
     }
 
     private func launchLongFixtureWithNotesSelectedAndListScrolledDown() {
-        app.terminate()
-        app.launchArguments = ["-rcUITestLongFixture"]
-        app.launch()
+        launchFixture(long: true)
         scrollBarToEnd()
         let notes = chip("Notes")
         XCTAssertTrue(notes.waitForExistence(timeout: 10))
