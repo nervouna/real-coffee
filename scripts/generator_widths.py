@@ -8,6 +8,7 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
+from uuid import UUID
 
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
 UI = "RealCoffeeiOSUITests"
@@ -171,10 +172,24 @@ def run(phone, expected, primary):
         return process.returncode or int(not valid), width
 
 
+def simctl(command, *arguments, timeout):
+    started = time.monotonic()
+    try:
+        result = subprocess.run(
+            ["xcrun", "simctl", command, *arguments], check=True, capture_output=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"simctl {command} timed out after {time.monotonic() - started:.3f}s (limit {timeout}s)")
+        raise
+    except (OSError, subprocess.CalledProcessError):
+        print(f"simctl {command} failed after {time.monotonic() - started:.3f}s")
+        raise
+    print(f"simctl {command} completed in {time.monotonic() - started:.3f}s")
+    return result.stdout
+
+
 def simulator_state(phone):
-    data = subprocess.check_output(
-        ["xcrun", "simctl", "list", "devices", "available", "-j"], stderr=subprocess.PIPE, timeout=30,
-    )
+    data = simctl("list", "devices", "available", "-j", timeout=30)
     for devices in json.loads(data)["devices"].values():
         for device in devices:
             if device["udid"] == phone:
@@ -192,20 +207,13 @@ def start_secondary_fixture(secondary):
     if info["CFBundleSupportedPlatforms"] != ["iPhoneSimulator"] or info["RCAllowStorageFallback"] != "YES":
         raise ValueError("Expected unsigned simulator build")
     print("Installing secondary iPhone fixture")
-    subprocess.run(
-        ["xcrun", "simctl", "install", secondary, app], check=True, capture_output=True, timeout=60,
-    )
+    simctl("install", secondary, app, timeout=60)
     print("Starting secondary iPhone fixture")
     try:
-        subprocess.run(
-            ["xcrun", "simctl", "launch", secondary, bundle, "-rcUITestFixture"],
-            check=True, capture_output=True, timeout=60,
-        )
+        simctl("launch", secondary, bundle, "-rcUITestFixture", timeout=60)
         time.sleep(5)
     finally:
-        subprocess.run(
-            ["xcrun", "simctl", "terminate", secondary, bundle], check=True, capture_output=True, timeout=30,
-        )
+        simctl("terminate", secondary, bundle, timeout=30)
     print("Secondary iPhone fixture terminated")
 
 
@@ -213,17 +221,16 @@ def prepare_secondary(primary, secondary):
     print("Checking primary iPhone state")
     if simulator_state(primary) != "Shutdown":
         print("Shutting down primary iPhone")
-        subprocess.run(
-            ["xcrun", "simctl", "shutdown", primary], check=True, capture_output=True, timeout=60,
-        )
+        simctl("shutdown", primary, timeout=60)
         if simulator_state(primary) != "Shutdown":
             raise ValueError("Primary iPhone still active")
     print("Primary iPhone shut down, waiting for secondary iPhone boot")
-    subprocess.run(
-        ["xcrun", "simctl", "bootstatus", secondary, "-b"], check=True, capture_output=True, timeout=180,
-    )
-    if simulator_state(secondary) != "Booted":
-        raise ValueError("Secondary iPhone not booted")
+    simctl("bootstatus", secondary, "-b", timeout=180)
+    print("Checking booted secondary iPhone identity")
+    identity = simctl("getenv", secondary, "SIMULATOR_UDID", timeout=30)
+    if identity.strip() != secondary.encode("ascii"):
+        print("Secondary iPhone identity mismatch")
+        raise ValueError("Unexpected simulator")
     print("Secondary iPhone ready")
     start_secondary_fixture(secondary)
 
@@ -236,10 +243,10 @@ def main():
     if os.environ["SECOND_WIDTH"] == "false":
         return status
     secondary = os.environ["SECONDARY"]
-    if not primary or not secondary or primary == secondary:
-        print("Expected two distinct iPhones on the primary runtime")
-        return status or 1
     try:
+        if UUID(primary) == UUID(secondary):
+            print("Expected two distinct iPhones on the primary runtime")
+            return status or 1
         prepare_secondary(primary, secondary)
     except subprocess.TimeoutExpired:
         print("Simulator transition timed out")
