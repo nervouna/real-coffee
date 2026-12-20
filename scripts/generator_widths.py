@@ -10,14 +10,15 @@ from pathlib import Path
 UI = "RealCoffeeiOSUITests"
 GENERATOR = "iOSGeneratorStableLayoutTests"
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
-WIDTH_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
+PASSPHRASE_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
 SLIDER_CASE = f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()"
-REQUIRED = {LENGTH_CASE, WIDTH_CASE, SLIDER_CASE}
+REQUIRED = {LENGTH_CASE, PASSPHRASE_CASE, SLIDER_CASE}
 PHASES = {
     LENGTH_CASE: (
         "length",
         rb"controls|minimum|capture-8|maximum|press|measure|correct|capture-128|regenerate-(?:1|6|11|16)|complete",
     ),
+    PASSPHRASE_CASE: ("passphrase", rb"controls|regenerate-(?:1|6|11|16)|complete"),
     SLIDER_CASE: ("slider", rb"controls|drag-[048]|complete"),
 }
 
@@ -60,15 +61,12 @@ def test_activities(result, case):
     )
 
 
-def report_phases(result, output, case):
+def report_phases(activities, output, case):
     name, phases = PHASES[case]
     prefix = f"Generator {name} ".encode("ascii")
     pattern = re.compile(prefix + rb"(" + phases + rb") ([0-9]{1,6})ms\b")
     checkpoints = set(pattern.findall(output))
-    try:
-        checkpoints.update(pattern.findall(test_activities(result, case)))
-    except (OSError, subprocess.SubprocessError):
-        print(f"{name.title()} activities unavailable")
+    checkpoints.update(pattern.findall(activities))
     if not checkpoints:
         print(f"No {name} phase timing recorded")
     for phase, elapsed in sorted(checkpoints, key=lambda item: int(item[1])):
@@ -85,6 +83,7 @@ def report(result, expected, primary, output):
     if primary:
         targets.extend(["RealCoffeeiOSTests", "RealCoffeeiOSAutoFillTests"])
     valid = True
+    widths = set()
     if not primary and any(node["nodeType"] == "Unit test bundle" and node.get("children") for node in walk(nodes)):
         print("Unexpected secondary unit tests")
         valid = False
@@ -114,9 +113,26 @@ def report(result, expected, primary, output):
             duration = f" {seconds:.3f}s" if isinstance(seconds, (float, int)) else ""
             reason = failure(case) if status == "Failed" else ""
             print(f"{name} {status}{duration}{reason}")
-            if name in PHASES and status == "Failed":
-                report_phases(result, output, name)
-    return valid
+            if name not in REQUIRED:
+                continue
+            try:
+                activities = test_activities(result, name)
+            except (OSError, subprocess.SubprocessError):
+                print(f"{name} activities unavailable")
+                activities = b""
+            if status == "Failed":
+                report_phases(activities, output, name)
+            measured = set(re.findall(rb"Generator width ([1-9]\d{2,3}) pt\b", activities))
+            if len(measured) != 1:
+                print(f"{name} missing or ambiguous generator width")
+                valid = False
+            widths.update(measured)
+    if len(widths) != 1:
+        print("Missing or inconsistent generator widths")
+        return False, None
+    width = int(widths.pop())
+    print(f"Generator width {width} pt")
+    return valid, width
 
 
 def run(phone, expected, primary):
@@ -141,17 +157,10 @@ def run(phone, expected, primary):
             for line in sorted(set(locations)):
                 print(f"Generator diagnostic at {GENERATOR}.swift:{int(line)}")
         try:
-            valid = report(result, expected, primary, process.stdout)
-            activities = test_activities(result, WIDTH_CASE)
+            valid, width = report(result, expected, primary, process.stdout)
         except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
             print("Missing or invalid test evidence")
             return process.returncode or 1, None
-        widths = set(re.findall(rb"Generator width ([1-9]\d{2,3}) pt\b", activities))
-        if len(widths) != 1:
-            print("Missing or ambiguous generator width")
-            return process.returncode or 1, None
-        width = int(widths.pop())
-        print(f"Generator width {width} pt")
         return process.returncode or int(not valid), width
 
 

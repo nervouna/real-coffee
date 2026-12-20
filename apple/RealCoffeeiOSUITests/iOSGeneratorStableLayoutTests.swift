@@ -3,6 +3,8 @@ import XCTest
 final class iOSGeneratorStableLayoutTests: XCTestCase {
     private var app: XCUIApplication!
     private var startedAt = Date()
+    @MainActor
+    private var regenerateTarget: (offset: CGVector, coordinate: XCUICoordinate)?
 
     override func setUp() {
         startedAt = Date()
@@ -13,9 +15,6 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let tab = app.tabBars.buttons["Generator"]
         XCTAssertTrue(tab.exists || tab.waitForExistence(timeout: 20))
         tab.tap()
-        let password = app.segmentedControls.buttons["Password"]
-        XCTAssertTrue(password.exists || password.waitForExistence(timeout: 10))
-        password.tap()
     }
 
     private func attachScreenshot(_ name: String) {
@@ -36,8 +35,28 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
+    private func selectPasswordMode() throws -> GeneratorSnapshot {
+        let snapshot = try GeneratorSnapshot(app)
+        let width = Int(snapshot.frame.width)
+        XCTContext.runActivity(named: "Generator width \(width) pt") { _ in
+            XCTAssertGreaterThan(width, 0)
+        }
+        let password = app.segmentedControls.buttons["Password"]
+        if snapshot.passwordSegments.isEmpty {
+            XCTAssertTrue(password.exists || password.waitForExistence(timeout: 10))
+            if password.isSelected {
+                return try GeneratorSnapshot(app)
+            }
+        } else if try snapshot.single(snapshot.passwordSegments, "Password").isSelected {
+            return snapshot
+        }
+        password.tap()
+        return try GeneratorSnapshot(app)
+    }
+
+    @MainActor
     private func lengthControls() throws -> PasswordLayout {
-        let snapshot = try PasswordSnapshot(app)
+        let snapshot = try selectPasswordMode()
         let hasSlider = !snapshot.sliders.isEmpty
         let hasStepper = !snapshot.steppers.isEmpty
         XCTAssertTrue(hasSlider || lengthSlider.waitForExistence(timeout: 10))
@@ -49,10 +68,12 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private struct PasswordSnapshot {
+    private struct GeneratorSnapshot {
         let frame: CGRect
+        var passwordSegments = [any XCUIElementSnapshot]()
         var sliders = [any XCUIElementSnapshot]()
         var steppers = [any XCUIElementSnapshot]()
+        var wordSteppers = [any XCUIElementSnapshot]()
         var headers = [any XCUIElementSnapshot]()
         var outputs = [any XCUIElementSnapshot]()
         var buttons = [any XCUIElementSnapshot]()
@@ -66,12 +87,19 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             frame = root.frame
             var pending = root.children
             while let element = pending.popLast() {
-                pending.append(contentsOf: element.children)
+                let children = element.children
+                pending.append(contentsOf: children)
                 switch element.elementType {
+                case .segmentedControl:
+                    for child in children where child.elementType == .button && Self.matches(child, "Password") {
+                        passwordSegments.append(child)
+                    }
                 case .slider where Self.matches(element, "generatorLengthSlider"):
                     sliders.append(element)
                 case .stepper where Self.matches(element, "generatorLengthStepper"):
                     steppers.append(element)
+                case .stepper where Self.matches(element, "generatorWordsStepper"):
+                    wordSteppers.append(element)
                 case .staticText where Self.matches(element, "Generated Output"):
                     headers.append(element)
                 case .textView where element.identifier == "generatorOutput":
@@ -83,6 +111,57 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 }
             }
         }
+
+        func single(_ matches: [any XCUIElementSnapshot], _ name: String) throws -> any XCUIElementSnapshot {
+            XCTAssertEqual(matches.count, 1, name)
+            return try XCTUnwrap(matches.first)
+        }
+
+        func wordsY() throws -> CGFloat {
+            try single(wordSteppers, "generatorWordsStepper").frame.minY
+        }
+    }
+
+    @MainActor
+    private struct GeneratedOutput {
+        let appFrame: CGRect
+        let header: CGFloat
+        let value: String
+        let regenerate: CGRect
+        let canRegenerate: Bool
+
+        init(_ snapshot: GeneratorSnapshot) throws {
+            appFrame = snapshot.frame
+            header = try snapshot.single(snapshot.headers, "Generated Output").frame.minY
+            let output = try snapshot.single(snapshot.outputs, "generatorOutput")
+            value = try XCTUnwrap(output.value as? String)
+            let button = try snapshot.single(snapshot.buttons, "Regenerate")
+            regenerate = button.frame
+            canRegenerate = button.isEnabled
+        }
+
+        func coordinateOffset(x: CGFloat, y: CGFloat) -> CGVector {
+            CGVector(
+                dx: (x - appFrame.minX) / appFrame.width,
+                dy: (y - appFrame.minY) / appFrame.height
+            )
+        }
+    }
+
+    @MainActor
+    private func tapRegenerate(_ output: GeneratedOutput) {
+        XCTAssertTrue(output.canRegenerate)
+        let button = output.regenerate
+        XCTAssertFalse(button.isEmpty)
+        XCTAssertTrue(output.appFrame.contains(button))
+        let offset = output.coordinateOffset(x: button.midX, y: button.midY)
+        if let target = regenerateTarget, target.offset == offset {
+            target.coordinate.tap()
+            return
+        }
+        let coordinate = app.coordinate(withNormalizedOffset: offset)
+        regenerateTarget = (offset, coordinate)
+        coordinate.tap()
     }
 
     @MainActor
@@ -90,43 +169,26 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let slider: CGRect
         let stepper: CGRect
         let label: String
-        let header: CGFloat
-        let outputCount: Int
-        let output: String?
-        let regenerate: CGRect
-        let canRegenerate: Bool
-        let appFrame: CGRect
+        let output: GeneratedOutput
 
         init(_ app: XCUIApplication) throws {
-            try self.init(PasswordSnapshot(app))
+            try self.init(GeneratorSnapshot(app))
         }
 
-        init(_ snapshot: PasswordSnapshot) throws {
-            func single(_ matches: [any XCUIElementSnapshot], _ name: String) throws -> any XCUIElementSnapshot {
-                XCTAssertEqual(matches.count, 1, name)
-                return try XCTUnwrap(matches.first)
-            }
-
-            appFrame = snapshot.frame
-            slider = try single(snapshot.sliders, "generatorLengthSlider").frame
-            let control = try single(snapshot.steppers, "generatorLengthStepper")
+        init(_ snapshot: GeneratorSnapshot) throws {
+            slider = try snapshot.single(snapshot.sliders, "generatorLengthSlider").frame
+            let control = try snapshot.single(snapshot.steppers, "generatorLengthStepper")
             stepper = control.frame
             label = control.label
-            header = try single(snapshot.headers, "Generated Output").frame.minY
-            outputCount = snapshot.outputs.count
-            output = snapshot.outputs.first?.value as? String
-            let button = try single(snapshot.buttons, "Regenerate")
-            regenerate = button.frame
-            canRegenerate = button.isEnabled
+            output = try GeneratedOutput(snapshot)
         }
 
         var offsets: (slider: CGFloat, stepper: CGFloat, height: CGFloat) {
-            (slider.minY - header, stepper.minY - header, slider.height)
+            (slider.minY - output.header, stepper.minY - output.header, slider.height)
         }
 
         func assertSingleOutput(length: Int) {
-            XCTAssertEqual(outputCount, 1)
-            XCTAssertEqual(output?.count, length)
+            XCTAssertEqual(output.value.count, length)
         }
 
         func measuredLength() throws -> Int {
@@ -135,33 +197,18 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             return try XCTUnwrap(validLength, "Unexpected generator length: \(length)")
         }
 
-        private func coordinate(in app: XCUIApplication, x: CGFloat, y: CGFloat) -> XCUICoordinate {
-            let offset = CGVector(
-                dx: (x - appFrame.minX) / appFrame.width,
-                dy: (y - appFrame.minY) / appFrame.height
-            )
-            return app.coordinate(withNormalizedOffset: offset)
-        }
-
         func dragSlider(in app: XCUIApplication, increasing: Bool) throws {
             let range = 8...64
             let value = min(try measuredLength(), range.upperBound)
             let fraction = CGFloat(value - range.lowerBound) / CGFloat(range.upperBound - range.lowerBound)
             let track = slider.insetBy(dx: slider.height / 2, dy: 0)
             XCTAssertFalse(track.isEmpty)
-            XCTAssertTrue(appFrame.contains(slider))
+            XCTAssertTrue(output.appFrame.contains(slider))
             let thumbX = track.minX + fraction * track.width
             let edgeX = increasing ? slider.maxX : slider.minX
-            let thumb = coordinate(in: app, x: thumbX, y: slider.midY)
-            let edge = coordinate(in: app, x: edgeX, y: slider.midY)
+            let thumb = app.coordinate(withNormalizedOffset: output.coordinateOffset(x: thumbX, y: slider.midY))
+            let edge = thumb.withOffset(CGVector(dx: edgeX - thumbX, dy: 0))
             thumb.press(forDuration: 0.1, thenDragTo: edge, withVelocity: .fast, thenHoldForDuration: 0.1)
-        }
-
-        func tapRegenerate(in app: XCUIApplication) {
-            XCTAssertTrue(canRegenerate)
-            XCTAssertFalse(regenerate.isEmpty)
-            XCTAssertTrue(appFrame.contains(regenerate))
-            coordinate(in: app, x: regenerate.midX, y: regenerate.midY).tap()
         }
     }
 
@@ -221,11 +268,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             if (attempt - 1).isMultiple(of: 5) {
                 recordPhase("length regenerate-\(attempt)")
             }
-            let previous = layout.output
-            layout.tapRegenerate(in: app)
+            let previous = layout.output.value
+            tapRegenerate(layout.output)
             layout = try PasswordLayout(app)
             layout.assertSingleOutput(length: 128)
-            let changed = layout.output != previous
+            let changed = layout.output.value != previous
             XCTAssertTrue(changed, "regeneration \(attempt)")
             let after = layout.offsets
             XCTAssertEqual(after.slider, short.slider, accuracy: 0.5, "regeneration \(attempt)")
@@ -236,21 +283,33 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    func testPassphraseControlsStayPutAcrossRegenerations() {
-        let width = Int(app.frame.width)
-        XCTContext.runActivity(named: "Generator width \(width) pt") { _ in
-            XCTAssertGreaterThan(width, 0)
-        }
+    func testPassphraseControlsStayPutAcrossRegenerations() throws {
+        recordPhase("passphrase controls")
+        _ = try selectPasswordMode()
         app.segmentedControls.buttons["Passphrase"].tap()
-        let words = app.steppers["generatorWordsStepper"]
-        XCTAssertTrue(words.exists || words.waitForExistence(timeout: 10))
-        let header = app.staticTexts["Generated Output"].frame.minY
-        let rest = words.frame.minY - header
-        let regenerate = app.buttons["Regenerate"]
-        for attempt in 1...20 {
-            regenerate.tap()
-            XCTAssertEqual(words.frame.minY - header, rest, accuracy: 0.5, "regeneration \(attempt)")
+        var snapshot = try GeneratorSnapshot(app)
+        if snapshot.wordSteppers.isEmpty {
+            let words = app.steppers["generatorWordsStepper"]
+            XCTAssertTrue(words.exists || words.waitForExistence(timeout: 10))
+            snapshot = try GeneratorSnapshot(app)
         }
+        var output = try GeneratedOutput(snapshot)
+        let header = output.header
+        let rest = try snapshot.wordsY() - header
+        for attempt in 1...20 {
+            if (attempt - 1).isMultiple(of: 5) {
+                recordPhase("passphrase regenerate-\(attempt)")
+            }
+            let previous = output.value
+            tapRegenerate(output)
+            snapshot = try GeneratorSnapshot(app)
+            output = try GeneratedOutput(snapshot)
+            let changed = output.value != previous
+            XCTAssertTrue(changed, "regeneration \(attempt)")
+            let after = try snapshot.wordsY() - header
+            XCTAssertEqual(after, rest, accuracy: 0.5, "regeneration \(attempt)")
+        }
+        recordPhase("passphrase complete")
     }
 
     @MainActor
