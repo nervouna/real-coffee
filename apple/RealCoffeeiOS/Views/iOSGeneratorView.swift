@@ -17,7 +17,9 @@ struct iOSGeneratorView: View {
         self.store = store
         self.clipboardBanner = clipboardBanner
         self.onInsert = onInsert
-        _viewModel = State(initialValue: GeneratorViewModel(defaults: defaults))
+        let model = GeneratorViewModel(defaults: defaults)
+        model.prepareCounts()
+        _viewModel = State(initialValue: model)
     }
 
     private var longestValueLength: Int {
@@ -35,87 +37,37 @@ struct iOSGeneratorView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Picker("Mode", selection: $viewModel.mode) {
-                        ForEach(GeneratorViewModel.Mode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: viewModel.mode) { _, _ in
-                        viewModel.regenerate()
+            VStack(spacing: 10) {
+                Picker("Mode", selection: $viewModel.mode) {
+                    ForEach(GeneratorViewModel.Mode.allCases) { mode in
+                        Text(mode.title).tag(mode)
                     }
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .onChange(of: viewModel.mode) { _, _ in viewModel.regenerate() }
 
-                Section("Generated Output") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .center, spacing: 10) {
-                            GeneratorOutputText(
-                                value: viewModel.generatedValue,
-                                reservedLength: longestValueLength
-                            )
+                outputCard
+                    .padding(.horizontal)
 
-                            Button {
-                                viewModel.regenerate()
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("Regenerate")
-                        }
-
-                        if let assessment = viewModel.assessment {
-                            HStack {
-                                StrengthBadge(strength: assessment.strength)
-                                Spacer()
-                                Text("\(viewModel.generatedValue.count) characters")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-
-                    Button {
-                        if let clipboardBanner {
-                            clipboardBanner.copySensitive(
-                                viewModel.generatedValue,
-                                label: viewModel.mode.title,
-                                store: store
-                            )
-                        } else {
-                            viewModel.copy(using: store)
-                        }
-                    } label: {
-                        Label("Copy \(viewModel.mode.title)", systemImage: "doc.on.doc")
-                    }
-                    .disabled(viewModel.generatedValue.isEmpty)
-
-                    if let onInsert {
-                        Button("Use Password") {
-                            onInsert(viewModel.generatedValue)
-                            dismiss()
-                        }
-                        .fontWeight(.semibold)
-                    }
-                }
-
-                if let errorMessage = viewModel.errorMessage {
-                    Section {
+                Form {
+                    if let errorMessage = viewModel.errorMessage {
                         Text(errorMessage)
                             .font(.callout)
                             .foregroundStyle(.red)
                     }
+                    if viewModel.mode == .password {
+                        passwordControls
+                    } else {
+                        passphraseControls
+                    }
                 }
-
-                if viewModel.mode == .password {
-                    passwordControls
-                } else {
-                    passphraseControls
-                }
+                .contentMargins(.top, 0, for: .scrollContent)
+                .listSectionSpacing(12)
             }
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("Generator")
-            .navigationBarTitleDisplayMode(onInsert == nil ? .large : .inline)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if onInsert != nil {
                     ToolbarItem(placement: .cancellationAction) {
@@ -128,79 +80,126 @@ struct iOSGeneratorView: View {
         }
     }
 
-    @ViewBuilder
+    private var outputCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Generated Output")
+                Spacer()
+                if let assessment = viewModel.assessment {
+                    Text("\(viewModel.generatedValue.count) characters")
+                    StrengthBadge(strength: assessment.strength)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            GeneratorOutputText(
+                value: viewModel.generatedValue,
+                reservedLength: longestValueLength
+            )
+            .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Button {
+                    viewModel.regenerate()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Regenerate")
+
+                Spacer()
+
+                Button {
+                    if let clipboardBanner {
+                        clipboardBanner.copySensitive(
+                            viewModel.generatedValue,
+                            label: viewModel.mode.title,
+                            store: store
+                        )
+                    } else {
+                        viewModel.copy(using: store)
+                    }
+                } label: {
+                    Label("Copy \(viewModel.mode.title)", systemImage: "doc.on.doc")
+                }
+                .disabled(viewModel.generatedValue.isEmpty)
+
+                if let onInsert {
+                    Button("Use Password") {
+                        onInsert(viewModel.generatedValue)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+    }
+
     private var passwordControls: some View {
-        Section("Length") {
-            Stepper("Length: \(viewModel.length)", value: $viewModel.length, in: 8...128)
-                .accessibilityIdentifier("generatorLengthStepper")
+        Section {
+            numberRow(
+                "Length",
+                value: Binding(get: { viewModel.length }, set: { viewModel.setPasswordLength($0) }),
+                range: GeneratorViewModel.lengthRange
+            )
+            classRow("Uppercase (A-Z)", group: .uppercase)
+            classRow("Lowercase (a-z)", group: .lowercase)
+            classRow("Digits (0-9)", group: .digits)
+            classRow("Symbols (!@#$%^&*)", group: .symbols)
+            Toggle("Exclude ambiguous (0, O, 1, l, I)", isOn: $viewModel.excludeAmbiguous)
+        }
+        .onChange(of: viewModel.passwordOptions()) { _, _ in viewModel.regenerate() }
+    }
+
+    private func numberRow(_ title: String, value: Binding<Int>, range: ClosedRange<Int>) -> some View {
+        HStack {
+            Text(title)
             Slider(
                 value: Binding(
-                    get: { Double(viewModel.length) },
-                    set: { viewModel.length = Int($0.rounded()) }
+                    get: { Double(value.wrappedValue) },
+                    set: { value.wrappedValue = Int($0.rounded()) }
                 ),
-                in: 8...64,
+                in: Double(range.lowerBound)...Double(range.upperBound),
                 step: 1
             )
-            .accessibilityIdentifier("generatorLengthSlider")
-        }
-        .onChange(of: viewModel.length) { _, _ in viewModel.regenerate() }
-
-        Section("Character Sets") {
-            classRow(
-                title: "Uppercase (A-Z)",
-                enabled: $viewModel.includeUppercase,
-                minCount: $viewModel.minUppercase
-            )
-            classRow(
-                title: "Lowercase (a-z)",
-                enabled: $viewModel.includeLowercase,
-                minCount: $viewModel.minLowercase
-            )
-            classRow(
-                title: "Digits (0-9)",
-                enabled: $viewModel.includeDigits,
-                minCount: $viewModel.minDigits
-            )
-            classRow(
-                title: "Symbols (!@#$%^&*)",
-                enabled: $viewModel.includeSymbols,
-                minCount: $viewModel.minSymbols
-            )
-            Toggle("Exclude ambiguous (0, O, 1, l, I)", isOn: $viewModel.excludeAmbiguous)
-                .onChange(of: viewModel.excludeAmbiguous) { _, _ in viewModel.regenerate() }
+            .accessibilityLabel(title)
+            .accessibilityValue(String(value.wrappedValue))
+            .accessibilityIdentifier("generator\(title)Slider")
+            Text(String(value.wrappedValue))
+                .monospacedDigit()
+                .frame(minWidth: 36, alignment: .trailing)
+                .accessibilityIdentifier("generator\(title)Value")
         }
     }
 
-    @ViewBuilder
-    private func classRow(
-        title: String,
-        enabled: Binding<Bool>,
-        minCount: Binding<Int>
-    ) -> some View {
-        Toggle(title, isOn: enabled)
-            .onChange(of: enabled.wrappedValue) { _, _ in viewModel.regenerate() }
-        if enabled.wrappedValue {
-            Stepper("Minimum: \(minCount.wrappedValue)", value: minCount, in: 0...8)
-                .monospacedDigit()
-                .onChange(of: minCount.wrappedValue) { _, _ in viewModel.regenerate() }
+    private func classRow(_ title: String, group: GeneratorViewModel.CharacterClass) -> some View {
+        let count = viewModel.count(for: group)
+        let selection = Binding(
+            get: { viewModel.count(for: group) },
+            set: { viewModel.setCount($0, for: group) }
+        )
+        let state = count == 0 ? "Off" : "At least \(count)"
+        return VStack(alignment: .leading, spacing: 0) {
+            Stepper(value: selection, in: viewModel.countRange(for: group)) {
+                Text(title)
+                    .foregroundStyle(count == 0 ? .secondary : .primary)
+            }
+            .accessibilityValue(state)
+            Text(state)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
         }
+        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 6, trailing: 16))
     }
 
     private var passphraseControls: some View {
-        Section("Passphrase Options") {
-            Stepper("Words: \(viewModel.wordCount)", value: $viewModel.wordCount, in: 3...20)
-                .accessibilityIdentifier("generatorWordsStepper")
-                .onChange(of: viewModel.wordCount) { _, _ in viewModel.regenerate() }
-
-            Slider(
-                value: Binding(
-                    get: { Double(viewModel.wordCount) },
-                    set: { viewModel.wordCount = Int($0.rounded()) }
-                ),
-                in: 3...16,
-                step: 1
-            )
-            .onChange(of: viewModel.wordCount) { _, _ in viewModel.regenerate() }
+        Section {
+            numberRow("Words", value: $viewModel.wordCount, range: GeneratorViewModel.wordCountRange)
 
             Picker("Separator", selection: $viewModel.separator) {
                 Text("Hyphen (-)").tag("-")
@@ -208,14 +207,12 @@ struct iOSGeneratorView: View {
                 Text("Underscore (_)").tag("_")
                 Text("Space ( )").tag(" ")
             }
-            .onChange(of: viewModel.separator) { _, _ in viewModel.regenerate() }
 
             Toggle("Capitalize words", isOn: $viewModel.capitalize)
-                .onChange(of: viewModel.capitalize) { _, _ in viewModel.regenerate() }
 
             Toggle("Include a number", isOn: $viewModel.includeNumber)
-                .onChange(of: viewModel.includeNumber) { _, _ in viewModel.regenerate() }
         }
+        .onChange(of: viewModel.passphraseOptions()) { _, _ in viewModel.regenerate() }
     }
 }
 
