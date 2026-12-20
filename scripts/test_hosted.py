@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import generator_widths as widths
 import hosted
 import hosted_apple as apple
 
@@ -149,6 +150,10 @@ LIVE_CASES = (
 )
 
 
+READ_SKIP = "Live vault configuration unavailable"
+WRITE_SKIP = "Live write configuration unavailable"
+
+
 class MacKitTests(unittest.TestCase):
     def collect(self, output):
         with (
@@ -174,6 +179,17 @@ class MacKitTests(unittest.TestCase):
         self.collect(self.result()).assert_called_once_with("swift test passed 1, skipped 5")
         report = self.collect(self.result(passed=("one()", "two(_:)")))
         report.assert_called_once_with("swift test passed 2, skipped 5")
+
+    def test_mac_kit_accepts_only_matching_explicit_live_reasons(self):
+        output = self.result()
+        for case in LIVE_CASES:
+            method = case.split("/")[-1]
+            reason = READ_SKIP if case.startswith("VaultStoreLiveTests/") else WRITE_SKIP
+            output = output.replace(f"{method} skipped.", f'{method} skipped: "{reason}"')
+        self.collect(output)
+        for invalid in (WRITE_SKIP, "private", READ_SKIP + " private"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.collect(output.replace(READ_SKIP, invalid))
 
     def test_mac_kit_requires_each_live_skip_exactly_once(self):
         for live in (
@@ -264,6 +280,62 @@ class ResultTests(unittest.TestCase):
         self.check_review(0, False)
         self.check_review(124, False)
 
+    def test_primary_shares_one_private_result_and_retains_filtered_review(self):
+        result = self.outputs.parent / "RealCoffeeiOS.xcresult"
+        generator = next(case for case in self.tests[-1]["children"] if case["nodeIdentifier"] in widths.REQUIRED)
+        for code, valid, expected in ((0, True, 0), (65, False, 65), (0, False, 1)):
+            generator["result"] = "Failed" if code else "Passed"
+            self.outputs.write_text("")
+            with (
+                self.subTest(code=code, valid=valid),
+                patch.dict(os.environ, RUNNER_TEMP=str(self.outputs.parent)),
+                patch("generator_widths.report", return_value=(valid, 402)) as report,
+                patch("subprocess.run") as commands,
+            ):
+                tests = json.dumps({"testNodes": self.tests})
+                commands.side_effect = [
+                    subprocess.CompletedProcess([], code, b"private"),
+                    subprocess.CompletedProcess([], 0, tests),
+                ]
+                self.assertEqual(apple.run("RealCoffeeiOS", "phone"), expected)
+                self.assertEqual(commands.call_count, 2)
+                command, collector = [call.args[0] for call in commands.call_args_list]
+                self.assertEqual(command[command.index("-resultBundlePath") + 1], result)
+                self.assertEqual(collector[-1], result)
+                self.assertIn("xcodebuild", command)
+                self.assertFalse(any(str(arg).startswith("-only-testing:") for arg in command))
+                self.assertEqual(command[command.index("-parallel-testing-enabled") + 1], "NO")
+                self.assertEqual(command[command.index("-jobs") + 1], "2")
+                report.assert_called_once_with(result, self.ui, True, b"private")
+                self.assertEqual(set(self.outputs.read_text().splitlines()), {"review=true", "width=402"})
+        self.assertNotIn("private", self.output.getvalue())
+
+    def test_secondary_checks_width_and_exit_without_changing_review(self):
+        self.outputs.write_text("review=true\nwidth=402\n")
+        primary = "11111111-1111-1111-1111-111111111111"
+        secondary = "22222222-2222-2222-2222-222222222222"
+        for code, valid, first, second, expected in (
+            (0, True, "402", 440, 0), (65, False, "402", 440, 65), (124, False, "402", None, 124),
+            (0, True, "402", 402, 1), (0, True, "", 440, 1), (0, False, "402", 440, 1),
+        ):
+            with (
+                self.subTest(code=code, valid=valid, first=first, second=second),
+                patch.dict(os.environ, PRIMARY=primary, SECONDARY=secondary, PRIMARY_WIDTH=first),
+                patch("generator_widths.prepare_secondary") as prepare,
+                patch("generator_widths.report", return_value=(valid, second)) as report,
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([], code, b"private")) as build,
+            ):
+                self.assertEqual(widths.main(), expected)
+                prepare.assert_called_once_with(primary, secondary)
+                build.assert_called_once()
+                command = build.call_args.args[0]
+                self.assertIn(f"id={secondary}", command)
+                self.assertIn("-only-testing:RealCoffeeiOSUITests/iOSGeneratorStableLayoutTests", command)
+                result = command[command.index("-resultBundlePath") + 1]
+                self.assertFalse(result.exists())
+                report.assert_called_once_with(result, widths.REQUIRED, False, b"private")
+                self.assertEqual(self.outputs.read_text(), "review=true\nwidth=402\n")
+
     def test_ui_result_requires_a_ui_test_bundle(self):
         with patch.dict(self.tests[-1], nodeType="Unit test bundle"):
             self.check_ios_rejection()
@@ -342,6 +414,27 @@ class ResultTests(unittest.TestCase):
             case["result"] = "Skipped"
         return kit
 
+    def test_kit_collector_rejection_does_not_hide_the_command_exit(self):
+        kit = self.kit_bundle()
+        kit["children"][1]["children"] = [{"nodeType": "Failure Message", "name": "private"}]
+        for code in (0, 65, 124):
+            self.outputs.write_text("")
+            with (
+                self.subTest(code=code),
+                patch.dict(os.environ, RUNNER_TEMP=str(self.outputs.parent)),
+                patch("subprocess.run") as commands,
+            ):
+                commands.side_effect = [
+                    subprocess.CompletedProcess([], code),
+                    subprocess.CompletedProcess([], 0, json.dumps({"testNodes": [kit]})),
+                ]
+                self.assertEqual(apple.run("RealCoffeeKit", "phone"), code or 1)
+                command = commands.call_args_list[0].args[0]
+                self.assertEqual(command[command.index("-parallel-testing-enabled") + 1], "NO")
+                self.assertEqual(command[command.index("-jobs") + 1], "2")
+                self.assertEqual(self.outputs.read_text(), "kit_command_passed=true\n" if code == 0 else "")
+        self.assertNotIn("private", self.output.getvalue())
+
     def test_kit_allows_the_five_live_skips(self):
         kit = self.kit_bundle()
         apple.check_results("RealCoffeeKit", [kit])
@@ -349,6 +442,45 @@ class ResultTests(unittest.TestCase):
         cases = kit["children"]
         kit["children"] = [cases[0], {"nodeType": "Test Suite", "result": "Skipped", "children": cases[1:]}]
         apple.check_results("RealCoffeeKit", [kit])
+
+    @patch("sys.stdout", new_callable=io.StringIO)
+    def test_kit_accepts_only_the_exact_direct_reason_for_each_skipped_suite(self, log):
+        kit = self.kit_bundle()
+        for case in kit["children"][1:]:
+            read = case["nodeIdentifier"].startswith("VaultStoreLiveTests/")
+            case["children"] = [{"nodeType": "Failure Message", "name": READ_SKIP if read else WRITE_SKIP}]
+        apple.check_results("RealCoffeeKit", [kit])
+        message = {"nodeType": "Failure Message", "name": READ_SKIP}
+        for children in (
+            [message, message], [message, {"nodeType": "Activity", "result": "Failed"}],
+            [{"nodeType": "Activity", "children": [message]}],
+            [{**message, "name": WRITE_SKIP}], [{**message, "result": "Failed"}],
+            [{**message, "children": [{"nodeType": "Failure Message", "name": "private"}]}],
+        ):
+            with self.subTest(children=children), patch.dict(kit["children"][1], children=children):
+                with self.assertRaises(apple.EvidenceError):
+                    apple.check_results("RealCoffeeKit", [kit])
+        with patch.dict(kit["children"][0], children=[message]), self.assertRaises(apple.EvidenceError):
+            apple.check_results("RealCoffeeKit", [kit])
+        self.assertNotIn("private", log.getvalue() + self.output.getvalue())
+
+    @patch("sys.stdout", new_callable=io.StringIO)
+    def test_unverified_live_diagnostics_remain_blocking_and_private(self, log):
+        kit = self.kit_bundle()
+        for name, category in (
+            ("", "empty"), ("private", "other"), ("private " + READ_SKIP, "embedded"),
+            (WRITE_SKIP, "wrong-suite"), ("private: " + READ_SKIP + " private", "embedded"),
+            (f'Test skipped: "{READ_SKIP}"', "quoted-test-skip"),
+            (f"Test skipped: {READ_SKIP}", "test-skip"), (f"Skipped: {READ_SKIP}", "skip"),
+        ):
+            kit["children"][1]["children"] = [{"nodeType": "Failure Message", "name": name}]
+            with self.subTest(category=category), patch("subprocess.run") as run:
+                run.return_value.stdout = json.dumps({"testNodes": [kit]})
+                for code in (0, 65, 124):
+                    self.assertEqual(apple.finish("RealCoffeeKit", Path("kit"), code), code or 1)
+                self.assertIn(f"Live skip diagnostic reason={category}", self.output.getvalue())
+        self.assertNotIn("private", self.output.getvalue() + log.getvalue())
+        self.assertFalse(self.outputs.exists())
 
     @patch("sys.stdout", new_callable=io.StringIO)
     def test_ios_kit_requires_each_qualified_live_skip_exactly_once(self, log):

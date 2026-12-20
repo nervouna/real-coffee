@@ -6,6 +6,10 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+KIT_SKIP_REASONS = {
+    "VaultStoreLiveTests": "Live vault configuration unavailable",
+    "VaultStoreLiveWriteTests": "Live write configuration unavailable",
+}
 KIT_LIVE_CASES = {
     "VaultStoreLiveTests/signsInSyncsAndListsTheSeededLogin()",
     "VaultStoreLiveTests/wrongMasterPasswordFailsAndLeavesTheStoreSignedOut()",
@@ -153,12 +157,19 @@ def require_kit_report(output, passed, skipped):
     totals = re.findall(r"\bTest run with ([1-9]\d*) tests in [1-9]\d* suites passed\b", output)
     if totals != [str(passed + skipped)]:
         raise ValueError("Inconsistent RealCoffeeKit Swift Testing total")
-    expected = {case.split("/")[-1] for case in KIT_LIVE_CASES}
-    omitted = re.findall(r"\bTest (.+?) skipped\b", output)
-    if skipped != len(expected) or Counter(omitted) != Counter(expected):
+    expected = {}
+    for case in KIT_LIVE_CASES:
+        suite, method = case.split("/")
+        expected[method] = KIT_SKIP_REASONS[suite]
+    omitted = re.findall(r"\bTest (.+?) skipped\b(.*)$", output, re.M)
+    names = Counter(method for method, _ in omitted)
+    if skipped != len(expected) or names != Counter(expected.keys()):
         raise ValueError("Unexpected RealCoffeeKit live skips")
+    for method, suffix in omitted:
+        if suffix not in (".", f': "{expected[method]}"'):
+            raise ValueError("Unexpected RealCoffeeKit skip reason")
     successes = re.findall(r"\bTest (?!run with )(.+?) passed after ", output)
-    if expected.intersection(successes) or re.search(r"✘|\b(?:Test|Suite) .+ (?:failed|recorded an issue)\b", output):
+    if expected.keys() & set(successes) or re.search(r"✘|\b(?:Test|Suite) .+ (?:failed|recorded an issue)\b", output):
         raise ValueError("Contradictory RealCoffeeKit results")
 
 

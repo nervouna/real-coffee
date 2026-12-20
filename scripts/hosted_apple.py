@@ -7,7 +7,8 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from hosted import KIT_LIVE_CASES, report
+import generator_widths
+from hosted import KIT_LIVE_CASES, KIT_SKIP_REASONS, report
 
 ROOT = Path(__file__).resolve().parent.parent
 UI = "RealCoffeeiOSUITests"
@@ -188,10 +189,41 @@ def kit_diagnostic(nodes, rejected):
     return f"(node={kind} status={status} context={context})"
 
 
+def live_skip_message(case):
+    children = case.get("children", [])
+    if len(children) != 1 or children[0]["nodeType"] != "Failure Message":
+        return None
+    message = children[0]
+    suite = case["nodeIdentifier"].split("/")[0]
+    expected = KIT_SKIP_REASONS[suite]
+    name = message.get("name")
+    if name == expected:
+        if set(message) <= {"nodeType", "name", "children"} and message.get("children", []) == []:
+            return message
+        category = "extra-fields"
+    elif not name:
+        category = "empty"
+    elif name in KIT_SKIP_REASONS.values():
+        category = "wrong-suite"
+    elif name == f'Test skipped: "{expected}"':
+        category = "quoted-test-skip"
+    elif name == f"Test skipped: {expected}":
+        category = "test-skip"
+    elif name == f"Skipped: {expected}":
+        category = "skip"
+    elif isinstance(name, str) and expected in name:
+        category = "embedded"
+    else:
+        category = "other"
+    report(f"Live skip diagnostic reason={category}")
+    return None
+
+
 def require_kit_success(nodes, bundle, skipped):
     if bundle["nodeType"] != "Unit test bundle":
         raise EvidenceError("Expected RealCoffeeKit unit test bundle")
     live = Counter()
+    reasons = []
     for node in walk(nodes):
         kind = node["nodeType"]
         result = node.get("result", "Passed")
@@ -199,6 +231,11 @@ def require_kit_success(nodes, bundle, skipped):
             if result != "Skipped":
                 raise EvidenceError(f"Expected offline RealCoffeeKit live skip {kit_diagnostic(nodes, node)}")
             live[node["nodeIdentifier"]] += 1
+            message = live_skip_message(node)
+            if message is not None:
+                reasons.append(message)
+            continue
+        if kind == "Failure Message" and any(node is reason for reason in reasons):
             continue
         if kind == "Test Suite" and result == "Skipped":
             members = [item for item in walk([node]) if item["nodeType"] == "Test Case"]
@@ -396,12 +433,24 @@ def run(scheme, simulator=None):
     if simulator:
         destination = f"platform=iOS Simulator,id={simulator}"
     result = Path(os.environ["RUNNER_TEMP"]) / f"{scheme}.xcresult"
+    if scheme == "RealCoffeeiOS":
+        if not simulator:
+            raise EvidenceError("Missing primary iPhone")
+        expected = generator_widths.expected_cases()
+        print("Primary iPhone")
+        proc, valid, width = generator_widths.run(simulator, expected, result, primary=True)
+        if width:
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+                print(f"width={width}", file=output)
+        status = finish(scheme, result, proc.returncode, proc.stdout.decode(errors="replace"))
+        return status or int(not valid)
     command = [ROOT / "scripts/deadline", "1800", "--", "xcodebuild", "test"]
     directory = ROOT
     derived = "RealCoffee"
     if scheme == "RealCoffeeKit":
         directory = ROOT / "apple/Packages/RealCoffeeKit"
         derived = "RealCoffeeKit"
+        command.extend(["-jobs", "2", "-parallel-testing-enabled", "NO"])
     else:
         command.extend(["-project", "apple/RealCoffee.xcodeproj"])
     command.extend([
@@ -411,11 +460,12 @@ def run(scheme, simulator=None):
         "-default-test-execution-time-allowance", "60",
         "-maximum-test-execution-time-allowance", "180", "CODE_SIGNING_ALLOWED=NO",
     ])
-    stdout = subprocess.PIPE if scheme == "RealCoffeeiOS" else subprocess.DEVNULL
-    proc = subprocess.run(
-        command, cwd=directory, stdout=stdout, stderr=subprocess.STDOUT, text=True, errors="replace",
-    )
-    return finish(scheme, result, proc.returncode, proc.stdout or "")
+    proc = subprocess.run(command, cwd=directory, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    status = finish(scheme, result, proc.returncode)
+    if scheme == "RealCoffeeKit" and proc.returncode == 0:
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+            print("kit_command_passed=true", file=output)
+    return status
 
 
 if __name__ == "__main__":
