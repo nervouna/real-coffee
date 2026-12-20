@@ -4,6 +4,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+case "${RC_VW_BACKEND:-apple}" in
+  docker) exec python3 "${SCRIPT_DIR}/vw_docker.py" "$@" ;;
+  apple) ;;
+  *) exit 2 ;;
+esac
+
 ROOT_DIGEST="$(printf '%s' "${REPO_ROOT}" | shasum -a 256)"
 ROOT_DIGEST="${ROOT_DIGEST%% *}"
 
