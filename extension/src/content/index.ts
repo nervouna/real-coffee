@@ -1,3 +1,5 @@
+import type { CardMessage } from "../shared/card.ts";
+import { handleCardMessage } from "./cardFill.ts";
 import type {
   ContentScriptPushMessage,
   RuntimeRequest,
@@ -65,9 +67,22 @@ if (controller) {
 }
 
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-  chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
+  const page = typeof document === "undefined" ? null : document;
+  chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
     if (!message || typeof message !== "object" || !("type" in message)) {
       return false;
+    }
+    if (message.type === "content:cardFields" || message.type === "content:fillCard") {
+      if (
+        !page || sender.tab || sender.id !== chrome.runtime.id ||
+        sender.url !== chrome.runtime.getURL("popup.html")
+      ) {
+        return false;
+      }
+      void handleCardMessage(page, message as CardMessage, sendRuntimeMessage)
+        .then(sendResponse)
+        .catch(() => sendResponse(null));
+      return true;
     }
     const push = message as ContentScriptPushMessage;
     if (push.type === "content:copyToClipboard") {
