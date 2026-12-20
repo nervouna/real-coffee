@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import UUID
 
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
+BOOT_TIMEOUT = 180
 UI = "RealCoffeeiOSUITests"
 GENERATOR = "iOSGeneratorStableLayoutTests"
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
@@ -243,29 +244,40 @@ def validate_phone(phone):
         raise ValueError("Invalid simulator identifier")
 
 
-def boot_phone(phone, state):
+def check_identity(phone, deadline):
+    identity = simctl("getenv", phone, "SIMULATOR_UDID", timeout=30, deadline=deadline)
+    if identity.strip() != phone.encode("ascii"):
+        print("iPhone identity mismatch")
+        raise ValueError("Unexpected simulator")
+
+
+def check_readiness(phone, deadline):
+    status = simctl("bootstatus", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
+    if b"Data Migration Failed" in status:
+        print("iPhone migration failed")
+        raise ValueError("Incomplete simulator boot")
+
+
+def boot_phone(phone, state, *, primary):
     validate_phone(phone)
     if state not in ("Shutdown", "Booted"):
         print("Unexpected iPhone state")
         raise ValueError("Unexpected simulator state")
     print(f"Initial iPhone state: {state}")
     started = time.monotonic()
-    budget = 180
-    deadline = started + budget
+    deadline = started + BOOT_TIMEOUT
     if state == "Shutdown":
-        simctl("boot", phone, timeout=budget, deadline=deadline)
-    identity = simctl("getenv", phone, "SIMULATOR_UDID", timeout=30, deadline=deadline)
-    if identity.strip() != phone.encode("ascii"):
-        print("iPhone identity mismatch")
-        raise ValueError("Unexpected simulator")
-    status = simctl("bootstatus", phone, timeout=budget, deadline=deadline)
-    if b"Data Migration Failed" in status:
-        print("iPhone migration failed")
-        raise ValueError("Incomplete simulator boot")
+        simctl("boot", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
+    if primary:
+        check_readiness(phone, deadline)
+        check_identity(phone, deadline)
+    else:
+        check_identity(phone, deadline)
+        check_readiness(phone, deadline)
     elapsed = time.monotonic() - started
-    if elapsed > budget:
+    if elapsed > BOOT_TIMEOUT:
         print(f"iPhone boot deadline exceeded after {elapsed:.3f}s")
-        raise subprocess.TimeoutExpired("bootstatus", budget)
+        raise subprocess.TimeoutExpired("iPhone startup", BOOT_TIMEOUT)
     print(f"iPhone ready in {elapsed:.3f}s")
 
 
@@ -280,7 +292,7 @@ def prepare_secondary(primary, secondary):
         print("Expected both selected iPhones shut down before secondary boot")
         raise ValueError("Unexpected simulator state")
     print("Primary iPhone shut down, waiting for secondary iPhone boot")
-    boot_phone(secondary, secondary_state)
+    boot_phone(secondary, secondary_state, primary=False)
     start_secondary_fixture(secondary)
 
 

@@ -161,7 +161,7 @@ jobs:
                           break
           print("Waiting for primary iPhone boot")
           try:
-              boot_phone(chosen["udid"], chosen.get("state"))
+              boot_phone(chosen["udid"], chosen.get("state"), primary=True)
           except (OSError, subprocess.SubprocessError, ValueError):
               sys.exit("Primary iPhone startup failed")
           '

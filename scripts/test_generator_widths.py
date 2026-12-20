@@ -46,45 +46,61 @@ class SimulatorStartupTests(unittest.TestCase):
 
     def test_shutdown_primary_boots_once_and_spends_one_budget(self):
         self.elapsed = {"boot": 155, "getenv": 10, "bootstatus": 12}
-        widths.boot_phone(PRIMARY, "Shutdown")
+        widths.boot_phone(PRIMARY, "Shutdown", primary=True)
         self.assertEqual(self.calls, [
             (["boot", PRIMARY], 180),
-            (["getenv", PRIMARY, "SIMULATOR_UDID"], 25),
-            (["bootstatus", PRIMARY], 15),
+            (["bootstatus", PRIMARY], 25),
+            (["getenv", PRIMARY, "SIMULATOR_UDID"], 13),
         ])
         for stage in ("boot", "getenv", "bootstatus"):
             self.assertIn(f"simctl {stage} completed", self.log.getvalue())
         self.assertIn("177.000s", self.log.getvalue())
 
     def test_booted_primary_checks_identity_and_readiness_without_booting(self):
-        self.elapsed = {"getenv": 8}
-        widths.boot_phone(PRIMARY, "Booted")
+        self.elapsed = {"bootstatus": 8}
+        widths.boot_phone(PRIMARY, "Booted", primary=True)
         self.assertEqual(self.calls, [
+            (["bootstatus", PRIMARY], 180),
             (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
-            (["bootstatus", PRIMARY], 172),
         ])
 
     def test_unexpected_state_or_invalid_target_stops_before_any_command(self):
         for phone, state in [(PRIMARY, "private output"), (PRIMARY, None), ("booted", "Shutdown")]:
             with self.subTest(state=state), self.assertRaises(ValueError):
-                widths.boot_phone(phone, state)
+                widths.boot_phone(phone, state, primary=True)
         self.assertEqual(self.calls, [])
 
-    def test_identity_failure_stops_before_bootstatus(self):
+    def test_primary_identity_failure_rejects_a_ready_phone(self):
         for identity in (b"", SECONDARY.encode(), PRIMARY.encode() + b"\nprivate output"):
             self.responses["getenv"] = identity
             self.calls.clear()
             with self.assertRaises(ValueError):
-                widths.boot_phone(PRIMARY, "Booted")
-            self.assertEqual(self.calls, [(["getenv", PRIMARY, "SIMULATOR_UDID"], 30)])
+                widths.boot_phone(PRIMARY, "Booted", primary=True)
+            self.assertEqual(self.calls, [
+                (["bootstatus", PRIMARY], 180),
+                (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
+            ])
+
+    def test_secondary_identity_failure_stops_before_bootstatus(self):
+        with self.assertRaises(ValueError):
+            widths.boot_phone(SECONDARY, "Shutdown", primary=False)
+        self.assertEqual(self.calls, [
+            (["boot", SECONDARY], 180),
+            (["getenv", SECONDARY, "SIMULATOR_UDID"], 30),
+        ])
 
     def test_migration_failure_rejects_successful_bootstatus(self):
         self.responses["bootstatus"] = b"private output\n  Data Migration Failed\r\n"
         with self.assertRaises(ValueError):
-            widths.boot_phone(PRIMARY, "Shutdown")
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertEqual([args[0] for args, _ in self.calls], ["boot", "bootstatus"])
 
     def test_subprocess_failures_stop_at_failed_stage_without_retry(self):
-        stages = ["boot", "getenv", "bootstatus"]
+        self.check_failures(PRIMARY, ["boot", "bootstatus", "getenv"])
+        self.check_failures(SECONDARY, ["boot", "getenv", "bootstatus"])
+
+    def check_failures(self, phone, stages):
+        self.responses["getenv"] = phone.encode()
         for index, stage in enumerate(stages):
             errors = [
                 OSError("private output"),
@@ -95,22 +111,36 @@ class SimulatorStartupTests(unittest.TestCase):
                 self.calls.clear()
                 with self.subTest(stage=stage, error=type(error)), patch.dict(self.responses, {stage: error}):
                     with self.assertRaises(type(error)):
-                        widths.boot_phone(PRIMARY, "Shutdown")
+                        widths.boot_phone(phone, "Shutdown", primary=phone == PRIMARY)
                     self.assertEqual([args[0] for args, _ in self.calls], stages[:index + 1])
 
-    def test_exhausted_budget_prevents_next_command_and_late_success_fails(self):
-        for elapsed, count in [
+    def test_primary_deadline_can_prevent_or_interrupt_identity(self):
+        self.check_deadline(PRIMARY, [
+            ({"boot": 180}, 1),
+            ({"boot": 181}, 1),
+            ({"getenv": 31}, 3),
+            ({"boot": 160, "bootstatus": 20}, 2),
+            ({"boot": 160, "bootstatus": 21}, 2),
+            ({"boot": 140, "bootstatus": 30, "getenv": 11}, 3),
+        ])
+
+    def test_secondary_deadline_can_prevent_or_interrupt_readiness(self):
+        self.check_deadline(SECONDARY, [
             ({"boot": 180}, 1),
             ({"boot": 181}, 1),
             ({"getenv": 31}, 2),
             ({"boot": 160, "getenv": 20}, 2),
             ({"boot": 160, "getenv": 21}, 2),
             ({"boot": 140, "getenv": 10, "bootstatus": 31}, 3),
-        ]:
+        ])
+
+    def check_deadline(self, phone, cases):
+        self.responses["getenv"] = phone.encode()
+        for elapsed, count in cases:
             self.elapsed = elapsed
             self.calls.clear()
             with self.subTest(elapsed=elapsed), self.assertRaises(subprocess.TimeoutExpired):
-                widths.boot_phone(PRIMARY, "Shutdown")
+                widths.boot_phone(phone, "Shutdown", primary=phone == PRIMARY)
             self.assertEqual(len(self.calls), count)
 
     def devices(self, primary_state, secondary_state="Shutdown", runtime="ios"):
