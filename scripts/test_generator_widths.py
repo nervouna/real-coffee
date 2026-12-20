@@ -1,0 +1,160 @@
+import io
+import json
+import subprocess
+import unittest
+from contextlib import ExitStack, redirect_stdout
+from unittest.mock import patch
+
+import generator_widths as widths
+
+
+PRIMARY = "11111111-1111-1111-1111-111111111111"
+SECONDARY = "22222222-2222-2222-2222-222222222222"
+
+
+class SimulatorStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000
+        self.calls = []
+        self.elapsed = {}
+        self.responses = {"getenv": PRIMARY.encode() + b"\n", "bootstatus": b"private output"}
+        self.log = io.StringIO()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(redirect_stdout(self.log))
+        stack.enter_context(patch.object(widths.time, "monotonic", lambda: self.now))
+        stack.enter_context(patch.object(widths.subprocess, "run", self.simulate))
+
+    def simulate(self, command, *, check, stdout, stderr, timeout):
+        self.assertEqual(command[:2], ["xcrun", "simctl"])
+        self.assertTrue(check)
+        self.assertIn(stdout, (subprocess.PIPE, subprocess.DEVNULL))
+        self.assertIn(stderr, (subprocess.STDOUT, subprocess.DEVNULL))
+        stage = command[2]
+        self.calls.append((command[2:], timeout))
+        self.now += self.elapsed.get(stage, 0)
+        response = self.responses.get(stage)
+        if isinstance(response, list):
+            response = response.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return subprocess.CompletedProcess(command, 0, stdout=response)
+
+    def tearDown(self):
+        for value in (PRIMARY, SECONDARY, "private output"):
+            self.assertNotIn(value, self.log.getvalue())
+
+    def test_shutdown_primary_boots_once_and_spends_one_budget(self):
+        self.elapsed = {"boot": 155, "getenv": 10, "bootstatus": 12}
+        widths.boot_phone(PRIMARY, "Shutdown")
+        self.assertEqual(self.calls, [
+            (["boot", PRIMARY], 180),
+            (["getenv", PRIMARY, "SIMULATOR_UDID"], 25),
+            (["bootstatus", PRIMARY], 15),
+        ])
+        for stage in ("boot", "getenv", "bootstatus"):
+            self.assertIn(f"simctl {stage} completed", self.log.getvalue())
+        self.assertIn("177.000s", self.log.getvalue())
+
+    def test_booted_primary_checks_identity_and_readiness_without_booting(self):
+        self.elapsed = {"getenv": 8}
+        widths.boot_phone(PRIMARY, "Booted")
+        self.assertEqual(self.calls, [
+            (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
+            (["bootstatus", PRIMARY], 172),
+        ])
+
+    def test_unexpected_state_or_invalid_target_stops_before_any_command(self):
+        for phone, state in [(PRIMARY, "private output"), (PRIMARY, None), ("booted", "Shutdown")]:
+            with self.subTest(state=state), self.assertRaises(ValueError):
+                widths.boot_phone(phone, state)
+        self.assertEqual(self.calls, [])
+
+    def test_identity_failure_stops_before_bootstatus(self):
+        for identity in (b"", SECONDARY.encode(), PRIMARY.encode() + b"\nprivate output"):
+            self.responses["getenv"] = identity
+            self.calls.clear()
+            with self.assertRaises(ValueError):
+                widths.boot_phone(PRIMARY, "Booted")
+            self.assertEqual(self.calls, [(["getenv", PRIMARY, "SIMULATOR_UDID"], 30)])
+
+    def test_migration_failure_rejects_successful_bootstatus(self):
+        self.responses["bootstatus"] = b"private output\n  Data Migration Failed\r\n"
+        with self.assertRaises(ValueError):
+            widths.boot_phone(PRIMARY, "Shutdown")
+
+    def test_subprocess_failures_stop_at_failed_stage_without_retry(self):
+        stages = ["boot", "getenv", "bootstatus"]
+        for index, stage in enumerate(stages):
+            errors = [
+                OSError("private output"),
+                subprocess.CalledProcessError(1, "private output"),
+                subprocess.TimeoutExpired("private output", 1),
+            ]
+            for error in errors:
+                self.calls.clear()
+                with self.subTest(stage=stage, error=type(error)), patch.dict(self.responses, {stage: error}):
+                    with self.assertRaises(type(error)):
+                        widths.boot_phone(PRIMARY, "Shutdown")
+                    self.assertEqual([args[0] for args, _ in self.calls], stages[:index + 1])
+
+    def test_exhausted_budget_prevents_next_command_and_late_success_fails(self):
+        for elapsed, count in [
+            ({"boot": 180}, 1),
+            ({"boot": 181}, 1),
+            ({"getenv": 31}, 2),
+            ({"boot": 160, "getenv": 20}, 2),
+            ({"boot": 160, "getenv": 21}, 2),
+            ({"boot": 140, "getenv": 10, "bootstatus": 31}, 3),
+        ]:
+            self.elapsed = elapsed
+            self.calls.clear()
+            with self.subTest(elapsed=elapsed), self.assertRaises(subprocess.TimeoutExpired):
+                widths.boot_phone(PRIMARY, "Shutdown")
+            self.assertEqual(len(self.calls), count)
+
+    def devices(self, primary_state, secondary_state="Shutdown", runtime="ios"):
+        devices = {"ios": [{"udid": PRIMARY, "isAvailable": True, "state": primary_state}]}
+        devices.setdefault(runtime, []).append({"udid": SECONDARY, "isAvailable": True, "state": secondary_state})
+        return json.dumps({"devices": devices})
+
+    def test_secondary_requires_matching_runtime_and_confirmed_shutdown(self):
+        booted = self.devices("Booted")
+        for states, stages in [
+            ([booted, booted], ["list", "shutdown", "list"]),
+            ([self.devices("Shutdown", "Booted")], ["list"]),
+            ([self.devices("Shutdown", runtime="other")], ["list"]),
+            ([self.devices("Booting")], ["list"]),
+        ]:
+            self.calls.clear()
+            self.responses["list"] = states
+            with patch.object(widths, "start_secondary_fixture") as fixture:
+                with self.assertRaises(ValueError):
+                    widths.prepare_secondary(PRIMARY, SECONDARY)
+                fixture.assert_not_called()
+            self.assertEqual([args[0] for args, _ in self.calls], stages)
+
+    def test_secondary_gets_its_own_budget_after_shutdown_and_recheck(self):
+        self.responses["list"] = [self.devices("Booted"), self.devices("Shutdown")]
+        self.responses["getenv"] = SECONDARY.encode()
+        self.elapsed = {"shutdown": 40, "boot": 130, "getenv": 20, "bootstatus": 25}
+        with patch.object(widths, "start_secondary_fixture") as fixture:
+            widths.prepare_secondary(PRIMARY, SECONDARY)
+            fixture.assert_called_once_with(SECONDARY)
+        self.assertEqual(self.calls, [
+            (["list", "devices", "available", "-j"], 30),
+            (["shutdown", PRIMARY], 60),
+            (["list", "devices", "available", "-j"], 30),
+            (["boot", SECONDARY], 180),
+            (["getenv", SECONDARY, "SIMULATOR_UDID"], 30),
+            (["bootstatus", SECONDARY], 30),
+        ])
+
+    def test_secondary_late_success_never_starts_fixture(self):
+        self.responses["list"] = self.devices("Shutdown")
+        self.responses["getenv"] = SECONDARY.encode()
+        self.elapsed = {"boot": 155, "getenv": 20, "bootstatus": 6}
+        with patch.object(widths, "start_secondary_fixture") as fixture:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                widths.prepare_secondary(PRIMARY, SECONDARY)
+            fixture.assert_not_called()

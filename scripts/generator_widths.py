@@ -172,9 +172,14 @@ def run(phone, expected, primary):
         return process.returncode or int(not valid), width
 
 
-def simctl(command, *arguments, timeout):
+def simctl(command, *arguments, timeout, deadline=None):
     output = subprocess.PIPE if command in ("list", "getenv", "bootstatus") else subprocess.DEVNULL
     started = time.monotonic()
+    if deadline is not None:
+        timeout = min(timeout, deadline - started)
+        if timeout <= 0:
+            print(f"Boot deadline reached before simctl {command}")
+            raise subprocess.TimeoutExpired(command, 0)
     try:
         result = subprocess.run(
             ["xcrun", "simctl", command, *arguments],
@@ -233,47 +238,49 @@ def start_secondary_fixture(secondary):
     print("Secondary iPhone fixture terminated")
 
 
-def wait_for_boot(phone, *, timeout, start_if_needed=False):
-    flags = ["-b"] if start_if_needed else []
-    status = simctl("bootstatus", phone, *flags, timeout=timeout)
-    if any(line.strip() == b"Data Migration Failed" for line in status.splitlines()):
+def validate_phone(phone):
+    if not isinstance(phone, str) or str(UUID(phone)) != phone.lower():
+        raise ValueError("Invalid simulator identifier")
+
+
+def boot_phone(phone, state):
+    validate_phone(phone)
+    if state not in ("Shutdown", "Booted"):
+        print("Unexpected iPhone state")
+        raise ValueError("Unexpected simulator state")
+    print(f"Initial iPhone state: {state}")
+    started = time.monotonic()
+    budget = 180
+    deadline = started + budget
+    if state == "Shutdown":
+        simctl("boot", phone, timeout=budget, deadline=deadline)
+    identity = simctl("getenv", phone, "SIMULATOR_UDID", timeout=30, deadline=deadline)
+    if identity.strip() != phone.encode("ascii"):
+        print("iPhone identity mismatch")
+        raise ValueError("Unexpected simulator")
+    status = simctl("bootstatus", phone, timeout=budget, deadline=deadline)
+    if b"Data Migration Failed" in status:
         print("iPhone migration failed")
         raise ValueError("Incomplete simulator boot")
-
-
-def boot_secondary(secondary):
-    print("Primary iPhone shut down, waiting for secondary iPhone boot")
-    boot_timeout = 180
-    deadline = time.monotonic() + boot_timeout
-    simctl("boot", secondary, timeout=boot_timeout)
-    print("Checking secondary iPhone identity")
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise subprocess.TimeoutExpired("boot", boot_timeout)
-    identity = simctl("getenv", secondary, "SIMULATOR_UDID", timeout=min(30, remaining))
-    if identity.strip() != secondary.encode("ascii"):
-        print("Secondary iPhone identity mismatch")
-        raise ValueError("Unexpected simulator")
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise subprocess.TimeoutExpired("bootstatus", boot_timeout)
-    wait_for_boot(secondary, timeout=remaining)
-    if time.monotonic() > deadline:
-        raise subprocess.TimeoutExpired("bootstatus", boot_timeout)
-    print("Secondary iPhone ready")
+    elapsed = time.monotonic() - started
+    if elapsed > budget:
+        print(f"iPhone boot deadline exceeded after {elapsed:.3f}s")
+        raise subprocess.TimeoutExpired("bootstatus", budget)
+    print(f"iPhone ready in {elapsed:.3f}s")
 
 
 def prepare_secondary(primary, secondary):
     print("Checking primary and secondary iPhone states")
     primary_state, secondary_state = simulator_states(primary, secondary)
-    if primary_state != "Shutdown":
+    if primary_state == "Booted":
         print("Shutting down primary iPhone")
         simctl("shutdown", primary, timeout=60)
         primary_state, secondary_state = simulator_states(primary, secondary)
     if primary_state != "Shutdown" or secondary_state != "Shutdown":
         print("Expected both selected iPhones shut down before secondary boot")
         raise ValueError("Unexpected simulator state")
-    boot_secondary(secondary)
+    print("Primary iPhone shut down, waiting for secondary iPhone boot")
+    boot_phone(secondary, secondary_state)
     start_secondary_fixture(secondary)
 
 

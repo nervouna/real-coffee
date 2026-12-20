@@ -111,9 +111,22 @@ jobs:
             echo "PR head $PR_HEAD base $PR_BASE"
           fi
           xcodebuild -version
-          xcrun simctl list devices available -j | python3 -Bu -c '
-          import json, os, subprocess, sys
-          from scripts.generator_widths import wait_for_boot
+          xcrun simctl list devices available -j 2>/dev/null | python3 -Bu -c '
+          import json, os, re, subprocess, sys
+          from scripts.generator_widths import boot_phone, validate_phone
+
+          def select(output, key, role, device):
+              phone = device["udid"]
+              try:
+                  validate_phone(phone)
+              except ValueError:
+                  sys.exit("Invalid selected iPhone")
+              print("::add-mask::" + phone)
+              print(key + "=" + phone, file=output)
+              model = device["name"]
+              if not re.fullmatch(r"iPhone (?:Air|[0-9]{1,2}(?:e| mini| Plus| Pro(?: Max)?)?)", model):
+                  model = "other iPhone"
+              print(role, model)
 
           data = json.load(sys.stdin)["devices"]
           prefix = "com.apple.CoreSimulator.SimRuntime.iOS-"
@@ -132,9 +145,11 @@ jobs:
               sys.stderr.write("error: no available iPhone iOS Simulator found\n")
               sys.exit(1)
           runtime, chosen = next((pair for pair in candidates if pair[1]["name"] == "iPhone 17"), candidates[0])
-          print("Runtime", runtime, "primary", chosen["name"])
+          version = runtime.removeprefix(prefix)
+          if re.fullmatch(r"[0-9]{1,2}(?:-[0-9]{1,2}){1,2}", version):
+              print("Runtime iOS", version.replace("-", "."))
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print("udid=" + chosen["udid"], file=output)
+              select(output, "udid", "Primary", chosen)
               if os.environ["SECOND_WIDTH"] == "true":
                   for rt, phone in candidates:
                       if rt != runtime or phone["udid"] == chosen["udid"]:
@@ -142,12 +157,11 @@ jobs:
                       if phone["name"].endswith("Pro Max") != chosen["name"].endswith("Pro Max"):
                           if phone.get("state") != "Shutdown":
                               sys.exit("Expected secondary iPhone to be shut down")
-                          print("Secondary", phone["name"])
-                          print("secondary=" + phone["udid"], file=output)
+                          select(output, "secondary", "Secondary", phone)
                           break
           print("Waiting for primary iPhone boot")
           try:
-              wait_for_boot(chosen["udid"], timeout=180, start_if_needed=True)
+              boot_phone(chosen["udid"], chosen.get("state"))
           except (OSError, subprocess.SubprocessError, ValueError):
               sys.exit("Primary iPhone startup failed")
           '
