@@ -1,6 +1,10 @@
 import Foundation
 
 public enum VaultItemSubtitle {
+    private static let markerName = apiCredentialMarkerName()
+    private static let markerValue = apiCredentialMarkerValue()
+    private static let expiresName = apiCredentialExpiresName().lowercased()
+
     public static func text(for item: FfiVaultItem) -> String? {
         if case .other = item.cipherType {
             return nil
@@ -35,7 +39,20 @@ public enum VaultItemSubtitle {
     }
 
     private static func firstTextField(of item: FfiVaultItem) -> String? {
-        first(item.fields.filter { $0.fieldType == .text }.map(\.value))
+        var skipExpiry = item.isApiCredential && item.apiCredentialExpiry != nil
+        for field in item.fields where field.fieldType == .text {
+            if item.cipherType == .login, field.name == markerName, field.value == markerValue {
+                continue
+            }
+            if skipExpiry, field.name?.lowercased() == expiresName {
+                skipExpiry = false
+                continue
+            }
+            if let value = clean(field.value) {
+                return value
+            }
+        }
+        return nil
     }
 
     private static func clean(_ value: String?) -> String? {
