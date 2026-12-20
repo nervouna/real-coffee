@@ -236,7 +236,14 @@ private struct MenuProbe {
         }
     }
 
-    private func verifySnapshot(for identifier: String, observation: inout PopupObservation) throws {
+    private struct PopupHit {
+        let menu: XCUIElement
+        let item: XCUIElement
+        let frame: CGRect
+        let itemCount: Int
+    }
+
+    private func snapshotHit(observation: inout PopupObservation) throws -> PopupHit? {
         let snapshots = descendants(.menu, in: try app.snapshot())
         observation.sawAnyMenu = observation.sawAnyMenu || !snapshots.isEmpty
         let menus = app.menus.allElementsBoundByAccessibilityElement
@@ -244,7 +251,7 @@ private struct MenuProbe {
             try run.report("RC_MENU host interaction-changed")
             throw InputError.unexpectedMenu
         }
-        var popup: XCUIElement?
+        var popup: PopupHit?
         for (index, snapshot) in snapshots.enumerated() {
             let nodes = descendants(.menuItem, in: snapshot)
             let visible = nodes.indices.filter { !nodes[$0].frame.isEmpty }
@@ -264,12 +271,9 @@ private struct MenuProbe {
                 try run.report("RC_MENU host multiple-popups")
                 throw InputError.unexpectedMenu
             }
-            popup = menu
+            popup = PopupHit(menu: menu, item: items[hit], frame: nodes[hit].frame, itemCount: items.count)
         }
-        if let popup, popup.identifier != identifier {
-            try run.report("RC_MENU host popup-identity-mismatch")
-            throw InputError.unexpectedMenu
-        }
+        return popup
     }
 
     private func visiblePopup(identifier: String, observation: inout PopupObservation) throws -> XCUIElement? {
@@ -278,13 +282,25 @@ private struct MenuProbe {
             try run.report("RC_MENU host multiple-popups")
             throw InputError.unexpectedMenu
         }
-        try verifySnapshot(for: identifier, observation: &observation)
+        let hit = try snapshotHit(observation: &observation)
+        if let hit, matches.isEmpty || hit.menu.identifier != identifier {
+            try run.report("RC_MENU host popup-identity-mismatch")
+            throw InputError.unexpectedMenu
+        }
         guard let menu = matches.first else { return nil }
         guard menu.identifier == identifier else {
             try run.report("RC_MENU host popup-identity-mismatch")
             throw InputError.unexpectedMenu
         }
         observation.sawMenu = true
+        if let hit {
+            guard hit.itemCount == menu.menuItems.count, try hit.item.snapshot().frame == hit.frame,
+                  menu.identifier == identifier else {
+                try run.report("RC_MENU host interaction-changed")
+                throw InputError.unexpectedMenu
+            }
+            return menu
+        }
         let items = menu.menuItems.allElementsBoundByAccessibilityElement
         guard items.count == menu.menuItems.count else {
             try run.report("RC_MENU host interaction-changed")
