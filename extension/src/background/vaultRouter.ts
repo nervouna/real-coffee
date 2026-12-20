@@ -172,6 +172,7 @@ export class VaultRouter {
   private readonly now: () => number;
   private readonly pendingQuickFill = new Map<number, number>();
   private readonly pendingCaptures = new Map<number, StoredCapture>();
+  private cardSession: string | null = null;
   private lastRouteTransport: ActiveVaultTransport | null = null;
   private standaloneHandedToDesktop = false;
   readonly repromptGate: RepromptVerificationGate | null;
@@ -207,12 +208,16 @@ export class VaultRouter {
       : null;
     this.nativeClient.onHostEvent(() => {
       if (this.lastRouteTransport === "native") {
+        this.cardSession = null;
         this.pendingCaptures.clear();
       }
     });
   }
 
   private routed(route: ResolvedRoute): ResolvedRoute {
+    if (this.lastRouteTransport !== null && this.lastRouteTransport !== route.transport) {
+      this.cardSession = null;
+    }
     this.lastRouteTransport = route.transport;
     return route;
   }
@@ -345,6 +350,7 @@ export class VaultRouter {
   async updateSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
     const next = await this.settingsStore.save(patch);
     if (patch.transportPreference !== undefined) {
+      this.cardSession = null;
       this.lastRouteTransport = null;
     }
     await this.scheduleIdleLockIfEnabled();
@@ -381,6 +387,7 @@ export class VaultRouter {
       }
     }
 
+    this.cardSession = null;
     const result = await this.standaloneVault.signIn({
       baseUrl,
       email,
@@ -396,6 +403,7 @@ export class VaultRouter {
   }
 
   async signOut(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
+    this.cardSession = null;
     const route = await this.resolveRoute(native);
     if (route.transport === "native") {
       throw new VaultError(
@@ -416,10 +424,12 @@ export class VaultRouter {
     const route = await this.resolveRoute(native);
     if (route.transport === "native") {
       const raw = await native.unlockWithPassword(masterPassword);
+      this.cardSession = null;
       await this.scheduleIdleLockIfEnabled();
       return toVaultStatus(raw, "native", true);
     }
     const status = await this.standaloneVault.unlockWithPassword(masterPassword);
+    this.cardSession = null;
     await this.syncAfterUnlock();
     await this.scheduleIdleLockIfEnabled();
     return status;
@@ -432,6 +442,7 @@ export class VaultRouter {
     const route = await this.resolveRoute(native);
     if (route.transport === "native") {
       const raw = await native.unlockWithBiometrics(reason);
+      this.cardSession = null;
       await this.scheduleIdleLockIfEnabled();
       return toVaultStatus(raw, "native", true);
     }
@@ -442,6 +453,7 @@ export class VaultRouter {
   }
 
   async lock(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
+    this.cardSession = null;
     this.repromptGate?.locked();
     const route = await this.resolveRoute(native);
     if (route.transport === "native") {
@@ -767,6 +779,7 @@ export class VaultRouter {
 
   async handleAlarm(alarmName: string): Promise<void> {
     if (alarmName === IDLE_LOCK_ALARM) {
+      this.cardSession = null;
       this.repromptGate?.locked();
       this.pendingCaptures.clear();
       await this.lockConnectedNativeHost();
@@ -1247,8 +1260,18 @@ export class VaultRouter {
 
   private async dispatchMessage(message: RuntimeRequest, native: NativeClient): Promise<unknown> {
     switch (message.type) {
-      case "vault:getStatus":
-        return this.getStatus(native);
+      case "vault:getStatus": {
+        if (!message.cardFill) {
+          return this.getStatus(native);
+        }
+        this.cardSession ??= crypto.randomUUID();
+        const cardSession = this.cardSession;
+        const status = await this.getStatus(native);
+        if (status.status !== "unlocked" || this.cardSession !== cardSession) {
+          return status;
+        }
+        return { ...status, cardSession };
+      }
       case "vault:getSettings":
         return this.getSettings();
       case "vault:updateSettings":

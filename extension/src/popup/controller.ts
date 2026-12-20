@@ -96,6 +96,7 @@ export class PopupController {
       searchLoading: false,
       selectedItem: null,
       cardPage: null,
+      cardConsent: null,
       revealedSecrets: [],
       itemFormMode: "none",
       editingItem: null,
@@ -782,14 +783,32 @@ export class PopupController {
     return this.acceptRelease(res, grant, masterPassword, retry);
   }
 
+  private async confirmCardOrigins(
+    page: CardPage,
+    origins: Set<string>,
+  ): Promise<ReadonlySet<string> | null> {
+    try {
+      return await new Promise<ReadonlySet<string> | null>((respond) => {
+        this.setState({ cardConsent: { topOrigin: page.origin, origins: [...origins], respond } });
+      });
+    } finally {
+      this.setState({ cardConsent: null });
+    }
+  }
+
   private async performCardFill(
     selected: VaultItem,
     page: CardPage,
     masterPassword: string | null,
   ): Promise<void> {
     const { status } = this.state;
+    let invalidated = false;
+    const invalidate = () => {
+      invalidated = true;
+      this.state.cardConsent?.respond(null);
+    };
     const current = () =>
-      this.state.status === status && this.state.cardPage === page &&
+      !invalidated && this.state.status === status && this.state.cardPage === page &&
       this.state.selectedItem === selected && this.state.activeViewTab === "vault" &&
       this.state.itemFormMode === "none";
     if (status?.status !== "unlocked" || !current()) {
@@ -799,7 +818,32 @@ export class PopupController {
     this.setState({ busyAction, notice: null });
     const retry: RepromptRun = (password) => this.performCardFill(selected, page, password);
     const failure = this.errorNotice("No card field on this page could be filled");
+    const recheck = async (snapshot: CardPage): Promise<CardPage | null> => {
+      const { status: fresh, frames } = await currentCardFrames(this.env, snapshot);
+      if (!current() || this.state.busyAction !== busyAction) {
+        return null;
+      }
+      if (fresh && fresh.status !== "unlocked") {
+        this.setState({ status: fresh, selectedItem: null });
+        return null;
+      }
+      if (
+        !fresh || !frames.length || fresh.transport !== status.transport ||
+        fresh.email !== status.email || fresh.baseUrl !== status.baseUrl
+      ) {
+        this.setNotice(failure);
+        return null;
+      }
+      return { ...snapshot, frames };
+    };
+    const unsubscribe = this.subscribe(() => {
+      if (!current() || this.state.busyAction !== busyAction) {
+        invalidate();
+      }
+    });
+    let stopWatching: (() => void) | undefined;
     try {
+      stopWatching = this.env.watchCardPage(page, invalidate);
       const item = await this.fetchItemForRelease(selected.id, true, retry, masterPassword);
       if (!item || !current()) {
         return;
@@ -808,26 +852,51 @@ export class PopupController {
         this.setNotice(failure);
         return;
       }
-      if (requiresReprompt(item) && masterPassword === null) {
+      const verified = masterPassword !== null;
+      if (requiresReprompt(item) && !verified) {
         this.openReprompt(item, retry, true);
         return;
       }
-      const { status: fresh, frames } = await currentCardFrames(this.env, page);
-      if (!current() || this.state.busyAction !== busyAction) {
+      let target = await recheck(page);
+      if (!target || !current()) {
         return;
       }
-      if (fresh && fresh.status !== "unlocked") {
-        this.setState({ status: fresh, selectedItem: null });
-        return;
+      const origins = new Set<string>();
+      for (const frame of target.frames) {
+        if (frame.fields.length && frame.origin !== page.origin) {
+          origins.add(frame.origin);
+        }
       }
-      if (
-        !fresh || !frames.length || fresh.transport !== status.transport ||
-        fresh.email !== status.email || fresh.baseUrl !== status.baseUrl
-      ) {
-        this.setNotice(failure);
-        return;
+      let approved: ReadonlySet<string> = new Set();
+      if (origins.size) {
+        const choice = await this.confirmCardOrigins(target, origins);
+        if (!choice || !current()) {
+          return;
+        }
+        const result = await this.env.sendRuntimeMessage({ type: "vault:getItem", id: selected.id });
+        if (!current()) {
+          return;
+        }
+        const latest = result.ok ? result.result.item : null;
+        if (!latest || latest.id !== item.id || latest.cipherType !== "card") {
+          this.setNotice(failure);
+          return;
+        }
+        if (requiresReprompt(latest) && !verified) {
+          this.openReprompt(latest, retry, true);
+          return;
+        }
+        if (!isRepromptSummary(latest) && (!latest.card || latest.deletedDate || latest.revisionDate !== item.revisionDate)) {
+          this.setNotice(failure);
+          return;
+        }
+        approved = choice;
+        target = await recheck(target);
+        if (!target || !current()) {
+          return;
+        }
       }
-      const filled = await fillCardFrames(this.env, page.tabId, frames, item.card);
+      const filled = await fillCardFrames(this.env, target, item.card, approved);
       if (current()) {
         const message = `Filled ${filled} ${filled === 1 ? "field" : "fields"}`;
         this.setNotice(filled ? { kind: "success", message } : failure);
@@ -838,6 +907,8 @@ export class PopupController {
         this.setNotice(failure);
       }
     } finally {
+      unsubscribe();
+      stopWatching?.();
       if (this.state.busyAction === busyAction) {
         this.setState({ busyAction: null });
       }

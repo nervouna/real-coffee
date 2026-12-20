@@ -1,4 +1,4 @@
-import type { CardField, CardFieldKind, CardMessage } from "../shared/card.ts";
+import { cardOrigin, type CardField, type CardFieldKind, type CardMessage } from "../shared/card.ts";
 import { cardFieldKind, type CardControl } from "./cardFields.ts";
 import { setNativeInputValue, type RuntimeSender } from "./filler.ts";
 import { isElementVisible, isSearchInput } from "./formDetector.ts";
@@ -190,14 +190,16 @@ function fieldValue({ control, kind }: Target, value: string): string | null {
 }
 
 export async function handleCardMessage(doc: Document, message: CardMessage, send: RuntimeSender) {
-  const current = () => doc.visibilityState === "visible" && doc.location.href === message.url;
+  const origin = cardOrigin(message.url);
+  const current = () => origin !== null && doc.defaultView?.origin === origin &&
+    doc.visibilityState === "visible" && doc.location.href === message.url;
   if (!current()) {
     return null;
   }
   const targets = await visibleTargets(doc);
   if (message.type === "content:cardFields") {
     if (!current()) {
-      return [];
+      return null;
     }
     return targets
       .filter(({ control, kind }) => control.ownerDocument === doc && eligibleKind(control) === kind)

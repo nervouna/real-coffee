@@ -85,6 +85,7 @@ export function createMockPopupEnv(config: MockEnvConfig): {
   };
 
   let totpCounter = 1;
+  let cardSession = 1;
 
   const env: PopupEnvironment = {
     async sendRuntimeMessage<K extends RuntimeRequest["type"]>(
@@ -101,6 +102,9 @@ export function createMockPopupEnv(config: MockEnvConfig): {
 
       switch (req.type) {
         case "vault:getStatus":
+          if (req.cardFill && status.status === "unlocked") {
+            return { ok: true, result: { ...status, cardSession: String(cardSession) } } as RuntimeResponseFor<K>;
+          }
           return { ok: true, result: structuredClone(status) } as RuntimeResponseFor<K>;
         case "vault:getSettings":
           return { ok: true, result: structuredClone(settings) } as RuntimeResponseFor<K>;
@@ -383,6 +387,9 @@ export function createMockPopupEnv(config: MockEnvConfig): {
       const tab = config.activeTab ?? { id: 42, url: "https://github.com/login", title: "GitHub" };
       return tab.url ? [{ frameId: 0, parentFrameId: -1, url: tab.url }] : [];
     },
+    watchCardPage() {
+      return () => {};
+    },
     async sendCardMessage() {
       return null;
     },
@@ -409,6 +416,9 @@ export function createMockPopupEnv(config: MockEnvConfig): {
     env,
     calls,
     setStatus: (next) => {
+      if (next.status !== "unlocked") {
+        cardSession++;
+      }
       status = structuredClone(next);
     },
     setNowMs: (next) => {

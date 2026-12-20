@@ -1,20 +1,52 @@
-import { CARD_FIELD_KINDS, type CardField, type CardFieldKind } from "../shared/card.ts";
+import { CARD_FIELD_KINDS, cardOrigin, type CardField, type CardFieldKind } from "../shared/card.ts";
 import { orderFillableFrames, type TabFrame } from "../shared/frames.ts";
 import type { VaultCard, VaultStatus } from "../shared/types.ts";
 import type { ActiveTabInfo, PopupEnvironment } from "./types.ts";
 
-interface CardFrame {
+interface CardDocument {
   frameId: number;
   documentId: string;
   url: string;
+  origin: string;
+}
+
+interface CardFrame extends CardDocument {
   fields: CardField[];
 }
 
 export interface CardPage {
   tabId: number;
   url: string;
+  origin: string;
   documentId: string;
+  cardSession: string;
   frames: CardFrame[];
+}
+
+function cardDocuments(frames: TabFrame[]): CardDocument[] {
+  const frameIds = new Set<number>();
+  const documentIds = new Set<string>();
+  for (const frame of frames) {
+    if (frameIds.has(frame.frameId) || (frame.documentId && documentIds.has(frame.documentId))) {
+      return [];
+    }
+    frameIds.add(frame.frameId);
+    if (frame.documentId) {
+      documentIds.add(frame.documentId);
+    }
+  }
+  const documents: CardDocument[] = [];
+  for (const { frameId, documentId, url, parentFrameId } of orderFillableFrames(frames)) {
+    const origin = cardOrigin(url);
+    if (!origin || !Number.isSafeInteger(frameId) || frameId < 0 || typeof documentId !== "string" || !documentId.trim()) {
+      continue;
+    }
+    if ((frameId === 0) !== (parentFrameId === -1)) {
+      continue;
+    }
+    documents.push({ frameId, documentId, url, origin });
+  }
+  return documents;
 }
 
 function validField(field: unknown): field is CardField {
@@ -23,18 +55,19 @@ function validField(field: unknown): field is CardField {
     "kind" in field && CARD_FIELD_KINDS.some((kind) => field.kind === kind);
 }
 
-async function queryFields(env: PopupEnvironment, tabId: number, frame: TabFrame | CardFrame): Promise<CardField[]> {
-  if (!Number.isSafeInteger(frame.frameId) || frame.frameId < 0 || !frame.documentId) {
-    return [];
-  }
+async function queryFields(
+  env: PopupEnvironment,
+  tabId: number,
+  frame: CardDocument,
+): Promise<CardField[] | null> {
   try {
     const answer = await env.sendCardMessage(tabId, frame.frameId, frame.documentId, {
       type: "content:cardFields",
       url: frame.url,
     });
-    return Array.isArray(answer) && answer.every(validField) ? answer : [];
+    return Array.isArray(answer) && answer.every(validField) ? answer : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -43,20 +76,31 @@ export async function findCardPage(env: PopupEnvironment, tab: ActiveTabInfo): P
   if (tabId === null || !url) {
     return null;
   }
-  const frames = orderFillableFrames(await env.getTabFrames(tabId));
-  const top = frames.find((frame) => frame.frameId === 0 && frame.url === url);
-  if (!top?.documentId) {
+  const documents = cardDocuments(await env.getTabFrames(tabId));
+  const top = documents.find((frame) => frame.frameId === 0 && frame.url === url);
+  if (!top) {
     return null;
   }
-  const hits = await Promise.all(frames.map(async (frame) => {
+  const hits = await Promise.all(documents.map(async (frame) => {
     const fields = await queryFields(env, tabId, frame);
-    if (!frame.documentId || !fields.length) {
+    if (!fields || (frame !== top && !fields.length)) {
       return null;
     }
-    return { frameId: frame.frameId, documentId: frame.documentId, url: frame.url, fields };
+    return { ...frame, fields };
   }));
-  const targets = hits.filter((hit) => hit !== null);
-  return targets.length ? { tabId, url, documentId: top.documentId, frames: targets } : null;
+  const frames = hits.filter((hit) => hit !== null);
+  if (frames[0]?.frameId !== 0 || !frames.some((frame) => frame.fields.length)) {
+    return null;
+  }
+  const check = await env.sendRuntimeMessage({ type: "vault:getStatus", cardFill: true });
+  if (!check.ok || check.result.status !== "unlocked") {
+    return null;
+  }
+  const { cardSession } = check.result;
+  if (typeof cardSession !== "string" || !cardSession.trim()) {
+    return null;
+  }
+  return { tabId, url, origin: top.origin, documentId: top.documentId, cardSession, frames };
 }
 
 export async function currentCardFrames(
@@ -66,25 +110,34 @@ export async function currentCardFrames(
   const { tabId } = page;
   const targets = await Promise.all(page.frames.map(async (frame) => {
     const current = await queryFields(env, tabId, frame);
+    if (!current) {
+      return null;
+    }
     const fields = frame.fields.filter(({ kind, id }) =>
       current.some((field) => field.kind === kind && field.id === id),
     );
     return { ...frame, fields };
   }));
-  const check = await env.sendRuntimeMessage({ type: "vault:getStatus" });
+  const check = await env.sendRuntimeMessage({ type: "vault:getStatus", cardFill: true });
   const status = check.ok ? check.result : null;
-  if (status?.status !== "unlocked") {
+  if (status?.status !== "unlocked" || status.cardSession !== page.cardSession) {
     return { status, frames: [] };
   }
   const [tab, frames] = await Promise.all([env.getActiveTab(), env.getTabFrames(tabId)]);
-  const top = frames.find((frame) => frame.frameId === 0);
+  const documents = cardDocuments(frames);
+  const top = documents.find((frame) => frame.frameId === 0);
   if (tab.id !== tabId || tab.url !== page.url || top?.documentId !== page.documentId || top.url !== page.url) {
     return { status, frames: [] };
   }
-  const matches = targets.filter((target) => target.fields.length && frames.some((frame) =>
-    frame.frameId === target.frameId && frame.documentId === target.documentId && frame.url === target.url,
+  const matches = targets.filter((target) => target !== null);
+  if (matches.length !== page.frames.length || !matches.some((target) => target.fields.length)) {
+    return { status, frames: [] };
+  }
+  const unchanged = matches.every((target) => documents.some((frame) =>
+    frame.frameId === target.frameId && frame.documentId === target.documentId &&
+    frame.url === target.url && frame.origin === target.origin,
   ));
-  return { status, frames: matches };
+  return { status, frames: unchanged ? matches : [] };
 }
 
 function cardValues(card: VaultCard): Record<CardFieldKind, string | null> {
@@ -106,12 +159,15 @@ function cardValues(card: VaultCard): Record<CardFieldKind, string | null> {
 
 export async function fillCardFrames(
   env: PopupEnvironment,
-  tabId: number,
-  frames: CardFrame[],
+  page: CardPage,
   card: VaultCard,
+  approved: ReadonlySet<string>,
 ): Promise<number> {
   const values = cardValues(card);
-  const counts = await Promise.all(frames.map(async (frame) => {
+  const counts = await Promise.all(page.frames.map(async (frame) => {
+    if (frame.origin !== page.origin && !approved.has(frame.origin)) {
+      return 0;
+    }
     const fields = [];
     for (const { id, kind } of frame.fields) {
       const value = values[kind];
@@ -123,7 +179,7 @@ export async function fillCardFrames(
       return 0;
     }
     try {
-      const answer = await env.sendCardMessage(tabId, frame.frameId, frame.documentId, {
+      const answer = await env.sendCardMessage(page.tabId, frame.frameId, frame.documentId, {
         type: "content:fillCard",
         url: frame.url,
         fields,

@@ -104,7 +104,11 @@ const getURL = (path: string) => "chrome-extension://" + extensionId + "/" + pat
 const popup = { id: extensionId, url: getURL("popup.html") };
 let frameSerial = 0;
 
-async function checkout(t: TestContext, docs: MockDocument[], selected = item) {
+const checkoutOrigin = "https://checkout.example";
+const provider = "https://checkout.example:8443";
+const otherProvider = "https://pay.checkout.example";
+
+async function checkout(t: TestContext, docs: MockDocument[], selected = item, origins: string[] = []) {
   const restore = installDomGlobals();
   const globals = globalThis as Record<string, unknown>;
   const previous = {
@@ -117,8 +121,10 @@ async function checkout(t: TestContext, docs: MockDocument[], selected = item) {
     restore();
   });
   const frames = docs.map((doc, index) => {
-    const url = "https://checkout" + index + ".example/payment";
-    Object.assign(doc.location, { href: url, origin: new URL(url).origin });
+    const url = (origins[index] ?? checkoutOrigin) + "/payment/" + index;
+    const origin = new URL(url).origin;
+    Object.assign(doc.location, { href: url, origin });
+    Object.assign(doc, { defaultView: { origin } });
     return {
       frameId: index * 11,
       parentFrameId: index ? 0 : -1,
@@ -132,7 +138,7 @@ async function checkout(t: TestContext, docs: MockDocument[], selected = item) {
   const listeners = new Map<string, Listener>();
   type Target = { frameId: number; documentId: string };
   const sends: Array<Target & { message: Record<string, unknown> }> = [];
-  const hooks: { onStatus?: () => void; latest?: VaultItem } = {};
+  const hooks: { onStatus?: () => void; latest?: VaultItem; afterConsent?: VaultItem } = {};
   const mock = createMockPopupEnv({
     status,
     items: [selected],
@@ -147,6 +153,9 @@ async function checkout(t: TestContext, docs: MockDocument[], selected = item) {
         if (request.type === "vault:verifyMasterPassword") {
           return { ok: true, result: { verified: true } };
         }
+        if (!request.recordUsage && hooks.afterConsent) {
+          return { ok: true, result: { item: hooks.afterConsent } };
+        }
         if (request.recordUsage && hooks.latest) {
           return { ok: true, result: { item: hooks.latest } };
         }
@@ -159,6 +168,17 @@ async function checkout(t: TestContext, docs: MockDocument[], selected = item) {
   });
   let documentId = "";
   globals.IntersectionObserver = VisibilityObserver;
+  type Navigation = (details: { tabId: number; frameId: number }) => void;
+  const watchers = new Set<Navigation>();
+  const navigation = {
+    addListener: (listener: Navigation) => watchers.add(listener),
+    removeListener: (listener: Navigation) => watchers.delete(listener),
+  };
+  function navigate(frameId: number) {
+    for (const listener of watchers) {
+      listener({ tabId: tab.id, frameId });
+    }
+  }
   globals.chrome = {
     runtime: {
       id: extensionId,
@@ -170,7 +190,13 @@ async function checkout(t: TestContext, docs: MockDocument[], selected = item) {
         },
       },
     },
-    webNavigation: { getAllFrames: async () => structuredClone(frames) },
+    webNavigation: {
+      getAllFrames: async () => structuredClone(frames),
+      onBeforeNavigate: navigation,
+      onCommitted: navigation,
+      onHistoryStateUpdated: navigation,
+      onReferenceFragmentUpdated: navigation,
+    },
     tabs: {
       query: async () => [{ ...tab }],
       sendMessage(tabId: number, message: Record<string, unknown>, target: Target) {
@@ -212,7 +238,21 @@ async function checkout(t: TestContext, docs: MockDocument[], selected = item) {
     await setImmediate();
   }
   const fills = () => sends.filter((send) => send.message.type === "content:fillCard");
-  return { controller, tab, frames, listeners, sends, fills, fillButton, clickFill, mock, hooks };
+  function consent() {
+    const view = renderVaultView(controller.getState(), controller) as unknown as MockElement;
+    const confirm = view.querySelector(".card-confirm");
+    const cancel = view.querySelector(".card-cancel");
+    assert.ok(confirm && cancel, "The popup must ask which origins to fill");
+    const origins = view.querySelectorAll(".card-origin").map((label) => label.textContent);
+    const choices = view.querySelectorAll(".card-recipient");
+    function choose(index: number, checked = true) {
+      const choice = choices[index]!;
+      Object.assign(choice, { checked });
+      choice.userClick();
+    }
+    return { confirm, cancel, origins, choices, choose };
+  }
+  return { controller, tab, frames, listeners, sends, fills, fillButton, clickFill, mock, hooks, consent, navigate, watchers };
 }
 
 test("one popup click fills three payment frames and sends only each document's requested field", async (t) => {
@@ -229,6 +269,7 @@ test("one popup click fills three payment frames and sends only each document's 
   assert.equal(page.fills().length, 0);
   assert.deepEqual([number.value, expiry.value, code.value], ["", "", ""]);
   await page.clickFill();
+  assert.equal(page.controller.getState().cardConsent, null);
   assert.deepEqual([number.value, expiry.value, code.value], [card.number, "03/31", card.code]);
   assert.equal(page.controller.getState().notice?.kind, "success");
   assert.match(page.controller.getState().notice!.message, /\b3 fields\b/);
@@ -641,3 +682,247 @@ test("a combined expiry label and a split year label specify the year width", as
   await page.clickFill();
   assert.deepEqual([combined.value, year.value], ["03/2031", "31"]);
 });
+
+test("only explicitly selected origins share this fill, with no approval on the next click", async (t) => {
+  const docs = Array.from({ length: 5 }, () => new MockDocument());
+  const holder = input(docs[1]!, { autocomplete: "cc-name" });
+  const number = input(docs[2]!, { autocomplete: "cc-number" });
+  const expiry = input(docs[3]!, { autocomplete: "cc-exp" });
+  const code = input(docs[4]!, { autocomplete: "cc-csc" });
+  const page = await checkout(t, docs, item, [checkoutOrigin, checkoutOrigin, provider, provider, otherProvider]);
+  await page.clickFill();
+  const prompt = page.consent();
+  assert.deepEqual(prompt.origins, [checkoutOrigin, provider, otherProvider]);
+  assert.equal(prompt.choices.length, 2);
+  assert.equal(page.fills().length, 0);
+  prompt.choose(0);
+  prompt.choose(1);
+  prompt.choose(1, false);
+  prompt.confirm.click();
+  await setImmediate();
+  assert.equal(page.fills().length, 0);
+  prompt.confirm.userClick();
+  await setImmediate();
+  assert.deepEqual(page.fills().map((fill) => fill.frameId), [11, 22, 33]);
+  assert.deepEqual([holder.value, number.value, expiry.value, code.value], [card.cardholderName, card.number, "03/31", ""]);
+  assert.equal(page.controller.getState().notice?.message, "Filled 3 fields");
+
+  await page.clickFill();
+  const next = page.consent();
+  assert.deepEqual(next.origins, prompt.origins);
+  assert.equal(next.choices.some((choice) => "checked" in choice && choice.checked), false);
+  prompt.confirm.userClick();
+  Object.assign(next.choices[0]!, { checked: true }).click();
+  await setImmediate();
+  assert.equal(page.fills().length, 3);
+  next.confirm.userClick();
+  await setImmediate();
+  assert.deepEqual(page.fills().slice(3).map((fill) => fill.frameId), [11]);
+  assert.equal(page.controller.getState().notice?.message, "Filled 1 field");
+  assert.equal(page.watchers.size, 0);
+});
+
+test("cancelling the popup discards all choices and a late confirmation", async (t) => {
+  const top = new MockDocument();
+  const child = new MockDocument();
+  input(top, { autocomplete: "cc-number" });
+  input(child, { autocomplete: "cc-csc" });
+  const page = await checkout(t, [top, child], item, [checkoutOrigin, provider]);
+  await page.clickFill();
+  const prompt = page.consent();
+  prompt.choose(0);
+  prompt.cancel.userClick();
+  prompt.confirm.userClick();
+  await setImmediate();
+  assert.equal(page.controller.getState().cardConsent, null);
+  assert.equal(page.controller.getState().busyAction, null);
+  assert.equal(page.fills().length, 0);
+  assert.equal(page.watchers.size, 0);
+});
+
+test("refusing every recipient on a cross-origin-only form never reports a write", async (t) => {
+  const child = new MockDocument();
+  input(child, { autocomplete: "cc-number" });
+  const page = await checkout(t, [new MockDocument(), child], item, [checkoutOrigin, "http://checkout.example"]);
+  await page.clickFill();
+  const prompt = page.consent();
+  assert.deepEqual(prompt.origins, [checkoutOrigin, "http://checkout.example"]);
+  prompt.confirm.userClick();
+  await setImmediate();
+  assert.equal(page.fills().length, 0);
+  assert.notEqual(page.controller.getState().notice?.kind, "success");
+});
+
+test("only verified cards ask for provider consent and only still visible fields count", async (t) => {
+  const top = new MockDocument();
+  const child = new MockDocument();
+  const number = input(child, { autocomplete: "cc-number" });
+  const code = input(child, { autocomplete: "cc-csc" });
+  const page = await checkout(t, [top, child], guarded, [checkoutOrigin, provider]);
+  await page.clickFill();
+  assert.ok(page.controller.getState().reprompt);
+  await page.controller.submitReprompt("wrong");
+  assert.equal(page.controller.getState().cardConsent, null);
+  const verified = page.controller.submitReprompt("accepted");
+  await setImmediate();
+  const prompt = page.consent();
+  assert.equal(page.fills().length, 0);
+  prompt.choose(0);
+  code.style.display = "none";
+  prompt.confirm.userClick();
+  await verified;
+  assert.deepEqual([number.value, code.value], [card.number, ""]);
+  assert.equal(page.fills().length, 1);
+  assert.deepEqual((page.fills()[0]!.message.fields as { kind: string }[]).map((field) => field.kind), ["cc-number"]);
+  assert.equal(page.controller.getState().notice?.message, "Filled 1 field");
+});
+
+test("newly required verification discards a pending origin choice and asks again", async (t) => {
+  const child = new MockDocument();
+  const number = input(child, { autocomplete: "cc-number" });
+  const page = await checkout(t, [new MockDocument(), child], item, [checkoutOrigin, provider]);
+  await page.clickFill();
+  const prompt = page.consent();
+  prompt.choose(0);
+  page.hooks.latest = guarded;
+  page.hooks.afterConsent = guarded;
+  prompt.confirm.userClick();
+  await setImmediate();
+  assert.equal(page.fills().length, 0);
+  assert.ok(page.controller.getState().reprompt);
+  const verified = page.controller.submitReprompt("accepted");
+  await setImmediate();
+  const next = page.consent();
+  assert.equal(number.value, "");
+  next.choose(0);
+  next.confirm.userClick();
+  await verified;
+  assert.equal(number.value, card.number);
+  assert.equal(page.fills().length, 1);
+});
+
+test("opaque top documents cannot authorize even a known payment provider", async (t) => {
+  const top = new MockDocument();
+  const child = new MockDocument();
+  input(child, { autocomplete: "cc-number" });
+  const page = await checkout(t, [top, child], item, [checkoutOrigin, provider]);
+  Object.assign(top, { defaultView: { origin: "null" } });
+  await page.controller.openItemDetail(item.id);
+  assert.equal(page.fillButton(), null);
+  assert.equal(page.fills().length, 0);
+});
+
+test("unknown, opaque and ambiguous recipient origins are never offered or sent values", async (t) => {
+  const docs = Array.from({ length: 5 }, () => new MockDocument());
+  for (const doc of docs) {
+    input(doc, { autocomplete: "cc-number" });
+  }
+  const page = await checkout(t, docs, item, [
+    checkoutOrigin, "about:blank", "https://user@checkout.example", checkoutOrigin, provider,
+  ]);
+  Object.assign(docs[3]!, { defaultView: { origin: "null" } });
+  Object.assign(docs[4]!, { defaultView: {} });
+  await page.controller.openItemDetail(item.id);
+  await page.clickFill();
+  assert.deepEqual(page.fills().map((fill) => fill.frameId), [0]);
+  assert.equal(page.controller.getState().notice?.message, "Filled 1 field");
+});
+
+for (const timing of ["before", "during"]) {
+  for (const change of [
+    "tab", "navigation", "top replacement", "frame replacement", "frame origin", "opaque frame",
+    "ambiguous frame", "lock", "sign out", "lock and unlock",
+  ]) {
+    test("no delivery after " + change + " " + timing + " origin confirmation", async (t) => {
+      const top = new MockDocument();
+      const child = new MockDocument();
+      const sibling = new MockDocument();
+      const holder = input(top, { autocomplete: "cc-name" });
+      const number = input(child, { autocomplete: "cc-number" });
+      const code = input(sibling, { autocomplete: "cc-csc" });
+      const page = await checkout(t, [top, child, sibling], item, [checkoutOrigin, provider, otherProvider]);
+      if (timing === "during") {
+        await page.clickFill();
+      }
+      const prompt = timing === "during" ? page.consent() : null;
+      prompt?.choose(0);
+      switch (change) {
+        case "tab":
+          page.tab.id++;
+          break;
+        case "navigation":
+          page.tab.url += "?changed";
+          page.frames[0]!.url = page.tab.url;
+          break;
+        case "top replacement":
+          page.frames[0]!.documentId = "replacement";
+          break;
+        case "frame replacement":
+          page.frames[1]!.documentId = "replacement";
+          break;
+        case "frame origin":
+          page.frames[1]!.url = otherProvider + "/payment";
+          break;
+        case "opaque frame":
+          Object.assign(child, { defaultView: { origin: "null" } });
+          break;
+        case "ambiguous frame":
+          page.frames.push({ ...page.frames[1]!, url: otherProvider + "/payment" });
+          break;
+        case "lock":
+          page.mock.setStatus({ ...status, status: "locked" });
+          break;
+        case "sign out":
+          page.mock.setStatus({ ...status, status: "signedOut", email: null });
+          break;
+        case "lock and unlock":
+          page.mock.setStatus({ ...status, status: "locked" });
+          page.mock.setStatus(status);
+          break;
+      }
+      if (prompt) {
+        prompt.confirm.userClick();
+        await setImmediate();
+      } else {
+        await page.clickFill();
+      }
+      assert.equal(page.fills().length, 0);
+      assert.deepEqual([holder.value, number.value, code.value], ["", "", ""]);
+      assert.equal(page.controller.getState().cardConsent, null);
+      assert.notEqual(page.controller.getState().notice?.kind, "success");
+      assert.equal(page.watchers.size, 0);
+    });
+  }
+}
+
+for (const change of ["lock", "sign out", "navigate back", "leave detail"]) {
+  test("an interrupted origin prompt cannot resume after " + change, async (t) => {
+    const child = new MockDocument();
+    input(child, { autocomplete: "cc-number" });
+    const page = await checkout(t, [new MockDocument(), child], item, [checkoutOrigin, provider]);
+    await page.clickFill();
+    const prompt = page.consent();
+    prompt.choose(0);
+    switch (change) {
+      case "lock":
+        await page.controller.lock();
+        break;
+      case "sign out":
+        await page.controller.signOut();
+        break;
+      case "navigate back":
+        page.navigate(11);
+        break;
+      case "leave detail":
+        page.controller.closeItemDetail();
+        break;
+    }
+    await setImmediate();
+    assert.equal(page.controller.getState().cardConsent, null);
+    assert.equal(page.controller.getState().busyAction, null);
+    assert.equal(page.watchers.size, 0);
+    prompt.confirm.userClick();
+    await setImmediate();
+    assert.equal(page.fills().length, 0);
+  });
+}

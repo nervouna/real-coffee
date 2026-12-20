@@ -40,7 +40,7 @@ export interface PendingCapture extends PendingCaptureInput {
 }
 
 export type RuntimeRequest =
-  | { type: "vault:getStatus" }
+  | { type: "vault:getStatus"; cardFill?: true }
   | { type: "vault:getSettings" }
   | { type: "vault:updateSettings"; settings: Partial<ExtensionSettings> }
   | {
@@ -102,7 +102,7 @@ export type RuntimeRequest =
   | { type: "clipboard:clear" };
 
 export type RuntimeResultMap = {
-  "vault:getStatus": VaultStatus;
+  "vault:getStatus": VaultStatus & { cardSession?: string };
   "vault:getSettings": ExtensionSettings;
   "vault:updateSettings": ExtensionSettings;
   "vault:signIn": SignInResult;

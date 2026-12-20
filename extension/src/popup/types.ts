@@ -109,6 +109,12 @@ export interface SaveVaultItemInput {
   fields: ItemFormFieldDraft[];
 }
 
+export interface CardConsent {
+  topOrigin: string;
+  origins: string[];
+  respond: (approved: ReadonlySet<string> | null) => void;
+}
+
 export interface PopupState {
   loading: boolean;
   busyAction: string | null;
@@ -135,6 +141,7 @@ export interface PopupState {
   searchLoading: boolean;
   selectedItem: VaultItem | null;
   cardPage: CardPage | null;
+  cardConsent: CardConsent | null;
   revealedSecrets: string[];
   itemFormMode: ItemFormMode;
   editingItem: VaultItem | null;
@@ -156,6 +163,7 @@ export interface PopupEnvironment {
   ): Promise<RuntimeResponseFor<K>>;
   getActiveTab(): Promise<ActiveTabInfo>;
   getTabFrames(tabId: number): Promise<TabFrame[]>;
+  watchCardPage(page: CardPage, invalidate: () => void): () => void;
   sendCardMessage(tabId: number, frameId: number, documentId: string, message: CardMessage): Promise<unknown>;
   sendTabMessage(
     tabId: number,
