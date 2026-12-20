@@ -2,19 +2,34 @@ import XCTest
 
 final class iOSGeneratorStableLayoutTests: XCTestCase {
     private var app: XCUIApplication!
-    private var startedAt = Date()
+    private var startedAt: TimeInterval = 0
     private var tapSeconds: TimeInterval = 0
     private var snapshotSeconds: TimeInterval = 0
 
-    override func setUp() {
-        startedAt = Date()
+    @MainActor
+    private func boundButton(_ query: XCUIElementQuery, timeout: TimeInterval? = nil) throws -> XCUIElement {
+        let buttons = query.allElementsBoundByAccessibilityElement
+        if buttons.isEmpty, let timeout {
+            let button = query.element
+            XCTAssertTrue(button.waitForExistence(timeout: timeout))
+            return button
+        }
+        XCTAssertEqual(buttons.count, 1)
+        return try XCTUnwrap(buttons.first)
+    }
+
+    @MainActor
+    private func launchGenerator(_ phase: String) throws {
+        startedAt = ProcessInfo.processInfo.systemUptime
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments = ["-rcUITestFixture"]
         app.launch()
-        let tab = app.tabBars.buttons["Generator"]
-        XCTAssertTrue(tab.exists || tab.waitForExistence(timeout: 20))
+        recordPhase(phase, checkpoint: "launched")
+        let tab = try boundButton(app.tabBars.buttons.matching(identifier: "Generator"), timeout: 20)
+        recordPhase(phase, checkpoint: "tab found")
         tab.tap()
+        recordPhase(phase, checkpoint: "tab tapped")
     }
 
     private func attachScreenshot(_ name: String) {
@@ -213,9 +228,12 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func recordPhase(_ phase: String) {
-        let elapsed = Int(Date().timeIntervalSince(startedAt) * 1000)
+    private func recordPhase(_ phase: String, checkpoint: String? = nil) {
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
         var name = "Generator \(phase) \(elapsed)ms"
+        if let checkpoint {
+            name += " \(checkpoint)"
+        }
         if tapSeconds > 0 {
             name += " taps \(Int(tapSeconds * 1000))ms snapshots \(Int(snapshotSeconds * 1000))ms"
         }
@@ -251,7 +269,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {
-        recordPhase("length controls")
+        try launchGenerator("length controls")
         let controls = try lengthControls()
         recordPhase("length minimum")
         let minimum = try setLength(8, from: controls)
@@ -268,7 +286,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertEqual(long.stepper, short.stepper, accuracy: 0.5)
         XCTAssertEqual(long.height, short.height, accuracy: 0.5)
 
-        let button = app.buttons.matching(identifier: "Regenerate").firstMatch
+        let button = try boundButton(app.buttons.matching(identifier: "Regenerate"))
         for attempt in 1...20 {
             if (attempt - 1).isMultiple(of: 5) {
                 recordPhase("length regenerate-\(attempt)")
@@ -289,7 +307,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     func testPassphraseControlsStayPutAcrossRegenerations() throws {
-        recordPhase("passphrase controls")
+        try launchGenerator("passphrase controls")
         _ = try selectPasswordMode()
         app.segmentedControls.buttons["Passphrase"].tap()
         var snapshot = try GeneratorSnapshot(app)
@@ -301,7 +319,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         var output = try GeneratedOutput(snapshot)
         let header = output.header
         let rest = try snapshot.wordsY() - header
-        let button = app.buttons.matching(identifier: "Regenerate").firstMatch
+        let button = try boundButton(app.buttons.matching(identifier: "Regenerate"))
         for attempt in 1...20 {
             if (attempt - 1).isMultiple(of: 5) {
                 recordPhase("passphrase regenerate-\(attempt)")
@@ -319,7 +337,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     func testSliderPositionHoldsWhileTheSliderIsDragged() throws {
-        recordPhase("slider controls")
+        try launchGenerator("slider controls")
         let controls = try lengthControls()
         let restY = try setLength(8, from: controls).slider.minY
         let slider = lengthSlider
