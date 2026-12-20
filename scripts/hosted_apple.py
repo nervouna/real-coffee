@@ -189,29 +189,60 @@ def check_results(scheme, nodes, console=""):
                 report(f"{name} passed")
 
 
-def select_capture(directory, case, name):
-    manifest = json.loads((directory / "manifest.json").read_text())
+XCODE_PNG_SUFFIX = re.compile(r"_[0-9]{1,9}_[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\.png")
+
+
+def bounded_count(count):
+    return str(count) if count < 100 else "99+"
+
+
+def capture_filename(manifest, case, name):
+    if case not in CAPTURES.get(name, ()):
+        raise EvidenceError("Unexpected filter bar case")
+    if len(manifest) != 1 or manifest[0]["testIdentifier"] != case:
+        raise EvidenceError(f"Unexpected {name} test identifier or entry count={bounded_count(len(manifest))}")
+    attachments = manifest[0]["attachments"]
+    expected = f"review-{name}"
     selected = []
-    for entry in manifest:
-        if entry["testIdentifier"] != case:
+    counts = Counter()
+    for item in attachments:
+        label = item["suggestedHumanReadableName"]
+        if not label.startswith(expected):
             continue
-        for item in entry["attachments"]:
-            label = item["suggestedHumanReadableName"]
-            if label not in (f"review-{name}", f"review-{name}.png"):
-                continue
-            filename = item["exportedFileName"]
-            if item.get("isAssociatedWithFailure") is not False or not re.fullmatch(r"[\w-]+\.png", filename):
-                raise EvidenceError("Rejected attachment")
-            source = directory / filename
-            if source.is_symlink() or not source.is_file() or source.stat().st_size > 2_000_000:
-                raise EvidenceError("Rejected file")
-            with source.open("rb") as stream:
-                if stream.read(8) != b"\x89PNG\r\n\x1a\n":
-                    raise EvidenceError("Rejected format")
-            selected.append(source)
+        suffix = label[len(expected):]
+        if suffix in ("", ".png"):
+            counts["exact"] += 1
+        elif XCODE_PNG_SUFFIX.fullmatch(suffix):
+            counts["indexed"] += 1
+        else:
+            counts["unknown_suffix"] += 1
+            continue
+        selected.append(item)
+    report(
+        f"{name} attachments={bounded_count(len(attachments))} exact={bounded_count(counts['exact'])} "
+        f"indexed={bounded_count(counts['indexed'])} unknown_suffix={bounded_count(counts['unknown_suffix'])}"
+    )
     if len(selected) != 1:
         raise EvidenceError(f"Missing or ambiguous {name}")
-    return selected[0]
+    item = selected[0]
+    filename = item["exportedFileName"]
+    if item.get("isAssociatedWithFailure") is not False or not re.fullmatch(r"[\w-]+\.png", filename):
+        raise EvidenceError("Rejected attachment")
+    filenames = [attachment["exportedFileName"].casefold() for attachment in attachments]
+    if filenames.count(filename.casefold()) != 1:
+        raise EvidenceError("Ambiguous attachment file")
+    return filename
+
+
+def select_capture(directory, case, name):
+    manifest = json.loads((directory / "manifest.json").read_text())
+    source = directory / capture_filename(manifest, case, name)
+    if source.is_symlink() or not source.is_file() or source.stat().st_size > 2_000_000:
+        raise EvidenceError("Rejected file")
+    with source.open("rb") as stream:
+        if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+            raise EvidenceError("Rejected format")
+    return source
 
 
 def captures(result):

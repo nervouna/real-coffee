@@ -256,6 +256,11 @@ class AttachmentTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.output = io.StringIO()
+        report = patch("hosted_apple.report", self.output.write)
+        report.start()
+        self.addCleanup(report.stop)
+        self.suffix = "_0_BCF7BE1B-06FD-4D53-B1AE-0227DBB4B0E6.png"
         self.case = "iOSFilterBarEdgeTests/testFirstChipRestsInsetFromTheListCardLikeBefore()"
         self.good = {
             "suggestedHumanReadableName": "review-filter-bar-rest.png",
@@ -271,7 +276,7 @@ class AttachmentTests(unittest.TestCase):
         return apple.select_capture(self.root, self.case, "filter-bar-rest")
 
     def test_only_exact_test_and_capture_pair_is_eligible(self):
-        original = {**self.good, "suggestedHumanReadableName": "filter-bar-rest.png"}
+        original = {**self.good, "suggestedHumanReadableName": "filter-bar-rest.png", "exportedFileName": "full.png"}
         self.assertEqual(self.selected(self.case, original, self.good), self.root / "sample.png")
         with self.assertRaises(ValueError):
             self.selected(self.case, original)
@@ -279,6 +284,51 @@ class AttachmentTests(unittest.TestCase):
             self.selected(self.case, self.good, self.good)
         with self.assertRaises(ValueError):
             self.selected("Generator/testOther()", self.good)
+
+    def test_xcode_indexed_names_bind_both_strips_to_their_own_case(self):
+        for name, case in apple.capture_cases(apple.ui_cases()).items():
+            with self.subTest(name=name):
+                original = {"suggestedHumanReadableName": name + self.suffix, "exportedFileName": "full.png"}
+                filename = "20568501-623A-4694-AC80-A9A2416B2A26.png"
+                item = {
+                    **self.good,
+                    "suggestedHumanReadableName": f"review-{name}{self.suffix}",
+                    "exportedFileName": filename,
+                    "deviceName": "private",
+                }
+                manifest = [{"testIdentifier": case, "attachments": [original, item]}]
+                self.assertEqual(apple.capture_filename(manifest, case, name), filename)
+                with self.assertRaises(apple.EvidenceError):
+                    apple.capture_filename(manifest * 2, case, name)
+                with self.assertRaises(apple.EvidenceError):
+                    apple.capture_filename(manifest, "Other/testPrivate()", name)
+        self.assertIn("indexed=1", self.output.getvalue())
+        self.assertNotIn("private", self.output.getvalue())
+        self.assertNotIn(self.suffix, self.output.getvalue())
+
+    def test_rejects_ambiguous_and_failed_indexed_attachments(self):
+        item = {**self.good, "suggestedHumanReadableName": "review-filter-bar-rest" + self.suffix}
+        self.assertEqual(self.selected(self.case, item), self.root / "sample.png")
+        with self.assertRaises(apple.EvidenceError):
+            self.selected(self.case, {**self.good, "exportedFileName": "another.png"}, item)
+        with self.assertRaises(apple.EvidenceError):
+            self.selected(self.case, {**item, "suggestedHumanReadableName": "review-filter-bar-scrolled" + self.suffix})
+        with self.assertRaises(apple.EvidenceError):
+            self.selected(self.case, item, {**self.good, "suggestedHumanReadableName": "private"})
+        with self.assertRaises(apple.EvidenceError):
+            self.selected(self.case, {**item, "isAssociatedWithFailure": True})
+        with self.assertRaises(apple.EvidenceError):
+            self.selected(self.case, {**item, "exportedFileName": "../sample.png"})
+
+    def test_unknown_suffixes_are_rejected_with_bounded_diagnostics(self):
+        for suffix in ("_0_private.png", "_x" + self.suffix[2:], self.suffix + ".png", "-private" + self.suffix):
+            item = {**self.good, "suggestedHumanReadableName": "review-filter-bar-rest" + suffix}
+            with self.subTest(suffix=suffix), self.assertRaises(apple.EvidenceError):
+                self.selected(self.case, item)
+        with self.assertRaises(apple.EvidenceError):
+            self.selected(self.case, *([item] * 100))
+        self.assertIn("attachments=99+ exact=0 indexed=0 unknown_suffix=99+", self.output.getvalue())
+        self.assertNotIn("private", self.output.getvalue())
 
     def test_rejects_recordings_failure_attachments_links_and_path_traversal(self):
         for change in (
