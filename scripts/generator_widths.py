@@ -9,9 +9,10 @@ from pathlib import Path
 
 UI = "RealCoffeeiOSUITests"
 GENERATOR = "iOSGeneratorStableLayoutTests"
+LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 WIDTH_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
 REQUIRED = {
-    f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()",
+    LENGTH_CASE,
     WIDTH_CASE,
     f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()",
 }
@@ -48,7 +49,30 @@ def failure(case):
     return ""
 
 
-def report(result, expected, primary):
+def test_activities(result, case):
+    return subprocess.check_output(
+        ["xcrun", "xcresulttool", "get", "test-results", "activities", "--path", result, "--test-id", case],
+        stderr=subprocess.PIPE,
+    )
+
+
+def report_length_phases(result, output):
+    pattern = re.compile(
+        rb"Generator length (controls|minimum|capture-8|maximum|press|measure|correct|capture-128|"
+        rb"regenerate-(?:1|6|11|16)|complete) ([0-9]{1,6})ms\b"
+    )
+    checkpoints = set(pattern.findall(output))
+    try:
+        checkpoints.update(pattern.findall(test_activities(result, LENGTH_CASE)))
+    except (OSError, subprocess.SubprocessError):
+        print("Length activities unavailable")
+    if not checkpoints:
+        print("No length phase timing recorded")
+    for phase, elapsed in sorted(checkpoints, key=lambda item: int(item[1])):
+        print(f"Length phase {phase.decode('ascii')} at {int(elapsed)}ms from setup")
+
+
+def report(result, expected, primary, output):
     data = subprocess.check_output(
         ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result],
         stderr=subprocess.PIPE,
@@ -87,6 +111,8 @@ def report(result, expected, primary):
             duration = f" {seconds:.3f}s" if isinstance(seconds, (float, int)) else ""
             reason = failure(case) if status == "Failed" else ""
             print(f"{name} {status}{duration}{reason}")
+            if name == LENGTH_CASE and status == "Failed":
+                report_length_phases(result, output)
     return valid
 
 
@@ -112,12 +138,8 @@ def run(phone, expected, primary):
             for line in sorted(set(locations)):
                 print(f"Generator diagnostic at {GENERATOR}.swift:{int(line)}")
         try:
-            valid = report(result, expected, primary)
-            activities = subprocess.check_output(
-                ["xcrun", "xcresulttool", "get", "test-results", "activities", "--path", result,
-                 "--test-id", WIDTH_CASE],
-                stderr=subprocess.PIPE,
-            )
+            valid = report(result, expected, primary, process.stdout)
+            activities = test_activities(result, WIDTH_CASE)
         except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
             print("Missing or invalid test evidence")
             return process.returncode or 1, None
