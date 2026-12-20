@@ -390,6 +390,69 @@ class ResultTests(unittest.TestCase):
                         apple.check_results("RealCoffeeKit", [kit])
         self.assertNotIn("private", self.output.getvalue() + log.getvalue())
 
+    @patch("sys.stdout", new_callable=io.StringIO)
+    def test_ios_kit_reports_only_fixed_categories_for_the_first_rejection(self, log):
+        kit = self.kit_bundle()
+        rejected = {
+            "nodeType": "Activity\nprivate",
+            "result": "Skipped\nprivate",
+            "name": "/Users/private",
+            "nodeIdentifier": "private",
+        }
+        failure = {"nodeType": "Failure Message", "name": "private"}
+        kit["children"][1]["children"] = [
+            {"nodeType": "Activity", "children": [rejected, failure]},
+        ]
+        with patch("hosted_apple.subprocess.run") as run, patch("hosted_apple.report") as report:
+            run.return_value.stdout = json.dumps({"testNodes": [kit]})
+            for status in (0, 65, 124):
+                with self.subTest(status=status):
+                    report.reset_mock()
+                    self.assertEqual(apple.finish("RealCoffeeKit", Path("synthetic"), status), status or 1)
+                    report.assert_called_with(
+                        "Contradictory RealCoffeeKit results (node=other status=other context=under-live-skip)"
+                    )
+                    self.assertNotIn("private", str(report.call_args_list))
+                    self.assertNotIn("node=failure-message", str(report.call_args_list))
+        self.assertNotIn("private", log.getvalue())
+        self.assertFalse(self.outputs.exists())
+
+    @patch("sys.stdout", new_callable=io.StringIO)
+    def test_ios_kit_rejection_distinguishes_live_skips_from_other_cases(self, log):
+        kit = self.kit_bundle()
+        cases = kit["children"]
+        for members, context in (
+            (cases, "mixed-cases"), (cases[1:], "live-skips-only"),
+            (cases[:1], "no-live-skips"), ([], "no-cases"),
+        ):
+            suite = {"nodeType": "Test Suite", "result": "Failed", "children": members}
+            with self.subTest(context=context), patch.dict(kit, children=[suite]):
+                with self.assertRaises(apple.EvidenceError) as error:
+                    apple.check_results("RealCoffeeKit", [kit])
+                self.assertEqual(
+                    str(error.exception),
+                    f"Contradictory RealCoffeeKit results (node=suite status=failed context={context})",
+                )
+        with patch.dict(cases[1], result="Passed"), self.assertRaises(apple.EvidenceError) as error:
+            apple.check_results("RealCoffeeKit", [kit])
+        self.assertEqual(
+            str(error.exception),
+            "Expected offline RealCoffeeKit live skip (node=case status=passed context=live-case)",
+        )
+        for case, context in ((cases[1], "under-live-skip"), (cases[0], "under-other-case")):
+            for node, category in (
+                ({"nodeType": "Failure Message"}, "node=failure-message status=missing"),
+                ({"nodeType": "Activity", "result": "Skipped"}, "node=activity status=skipped"),
+                ({"nodeType": ["private"], "result": {"private": 1}}, "node=other status=other"),
+            ):
+                with self.subTest(context=context, category=category), patch.dict(case, children=[node]):
+                    with self.assertRaises(apple.EvidenceError) as error:
+                        apple.check_results("RealCoffeeKit", [kit])
+                    self.assertEqual(
+                        str(error.exception),
+                        f"Contradictory RealCoffeeKit results ({category} context={context})",
+                    )
+
     def test_failed_skipped_or_contradictory_filter_blocks_review(self):
         cases = self.tests[-1]["children"]
         other = next(case for case in cases if case["nodeIdentifier"].startswith("iOSItemDetailTapTests/"))

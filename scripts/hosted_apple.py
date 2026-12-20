@@ -142,6 +142,52 @@ def require_consistent_pass(root, target):
             raise EvidenceError(f"Contradictory {target} results")
 
 
+def is_live_skip(case):
+    return case.get("result") == "Skipped" and case.get("nodeIdentifier") in KIT_LIVE_CASES
+
+
+def kit_skip_context(nodes, rejected):
+    if rejected["nodeType"] == "Test Case" and rejected.get("nodeIdentifier") in KIT_LIVE_CASES:
+        return "live-case"
+    for case in walk(nodes):
+        if case.get("nodeType") != "Test Case":
+            continue
+        if any(child is rejected for child in walk(case.get("children", []))):
+            return "under-live-skip" if is_live_skip(case) else "under-other-case"
+    cases = [node for node in walk([rejected]) if node.get("nodeType") == "Test Case"]
+    if not cases:
+        return "no-cases"
+    live = sum(is_live_skip(case) for case in cases)
+    if not live:
+        return "no-live-skips"
+    return "live-skips-only" if live == len(cases) else "mixed-cases"
+
+
+def kit_diagnostic(nodes, rejected):
+    node_type = rejected["nodeType"]
+    kind = {
+        "Test Plan": "plan",
+        "Unit test bundle": "unit-bundle",
+        "UI test bundle": "ui-bundle",
+        "Test Suite": "suite",
+        "Test Case": "case",
+        "Failure Message": "failure-message",
+        "Skip Message": "skip-message",
+        "Activity": "activity",
+    }.get(node_type if isinstance(node_type, str) else None, "other")
+    status = "missing"
+    if "result" in rejected:
+        result = rejected["result"]
+        status = {
+            "Passed": "passed",
+            "Skipped": "skipped",
+            "Failed": "failed",
+            "Expected Failure": "expected-failure",
+        }.get(result if isinstance(result, str) else None, "other")
+    context = kit_skip_context(nodes, rejected)
+    return f"(node={kind} status={status} context={context})"
+
+
 def require_kit_success(nodes, bundle, skipped):
     if bundle["nodeType"] != "Unit test bundle":
         raise EvidenceError("Expected RealCoffeeKit unit test bundle")
@@ -151,7 +197,7 @@ def require_kit_success(nodes, bundle, skipped):
         result = node.get("result", "Passed")
         if kind == "Test Case" and node.get("nodeIdentifier") in KIT_LIVE_CASES:
             if result != "Skipped":
-                raise EvidenceError("Expected offline RealCoffeeKit live skip")
+                raise EvidenceError(f"Expected offline RealCoffeeKit live skip {kit_diagnostic(nodes, node)}")
             live[node["nodeIdentifier"]] += 1
             continue
         if kind == "Test Suite" and result == "Skipped":
@@ -159,7 +205,7 @@ def require_kit_success(nodes, bundle, skipped):
             if members and all(item.get("result") == "Skipped" for item in members):
                 continue
         if kind == "Failure Message" or result != "Passed":
-            raise EvidenceError("Contradictory RealCoffeeKit results")
+            raise EvidenceError(f"Contradictory RealCoffeeKit results {kit_diagnostic(nodes, node)}")
     if skipped != len(KIT_LIVE_CASES) or live != Counter(KIT_LIVE_CASES):
         raise EvidenceError("Unexpected RealCoffeeKit live skips")
 
