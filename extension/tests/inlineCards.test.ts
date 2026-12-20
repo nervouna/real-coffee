@@ -390,7 +390,7 @@ test("a generic action opens the chooser without card metadata, a selection or d
   const result = list.result as { menu: string };
   assert.deepEqual(Object.keys(result), ["menu"]);
   assert.equal(typeof result.menu, "string");
-  assert.deepEqual(page.reads, []);
+  assert.equal(page.reads.length, 0);
   assert.equal(page.choosers.length, 0);
   entries[0]!.click();
   page.controls[1]!.dispatchEvent(new MockKeyboardEvent("keydown", { key: "Enter", bubbles: true, isTrusted: true }));
