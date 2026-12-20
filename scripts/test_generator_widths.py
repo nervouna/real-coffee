@@ -2,16 +2,21 @@ import io
 import json
 import subprocess
 import unittest
-from concurrent.futures import wait
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from threading import Event, current_thread
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import generator_widths as widths
 
 
 PRIMARY = "11111111-1111-1111-1111-111111111111"
 SECONDARY = "22222222-2222-2222-2222-222222222222"
+SYSTEM_APP = b"Status=4, isTerminal=NO, Elapsed=01:13.\n"
+
+
+class StartupSignal(Event):
+    def wait(self, timeout):
+        return super().wait(5)
 
 
 class SimulatorStartupTests(unittest.TestCase):
@@ -28,7 +33,51 @@ class SimulatorStartupTests(unittest.TestCase):
         stack.enter_context(patch.object(widths.time, "monotonic", lambda: self.now))
         stack.enter_context(patch.object(widths.time, "sleep", self.sleep))
         stack.enter_context(patch.object(widths.subprocess, "run", self.simulate))
-        stack.enter_context(patch.object(widths, "wait", lambda futures, timeout: wait(futures)))
+        self.exit_status = 0
+        stack.enter_context(patch.object(widths.subprocess, "Popen", self.start_observer))
+        stack.enter_context(patch.object(widths, "select", self.readable))
+        stack.enter_context(patch.object(widths, "Event", self.new_signal))
+
+    def new_signal(self):
+        self.signal = StartupSignal()
+        return self.signal
+
+    def start_observer(self, command, *, stdout, stderr, bufsize):
+        self.assertEqual(command, ["xcrun", "simctl", "bootstatus", PRIMARY])
+        self.assertEqual((stdout, stderr, bufsize), (subprocess.PIPE, subprocess.STDOUT, 0))
+        self.observer = current_thread()
+        self.child = MagicMock()
+        self.child.__enter__.return_value = self.child
+        self.child.poll.return_value = None
+        self.child.wait.side_effect = self.finish_observer
+        self.command = command
+        self.chunks = None
+        return self.child
+
+    def finish_observer(self, timeout):
+        if isinstance(self.exit_status, Exception):
+            raise self.exit_status
+        self.child.poll.return_value = self.exit_status
+        return self.exit_status
+
+    def readable(self, readers, writers, errors, timeout):
+        self.assertEqual(readers, [self.child.stdout])
+        self.assertGreaterEqual(timeout, 0)
+        deadline = self.now + timeout
+        if self.chunks is None:
+            result = self.simulate(
+                self.command, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout
+            )
+            data = result.stdout
+            self.chunks = iter([data] if isinstance(data, bytes) else data)
+        chunk = next(self.chunks, b"")
+        if callable(chunk):
+            chunk = chunk()
+        if chunk is None:
+            self.now = deadline
+            return [], [], []
+        self.child.stdout.read.return_value = chunk
+        return readers, [], []
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
@@ -111,6 +160,7 @@ class SimulatorStartupTests(unittest.TestCase):
         ])
         self.assertEqual(self.sleeps, [])
         self.assertIn("iPhone ready in 8.000s", self.log.getvalue())
+        self.assertIn("Identity trigger: ready, observer running: no", self.log.getvalue())
 
     @contextmanager
     def overlapping_primary(self, *, identity=PRIMARY.encode(), status=b"private output", duration=30):
@@ -124,11 +174,11 @@ class SimulatorStartupTests(unittest.TestCase):
             self.assertTrue(release.wait(5))
             return status
 
-        def reach_window(futures, timeout):
+        def reach_window(signal, timeout):
             self.assertTrue(started.wait(5))
             self.assertEqual(timeout, 147)
             self.now += timeout
-            return wait(futures, timeout=0)
+            return signal.is_set()
 
         def identify():
             self.assertTrue(started.is_set())
@@ -136,7 +186,7 @@ class SimulatorStartupTests(unittest.TestCase):
             return identity
 
         self.responses.update(bootstatus=observe, getenv=identify)
-        with patch.object(widths, "wait", reach_window):
+        with patch.object(StartupSignal, "wait", reach_window):
             yield
         self.assertFalse(self.observer.is_alive())
         self.assertEqual(self.sleeps, [])
@@ -150,6 +200,168 @@ class SimulatorStartupTests(unittest.TestCase):
         with self.overlapping_primary():
             widths.boot_phone(PRIMARY, "Shutdown", primary=True)
         self.assertIn("iPhone ready in 180.000s", self.log.getvalue())
+        self.assertIn("Identity trigger: final window, observer running: yes", self.log.getvalue())
+
+    @contextmanager
+    def during_system_app(self, *, tail=b"", identity=PRIMARY.encode(), duration=5):
+        started = Event()
+        self.elapsed = {"boot": 2, "bootstatus": 70, "getenv": duration}
+
+        def complete_record():
+            self.assertFalse(self.signal.is_set())
+            self.now += 3
+            return b"\n"
+
+        def repeat_record():
+            self.assertTrue(self.signal.is_set())
+            return SYSTEM_APP
+
+        def finish():
+            self.assertTrue(started.wait(5))
+            return tail
+
+        def identify():
+            self.assertTrue(self.observer.is_alive())
+            self.assertEqual(self.now, 1075 + duration)
+            started.set()
+            return identity
+
+        self.responses["bootstatus"] = (
+            b"private output\n[2026-12-01 00:01:13 +0000] Stat",
+            SYSTEM_APP[4:-1] + b"\r",
+            complete_record,
+            repeat_record,
+            finish,
+        )
+        self.responses["getenv"] = identify
+        yield
+        self.assertFalse(self.observer.is_alive())
+        self.child.__exit__.assert_called_once()
+        self.assertEqual(self.calls, [
+            (["boot", PRIMARY], 180),
+            (["bootstatus", PRIMARY], 178),
+            (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
+        ])
+        self.assertEqual(self.sleeps, [])
+        self.assertIn("Identity trigger: system app, observer running: yes", self.log.getvalue())
+        self.assertNotIn("Status=", self.log.getvalue())
+
+    def test_one_early_query_on_fragmented_and_repeated_system_app_records(self):
+        with self.during_system_app():
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertIn("iPhone ready in 80.000s", self.log.getvalue())
+        self.child.kill.assert_not_called()
+
+    def test_system_app_hint_cannot_override_nonzero_exit(self):
+        self.exit_status = 1
+        with self.during_system_app(), self.assertRaises(subprocess.CalledProcessError):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+
+    def test_system_app_hint_cannot_override_migration_failure(self):
+        with self.during_system_app(tail=b"Data Migration Failed"), self.assertRaisesRegex(ValueError, "Incomplete"):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+
+    def test_failed_early_identity_still_joins_observer(self):
+        with self.during_system_app(identity=SECONDARY.encode()), self.assertRaisesRegex(ValueError, "Unexpected"):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.child.wait.assert_called_once()
+
+    def test_early_query_cannot_borrow_time_from_readiness(self):
+        with self.during_system_app(duration=31), self.assertRaises(subprocess.TimeoutExpired):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertIn("simctl getenv timed out after 31.000s", self.log.getvalue())
+
+    def test_reader_timeout_after_system_app_kills_child_and_keeps_phase(self):
+        with self.during_system_app(tail=None, duration=0), self.assertRaises(subprocess.TimeoutExpired):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.child.kill.assert_called_once()
+        self.assertEqual(self.now, 1180)
+        self.assertIn("Last reported boot phase: system app", self.log.getvalue())
+
+    def test_cold_primary_ignores_malformed_terminal_and_unterminated_records(self):
+        def eof():
+            self.assertFalse(self.signal.is_set())
+            return b""
+
+        self.responses["bootstatus"] = (
+            b"private output " + SYSTEM_APP,
+            SYSTEM_APP.replace(b"NO", b"YES"),
+            b"Status=4, isTerminal=NO, Elapsed=bad.\n",
+            SYSTEM_APP.rstrip(),
+            eof,
+        )
+        self.elapsed = {"boot": 2, "bootstatus": 60}
+        widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertEqual(self.sleeps, [88])
+        self.assertIn("Identity trigger: final window, observer running: no", self.log.getvalue())
+
+    def test_silent_or_partial_observer_times_out_and_joins(self):
+        for chunks, phase in [((None,), "unavailable"), ((b"private output", None), "unknown")]:
+            with self.subTest(phase=phase):
+                self.calls.clear()
+                with self.overlapping_primary(status=chunks, duration=5), self.assertRaises(subprocess.TimeoutExpired):
+                    widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+                self.child.kill.assert_called_once()
+                self.child.__exit__.assert_called_once()
+                self.assertIn("Identity trigger: final window, observer running: yes", self.log.getvalue())
+                self.assertIn(f"Last reported boot phase: {phase}", self.log.getvalue())
+
+    def test_eof_does_not_extend_wait_or_lose_timeout_phase(self):
+        self.responses["bootstatus"] = b"Status=2, isTerminal=NO, Elapsed=00:45.\n"
+        self.elapsed = {"boot": 3, "bootstatus": 45}
+        self.exit_status = subprocess.TimeoutExpired("private output", 132)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.child.wait.assert_called_once_with(timeout=132)
+        self.child.kill.assert_called_once()
+        self.child.__exit__.assert_called_once()
+        self.assertIn("Last reported boot phase: data migration", self.log.getvalue())
+
+    def test_late_boot_does_not_dispatch_before_observer_launch(self):
+        release = Event()
+        self.elapsed["boot"] = 155
+
+        def reach_window(signal, timeout):
+            if signal is self.signal:
+                self.assertEqual(timeout, 0)
+                return False
+            self.assertEqual(timeout, 25)
+            release.set()
+            return Event.wait(signal, 5)
+
+        def fail_launch(*args, **kwargs):
+            self.assertTrue(release.wait(5))
+            raise OSError("private output")
+
+        with patch.object(StartupSignal, "wait", reach_window), patch.object(widths.subprocess, "Popen", fail_launch):
+            with self.assertRaises(OSError):
+                widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertEqual(self.calls, [(["boot", PRIMARY], 180)])
+
+    def test_exited_observer_failure_precedes_a_buffered_hint(self):
+        def buffered_output():
+            self.child.poll.return_value = 1
+            return SYSTEM_APP
+
+        self.exit_status = 1
+        self.responses["bootstatus"] = (buffered_output,)
+        with self.assertRaises(subprocess.CalledProcessError):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertEqual([args[0] for args, _ in self.calls], ["boot", "bootstatus"])
+        self.assertEqual(self.sleeps, [])
+
+    def test_migration_failure_in_same_read_as_hint_stops_before_identity(self):
+        self.responses["bootstatus"] = (b"Data Migra", b"tion Failed\n" + SYSTEM_APP)
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertEqual([args[0] for args, _ in self.calls], ["boot", "bootstatus"])
+
+    def test_migration_failure_status_rejects_each_readiness_path(self):
+        self.responses["bootstatus"] = b"Status=3, isTerminal=YES, Elapsed=00:27.\n"
+        for phone, state in [(PRIMARY, "Shutdown"), (PRIMARY, "Booted"), (SECONDARY, "Shutdown")]:
+            self.responses["getenv"] = phone.encode()
+            with self.subTest(phone=phone, state=state), self.assertRaisesRegex(ValueError, "Incomplete"):
+                widths.boot_phone(phone, state, primary=phone == PRIMARY)
 
     def test_primary_rejects_migration_failure_after_identity_started(self):
         with self.overlapping_primary(status=b"Data Migration Failed"):

@@ -7,13 +7,20 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from select import select
+from threading import Event
 from uuid import UUID
 
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
 BOOT_TIMEOUT = 180
 IDENTITY_TIMEOUT = 30
+SYSTEM_APP = re.compile(
+    rb"^(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\] )?"
+    rb"Status=4, isTerminal=NO, Elapsed=\d\d:[0-5]\d\.?\r?\n",
+    re.MULTILINE,
+)
 UI = "RealCoffeeiOSUITests"
 GENERATOR = "iOSGeneratorStableLayoutTests"
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
@@ -191,7 +198,52 @@ def boot_phase(output):
     return phases.get(report.partition(b",")[0], "unknown")
 
 
-def simctl(command, *arguments, timeout, deadline=None):
+def check_migration(status):
+    if b"Data Migration Failed" in status or re.search(rb"\bStatus=3,", status):
+        print("iPhone migration failed")
+        raise ValueError("Incomplete simulator boot")
+
+
+class BootObserver:
+    def __init__(self):
+        self.started = Event()
+        self.signal = Event()
+        self.process = None
+
+    def completed(self, readiness):
+        self.started.set()
+        self.signal.set()
+
+    def run(self, args, deadline, timeout):
+        output = bytearray()
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0) as process:
+            self.process = process
+            try:
+                self.started.set()
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining < 0 or not select([process.stdout], [], [], remaining)[0]:
+                        raise subprocess.TimeoutExpired("bootstatus", timeout)
+                    chunk = process.stdout.read(4096)
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    check_migration(output)
+                    if not self.signal.is_set() and SYSTEM_APP.search(output):
+                        self.signal.set()
+                code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired as error:
+                error.output = bytes(output) or error.output
+                raise
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        result = subprocess.CompletedProcess(args, code, bytes(output))
+        result.check_returncode()
+        return result
+
+
+def simctl(command, *arguments, timeout, deadline=None, observer=None):
     output = subprocess.PIPE if command in ("list", "getenv", "bootstatus") else subprocess.DEVNULL
     started = time.monotonic()
     if deadline is not None:
@@ -200,13 +252,17 @@ def simctl(command, *arguments, timeout, deadline=None):
             print(f"Boot deadline reached before simctl {command}")
             raise subprocess.TimeoutExpired(command, 0)
     try:
-        result = subprocess.run(
-            ["xcrun", "simctl", command, *arguments],
-            check=True,
-            stdout=output,
-            stderr=subprocess.STDOUT if command == "bootstatus" else subprocess.DEVNULL,
-            timeout=timeout,
-        )
+        args = ["xcrun", "simctl", command, *arguments]
+        if observer is not None:
+            result = observer.run(args, deadline, timeout)
+        else:
+            result = subprocess.run(
+                args,
+                check=True,
+                stdout=output,
+                stderr=subprocess.STDOUT if command == "bootstatus" else subprocess.DEVNULL,
+                timeout=timeout,
+            )
         if time.monotonic() - started > timeout:
             raise subprocess.TimeoutExpired(command, timeout, output=result.stdout)
     except subprocess.TimeoutExpired as error:
@@ -271,23 +327,33 @@ def check_identity(phone, deadline):
         raise ValueError("Unexpected simulator")
 
 
-def check_readiness(phone, deadline):
-    status = simctl("bootstatus", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
-    if b"Data Migration Failed" in status:
-        print("iPhone migration failed")
-        raise ValueError("Incomplete simulator boot")
+def check_readiness(phone, deadline, observer=None):
+    status = simctl("bootstatus", phone, timeout=BOOT_TIMEOUT, deadline=deadline, observer=observer)
+    check_migration(status)
 
 
 def check_primary_startup(phone, deadline, *, cold):
     identity_window = deadline - IDENTITY_TIMEOUT
+    observer = BootObserver()
     with ThreadPoolExecutor(max_workers=1) as executor:
-        readiness = executor.submit(check_readiness, phone, deadline)
-        wait([readiness], timeout=max(0, identity_window - time.monotonic()))
-        if readiness.done():
+        readiness = executor.submit(check_readiness, phone, deadline, observer if cold else None)
+        readiness.add_done_callback(observer.completed)
+        signaled = observer.signal.wait(max(0, identity_window - time.monotonic()))
+        if cold and observer.process is None:
+            observer.started.wait(max(0, deadline - time.monotonic()))
+        stopped = cold and (observer.process is None or observer.process.poll() is not None)
+        running = not stopped and not readiness.done()
+        trigger = "final window"
+        if not running:
             readiness.result()
             remaining = identity_window - time.monotonic()
             if cold and remaining > 0:
                 time.sleep(remaining)
+            if not cold:
+                trigger = "ready"
+        elif cold and signaled and time.monotonic() < identity_window:
+            trigger = "system app"
+        print(f"Identity trigger: {trigger}, observer running: {'yes' if running else 'no'}")
         check_identity(phone, deadline)
         readiness.result()
 
