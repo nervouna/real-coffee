@@ -26,6 +26,16 @@ def require_current(expected, current):
         raise ValueError("Checkout no longer matches the current refs. New hosted evidence required.")
 
 
+def require_remote_refs(expected):
+    current = {}
+    for line in git("ls-remote", "--refs", "origin", *expected).splitlines():
+        sha, ref = line.split()
+        if ref in current:
+            raise ValueError("Duplicate remote ref")
+        current[ref] = sha
+    require_current(expected, current)
+
+
 def revision():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     commit = git("rev-parse", "HEAD")
@@ -36,7 +46,11 @@ def revision():
            f"on {os.environ['RUNNER_OS']} {os.environ['RUNNER_ARCH']}")
     report(f"Tested {os.environ['GITHUB_EVENT_NAME']} commit {commit} tree {tree}")
     if os.environ["GITHUB_EVENT_NAME"] == "push":
-        require_current({"push": event["after"]}, {"push": commit})
+        main = "refs/heads/main"
+        if event.get("ref") != main or os.environ.get("GITHUB_REF") != main:
+            raise ValueError("Expected a push to main")
+        require_current({main: event["after"]}, {main: commit})
+        require_remote_refs({main: commit})
         return
     pr = event["pull_request"]
     head = pr["head"]["sha"]
@@ -51,11 +65,7 @@ def revision():
         f"{prefix}/merge": commit,
         f"refs/heads/{pr['base']['ref']}": base,
     }
-    current = {}
-    for line in git("ls-remote", "--refs", "origin", *expected).splitlines():
-        sha, ref = line.split()
-        current[ref] = sha
-    require_current(expected, current)
+    require_remote_refs(expected)
 
 
 def counts(kind, output):

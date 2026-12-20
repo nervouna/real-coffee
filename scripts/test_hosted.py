@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,80 @@ from unittest.mock import patch
 
 import hosted
 import hosted_apple as apple
+
+
+class RevisionEventTests(unittest.TestCase):
+    commit = "a" * 40
+    main = "refs/heads/main"
+
+    def setUp(self):
+        self.event = {"ref": self.main, "after": self.commit}
+        self.env = {
+            "GITHUB_EVENT_PATH": "event.json",
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_SHA": self.commit,
+            "GITHUB_REF": self.main,
+            "GITHUB_RUN_ID": "1",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "RUNNER_OS": "Linux",
+            "RUNNER_ARCH": "X64",
+        }
+
+    def revision(self, *responses):
+        with (
+            patch.dict(os.environ, self.env),
+            patch("hosted.report"),
+            patch.object(Path, "read_text", return_value=json.dumps(self.event)),
+            patch("hosted.git", side_effect=[self.commit, "tree", *responses]) as git,
+        ):
+            hosted.revision()
+        return git
+
+    def test_main_must_still_match_after_testing(self):
+        git = self.revision(f"{self.commit}\t{self.main}")
+        git.assert_called_with("ls-remote", "--refs", "origin", self.main)
+        with self.assertRaises(ValueError):
+            self.revision(f"{'b' * 40}\t{self.main}")
+
+    def test_missing_unexpected_or_duplicate_remote_ref_fails(self):
+        matching = f"{self.commit}\t{self.main}"
+        for result in ("", f"{self.commit}\trefs/heads/other", f"{matching}\n{matching}"):
+            with self.subTest(result=result), self.assertRaises(ValueError):
+                self.revision(result)
+
+    def test_remote_lookup_failure_fails_the_job(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.revision(subprocess.CalledProcessError(128, "git"))
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.revision(subprocess.TimeoutExpired("git", 60))
+
+    def test_push_event_and_checkout_must_agree_on_main(self):
+        for source, key, value in (
+            (self.event, "after", "b" * 40),
+            (self.env, "GITHUB_SHA", "b" * 40),
+            (self.event, "ref", "refs/heads/other"),
+            (self.env, "GITHUB_REF", "refs/heads/other"),
+        ):
+            with self.subTest(key=key), patch.dict(source, {key: value}), self.assertRaises(ValueError):
+                self.revision(f"{self.commit}\t{self.main}")
+
+    def test_pull_request_requires_ordered_parents_and_all_current_refs(self):
+        base = "b" * 40
+        head = "c" * 40
+        self.env.update(GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/17/merge")
+        self.event = {
+            "number": 17,
+            "pull_request": {"base": {"sha": base, "ref": "main"}, "head": {"sha": head}},
+        }
+        parents = f"parent {base}\nparent {head}"
+        refs = f"{head}\trefs/pull/17/head\n{self.commit}\trefs/pull/17/merge\n{base}\t{self.main}"
+        git = self.revision(parents, refs)
+        git.assert_called_with("ls-remote", "--refs", "origin", "refs/pull/17/head", "refs/pull/17/merge", self.main)
+        with self.assertRaises(ValueError):
+            self.revision(f"parent {head}\nparent {base}", refs)
+        for sha in (base, head, self.commit):
+            with self.subTest(sha=sha), self.assertRaises(ValueError):
+                self.revision(parents, refs.replace(sha, "d" * 40))
 
 
 class RevisionTests(unittest.TestCase):
