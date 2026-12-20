@@ -221,7 +221,20 @@ private struct MenuProbe {
         return matches
     }
 
-    private func visiblePopup(sawCandidate: inout Bool) throws -> XCUIElement? {
+    private struct PopupObservation {
+        var sawMenu = false
+        var sawItems = false
+        var sawFrame = false
+
+        var failure: String {
+            if !sawMenu { return "RC_MENU host popup-no-menu" }
+            if !sawItems { return "RC_MENU host popup-no-descendants" }
+            if !sawFrame { return "RC_MENU host popup-empty-frames" }
+            return "RC_MENU host popup-no-hittable-items"
+        }
+    }
+
+    private func verifySnapshot(for identifier: String) throws {
         let snapshots = descendants(.menu, in: try app.snapshot())
         let menus = app.menus.allElementsBoundByAccessibilityElement
         guard menus.count == snapshots.count else {
@@ -233,7 +246,6 @@ private struct MenuProbe {
             let nodes = descendants(.menuItem, in: snapshot)
             let visible = nodes.indices.filter { !nodes[$0].frame.isEmpty }
             guard !visible.isEmpty else { continue }
-            sawCandidate = true
             let menu = menus[index]
             let items = menu.menuItems.allElementsBoundByAccessibilityElement
             guard items.count == nodes.count else {
@@ -251,15 +263,54 @@ private struct MenuProbe {
             }
             popup = menu
         }
-        return popup
+        if let popup, popup.identifier != identifier {
+            try run.report("RC_MENU host popup-identity-mismatch")
+            throw InputError.unexpectedMenu
+        }
+    }
+
+    private func visiblePopup(identifier: String, observation: inout PopupObservation) throws -> XCUIElement? {
+        let matches = app.menus.matching(.menu, identifier: identifier).allElementsBoundByAccessibilityElement
+        guard matches.count <= 1 else {
+            try run.report("RC_MENU host multiple-popups")
+            throw InputError.unexpectedMenu
+        }
+        try verifySnapshot(for: identifier)
+        guard let menu = matches.first else { return nil }
+        guard menu.identifier == identifier else {
+            try run.report("RC_MENU host popup-identity-mismatch")
+            throw InputError.unexpectedMenu
+        }
+        observation.sawMenu = true
+        let items = menu.menuItems.allElementsBoundByAccessibilityElement
+        guard items.count == menu.menuItems.count else {
+            try run.report("RC_MENU host interaction-changed")
+            throw InputError.unexpectedMenu
+        }
+        guard !items.isEmpty else { return nil }
+        observation.sawItems = true
+        for item in items {
+            let frame = item.frame
+            guard !frame.isEmpty else { continue }
+            observation.sawFrame = true
+            guard item.isHittable else { continue }
+            let snapshot = try item.snapshot()
+            guard snapshot.frame == frame, menu.identifier == identifier else {
+                try run.report("RC_MENU host interaction-changed")
+                throw InputError.unexpectedMenu
+            }
+            return menu
+        }
+        return nil
     }
 
     private func popup(after previous: MenuReceipt) throws -> XCUIElement? {
         let deadline = ContinuousClock.now + .seconds(2)
-        var sawCandidate = false
+        let identifier = run.menuIdentifier(for: previous.count + 1)
+        var observation = PopupObservation()
         repeat {
             if try isTracking(focusedReceipt(), after: previous) {
-                let menu = try visiblePopup(sawCandidate: &sawCandidate)
+                let menu = try visiblePopup(identifier: identifier, observation: &observation)
                 guard try isTracking(focusedReceipt(), after: previous) else {
                     try run.report("RC_MENU host interaction-changed")
                     throw InputError.unexpectedMenu
@@ -276,11 +327,7 @@ private struct MenuProbe {
         } while ContinuousClock.now < deadline
         let state = try focusedReceipt()
         if try isTracking(state, after: previous) {
-            if sawCandidate {
-                try run.report("RC_MENU host popup-no-hittable-items")
-            } else {
-                try run.report("RC_MENU host popup-no-candidates")
-            }
+            try run.report(observation.failure)
             throw InputError.unexpectedMenu
         }
         guard state.completed == state.count, state.released == state.count else {
@@ -308,6 +355,11 @@ private struct MenuProbe {
         }
         let before = try requireIdle(after: previous)
         try run.report("RC_MENU \(region) sending")
+        let ready = try focusedReceipt()
+        guard ready.count == before.count, ready.menuStarts == before.menuStarts, ready.menuEnds == before.menuEnds else {
+            try run.report("RC_MENU host interaction-changed")
+            throw InputError.unexpectedMenu
+        }
         let sentAt = DispatchTime.now().uptimeNanoseconds
         target.rightClick()
         let delivery = try requireFocus()
@@ -339,12 +391,20 @@ private struct MenuProbe {
             }
             XCTAssertTrue(menu.exists)
             XCTAssertTrue(items.allElementsBoundByAccessibilityElement.contains { $0.isHittable })
+            guard menu.identifier == run.menuIdentifier(for: delivery.count) else {
+                try run.report("RC_MENU host popup-identity-mismatch")
+                throw InputError.unexpectedMenu
+            }
             let active = try requireFocus()
             guard try isTracking(active, after: before) else {
                 try run.report("RC_MENU host interaction-changed")
                 throw InputError.unexpectedMenu
             }
             try run.report("RC_MENU \(region) \(outcome) escape-sending")
+            guard try isTracking(focusedReceipt(), after: before) else {
+                try run.report("RC_MENU host interaction-changed")
+                throw InputError.unexpectedMenu
+            }
             let escapeSentAt = DispatchTime.now().uptimeNanoseconds
             app.typeKey(.escape, modifierFlags: [])
             completed = try requireIdle(after: active, escapeSentAt: escapeSentAt)

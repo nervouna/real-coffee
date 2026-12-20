@@ -35,6 +35,10 @@ struct MenuRun {
         }
     }
 
+    func menuIdentifier(for click: Int) -> String {
+        "\(title)-popup-\(click)"
+    }
+
     func report(_ message: String) throws {
         let descriptor = Darwin.open(root.appending(path: "events").path, O_WRONLY | O_APPEND)
         guard descriptor >= 0 else {

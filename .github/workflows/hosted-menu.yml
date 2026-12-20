@@ -80,6 +80,8 @@ jobs:
               "RC_MENU host interaction-changed", "RC_MENU host tracking-active", "RC_MENU host popup-visible",
               "RC_MENU host multiple-popups", "RC_MENU host tracking-ended", "RC_MENU host dismissal-timeout",
               "RC_MENU host popup-no-candidates", "RC_MENU host popup-no-hittable-items", "RC_MENU host popup-late",
+              "RC_MENU host popup-no-menu", "RC_MENU host popup-no-descendants",
+              "RC_MENU host popup-empty-frames", "RC_MENU host popup-identity-mismatch",
               "RC_MENU host delivery-missing", "RC_MENU host delivery-misplaced",
           }
           expected = {"username"}

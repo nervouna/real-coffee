@@ -86,6 +86,7 @@ private final class DeliveryWindow: NSWindow {
     private var receipt = MenuReceipt()
     private var lostFocus = false
     private var trackedMenu: NSMenu?
+    private var previousIdentifier: String?
 
     init(run: MenuRun) {
         self.run = run
@@ -111,6 +112,7 @@ private final class DeliveryWindow: NSWindow {
 
     func finish() {
         NotificationCenter.default.removeObserver(self)
+        trackedMenu?.setAccessibilityIdentifier(previousIdentifier)
         trackedMenu?.cancelTracking()
         close()
     }
@@ -129,27 +131,39 @@ private final class DeliveryWindow: NSWindow {
     }
 
     @objc private func menuStarted(_ notification: Notification) {
-        guard trackedMenu == nil, let menu = notification.object as? NSMenu,
+        guard trackedMenu == nil, let menu = notification.object as? NSMenu, menu !== NSApp.mainMenu,
               NSApp.isActive, isKeyWindow, receipt.focused, receipt.count > receipt.trackingClick else {
             try? run.report("RC_MENU host invalid-tracking")
             NSApp.terminate(nil)
             return
         }
         trackedMenu = menu
+        previousIdentifier = menu.accessibilityIdentifier()
+        let identifier = run.menuIdentifier(for: receipt.count)
+        menu.setAccessibilityIdentifier(identifier)
+        guard menu.accessibilityIdentifier() == identifier else {
+            try? run.report("RC_MENU host popup-identity-mismatch")
+            NSApp.terminate(nil)
+            return
+        }
         receipt.menuStarts += 1
         receipt.trackingClick = receipt.count
         run.record(receipt)
     }
 
     @objc private func menuEnded(_ notification: Notification) {
-        guard let menu = notification.object as? NSMenu, menu === trackedMenu else {
+        let endedAt = DispatchTime.now().uptimeNanoseconds
+        guard let menu = notification.object as? NSMenu, menu === trackedMenu,
+              receipt.trackingClick == receipt.count, NSApp.isActive, isKeyWindow, receipt.focused else {
             try? run.report("RC_MENU host invalid-tracking")
             NSApp.terminate(nil)
             return
         }
+        menu.setAccessibilityIdentifier(previousIdentifier)
+        previousIdentifier = nil
         trackedMenu = nil
         receipt.menuEnds += 1
-        receipt.endedAt = DispatchTime.now().uptimeNanoseconds
+        receipt.endedAt = endedAt
         run.record(receipt)
     }
 
