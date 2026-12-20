@@ -1,12 +1,15 @@
 import json
 import os
+import plistlib
 import re
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from pathlib import Path
 
+DERIVED_DATA = Path("build/DerivedData/RealCoffee")
 UI = "RealCoffeeiOSUITests"
 GENERATOR = "iOSGeneratorStableLayoutTests"
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
@@ -145,7 +148,7 @@ def run(phone, expected, primary):
         return 1, None
     command = [
         "xcodebuild", "test", "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffeeiOS",
-        "-destination", f"id={phone}", "-derivedDataPath", "build/DerivedData/RealCoffee",
+        "-destination", f"id={phone}", "-derivedDataPath", DERIVED_DATA,
         "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
         "-default-test-execution-time-allowance", "60", "-maximum-test-execution-time-allowance", "180",
     ]
@@ -179,6 +182,33 @@ def simulator_state(phone):
     raise ValueError("Missing simulator")
 
 
+def start_secondary_fixture(secondary):
+    app = DERIVED_DATA / "Build/Products/Debug-iphonesimulator/RealCoffeeiOS.app"
+    with (app / "Info.plist").open("rb") as stream:
+        info = plistlib.load(stream)
+    bundle = "io.damao.realcoffee.ios"
+    if info["CFBundleIdentifier"] != bundle or info["CFBundleExecutable"] != "RealCoffeeiOS":
+        raise ValueError("Unexpected iOS app")
+    if info["CFBundleSupportedPlatforms"] != ["iPhoneSimulator"] or info["RCAllowStorageFallback"] != "YES":
+        raise ValueError("Expected unsigned simulator build")
+    print("Installing secondary iPhone fixture")
+    subprocess.run(
+        ["xcrun", "simctl", "install", secondary, app], check=True, capture_output=True, timeout=60,
+    )
+    print("Starting secondary iPhone fixture")
+    try:
+        subprocess.run(
+            ["xcrun", "simctl", "launch", secondary, bundle, "-rcUITestFixture"],
+            check=True, capture_output=True, timeout=60,
+        )
+        time.sleep(5)
+    finally:
+        subprocess.run(
+            ["xcrun", "simctl", "terminate", secondary, bundle], check=True, capture_output=True, timeout=30,
+        )
+    print("Secondary iPhone fixture terminated")
+
+
 def prepare_secondary(primary, secondary):
     print("Checking primary iPhone state")
     if simulator_state(primary) != "Shutdown":
@@ -192,7 +222,10 @@ def prepare_secondary(primary, secondary):
     subprocess.run(
         ["xcrun", "simctl", "bootstatus", secondary, "-b"], check=True, capture_output=True, timeout=180,
     )
+    if simulator_state(secondary) != "Booted":
+        raise ValueError("Secondary iPhone not booted")
     print("Secondary iPhone ready")
+    start_secondary_fixture(secondary)
 
 
 def main():
