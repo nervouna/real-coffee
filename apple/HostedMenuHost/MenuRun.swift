@@ -61,10 +61,13 @@ struct MenuRun {
 struct MenuReceipt: Codable {
     var focused = false
     var count = 0
+    var receivedAt: UInt64 = 0
     var point = CGPoint.zero
     var kind = ""
     var completed = 0
     var released = 0
     var menuStarts = 0
     var menuEnds = 0
+    var trackingClick = 0
+    var endedAt: UInt64 = 0
 }

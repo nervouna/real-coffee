@@ -78,7 +78,8 @@ jobs:
               "RC_MENU host background", "RC_MENU host focus-lost",
               "RC_MENU host invalid-tracking", "RC_MENU host refused-click", "RC_MENU host unsafe-target",
               "RC_MENU host interaction-changed", "RC_MENU host tracking-active", "RC_MENU host popup-visible",
-              "RC_MENU host multiple-popups", "RC_MENU host popup-unidentified", "RC_MENU host dismissal-timeout",
+              "RC_MENU host multiple-popups", "RC_MENU host tracking-ended", "RC_MENU host dismissal-timeout",
+              "RC_MENU host popup-no-candidates", "RC_MENU host popup-no-hittable-items", "RC_MENU host popup-late",
               "RC_MENU host delivery-missing", "RC_MENU host delivery-misplaced",
           }
           expected = {"username"}
@@ -133,7 +134,7 @@ jobs:
                           if re.search(pattern, match[3], re.IGNORECASE):
                               category = name
                               break
-                      build_errors.add(f"RC_MENU build {category} {match[1]}:{match[2]}")
+                      build_errors.add(f"RC_MENU build {category}")
                   for failure in sorted(build_errors)[:10]:
                       print(failure)
               elif re.search(r"(?i)failed to launch|unable to launch|could not launch", log):

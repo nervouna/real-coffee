@@ -129,13 +129,15 @@ private final class DeliveryWindow: NSWindow {
     }
 
     @objc private func menuStarted(_ notification: Notification) {
-        guard trackedMenu == nil, let menu = notification.object as? NSMenu else {
+        guard trackedMenu == nil, let menu = notification.object as? NSMenu,
+              NSApp.isActive, isKeyWindow, receipt.focused, receipt.count > receipt.trackingClick else {
             try? run.report("RC_MENU host invalid-tracking")
             NSApp.terminate(nil)
             return
         }
         trackedMenu = menu
         receipt.menuStarts += 1
+        receipt.trackingClick = receipt.count
         run.record(receipt)
     }
 
@@ -147,6 +149,7 @@ private final class DeliveryWindow: NSWindow {
         }
         trackedMenu = nil
         receipt.menuEnds += 1
+        receipt.endedAt = DispatchTime.now().uptimeNanoseconds
         run.record(receipt)
     }
 
@@ -168,6 +171,7 @@ private final class DeliveryWindow: NSWindow {
             return
         }
         receipt.count += 1
+        receipt.receivedAt = DispatchTime.now().uptimeNanoseconds
         receipt.point = CGPoint(x: event.locationInWindow.x, y: frame.height - event.locationInWindow.y)
         receipt.kind = controlClick ? "control-click" : "right-click"
         run.record(receipt)
