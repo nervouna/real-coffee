@@ -30,6 +30,24 @@ export interface CardField {
   kind: CardFieldKind;
 }
 
+export interface CardValue extends CardField {
+  value: string;
+}
+
+export interface CardSuggestion {
+  name: string;
+  lastFour: string | null;
+  reprompt?: true;
+}
+
+export type CardPrompt =
+  | { topOrigin: string; cards: CardSuggestion[] }
+  | { topOrigin: string; origins: string[] };
+
+export type InlineCardMessage =
+  | { type: "content:inlineCardFields"; url: string; anchor?: CardField }
+  | { type: "content:inlineCard"; url: string; delivery: string };
+
 export type CardMessage =
   | { type: "content:cardFields"; url: string }
-  | { type: "content:fillCard"; url: string; fields: Array<CardField & { value: string }> };
+  | { type: "content:fillCard"; url: string; fields: CardValue[] };

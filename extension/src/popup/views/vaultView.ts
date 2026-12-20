@@ -19,7 +19,7 @@ const TYPE_FILTERS: Array<{ id: VaultTypeFilter; label: string }> = [
   { id: "apiCredential", label: "API Credentials" },
 ];
 
-function renderCardConsent(prompt: CardConsent): HTMLElement {
+export function renderCardConsent(prompt: CardConsent): HTMLElement {
   const approved = new Set<string>();
   const choices = prompt.origins.map((origin) => {
     const input = el("input", {

@@ -52,6 +52,7 @@ import {
   type AlarmsLike,
   type ClipboardFrameTarget,
 } from "./clipboard.ts";
+import { InlineCards } from "./inlineCards.ts";
 import { RepromptVerificationGate, type RepromptWindowOpener } from "./repromptVerification.ts";
 import {
   CONTENT_ALLOWED_TYPES,
@@ -172,6 +173,7 @@ export class VaultRouter {
   private readonly now: () => number;
   private readonly pendingQuickFill = new Map<number, number>();
   private readonly pendingCaptures = new Map<number, StoredCapture>();
+  private readonly inlineCards: InlineCards;
   private cardSession: string | null = null;
   private lastRouteTransport: ActiveVaultTransport | null = null;
   private standaloneHandedToDesktop = false;
@@ -206,17 +208,44 @@ export class VaultRouter {
           verify: (masterPassword) => this.standaloneVault.verifyMasterPassword(masterPassword),
         })
       : null;
+    this.inlineCards = new InlineCards({
+      status: () => this.cardStatus(),
+      search: () => this.searchItems("", undefined, false),
+      read: async (id, recordUsage) => {
+        const native = recordUsage ? this.nativeClient.withUserActivity() : this.nativeClient;
+        const item = await this.getItem(id, { recordUsage }, native);
+        if (recordUsage) {
+          await this.scheduleIdleLockIfEnabled();
+        }
+        return item;
+      },
+    });
     this.nativeClient.onHostEvent(() => {
       if (this.lastRouteTransport === "native") {
-        this.cardSession = null;
+        this.invalidateCardSession();
         this.pendingCaptures.clear();
       }
     });
   }
 
+  private invalidateCardSession(): void {
+    this.cardSession = null;
+    this.inlineCards.cancel();
+  }
+
+  private async cardStatus(native = this.nativeClient): Promise<VaultStatus & { cardSession?: string }> {
+    this.cardSession ??= crypto.randomUUID();
+    const cardSession = this.cardSession;
+    const status = await this.getStatus(native);
+    if (status.status !== "unlocked" || this.cardSession !== cardSession) {
+      return status;
+    }
+    return { ...status, cardSession };
+  }
+
   private routed(route: ResolvedRoute): ResolvedRoute {
     if (this.lastRouteTransport !== null && this.lastRouteTransport !== route.transport) {
-      this.cardSession = null;
+      this.invalidateCardSession();
     }
     this.lastRouteTransport = route.transport;
     return route;
@@ -349,8 +378,11 @@ export class VaultRouter {
 
   async updateSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
     const next = await this.settingsStore.save(patch);
+    if (!next.showInlineMenu) {
+      this.inlineCards.cancel();
+    }
     if (patch.transportPreference !== undefined) {
-      this.cardSession = null;
+      this.invalidateCardSession();
       this.lastRouteTransport = null;
     }
     await this.scheduleIdleLockIfEnabled();
@@ -387,7 +419,7 @@ export class VaultRouter {
       }
     }
 
-    this.cardSession = null;
+    this.invalidateCardSession();
     const result = await this.standaloneVault.signIn({
       baseUrl,
       email,
@@ -403,7 +435,7 @@ export class VaultRouter {
   }
 
   async signOut(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
-    this.cardSession = null;
+    this.invalidateCardSession();
     const route = await this.resolveRoute(native);
     if (route.transport === "native") {
       throw new VaultError(
@@ -424,12 +456,12 @@ export class VaultRouter {
     const route = await this.resolveRoute(native);
     if (route.transport === "native") {
       const raw = await native.unlockWithPassword(masterPassword);
-      this.cardSession = null;
+      this.invalidateCardSession();
       await this.scheduleIdleLockIfEnabled();
       return toVaultStatus(raw, "native", true);
     }
     const status = await this.standaloneVault.unlockWithPassword(masterPassword);
-    this.cardSession = null;
+    this.invalidateCardSession();
     await this.syncAfterUnlock();
     await this.scheduleIdleLockIfEnabled();
     return status;
@@ -442,7 +474,7 @@ export class VaultRouter {
     const route = await this.resolveRoute(native);
     if (route.transport === "native") {
       const raw = await native.unlockWithBiometrics(reason);
-      this.cardSession = null;
+      this.invalidateCardSession();
       await this.scheduleIdleLockIfEnabled();
       return toVaultStatus(raw, "native", true);
     }
@@ -453,7 +485,7 @@ export class VaultRouter {
   }
 
   async lock(native: NativeClient = this.nativeClient): Promise<VaultStatus> {
-    this.cardSession = null;
+    this.invalidateCardSession();
     this.repromptGate?.locked();
     const route = await this.resolveRoute(native);
     if (route.transport === "native") {
@@ -779,7 +811,7 @@ export class VaultRouter {
 
   async handleAlarm(alarmName: string): Promise<void> {
     if (alarmName === IDLE_LOCK_ALARM) {
-      this.cardSession = null;
+      this.invalidateCardSession();
       this.repromptGate?.locked();
       this.pendingCaptures.clear();
       await this.lockConnectedNativeHost();
@@ -812,6 +844,7 @@ export class VaultRouter {
   }
 
   async startQuickFill(tabId: number): Promise<number[]> {
+    this.inlineCards.cancel();
     const matched = await selectQuickFillFrames(tabId, {
       getFrames: this.getFrames,
       hasMatch: (url) => this.hasMatchingLogin(url),
@@ -929,6 +962,18 @@ export class VaultRouter {
       throw new VaultError("forbidden", "A master password cannot be supplied by page frames");
     }
     switch (message.type) {
+      case "vault:inlineCards":
+        if (!(await this.getSettings()).showInlineMenu) {
+          return null;
+        }
+        return this.inlineCards.prepare(caller, message.anchor);
+      case "vault:chooseInlineCard":
+        if ("index" in message || typeof message.menu !== "string") {
+          throw new VaultError("invalidRequest", "Expected a card chooser request");
+        }
+        return this.inlineCards.choose(caller, message.menu);
+      case "vault:receiveInlineCard":
+        return this.inlineCards.receive(caller, message.delivery, message.fields);
       case "vault:getStatus":
         return sanitizeStatus(await this.getStatus(native));
       case "vault:getSettings":
@@ -1170,6 +1215,20 @@ export class VaultRouter {
         error: { code: "forbidden", message: "Message is not available to the reprompt page" },
       };
     }
+    if (
+      message.type === "vault:inlineCards" || message.type === "vault:chooseInlineCard" ||
+      message.type === "vault:receiveInlineCard"
+    ) {
+      if (
+        caller.kind !== "content" || !caller.documentId?.trim() || !Number.isSafeInteger(sender.frameId) ||
+        caller.url !== sender.url || !Number.isSafeInteger(caller.tabId)
+      ) {
+        return { ok: false, error: { code: "forbidden", message: "Expected a payment document" } };
+      }
+    }
+    if (message.type === "vault:getItem" && (message.userInitiated || message.recordUsage)) {
+      this.inlineCards.cancel();
+    }
     const extraSecrets: string[] = [];
     const addSecret = (value: unknown): void => {
       if (typeof value === "string" && value.length > 0) {
@@ -1264,13 +1323,8 @@ export class VaultRouter {
         if (!message.cardFill) {
           return this.getStatus(native);
         }
-        this.cardSession ??= crypto.randomUUID();
-        const cardSession = this.cardSession;
-        const status = await this.getStatus(native);
-        if (status.status !== "unlocked" || this.cardSession !== cardSession) {
-          return status;
-        }
-        return { ...status, cardSession };
+        this.inlineCards.cancel();
+        return this.cardStatus(native);
       }
       case "vault:getSettings":
         return this.getSettings();
@@ -1433,6 +1487,10 @@ export class VaultRouter {
         await this.standaloneVault.verifyMasterPassword(message.masterPassword);
         return { verified: true as const };
       }
+      case "vault:inlineCards":
+      case "vault:chooseInlineCard":
+      case "vault:receiveInlineCard":
+        throw new VaultError("forbidden", "Inline card actions require a payment document");
       case "vault:getCapturePolicy":
       case "vault:stashCapture":
       case "vault:takeCapture":
