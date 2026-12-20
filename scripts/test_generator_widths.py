@@ -154,6 +154,39 @@ class SimulatorStartupTests(unittest.TestCase):
             widths.boot_phone(PRIMARY, "Shutdown", primary=True)
         self.assertEqual([args[0] for args, _ in self.calls], ["boot", "bootstatus"])
 
+    def test_bootstatus_timeout_reports_only_the_last_phase(self):
+        first = b"Status=2, isTerminal=NO, Elapsed=00:12.\nWaiting on Data Migration\n"
+        last = b"Status=4, isTerminal=NO, Elapsed=02:54.\nWaiting on System App\n"
+        output = first + last + PRIMARY.encode() + b" private output"
+        self.responses["bootstatus"] = subprocess.TimeoutExpired("bootstatus", 180, output=output)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            widths.boot_phone(PRIMARY, "Booted", primary=True)
+        log = self.log.getvalue()
+        self.assertIn("Last reported boot phase: system app", log)
+        self.assertNotIn("migration", log.lower())
+        self.assertNotIn("Status=", log)
+        self.assertNotIn("Waiting on", log)
+
+    def test_bootstatus_timeout_with_unknown_or_missing_progress(self):
+        unknown = b"Status=2, isTerminal=NO\nStatus=97, isTerminal=NO\nprivate output"
+        for output, phase in [(unknown, "unknown"), (None, "unavailable"), (b"", "unavailable")]:
+            with self.subTest(phase=phase):
+                start = self.log.tell()
+                self.responses["bootstatus"] = subprocess.TimeoutExpired("bootstatus", 180, output=output)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    widths.boot_phone(PRIMARY, "Booted", primary=True)
+                log = self.log.getvalue()[start:]
+                self.assertIn(f"Last reported boot phase: {phase}", log)
+                self.assertNotIn("97", log)
+
+    def test_late_bootstatus_reports_progress_but_still_fails(self):
+        self.elapsed["bootstatus"] = 181
+        self.responses["bootstatus"] = b"Status=4294967295, isTerminal=YES\nFinished\nprivate output"
+        with self.assertRaises(subprocess.TimeoutExpired):
+            widths.boot_phone(PRIMARY, "Booted", primary=True)
+        self.assertIn("Last reported boot phase: finished", self.log.getvalue())
+        self.assertEqual([args[0] for args, _ in self.calls], ["bootstatus"])
+
     def test_subprocess_failures_stop_at_failed_stage_without_retry(self):
         self.check_failures(PRIMARY, ["boot", "bootstatus", "getenv"])
         self.check_failures(SECONDARY, ["boot", "getenv", "bootstatus"])

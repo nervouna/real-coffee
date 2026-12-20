@@ -175,6 +175,22 @@ def run(phone, expected, primary):
         return process.returncode or int(not valid), width
 
 
+def boot_phase(output):
+    if not output:
+        return "unavailable"
+    _, marker, report = output.rpartition(b"Status=")
+    if not marker:
+        return "unknown"
+    phases = {
+        b"1": "backboard",
+        b"2": "data migration",
+        b"3": "data migration failed",
+        b"4": "system app",
+        b"4294967295": "finished",
+    }
+    return phases.get(report.partition(b",")[0], "unknown")
+
+
 def simctl(command, *arguments, timeout, deadline=None):
     output = subprocess.PIPE if command in ("list", "getenv", "bootstatus") else subprocess.DEVNULL
     started = time.monotonic()
@@ -192,9 +208,11 @@ def simctl(command, *arguments, timeout, deadline=None):
             timeout=timeout,
         )
         if time.monotonic() - started > timeout:
-            raise subprocess.TimeoutExpired(command, timeout)
-    except subprocess.TimeoutExpired:
+            raise subprocess.TimeoutExpired(command, timeout, output=result.stdout)
+    except subprocess.TimeoutExpired as error:
         print(f"simctl {command} timed out after {time.monotonic() - started:.3f}s (limit {timeout}s)")
+        if command == "bootstatus":
+            print(f"Last reported boot phase: {boot_phase(error.output)}")
         raise
     except (OSError, subprocess.CalledProcessError):
         print(f"simctl {command} failed after {time.monotonic() - started:.3f}s")
