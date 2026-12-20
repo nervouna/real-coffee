@@ -18,6 +18,7 @@ class SimulatorStartupTests(unittest.TestCase):
     def setUp(self):
         self.now = 1000
         self.calls = []
+        self.sleeps = []
         self.elapsed = {}
         self.responses = {"getenv": PRIMARY.encode() + b"\n", "bootstatus": b"private output"}
         self.log = io.StringIO()
@@ -25,8 +26,13 @@ class SimulatorStartupTests(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(redirect_stdout(self.log))
         stack.enter_context(patch.object(widths.time, "monotonic", lambda: self.now))
+        stack.enter_context(patch.object(widths.time, "sleep", self.sleep))
         stack.enter_context(patch.object(widths.subprocess, "run", self.simulate))
         stack.enter_context(patch.object(widths, "wait", lambda futures, timeout: wait(futures)))
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds + self.elapsed.get("oversleep", 0)
 
     def simulate(self, command, *, check, stdout, stderr, timeout):
         self.assertEqual(command[:2], ["xcrun", "simctl"])
@@ -59,7 +65,42 @@ class SimulatorStartupTests(unittest.TestCase):
         ])
         for stage in ("boot", "getenv", "bootstatus"):
             self.assertIn(f"simctl {stage} completed", self.log.getvalue())
+        self.assertEqual(self.sleeps, [])
         self.assertIn("177.000s", self.log.getvalue())
+
+    def test_cold_primary_waits_for_identity_window_after_early_readiness(self):
+        self.elapsed = {"boot": 2, "bootstatus": 90, "getenv": 5}
+        widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertEqual(self.sleeps, [58])
+        self.assertEqual(self.calls, [
+            (["boot", PRIMARY], 180),
+            (["bootstatus", PRIMARY], 178),
+            (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
+        ])
+        self.assertIn("iPhone ready in 155.000s", self.log.getvalue())
+
+    def test_cold_primary_late_wake_shortens_identity_timeout(self):
+        self.elapsed = {"boot": 2, "bootstatus": 90, "oversleep": 4, "getenv": 26}
+        widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertEqual(self.sleeps, [58])
+        self.assertEqual(self.calls[-1], (["getenv", PRIMARY, "SIMULATOR_UDID"], 26))
+        self.assertIn("iPhone ready in 180.000s", self.log.getvalue())
+
+    def test_cold_primary_never_starts_identity_after_window_expires(self):
+        self.elapsed = {"boot": 2, "bootstatus": 90, "oversleep": 31}
+        with self.assertRaises(subprocess.TimeoutExpired):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertEqual(self.sleeps, [58])
+        self.assertEqual([args[0] for args, _ in self.calls], ["boot", "bootstatus"])
+
+    def test_cold_primary_stops_immediately_on_early_readiness_failure(self):
+        self.elapsed = {"boot": 2, "bootstatus": 90}
+        self.responses["bootstatus"] = subprocess.CalledProcessError(1, "private output")
+        with self.assertRaises(subprocess.CalledProcessError):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(self.now, 1092)
+        self.assertEqual([args[0] for args, _ in self.calls], ["boot", "bootstatus"])
 
     def test_booted_primary_checks_identity_and_readiness_without_booting(self):
         self.elapsed = {"bootstatus": 8}
@@ -68,6 +109,7 @@ class SimulatorStartupTests(unittest.TestCase):
             (["bootstatus", PRIMARY], 180),
             (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
         ])
+        self.assertEqual(self.sleeps, [])
         self.assertIn("iPhone ready in 8.000s", self.log.getvalue())
 
     @contextmanager
@@ -97,6 +139,7 @@ class SimulatorStartupTests(unittest.TestCase):
         with patch.object(widths, "wait", reach_window):
             yield
         self.assertFalse(self.observer.is_alive())
+        self.assertEqual(self.sleeps, [])
         self.assertEqual(self.calls, [
             (["boot", PRIMARY], 180),
             (["bootstatus", PRIMARY], 177),

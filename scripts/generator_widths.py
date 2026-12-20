@@ -278,13 +278,16 @@ def check_readiness(phone, deadline):
         raise ValueError("Incomplete simulator boot")
 
 
-def check_primary_startup(phone, deadline):
+def check_primary_startup(phone, deadline, *, cold):
+    identity_window = deadline - IDENTITY_TIMEOUT
     with ThreadPoolExecutor(max_workers=1) as executor:
         readiness = executor.submit(check_readiness, phone, deadline)
-        until_identity = deadline - IDENTITY_TIMEOUT - time.monotonic()
-        wait([readiness], timeout=max(0, until_identity))
+        wait([readiness], timeout=max(0, identity_window - time.monotonic()))
         if readiness.done():
             readiness.result()
+            remaining = identity_window - time.monotonic()
+            if cold and remaining > 0:
+                time.sleep(remaining)
         check_identity(phone, deadline)
         readiness.result()
 
@@ -300,7 +303,7 @@ def boot_phone(phone, state, *, primary):
     if state == "Shutdown":
         simctl("boot", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
     if primary:
-        check_primary_startup(phone, deadline)
+        check_primary_startup(phone, deadline, cold=state == "Shutdown")
     else:
         check_identity(phone, deadline)
         check_readiness(phone, deadline)
