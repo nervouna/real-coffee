@@ -1,7 +1,12 @@
 import { CARD_FIELD_KINDS, cardOrigin, type CardField, type CardFieldKind } from "../shared/card.ts";
 import { orderFillableFrames, type TabFrame } from "../shared/frames.ts";
+import type { RuntimeResponseFor } from "../shared/messages.ts";
 import type { VaultCard, VaultStatus } from "../shared/types.ts";
 import type { ActiveTabInfo, PopupEnvironment } from "./types.ts";
+
+export type CardEnvironment = Pick<PopupEnvironment, "getActiveTab" | "getTabFrames" | "sendCardMessage"> & {
+  sendRuntimeMessage(request: { type: "vault:getStatus"; cardFill: true }): Promise<RuntimeResponseFor<"vault:getStatus">>;
+};
 
 interface CardDocument {
   frameId: number;
@@ -49,14 +54,14 @@ function cardDocuments(frames: TabFrame[]): CardDocument[] {
   return documents;
 }
 
-function validField(field: unknown): field is CardField {
+export function validField(field: unknown): field is CardField {
   return field !== null && typeof field === "object" &&
     "id" in field && Number.isSafeInteger(field.id) &&
     "kind" in field && CARD_FIELD_KINDS.some((kind) => field.kind === kind);
 }
 
 async function queryFields(
-  env: PopupEnvironment,
+  env: CardEnvironment,
   tabId: number,
   frame: CardDocument,
 ): Promise<CardField[] | null> {
@@ -71,7 +76,7 @@ async function queryFields(
   }
 }
 
-export async function findCardPage(env: PopupEnvironment, tab: ActiveTabInfo): Promise<CardPage | null> {
+export async function findCardPage(env: CardEnvironment, tab: ActiveTabInfo): Promise<CardPage | null> {
   const { id: tabId, url } = tab;
   if (tabId === null || !url) {
     return null;
@@ -104,7 +109,7 @@ export async function findCardPage(env: PopupEnvironment, tab: ActiveTabInfo): P
 }
 
 export async function currentCardFrames(
-  env: PopupEnvironment,
+  env: CardEnvironment,
   page: CardPage,
 ): Promise<{ status: VaultStatus | null; frames: CardFrame[] }> {
   const { tabId } = page;
@@ -124,20 +129,26 @@ export async function currentCardFrames(
     return { status, frames: [] };
   }
   const [tab, frames] = await Promise.all([env.getActiveTab(), env.getTabFrames(tabId)]);
-  const documents = cardDocuments(frames);
-  const top = documents.find((frame) => frame.frameId === 0);
-  if (tab.id !== tabId || tab.url !== page.url || top?.documentId !== page.documentId || top.url !== page.url) {
+  if (!sameCardPage(page, tab, frames)) {
     return { status, frames: [] };
   }
   const matches = targets.filter((target) => target !== null);
   if (matches.length !== page.frames.length || !matches.some((target) => target.fields.length)) {
     return { status, frames: [] };
   }
-  const unchanged = matches.every((target) => documents.some((frame) =>
+  return { status, frames: matches };
+}
+
+export function sameCardPage(page: CardPage, tab: ActiveTabInfo, frames: TabFrame[]): boolean {
+  const documents = cardDocuments(frames);
+  const top = documents.find((frame) => frame.frameId === 0);
+  if (tab.id !== page.tabId || tab.url !== page.url || top?.documentId !== page.documentId || top.url !== page.url) {
+    return false;
+  }
+  return page.frames.every((target) => documents.some((frame) =>
     frame.frameId === target.frameId && frame.documentId === target.documentId &&
     frame.url === target.url && frame.origin === target.origin,
   ));
-  return { status, frames: unchanged ? matches : [] };
 }
 
 function cardValues(card: VaultCard): Record<CardFieldKind, string | null> {
@@ -158,7 +169,7 @@ function cardValues(card: VaultCard): Record<CardFieldKind, string | null> {
 }
 
 export async function fillCardFrames(
-  env: PopupEnvironment,
+  env: CardEnvironment,
   page: CardPage,
   card: VaultCard,
   approved: ReadonlySet<string>,
