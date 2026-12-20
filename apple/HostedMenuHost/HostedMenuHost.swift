@@ -17,12 +17,14 @@ final class HostedMenuHost: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let executable = Bundle.main.executableURL,
+              executable.lastPathComponent == "HostedMenuHost",
               let run = MenuRun(environment: ProcessInfo.processInfo.environment, executable: executable)
         else {
             exit(EXIT_FAILURE)
         }
         Task {
             do {
+                try run.report("RC_MENU host environment-accepted")
                 try await present(run)
             } catch {
                 NSApp.terminate(nil)
@@ -32,7 +34,8 @@ final class HostedMenuHost: NSObject, NSApplicationDelegate {
 
     private func present(_ run: MenuRun) async throws {
         let engine = TestVaultEngine()
-        engine.storedItems = [TestFixtures.login(id: "probe", name: "Fixture", password: MenuRun.password)]
+        let fixture = TestFixtures.login(id: "probe", name: "Fixture", username: "probe", password: MenuRun.password)
+        engine.storedItems = [fixture]
         let environment = AppEnvironment(
             keychainService: "io.damao.realcoffee.dev.menu",
             storagePaths: StoragePaths(baseDirectory: run.root.appending(path: "store"), source: .custom)
@@ -45,15 +48,21 @@ final class HostedMenuHost: NSObject, NSApplicationDelegate {
             engineFactory: { _, _, _, _ in engine },
             credentialIdentitySyncService: CredentialIdentitySyncService(store: RecordingCredentialIdentityStore())
         )
+        try run.report("RC_MENU fixture signing-in")
         _ = try await store.signIn(
             baseUrl: "https://vault.invalid",
             email: "probe@example.invalid",
             masterPassword: UUID().uuidString
         )
-        guard store.status == .unlocked, let item = store.items.first else {
+        guard store.status == .unlocked, store.items.count == 1,
+              let item = store.items.first, item.id == fixture.id,
+              item.login?.username == "probe", item.login?.password == MenuRun.password
+        else {
+            try run.report("RC_MENU fixture mismatch")
             NSApp.terminate(nil)
             return
         }
+        try run.report("RC_MENU fixture ready")
         let model = VaultSplitViewModel()
         model.selectedItemId = item.id
         let detail = ItemDetailView(store: store, splitViewModel: model, item: item)
@@ -61,8 +70,10 @@ final class HostedMenuHost: NSObject, NSApplicationDelegate {
         self.window = window
         window.contentView = NSHostingView(rootView: detail)
         window.center()
+        try run.report("RC_MENU window created")
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        try run.report("RC_MENU window presented")
     }
 
     func applicationWillTerminate(_ notification: Notification) {

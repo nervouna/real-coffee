@@ -23,6 +23,8 @@ final class HostedMenuTests: XCTestCase {
         app.launchEnvironment = environment.filter { key, _ in
             MenuRun.requirements[key] != nil || key == "RUNNER_TEMP" || key == "RC_MENU_DIRECTORY"
         }
+        let forwarded = try XCTUnwrap(MenuRun(environment: app.launchEnvironment, executable: executable))
+        XCTAssertEqual(forwarded.root, run.root)
         addTeardownBlock {
             let terminated = await MainActor.run {
                 app.terminate()
@@ -35,8 +37,10 @@ final class HostedMenuTests: XCTestCase {
         }
         try run.report("RC_MENU host launching")
         app.launch()
+        try run.report("RC_MENU host launched")
         let window = app.windows[run.title]
         XCTAssertTrue(window.waitForExistence(timeout: 10))
+        try run.report("RC_MENU window located")
         let probe = MenuProbe(run: run, app: app, window: window)
         try probe.measure()
     }
@@ -46,6 +50,7 @@ final class HostedMenuTests: XCTestCase {
 private struct MenuProbe {
     private enum InputError: Error {
         case focusLost
+        case wrongWindow
     }
 
     let run: MenuRun
@@ -55,8 +60,15 @@ private struct MenuProbe {
     private var menu: XCUIElement { app.menus.firstMatch }
 
     func measure() throws {
-        try requireFocus()
+        try run.report("RC_MENU receipt checking")
+        let initial = try requireFocus()
+        try run.report("RC_MENU receipt received")
+        XCTAssertEqual(initial.count, 0)
+        XCTAssertEqual(initial.menuStarts, 0)
+        try run.report("RC_MENU host focused")
+        try run.report("RC_MENU username locating")
         let username = try textFrame("Username")
+        try run.report("RC_MENU username located")
         try click("username", at: username.center, expectedLargeType: false)
         for state in ["masked", "revealed"] {
             try run.report("RC_MENU \(state) locating")
@@ -98,15 +110,32 @@ private struct MenuProbe {
         return frame
     }
 
-    private func requireFocus() throws {
-        guard app.state == .runningForeground, window.exists, try run.receipt().focused else {
+    @discardableResult
+    private func requireFocus() throws -> MenuReceipt {
+        guard window.exists, window.title == run.title else {
+            try run.report("RC_MENU window mismatch")
+            throw InputError.wrongWindow
+        }
+        guard app.state == .runningForeground else {
+            try run.report("RC_MENU host background")
+            throw InputError.focusLost
+        }
+        let receipt: MenuReceipt
+        do {
+            receipt = try run.receipt()
+        } catch {
+            try run.report("RC_MENU receipt unavailable")
+            throw error
+        }
+        guard receipt.focused else {
             try run.report("RC_MENU host focus-lost")
             throw InputError.focusLost
         }
+        return receipt
     }
 
     private func click(_ region: String, at point: CGPoint, expectedLargeType: Bool? = nil) throws {
-        let before = try run.receipt()
+        let before = try requireFocus()
         let frame = window.frame
         XCTAssertTrue(frame.contains(point))
         let offset = CGVector(dx: point.x - frame.minX, dy: point.y - frame.minY)
@@ -115,9 +144,9 @@ private struct MenuProbe {
         try requireFocus()
         try run.report("RC_MENU \(region) sending")
         target.rightClick()
-        try requireFocus()
-        let delivery = try run.receipt()
+        let delivery = try requireFocus()
         XCTAssertEqual(delivery.count, before.count + 1)
+        XCTAssertTrue(delivery.kind == "right-click" || delivery.kind == "control-click")
         XCTAssertEqual(delivery.point.x, offset.dx, accuracy: 2)
         XCTAssertEqual(delivery.point.y, offset.dy, accuracy: 2)
         try run.report("RC_MENU \(region) \(delivery.kind)")
@@ -143,7 +172,7 @@ private struct MenuProbe {
             try requireFocus()
             try run.report("RC_MENU \(region) \(outcome) escape-dismissed")
         } else {
-            let completed = try run.receipt()
+            let completed = try requireFocus()
             XCTAssertEqual(completed.completed, delivery.count)
             XCTAssertEqual(completed.released, delivery.count)
             XCTAssertEqual(completed.menuStarts, before.menuStarts)

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct MenuRun {
@@ -35,8 +36,11 @@ struct MenuRun {
     }
 
     func report(_ message: String) throws {
-        let handle = try FileHandle(forWritingTo: root.appending(path: "events"))
-        try handle.seekToEnd()
+        let descriptor = Darwin.open(root.appending(path: "events").path, O_WRONLY | O_APPEND)
+        guard descriptor >= 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         try handle.write(contentsOf: Data((message + "\n").utf8))
         try handle.close()
     }

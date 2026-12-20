@@ -66,13 +66,26 @@ jobs:
           region = r"(username|(?:masked|revealed)-(?:label|value|gap))"
           events = r"(sending|right-click|control-click|(?:large-type|text|other) escape-sending)"
           outcomes = r"((?:large-type|text|other) escape-dismissed|none dispatch-complete)"
+          startup = {
+              "RC_MENU host launching", "RC_MENU host environment-accepted", "RC_MENU host launched",
+              "RC_MENU fixture signing-in", "RC_MENU fixture ready",
+              "RC_MENU window created", "RC_MENU window presented", "RC_MENU window located",
+              "RC_MENU receipt checking", "RC_MENU receipt received", "RC_MENU host focused",
+              "RC_MENU username locating", "RC_MENU username located",
+          }
+          failures = {
+              "RC_MENU fixture mismatch", "RC_MENU window mismatch", "RC_MENU receipt unavailable",
+              "RC_MENU host background", "RC_MENU host focus-lost",
+          }
           expected = {"username"}
           for state in ("masked", "revealed"):
               for part in ("label", "value", "gap"):
                   expected.add(f"{state}-{part}")
           for line in lines:
-              if line in ("RC_MENU prerequisites refused-unsafe-input", "RC_MENU host launching", "RC_MENU host focus-lost",
-                          "RC_MENU masked locating", "RC_MENU revealed locating", "RC_MENU host terminated"):
+              if line in startup or line in failures or line in (
+                  "RC_MENU prerequisites refused-unsafe-input", "RC_MENU host terminated",
+                  "RC_MENU masked locating", "RC_MENU revealed locating",
+              ):
                   print(line)
               if re.fullmatch(rf"RC_MENU {region} {events}", line):
                   print(line)
@@ -99,7 +112,7 @@ jobs:
                       r"/(apple/(?:HostedMenuHost|HostedMenuTests|RealCoffeeAppTests|RealCoffeeApp/Views|"
                       r"RealCoffeeApp/ViewModels)/[A-Za-z0-9_]+\.swift):([0-9]{1,5}):[0-9]+: error: (.*)"
                   )
-                  failures = set()
+                  build_errors = set()
                   for line in log.splitlines():
                       match = source.fullmatch(line)
                       if not match or not pathlib.Path(match[1]).is_file():
@@ -109,13 +122,19 @@ jobs:
                           if re.search(pattern, match[3], re.IGNORECASE):
                               category = name
                               break
-                      failures.add(f"RC_MENU build {category} {match[1]}:{match[2]}")
-                  for failure in sorted(failures)[:10]:
+                      build_errors.add(f"RC_MENU build {category} {match[1]}:{match[2]}")
+                  for failure in sorted(build_errors)[:10]:
                       print(failure)
+              elif re.search(r"(?i)failed to launch|unable to launch|could not launch", log):
+                  print("RC_MENU host launch-failed")
+              elif re.search(r"(?i)crashed|exited unexpectedly|unexpectedly quit", log):
+                  print("RC_MENU host unexpected-exit")
               else:
                   print("RC_MENU host test-failed")
               sys.exit(int(sys.argv[1]))
           if expected or not lines or lines[0] != "RC_MENU prerequisites refused-unsafe-input":
+              sys.exit("RC_MENU host incomplete")
+          if startup.difference(lines) or failures.intersection(lines):
               sys.exit("RC_MENU host incomplete")
           if lines[-1] != "RC_MENU host terminated":
               sys.exit("RC_MENU host incomplete")
