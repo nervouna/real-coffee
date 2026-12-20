@@ -7,7 +7,7 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from hosted import report
+from hosted import KIT_LIVE_CASES, report
 
 ROOT = Path(__file__).resolve().parent.parent
 UI = "RealCoffeeiOSUITests"
@@ -142,6 +142,28 @@ def require_consistent_pass(root, target):
             raise EvidenceError(f"Contradictory {target} results")
 
 
+def require_kit_success(nodes, bundle, skipped):
+    if bundle["nodeType"] != "Unit test bundle":
+        raise EvidenceError("Expected RealCoffeeKit unit test bundle")
+    live = Counter()
+    for node in walk(nodes):
+        kind = node["nodeType"]
+        result = node.get("result", "Passed")
+        if kind == "Test Case" and node.get("nodeIdentifier") in KIT_LIVE_CASES:
+            if result != "Skipped":
+                raise EvidenceError("Expected offline RealCoffeeKit live skip")
+            live[node["nodeIdentifier"]] += 1
+            continue
+        if kind == "Test Suite" and result == "Skipped":
+            members = [item for item in walk([node]) if item["nodeType"] == "Test Case"]
+            if members and all(item.get("result") == "Skipped" for item in members):
+                continue
+        if kind == "Failure Message" or result != "Passed":
+            raise EvidenceError("Contradictory RealCoffeeKit results")
+    if skipped != len(KIT_LIVE_CASES) or live != Counter(KIT_LIVE_CASES):
+        raise EvidenceError("Unexpected RealCoffeeKit live skips")
+
+
 def check_results(scheme, nodes, console=""):
     for target in BUNDLES[scheme]:
         bundles = [
@@ -166,7 +188,9 @@ def check_results(scheme, nodes, console=""):
                 status = case.get("result")
                 if re.fullmatch(r"[\w./]+\([\w:]*\)", name) and status in ("Passed", "Skipped", "Failed"):
                     print(f"{target} {name} {status}")
-            if scheme != "RealCoffeeKit":
+            if scheme == "RealCoffeeKit":
+                require_kit_success(nodes, bundles[0], skipped)
+            else:
                 require_unit_success(bundles[0], cases, passed)
         if target == UI:
             if bundles[0]["nodeType"] != "UI test bundle":

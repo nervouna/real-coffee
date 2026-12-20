@@ -3,7 +3,16 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
+
+KIT_LIVE_CASES = {
+    "VaultStoreLiveTests/signsInSyncsAndListsTheSeededLogin()",
+    "VaultStoreLiveTests/wrongMasterPasswordFailsAndLeavesTheStoreSignedOut()",
+    "VaultStoreLiveWriteTests/lockHidesItemsAndPasswordUnlockRestoresThem()",
+    "VaultStoreLiveWriteTests/createdItemReachesTheServer()",
+    "VaultStoreLiveWriteTests/signOutClearsTheStoreAndTheKeychain()",
+}
 
 
 def report(message):
@@ -140,6 +149,19 @@ def require_rust_suites(output, workspace):
         raise ValueError(f"Missing Rust suites: {sorted(required)}")
 
 
+def require_kit_report(output, passed, skipped):
+    totals = re.findall(r"\bTest run with ([1-9]\d*) tests in [1-9]\d* suites passed\b", output)
+    if totals != [str(passed + skipped)]:
+        raise ValueError("Inconsistent RealCoffeeKit Swift Testing total")
+    expected = {case.split("/")[-1] for case in KIT_LIVE_CASES}
+    omitted = re.findall(r"\bTest (.+?) skipped\b", output)
+    if skipped != len(expected) or Counter(omitted) != Counter(expected):
+        raise ValueError("Unexpected RealCoffeeKit live skips")
+    successes = re.findall(r"\bTest (?!run with )(.+?) passed after ", output)
+    if expected.intersection(successes) or re.search(r"✘|\b(?:Test|Suite) .+ (?:failed|recorded an issue)\b", output):
+        raise ValueError("Contradictory RealCoffeeKit results")
+
+
 def run_suite(kind, command):
     label = " ".join(command)
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -154,6 +176,8 @@ def run_suite(kind, command):
         report(f"{label} passed")
     else:
         passed, skipped = counts(kind, output)
+        if kind == "kit":
+            require_kit_report(output, passed, skipped)
         report(f"{label} passed {passed}, skipped {skipped}")
     return 0
 

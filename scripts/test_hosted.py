@@ -140,6 +140,67 @@ class RevisionTests(unittest.TestCase):
         self.assertNotIn("private value", output.getvalue())
 
 
+LIVE_CASES = (
+    "VaultStoreLiveTests/signsInSyncsAndListsTheSeededLogin()",
+    "VaultStoreLiveTests/wrongMasterPasswordFailsAndLeavesTheStoreSignedOut()",
+    "VaultStoreLiveWriteTests/lockHidesItemsAndPasswordUnlockRestoresThem()",
+    "VaultStoreLiveWriteTests/createdItemReachesTheServer()",
+    "VaultStoreLiveWriteTests/signOutClearsTheStoreAndTheKeychain()",
+)
+
+
+class MacKitTests(unittest.TestCase):
+    def collect(self, output):
+        with (
+            patch("hosted.subprocess.run") as run,
+            patch("hosted.report") as report,
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            run.return_value.returncode = 0
+            run.return_value.stdout = output
+            self.assertEqual(hosted.run_suite("kit", ["swift", "test"]), 0)
+        return report
+
+    def result(self, live=LIVE_CASES, passed=("sample()",)):
+        lines = [f"✔ Test {name} passed after 0.1 seconds." for name in passed]
+        for case in live:
+            name = case.split("/")[-1]
+            lines.append(f"➜ Test {name} skipped.")
+        total = len(passed) + len(live)
+        lines.append(f"✔ Test run with {total} tests in 3 suites passed after 0.1 seconds.")
+        return "\n".join(lines)
+
+    def test_live_skips_contribute_to_the_swift_testing_total(self):
+        self.collect(self.result()).assert_called_once_with("swift test passed 1, skipped 5")
+        report = self.collect(self.result(passed=("one()", "two(_:)")))
+        report.assert_called_once_with("swift test passed 2, skipped 5")
+
+    def test_mac_kit_requires_each_live_skip_exactly_once(self):
+        for live in (
+            (), LIVE_CASES[:-1], LIVE_CASES + LIVE_CASES[:1],
+            LIVE_CASES[:-1] + LIVE_CASES[:1], LIVE_CASES[:-1] + ("other()",),
+            LIVE_CASES + ("other()",),
+        ):
+            with self.subTest(live=live), self.assertRaises(ValueError):
+                self.collect(self.result(live))
+
+    def test_mac_kit_rejects_inconsistent_or_contradictory_results(self):
+        output = self.result()
+        for invalid in (
+            output.replace("6 tests", "1 tests"),
+            output.replace("6 tests", "7 tests"),
+            output + "\n" + output.splitlines()[-1],
+            output + "\nTest sample() failed after 0.1 seconds.",
+            output + "\nTest sample() recorded an issue at Sample.swift:1.",
+            output + "\nSuite Sample failed after 0.1 seconds.",
+            output + "\nTest run with 6 tests in 3 suites failed after 0.1 seconds.",
+            self.result(passed=("signsInSyncsAndListsTheSeededLogin()",)),
+            self.result(passed=()),
+        ):
+            with self.subTest(output=invalid), self.assertRaises(ValueError):
+                self.collect(invalid)
+
+
 def bundle(name, *cases):
     return {
         "nodeType": "Unit test bundle",
@@ -275,13 +336,59 @@ class ResultTests(unittest.TestCase):
                     check_rejection()
         self.assertNotIn("private", self.output.getvalue() + log.getvalue())
 
-    def test_kit_allows_the_five_live_skips(self):
-        live = [f"Live/testCase{number}()" for number in range(5)]
+    def kit_bundle(self, live=LIVE_CASES):
         kit = bundle("RealCoffeeKitTests", "Kit/testOne()", *live)
         for case in kit["children"][1:]:
             case["result"] = "Skipped"
+        return kit
+
+    def test_kit_allows_the_five_live_skips(self):
+        kit = self.kit_bundle()
         apple.check_results("RealCoffeeKit", [kit])
         self.assertIn("RealCoffeeKitTests passed 1, skipped 5, other 0", self.output.getvalue())
+        cases = kit["children"]
+        kit["children"] = [cases[0], {"nodeType": "Test Suite", "result": "Skipped", "children": cases[1:]}]
+        apple.check_results("RealCoffeeKit", [kit])
+
+    @patch("sys.stdout", new_callable=io.StringIO)
+    def test_ios_kit_requires_each_qualified_live_skip_exactly_once(self, log):
+        other_suite = "Other/signOutClearsTheStoreAndTheKeychain()"
+        for live in (
+            (), LIVE_CASES[:-1], LIVE_CASES + LIVE_CASES[:1],
+            LIVE_CASES[:-1] + LIVE_CASES[:1], LIVE_CASES[:-1] + (other_suite,),
+            LIVE_CASES + ("Other/testExtra()",), tuple(f"Live/testCase{number}()" for number in range(5)),
+        ):
+            with self.subTest(live=live), self.assertRaises(apple.EvidenceError):
+                apple.check_results("RealCoffeeKit", [self.kit_bundle(live)])
+
+    @patch("sys.stdout", new_callable=io.StringIO)
+    def test_ios_kit_rejects_invalid_bundle_and_contradictory_results(self, log):
+        kit = self.kit_bundle()
+        cases = kit["children"]
+        with self.assertRaises(apple.EvidenceError):
+            apple.check_results("RealCoffeeKit", [kit, cases[1]])
+        with patch.dict(kit, children=cases[1:]), self.assertRaises(apple.EvidenceError):
+            apple.check_results("RealCoffeeKit", [kit])
+        with patch.dict(cases[0], result="Failed"), self.assertRaises(apple.EvidenceError):
+            apple.check_results("RealCoffeeKit", [kit])
+        with patch.dict(kit, nodeType="UI test bundle"), self.assertRaises(apple.EvidenceError):
+            apple.check_results("RealCoffeeKit", [kit])
+        with patch.dict(kit, result="Failed"), self.assertRaises(apple.EvidenceError):
+            apple.check_results("RealCoffeeKit", [kit])
+        with patch.dict(cases[0], nodeIdentifier=LIVE_CASES[0]), self.assertRaises(apple.EvidenceError):
+            apple.check_results("RealCoffeeKit", [kit])
+        suite = {"nodeType": "Test Suite", "result": "Failed", "children": cases}
+        with patch.dict(kit, children=[suite]), self.assertRaises(apple.EvidenceError):
+            apple.check_results("RealCoffeeKit", [kit])
+        for case in cases[:2]:
+            for evidence in (
+                {"nodeType": "Failure Message", "name": "private"},
+                {"nodeType": "Activity", "result": "Failed"},
+            ):
+                with self.subTest(case=case, evidence=evidence), patch.dict(case, children=[evidence]):
+                    with self.assertRaises(apple.EvidenceError):
+                        apple.check_results("RealCoffeeKit", [kit])
+        self.assertNotIn("private", self.output.getvalue() + log.getvalue())
 
     def test_failed_skipped_or_contradictory_filter_blocks_review(self):
         cases = self.tests[-1]["children"]
