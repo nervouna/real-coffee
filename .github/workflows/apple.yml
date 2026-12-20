@@ -145,7 +145,11 @@ jobs:
           '
       - name: Test RealCoffeeKit on iOS Simulator
         working-directory: apple/Packages/RealCoffeeKit
-        run: xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" -derivedDataPath "${{ github.workspace }}/build/DerivedData/RealCoffeeKit" CODE_SIGNING_ALLOWED=NO
+        run: >-
+          xcodebuild test -scheme RealCoffeeKit
+          -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}"
+          -derivedDataPath "${{ github.workspace }}/build/DerivedData/RealCoffeeKit"
+          -jobs 2 -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO
       - name: Test RealCoffeeiOS on iOS Simulator
         env:
           PRIMARY: ${{ steps.sim.outputs.udid }}

@@ -150,7 +150,7 @@ def run(phone, expected, primary):
     command = [
         "xcodebuild", "test", "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffeeiOS",
         "-destination", f"id={phone}", "-derivedDataPath", DERIVED_DATA,
-        "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
+        "-jobs", "2", "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
         "-default-test-execution-time-allowance", "60", "-maximum-test-execution-time-allowance", "180",
     ]
     if not primary:
