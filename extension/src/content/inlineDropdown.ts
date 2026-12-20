@@ -1,3 +1,5 @@
+import type { CardSuggestion } from "../shared/card.ts";
+import type { CardControl } from "./cardFields.ts";
 import type { VaultItemSummary } from "../shared/types.ts";
 import {
   REAL_COFFEE_HOST_ATTR,
@@ -16,6 +18,7 @@ export interface InlineDropdownCallbacks {
 }
 
 type DropdownRow =
+  | { kind: "card"; suggestion: CardSuggestion; select: () => void }
   | { kind: "item"; item: VaultItemSummary }
   | { kind: "locked"; mode: LockedDropdownMode; title: string; subtitle: string };
 
@@ -24,7 +27,7 @@ export class InlineDropdown {
   private readonly callbacks: InlineDropdownCallbacks;
   private host: HTMLElement | null = null;
   private shadow: ShadowRoot | null = null;
-  private anchor: HTMLInputElement | null = null;
+  private anchor: CardControl | null = null;
   private rows: DropdownRow[] = [];
   private activeIndex = 0;
   private open = false;
@@ -59,8 +62,21 @@ export class InlineDropdown {
     this.reposition();
   }
 
+  openForCards(anchor: CardControl, cards: CardSuggestion[], choose: (index: number) => void): void {
+    if (!cards.length) {
+      this.close();
+      return;
+    }
+    this.anchor = anchor;
+    this.rows = cards.map((suggestion, index) => ({ kind: "card", suggestion, select: () => choose(index) }));
+    this.activeIndex = 0;
+    this.open = true;
+    this.render();
+    this.reposition();
+  }
+
   openLocked(
-    anchor: HTMLInputElement,
+    anchor: CardControl,
     mode: LockedDropdownMode,
     subtitle?: string,
   ): void {
@@ -103,7 +119,7 @@ export class InlineDropdown {
   }
 
   getAnchor(): HTMLInputElement | null {
-    return this.anchor;
+    return this.anchor instanceof HTMLInputElement ? this.anchor : null;
   }
 
   getActiveIndex(): number {
@@ -123,6 +139,9 @@ export class InlineDropdown {
       return false;
     }
     if (event.isTrusted !== true || !this.isActivatable() || event.target !== this.anchor) {
+      return false;
+    }
+    if (this.rows[0]?.kind === "card" && event.key !== "Escape") {
       return false;
     }
     if (event.key === "ArrowDown") {
@@ -182,6 +201,10 @@ export class InlineDropdown {
       return;
     }
     this.close();
+    if (row.kind === "card") {
+      row.select();
+      return;
+    }
     if (row.kind === "item") {
       this.callbacks.onSelectItem(row.item);
       return;
@@ -249,7 +272,14 @@ export class InlineDropdown {
       const sub = this.doc.createElement("span");
       sub.className = "rc-sub";
 
-      if (row.kind === "item") {
+      if (row.kind === "card") {
+        title.textContent = row.suggestion.name;
+        const lastFour = row.suggestion.lastFour;
+        sub.textContent = lastFour && /^\d{4}$/.test(lastFour) ? "•••• " + lastFour : "Payment card";
+        main.appendChild(title);
+        main.appendChild(sub);
+        btn.appendChild(main);
+      } else if (row.kind === "item") {
         title.textContent = row.item.name;
         sub.textContent = row.item.username ?? "No username";
         main.appendChild(title);
@@ -277,7 +307,7 @@ export class InlineDropdown {
         event.preventDefault();
       });
       btn.addEventListener("click", (event: Event) => {
-        if (event.isTrusted !== true || !this.isActivatable()) {
+        if (event.isTrusted !== true || !this.isActivatable() || this.rows[index] !== row) {
           return;
         }
         this.activateIndex(index);

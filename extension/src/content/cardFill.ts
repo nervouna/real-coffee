@@ -1,4 +1,4 @@
-import { cardOrigin, type CardField, type CardFieldKind, type CardMessage } from "../shared/card.ts";
+import { cardOrigin, type CardField, type CardFieldKind, type CardMessage, type InlineCardMessage } from "../shared/card.ts";
 import { cardFieldKind, type CardControl } from "./cardFields.ts";
 import { setNativeInputValue, type RuntimeSender } from "./filler.ts";
 import { isElementVisible, isSearchInput } from "./formDetector.ts";
@@ -49,19 +49,26 @@ function eligibleKind(control: CardControl): CardFieldKind | null {
   }
 }
 
+export function cardField(control: CardControl): CardField | null {
+  const kind = eligibleKind(control);
+  if (!kind) {
+    return null;
+  }
+  let id = controlIds.get(control);
+  if (!id) {
+    id = nextId++;
+    controlIds.set(control, id);
+  }
+  return { id, kind };
+}
+
 async function visibleTargets(doc: Document): Promise<Target[]> {
   const targets: Target[] = [];
   for (const control of doc.querySelectorAll<CardControl>("input, select")) {
-    const kind = eligibleKind(control);
-    if (!kind) {
-      continue;
+    const field = cardField(control);
+    if (field) {
+      targets.push({ control, ...field });
     }
-    let id = controlIds.get(control);
-    if (!id) {
-      id = nextId++;
-      controlIds.set(control, id);
-    }
-    targets.push({ control, id, kind });
   }
   if (!targets.length || typeof IntersectionObserver === "undefined") {
     return [];
@@ -189,7 +196,14 @@ function fieldValue({ control, kind }: Target, value: string): string | null {
   return month + separator + (fullYear ? year : year.slice(-2));
 }
 
-export async function handleCardMessage(doc: Document, message: CardMessage, send: RuntimeSender) {
+function acceptedValue(kind: CardFieldKind, expected: string, actual: string): boolean {
+  if (kind === "cc-number" || kind === "cc-exp") {
+    return expected.replace(/[\s/-]/g, "") === actual.replace(/[\s/-]/g, "");
+  }
+  return expected === actual;
+}
+
+export async function handleCardMessage(doc: Document, message: CardMessage | InlineCardMessage, send: RuntimeSender) {
   const origin = cardOrigin(message.url);
   const current = () => origin !== null && doc.defaultView?.origin === origin &&
     doc.visibilityState === "visible" && doc.location.href === message.url;
@@ -197,29 +211,45 @@ export async function handleCardMessage(doc: Document, message: CardMessage, sen
     return null;
   }
   const targets = await visibleTargets(doc);
-  if (message.type === "content:cardFields") {
-    if (!current()) {
+  if (!current()) {
+    return null;
+  }
+  const visible = targets.filter(({ control, kind }) => control.ownerDocument === doc && eligibleKind(control) === kind);
+  if (message.type === "content:inlineCardFields" && message.anchor) {
+    const { id, kind } = message.anchor;
+    if (!visible.some((target) => target.control === doc.activeElement && target.id === id && target.kind === kind)) {
       return null;
     }
-    return targets
-      .filter(({ control, kind }) => control.ownerDocument === doc && eligibleKind(control) === kind)
-      .map(({ id, kind }) => ({ id, kind }));
   }
-  const status = await send({ type: "vault:getStatus" });
-  if (!status.ok || status.result.status !== "unlocked") {
-    return 0;
+  const fields = visible.map(({ id, kind }) => ({ id, kind }));
+  if (message.type === "content:cardFields" || message.type === "content:inlineCardFields") {
+    return fields;
+  }
+  let values;
+  if (message.type === "content:inlineCard") {
+    const answer = await send({ type: "vault:receiveInlineCard", delivery: message.delivery, fields });
+    if (!answer.ok) {
+      return 0;
+    }
+    values = answer.result;
+  } else {
+    const status = await send({ type: "vault:getStatus" });
+    if (!status.ok || status.result.status !== "unlocked") {
+      return 0;
+    }
+    values = message.fields;
   }
   let filled = 0;
-  for (const target of targets) {
+  for (const target of visible) {
     const { id, kind, control } = target;
-    const field = message.fields.find((entry) => entry.id === id && entry.kind === kind);
+    const field = values.find((entry) => entry.id === id && entry.kind === kind);
     if (!field || !current() || control.ownerDocument !== doc || eligibleKind(control) !== kind) {
       continue;
     }
     const value = fieldValue(target, field.value);
     if (value) {
       setNativeInputValue(control, value);
-      if (control.value) {
+      if (control.value && (message.type !== "content:inlineCard" || acceptedValue(kind, value, control.value))) {
         filled++;
       }
     }
