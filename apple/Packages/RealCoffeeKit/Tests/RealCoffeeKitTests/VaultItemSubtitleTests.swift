@@ -183,6 +183,24 @@ struct VaultItemSubtitleTests {
         #expect(VaultItemSubtitle.text(for: item(type: .login, login: bare, fields: [fields[0]])) == nil)
     }
 
+    private func apiCredential(expiry: String? = nil, extraFields: [FfiVaultField] = []) throws -> FfiVaultItem {
+        let built = try newApiCredentialItem(
+            name: "Deploy token",
+            login: login(username: nil),
+            expiry: expiry,
+            extraFields: extraFields
+        )
+        var credential = item(type: built.cipherType, login: built.login, fields: built.fields)
+        credential.isApiCredential = true
+        credential.apiCredentialExpiry = expiry
+        return credential
+    }
+
+    @Test func apiCredentialWithOnlyMarkerHasNoSubtitle() throws {
+        let credential = try apiCredential()
+        #expect(VaultItemSubtitle.text(for: credential) == nil)
+    }
+
     @Test func kindFieldsComeBeforeNotesAndFields() {
         let fields = [field("T", "field value", .text)]
         #expect(VaultItemSubtitle.text(for: item(type: .login, notes: "note", login: login(username: "alice"), fields: fields)) == "alice")
