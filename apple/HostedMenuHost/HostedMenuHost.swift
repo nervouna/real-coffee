@@ -87,6 +87,7 @@ private final class DeliveryWindow: NSWindow {
     private var lostFocus = false
     private var trackedMenu: NSMenu?
     private var previousIdentifier: String?
+    private var menuTimer: Timer?
 
     init(run: MenuRun) {
         self.run = run
@@ -112,9 +113,20 @@ private final class DeliveryWindow: NSWindow {
 
     func finish() {
         NotificationCenter.default.removeObserver(self)
-        trackedMenu?.setAccessibilityIdentifier(previousIdentifier)
+        stopSampling()
         trackedMenu?.cancelTracking()
         close()
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        let children = super.accessibilityChildren()
+        guard receipt.menuInWindow, receipt.menuPopulated, let menu = trackedMenu,
+              receipt.focused, isKeyWindow, NSApp.isActive, receipt.trackingClick == receipt.count,
+              menu.accessibilityIdentifier() == run.menuIdentifier(for: receipt.count),
+              children?.contains(where: { ($0 as? NSMenu) === menu }) != true else {
+            return children
+        }
+        return (children ?? []) + [menu]
     }
 
     override func becomeKey() {
@@ -149,6 +161,52 @@ private final class DeliveryWindow: NSWindow {
         receipt.menuStarts += 1
         receipt.trackingClick = receipt.count
         run.record(receipt)
+        let timer = Timer(
+            timeInterval: 0.05, target: self, selector: #selector(sampleMenu(_:)), userInfo: nil, repeats: true
+        )
+        menuTimer = timer
+        RunLoop.main.add(timer, forMode: .eventTracking)
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc private func sampleMenu(_ timer: Timer) {
+        guard timer === menuTimer, let menu = trackedMenu, receipt.trackingClick == receipt.count,
+              NSApp.isActive, isKeyWindow, receipt.focused else {
+            try? run.report("RC_MENU host invalid-tracking")
+            NSApp.terminate(nil)
+            return
+        }
+        guard menu.accessibilityIdentifier() == run.menuIdentifier(for: receipt.count) else {
+            try? run.report("RC_MENU host appkit-identifier-lost")
+            NSApp.terminate(nil)
+            return
+        }
+        let populated = menu.items.contains { $0.menu === menu && !$0.isSeparatorItem && !$0.isHidden }
+        if receipt.menuSampledAt == 0 {
+            try? run.report("RC_MENU host appkit-identifier-retained")
+        }
+        if receipt.menuSampledAt == 0 || populated != receipt.menuPopulated {
+            try? run.report(populated ? "RC_MENU host appkit-populated" : "RC_MENU host appkit-empty")
+        }
+        receipt.menuSampledAt = DispatchTime.now().uptimeNanoseconds
+        receipt.menuPopulated = populated
+        let request = run.exposureRequest(for: receipt.count)
+        if populated, !receipt.menuInWindow, FileManager.default.fileExists(atPath: request.path) {
+            receipt.menuInWindow = true
+            NSAccessibility.post(element: self, notification: .layoutChanged, userInfo: [.uiElements: [menu]])
+            try? run.report("RC_MENU host appkit-window-exposure")
+        }
+        run.record(receipt)
+    }
+
+    private func stopSampling() {
+        menuTimer?.invalidate()
+        menuTimer = nil
+        receipt.menuSampledAt = 0
+        receipt.menuPopulated = false
+        receipt.menuInWindow = false
+        trackedMenu?.setAccessibilityIdentifier(previousIdentifier)
+        previousIdentifier = nil
     }
 
     @objc private func menuEnded(_ notification: Notification) {
@@ -159,8 +217,7 @@ private final class DeliveryWindow: NSWindow {
             NSApp.terminate(nil)
             return
         }
-        menu.setAccessibilityIdentifier(previousIdentifier)
-        previousIdentifier = nil
+        stopSampling()
         trackedMenu = nil
         receipt.menuEnds += 1
         receipt.endedAt = endedAt

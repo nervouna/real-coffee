@@ -73,6 +73,11 @@ jobs:
               "RC_MENU receipt checking", "RC_MENU receipt received", "RC_MENU host focused",
               "RC_MENU username locating", "RC_MENU username located",
           }
+          observations = {
+              "RC_MENU host appkit-identifier-retained", "RC_MENU host appkit-empty", "RC_MENU host appkit-populated",
+              "RC_MENU host xcui-native-unmatched", "RC_MENU host xcui-native-no-menus",
+              "RC_MENU host appkit-window-exposure", "RC_MENU host xcui-live-native", "RC_MENU host xcui-live-after-exposure",
+          }
           failures = {
               "RC_MENU fixture mismatch", "RC_MENU window mismatch", "RC_MENU receipt unavailable",
               "RC_MENU host background", "RC_MENU host focus-lost",
@@ -80,6 +85,8 @@ jobs:
               "RC_MENU host interaction-changed", "RC_MENU host tracking-active", "RC_MENU host popup-visible",
               "RC_MENU host multiple-popups", "RC_MENU host tracking-ended", "RC_MENU host dismissal-timeout",
               "RC_MENU host popup-no-candidates", "RC_MENU host popup-no-hittable-items", "RC_MENU host popup-late",
+              "RC_MENU host appkit-identifier-lost", "RC_MENU host appkit-unsampled", "RC_MENU host appkit-no-items",
+              "RC_MENU host appkit-stale", "RC_MENU host appkit-exposure-missing", "RC_MENU host popup-unmatched-identifier",
               "RC_MENU host popup-no-menu", "RC_MENU host popup-no-descendants",
               "RC_MENU host popup-empty-frames", "RC_MENU host popup-identity-mismatch",
               "RC_MENU host delivery-missing", "RC_MENU host delivery-misplaced",
@@ -91,7 +98,7 @@ jobs:
           unsent = expected.copy()
           undelivered = expected.copy()
           for line in lines:
-              if line in startup or line in failures or line in (
+              if line in startup or line in observations or line in failures or line in (
                   "RC_MENU prerequisites refused-unsafe-input", "RC_MENU host terminated",
                   "RC_MENU username menu-node-present", "RC_MENU masked locating", "RC_MENU revealed locating",
               ):

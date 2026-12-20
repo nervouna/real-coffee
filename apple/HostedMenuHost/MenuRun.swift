@@ -39,6 +39,10 @@ struct MenuRun {
         "\(title)-popup-\(click)"
     }
 
+    func exposureRequest(for click: Int) -> URL {
+        root.appending(path: "expose-\(click)")
+    }
+
     func report(_ message: String) throws {
         let descriptor = Darwin.open(root.appending(path: "events").path, O_WRONLY | O_APPEND)
         guard descriptor >= 0 else {
@@ -73,5 +77,8 @@ struct MenuReceipt: Codable {
     var menuStarts = 0
     var menuEnds = 0
     var trackingClick = 0
+    var menuSampledAt: UInt64 = 0
+    var menuPopulated = false
+    var menuInWindow = false
     var endedAt: UInt64 = 0
 }
