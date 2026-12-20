@@ -155,15 +155,55 @@ def run(phone, expected, primary):
         return process.returncode or int(not valid), width
 
 
+def simulator_state(phone):
+    data = subprocess.check_output(
+        ["xcrun", "simctl", "list", "devices", "available", "-j"], stderr=subprocess.PIPE, timeout=30,
+    )
+    for devices in json.loads(data)["devices"].values():
+        for device in devices:
+            if device["udid"] == phone:
+                return device["state"]
+    raise ValueError("Missing simulator")
+
+
+def prepare_secondary(primary, secondary):
+    print("Checking primary iPhone state")
+    if simulator_state(primary) != "Shutdown":
+        print("Shutting down primary iPhone")
+        subprocess.run(
+            ["xcrun", "simctl", "shutdown", primary], check=True, capture_output=True, timeout=60,
+        )
+        if simulator_state(primary) != "Shutdown":
+            raise ValueError("Primary iPhone still active")
+    print("Primary iPhone shut down, waiting for secondary iPhone boot")
+    subprocess.run(
+        ["xcrun", "simctl", "bootstatus", secondary, "-b"], check=True, capture_output=True, timeout=180,
+    )
+    print("Secondary iPhone ready")
+
+
 def main():
     expected = expected_cases()
+    primary = os.environ["PRIMARY"]
     print("Primary iPhone")
-    status, first = run(os.environ["PRIMARY"], expected, primary=True)
+    status, first = run(primary, expected, primary=True)
     if os.environ["SECOND_WIDTH"] == "false":
         return status
+    secondary = os.environ["SECONDARY"]
+    if not primary or not secondary or primary == secondary:
+        print("Expected two distinct iPhones on the primary runtime")
+        return status or 1
+    try:
+        prepare_secondary(primary, secondary)
+    except subprocess.TimeoutExpired:
+        print("Simulator transition timed out")
+        return status or 1
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        print("Simulator transition failed")
+        return status or 1
     print("Secondary iPhone")
     generator = {name for name in expected if name.startswith(f"{GENERATOR}/")}
-    other, second = run(os.environ["SECONDARY"], generator, primary=False)
+    other, second = run(secondary, generator, primary=False)
     if not first or not second or first == second:
         print("Expected different logical widths")
         return status or other or 1
