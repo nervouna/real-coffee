@@ -8,7 +8,7 @@ import {
 } from "../format.ts";
 import type { VaultItem } from "../../shared/types.ts";
 import { buildSaveVaultItemInput, createItemFormDraft } from "../itemForm.ts";
-import type { ItemFormFieldDraft, PopupState, VaultTypeFilter } from "../types.ts";
+import type { CardConsent, ItemFormFieldDraft, PopupState, VaultTypeFilter } from "../types.ts";
 import { requiresReprompt } from "../../shared/types.ts";
 import { clearEl, createDetailTotp, el, icon, iconButton, initialOf } from "./dom.ts";
 
@@ -19,7 +19,61 @@ const TYPE_FILTERS: Array<{ id: VaultTypeFilter; label: string }> = [
   { id: "apiCredential", label: "API Credentials" },
 ];
 
+function renderCardConsent(prompt: CardConsent): HTMLElement {
+  const approved = new Set<string>();
+  const choices = prompt.origins.map((origin) => {
+    const input = el("input", {
+      type: "checkbox",
+      className: "card-recipient",
+      checked: false,
+      onClick: (event) => {
+        if (!event.isTrusted) {
+          event.preventDefault();
+          return;
+        }
+        if (input.checked) {
+          approved.add(origin);
+        } else {
+          approved.delete(origin);
+        }
+      },
+    });
+    return el("label", { className: "card-choice" }, [
+      input,
+      el("span", { className: "card-origin mono", text: origin }),
+    ]);
+  });
+  return el("section", { className: "panel" }, [
+    el("h2", { className: "panel-title", text: "Where should this card be filled?" }),
+    el("span", { className: "field-label", text: "Checkout page" }),
+    el("span", { className: "card-origin mono", text: prompt.topOrigin }),
+    el("p", { className: "muted", text: "Only select other sites you trust with your card details. This choice applies once." }),
+    ...choices,
+    el("div", { className: "row-btns" }, [
+      el("button", {
+        type: "button",
+        className: "btn card-cancel",
+        text: "Cancel",
+        onClick: () => prompt.respond(null),
+      }),
+      el("button", {
+        type: "button",
+        className: "btn btn-primary card-confirm",
+        text: "Fill",
+        onClick: (event) => {
+          if (event.isTrusted) {
+            prompt.respond(new Set(approved));
+          }
+        },
+      }),
+    ]),
+  ]);
+}
+
 export function renderVaultView(state: PopupState, controller: PopupController): HTMLElement {
+  if (state.cardConsent) {
+    return renderCardConsent(state.cardConsent);
+  }
   if (state.itemFormMode !== "none") {
     return renderItemForm(state, controller);
   }
@@ -337,8 +391,9 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
   const revealedSet = new Set(state.revealedSecrets);
 
   const folderName = state.folders.find((f) => f.id === item.folderId)?.name ?? null;
-  const canFill =
-    item.cipherType === "login" && !isApiCredential && isWebUrl(state.activeTab.url);
+  const isCard = item.cipherType === "card";
+  const canFill = !isApiCredential && isWebUrl(state.activeTab.url) &&
+    (item.cipherType === "login" || (isCard && state.cardPage !== null));
 
   const head = el("div", { className: "dhead" }, [
     iconButton("Back", "back", () => controller.closeItemDetail()),
@@ -500,7 +555,12 @@ function renderItemDetail(state: PopupState, controller: PopupController): HTMLE
           type: "button",
           className: "btn btn-primary btn-block detail-fill",
           text: "Fill",
-          onClick: () => void controller.fillItem(item.id),
+          disabled: isCard && state.busyAction !== null,
+          onClick: (event) => {
+            if (!isCard || event.isTrusted) {
+              void controller.fillItem(item.id);
+            }
+          },
         })
       : null,
   ]);
