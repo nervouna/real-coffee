@@ -133,7 +133,11 @@ def require_unit_success(bundle, cases, passed):
     target = bundle["name"]
     if bundle["nodeType"] != "Unit test bundle" or not cases or passed != len(cases):
         raise EvidenceError(f"Incomplete or failed {target}")
-    for node in walk([bundle]):
+    require_consistent_pass(bundle, target)
+
+
+def require_consistent_pass(root, target):
+    for node in walk([root]):
         if node["nodeType"] == "Failure Message" or ("result" in node and node["result"] != "Passed"):
             raise EvidenceError(f"Contradictory {target} results")
 
@@ -165,6 +169,8 @@ def check_results(scheme, nodes, console=""):
             if scheme != "RealCoffeeKit":
                 require_unit_success(bundles[0], cases, passed)
         if target == UI:
+            if bundles[0]["nodeType"] != "UI test bundle":
+                raise EvidenceError("Expected UI test bundle")
             expected = ui_cases()
             logs = xctest_lines(console, expected)
             actual = Counter(case.get("nodeIdentifier") for case in cases)
@@ -183,10 +189,9 @@ def check_results(scheme, nodes, console=""):
                 raise EvidenceError("Incomplete UI target")
             required = set(capture_cases(expected).values())
             for case in cases:
-                if case["nodeIdentifier"] not in required:
-                    continue
-                failure = any(node["nodeType"] == "Failure Message" for node in walk([case]))
-                if case["result"] != "Passed" or failure:
+                if case["result"] == "Passed":
+                    require_consistent_pass(case, target)
+                elif case["nodeIdentifier"] in required:
                     raise EvidenceError("Incomplete or failed filter bar tests")
             if passed != len(expected):
                 raise UnrelatedUIFailures("UI target failed outside the filter bar tests")

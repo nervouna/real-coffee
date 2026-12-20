@@ -203,7 +203,24 @@ class ResultTests(unittest.TestCase):
         self.check_review(0, False)
         self.check_review(124, False)
 
-    def check_ios_unit_rejection(self):
+    def test_ui_result_requires_a_ui_test_bundle(self):
+        with patch.dict(self.tests[-1], nodeType="Unit test bundle"):
+            self.check_ios_rejection()
+
+    def test_contradictory_passes_outside_filter_cases_block_review(self):
+        cases = self.tests[-1]["children"]
+        other = next(case for case in cases if case["nodeIdentifier"].startswith("iOSItemDetailTapTests/"))
+        failure = {"nodeType": "Failure Message", "name": "private"}
+        for evidence in (
+            failure,
+            {"nodeType": "Activity", "children": [failure]},
+            {"nodeType": "Activity", "result": "Failed"},
+        ):
+            with self.subTest(evidence=evidence), patch.dict(other, children=[evidence]):
+                self.check_ios_rejection()
+        self.assertNotIn("private", self.output.getvalue())
+
+    def check_ios_rejection(self):
         self.check_review(0, False)
         cases = self.tests[-1]["children"]
         generator = next(case for case in cases if case["nodeIdentifier"].startswith("iOSGeneratorStableLayoutTests/"))
@@ -219,7 +236,7 @@ class ResultTests(unittest.TestCase):
         self.assertFalse(self.outputs.exists())
 
     def test_each_ios_unit_bundle_requires_nonempty_all_passing_cases(self):
-        self.check_required_unit_cases(self.tests[:2], self.check_ios_unit_rejection)
+        self.check_required_unit_cases(self.tests[:2], self.check_ios_rejection)
 
     def test_each_mac_unit_bundle_requires_nonempty_all_passing_cases(self):
         self.check_required_unit_cases(self.mac, self.check_mac_unit_rejection)
@@ -238,7 +255,7 @@ class ResultTests(unittest.TestCase):
                         check_rejection()
 
     def test_contradictory_ios_unit_failures_block_review(self):
-        self.check_contradictory_unit_failures(self.tests[:2], self.check_ios_unit_rejection)
+        self.check_contradictory_unit_failures(self.tests[:2], self.check_ios_rejection)
 
     def test_contradictory_mac_unit_failures_reject_results(self):
         self.check_contradictory_unit_failures(self.mac, self.check_mac_unit_rejection)
