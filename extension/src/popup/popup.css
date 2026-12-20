@@ -1317,6 +1317,18 @@ body {
   align-items: flex-start;
 }
 
+.card-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  cursor: pointer;
+}
+
+.card-origin {
+  overflow-wrap: anywhere;
+}
+
 .detail-fill {
   margin-top: auto;
 }
