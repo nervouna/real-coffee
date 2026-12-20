@@ -88,9 +88,35 @@ jobs:
                   print("RC_MENU host timeout")
               elif "** TEST BUILD FAILED **" in log or "Testing cancelled because the build failed" in log:
                   print("RC_MENU host build-failed")
+                  categories = {
+                      "missing-symbol": r"cannot find|no such module|has no member",
+                      "isolation": r"actor.isolated|sendable|data races",
+                      "availability": r"unavailable|only available",
+                      "type": r"cannot convert|does not conform|ambiguous",
+                  }
+                  source = re.compile(
+                      re.escape(str(pathlib.Path.cwd())) +
+                      r"/(apple/(?:HostedMenuHost|HostedMenuTests|RealCoffeeAppTests|RealCoffeeApp/Views|"
+                      r"RealCoffeeApp/ViewModels)/[A-Za-z0-9_]+\.swift):([0-9]{1,5}):[0-9]+: error: (.*)"
+                  )
+                  failures = set()
+                  for line in log.splitlines():
+                      match = source.fullmatch(line)
+                      if not match or not pathlib.Path(match[1]).is_file():
+                          continue
+                      category = "compile"
+                      for name, pattern in categories.items():
+                          if re.search(pattern, match[3], re.IGNORECASE):
+                              category = name
+                              break
+                      failures.add(f"RC_MENU build {category} {match[1]}:{match[2]}")
+                  for failure in sorted(failures)[:10]:
+                      print(failure)
               else:
                   print("RC_MENU host test-failed")
               sys.exit(int(sys.argv[1]))
-          if expected or not lines or lines[-1] != "RC_MENU host terminated":
+          if expected or not lines or lines[0] != "RC_MENU prerequisites refused-unsafe-input":
+              sys.exit("RC_MENU host incomplete")
+          if lines[-1] != "RC_MENU host terminated":
               sys.exit("RC_MENU host incomplete")
           PY

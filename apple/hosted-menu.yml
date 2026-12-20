@@ -7,12 +7,15 @@ targets:
     sources:
       - path: HostedMenuHost
       - path: RealCoffeeAppTests/TestSupport.swift
-      - path: RealCoffeeApp
-        excludes:
-          - RealCoffeeApp.swift
-          - AppUpdater.swift
-          - Info.plist
-          - RealCoffee.entitlements
+      - path: RealCoffeeApp/ViewModels/ApiCredentialPresentation.swift
+      - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
+      - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift
+      - path: RealCoffeeApp/ViewModels/LargeTypeField.swift
+      - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
+      - path: RealCoffeeApp/Views/GeneratorView.swift
+      - path: RealCoffeeApp/Views/ItemDetailView.swift
+      - path: RealCoffeeApp/Views/MoveToTrashConfirmation.swift
+      - path: RealCoffeeApp/Views/RomanOnlyInput.swift
     dependencies:
       - package: RealCoffeeKit
     settings:
