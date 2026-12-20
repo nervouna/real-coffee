@@ -129,6 +129,15 @@ def ui_failure(case, lines):
     return f" failure={kind}"
 
 
+def require_ios_unit_success(bundle, cases, passed):
+    target = bundle["name"]
+    if bundle["nodeType"] != "Unit test bundle" or not cases or passed != len(cases):
+        raise EvidenceError(f"Incomplete or failed {target}")
+    for node in walk([bundle]):
+        if node["nodeType"] == "Failure Message" or ("result" in node and node["result"] != "Passed"):
+            raise EvidenceError(f"Contradictory {target} results")
+
+
 def check_results(scheme, nodes, console=""):
     for target in BUNDLES[scheme]:
         bundles = [
@@ -153,6 +162,8 @@ def check_results(scheme, nodes, console=""):
                 status = case.get("result")
                 if re.fullmatch(r"[\w./]+\([\w:]*\)", name) and status in ("Passed", "Skipped", "Failed"):
                     print(f"{target} {name} {status}")
+            if scheme == "RealCoffeeiOS":
+                require_ios_unit_success(bundles[0], cases, passed)
         if target == UI:
             expected = ui_cases()
             logs = xctest_lines(console, expected)

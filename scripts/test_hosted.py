@@ -199,6 +199,49 @@ class ResultTests(unittest.TestCase):
         self.check_review(0, False)
         self.check_review(124, False)
 
+    def check_unit_rejection(self):
+        self.check_review(0, False)
+        cases = self.tests[-1]["children"]
+        generator = next(case for case in cases if case["nodeIdentifier"].startswith("iOSGeneratorStableLayoutTests/"))
+        with patch.dict(generator, result="Failed"):
+            self.check_review(65, False)
+
+    def test_each_ios_unit_bundle_requires_nonempty_all_passing_cases(self):
+        for unit in self.tests[:2]:
+            with self.subTest(target=unit["name"]), patch.dict(unit, children=[]):
+                self.check_unit_rejection()
+            with self.subTest(target=unit["name"]), patch.dict(unit, nodeType="UI test bundle"):
+                self.check_unit_rejection()
+            extra = {"nodeType": "Test Case", "nodeIdentifier": "Other/testTwo()"}
+            with patch.dict(unit, children=[*unit["children"], extra]):
+                for result in ("Skipped", "Failed", "unknown", None):
+                    with self.subTest(target=unit["name"], result=result):
+                        extra["result"] = result
+                        self.check_unit_rejection()
+
+    def test_contradictory_ios_unit_failures_block_review(self):
+        failure = {"nodeType": "Failure Message", "name": "private"}
+        with patch("sys.stdout", new_callable=io.StringIO) as log:
+            for unit in self.tests[:2]:
+                case = unit["children"][0]
+                with self.subTest(target=unit["name"], level="bundle"), patch.dict(unit, result="Failed"):
+                    self.check_unit_rejection()
+                with self.subTest(target=unit["name"], level="suite"):
+                    suite = {"nodeType": "Test Suite", "result": "Failed", "children": [case]}
+                    with patch.dict(unit, children=[suite]):
+                        self.check_unit_rejection()
+                with self.subTest(target=unit["name"], level="case"), patch.dict(case, children=[failure]):
+                    self.check_unit_rejection()
+        self.assertNotIn("private", self.output.getvalue() + log.getvalue())
+
+    def test_kit_allows_the_five_live_skips(self):
+        live = [f"Live/testCase{number}()" for number in range(5)]
+        kit = bundle("RealCoffeeKitTests", "Kit/testOne()", *live)
+        for case in kit["children"][1:]:
+            case["result"] = "Skipped"
+        apple.check_results("RealCoffeeKit", [kit])
+        self.assertIn("RealCoffeeKitTests passed 1, skipped 5, other 0", self.output.getvalue())
+
     def test_failed_skipped_or_contradictory_filter_blocks_review(self):
         cases = self.tests[-1]["children"]
         other = next(case for case in cases if case["nodeIdentifier"].startswith("iOSItemDetailTapTests/"))
