@@ -11,10 +11,14 @@ UI = "RealCoffeeiOSUITests"
 GENERATOR = "iOSGeneratorStableLayoutTests"
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 WIDTH_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
-REQUIRED = {
-    LENGTH_CASE,
-    WIDTH_CASE,
-    f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()",
+SLIDER_CASE = f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()"
+REQUIRED = {LENGTH_CASE, WIDTH_CASE, SLIDER_CASE}
+PHASES = {
+    LENGTH_CASE: (
+        "length",
+        rb"controls|minimum|capture-8|maximum|press|measure|correct|capture-128|regenerate-(?:1|6|11|16)|complete",
+    ),
+    SLIDER_CASE: ("slider", rb"controls|drag-[048]|complete"),
 }
 
 
@@ -56,20 +60,19 @@ def test_activities(result, case):
     )
 
 
-def report_length_phases(result, output):
-    pattern = re.compile(
-        rb"Generator length (controls|minimum|capture-8|maximum|press|measure|correct|capture-128|"
-        rb"regenerate-(?:1|6|11|16)|complete) ([0-9]{1,6})ms\b"
-    )
+def report_phases(result, output, case):
+    name, phases = PHASES[case]
+    prefix = f"Generator {name} ".encode("ascii")
+    pattern = re.compile(prefix + rb"(" + phases + rb") ([0-9]{1,6})ms\b")
     checkpoints = set(pattern.findall(output))
     try:
-        checkpoints.update(pattern.findall(test_activities(result, LENGTH_CASE)))
+        checkpoints.update(pattern.findall(test_activities(result, case)))
     except (OSError, subprocess.SubprocessError):
-        print("Length activities unavailable")
+        print(f"{name.title()} activities unavailable")
     if not checkpoints:
-        print("No length phase timing recorded")
+        print(f"No {name} phase timing recorded")
     for phase, elapsed in sorted(checkpoints, key=lambda item: int(item[1])):
-        print(f"Length phase {phase.decode('ascii')} at {int(elapsed)}ms from setup")
+        print(f"{name.title()} phase {phase.decode('ascii')} at {int(elapsed)}ms from setup")
 
 
 def report(result, expected, primary, output):
@@ -111,8 +114,8 @@ def report(result, expected, primary, output):
             duration = f" {seconds:.3f}s" if isinstance(seconds, (float, int)) else ""
             reason = failure(case) if status == "Failed" else ""
             print(f"{name} {status}{duration}{reason}")
-            if name == LENGTH_CASE and status == "Failed":
-                report_length_phases(result, output)
+            if name in PHASES and status == "Failed":
+                report_phases(result, output, name)
     return valid
 
 

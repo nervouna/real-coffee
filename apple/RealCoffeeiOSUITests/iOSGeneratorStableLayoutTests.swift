@@ -25,16 +25,51 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         add(attachment)
     }
 
-    private func lengthSlider() -> XCUIElement {
+    @MainActor
+    private func lengthControls() throws -> (XCUIElement, XCUIElement) {
+        let snapshot = try PasswordSnapshot(app)
         let slider = app.sliders.matching(identifier: "generatorLengthSlider").firstMatch
-        XCTAssertTrue(slider.exists || slider.waitForExistence(timeout: 10))
-        return slider
+        let stepper = app.steppers.matching(identifier: "generatorLengthStepper").firstMatch
+        XCTAssertTrue(!snapshot.sliders.isEmpty || slider.waitForExistence(timeout: 10))
+        XCTAssertTrue(!snapshot.steppers.isEmpty || stepper.waitForExistence(timeout: 10))
+        return (slider, stepper)
     }
 
-    private func lengthStepper() -> XCUIElement {
-        let stepper = app.steppers.matching(identifier: "generatorLengthStepper").firstMatch
-        XCTAssertTrue(stepper.exists || stepper.waitForExistence(timeout: 10))
-        return stepper
+    @MainActor
+    private struct PasswordSnapshot {
+        let frame: CGRect
+        var sliders = [any XCUIElementSnapshot]()
+        var steppers = [any XCUIElementSnapshot]()
+        var headers = [any XCUIElementSnapshot]()
+        var outputs = [any XCUIElementSnapshot]()
+        var buttons = [any XCUIElementSnapshot]()
+
+        private static func matches(_ element: any XCUIElementSnapshot, _ name: String) -> Bool {
+            element.identifier == name || element.label == name
+        }
+
+        init(_ app: XCUIApplication) throws {
+            let root = try app.snapshot()
+            frame = root.frame
+            var pending = root.children
+            while let element = pending.popLast() {
+                pending.append(contentsOf: element.children)
+                switch element.elementType {
+                case .slider where Self.matches(element, "generatorLengthSlider"):
+                    sliders.append(element)
+                case .stepper where Self.matches(element, "generatorLengthStepper"):
+                    steppers.append(element)
+                case .staticText where Self.matches(element, "Generated Output"):
+                    headers.append(element)
+                case .textView where element.identifier == "generatorOutput":
+                    outputs.append(element)
+                case .button where Self.matches(element, "Regenerate"):
+                    buttons.append(element)
+                default:
+                    break
+                }
+            }
+        }
     }
 
     @MainActor
@@ -43,31 +78,27 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let stepper: CGRect
         let label: String
         let header: CGFloat
-        let outputs: [any XCUIElementSnapshot]
+        let outputCount: Int
+        let output: String?
+        let regenerate: any XCUIElementSnapshot
+        let appFrame: CGRect
 
         init(_ app: XCUIApplication) throws {
-            var pending = [try app.snapshot()]
-            var elements = [XCUIElement.ElementType: [any XCUIElementSnapshot]]()
-            while let element = pending.popLast() {
-                elements[element.elementType, default: []].append(element)
-                pending.append(contentsOf: element.children)
-            }
-
-            func single(_ type: XCUIElement.ElementType, _ name: String) throws -> any XCUIElementSnapshot {
-                let matches = elements[type, default: []].filter {
-                    $0.identifier == name || $0.label == name
-                }
+            func single(_ matches: [any XCUIElementSnapshot], _ name: String) throws -> any XCUIElementSnapshot {
                 XCTAssertEqual(matches.count, 1, name)
                 return try XCTUnwrap(matches.first)
             }
 
-            slider = try single(.slider, "generatorLengthSlider").frame
-            let control = try single(.stepper, "generatorLengthStepper")
+            let snapshot = try PasswordSnapshot(app)
+            appFrame = snapshot.frame
+            slider = try single(snapshot.sliders, "generatorLengthSlider").frame
+            let control = try single(snapshot.steppers, "generatorLengthStepper")
             stepper = control.frame
             label = control.label
-            header = try single(.staticText, "Generated Output").frame.minY
-            outputs = elements[.textView, default: []].filter { $0.identifier == "generatorOutput" }
-            _ = try single(.button, "Regenerate")
+            header = try single(snapshot.headers, "Generated Output").frame.minY
+            outputCount = snapshot.outputs.count
+            output = snapshot.outputs.first?.value as? String
+            regenerate = try single(snapshot.buttons, "Regenerate")
         }
 
         var offsets: (slider: CGFloat, stepper: CGFloat, height: CGFloat) {
@@ -75,16 +106,24 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
 
         func assertSingleOutput(length: Int) {
-            XCTAssertEqual(outputs.count, 1)
-            let value = outputs.first?.value as? String
-            XCTAssertEqual(value?.count, length)
+            XCTAssertEqual(outputCount, 1)
+            XCTAssertEqual(output?.count, length)
+        }
+
+        func tapRegenerate(from origin: XCUICoordinate) {
+            let button = regenerate.frame
+            XCTAssertTrue(regenerate.isEnabled)
+            XCTAssertFalse(button.isEmpty)
+            XCTAssertTrue(appFrame.contains(button))
+            let center = CGVector(dx: button.midX - appFrame.minX, dy: button.midY - appFrame.minY)
+            origin.withOffset(center).tap()
         }
     }
 
     @MainActor
-    private func recordLengthPhase(_ phase: String) {
+    private func recordPhase(_ phase: String) {
         let elapsed = Int(Date().timeIntervalSince(startedAt) * 1000)
-        XCTContext.runActivity(named: "Generator length \(phase) \(elapsed)ms") { _ in }
+        XCTContext.runActivity(named: "Generator \(phase) \(elapsed)ms") { _ in }
     }
 
     @MainActor
@@ -93,9 +132,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         slider.adjust(toNormalizedSliderPosition: increasing ? 1 : 0)
         let button = stepper.buttons.element(boundBy: increasing ? 1 : 0)
         if increasing {
-            recordLengthPhase("press")
+            recordPhase("length press")
             button.press(forDuration: 8)
-            recordLengthPhase("measure")
+            recordPhase("length measure")
         }
         var layout = try PasswordLayout(app)
         let length = try XCTUnwrap(Int(layout.label.filter(\.isNumber)))
@@ -104,9 +143,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let taps = abs(target - measured)
         if taps > 0 {
             if increasing {
-                recordLengthPhase("correct")
+                recordPhase("length correct")
             }
-            button.tap(withNumberOfTaps: taps, numberOfTouches: 1)
+            for _ in 0..<taps {
+                button.tap()
+            }
             layout = try PasswordLayout(app)
         }
         XCTAssertEqual(layout.label, "Length: \(target)")
@@ -116,34 +157,39 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {
-        recordLengthPhase("controls")
-        let slider = lengthSlider()
-        let stepper = lengthStepper()
-        recordLengthPhase("minimum")
+        recordPhase("length controls")
+        let (slider, stepper) = try lengthControls()
+        recordPhase("length minimum")
         let short = try setLength(8, slider: slider, stepper: stepper).offsets
-        recordLengthPhase("capture-8")
+        recordPhase("length capture-8")
         attachScreenshot("generator-length-8")
 
-        recordLengthPhase("maximum")
-        let long = try setLength(128, slider: slider, stepper: stepper).offsets
-        recordLengthPhase("capture-128")
+        recordPhase("length maximum")
+        var layout = try setLength(128, slider: slider, stepper: stepper)
+        let long = layout.offsets
+        recordPhase("length capture-128")
         attachScreenshot("generator-length-max")
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
         XCTAssertEqual(long.stepper, short.stepper, accuracy: 0.5)
         XCTAssertEqual(long.height, short.height, accuracy: 0.5)
 
-        let regenerate = app.buttons.matching(identifier: "Regenerate").firstMatch
+        let origin = app.coordinate(withNormalizedOffset: .zero)
         for attempt in 1...20 {
             if (attempt - 1).isMultiple(of: 5) {
-                recordLengthPhase("regenerate-\(attempt)")
+                recordPhase("length regenerate-\(attempt)")
             }
-            regenerate.tap()
-            let after = try PasswordLayout(app).offsets
+            let previous = layout.output
+            layout.tapRegenerate(from: origin)
+            layout = try PasswordLayout(app)
+            layout.assertSingleOutput(length: 128)
+            let changed = layout.output != previous
+            XCTAssertTrue(changed, "regeneration \(attempt)")
+            let after = layout.offsets
             XCTAssertEqual(after.slider, short.slider, accuracy: 0.5, "regeneration \(attempt)")
             XCTAssertEqual(after.stepper, short.stepper, accuracy: 0.5, "regeneration \(attempt)")
             XCTAssertEqual(after.height, short.height, accuracy: 0.5, "regeneration \(attempt)")
         }
-        recordLengthPhase("complete")
+        recordPhase("length complete")
     }
 
     @MainActor
@@ -166,11 +212,15 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     func testSliderPositionHoldsWhileTheSliderIsDragged() throws {
-        let slider = lengthSlider()
-        let stepper = lengthStepper()
+        recordPhase("slider controls")
+        let (slider, stepper) = try lengthControls()
         let restY = try setLength(8, slider: slider, stepper: stepper).slider.minY
         var intermediateLengths = Set<Int>()
-        for position in stride(from: 0.0, through: 1.0, by: 0.125) {
+        let positions = stride(from: 0.0, through: 1.0, by: 0.125)
+        for (index, position) in positions.enumerated() {
+            if index.isMultiple(of: 4) {
+                recordPhase("slider drag-\(index)")
+            }
             slider.adjust(toNormalizedSliderPosition: CGFloat(position))
             let layout = try PasswordLayout(app)
             let length = try XCTUnwrap(Int(layout.label.filter(\.isNumber)))
@@ -181,5 +231,6 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             XCTAssertEqual(layout.slider.minY, restY, accuracy: 0.5)
         }
         XCTAssertGreaterThan(intermediateLengths.count, 1)
+        recordPhase("slider complete")
     }
 }
