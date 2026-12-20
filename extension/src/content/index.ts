@@ -1,4 +1,4 @@
-import type { CardMessage } from "../shared/card.ts";
+import type { CardMessage, InlineCardMessage } from "../shared/card.ts";
 import { handleCardMessage } from "./cardFill.ts";
 import type {
   ContentScriptPushMessage,
@@ -72,14 +72,13 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     if (!message || typeof message !== "object" || !("type" in message)) {
       return false;
     }
-    if (message.type === "content:cardFields" || message.type === "content:fillCard") {
-      if (
-        !page || sender.tab || sender.id !== chrome.runtime.id ||
-        sender.url !== chrome.runtime.getURL("popup.html")
-      ) {
+    const inline = message.type === "content:inlineCardFields" || message.type === "content:inlineCard";
+    if (inline || message.type === "content:cardFields" || message.type === "content:fillCard") {
+      const source = inline ? "background.js" : "popup.html";
+      if (!page || sender.tab || sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL(source)) {
         return false;
       }
-      void handleCardMessage(page, message as CardMessage, sendRuntimeMessage)
+      void handleCardMessage(page, message as CardMessage | InlineCardMessage, sendRuntimeMessage)
         .then(sendResponse)
         .catch(() => sendResponse(null));
       return true;
