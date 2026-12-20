@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -77,6 +78,12 @@ def bundle(name, *cases):
 
 class ResultTests(unittest.TestCase):
     def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.outputs = Path(directory.name) / "outputs"
+        environment = patch.dict(os.environ, GITHUB_OUTPUT=str(self.outputs))
+        environment.start()
+        self.addCleanup(environment.stop)
         self.output = io.StringIO()
         report = patch("hosted_apple.report", self.output.write)
         report.start()
@@ -88,6 +95,82 @@ class ResultTests(unittest.TestCase):
             bundle("RealCoffeeiOSUITests", *sorted(self.ui)),
         ]
         self.tests[-1]["nodeType"] = "UI test bundle"
+
+    def check_review(self, status, eligible):
+        self.outputs.write_text("")
+        with patch("hosted_apple.subprocess.run") as run:
+            run.return_value.stdout = json.dumps({"testNodes": self.tests})
+            code = apple.finish("RealCoffeeiOS", Path("synthetic"), status)
+        self.assertEqual(code, status or int(not eligible))
+        self.assertEqual(self.outputs.read_text(), "review=true\n" if eligible else "")
+
+    def test_review_survives_only_unrelated_ui_failures_and_preserves_status(self):
+        self.check_review(0, True)
+        self.check_review(65, False)
+        timeouts = {
+            "iOSGeneratorStableLayoutTests/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()",
+            "iOSSelectedChipVisibleTests/testSelectedChipStaysOnScreenAfterScrollingTheListFarEnoughToReleaseTheBarAndBack()",
+        }
+        for case in self.tests[-1]["children"]:
+            if case["nodeIdentifier"] not in timeouts:
+                continue
+            case.update(result="Failed", children=[
+                {"nodeType": "Failure Message", "name": "Exceeded execution time allowance private"},
+            ])
+        self.check_review(65, True)
+        self.assertIn("xcodebuild exit 65", self.output.getvalue())
+        self.assertIn("failure=timeout", self.output.getvalue())
+        self.assertNotIn("private", self.output.getvalue())
+        self.check_review(0, False)
+        self.check_review(124, False)
+
+    def test_failed_skipped_or_contradictory_filter_blocks_review(self):
+        cases = self.tests[-1]["children"]
+        other = next(case for case in cases if case["nodeIdentifier"].startswith("iOSItemDetailTapTests/"))
+        other["result"] = "Failed"
+        required = set(apple.capture_cases(self.ui).values())
+        filters = [case for case in cases if case["nodeIdentifier"] in required]
+        self.assertEqual(len(filters), 2)
+        for case in filters:
+            for status in ("Failed", "Skipped", "unknown", None):
+                with self.subTest(name=case["nodeIdentifier"], status=status):
+                    case["result"] = status
+                    self.check_review(65, False)
+            case.update(result="Passed", children=[{"nodeType": "Failure Message", "name": "private"}])
+            self.check_review(65, False)
+            case.pop("children")
+
+    def test_unrelated_failure_requires_an_exact_inventory(self):
+        cases = self.tests[-1]["children"]
+        cases[-1]["result"] = "Failed"
+        cases.append(cases[0])
+        self.check_review(65, False)
+        cases.pop()
+        first = cases.pop(0)
+        self.check_review(65, False)
+        cases.insert(0, first)
+        cases[-2]["result"] = "Skipped"
+        self.check_review(65, False)
+        cases[-2]["result"] = "Passed"
+        self.tests[0]["children"][0]["result"] = "Failed"
+        self.check_review(65, False)
+        self.tests.pop(0)
+        self.check_review(65, False)
+
+    def test_ambiguous_filter_case_blocks_review_even_when_both_variants_pass(self):
+        extra, = apple.CAPTURES["filter-bar-scrolled"].difference(self.ui)
+        cases = self.tests[-1]["children"]
+        cases.append({"nodeType": "Test Case", "nodeIdentifier": extra, "result": "Passed"})
+        with patch("hosted_apple.ui_cases", return_value=self.ui | {extra}):
+            self.check_review(0, False)
+            cases[-2]["result"] = "Failed"
+            self.check_review(65, False)
+
+    def test_incomplete_capture_step_fails_separately_without_private_details(self):
+        with patch("hosted_apple.captures", side_effect=FileNotFoundError("private")):
+            self.assertNotEqual(apple.review(Path("synthetic")), 0)
+        self.assertIn("Incomplete filter bar evidence", self.output.getvalue())
+        self.assertNotIn("private", self.output.getvalue())
 
     def test_current_cases_including_new_methods_must_all_run(self):
         apple.check_results("RealCoffeeiOS", self.tests)

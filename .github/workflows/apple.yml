@@ -150,15 +150,28 @@ jobs:
       - name: Test RealCoffeeKit on iOS Simulator
         run: python3 scripts/hosted_apple.py RealCoffeeKit "${{ steps.sim.outputs.udid }}"
       - name: Test RealCoffeeiOS, AutoFill and the entire UI target
+        id: ios_tests
         run: python3 scripts/hosted_apple.py RealCoffeeiOS "${{ steps.sim.outputs.udid }}"
       - name: Confirm current revision
+        id: revision
+        if: ${{ !cancelled() && (steps.ios_tests.outcome == 'success' || steps.ios_tests.outcome == 'failure') }}
         run: python3 scripts/hosted.py revision
       - name: Require complete review files
+        id: review
+        if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
+        env:
+          ELIGIBLE: ${{ steps.ios_tests.outputs.review }}
         run: |
+          if [[ "$ELIGIBLE" != true ]]; then
+            echo "::error::Missing or ineligible filter bar test evidence"
+            exit 1
+          fi
+          python3 scripts/hosted_apple.py review
           test -s "$REVIEW_DIR/summary.txt"
           test -s "$REVIEW_DIR/filter-bar-rest.png"
           test -s "$REVIEW_DIR/filter-bar-scrolled.png"
       - name: Upload reviewed fields and filter bar only
+        if: ${{ !cancelled() && steps.review.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ios-review-${{ github.run_id }}-${{ github.run_attempt }}

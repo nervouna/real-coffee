@@ -34,6 +34,20 @@ class EvidenceError(ValueError):
     pass
 
 
+class UnrelatedUIFailures(EvidenceError):
+    pass
+
+
+def capture_cases(expected):
+    selected = {}
+    for name, allowed in CAPTURES.items():
+        matches = expected.intersection(allowed)
+        if len(matches) != 1:
+            raise EvidenceError(f"Missing or ambiguous case for {name}")
+        selected[name] = matches.pop()
+    return selected
+
+
 def ui_cases():
     cases = set()
     required = {
@@ -154,8 +168,17 @@ def check_results(scheme, nodes, console=""):
                     if status == "Failed":
                         summary += ui_failure(case, lines)
                     report(summary)
-            if actual != Counter(expected) or passed != len(expected):
+            if actual != Counter(expected) or passed + counts["Failed"] != len(expected):
                 raise EvidenceError("Incomplete UI target")
+            required = set(capture_cases(expected).values())
+            for case in cases:
+                if case["nodeIdentifier"] not in required:
+                    continue
+                failure = any(node["nodeType"] == "Failure Message" for node in walk([case]))
+                if case["result"] != "Passed" or failure:
+                    raise EvidenceError("Incomplete or failed filter bar tests")
+            if passed != len(expected):
+                raise UnrelatedUIFailures("UI target failed outside the filter bar tests")
         if not passed or passed + skipped != len(cases):
             raise EvidenceError(f"Incomplete or failed {target}")
         if target == "RealCoffeeAppTests":
@@ -192,12 +215,7 @@ def select_capture(directory, case, name):
 
 
 def captures(result):
-    cases = ui_cases()
-    for name, allowed in CAPTURES.items():
-        matches = cases.intersection(allowed)
-        if len(matches) != 1:
-            raise EvidenceError(f"Missing or ambiguous case for {name}")
-        case = matches.pop()
+    for name, case in capture_cases(ui_cases()).items():
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp) / "export"
             subprocess.run([
@@ -211,25 +229,46 @@ def captures(result):
             report(f"Collected {name}.png")
 
 
-def collect(scheme, result, successful, console):
+def review(result):
+    try:
+        captures(result)
+    except EvidenceError as error:
+        report(str(error))
+        return 1
+    except (OSError, subprocess.SubprocessError, AttributeError, KeyError, TypeError, ValueError):
+        report("Incomplete filter bar evidence")
+        return 1
+    return 0
+
+
+def collect(scheme, result, status, console):
     tests = subprocess.run(
         ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result],
         check=True, capture_output=True,
     )
-    check_results(scheme, json.loads(tests.stdout)["testNodes"], console)
-    if successful and scheme == "RealCoffeeiOS":
-        captures(result)
+    try:
+        check_results(scheme, json.loads(tests.stdout)["testNodes"], console)
+    except UnrelatedUIFailures as error:
+        if status != 65:
+            raise
+        report(str(error))
+    else:
+        if status:
+            raise EvidenceError("Command failed despite passing test results")
+    if scheme == "RealCoffeeiOS":
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+            print("review=true", file=output)
 
 
 def finish(scheme, result, status, console=""):
     if status:
         report(f"{scheme} xcodebuild exit {status}")
     try:
-        collect(scheme, result, status == 0, console)
+        collect(scheme, result, status, console)
     except EvidenceError as error:
         report(str(error))
         return status or 1
-    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+    except (OSError, subprocess.SubprocessError, AttributeError, KeyError, TypeError, ValueError):
         report(f"Missing or invalid {scheme} test evidence")
         return status or 1
     return status
@@ -263,4 +302,6 @@ def run(scheme, simulator=None):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "review":
+        sys.exit(review(Path(os.environ["RUNNER_TEMP"]) / "RealCoffeeiOS.xcresult"))
     sys.exit(run(*sys.argv[1:]))
