@@ -178,6 +178,8 @@ def simctl(command, *arguments, timeout):
         result = subprocess.run(
             ["xcrun", "simctl", command, *arguments], check=True, capture_output=True, timeout=timeout,
         )
+        if time.monotonic() - started > timeout:
+            raise subprocess.TimeoutExpired(command, timeout)
     except subprocess.TimeoutExpired:
         print(f"simctl {command} timed out after {time.monotonic() - started:.3f}s (limit {timeout}s)")
         raise
@@ -188,13 +190,22 @@ def simctl(command, *arguments, timeout):
     return result.stdout
 
 
-def simulator_state(phone):
+def simulator_states(primary, secondary):
     data = simctl("list", "devices", "available", "-j", timeout=30)
-    for devices in json.loads(data)["devices"].values():
+    phones = {}
+    for runtime, devices in json.loads(data)["devices"].items():
         for device in devices:
-            if device["udid"] == phone:
-                return device["state"]
-    raise ValueError("Missing simulator")
+            phone = device["udid"]
+            if phone not in (primary, secondary):
+                continue
+            if phone in phones or not device["isAvailable"]:
+                raise ValueError("Ambiguous or unavailable simulator")
+            phones[phone] = runtime, device["state"]
+    primary_runtime, primary_state = phones[primary]
+    secondary_runtime, secondary_state = phones[secondary]
+    if primary_runtime != secondary_runtime:
+        raise ValueError("Mismatched simulator runtimes")
+    return primary_state, secondary_state
 
 
 def start_secondary_fixture(secondary):
@@ -217,21 +228,39 @@ def start_secondary_fixture(secondary):
     print("Secondary iPhone fixture terminated")
 
 
-def prepare_secondary(primary, secondary):
-    print("Checking primary iPhone state")
-    if simulator_state(primary) != "Shutdown":
-        print("Shutting down primary iPhone")
-        simctl("shutdown", primary, timeout=60)
-        if simulator_state(primary) != "Shutdown":
-            raise ValueError("Primary iPhone still active")
+def boot_secondary(secondary):
     print("Primary iPhone shut down, waiting for secondary iPhone boot")
-    simctl("bootstatus", secondary, "-b", timeout=180)
+    boot_timeout = 180
+    identity_timeout = 30
+    boot_deadline = time.monotonic() + boot_timeout
+    simctl("bootstatus", secondary, "-b", timeout=boot_timeout)
+    settle = min(30, boot_deadline - time.monotonic())
+    if settle <= 0:
+        raise subprocess.TimeoutExpired("bootstatus", boot_timeout)
+    print(f"Letting secondary iPhone settle for {settle:.3f}s within the boot allowance")
+    time.sleep(settle)
     print("Checking booted secondary iPhone identity")
-    identity = simctl("getenv", secondary, "SIMULATOR_UDID", timeout=30)
+    remaining = boot_deadline + identity_timeout - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("getenv", identity_timeout)
+    identity = simctl("getenv", secondary, "SIMULATOR_UDID", timeout=min(identity_timeout, remaining))
     if identity.strip() != secondary.encode("ascii"):
         print("Secondary iPhone identity mismatch")
         raise ValueError("Unexpected simulator")
     print("Secondary iPhone ready")
+
+
+def prepare_secondary(primary, secondary):
+    print("Checking primary and secondary iPhone states")
+    primary_state, secondary_state = simulator_states(primary, secondary)
+    if primary_state != "Shutdown":
+        print("Shutting down primary iPhone")
+        simctl("shutdown", primary, timeout=60)
+        primary_state, secondary_state = simulator_states(primary, secondary)
+    if primary_state != "Shutdown" or secondary_state != "Shutdown":
+        print("Expected both selected iPhones shut down before secondary boot")
+        raise ValueError("Unexpected simulator state")
+    boot_secondary(secondary)
     start_secondary_fixture(secondary)
 
 
