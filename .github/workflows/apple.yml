@@ -111,8 +111,9 @@ jobs:
             echo "PR head $PR_HEAD base $PR_BASE"
           fi
           xcodebuild -version
-          xcrun simctl list devices available -j | python3 -c '
-          import json, os, sys
+          xcrun simctl list devices available -j | python3 -Bu -c '
+          import json, os, subprocess, sys
+          from scripts.generator_widths import wait_for_boot
 
           data = json.load(sys.stdin)["devices"]
           prefix = "com.apple.CoreSimulator.SimRuntime.iOS-"
@@ -139,9 +140,16 @@ jobs:
                       if rt != runtime or phone["udid"] == chosen["udid"]:
                           continue
                       if phone["name"].endswith("Pro Max") != chosen["name"].endswith("Pro Max"):
+                          if phone.get("state") != "Shutdown":
+                              sys.exit("Expected secondary iPhone to be shut down")
                           print("Secondary", phone["name"])
                           print("secondary=" + phone["udid"], file=output)
                           break
+          print("Waiting for primary iPhone boot")
+          try:
+              wait_for_boot(chosen["udid"], timeout=180, start_if_needed=True)
+          except (OSError, subprocess.SubprocessError, ValueError):
+              sys.exit("Primary iPhone startup failed")
           '
       - name: Test RealCoffeeKit on iOS Simulator
         working-directory: apple/Packages/RealCoffeeKit

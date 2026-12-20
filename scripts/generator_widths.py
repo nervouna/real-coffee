@@ -233,6 +233,14 @@ def start_secondary_fixture(secondary):
     print("Secondary iPhone fixture terminated")
 
 
+def wait_for_boot(phone, *, timeout, start_if_needed=False):
+    flags = ["-b"] if start_if_needed else []
+    status = simctl("bootstatus", phone, *flags, timeout=timeout)
+    if any(line.strip() == b"Data Migration Failed" for line in status.splitlines()):
+        print("iPhone migration failed")
+        raise ValueError("Incomplete simulator boot")
+
+
 def boot_secondary(secondary):
     print("Primary iPhone shut down, waiting for secondary iPhone boot")
     boot_timeout = 180
@@ -249,12 +257,9 @@ def boot_secondary(secondary):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise subprocess.TimeoutExpired("bootstatus", boot_timeout)
-    status = simctl("bootstatus", secondary, timeout=remaining)
+    wait_for_boot(secondary, timeout=remaining)
     if time.monotonic() > deadline:
         raise subprocess.TimeoutExpired("bootstatus", boot_timeout)
-    if any(line.strip() == b"Data Migration Failed" for line in status.splitlines()):
-        print("Secondary iPhone migration failed")
-        raise ValueError("Incomplete simulator boot")
     print("Secondary iPhone ready")
 
 
