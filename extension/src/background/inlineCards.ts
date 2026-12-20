@@ -14,6 +14,7 @@ import {
   isRepromptSummary,
   requiresReprompt,
   type ReleasedVaultItem,
+  type VaultCard,
   type VaultItem,
   type VaultItemSummary,
 } from "../shared/types.ts";
@@ -120,15 +121,23 @@ function usage(item: VaultItemSummary): number {
 }
 
 async function version(item: VaultItem): Promise<string> {
-  const data = JSON.stringify([item.id, item.revisionDate, item.name, item.card]);
+  const { id, revisionDate, name, card } = item;
+  const data = JSON.stringify([
+    id, revisionDate, name, card?.number, card?.cardholderName, card?.expMonth, card?.expYear, card?.code, card?.brand,
+  ]);
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(data));
   return Array.from(new Uint8Array(hash)).join(".");
 }
 
-function suggestion(name: string, number?: string | null): CardSuggestion {
-  const digits = number?.replace(/[\s-]/g, "");
+function suggestion(name: string, card?: VaultCard | null): CardSuggestion {
+  const digits = card?.number?.replace(/[\s-]/g, "");
   const lastFour = digits && /^\d{5,}$/.test(digits) ? digits.slice(-4) : null;
-  const title = name.replace(/\d(?:[ -]?\d){7,}/g, "••••");
+  let title = name
+    .replace(/\b(?:0?[1-9]|1[0-2])\s*[/-]\s*(?:\d{2}|\d{4})\b/g, "••••")
+    .replace(/\d(?:[ .-]?\d){7,}/g, "••••");
+  if (card?.code) {
+    title = title.replaceAll(card.code, "•••");
+  }
   return { name: title, lastFour };
 }
 
@@ -147,7 +156,7 @@ async function describe(vault: CardVault, summary: VaultItemSummary) {
   if (item.deletedDate) {
     return null;
   }
-  return { selection: { id, version: await version(item) }, card: suggestion(item.name, item.card?.number) };
+  return { selection: { id, version: await version(item) }, card: suggestion(item.name, item.card) };
 }
 
 export class InlineCards {
@@ -258,6 +267,20 @@ export class InlineCards {
     }
   }
 
+  private async selectedCard(selection: Selection): Promise<VaultCard | "reprompt" | null> {
+    const item = await this.vault.read(selection.id, false);
+    if (item.id !== selection.id || item.cipherType !== "card") {
+      return null;
+    }
+    if (isRepromptSummary(item) || requiresReprompt(item)) {
+      return "reprompt";
+    }
+    if (!item.card || item.deletedDate || await version(item) !== selection.version) {
+      return null;
+    }
+    return item.card;
+  }
+
   async fill(caller: ContentCaller, key: string, index: number): Promise<RuntimeResultMap["vault:fillInlineCard"]> {
     const attempt = this.active;
     const menu = attempt?.menu;
@@ -293,6 +316,13 @@ export class InlineCards {
       }
       let approved: ReadonlySet<string> = new Set();
       if (origins.size) {
+        const initial = await this.selectedCard(selection);
+        if (!initial || signal.aborted) {
+          return { filled: 0 };
+        }
+        if (initial === "reprompt") {
+          return { filled: 0, reprompt: true };
+        }
         const choice = await confirmCardOrigins(target.origin, origins, signal);
         if (choice === null || signal.aborted) {
           return { filled: 0 };
@@ -303,18 +333,15 @@ export class InlineCards {
           return { filled: 0 };
         }
       }
-      const item = await this.vault.read(selection.id, false);
-      if (isRepromptSummary(item) || requiresReprompt(item)) {
+      const card = await this.selectedCard(selection);
+      if (card === "reprompt") {
         return { filled: 0, reprompt: true };
       }
-      if (
-        !item.card || item.cipherType !== "card" || item.deletedDate || item.id !== selection.id ||
-        await version(item) !== selection.version || !await this.current(target, attempt)
-      ) {
+      if (!card || !await this.current(target, attempt)) {
         return { filled: 0 };
       }
       const delivery = { ...env, sendCardMessage: this.delivery(attempt, target, selection) };
-      const filled = await fillCardFrames(delivery, target, item.card, approved);
+      const filled = await fillCardFrames(delivery, target, card, approved);
       if (filled && !signal.aborted) {
         await this.vault.read(selection.id, true).catch(() => {});
       }
@@ -339,10 +366,8 @@ export class InlineCards {
         values: message.fields,
         released: 0,
         current: async () => {
-          const latest = await this.vault.read(selection.id, false);
-          return !isRepromptSummary(latest) && !requiresReprompt(latest) &&
-            !latest.deletedDate && latest.cipherType === "card" && await version(latest) === selection.version &&
-            this.current(page, attempt);
+          const latest = await this.selectedCard(selection);
+          return latest !== null && latest !== "reprompt" && this.current(page, attempt);
         },
       };
       attempt.deliveries.set(delivery, entry);

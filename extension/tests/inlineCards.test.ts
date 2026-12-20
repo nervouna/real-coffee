@@ -557,3 +557,35 @@ test("inline delivery cannot be claimed by another sender, replayed, or expanded
   assert.ok(replay.ok);
   assert.deepEqual(replay.result, []);
 });
+
+test("mask payment details pasted into a card name and compare card content independently of key order", async (t) => {
+  const page = await setup(t);
+  page.current.name = "Daily " + card.number + " 03/2031 " + card.code;
+  const rows = await page.menu();
+  const label = rows[0]!.textContent;
+  assert.ok(label.includes("Daily"));
+  assert.ok(label.endsWith("4321"));
+  assert.doesNotMatch(label, /0000|03\/2031|987/);
+  page.current.card = {
+    brand: card.brand,
+    code: card.code,
+    expMonth: card.expMonth,
+    expYear: card.expYear,
+    number: card.number,
+    cardholderName: card.cardholderName,
+  };
+  rows[0]!.userClick();
+  await page.finish();
+  assert.equal(page.controller.getToastMessage(), "Filled 3 fields");
+});
+
+test("a new reprompt requirement takes precedence over origin consent", async (t) => {
+  const page = await setup(t, [site, bank, site]);
+  const rows = await page.menu();
+  page.current.reprompt = 1;
+  rows[0]!.userClick();
+  await page.finish();
+  assert.equal(page.prompts.length, 0);
+  assert.deepEqual(page.delivered(), []);
+  assert.match(page.controller.getToastMessage()!, /toolbar popup/);
+});
