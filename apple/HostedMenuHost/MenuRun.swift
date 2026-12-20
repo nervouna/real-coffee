@@ -66,4 +66,5 @@ struct MenuReceipt: Codable {
     var completed = 0
     var released = 0
     var menuStarts = 0
+    var menuEnds = 0
 }

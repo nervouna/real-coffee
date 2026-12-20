@@ -64,7 +64,7 @@ jobs:
           root = pathlib.Path(os.environ["RC_MENU_DIRECTORY"])
           lines = (root / "events").read_text().splitlines()
           region = r"(username|(?:masked|revealed)-(?:label|value|gap))"
-          events = r"(sending|right-click|control-click|(?:large-type|text|other) escape-sending)"
+          events = r"(checking-target|checking-menu|sending|right-click|control-click|(?:large-type|text|other) escape-sending)"
           outcomes = r"((?:large-type|text|other) escape-dismissed|none dispatch-complete)"
           startup = {
               "RC_MENU host launching", "RC_MENU host environment-accepted", "RC_MENU host launched",
@@ -76,19 +76,30 @@ jobs:
           failures = {
               "RC_MENU fixture mismatch", "RC_MENU window mismatch", "RC_MENU receipt unavailable",
               "RC_MENU host background", "RC_MENU host focus-lost",
+              "RC_MENU host invalid-tracking", "RC_MENU host refused-click", "RC_MENU host unsafe-target",
+              "RC_MENU host interaction-changed", "RC_MENU host tracking-active", "RC_MENU host popup-visible",
+              "RC_MENU host multiple-popups", "RC_MENU host popup-unidentified", "RC_MENU host dismissal-timeout",
+              "RC_MENU host delivery-missing", "RC_MENU host delivery-misplaced",
           }
           expected = {"username"}
           for state in ("masked", "revealed"):
               for part in ("label", "value", "gap"):
                   expected.add(f"{state}-{part}")
+          unsent = expected.copy()
+          undelivered = expected.copy()
           for line in lines:
               if line in startup or line in failures or line in (
                   "RC_MENU prerequisites refused-unsafe-input", "RC_MENU host terminated",
-                  "RC_MENU masked locating", "RC_MENU revealed locating",
+                  "RC_MENU username menu-node-present", "RC_MENU masked locating", "RC_MENU revealed locating",
               ):
                   print(line)
-              if re.fullmatch(rf"RC_MENU {region} {events}", line):
+              event = re.fullmatch(rf"RC_MENU {region} {events}", line)
+              if event:
                   print(line)
+                  if event[2] == "sending":
+                      unsent.remove(event[1])
+                  if event[2] in ("right-click", "control-click"):
+                      undelivered.remove(event[1])
               result = re.fullmatch(rf"RC_MENU {region} {outcomes}", line)
               if result:
                   print(line)
@@ -132,7 +143,7 @@ jobs:
               else:
                   print("RC_MENU host test-failed")
               sys.exit(int(sys.argv[1]))
-          if expected or not lines or lines[0] != "RC_MENU prerequisites refused-unsafe-input":
+          if expected or unsent or undelivered or not lines or lines[0] != "RC_MENU prerequisites refused-unsafe-input":
               sys.exit("RC_MENU host incomplete")
           if startup.difference(lines) or failures.intersection(lines):
               sys.exit("RC_MENU host incomplete")

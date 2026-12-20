@@ -77,7 +77,7 @@ final class HostedMenuHost: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        window?.close()
+        window?.finish()
     }
 }
 
@@ -85,6 +85,7 @@ private final class DeliveryWindow: NSWindow {
     private let run: MenuRun
     private var receipt = MenuReceipt()
     private var lostFocus = false
+    private var trackedMenu: NSMenu?
 
     init(run: MenuRun) {
         self.run = run
@@ -99,10 +100,19 @@ private final class DeliveryWindow: NSWindow {
         NotificationCenter.default.addObserver(
             self, selector: #selector(menuStarted), name: NSMenu.didBeginTrackingNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(menuEnded), name: NSMenu.didEndTrackingNotification, object: nil
+        )
     }
 
     required init?(coder: NSCoder) {
         return nil
+    }
+
+    func finish() {
+        NotificationCenter.default.removeObserver(self)
+        trackedMenu?.cancelTracking()
+        close()
     }
 
     override func becomeKey() {
@@ -119,11 +129,35 @@ private final class DeliveryWindow: NSWindow {
     }
 
     @objc private func menuStarted(_ notification: Notification) {
+        guard trackedMenu == nil, let menu = notification.object as? NSMenu else {
+            try? run.report("RC_MENU host invalid-tracking")
+            NSApp.terminate(nil)
+            return
+        }
+        trackedMenu = menu
         receipt.menuStarts += 1
         run.record(receipt)
     }
 
+    @objc private func menuEnded(_ notification: Notification) {
+        guard let menu = notification.object as? NSMenu, menu === trackedMenu else {
+            try? run.report("RC_MENU host invalid-tracking")
+            NSApp.terminate(nil)
+            return
+        }
+        trackedMenu = nil
+        receipt.menuEnds += 1
+        run.record(receipt)
+    }
+
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .rightMouseDown || event.type == .leftMouseDown {
+            guard event.window === self, NSApp.isActive, isKeyWindow, receipt.focused, trackedMenu == nil else {
+                try? run.report("RC_MENU host refused-click")
+                NSApp.terminate(nil)
+                return
+            }
+        }
         if event.type == .rightMouseUp || event.type == .leftMouseUp {
             receipt.released = receipt.count
             run.record(receipt)
@@ -132,9 +166,6 @@ private final class DeliveryWindow: NSWindow {
         guard event.type == .rightMouseDown || controlClick else {
             super.sendEvent(event)
             return
-        }
-        guard event.window === self, NSApp.isActive, isKeyWindow, receipt.focused else {
-            exit(EXIT_FAILURE)
         }
         receipt.count += 1
         receipt.point = CGPoint(x: event.locationInWindow.x, y: frame.height - event.locationInWindow.y)
