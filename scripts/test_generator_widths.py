@@ -2,7 +2,9 @@ import io
 import json
 import subprocess
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from concurrent.futures import wait
+from contextlib import ExitStack, contextmanager, redirect_stdout
+from threading import Event, current_thread
 from unittest.mock import patch
 
 import generator_widths as widths
@@ -24,6 +26,7 @@ class SimulatorStartupTests(unittest.TestCase):
         stack.enter_context(redirect_stdout(self.log))
         stack.enter_context(patch.object(widths.time, "monotonic", lambda: self.now))
         stack.enter_context(patch.object(widths.subprocess, "run", self.simulate))
+        stack.enter_context(patch.object(widths, "wait", lambda futures, timeout: wait(futures)))
 
     def simulate(self, command, *, check, stdout, stderr, timeout):
         self.assertEqual(command[:2], ["xcrun", "simctl"])
@@ -36,6 +39,8 @@ class SimulatorStartupTests(unittest.TestCase):
         response = self.responses.get(stage)
         if isinstance(response, list):
             response = response.pop(0)
+        if callable(response):
+            response = response()
         if isinstance(response, Exception):
             raise response
         return subprocess.CompletedProcess(command, 0, stdout=response)
@@ -63,6 +68,60 @@ class SimulatorStartupTests(unittest.TestCase):
             (["bootstatus", PRIMARY], 180),
             (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
         ])
+        self.assertIn("iPhone ready in 8.000s", self.log.getvalue())
+
+    @contextmanager
+    def overlapping_primary(self, *, identity=PRIMARY.encode(), status=b"private output", duration=30):
+        started = Event()
+        release = Event()
+        self.elapsed = {"boot": 3, "getenv": duration}
+
+        def observe():
+            self.observer = current_thread()
+            started.set()
+            self.assertTrue(release.wait(5))
+            return status
+
+        def reach_window(futures, timeout):
+            self.assertTrue(started.wait(5))
+            self.assertEqual(timeout, 147)
+            self.now += timeout
+            return wait(futures, timeout=0)
+
+        def identify():
+            self.assertTrue(started.is_set())
+            release.set()
+            return identity
+
+        self.responses.update(bootstatus=observe, getenv=identify)
+        with patch.object(widths, "wait", reach_window):
+            yield
+        self.assertFalse(self.observer.is_alive())
+        self.assertEqual(self.calls, [
+            (["boot", PRIMARY], 180),
+            (["bootstatus", PRIMARY], 177),
+            (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
+        ])
+
+    def test_slow_primary_readiness_overlaps_identity_until_the_deadline(self):
+        with self.overlapping_primary():
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertIn("iPhone ready in 180.000s", self.log.getvalue())
+
+    def test_primary_rejects_migration_failure_after_identity_started(self):
+        with self.overlapping_primary(status=b"Data Migration Failed"):
+            with self.assertRaisesRegex(ValueError, "Incomplete simulator boot"):
+                widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+
+    def test_primary_joins_readiness_even_if_overlapping_identity_fails(self):
+        with self.overlapping_primary(identity=SECONDARY.encode()):
+            with self.assertRaisesRegex(ValueError, "Unexpected simulator"):
+                widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+
+    def test_overlapping_primary_checks_reject_late_success(self):
+        with self.overlapping_primary(duration=31):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                widths.boot_phone(PRIMARY, "Shutdown", primary=True)
 
     def test_unexpected_state_or_invalid_target_stops_before_any_command(self):
         for phone, state in [(PRIMARY, "private output"), (PRIMARY, None), ("booted", "Shutdown")]:

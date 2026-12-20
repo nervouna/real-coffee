@@ -7,11 +7,13 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from uuid import UUID
 
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
 BOOT_TIMEOUT = 180
+IDENTITY_TIMEOUT = 30
 UI = "RealCoffeeiOSUITests"
 GENERATOR = "iOSGeneratorStableLayoutTests"
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
@@ -245,7 +247,7 @@ def validate_phone(phone):
 
 
 def check_identity(phone, deadline):
-    identity = simctl("getenv", phone, "SIMULATOR_UDID", timeout=30, deadline=deadline)
+    identity = simctl("getenv", phone, "SIMULATOR_UDID", timeout=IDENTITY_TIMEOUT, deadline=deadline)
     if identity.strip() != phone.encode("ascii"):
         print("iPhone identity mismatch")
         raise ValueError("Unexpected simulator")
@@ -256,6 +258,17 @@ def check_readiness(phone, deadline):
     if b"Data Migration Failed" in status:
         print("iPhone migration failed")
         raise ValueError("Incomplete simulator boot")
+
+
+def check_primary_startup(phone, deadline):
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        readiness = executor.submit(check_readiness, phone, deadline)
+        until_identity = deadline - IDENTITY_TIMEOUT - time.monotonic()
+        wait([readiness], timeout=max(0, until_identity))
+        if readiness.done():
+            readiness.result()
+        check_identity(phone, deadline)
+        readiness.result()
 
 
 def boot_phone(phone, state, *, primary):
@@ -269,8 +282,7 @@ def boot_phone(phone, state, *, primary):
     if state == "Shutdown":
         simctl("boot", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
     if primary:
-        check_readiness(phone, deadline)
-        check_identity(phone, deadline)
+        check_primary_startup(phone, deadline)
     else:
         check_identity(phone, deadline)
         check_readiness(phone, deadline)
