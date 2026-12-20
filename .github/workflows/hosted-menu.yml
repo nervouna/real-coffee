@@ -1,0 +1,96 @@
+name: Hosted menu
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/hosted-menu.yml
+      - apple/hosted-menu.yml
+      - apple/HostedMenuHost/**
+      - apple/HostedMenuTests/**
+      - apple/RealCoffeeApp/Views/ItemDetailView.swift
+
+permissions:
+  contents: read
+
+jobs:
+  hosted-menu:
+    if: github.repository == 'nervouna/real-coffee' && github.event.pull_request.head.repo.full_name == github.repository && endsWith(github.head_ref, '-hosted-menu')
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: 'false'
+      - run: brew install xcodegen
+      - run: nice -n 15 ./scripts/build-apple-rust.sh --macos
+      - name: Exercise native secondary clicks and Escape
+        shell: bash
+        env:
+          RC_MENU_INPUT: enabled
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          git cat-file commit HEAD | grep -E '^(tree|parent) [0-9a-f]{40}$'
+          echo "head=$HEAD_SHA integration=$GITHUB_SHA runner=$RUNNER_OS job=$GITHUB_JOB attempt=$GITHUB_RUN_ATTEMPT"
+          umask 077
+          RC_MENU_DIRECTORY="$(mktemp -d "$RUNNER_TEMP/rc-menu.XXXXXXXX")"
+          export RC_MENU_DIRECTORY
+          trap 'rm -rf -- "$RC_MENU_DIRECTORY"' EXIT
+          : > "$RC_MENU_DIRECTORY/events"
+          xcodegen generate --spec apple/hosted-menu.yml
+          status=0
+          nice -n 15 xcodebuild test -project apple/HostedMenu.xcodeproj -scheme HostedMenu \
+            -destination 'platform=macOS' -derivedDataPath "$RC_MENU_DIRECTORY/DerivedData" \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 180 \
+            CODE_SIGNING_ALLOWED=NO > "$RC_MENU_DIRECTORY/test.log" 2>&1 || status=$?
+          python3 - "$status" <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(os.environ["RC_MENU_DIRECTORY"])
+          lines = (root / "events").read_text().splitlines()
+          region = r"(username|(?:masked|revealed)-(?:label|value|gap))"
+          events = r"(sending|right-click|control-click|(?:large-type|text|other) escape-sending)"
+          outcomes = r"((?:large-type|text|other) escape-dismissed|none dispatch-complete)"
+          expected = {"username"}
+          for state in ("masked", "revealed"):
+              for part in ("label", "value", "gap"):
+                  expected.add(f"{state}-{part}")
+          for line in lines:
+              if line in ("RC_MENU prerequisites refused-unsafe-input", "RC_MENU host launching", "RC_MENU host focus-lost",
+                          "RC_MENU masked locating", "RC_MENU revealed locating", "RC_MENU host terminated"):
+                  print(line)
+              if re.fullmatch(rf"RC_MENU {region} {events}", line):
+                  print(line)
+              result = re.fullmatch(rf"RC_MENU {region} {outcomes}", line)
+              if result:
+                  print(line)
+                  expected.remove(result[1])
+          if int(sys.argv[1]):
+              log = (root / "test.log").read_text(errors="replace")
+              if re.search(r"(?i)not authorized|accessibility permission|not permitted to (control|send)", log):
+                  print("RC_MENU host permission-denied")
+              elif re.search(r"(?i)timed out|timeout exceeded|execution time allowance", log):
+                  print("RC_MENU host timeout")
+              elif "** TEST BUILD FAILED **" in log or "Testing cancelled because the build failed" in log:
+                  print("RC_MENU host build-failed")
+              else:
+                  print("RC_MENU host test-failed")
+              sys.exit(int(sys.argv[1]))
+          if expected or not lines or lines[-1] != "RC_MENU host terminated":
+              sys.exit("RC_MENU host incomplete")
+          PY
