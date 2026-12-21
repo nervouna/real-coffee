@@ -64,18 +64,67 @@ jobs:
         run: sudo xcode-select -s /Applications/Xcode_26.6.app
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
+          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install xcodegen
         run: brew install xcodegen
-      - run: ./scripts/build-apple-rust.sh --macos
-      - run: swift test --package-path apple/Packages/RealCoffeeKit
+      - run: ./scripts/build-apple-rust.sh --all
       - run: xcodegen generate --spec apple/project.yml
+      - name: Stage generated Apple inputs
+        run: &copy-apple-inputs |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 - <<'INPUTS'
+          import os
+          import shutil
+          from pathlib import Path
+
+          apple = Path.cwd() / "apple"
+          stage = Path(os.environ["RUNNER_TEMP"]).resolve() / "apple-inputs"
+          if os.environ["GITHUB_JOB"] == "macos":
+              stage.mkdir()
+              source, destination = apple, stage
+          else:
+              source, destination = stage, apple
+
+          framework = Path(".rust-artifacts/RealCoffeeFFI.xcframework")
+          project = Path("RealCoffee.xcodeproj")
+          files = [
+              framework / "Info.plist",
+              Path("Packages/RealCoffeeKit/Sources/RealCoffeeKit/generated/rc_ffi.swift"),
+              project / "project.pbxproj",
+              project / "project.xcworkspace/contents.xcworkspacedata",
+              project / "xcshareddata/xcschemes/RealCoffee.xcscheme",
+              project / "xcshareddata/xcschemes/RealCoffeeiOS.xcscheme",
+          ]
+          for variant in ("macos-arm64", "ios-arm64", "ios-arm64_x86_64-simulator"):
+              for name in ("librc_ffi.a", "Headers/RealCoffeeFFI.h", "Headers/module.modulemap"):
+                  files.append(framework / variant / name)
+
+          for relative in files:
+              path = source / relative
+              target = destination / relative
+              if path.resolve(strict=True) != path or not path.is_file() or not path.stat().st_size:
+                  raise SystemExit(f"Invalid generated input: {relative}")
+              if target.resolve() != target or target.exists():
+                  raise SystemExit(f"Unexpected destination: {relative}")
+              target.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(path, target)
+              print(relative)
+          INPUTS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: &apple-artifact apple-inputs-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/apple-inputs
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+      - run: swift test --package-path apple/Packages/RealCoffeeKit
       - run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
   ios:
-    needs: changes
+    needs: [changes, macos]
     env:
       IOS_XCODE_APP: /Applications/Xcode_26.6.app
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true') }}
@@ -89,14 +138,13 @@ jobs:
         id: runtime_cache
         timeout-minutes: 5
         run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Install xcodegen
-        run: brew install xcodegen
+          name: *apple-artifact
+          path: ${{ runner.temp }}/apple-inputs
+          digest-mismatch: error
+      - name: Install generated Apple inputs
+        run: *copy-apple-inputs
       - name: Select iPhone simulator
         id: sim
         shell: bash
@@ -170,8 +218,6 @@ jobs:
           except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
               sys.exit("Primary iPhone startup failed")
           '
-      - run: ./scripts/build-apple-rust.sh --ios
-      - run: xcodegen generate --spec apple/project.yml
       - name: Test RealCoffeeKit on iOS Simulator
         working-directory: apple/Packages/RealCoffeeKit
         run: >-
