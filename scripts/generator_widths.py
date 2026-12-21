@@ -8,7 +8,9 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from select import select
 from threading import Event
@@ -319,7 +321,103 @@ class IdentityLaunchExpired(subprocess.TimeoutExpired):
     pass
 
 
-def run_primary_identity(args, started, cutoff, env):
+def unique_log_fields(fields):
+    record = dict(fields)
+    if len(record) != len(fields):
+        raise ValueError("Duplicate log field")
+    return record
+
+
+def log_time():
+    try:
+        return time.time()
+    except OSError:
+        return 0
+
+
+@dataclass
+class IdentityLog:
+    path: str
+    pid: int = 0
+    start: float = 0
+    end: float = 0
+
+    def matches(self, record):
+        if not isinstance(record, dict) or record.get("eventType") != "logEvent":
+            return False
+        for pid in (record["processID"], record.get("processIdentifier", self.pid), record.get("pid", self.pid)):
+            if type(pid) is not int or pid != self.pid:
+                return False
+        if record.get("process", "simctl") != "simctl" or record["processImagePath"] != self.path:
+            return False
+        stamp = datetime.strptime(record["timestamp"], "%Y-%m-%d %H:%M:%S.%f%z")
+        return self.start <= stamp.timestamp() < self.end and isinstance(record["eventMessage"], str)
+
+    def classify(self, data, deadline):
+        patterns = {
+            "service connection": r"\bconnect(?:ion|ing|ed)?\b.*\bCoreSimulatorService\b",
+            "device lookup": r"\b(?:device lookup|looking up device|deviceWithUDID)\b",
+            "spawn": r"\b(?:posix_)?spawn(?:ed|ing)?\b",
+            "IPC timeout": r"\b(?:XPC|IPC)\b.*\b(?:timeout|timed out)\b",
+        }
+        observed = set()
+        for line in data.splitlines():
+            if time.monotonic() > deadline:
+                return "unavailable"
+            try:
+                record = json.loads(line, object_pairs_hook=unique_log_fields)
+                if not self.matches(record):
+                    continue
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            for category, pattern in patterns.items():
+                if re.search(pattern, record["eventMessage"], re.I):
+                    observed.add(category)
+            if record.get("messageType") in ("Error", "Fault"):
+                observed.add("error")
+        return ", ".join(key for key in (*patterns, "error") if key in observed) or "unclassified"
+
+    def activity(self):
+        if type(self.pid) is not int or self.pid <= 0:
+            return "unavailable"
+        if not 0 < self.start < self.end <= time.time() <= self.start + 60:
+            return "unavailable"
+        reference = datetime(2001, 1, 1, tzinfo=timezone.utc).timestamp()
+        predicate = (
+            f"processIdentifier == {self.pid} AND processImagePath == {json.dumps(self.path)} "
+            f'AND date >= CAST({self.start - reference:.9f}, "NSDate") '
+            f'AND date < CAST({self.end - reference:.9f}, "NSDate")'
+        )
+        command = [
+            "/usr/bin/log", "show", "--style", "ndjson", "--info", "--debug",
+            "--last", "1m", "--predicate", predicate,
+        ]
+        deadline = time.monotonic() + 10
+        with subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}
+        ) as reader:
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return "unavailable"
+                data, _ = reader.communicate(timeout=remaining)
+            finally:
+                if reader.poll() is None:
+                    reader.kill()
+        if reader.returncode != 0 or time.monotonic() > deadline:
+            return "unavailable"
+        return self.classify(data, deadline)
+
+    def report(self):
+        try:
+            activity = self.activity()
+        except Exception:
+            activity = "unavailable"
+        with suppress(OSError, ValueError):
+            print(f"Identity log: {activity}")
+
+
+def run_primary_identity(args, started, cutoff, env, log):
     launched = None
     expired = None
     child = "unavailable"
@@ -331,6 +429,8 @@ def run_primary_identity(args, started, cutoff, env):
             cleanup.callback(process.wait)
             cleanup.callback(process.stdout.close)
             try:
+                if log is not None:
+                    log.start = log_time()
                 launched = time.monotonic()
                 remaining = cutoff - launched
                 if remaining <= 0:
@@ -338,6 +438,8 @@ def run_primary_identity(args, started, cutoff, env):
                 output, _ = process.communicate(timeout=remaining)
             except subprocess.TimeoutExpired as error:
                 expired = error
+                if log is not None:
+                    log.end = log_time()
                 raise
             finally:
                 finished = launched if isinstance(expired, IdentityLaunchExpired) else time.monotonic()
@@ -346,6 +448,10 @@ def run_primary_identity(args, started, cutoff, env):
                 finally:
                     if child != "exited":
                         process.kill()
+    except subprocess.TimeoutExpired:
+        if log is not None and child == "running" and process.returncode is not None:
+            log.pid = process.pid
+        raise
     except OSError as error:
         if expired is None:
             raise
@@ -377,16 +483,24 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
             print(f"Boot deadline reached before simctl {command}")
             raise subprocess.TimeoutExpired(command, 0)
     result = None
+    log = None
     try:
         launcher = [executable.path] if executable is not None else ["xcrun", "simctl"]
         args = [*launcher, command, *arguments]
         if observer is not None:
             result = observer.run(args, deadline, timeout)
         elif executable is not None:
+            if (
+                sys.platform == "darwin"
+                and os.environ.get("GITHUB_ACTIONS") == "true"
+                and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+                and os.environ.get("RUNNER_OS") == "macOS"
+            ):
+                log = IdentityLog(executable.path)
             cutoff = started + timeout
             if deadline is not None:
                 cutoff = min(cutoff, deadline)
-            result = run_primary_identity(args, started, cutoff, executable.env)
+            result = run_primary_identity(args, started, cutoff, executable.env, log)
         else:
             result = subprocess.run(
                 args,
@@ -407,6 +521,8 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
             if isinstance(error, IdentityLaunchExpired):
                 cause = "launch exhausted"
             print(f"Identity timeout: {cause}, {identity_output(arguments[0], error.output)}")
+            if log is not None:
+                log.report()
         raise
     except (OSError, subprocess.CalledProcessError):
         print(f"simctl {command} failed after {time.monotonic() - started:.3f}s")

@@ -69,6 +69,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.identity.communicate.side_effect = self.communicate_identity
         self.identity.wait.side_effect = self.reap_identity
         self.launch_identity = MagicMock(side_effect=self.create_identity)
+        self.show = MagicMock()
         stack.enter_context(patch.object(widths.subprocess, "Popen", self.start_process))
         stack.enter_context(patch.object(widths, "select", self.readable))
         stack.enter_context(patch.object(widths, "Event", self.new_signal))
@@ -96,10 +97,14 @@ class SimulatorStartupTests(unittest.TestCase):
 
     def reap_identity(self):
         self.now += self.elapsed.get("cleanup", 0)
+        if self.identity.returncode is None and self.identity.kill.called:
+            self.identity.returncode = -9
         return self.identity.returncode
 
     def start_process(self, command, *, stdout, stderr, stdin=None, bufsize=None, env=None):
         self.assertIs(widths.os.environ, self.parent)
+        if command[0] == "/usr/bin/log":
+            return self.show(command, stdin=stdin, stdout=stdout, stderr=stderr, env=env)
         if command[1] == "getenv":
             self.assertEqual(env, self.expected_env)
             self.assertEqual(command, [str(self.tool), "getenv", PRIMARY, "SIMULATOR_UDID"])
@@ -529,6 +534,161 @@ class SimulatorStartupTests(unittest.TestCase):
             widths.boot_phone(PRIMARY, "Booted", primary=True)
         self.assert_identity_cleanup(killed=False)
         self.assertNotIn("iPhone ready", self.log.getvalue())
+
+    @contextmanager
+    def hosted_query(self):
+        self.runner.update(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="macOS")
+        self.identity.pid = 43210
+        self.elapsed = {"launch": 2, "getenv": 28, "cleanup": 3}
+        self.expired = subprocess.TimeoutExpired("private output", 28)
+        self.responses["getenv"] = self.expired
+        reader = self.show.return_value
+        reader.__enter__.return_value = reader
+        reader.returncode = 0
+        reader.communicate.return_value = (b"", None)
+        with patch.object(widths, "sys", SimpleNamespace(platform="darwin")), redirect_stderr(self.log):
+            with patch.object(widths.time, "time", lambda: 1704067200.25 + self.now - 1000):
+                yield reader
+
+    def record(self, message, **fields):
+        record = {
+            "processID": 43210, "processImagePath": str(self.tool), "eventType": "logEvent",
+            "timestamp": "2024-01-01 08:00:10.123456+0800", "eventMessage": message,
+        }
+        record.update(fields)
+        return json.dumps(record).encode() + b"\n"
+
+    def assert_hosted_timeout(self, activity):
+        start = self.log.tell()
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            widths.boot_phone(PRIMARY, "Booted", primary=True)
+        self.assertIs(caught.exception, self.expired)
+        self.assertEqual(self.log.getvalue()[start:].splitlines()[-3:], [
+            "simctl getenv timed out after 33.000s (limit 30s)",
+            "Identity timeout: wait expired, no stdout observed",
+            f"Identity log: {activity}",
+        ])
+        self.assertNotIn("43210", self.log.getvalue())
+
+    def test_hosted_identity_log_scopes_one_read_after_reaping_and_preserves_timing(self):
+        with self.hosted_query() as reader:
+            def show(*args, **kwargs):
+                self.assert_identity_cleanup(killed=True)
+                self.assertEqual(self.identity.returncode, -9)
+                self.now += 2
+                return reader
+
+            self.show.side_effect = show
+            data = (
+                self.record(f"activating connection: name=com.apple.CoreSimulator.CoreSimulatorService {PRIMARY}")
+                + self.record("device lookup private output", timestamp="2024-01-01 00:00:02.250001+0000")
+                + self.record(f"posix_spawn {SECONDARY}")
+                + self.record("XPC request timed out", messageType="Error", timestamp="2024-01-01 00:00:30.249999+0000")
+                + self.record("spawn private output")
+            )
+            reader.communicate.return_value = (data, None)
+            self.assert_hosted_timeout("service connection, device lookup, spawn, IPC timeout, error")
+            self.show.assert_called_once_with([
+                "/usr/bin/log", "show", "--style", "ndjson", "--info", "--debug",
+                "--last", "1m", "--predicate",
+                f'processIdentifier == 43210 AND processImagePath == "{self.tool}" '
+                'AND date >= CAST(725760002.250000000, "NSDate") AND date < CAST(725760030.250000000, "NSDate")',
+            ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={})
+            reader.communicate.assert_called_once_with(timeout=8)
+            reader.__exit__.assert_called_once()
+
+    def test_hosted_identity_log_rejects_reused_pid_other_images_and_malformed_records(self):
+        with self.hosted_query() as reader:
+            data = b"\xffprivate output\nnull\n{}\n" + self.record("private output")
+            data += self.record("spawn").replace(b"{", b'{"processID": 123,')
+            for fields in (
+                {"processID": 43211}, {"processID": "43210"}, {"processID": 43210.0},
+                {"processIdentifier": 43211}, {"pid": 43211}, {"process": "other"},
+                {"processImagePath": "/other/simctl"},
+                {"processImagePath": None}, {"eventType": "lossEvent"}, {"timestamp": None},
+                {"timestamp": "2024-01-01 00:00:10.000000"}, {"timestamp": "private output"},
+                {"timestamp": "2024-01-01 00:00:02.249999+0000"},
+                {"timestamp": "2024-01-01 00:00:30.250001+0000"},
+                {"timestamp": "2024-01-01 00:00:32.000000+0000"},
+            ):
+                data += self.record("spawn private output", messageType="Error", **fields)
+            reader.communicate.return_value = (data + self.record(["spawn"]), None)
+            self.assert_hosted_timeout("unclassified")
+            self.show.assert_called_once()
+
+    def test_hosted_identity_log_failure_preserves_original_timeout(self):
+        with self.hosted_query() as reader:
+            for failure in (PermissionError("private output"), RuntimeError("private output"), None):
+                with self.subTest(error=type(failure)):
+                    self.show.reset_mock()
+                    self.show.side_effect = failure
+                    reader.returncode = 1
+                    reader.communicate.return_value = (self.record("spawn private output"), None)
+                    self.assert_hosted_timeout("unavailable")
+                    self.show.assert_called_once()
+
+    def test_hosted_identity_log_timeout_discards_partial_records_and_reaps_reader(self):
+        with self.hosted_query() as reader:
+            reader.poll.return_value = None
+            reader.communicate.side_effect = subprocess.TimeoutExpired("private output", 10, self.record("spawn"))
+            self.assert_hosted_timeout("unavailable")
+            self.show.assert_called_once()
+            reader.communicate.assert_called_once_with(timeout=10)
+            reader.kill.assert_called_once_with()
+            reader.__exit__.assert_called_once()
+
+    def test_hosted_identity_log_requires_live_child_valid_pid_and_successful_reap(self):
+        with self.hosted_query():
+            for pid in (None, 0, -1, True, "43210"):
+                self.identity.pid = pid
+                self.assert_hosted_timeout("unavailable")
+            self.identity.pid = 43210
+
+            def exited():
+                self.identity.returncode = 0
+                return self.expired
+
+            self.responses["getenv"] = exited
+            self.assert_hosted_timeout("unavailable")
+            self.responses["getenv"] = self.expired
+            self.identity.wait.side_effect = OSError("private output")
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                widths.boot_phone(PRIMARY, "Booted", primary=True)
+            self.assertIs(caught.exception, self.expired)
+            self.show.assert_not_called()
+
+    def test_hosted_identity_log_skips_uncertain_clock_and_exhausted_reader_launch(self):
+        with self.hosted_query() as reader:
+            with patch.object(widths.time, "time", side_effect=OSError("private output")):
+                self.assert_hosted_timeout("unavailable")
+            self.show.assert_not_called()
+
+            def slow_launch(*args, **kwargs):
+                self.now += 10
+                return reader
+
+            self.show.side_effect = slow_launch
+            reader.poll.return_value = None
+            self.assert_hosted_timeout("unavailable")
+            self.show.assert_called_once()
+            reader.communicate.assert_not_called()
+            reader.kill.assert_called_once_with()
+            reader.__exit__.assert_called_once()
+
+    def test_identity_log_absent_on_success_secondary_timeout_and_nonhosted_run(self):
+        with self.hosted_query():
+            self.elapsed.clear()
+            self.responses["getenv"] = PRIMARY.encode()
+            widths.boot_phone(PRIMARY, "Booted", primary=True)
+            self.responses["getenv"] = self.expired
+            self.elapsed["getenv"] = 30
+            with self.assertRaises(subprocess.TimeoutExpired):
+                widths.boot_phone(SECONDARY, "Shutdown", primary=False)
+            self.runner["RUNNER_ENVIRONMENT"] = "self-hosted"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                widths.boot_phone(PRIMARY, "Booted", primary=True)
+            self.show.assert_not_called()
+            self.assertNotIn("Identity log:", self.log.getvalue())
 
     def test_observer_fails_while_identity_child_is_exiting(self):
         finished = Event()
