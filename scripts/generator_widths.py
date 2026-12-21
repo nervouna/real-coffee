@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from select import select
 from uuid import UUID
+from xml.parsers.expat import ExpatError
 
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
 BOOT_TIMEOUT = 180
@@ -192,6 +193,9 @@ def report(result, nodes, expected, primary, output):
     if not primary and any(node["nodeType"] == "Unit test bundle" and node.get("children") for node in walk(nodes)):
         print("Unexpected secondary unit tests")
         valid = False
+    if not primary and sum(node["nodeType"] == "Test Case" for node in walk(nodes)) != len(expected):
+        print("Unexpected secondary test count")
+        valid = False
     for target in targets:
         kind = "UI test bundle" if target == UI else "Unit test bundle"
         bundles = [
@@ -243,16 +247,31 @@ def report(result, nodes, expected, primary, output):
     return valid, width
 
 
+def xcodebuild(command):
+    action = command[1]
+    command.append("CODE_SIGNING_ALLOWED=NO")
+    started = time.monotonic()
+    try:
+        output = subprocess.DEVNULL if action == "build-for-testing" else subprocess.PIPE
+        process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT)
+    except OSError:
+        print(f"xcodebuild {action} failed after {time.monotonic() - started:.3f}s")
+        raise
+    if action != "test":
+        print(f"xcodebuild {action} completed in {time.monotonic() - started:.3f}s")
+    print(f"xcodebuild exit {process.returncode}")
+    return process
+
+
 def run_tests(command, phone, model, expected=None):
     code = 0
     try:
         validate_phone(phone)
         with tempfile.TemporaryDirectory() as directory:
             result = Path(directory) / "tests.xcresult"
-            command.extend(["-resultBundlePath", result, "CODE_SIGNING_ALLOWED=NO"])
-            process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            command.extend(["-resultBundlePath", result])
+            process = xcodebuild(command)
             code = process.returncode
-            print(f"xcodebuild exit {code}")
             if code and expected is not None:
                 locations = re.findall(rb"iOSGeneratorStableLayoutTests\.swift:(\d{1,5}):(?:\d+:)? error:", process.stdout)
                 for line in sorted(set(locations)):
@@ -281,18 +300,29 @@ def run_kit():
     return code
 
 
-def run(phone, expected, primary):
-    if not phone:
-        print("Missing required iPhone on the primary runtime")
-        return 1, None
+def app_command(action, phone, derived):
     command = [
-        "xcodebuild", "test", "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffeeiOS",
-        "-destination", f"id={phone}", "-derivedDataPath", DERIVED_DATA,
+        "xcodebuild", action, "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffeeiOS",
+        "-destination", f"id={phone}", "-derivedDataPath", derived,
         "-jobs", "2", "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
         "-default-test-execution-time-allowance", "60", "-maximum-test-execution-time-allowance", "180",
     ]
-    if not primary:
-        command.append(f"-only-testing:{UI}/{GENERATOR}")
+    if action != "test":
+        command.extend(["-configuration", "Debug", f"-only-testing:{UI}/{GENERATOR}"])
+    return command
+
+
+def build_secondary(phone, derived):
+    command = app_command("build-for-testing", phone, derived)
+    xcodebuild(command).check_returncode()
+
+
+def run(phone, expected, primary, derived):
+    if not phone:
+        print("Missing required iPhone on the primary runtime")
+        return 1, None
+    action = "test" if primary else "test-without-building"
+    command = app_command(action, phone, derived)
     model = PRIMARY_MODEL if primary else SECONDARY_MODEL
     return run_tests(command, phone, model, expected)
 
@@ -512,10 +542,13 @@ def simctl(command, *arguments, timeout):
     except subprocess.TimeoutExpired:
         print(f"simctl {command} timed out after {time.monotonic() - started:.3f}s (limit {timeout}s)")
         raise
-    except (OSError, subprocess.CalledProcessError):
+    except subprocess.CalledProcessError as error:
+        print(f"simctl {command} failed after {time.monotonic() - started:.3f}s (exit {error.returncode})")
+        raise
+    except OSError:
         print(f"simctl {command} failed after {time.monotonic() - started:.3f}s")
         raise
-    print(f"simctl {command} completed in {time.monotonic() - started:.3f}s")
+    print(f"simctl {command} completed in {time.monotonic() - started:.3f}s (exit {result.returncode})")
     return result.stdout
 
 
@@ -603,10 +636,19 @@ def simulator_states(primary, secondary):
     return first["state"], second["state"]
 
 
-def start_secondary_fixture(secondary):
-    app = DERIVED_DATA / "Build/Products/Debug-iphonesimulator/RealCoffeeiOS.app"
-    with (app / "Info.plist").open("rb") as stream:
-        info = plistlib.load(stream)
+def start_secondary_fixture(secondary, derived):
+    app = derived / "Build/Products/Debug-iphonesimulator/RealCoffeeiOS.app"
+    executable = app / "RealCoffeeiOS"
+    plist = app / "Info.plist"
+    if app.resolve() != app or executable.is_symlink() or plist.is_symlink():
+        raise ValueError("Unexpected iOS app location")
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise ValueError("Missing iOS app executable")
+    try:
+        with plist.open("rb") as stream:
+            info = plistlib.load(stream)
+    except (ExpatError, IndexError) as error:
+        raise ValueError("Invalid iOS app metadata") from error
     bundle = "io.damao.realcoffee.ios"
     if info["CFBundleIdentifier"] != bundle or info["CFBundleExecutable"] != "RealCoffeeiOS":
         raise ValueError("Unexpected iOS app")
@@ -628,7 +670,7 @@ def validate_phone(phone):
         raise ValueError("Invalid simulator identifier")
 
 
-def prepare_secondary(primary, secondary):
+def prepare_secondary(primary, secondary, derived):
     print("Checking primary and secondary iPhone states")
     primary_state, secondary_state = simulator_states(primary, secondary)
     if primary_state == "Booted":
@@ -640,31 +682,37 @@ def prepare_secondary(primary, secondary):
         raise ValueError("Unexpected simulator state")
     print("Primary iPhone shut down, waiting for secondary iPhone boot")
     boot_phone(secondary, secondary_state, primary=False)
-    start_secondary_fixture(secondary)
+    build_secondary(secondary, derived)
+    start_secondary_fixture(secondary, derived)
 
 
 def main():
     expected = expected_cases()
     primary = os.environ["PRIMARY"]
     print("Primary iPhone")
-    status, first = run(primary, expected, primary=True)
+    status, first = run(primary, expected, primary=True, derived=DERIVED_DATA)
     if os.environ["SECOND_WIDTH"] == "false":
         return status
     secondary = os.environ["SECONDARY"]
+    other = 0
     try:
         if UUID(primary) == UUID(secondary):
             print("Expected two distinct iPhones on the primary runtime")
             return status or 1
-        prepare_secondary(primary, secondary)
+        with tempfile.TemporaryDirectory() as directory:
+            derived = Path(directory).resolve(strict=True)
+            prepare_secondary(primary, secondary, derived)
+            print("Secondary iPhone")
+            other, second = run(secondary, REQUIRED, primary=False, derived=derived)
     except subprocess.TimeoutExpired:
         print("Simulator transition timed out")
-        return status or 1
+        return status or other or 1
+    except subprocess.CalledProcessError as error:
+        print("Simulator transition failed")
+        return status or other or error.returncode or 1
     except EVIDENCE_ERRORS:
         print("Simulator transition failed")
-        return status or 1
-    print("Secondary iPhone")
-    generator = {name for name in expected if name.startswith(f"{GENERATOR}/")}
-    other, second = run(secondary, generator, primary=False)
+        return status or other or 1
     if not first or not second or first == second:
         print("Expected different logical widths")
         return status or other or 1
