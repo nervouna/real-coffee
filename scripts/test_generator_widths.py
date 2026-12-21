@@ -102,6 +102,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.child.wait.side_effect = self.wait
         self.launch = stack.enter_context(patch.object(widths.subprocess, "Popen", side_effect=self.start_process))
         self.select = stack.enter_context(patch.object(widths, "select", side_effect=self.readable))
+        self.build = stack.enter_context(patch.object(widths, "build_secondary"))
         self.fixture = stack.enter_context(patch.object(widths, "start_secondary_fixture"))
 
     def tearDown(self):
@@ -214,11 +215,13 @@ class SimulatorStartupTests(unittest.TestCase):
         if "list" not in self.responses:
             self.responses["list"] = [json.dumps(inventory("Booted")), json.dumps(inventory())]
         if error is None:
-            widths.prepare_secondary(PRIMARY, SECONDARY)
-            self.fixture.assert_called_once_with(SECONDARY)
+            widths.prepare_secondary(PRIMARY, SECONDARY, self.root)
+            self.build.assert_called_once_with(SECONDARY, self.root)
+            self.fixture.assert_called_once_with(SECONDARY, self.root)
         else:
             with self.assertRaises(error):
-                widths.prepare_secondary(PRIMARY, SECONDARY)
+                widths.prepare_secondary(PRIMARY, SECONDARY, self.root)
+            self.build.assert_not_called()
             self.fixture.assert_not_called()
             self.assertNotIn("iPhone ready", self.log.getvalue())
 
@@ -759,12 +762,14 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assert_closed(killed=False)
 
     def test_secondary_fixture_starts_only_after_monitor_and_terminal_are_closed(self):
-        def ready(target):
+        def ready(target, derived):
             self.assertEqual(target, SECONDARY)
+            self.assertEqual(derived, self.root)
             self.assert_closed(killed=False)
             self.assertEqual(self.child.returncode, 0)
             self.assertIn("iPhone ready", self.log.getvalue())
 
+        self.build.side_effect = ready
         self.fixture.side_effect = ready
         self.responses["list"] = json.dumps(inventory())
         self.secondary(OTHER_HEADER, SYSTEM_APP, FINISHED)
@@ -1027,28 +1032,50 @@ class SelectionTests(unittest.TestCase):
         self.reject()
 
 
+def fixture_app(derived):
+    return derived / "Build/Products/Debug-iphonesimulator/RealCoffeeiOS.app"
+
+
+def fixture_info():
+    return {
+        "CFBundleIdentifier": "io.damao.realcoffee.ios",
+        "CFBundleExecutable": "RealCoffeeiOS",
+        "CFBundleSupportedPlatforms": ["iPhoneSimulator"],
+        "RCAllowStorageFallback": "YES",
+    }
+
+
 class FixtureTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        stack.enter_context(patch.object(widths, "DERIVED_DATA", root))
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.commands = stack.enter_context(patch.object(widths, "simctl"))
         self.sleep = stack.enter_context(patch.object(widths.time, "sleep"))
         self.bundle = "io.damao.realcoffee.ios"
-        self.app = root / "Build/Products/Debug-iphonesimulator/RealCoffeeiOS.app"
+        self.app = fixture_app(self.root)
         self.app.mkdir(parents=True)
-        self.info = {
-            "CFBundleIdentifier": self.bundle,
-            "CFBundleExecutable": "RealCoffeeiOS",
-            "CFBundleSupportedPlatforms": ["iPhoneSimulator"],
-            "RCAllowStorageFallback": "YES",
-        }
+        (self.app / "RealCoffeeiOS").touch(mode=0o755)
+        self.info = fixture_info()
         stack.enter_context(redirect_stdout(io.StringIO()))
 
     def start(self):
         (self.app / "Info.plist").write_bytes(plistlib.dumps(self.info))
-        widths.start_secondary_fixture(SECONDARY)
+        widths.start_secondary_fixture(SECONDARY, self.root)
+
+    def test_fixture_rejects_a_missing_executable_before_install(self):
+        (self.app / "RealCoffeeiOS").unlink()
+        with self.assertRaises(ValueError):
+            self.start()
+        self.commands.assert_not_called()
+
+    def test_fixture_rejects_links_to_previous_products(self):
+        previous = self.root / "Previous.app"
+        self.app.rename(previous)
+        self.app.symlink_to(previous)
+        with self.assertRaises(ValueError):
+            self.start()
+        self.commands.assert_not_called()
 
     def test_fixture_runs_only_the_synthetic_launch_with_bounded_commands(self):
         self.start()
@@ -1149,6 +1176,203 @@ def app_report(cases, udid, model, *, failed=None):
     return {"devices": [destination(udid, model)], "testNodes": bundles}
 
 
+class SecondaryBuildTests(unittest.TestCase):
+    stages = ["test", "boot", "build-for-testing", "install", "launch", "terminate", "test-without-building"]
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.log = io.StringIO()
+        stack.enter_context(redirect_stdout(self.log))
+        stack.enter_context(redirect_stderr(self.log))
+        self.primary = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.plist = plistlib.dumps(fixture_info())
+        self.write_app(self.primary)
+        self.derived = None
+        self.commands = {}
+        self.paths = []
+        self.steps = []
+        self.codes = {}
+        self.now = 0
+        self.produce_result = True
+        self.secondary = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
+        runner = {"PRIMARY": PRIMARY, "SECONDARY": SECONDARY, "SECOND_WIDTH": "true"}
+        stack.enter_context(patch.dict(os.environ, runner))
+        stack.enter_context(patch.object(widths, "DERIVED_DATA", self.primary))
+        stack.enter_context(patch.object(widths, "expected_cases", return_value=widths.REQUIRED))
+        stack.enter_context(patch.object(widths, "simulator_states", return_value=("Shutdown", "Shutdown")))
+        stack.enter_context(patch.object(widths, "boot_phone", side_effect=self.boot))
+        stack.enter_context(patch.object(widths.time, "monotonic", lambda: self.now))
+        self.sleep = stack.enter_context(patch.object(widths.time, "sleep"))
+        stack.enter_context(patch.object(widths.subprocess, "run", side_effect=self.execute))
+        stack.enter_context(patch.object(widths.subprocess, "check_output", side_effect=self.evidence))
+        activities = [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
+        stack.enter_context(patch.object(widths, "test_activities", side_effect=activities))
+
+    def tearDown(self):
+        for path in self.paths:
+            self.assertFalse(path.parent.exists())
+            self.assertNotIn(str(path.parent), self.log.getvalue())
+        if self.derived is not None:
+            self.assertFalse(self.derived.exists())
+            self.assertNotIn(str(self.derived), self.log.getvalue())
+        for value in (PRIMARY, SECONDARY, "private output", str(self.primary)):
+            self.assertNotIn(value, self.log.getvalue())
+
+    def write_app(self, derived):
+        app = fixture_app(derived)
+        app.mkdir(parents=True)
+        (app / "RealCoffeeiOS").touch(mode=0o755)
+        (app / "Info.plist").write_bytes(self.plist)
+
+    def boot(self, target, state, *, primary):
+        self.assertEqual((target, state, primary), (SECONDARY, "Shutdown", False))
+        self.steps.append("boot")
+
+    def execute(self, command, *, stdout, stderr, **options):
+        self.now += 2
+        if command[0] == "xcodebuild":
+            stage = command[1]
+            self.commands[stage] = command
+            if stage == "build-for-testing":
+                self.derived = command[command.index("-derivedDataPath") + 1]
+                self.assertNotEqual(self.derived, self.primary)
+                self.assertEqual(list(self.derived.iterdir()), [])
+                self.assertEqual(self.derived.stat().st_mode & 0o077, 0)
+                if self.plist is not None:
+                    self.write_app(self.derived)
+            else:
+                result = command[command.index("-resultBundlePath") + 1]
+                self.assertNotIn(result, self.paths)
+                self.assertFalse(result.exists())
+                self.paths.append(result)
+                if stage == "test" or self.produce_result:
+                    result.mkdir()
+        else:
+            self.assertEqual(command[:2], ["xcrun", "simctl"])
+            self.assertTrue(options["check"])
+            self.assertEqual((stdout, stderr), (subprocess.DEVNULL, subprocess.DEVNULL))
+            stage = command[2]
+            bundle = "io.damao.realcoffee.ios"
+            expected = {
+                "install": ([SECONDARY, fixture_app(self.derived)], 60),
+                "launch": ([SECONDARY, bundle, "-rcUITestFixture"], 60),
+                "terminate": ([SECONDARY, bundle], 30),
+            }
+            self.assertEqual((command[3:], options["timeout"]), expected[stage])
+        self.steps.append(stage)
+        code = self.codes.get(stage, 0)
+        if isinstance(code, Exception):
+            raise code
+        result = subprocess.CompletedProcess(command, code, stdout=b"private output")
+        if options.get("check"):
+            result.check_returncode()
+        return result
+
+    def evidence(self, command, *, stderr):
+        self.assertEqual(command[-1], self.paths[-1])
+        if len(self.paths) == 1:
+            return json.dumps(app_report(widths.REQUIRED, PRIMARY, "iPhone 17")).encode()
+        return json.dumps(self.secondary).encode()
+
+    def test_secondary_build_install_and_execution_use_the_same_fresh_products_once(self):
+        self.assertEqual(widths.main(), 0)
+        self.assertEqual(self.steps, self.stages)
+        self.sleep.assert_called_once_with(5)
+        self.assertEqual(self.commands["test"][1], "test")
+        self.assertIn(self.primary, self.commands["test"])
+        options = [
+            "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffeeiOS",
+            "-destination", f"id={SECONDARY}", "-derivedDataPath", self.derived,
+            "-jobs", "2", "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
+            "-default-test-execution-time-allowance", "60", "-maximum-test-execution-time-allowance", "180",
+            "-configuration", "Debug", "-only-testing:RealCoffeeiOSUITests/iOSGeneratorStableLayoutTests",
+        ]
+        self.assertEqual(self.commands["build-for-testing"], [
+            "xcodebuild", "build-for-testing", *options, "CODE_SIGNING_ALLOWED=NO",
+        ])
+        self.assertEqual(self.commands["test-without-building"], [
+            "xcodebuild", "test-without-building", *options, "-resultBundlePath", self.paths[1],
+            "CODE_SIGNING_ALLOWED=NO",
+        ])
+        for stage in self.stages[2:]:
+            self.assertIn(f"{stage} completed in 2.000s", self.log.getvalue())
+
+    def test_build_failure_blocks_even_a_valid_product(self):
+        self.codes["build-for-testing"] = 65
+        self.assertEqual(widths.main(), 65)
+        self.assertEqual(self.steps, self.stages[:3])
+        self.assertIn("xcodebuild exit 65", self.log.getvalue())
+
+    def test_disabled_secondary_keeps_primary_error_without_preparing_products(self):
+        self.codes["test"] = 65
+        with patch.dict(os.environ, SECOND_WIDTH="false"):
+            self.assertEqual(widths.main(), 65)
+        self.assertEqual(self.steps, ["test"])
+        self.sleep.assert_not_called()
+
+    def test_failed_build_launch_preserves_primary_failure(self):
+        self.codes = {"test": 74, "build-for-testing": OSError("private output")}
+        self.assertEqual(widths.main(), 74)
+        self.assertEqual(self.steps, self.stages[:3])
+
+    def test_successful_build_missing_the_app_cannot_install_the_primary_copy(self):
+        self.plist = None
+        self.assertEqual(widths.main(), 1)
+        self.assertEqual(self.steps, self.stages[:3])
+
+    def test_truncated_product_metadata_stops_before_install_without_a_traceback(self):
+        self.plist = b'<?xml version="1.0"?><plist><dict><key>private output'
+        self.assertEqual(widths.main(), 1)
+        self.assertEqual(self.steps, self.stages[:3])
+
+    def test_failed_install_never_launches_or_tests(self):
+        self.codes["install"] = 7
+        self.assertNotEqual(widths.main(), 0)
+        self.assertEqual(self.steps, self.stages[:4])
+        self.assertIn("exit 7", self.log.getvalue())
+        self.sleep.assert_not_called()
+
+    def test_install_timeout_keeps_the_primary_failure(self):
+        self.codes = {"test": 65, "install": subprocess.TimeoutExpired("private output", 60)}
+        self.assertEqual(widths.main(), 65)
+        self.assertEqual(self.steps, self.stages[:4])
+        self.assertIn("limit 60s", self.log.getvalue())
+
+    def test_failed_launch_terminates_without_testing(self):
+        self.codes["launch"] = 7
+        self.assertNotEqual(widths.main(), 0)
+        self.assertEqual(self.steps, self.stages[:6])
+        self.sleep.assert_not_called()
+
+    def test_failed_termination_prevents_testing(self):
+        self.codes["terminate"] = 7
+        self.assertNotEqual(widths.main(), 0)
+        self.assertEqual(self.steps, self.stages[:6])
+
+    def test_secondary_needs_a_fresh_result_even_after_successful_build(self):
+        self.produce_result = False
+        self.assertEqual(widths.main(), 1)
+        self.assertEqual(self.steps, self.stages)
+        self.assertIn("Missing test result", self.log.getvalue())
+
+    def test_nonzero_secondary_exit_wins_over_valid_evidence(self):
+        self.codes["test-without-building"] = 74
+        self.assertEqual(widths.main(), 74)
+        self.assertEqual(self.steps, self.stages)
+
+    def test_secondary_results_must_identify_the_build_destination(self):
+        self.secondary["devices"][0]["deviceId"] = PRIMARY
+        self.assertEqual(widths.main(), 1)
+        self.assertEqual(self.steps, self.stages)
+        self.assertIn("Test device ID mismatch", self.log.getvalue())
+
+    def test_secondary_success_cannot_override_a_primary_error(self):
+        self.codes["test"] = 65
+        self.assertEqual(widths.main(), 65)
+        self.assertEqual(self.steps, self.stages)
+
+
 class DestinationTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
@@ -1201,7 +1425,7 @@ class DestinationTests(unittest.TestCase):
     def app(self, data, primary=True):
         self.data = data
         target = PRIMARY if primary else SECONDARY
-        return widths.run(target, widths.REQUIRED, primary)
+        return widths.run(target, widths.REQUIRED, primary, widths.DERIVED_DATA)
 
     def test_kit_uses_private_current_result_and_original_command(self):
         self.assertEqual(self.kit(kit_report()), 0)
@@ -1421,6 +1645,23 @@ class DestinationTests(unittest.TestCase):
         result = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
         result["testNodes"].append(kit_bundle())
         self.assertEqual(self.app(result, primary=False)[0], 1)
+
+    def test_secondary_requires_only_the_three_generator_cases_once_each(self):
+        for fault in ("skip", "duplicate", "missing", "extra", "other bundle"):
+            with self.subTest(fault=fault):
+                result = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
+                cases = result["testNodes"][0]["children"]
+                if fault == "skip":
+                    cases[0]["result"] = "Skipped"
+                elif fault == "duplicate":
+                    cases.append(cases[0])
+                elif fault == "missing":
+                    cases.pop()
+                elif fault == "extra":
+                    cases.append(dict(cases[0], nodeIdentifier="private output"))
+                else:
+                    result["testNodes"].append({"nodeType": "UI test bundle", "name": "other", "children": cases})
+                self.assertEqual(self.app(result, primary=False)[0], 1)
 
     def test_missing_or_ambiguous_measured_width_fails_even_with_valid_identity(self):
         for data in (b"", b"Generator width 402 pt Generator width 440 pt"):
