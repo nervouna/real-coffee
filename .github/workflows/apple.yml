@@ -89,6 +89,14 @@ jobs:
         id: runtime_cache
         timeout-minutes: 5
         run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Install xcodegen
+        run: brew install xcodegen
       - name: Select iPhone simulator
         id: sim
         shell: bash
@@ -162,14 +170,6 @@ jobs:
           except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
               sys.exit("Primary iPhone startup failed")
           '
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Install xcodegen
-        run: brew install xcodegen
       - run: ./scripts/build-apple-rust.sh --ios
       - run: xcodegen generate --spec apple/project.yml
       - name: Test RealCoffeeKit on iOS Simulator
