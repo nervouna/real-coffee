@@ -77,16 +77,15 @@ jobs:
   ios:
     needs: changes
     env:
-      IOS_XCODE_APP: /Applications/Xcode_27.2.app
+      IOS_XCODE_APP: /Applications/Xcode_26.6.app
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true') }}
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode
         run: sudo xcode-select -s "$IOS_XCODE_APP"
       - name: Prepare simulator runtime shared caches
-        id: runtime_cache
         timeout-minutes: 5
         run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
       - uses: dtolnay/rust-toolchain@stable
@@ -101,7 +100,6 @@ jobs:
         id: sim
         shell: bash
         env:
-          IOS_RUNTIME_CACHE_OUTCOME: ${{ steps.runtime_cache.outcome }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           SECOND_WIDTH: ${{ needs.changes.outputs.generator != 'false' }}
@@ -115,80 +113,18 @@ jobs:
             test "$parents" = "$(printf '%s\n%s' "$PR_BASE" "$PR_HEAD")"
             echo "PR head $PR_HEAD base $PR_BASE"
           fi
-          xcodebuild -version
-          xcrun simctl list -j 2>/dev/null | python3 -Bu -c '
-          import json, os, subprocess, sys
-          from scripts.generator_widths import boot_phone, validate_phone
-
-          required = {"iPhone 17"}
-          if os.environ["SECOND_WIDTH"] == "true":
-              required.add("iPhone 18 Pro Max")
-
-          data = json.load(sys.stdin)
-          candidates = []
-          for runtime in data["runtimes"]:
-              if not runtime.get("isAvailable") or runtime.get("version") != "27.2":
-                  continue
-              if not runtime.get("name", "").startswith("iOS "):
-                  continue
-              models = {kind["identifier"]: kind["name"] for kind in runtime["supportedDeviceTypes"]}
-              if not required.issubset(models.values()):
-                  continue
-              phones = {}
-              for device in data["devices"].get(runtime["identifier"], []):
-                  name = device.get("name")
-                  if not device.get("isAvailable") or name not in required:
-                      continue
-                  if models.get(device.get("deviceTypeIdentifier")) != name:
-                      continue
-                  if name in phones:
-                      sys.exit("Ambiguous iPhone selection")
-                  phones[name] = device
-              if phones.keys() == required:
-                  candidates.append(phones)
-          if len(candidates) != 1:
-              sys.exit("Expected one compatible iOS 27.2 runtime with the requested iPhones")
-
-          phones = candidates[0]
-          for phone in phones.values():
-              try:
-                  validate_phone(phone.get("udid"))
-              except ValueError:
-                  sys.exit("Invalid selected iPhone")
-              print("::add-mask::" + phone["udid"])
-
-          chosen = phones["iPhone 17"]
-          secondary = phones.get("iPhone 18 Pro Max")
-          print("Runtime iOS 27.2")
-          print("Primary iPhone 17")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print("udid=" + chosen["udid"], file=output)
-              if secondary is not None:
-                  if secondary["udid"].lower() == chosen["udid"].lower():
-                      sys.exit("Expected distinct iPhones")
-                  if secondary.get("state") != "Shutdown":
-                      sys.exit("Expected secondary iPhone to be shut down")
-                  print("Secondary iPhone 18 Pro Max")
-                  print("secondary=" + secondary["udid"], file=output)
-          print("Waiting for primary iPhone boot")
-          try:
-              boot_phone(chosen["udid"], chosen.get("state"), primary=True)
-          except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-              sys.exit("Primary iPhone startup failed")
-          '
+          xcodebuild -version | grep -Fx 'Xcode 26.6'
+          python3 -Bu scripts/generator_widths.py prepare
       - run: ./scripts/build-apple-rust.sh --ios
       - run: xcodegen generate --spec apple/project.yml
       - name: Test RealCoffeeKit on iOS Simulator
         working-directory: apple/Packages/RealCoffeeKit
-        run: >-
-          xcodebuild test -scheme RealCoffeeKit
-          -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}"
-          -derivedDataPath "${{ github.workspace }}/build/DerivedData/RealCoffeeKit"
-          -jobs 2 -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO
+        env:
+          PRIMARY: ${{ steps.sim.outputs.udid }}
+        run: python3 -Bu "$GITHUB_WORKSPACE/scripts/generator_widths.py" kit
       - name: Test RealCoffeeiOS on iOS Simulator
         env:
-          IOS_RUNTIME_CACHE_OUTCOME: ${{ steps.runtime_cache.outcome }}
           PRIMARY: ${{ steps.sim.outputs.udid }}
           SECONDARY: ${{ steps.sim.outputs.secondary }}
           SECOND_WIDTH: ${{ needs.changes.outputs.generator != 'false' }}
-        run: python3 -u scripts/generator_widths.py
+        run: python3 -Bu scripts/generator_widths.py

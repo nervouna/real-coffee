@@ -7,24 +7,30 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, suppress
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from contextlib import ExitStack
 from pathlib import Path
 from select import select
-from threading import Event
-from typing import NamedTuple, Optional
 from uuid import UUID
 
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
 BOOT_TIMEOUT = 180
 IDENTITY_TIMEOUT = 30
-SYSTEM_APP = re.compile(
-    rb"^(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\] )?"
-    rb"Status=4, isTerminal=NO, Elapsed=\d\d:[0-5]\d\.?\r?\n",
-    re.MULTILINE,
+IOS_VERSION = "26.5"
+RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-" + IOS_VERSION.replace(".", "-")
+PRIMARY_MODEL = "iPhone 17"
+SECONDARY_MODEL = "iPhone 17 Pro Max"
+BOOT_RECORD = re.compile(
+    rb"(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\] )?"
+    rb"Status=(\d+), isTerminal=(YES|NO), Elapsed=\d\d:[0-5]\d\."
 )
+KIT_LIVE_CASES = {
+    "VaultStoreLiveTests/signsInSyncsAndListsTheSeededLogin()",
+    "VaultStoreLiveTests/wrongMasterPasswordFailsAndLeavesTheStoreSignedOut()",
+    "VaultStoreLiveWriteTests/createdItemReachesTheServer()",
+    "VaultStoreLiveWriteTests/lockHidesItemsAndPasswordUnlockRestoresThem()",
+    "VaultStoreLiveWriteTests/signOutClearsTheStoreAndTheKeychain()",
+}
+EVIDENCE_ERRORS = (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError, AttributeError)
 UI = "RealCoffeeiOSUITests"
 FILTER_ERROR = re.compile(
     rb"^(?:[^:\r\n]*/)?iOSFilterBarEdgeTests\.swift:([1-9][0-9]{0,4}):(?:[0-9]+:)? error: "
@@ -64,7 +70,11 @@ def expected_cases():
 
 
 def walk(nodes):
+    if not isinstance(nodes, list):
+        raise ValueError("Expected test nodes")
     for node in nodes:
+        if not isinstance(node, dict):
+            raise ValueError("Invalid test node")
         yield node
         yield from walk(node.get("children", []))
 
@@ -113,12 +123,67 @@ def report_filter_locations(case, output):
         print(f"Filter diagnostic at iOSFilterBarEdgeTests.swift:{line}")
 
 
-def report(result, expected, primary, output):
+def reject(reason):
+    print(reason)
+    raise ValueError(reason)
+
+
+def unique_fields(fields):
+    record = dict(fields)
+    if len(record) != len(fields):
+        raise ValueError("Duplicate field")
+    return record
+
+
+def verified_tests(result, phone, model):
+    if result.is_symlink() or not result.is_dir():
+        reject("Missing test result")
     data = subprocess.check_output(
         ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result],
         stderr=subprocess.PIPE,
     )
-    nodes = json.loads(data)["testNodes"]
+    tests = json.loads(data, object_pairs_hook=unique_fields)
+    if not isinstance(tests, dict) or not isinstance(tests.get("devices"), list) or not tests["devices"]:
+        reject("Missing test destination")
+    if len(tests["devices"]) != 1:
+        reject("Multiple test destinations")
+    device = tests["devices"][0]
+    if not isinstance(device, dict):
+        reject("Malformed test destination")
+    actual = device.get("deviceId")
+    if not isinstance(actual, str) or actual.lower() != phone.lower():
+        reject("Test device ID mismatch")
+    if device.get("modelName") != model:
+        reject("Test model mismatch")
+    if device.get("osVersion") != IOS_VERSION:
+        reject("Test runtime mismatch")
+    if not isinstance(device.get("deviceName"), str) or not device["deviceName"].strip():
+        reject("Missing test device name")
+    if "platform" in device and device["platform"] != "iOS Simulator":
+        reject("Test platform mismatch")
+    print(f"Verified test destination {model}, iOS {IOS_VERSION}")
+    return tests["testNodes"]
+
+
+def report_kit(nodes):
+    bundles = [
+        node for node in walk(nodes)
+        if node["nodeType"] == "Unit test bundle" and node["name"] == "RealCoffeeKitTests"
+    ]
+    if len(bundles) != 1:
+        reject("Missing or duplicate Kit bundle")
+    cases = [node for node in walk(bundles) if node["nodeType"] == "Test Case"]
+    regular = [case for case in cases if case["nodeIdentifier"] not in KIT_LIVE_CASES]
+    passed = sum(case.get("result") == "Passed" for case in regular)
+    skipped = Counter(case["nodeIdentifier"] for case in cases if case.get("result") == "Skipped")
+    live = sum(skipped[name] for name in KIT_LIVE_CASES)
+    print(f"RealCoffeeKitTests passed {passed}/{len(cases)}, live skipped {live}")
+    if skipped != Counter(KIT_LIVE_CASES):
+        reject("Unexpected Kit live skips")
+    return passed > 0 and passed + live == len(cases)
+
+
+def report(result, nodes, expected, primary, output):
     targets = [UI]
     if primary:
         targets.extend(["RealCoffeeiOSTests", "RealCoffeeiOSAutoFillTests"])
@@ -128,9 +193,10 @@ def report(result, expected, primary, output):
         print("Unexpected secondary unit tests")
         valid = False
     for target in targets:
+        kind = "UI test bundle" if target == UI else "Unit test bundle"
         bundles = [
             node for node in walk(nodes)
-            if node["nodeType"] in ("Unit test bundle", "UI test bundle") and node["name"] == target
+            if node["nodeType"] == kind and node["name"] == target
         ]
         cases = [node for node in walk(bundles) if node["nodeType"] == "Test Case"]
         passed = sum(case.get("result") == "Passed" for case in cases)
@@ -177,6 +243,44 @@ def report(result, expected, primary, output):
     return valid, width
 
 
+def run_tests(command, phone, model, expected=None):
+    code = 0
+    try:
+        validate_phone(phone)
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "tests.xcresult"
+            command.extend(["-resultBundlePath", result, "CODE_SIGNING_ALLOWED=NO"])
+            process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            code = process.returncode
+            print(f"xcodebuild exit {code}")
+            if code and expected is not None:
+                locations = re.findall(rb"iOSGeneratorStableLayoutTests\.swift:(\d{1,5}):(?:\d+:)? error:", process.stdout)
+                for line in sorted(set(locations)):
+                    print(f"Generator diagnostic at {GENERATOR}.swift:{int(line)}")
+            nodes = verified_tests(result, phone, model)
+            if expected is None:
+                valid = report_kit(nodes)
+                width = None
+            else:
+                valid, width = report(result, nodes, expected, model == PRIMARY_MODEL, process.stdout)
+            return code or int(not valid), width
+    except EVIDENCE_ERRORS:
+        print("Missing or invalid test evidence")
+        return code or 1, None
+
+
+def run_kit():
+    phone = os.environ["PRIMARY"]
+    derived = Path(os.environ["GITHUB_WORKSPACE"]) / "build/DerivedData/RealCoffeeKit"
+    command = [
+        "xcodebuild", "test", "-scheme", "RealCoffeeKit",
+        "-destination", f"platform=iOS Simulator,id={phone}", "-derivedDataPath", derived,
+        "-jobs", "2", "-parallel-testing-enabled", "NO",
+    ]
+    code, _ = run_tests(command, phone, PRIMARY_MODEL)
+    return code
+
+
 def run(phone, expected, primary):
     if not phone:
         print("Missing required iPhone on the primary runtime")
@@ -189,101 +293,8 @@ def run(phone, expected, primary):
     ]
     if not primary:
         command.append(f"-only-testing:{UI}/{GENERATOR}")
-    with tempfile.TemporaryDirectory() as directory:
-        result = Path(directory) / "tests.xcresult"
-        command.extend(["-resultBundlePath", result, "CODE_SIGNING_ALLOWED=NO"])
-        process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        print(f"xcodebuild exit {process.returncode}")
-        if process.returncode:
-            locations = re.findall(rb"iOSGeneratorStableLayoutTests\.swift:(\d{1,5}):(?:\d+:)? error:", process.stdout)
-            for line in sorted(set(locations)):
-                print(f"Generator diagnostic at {GENERATOR}.swift:{int(line)}")
-        try:
-            valid, width = report(result, expected, primary, process.stdout)
-        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
-            print("Missing or invalid test evidence")
-            return process.returncode or 1, None
-        return process.returncode or int(not valid), width
-
-
-def boot_phase(output):
-    if not output:
-        return "unavailable"
-    _, marker, report = output.rpartition(b"Status=")
-    if not marker:
-        return "unknown"
-    phases = {
-        b"1": "backboard",
-        b"2": "data migration",
-        b"3": "data migration failed",
-        b"4": "system app",
-        b"4294967295": "finished",
-    }
-    return phases.get(report.partition(b",")[0], "unknown")
-
-
-def check_migration(status):
-    if b"Data Migration Failed" in status or re.search(rb"\bStatus=3,", status):
-        print("iPhone migration failed")
-        raise ValueError("Incomplete simulator boot")
-
-
-class BootObserver:
-    def __init__(self, *, allow_progress_trigger):
-        self.allow_progress_trigger = allow_progress_trigger
-        self.started = Event()
-        self.signal = Event()
-        self.process = None
-
-    def completed(self, readiness):
-        self.started.set()
-        self.signal.set()
-
-    def run(self, args, deadline, timeout):
-        output = bytearray()
-        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0) as process:
-            self.process = process
-            try:
-                self.started.set()
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining < 0 or not select([process.stdout], [], [], remaining)[0]:
-                        raise subprocess.TimeoutExpired("bootstatus", timeout)
-                    chunk = process.stdout.read(4096)
-                    if not chunk:
-                        break
-                    output.extend(chunk)
-                    check_migration(output)
-                    if self.allow_progress_trigger and not self.signal.is_set() and SYSTEM_APP.search(output):
-                        self.signal.set()
-                code = process.wait(timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired as error:
-                error.output = bytes(output) or error.output
-                raise
-            finally:
-                if process.poll() is None:
-                    process.kill()
-        result = subprocess.CompletedProcess(args, code, bytes(output))
-        result.check_returncode()
-        return result
-
-
-def matches_identity(phone, output):
-    expected = phone.encode("ascii")
-    return output in (expected, expected + b"\n", expected + b"\r\n")
-
-
-def identity_output(phone, output):
-    if not output:
-        return "no stdout observed"
-    if matches_identity(phone, output):
-        return "expected identity observed"
-    return "other stdout observed"
-
-
-class IdentityCommand(NamedTuple):
-    env: dict[str, str]
-    direct_path: Optional[str] = None
+    model = PRIMARY_MODEL if primary else SECONDARY_MODEL
+    return run_tests(command, phone, model, expected)
 
 
 def selected_developer():
@@ -301,7 +312,7 @@ def identity_environment(developer):
     return env
 
 
-def find_primary_simctl():
+def find_simctl():
     developer = selected_developer()
     output = subprocess.check_output(
         ["xcrun", "--find", "simctl"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
@@ -315,16 +326,7 @@ def find_primary_simctl():
         raise ValueError("Expected simctl in selected Xcode")
     if not tool.is_file() or not os.access(tool, os.X_OK):
         raise ValueError("Expected executable simctl in selected Xcode")
-    return IdentityCommand(identity_environment(developer), direct_path=str(tool))
-
-
-def hosted_macos():
-    return (
-        sys.platform == "darwin"
-        and os.environ.get("GITHUB_ACTIONS") == "true"
-        and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-        and os.environ.get("RUNNER_OS") == "macOS"
-    )
+    return str(tool), identity_environment(developer)
 
 
 def stop_if_running(process):
@@ -336,267 +338,176 @@ def stop_if_running(process):
             process.kill()
 
 
-def load_getenv_help(executable, deadline):
-    started = time.monotonic()
-    cutoff = min(started + 10, deadline)
-    outcome = "failed"
-    try:
-        if started >= cutoff:
-            raise subprocess.TimeoutExpired("help getenv", 0)
-        with subprocess.Popen(
-            [executable.direct_path, "help", "getenv"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=executable.env,
-        ) as process:
-            try:
-                remaining = cutoff - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired("help getenv", cutoff - started)
-                code = process.wait(timeout=remaining)
-            finally:
-                stop_if_running(process)
-        if code != 0:
-            raise subprocess.CalledProcessError(code, "help getenv")
-        if time.monotonic() > cutoff:
-            raise subprocess.TimeoutExpired("help getenv", cutoff - started)
-        outcome = "completed"
-    except subprocess.TimeoutExpired:
-        outcome = "timed out"
-        raise
-    finally:
-        print(f"simctl help getenv {outcome} in {time.monotonic() - started:.3f}s")
+class BootStatus:
+    def __init__(self, phone, model):
+        self.model = model.encode("ascii")
+        self.phone = phone.encode("ascii")
+        self.pending = b""
+        self.verified = False
+        self.ready = False
+        self.phase = "unavailable"
+        self.progress = False
+
+    def record(self, line):
+        if not self.verified:
+            header = re.fullmatch(rb"Monitoring boot status for ([^()\r\n]+) \(([a-fA-F0-9-]+)\)\.", line)
+            if not header:
+                reject("Malformed boot header")
+            if header[1] != self.model:
+                reject("Boot model mismatch")
+            if header[2].lower() != self.phone.lower():
+                reject("Boot device ID mismatch")
+            self.verified = True
+            return
+        if b"Monitoring boot status" in line:
+            reject("Duplicate boot header")
+        if not line.strip():
+            return
+        if line.strip() == b"Finished" and self.ready:
+            return
+        if self.ready or line.strip() == b"Finished":
+            reject("Conflicting boot records")
+        if line == b"Device already booted, nothing to do." and not self.progress:
+            self.ready = True
+            self.phase = "finished"
+            return
+        if b"Status=" not in line and b"isTerminal=" not in line:
+            if b"already booted" in line:
+                reject("Conflicting boot records")
+            return
+        match = BOOT_RECORD.fullmatch(line)
+        if not match:
+            reject("Malformed boot record")
+        code, terminal = match.groups()
+        self.progress = True
+        self.ready = code == b"4294967295"
+        if self.ready != (terminal == b"YES"):
+            reject("Unexpected terminal status")
+        phases = {b"1": "backboard", b"2": "data migration", b"4": "system app", b"4294967295": "finished"}
+        self.phase = phases.get(code, "unknown")
+
+    def observe(self, chunk):
+        if self.phase == "unavailable":
+            self.phase = "unknown"
+        self.pending += chunk
+        if b"Data Migration Failed" in self.pending or re.search(rb"\bStatus=3,", self.pending):
+            print("iPhone migration failed")
+            raise ValueError("Incomplete simulator boot")
+        lines = self.pending.split(b"\n")
+        self.pending = lines.pop()
+        for line in lines:
+            self.record(line.removesuffix(b"\r"))
+
+    def read(self, descriptor, started, deadline):
+        identity_deadline = min(deadline, started + IDENTITY_TIMEOUT)
+        if time.monotonic() >= identity_deadline:
+            raise subprocess.TimeoutExpired("bootstatus", identity_deadline - started)
+        while True:
+            cutoff = deadline if self.verified else identity_deadline
+            remaining = cutoff - time.monotonic()
+            if remaining < 0 or not select([descriptor], [], [], remaining)[0]:
+                raise subprocess.TimeoutExpired("bootstatus", cutoff - started)
+            chunk = os.read(descriptor, 4096)
+            if not chunk:
+                return cutoff
+            was_verified = self.verified
+            self.observe(chunk)
+            now = time.monotonic()
+            if now > cutoff:
+                raise subprocess.TimeoutExpired("bootstatus", cutoff - started)
+            if self.verified and not was_verified:
+                print(f"Verified boot identity in {now - started:.3f}s")
 
 
-class IdentityLaunchExpired(subprocess.TimeoutExpired):
-    pass
-
-
-def unique_log_fields(fields):
-    record = dict(fields)
-    if len(record) != len(fields):
-        raise ValueError("Duplicate log field")
-    return record
-
-
-def log_time():
-    try:
-        return time.time()
-    except OSError:
-        return 0
-
-
-class IdentityLogResult(NamedTuple):
-    outcome: str
-    activity: str = "unavailable"
-
-
-@dataclass
-class IdentityLog:
-    path: str
-    pid: int = 0
-    start: float = 0
-    end: float = 0
-
-    def matches(self, record):
-        if not isinstance(record, dict) or record.get("eventType") != "logEvent":
-            return False
-        for pid in (record["processID"], record.get("processIdentifier", self.pid), record.get("pid", self.pid)):
-            if type(pid) is not int or pid != self.pid:
-                return False
-        if record.get("process", "simctl") != "simctl" or record["processImagePath"] != self.path:
-            return False
-        stamp = datetime.strptime(record["timestamp"], "%Y-%m-%d %H:%M:%S.%f%z")
-        return self.start <= stamp.timestamp() < self.end and isinstance(record["eventMessage"], str)
-
-    def classify(self, data, deadline):
-        patterns = {
-            "service connection": r"\bconnect(?:ion|ing|ed)?\b.*\bCoreSimulatorService\b",
-            "device lookup": r"\b(?:device lookup|looking up device|deviceWithUDID)\b",
-            "spawn": r"\b(?:posix_)?spawn(?:ed|ing)?\b",
-            "IPC timeout": r"\b(?:XPC|IPC)\b.*\b(?:timeout|timed out)\b",
-        }
-        observed = set()
-        matched = False
-        for line in data.splitlines():
-            if time.monotonic() > deadline:
-                return IdentityLogResult("late completion")
-            try:
-                record = json.loads(line, object_pairs_hook=unique_log_fields)
-                if not self.matches(record):
-                    continue
-            except (KeyError, TypeError, ValueError, OverflowError):
-                continue
-            matched = True
-            for category, pattern in patterns.items():
-                if re.search(pattern, record["eventMessage"], re.I):
-                    observed.add(category)
-            if record.get("messageType") in ("Error", "Fault"):
-                observed.add("error")
-        if not matched:
-            return IdentityLogResult("no matching records", "unclassified")
-        if not observed:
-            return IdentityLogResult("matched but unclassified activity", "unclassified")
-        activity = ", ".join(key for key in (*patterns, "error") if key in observed)
-        return IdentityLogResult("recognized activity", activity)
-
-    def activity(self):
-        if type(self.pid) is not int or self.pid <= 0:
-            return IdentityLogResult("ineligible query")
-        if not 0 < self.start < self.end <= log_time() <= self.start + 60:
-            return IdentityLogResult("ineligible query")
-        reference = datetime(2001, 1, 1, tzinfo=timezone.utc).timestamp()
-        predicate = (
-            f"processIdentifier == {self.pid} AND processImagePath == {json.dumps(self.path)} "
-            f'AND date >= CAST({self.start - reference:.9f}, "NSDate") '
-            f'AND date < CAST({self.end - reference:.9f}, "NSDate")'
-        )
-        command = [
-            "/usr/bin/log", "show", "--style", "ndjson", "--info", "--debug",
-            "--last", "1m", "--predicate", predicate,
-        ]
-        deadline = time.monotonic() + 10
-        try:
-            reader = subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}
-            )
-        except Exception:
-            return IdentityLogResult("launch failure")
-        with reader:
-            try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return IdentityLogResult("budget exhausted at launch")
-                data, _ = reader.communicate(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                return IdentityLogResult("wait timeout")
-            finally:
-                stop_if_running(reader)
-        if reader.returncode != 0:
-            return IdentityLogResult("nonzero exit")
-        if time.monotonic() > deadline:
-            return IdentityLogResult("late completion")
-        result = self.classify(data, deadline)
-        if time.monotonic() > deadline:
-            return IdentityLogResult("late completion")
-        return result
-
-    def report(self):
-        try:
-            result = self.activity()
-        except Exception:
-            result = IdentityLogResult("reader error")
-        with suppress(OSError, ValueError):
-            print(f"Identity log outcome: {result.outcome}")
-        return result.activity
-
-
-def run_identity(args, started, cutoff, env, log):
-    launched = None
+def monitor_boot(tool, env, phone, status, started, deadline):
     expired = None
-    child = "unavailable"
     try:
         with ExitStack() as cleanup:
-            process = subprocess.Popen(
-                args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env
-            )
-            cleanup.callback(process.wait)
-            cleanup.callback(process.stdout.close)
+            reader, writer = os.openpty()
+            cleanup.callback(os.close, reader)
             try:
-                if log is not None:
-                    log.start = log_time()
-                launched = time.monotonic()
-                remaining = cutoff - launched
-                if remaining <= 0:
-                    raise IdentityLaunchExpired("getenv", cutoff - started)
-                output, _ = process.communicate(timeout=remaining)
+                process = subprocess.Popen(
+                    [tool, "bootstatus", phone], stdin=subprocess.DEVNULL,
+                    stdout=writer, stderr=subprocess.STDOUT, bufsize=0, env=env,
+                )
+                cleanup.callback(process.wait)
+                cleanup.callback(stop_if_running, process)
+            finally:
+                os.close(writer)
+            try:
+                cutoff = status.read(reader, started, deadline)
+                code = process.wait(timeout=max(0, cutoff - time.monotonic()))
             except subprocess.TimeoutExpired as error:
                 expired = error
-                if log is not None:
-                    log.end = log_time()
                 raise
-            finally:
-                finished = launched if isinstance(expired, IdentityLaunchExpired) else time.monotonic()
-                try:
-                    child = "running" if process.poll() is None else "exited"
-                finally:
-                    if child != "exited":
-                        process.kill()
-    except subprocess.TimeoutExpired:
-        if log is not None and child == "running" and process.returncode is not None:
-            log.pid = process.pid
-        raise
     except OSError as error:
         if expired is None:
             raise
-        print("Identity cleanup failed")
+        print("Boot cleanup failed")
         raise expired from error
-    finally:
-        ended = time.monotonic()
-        if launched is None:
-            launched = ended
-            finished = ended
-        print(
-            f"Identity timing: launch {launched - started:.3f}s, wait {finished - launched:.3f}s, "
-            f"cleanup {ended - finished:.3f}s, child {child}"
-        )
-    result = subprocess.CompletedProcess(args, process.returncode, output)
-    result.check_returncode()
-    return result
+    if code:
+        print("Boot monitor exited unsuccessfully")
+        raise subprocess.CalledProcessError(code, "bootstatus")
+    if status.pending:
+        reject("Incomplete boot record at EOF")
+    if not status.verified:
+        reject("Missing boot header")
+    if not status.ready:
+        reject("Missing terminal boot status")
 
 
-def simctl(command, *arguments, timeout, deadline=None, observer=None, executable=None):
-    output = subprocess.PIPE if command in ("list", "getenv", "bootstatus") else subprocess.DEVNULL
-    env = None
-    if command == "getenv" and executable is None:
-        env = identity_environment(selected_developer())
+def boot_phone(phone, state, *, primary):
+    validate_phone(phone)
+    if state not in ("Shutdown", "Booted"):
+        print("Unexpected iPhone state")
+        raise ValueError("Unexpected simulator state")
+    print(f"Initial iPhone state: {state}")
+    started = time.monotonic()
+    deadline = started + BOOT_TIMEOUT
+    tool, env = find_simctl()
+    if time.monotonic() - started > IDENTITY_TIMEOUT:
+        raise subprocess.TimeoutExpired("simctl lookup", IDENTITY_TIMEOUT)
+    if state == "Shutdown":
+        simctl("boot", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
+    observing = time.monotonic()
+    if observing >= deadline:
+        raise subprocess.TimeoutExpired("iPhone startup", BOOT_TIMEOUT)
+    status = BootStatus(phone, PRIMARY_MODEL if primary else SECONDARY_MODEL)
+    try:
+        monitor_boot(tool, env, phone, status, observing, deadline)
+        finished = time.monotonic()
+        if finished > deadline:
+            raise subprocess.TimeoutExpired("iPhone startup", BOOT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print(f"simctl bootstatus timed out after {time.monotonic() - observing:.3f}s")
+        print(f"Last reported boot phase: {status.phase}")
+        raise
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        print(f"simctl bootstatus failed after {time.monotonic() - observing:.3f}s")
+        raise
+    print(f"simctl bootstatus completed in {finished - observing:.3f}s")
+    print(f"iPhone ready in {finished - started:.3f}s")
+
+
+def simctl(command, *arguments, timeout, deadline=None):
     started = time.monotonic()
     if deadline is not None:
         timeout = min(timeout, deadline - started)
         if timeout <= 0:
-            print(f"Boot deadline reached before simctl {command}")
             raise subprocess.TimeoutExpired(command, 0)
-    result = None
-    log = None
     try:
-        path = executable.direct_path if executable is not None else None
-        launcher = [path] if path is not None else ["xcrun", "simctl"]
-        args = [*launcher, command, *arguments]
-        if observer is not None:
-            result = observer.run(args, deadline, timeout)
-        elif executable is not None:
-            if path is not None and hosted_macos():
-                log = IdentityLog(path)
-            cutoff = started + timeout
-            if deadline is not None:
-                cutoff = min(cutoff, deadline)
-            result = run_identity(args, started, cutoff, executable.env, log)
-        else:
-            result = subprocess.run(
-                args,
-                check=True,
-                stdout=output,
-                stderr=subprocess.STDOUT if command == "bootstatus" else subprocess.DEVNULL,
-                timeout=timeout,
-                env=env,
-            )
+        result = subprocess.run(
+            ["xcrun", "simctl", command, *arguments],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if command == "list" else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
         if time.monotonic() - started > timeout:
-            raise subprocess.TimeoutExpired(command, timeout, output=result.stdout)
-    except subprocess.TimeoutExpired as error:
-        elapsed = time.monotonic() - started
-        activity = log.report() if command == "getenv" and log is not None else None
-        print(f"simctl {command} timed out after {elapsed:.3f}s (limit {timeout}s)")
-        if command == "bootstatus":
-            print(f"Last reported boot phase: {boot_phase(error.output)}")
-        elif command == "getenv":
-            cause = "wait expired" if result is None else "late success"
-            if isinstance(error, IdentityLaunchExpired):
-                cause = "launch exhausted"
-            print(f"Identity timeout: {cause}, {identity_output(arguments[0], error.output)}")
-            if activity is not None:
-                with suppress(OSError, ValueError):
-                    print(f"Identity log: {activity}")
+            raise subprocess.TimeoutExpired(command, timeout)
+    except subprocess.TimeoutExpired:
+        print(f"simctl {command} timed out after {time.monotonic() - started:.3f}s (limit {timeout}s)")
         raise
     except (OSError, subprocess.CalledProcessError):
         print(f"simctl {command} failed after {time.monotonic() - started:.3f}s")
@@ -605,22 +516,88 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
     return result.stdout
 
 
+def device_type(model):
+    return "com.apple.CoreSimulator.SimDeviceType." + model.replace(" ", "-")
+
+
+def phones_on_runtime(devices, models):
+    phones = {}
+    counts = Counter()
+    for runtime, inventory in devices.items():
+        for device in inventory:
+            name = device.get("name")
+            identifier = device.get("udid")
+            if isinstance(identifier, str):
+                counts[identifier.lower()] += 1
+            if device.get("isAvailable") is not True:
+                continue
+            if runtime != RUNTIME or name not in models:
+                kind = str(device.get("deviceTypeIdentifier"))
+                if kind.startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-") and device.get("state") != "Shutdown":
+                    reject("Another iPhone is active")
+                continue
+            validate_phone(identifier)
+            if name in phones or device.get("deviceTypeIdentifier") != device_type(name):
+                reject("Ambiguous or incorrect simulator model")
+            phones[name] = device
+    if phones.keys() != models:
+        reject("Missing requested iPhone")
+    for device in phones.values():
+        if counts[device["udid"].lower()] != 1:
+            reject("Ambiguous simulator identity")
+    return phones
+
+
+def selected_phones(data, second_width):
+    models = {PRIMARY_MODEL}
+    if second_width:
+        models.add(SECONDARY_MODEL)
+    runtimes = [item for item in data["runtimes"] if item.get("identifier") == RUNTIME]
+    if len(runtimes) != 1:
+        reject("Expected a single selected runtime")
+    runtime = runtimes[0]
+    if runtime.get("isAvailable") is not True or runtime.get("version") != IOS_VERSION:
+        reject("Unavailable iPhone runtime")
+    if runtime.get("name") != f"iOS {IOS_VERSION}":
+        reject("Unexpected iPhone runtime")
+    supported = {(item["name"], item["identifier"]) for item in runtime["supportedDeviceTypes"]}
+    if not all((model, device_type(model)) in supported for model in models):
+        reject("Unsupported iPhone model")
+    phones = phones_on_runtime(data["devices"], models)
+    secondary = phones.get(SECONDARY_MODEL)
+    if secondary is not None and secondary.get("state") != "Shutdown":
+        reject("Expected secondary iPhone to be shut down")
+    return phones[PRIMARY_MODEL], secondary
+
+
+def mask_phone(phone):
+    print("::add-mask::" + phone)
+
+
+def prepare_primary():
+    data = json.loads(simctl("list", "-j", timeout=30), object_pairs_hook=unique_fields)
+    chosen, secondary = selected_phones(data, os.environ["SECOND_WIDTH"] == "true")
+    print(f"Runtime iOS {IOS_VERSION}")
+    print(f"Primary {PRIMARY_MODEL}")
+    mask_phone(chosen["udid"])
+    if secondary is not None:
+        print(f"Secondary {SECONDARY_MODEL}")
+        mask_phone(secondary["udid"])
+    boot_phone(chosen["udid"], chosen.get("state"), primary=True)
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print("udid=" + chosen["udid"], file=output)
+        if secondary is not None:
+            print("secondary=" + secondary["udid"], file=output)
+
+
 def simulator_states(primary, secondary):
     data = simctl("list", "devices", "available", "-j", timeout=30)
-    phones = {}
-    for runtime, devices in json.loads(data)["devices"].items():
-        for device in devices:
-            phone = device["udid"]
-            if phone not in (primary, secondary):
-                continue
-            if phone in phones or not device["isAvailable"]:
-                raise ValueError("Ambiguous or unavailable simulator")
-            phones[phone] = runtime, device["state"]
-    primary_runtime, primary_state = phones[primary]
-    secondary_runtime, secondary_state = phones[secondary]
-    if primary_runtime != secondary_runtime:
-        raise ValueError("Mismatched simulator runtimes")
-    return primary_state, secondary_state
+    devices = json.loads(data, object_pairs_hook=unique_fields)["devices"]
+    phones = phones_on_runtime(devices, {PRIMARY_MODEL, SECONDARY_MODEL})
+    first, second = phones[PRIMARY_MODEL], phones[SECONDARY_MODEL]
+    if first["udid"] != primary or second["udid"] != secondary:
+        reject("Unexpected simulator identity")
+    return first["state"], second["state"]
 
 
 def start_secondary_fixture(secondary):
@@ -646,80 +623,6 @@ def start_secondary_fixture(secondary):
 def validate_phone(phone):
     if not isinstance(phone, str) or str(UUID(phone)) != phone.lower():
         raise ValueError("Invalid simulator identifier")
-
-
-def check_identity(phone, deadline, *, executable=None):
-    identity = simctl(
-        "getenv", phone, "SIMULATOR_UDID", timeout=IDENTITY_TIMEOUT, deadline=deadline, executable=executable
-    )
-    if executable is None:
-        identity = identity.strip()
-    if not matches_identity(phone, identity):
-        print("iPhone identity mismatch")
-        raise ValueError("Unexpected simulator")
-
-
-def check_readiness(phone, deadline, observer=None):
-    status = simctl("bootstatus", phone, timeout=BOOT_TIMEOUT, deadline=deadline, observer=observer)
-    check_migration(status)
-
-
-def check_observed_startup(phone, deadline, *, cold, executable, window_only):
-    identity_window = deadline - IDENTITY_TIMEOUT
-    observer = BootObserver(allow_progress_trigger=not window_only)
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        readiness = executor.submit(check_readiness, phone, deadline, observer if cold else None)
-        readiness.add_done_callback(observer.completed)
-        if window_only:
-            print("Identity schedule: final window only")
-        signaled = observer.signal.wait(max(0, identity_window - time.monotonic()))
-        if cold and observer.process is None:
-            observer.started.wait(max(0, deadline - time.monotonic()))
-        stopped = cold and (observer.process is None or observer.process.poll() is not None)
-        running = not stopped and not readiness.done()
-        trigger = "final window"
-        if not running:
-            readiness.result()
-            remaining = identity_window - time.monotonic()
-            if cold and remaining > 0:
-                time.sleep(remaining)
-            if not cold:
-                trigger = "ready"
-        elif cold and signaled and time.monotonic() < identity_window:
-            trigger = "system app"
-        print(f"Identity trigger: {trigger}, observer running: {'yes' if running else 'no'}")
-        if executable is None:
-            executable = IdentityCommand(identity_environment(selected_developer()))
-        check_identity(phone, deadline, executable=executable)
-        readiness.result()
-
-
-def boot_phone(phone, state, *, primary):
-    validate_phone(phone)
-    if state not in ("Shutdown", "Booted"):
-        print("Unexpected iPhone state")
-        raise ValueError("Unexpected simulator state")
-    executable = find_primary_simctl() if primary else None
-    print(f"Initial iPhone state: {state}")
-    started = time.monotonic()
-    deadline = started + BOOT_TIMEOUT
-    cold = state == "Shutdown"
-    hosted_cold = cold and hosted_macos()
-    if cold:
-        if primary and hosted_cold:
-            load_getenv_help(executable, deadline)
-        simctl("boot", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
-    if primary or hosted_cold:
-        window_only = hosted_cold and os.environ.get("IOS_RUNTIME_CACHE_OUTCOME") == "success"
-        check_observed_startup(phone, deadline, cold=cold, executable=executable, window_only=window_only)
-    else:
-        check_identity(phone, deadline)
-        check_readiness(phone, deadline)
-    elapsed = time.monotonic() - started
-    if elapsed > BOOT_TIMEOUT:
-        print(f"iPhone boot deadline exceeded after {elapsed:.3f}s")
-        raise subprocess.TimeoutExpired("iPhone startup", BOOT_TIMEOUT)
-    print(f"iPhone ready in {elapsed:.3f}s")
 
 
 def prepare_secondary(primary, secondary):
@@ -753,7 +656,7 @@ def main():
     except subprocess.TimeoutExpired:
         print("Simulator transition timed out")
         return status or 1
-    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+    except EVIDENCE_ERRORS:
         print("Simulator transition failed")
         return status or 1
     print("Secondary iPhone")
@@ -765,5 +668,19 @@ def main():
     return status or other
 
 
+def dispatch(arguments):
+    try:
+        if arguments == ["prepare"]:
+            prepare_primary()
+            return 0
+        if arguments == ["kit"]:
+            return run_kit()
+        if not arguments:
+            return main()
+    except EVIDENCE_ERRORS:
+        print("iOS simulator or test evidence unavailable")
+    return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(dispatch(sys.argv[1:]))
