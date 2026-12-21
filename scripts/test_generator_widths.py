@@ -69,6 +69,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.identity.communicate.side_effect = self.communicate_identity
         self.identity.wait.side_effect = self.reap_identity
         self.launch_identity = MagicMock(side_effect=self.create_identity)
+        self.launch_secondary_identity = MagicMock(side_effect=self.create_identity)
         self.show = MagicMock()
         stack.enter_context(patch.object(widths.subprocess, "Popen", self.start_process))
         stack.enter_context(patch.object(widths, "select", self.readable))
@@ -87,8 +88,9 @@ class SimulatorStartupTests(unittest.TestCase):
     def communicate_identity(self, *, timeout):
         self.assertGreater(timeout, 0)
         command = self.identity_command
+        args = command[2:] if command[0] == "xcrun" else command[1:]
         try:
-            result = self.complete(command, command[1:], timeout)
+            result = self.complete(command, args, timeout)
         except subprocess.CalledProcessError as error:
             self.identity.returncode = error.returncode
             return error.output, None
@@ -113,12 +115,16 @@ class SimulatorStartupTests(unittest.TestCase):
             self.assertEqual((stdin, stdout, stderr), (subprocess.DEVNULL,) * 3)
             self.now += self.elapsed.get("help_launch", 0)
             return self.launch_help()
-        if command[1] == "getenv":
+        if command[1] == "getenv" or command[:3] == ["xcrun", "simctl", "getenv"]:
             self.assertEqual(env, self.expected_env)
-            self.assertEqual(command, [str(self.tool), "getenv", PRIMARY, "SIMULATOR_UDID"])
             self.assertEqual(stdin, subprocess.DEVNULL)
             self.assertEqual((stdout, stderr), (subprocess.PIPE, subprocess.DEVNULL))
             self.assertIsNone(bufsize)
+            if command[0] == "xcrun":
+                self.assertEqual(self.calls[-1][0], ["bootstatus", SECONDARY])
+                self.assertEqual(command, ["xcrun", "simctl", "getenv", SECONDARY, "SIMULATOR_UDID"])
+                return self.launch_secondary_identity(command)
+            self.assertEqual(command, [str(self.tool), "getenv", PRIMARY, "SIMULATOR_UDID"])
             return self.launch_identity(command)
         self.assertIsNone(env)
         self.assertIsNone(stdin)
@@ -397,6 +403,9 @@ class SimulatorStartupTests(unittest.TestCase):
 
     def assert_identity_cleanup(self, *, killed):
         self.launch_identity.assert_called_once()
+        self.assert_query_cleanup(killed=killed)
+
+    def assert_query_cleanup(self, *, killed):
         self.identity.poll.assert_called_once_with()
         cleanup = [call.poll()]
         if killed:
@@ -1437,8 +1446,10 @@ class SimulatorStartupTests(unittest.TestCase):
                 fixture.assert_not_called()
             self.assertEqual([args[0] for args, _ in self.calls], stages)
 
-    def check_hosted_secondary(self, *, error=None, identity_limit=30):
+    def check_hosted_secondary(self, *, error=None, identity_limit=30, launch_only=False):
         self.calls.clear()
+        self.launch_secondary_identity.reset_mock()
+        self.identity.reset_mock()
         self.now = 1000
         self.responses["list"] = [self.devices("Booted"), self.devices("Shutdown")]
         start = self.log.tell()
@@ -1462,6 +1473,11 @@ class SimulatorStartupTests(unittest.TestCase):
         self.launch_help.assert_not_called()
         self.launch_identity.assert_not_called()
         self.show.assert_not_called()
+        self.assertNotIn("Identity log", self.log.getvalue()[start:])
+        if identity_limit is not None or launch_only:
+            self.launch_secondary_identity.assert_called_once()
+        else:
+            self.launch_secondary_identity.assert_not_called()
         expected = [
             (["list", "devices", "available", "-j"], 30),
             (["shutdown", PRIMARY], 60),
@@ -1471,6 +1487,9 @@ class SimulatorStartupTests(unittest.TestCase):
         ]
         if identity_limit is not None:
             expected.append((["getenv", SECONDARY, "SIMULATOR_UDID"], identity_limit))
+            self.identity.communicate.assert_called_once_with(timeout=identity_limit)
+        else:
+            self.identity.communicate.assert_not_called()
         self.assertEqual(self.calls, expected)
 
     def test_ios_workflow_passes_cache_outcome_to_both_startup_steps(self):
@@ -1636,6 +1655,8 @@ class SimulatorStartupTests(unittest.TestCase):
                 self.child.wait.assert_called_once()
                 if phone == PRIMARY:
                     self.assert_identity_cleanup(killed=True)
+                else:
+                    self.assert_query_cleanup(killed=True)
 
     def test_cache_outcome_alone_does_not_change_self_hosted_scheduling(self):
         self.runner["IOS_RUNTIME_CACHE_OUTCOME"] = "success"
@@ -1653,6 +1674,121 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertEqual(self.sleeps, [])
         self.assertIn("Identity trigger: ready, observer running: no", self.log.getvalue())
         self.assertIn("iPhone ready in 8.000s", self.log.getvalue())
+
+    def test_hosted_secondary_launch_debits_cap_even_before_final_window(self):
+        self.configure_runner_basics()
+        self.stage_system_app(identity=SECONDARY.encode(), duration=30)
+        self.elapsed.update(launch=7, getenv=23)
+        self.check_hosted_secondary(identity_limit=23)
+        self.assert_query_cleanup(killed=False)
+        self.assertIn("Identity trigger: system app, observer running: yes", self.log.getvalue())
+        self.assertIn("iPhone ready in 105.000s", self.log.getvalue())
+
+    def test_prepared_secondary_launch_debits_shorter_window_after_late_wake(self):
+        self.configure_runner_basics()
+        self.responses["getenv"] = SECONDARY.encode() + b"\r\n"
+        self.elapsed = {"bootstatus": 111, "oversleep": 4, "launch": 3, "getenv": 23}
+        log = self.check_prepared_startup(SECONDARY, identity_limit=23)
+        self.assert_query_cleanup(killed=False)
+        self.assertIn("Identity timing: launch 3.000s, wait 23.000s, cleanup 0.000s, child exited", log)
+        self.assertIn("iPhone ready in 180.000s", log)
+
+    def test_hosted_secondary_launch_exhaustion_reaps_without_reading_or_retrying(self):
+        self.runner["IOS_RUNTIME_CACHE_OUTCOME"] = "success"
+        for oversleep, launch, status in ((0, 30, None), (4, 26, 0), (4, 27, None)):
+            with self.subTest(oversleep=oversleep, launch=launch, status=status):
+                def create(command):
+                    process = self.create_identity(command)
+                    process.returncode = status
+                    return process
+
+                self.launch_secondary_identity.side_effect = create
+                self.elapsed = {"boot": 3, "bootstatus": 111, "oversleep": oversleep, "launch": launch, "cleanup": 2}
+                start = self.log.tell()
+                self.check_hosted_secondary(error=widths.IdentityLaunchExpired, identity_limit=None, launch_only=True)
+                self.identity.stdout.read.assert_not_called()
+                self.assert_query_cleanup(killed=status is None)
+                log = self.log.getvalue()[start:]
+                self.assertIn(f"launch {launch:.3f}s, wait 0.000s, cleanup 2.000s", log)
+                self.assertIn("Identity timeout: launch exhausted, no stdout observed", log)
+
+    def test_hosted_secondary_launch_failure_never_waits_or_retries(self):
+        self.elapsed = {"boot": 2}
+        self.launch_secondary_identity.side_effect = OSError("private output")
+        self.check_hosted_secondary(error=OSError, identity_limit=None, launch_only=True)
+        self.identity.wait.assert_not_called()
+        self.assertIn("child unavailable", self.log.getvalue())
+
+    def test_prepared_secondary_timeout_reaps_live_or_exited_child_without_log_query(self):
+        self.elapsed = {"bootstatus": 111, "oversleep": 4, "launch": 3, "getenv": 23, "cleanup": 2}
+        for status, state in ((None, "running"), (0, "exited")):
+            with self.subTest(state=state):
+                def expire():
+                    self.identity.returncode = status
+                    return subprocess.TimeoutExpired("private output", 23, output=SECONDARY.encode())
+
+                self.responses["getenv"] = expire
+                log = self.check_prepared_startup(SECONDARY, error=subprocess.TimeoutExpired, identity_limit=23)
+                self.assert_query_cleanup(killed=status is None)
+                self.assertIn(f"launch 3.000s, wait 23.000s, cleanup 2.000s, child {state}", log)
+                self.assertIn("Identity timeout: wait expired, expected identity observed", log)
+
+    def test_prepared_secondary_late_exact_output_or_cleanup_prevents_fixture(self):
+        self.responses["getenv"] = SECONDARY.encode()
+        for wait, cleanup in ((24, 0), (23, 1)):
+            with self.subTest(wait=wait, cleanup=cleanup):
+                self.elapsed = {"bootstatus": 111, "oversleep": 4, "launch": 3, "getenv": wait, "cleanup": cleanup}
+                log = self.check_prepared_startup(SECONDARY, error=subprocess.TimeoutExpired, identity_limit=23)
+                self.assert_query_cleanup(killed=False)
+                self.assertIn(f"launch 3.000s, wait {wait:.3f}s, cleanup {cleanup:.3f}s, child exited", log)
+                self.assertIn("Identity timeout: late success, expected identity observed", log)
+
+    def test_prepared_secondary_requires_zero_exit_and_exact_target_before_fixture(self):
+        failed = subprocess.CalledProcessError(1, "private output", output=SECONDARY.encode())
+        for response, error in (
+            (failed, subprocess.CalledProcessError),
+            (None, ValueError),
+            (b"", ValueError),
+            (PRIMARY.encode(), ValueError),
+            (SECONDARY.encode() + b"\n\n", ValueError),
+            (SECONDARY.encode() + b"\nprivate output", ValueError),
+        ):
+            with self.subTest(error=error):
+                self.responses["getenv"] = response
+                self.check_prepared_startup(SECONDARY, error=error)
+                self.assert_query_cleanup(killed=False)
+
+    def test_hosted_secondary_wait_or_pipe_error_still_reaps_before_failure(self):
+        self.elapsed = {"boot": 2}
+        self.responses["getenv"] = OSError("private output")
+        self.check_hosted_secondary(error=OSError)
+        self.assert_query_cleanup(killed=True)
+        self.responses["getenv"] = SECONDARY.encode()
+        self.identity.stdout.close.side_effect = OSError("private output")
+        self.check_hosted_secondary(error=OSError)
+        self.assert_query_cleanup(killed=False)
+
+    def test_hosted_secondary_migration_during_identity_launch_blocks_fixture(self):
+        release = Event()
+        stopped = Event()
+        self.elapsed = {"boot": 2, "launch": 3}
+
+        def fail_migration():
+            self.assertTrue(release.wait(5))
+            return b"Data Migration Failed"
+
+        def launch(command):
+            self.child.__exit__.side_effect = lambda *_: stopped.set()
+            release.set()
+            self.assertTrue(stopped.wait(5))
+            return self.create_identity(command)
+
+        self.responses.update(bootstatus=(SYSTEM_APP, fail_migration), getenv=SECONDARY.encode())
+        self.launch_secondary_identity.side_effect = launch
+        self.check_hosted_secondary(error=ValueError, identity_limit=27)
+        self.child.kill.assert_called_once()
+        self.assert_query_cleanup(killed=False)
+        self.assertIn("iPhone migration failed", self.log.getvalue())
 
     def test_hosted_secondary_early_readiness_waits_for_its_own_final_window(self):
         self.configure_runner_basics()
@@ -1759,6 +1895,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertEqual(self.sleeps, [])
         self.lookup.assert_not_called()
         self.launch_help.assert_not_called()
+        self.launch_secondary_identity.assert_not_called()
 
     def test_secondary_gets_its_own_budget_after_shutdown_and_recheck(self):
         self.responses["list"] = [self.devices("Booted"), self.devices("Shutdown")]

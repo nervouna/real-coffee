@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from select import select
 from threading import Event
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 from uuid import UUID
 
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
@@ -281,9 +281,9 @@ def identity_output(phone, output):
     return "other stdout observed"
 
 
-class PrimarySimctl(NamedTuple):
-    path: str
+class IdentityCommand(NamedTuple):
     env: dict[str, str]
+    direct_path: Optional[str] = None
 
 
 def selected_developer():
@@ -315,7 +315,7 @@ def find_primary_simctl():
         raise ValueError("Expected simctl in selected Xcode")
     if not tool.is_file() or not os.access(tool, os.X_OK):
         raise ValueError("Expected executable simctl in selected Xcode")
-    return PrimarySimctl(str(tool), identity_environment(developer))
+    return IdentityCommand(identity_environment(developer), direct_path=str(tool))
 
 
 def hosted_macos():
@@ -344,7 +344,7 @@ def load_getenv_help(executable, deadline):
         if started >= cutoff:
             raise subprocess.TimeoutExpired("help getenv", 0)
         with subprocess.Popen(
-            [executable.path, "help", "getenv"],
+            [executable.direct_path, "help", "getenv"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -492,7 +492,7 @@ class IdentityLog:
         return result.activity
 
 
-def run_primary_identity(args, started, cutoff, env, log):
+def run_identity(args, started, cutoff, env, log):
     launched = None
     expired = None
     child = "unavailable"
@@ -560,17 +560,18 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
     result = None
     log = None
     try:
-        launcher = [executable.path] if executable is not None else ["xcrun", "simctl"]
+        path = executable.direct_path if executable is not None else None
+        launcher = [path] if path is not None else ["xcrun", "simctl"]
         args = [*launcher, command, *arguments]
         if observer is not None:
             result = observer.run(args, deadline, timeout)
         elif executable is not None:
-            if hosted_macos():
-                log = IdentityLog(executable.path)
+            if path is not None and hosted_macos():
+                log = IdentityLog(path)
             cutoff = started + timeout
             if deadline is not None:
                 cutoff = min(cutoff, deadline)
-            result = run_primary_identity(args, started, cutoff, executable.env, log)
+            result = run_identity(args, started, cutoff, executable.env, log)
         else:
             result = subprocess.run(
                 args,
@@ -687,6 +688,8 @@ def check_observed_startup(phone, deadline, *, cold, executable, window_only):
         elif cold and signaled and time.monotonic() < identity_window:
             trigger = "system app"
         print(f"Identity trigger: {trigger}, observer running: {'yes' if running else 'no'}")
+        if executable is None:
+            executable = IdentityCommand(identity_environment(selected_developer()))
         check_identity(phone, deadline, executable=executable)
         readiness.result()
 
