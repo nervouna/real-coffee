@@ -86,12 +86,14 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s "$IOS_XCODE_APP"
       - name: Prepare simulator runtime shared caches
+        id: runtime_cache
         timeout-minutes: 5
         run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
       - name: Select iPhone simulator
         id: sim
         shell: bash
         env:
+          IOS_RUNTIME_CACHE_OUTCOME: ${{ steps.runtime_cache.outcome }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           SECOND_WIDTH: ${{ needs.changes.outputs.generator != 'false' }}
@@ -179,6 +181,7 @@ jobs:
           -jobs 2 -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO
       - name: Test RealCoffeeiOS on iOS Simulator
         env:
+          IOS_RUNTIME_CACHE_OUTCOME: ${{ steps.runtime_cache.outcome }}
           PRIMARY: ${{ steps.sim.outputs.udid }}
           SECONDARY: ${{ steps.sim.outputs.secondary }}
           SECOND_WIDTH: ${{ needs.changes.outputs.generator != 'false' }}

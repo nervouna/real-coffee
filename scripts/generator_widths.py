@@ -229,7 +229,8 @@ def check_migration(status):
 
 
 class BootObserver:
-    def __init__(self):
+    def __init__(self, *, allow_progress_trigger):
+        self.allow_progress_trigger = allow_progress_trigger
         self.started = Event()
         self.signal = Event()
         self.process = None
@@ -253,7 +254,7 @@ class BootObserver:
                         break
                     output.extend(chunk)
                     check_migration(output)
-                    if not self.signal.is_set() and SYSTEM_APP.search(output):
+                    if self.allow_progress_trigger and not self.signal.is_set() and SYSTEM_APP.search(output):
                         self.signal.set()
                 code = process.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired as error:
@@ -662,12 +663,14 @@ def check_readiness(phone, deadline, observer=None):
     check_migration(status)
 
 
-def check_observed_startup(phone, deadline, *, cold, executable):
+def check_observed_startup(phone, deadline, *, cold, executable, window_only):
     identity_window = deadline - IDENTITY_TIMEOUT
-    observer = BootObserver()
+    observer = BootObserver(allow_progress_trigger=not window_only)
     with ThreadPoolExecutor(max_workers=1) as executor:
         readiness = executor.submit(check_readiness, phone, deadline, observer if cold else None)
         readiness.add_done_callback(observer.completed)
+        if window_only:
+            print("Identity schedule: final window only")
         signaled = observer.signal.wait(max(0, identity_window - time.monotonic()))
         if cold and observer.process is None:
             observer.started.wait(max(0, deadline - time.monotonic()))
@@ -704,7 +707,8 @@ def boot_phone(phone, state, *, primary):
             load_getenv_help(executable, deadline)
         simctl("boot", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
     if primary or hosted_cold:
-        check_observed_startup(phone, deadline, cold=cold, executable=executable)
+        window_only = hosted_cold and os.environ.get("IOS_RUNTIME_CACHE_OUTCOME") == "success"
+        check_observed_startup(phone, deadline, cold=cold, executable=executable, window_only=window_only)
     else:
         check_identity(phone, deadline)
         check_readiness(phone, deadline)

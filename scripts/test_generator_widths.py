@@ -1473,6 +1473,187 @@ class SimulatorStartupTests(unittest.TestCase):
             expected.append((["getenv", SECONDARY, "SIMULATOR_UDID"], identity_limit))
         self.assertEqual(self.calls, expected)
 
+    def test_ios_workflow_passes_cache_outcome_to_both_startup_steps(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/apple.yml"
+        ios = workflow.read_text().split("\n  ios:\n", 1)[1]
+        steps = ios.split("\n      - ")
+        prepare = next(step for step in steps if "xcrun simctl runtime dyld_shared_cache update --all" in step)
+        self.assertIn("        id: runtime_cache\n", prepare)
+        for invocation in ("boot_phone(", "python3 -u scripts/generator_widths.py"):
+            step = next(step for step in steps if invocation in step)
+            self.assertLess(steps.index(prepare), steps.index(step))
+            self.assertIn("          IOS_RUNTIME_CACHE_OUTCOME: ${{ steps.runtime_cache.outcome }}\n", step)
+
+    def check_prepared_startup(self, phone, *, error=None, identity_limit=30):
+        self.runner["IOS_RUNTIME_CACHE_OUTCOME"] = "success"
+        self.calls.clear()
+        self.sleeps.clear()
+        self.lookup.reset_mock()
+        self.launch_identity.reset_mock()
+        self.identity.reset_mock()
+        self.now = 1000
+        self.elapsed.update(help=4, boot=3)
+        start = self.log.tell()
+        if phone == SECONDARY:
+            self.check_hosted_secondary(error=error, identity_limit=identity_limit)
+        else:
+            with self.hosted_macos():
+                if error is None:
+                    widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+                else:
+                    with self.assertRaises(error):
+                        widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+            self.lookup.assert_called_once()
+            self.launch_help.assert_called_once()
+            self.assertFalse(self.observer.is_alive())
+            self.child.__exit__.assert_called_once()
+            expected = [(["boot", PRIMARY], 176), (["bootstatus", PRIMARY], 173)]
+            if identity_limit is None:
+                self.launch_identity.assert_not_called()
+            else:
+                expected.append((["getenv", PRIMARY, "SIMULATOR_UDID"], identity_limit))
+                self.launch_identity.assert_called_once()
+                self.identity.stdout.close.assert_called_once_with()
+                self.identity.wait.assert_called_once_with()
+            self.assertEqual(self.calls, expected)
+        log = self.log.getvalue()[start:]
+        self.assertIn("Identity schedule: final window only", log)
+        self.assertNotIn("Identity trigger: system app", log)
+        self.assertNotIn("Status=", log)
+        if error is not None:
+            self.assertNotIn("iPhone ready", log)
+        return log
+
+    def test_prepared_phones_ignore_early_hints_and_wait_only_until_the_final_window(self):
+        self.elapsed = {"bootstatus": 90, "getenv": 30}
+        self.responses["bootstatus"] = (SYSTEM_APP, SYSTEM_APP)
+        for phone, remaining in ((PRIMARY, 53), (SECONDARY, 57)):
+            with self.subTest(primary=phone == PRIMARY):
+                self.responses["getenv"] = phone.encode()
+                log = self.check_prepared_startup(phone)
+                self.assertEqual(self.sleeps, [remaining])
+                self.assertIn("Identity trigger: final window, observer running: no", log)
+                self.assertIn("iPhone ready in 180.000s", log)
+
+    def test_prepared_phones_stop_immediately_on_failure_after_early_hint(self):
+        self.elapsed = {"bootstatus": 70}
+        for phone, stopped in ((PRIMARY, 1077), (SECONDARY, 1073)):
+            with self.subTest(primary=phone == PRIMARY):
+                self.exit_status = 0
+                self.responses["bootstatus"] = (SYSTEM_APP, b"Data Migration Failed")
+                self.check_prepared_startup(phone, error=ValueError, identity_limit=None)
+                self.child.kill.assert_called_once()
+                self.assertEqual(self.sleeps, [])
+                self.assertEqual(self.now, stopped)
+                self.responses["bootstatus"] = SYSTEM_APP
+                self.exit_status = 1
+                self.check_prepared_startup(phone, error=subprocess.CalledProcessError, identity_limit=None)
+                self.assertEqual(self.sleeps, [])
+                self.assertEqual(self.now, stopped)
+
+    def test_prepared_phones_debit_late_wake_and_skip_expired_query(self):
+        self.responses["bootstatus"] = SYSTEM_APP
+        for phone in (PRIMARY, SECONDARY):
+            with self.subTest(primary=phone == PRIMARY):
+                self.responses["getenv"] = phone.encode()
+                self.elapsed = {"bootstatus": 90, "oversleep": 4, "getenv": 26}
+                log = self.check_prepared_startup(phone, identity_limit=26)
+                self.assertIn("iPhone ready in 180.000s", log)
+                self.elapsed["oversleep"] = 30
+                self.check_prepared_startup(phone, error=subprocess.TimeoutExpired, identity_limit=None)
+
+    def check_prepared_overlap(self, phone, *, identity, duration=5, tail=b"", error=None):
+        hinted = Event()
+        release = Event()
+        self.elapsed = {"getenv": duration}
+
+        def after_hint():
+            hinted.set()
+            self.assertTrue(release.wait(5))
+            return tail
+
+        def reach_window(signal, timeout):
+            self.assertTrue(hinted.wait(5))
+            self.assertEqual(timeout, 1150 - self.now)
+            if signal.is_set():
+                return True
+            self.now += timeout
+            return False
+
+        def identify():
+            self.assertTrue(self.observer.is_alive())
+            completed = self.now
+            release.set()
+            self.assertEqual(completed, 1150 + duration)
+            return identity
+
+        self.responses["bootstatus"] = (SYSTEM_APP, SYSTEM_APP, after_hint)
+        self.responses["getenv"] = identify
+        with patch.object(StartupSignal, "wait", reach_window):
+            log = self.check_prepared_startup(phone, error=error)
+        self.assertEqual(self.sleeps, [])
+        self.assertIn("Identity trigger: final window, observer running: yes", log)
+        return log
+
+    def test_prepared_phones_overlap_one_isolated_query_at_boundary_despite_live_hints(self):
+        self.configure_runner_basics()
+        for phone in (PRIMARY, SECONDARY):
+            with self.subTest(primary=phone == PRIMARY):
+                log = self.check_prepared_overlap(phone, identity=phone.encode(), duration=30)
+                self.assertIn("iPhone ready in 180.000s", log)
+                self.child.kill.assert_not_called()
+
+    def test_prepared_phones_reject_migration_or_timeout_after_boundary_query(self):
+        for phone in (PRIMARY, SECONDARY):
+            with self.subTest(primary=phone == PRIMARY):
+                log = self.check_prepared_overlap(phone, identity=phone.encode(), tail=b"Status=3,", error=ValueError)
+                self.assertIn("iPhone migration failed", log)
+                self.child.kill.assert_called_once()
+                log = self.check_prepared_overlap(
+                    phone, identity=phone.encode(), tail=None, error=subprocess.TimeoutExpired
+                )
+                self.assertIn("Last reported boot phase: system app", log)
+                self.child.kill.assert_called_once()
+
+    def test_prepared_phones_join_observer_on_wrong_or_late_identity(self):
+        for phone, wrong in ((PRIMARY, SECONDARY), (SECONDARY, PRIMARY)):
+            with self.subTest(primary=phone == PRIMARY):
+                log = self.check_prepared_overlap(phone, identity=wrong.encode(), error=ValueError)
+                self.assertIn("iPhone identity mismatch", log)
+                self.child.wait.assert_called_once()
+                log = self.check_prepared_overlap(
+                    phone, identity=phone.encode(), duration=31, error=subprocess.TimeoutExpired
+                )
+                self.assertIn("Identity timeout: late success, expected identity observed", log)
+                self.child.wait.assert_called_once()
+
+    def test_prepared_phones_reject_expired_wait_and_clean_up_both_children(self):
+        for phone in (PRIMARY, SECONDARY):
+            with self.subTest(primary=phone == PRIMARY):
+                expired = subprocess.TimeoutExpired("private output", 30, output=phone.encode())
+                log = self.check_prepared_overlap(phone, identity=expired, duration=30, error=subprocess.TimeoutExpired)
+                self.assertIn("Identity timeout: wait expired, expected identity observed", log)
+                self.child.wait.assert_called_once()
+                if phone == PRIMARY:
+                    self.assert_identity_cleanup(killed=True)
+
+    def test_cache_outcome_alone_does_not_change_self_hosted_scheduling(self):
+        self.runner["IOS_RUNTIME_CACHE_OUTCOME"] = "success"
+        with self.hosted_macos(), self.during_system_app():
+            self.runner["RUNNER_ENVIRONMENT"] = "self-hosted"
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.launch_help.assert_not_called()
+
+    def test_prepared_warm_primary_still_queries_as_soon_as_ready(self):
+        self.runner["IOS_RUNTIME_CACHE_OUTCOME"] = "success"
+        self.elapsed = {"bootstatus": 8}
+        with self.hosted_macos():
+            widths.boot_phone(PRIMARY, "Booted", primary=True)
+        self.launch_help.assert_not_called()
+        self.assertEqual(self.sleeps, [])
+        self.assertIn("Identity trigger: ready, observer running: no", self.log.getvalue())
+        self.assertIn("iPhone ready in 8.000s", self.log.getvalue())
+
     def test_hosted_secondary_early_readiness_waits_for_its_own_final_window(self):
         self.configure_runner_basics()
         self.responses["getenv"] = SECONDARY.encode()
