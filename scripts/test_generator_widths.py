@@ -105,6 +105,14 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertIs(widths.os.environ, self.parent)
         if command[0] == "/usr/bin/log":
             return self.show(command, stdin=stdin, stdout=stdout, stderr=stderr, env=env)
+        if command[1] == "help":
+            self.lookup.assert_called_once()
+            self.assertEqual(self.calls, [])
+            self.assertEqual(command, [str(self.tool), "help", "getenv"])
+            self.assertEqual(env, self.expected_env)
+            self.assertEqual((stdin, stdout, stderr), (subprocess.DEVNULL,) * 3)
+            self.now += self.elapsed.get("help_launch", 0)
+            return self.launch_help()
         if command[1] == "getenv":
             self.assertEqual(env, self.expected_env)
             self.assertEqual(command, [str(self.tool), "getenv", PRIMARY, "SIMULATOR_UDID"])
@@ -536,8 +544,147 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertNotIn("iPhone ready", self.log.getvalue())
 
     @contextmanager
-    def hosted_query(self):
+    def hosted_macos(self):
         self.runner.update(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="macOS")
+        self.launch_help = MagicMock()
+        child = self.launch_help.return_value
+
+        def wait(*, timeout):
+            self.now += self.elapsed.get("help", 0)
+            status = self.responses.get("help", 0)
+            if isinstance(status, Exception):
+                raise status
+            child.poll.return_value = status
+            return status
+
+        def cleanup(*args):
+            self.now += self.elapsed.get("help_cleanup", 0)
+
+        child.__enter__.return_value = child
+        child.__exit__.side_effect = cleanup
+        child.wait.side_effect = wait
+        child.poll.return_value = None
+        with patch.object(widths, "sys", SimpleNamespace(platform="darwin")), redirect_stderr(self.log):
+            yield child
+
+    def test_hosted_cold_primary_loads_isolated_help_once_before_boot_within_shared_budget(self):
+        self.configure_runner_basics()
+        self.elapsed = {"help_launch": 2, "help": 7, "help_cleanup": 1, "boot": 2, "bootstatus": 158, "getenv": 10}
+        with self.hosted_macos() as child:
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.lookup.assert_called_once()
+        self.launch_help.assert_called_once()
+        child.__exit__.assert_called_once()
+        child.kill.assert_not_called()
+        child.wait.assert_called_once_with(timeout=8)
+        self.assertEqual(self.calls, [
+            (["boot", PRIMARY], 170),
+            (["bootstatus", PRIMARY], 168),
+            (["getenv", PRIMARY, "SIMULATOR_UDID"], 10),
+        ])
+        self.assertIn("simctl help getenv completed in 10.000s", self.log.getvalue())
+        self.assertIn("iPhone ready in 180.000s", self.log.getvalue())
+        self.assert_identity_cleanup(killed=False)
+
+    def test_hosted_help_respects_expired_or_shorter_shared_deadline(self):
+        with self.hosted_macos() as child:
+            tool = widths.find_primary_simctl()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                widths.load_getenv_help(tool, self.now)
+            self.launch_help.assert_not_called()
+            self.elapsed = {"help_launch": 2, "help": 2, "help_cleanup": 1}
+            with self.assertRaises(subprocess.TimeoutExpired):
+                widths.load_getenv_help(tool, self.now + 4)
+            self.launch_help.assert_called_once()
+            child.wait.assert_called_once_with(timeout=2)
+            child.__exit__.assert_called_once()
+            self.assertIn("simctl help getenv timed out in 5.000s", self.log.getvalue())
+
+    def test_hosted_help_never_replaces_overlapping_identity_or_readiness(self):
+        with self.hosted_macos(), self.during_system_app(identity=SECONDARY.encode()):
+            with self.assertRaisesRegex(ValueError, "Unexpected simulator"):
+                widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.launch_help.assert_called_once()
+        self.assertNotIn("iPhone ready", self.log.getvalue())
+
+    def test_help_absent_for_warm_primary_secondary_and_nonhosted_cold_primary(self):
+        with self.hosted_macos():
+            widths.boot_phone(PRIMARY, "Booted", primary=True)
+            self.responses["getenv"] = SECONDARY.encode()
+            widths.boot_phone(SECONDARY, "Shutdown", primary=False)
+            self.runner["RUNNER_ENVIRONMENT"] = "self-hosted"
+            self.responses["getenv"] = PRIMARY.encode()
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.launch_help.assert_not_called()
+        self.assertNotIn("help getenv", self.log.getvalue())
+
+    def assert_help_failure(self, error, outcome, seconds):
+        self.calls.clear()
+        start = self.log.tell()
+        with self.assertRaises(error):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.lookup.assert_called_once()
+        self.lookup.reset_mock()
+        self.launch_help.assert_called_once()
+        self.launch_identity.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.show.assert_not_called()
+        self.assertEqual(self.log.getvalue()[start:].splitlines(), [
+            "Initial iPhone state: Shutdown",
+            f"simctl help getenv {outcome} in {seconds:.3f}s",
+        ])
+
+    def test_hosted_help_launch_error_or_nonzero_exit_stops_before_boot(self):
+        with self.hosted_macos() as child:
+            self.launch_help.side_effect = OSError("private output")
+            self.assert_help_failure(OSError, "failed", 0)
+            child.__enter__.assert_not_called()
+        with self.hosted_macos() as child:
+            self.responses["help"] = 73
+            self.assert_help_failure(subprocess.CalledProcessError, "failed", 0)
+            child.kill.assert_not_called()
+            child.__exit__.assert_called_once()
+
+    def test_hosted_help_exhausted_launch_kills_and_reaps_without_wait_budget(self):
+        with self.hosted_macos() as child:
+            self.elapsed = {"help_launch": 10, "help_cleanup": 2}
+            self.assert_help_failure(subprocess.TimeoutExpired, "timed out", 12)
+            child.wait.assert_not_called()
+            child.kill.assert_called_once_with()
+            child.__exit__.assert_called_once()
+
+    def test_hosted_help_wait_failures_kill_and_reap_without_retry(self):
+        timeout = subprocess.TimeoutExpired("private output", 7, output=PRIMARY.encode())
+        for error, outcome in ((timeout, "timed out"), (OSError("private output"), "failed")):
+            with self.subTest(outcome=outcome), self.hosted_macos() as child:
+                self.elapsed = {"help_launch": 3, "help": 7}
+                self.responses["help"] = error
+                self.assert_help_failure(type(error), outcome, 10)
+                child.wait.assert_called_once_with(timeout=7)
+                child.kill.assert_called_once_with()
+                child.__exit__.assert_called_once()
+
+    def test_hosted_help_rejects_late_wait_and_late_cleanup(self):
+        for wait, cleanup in ((9, 0), (8, 1)):
+            with self.subTest(cleanup=cleanup), self.hosted_macos() as child:
+                self.elapsed = {"help_launch": 2, "help": wait, "help_cleanup": cleanup}
+                self.assert_help_failure(subprocess.TimeoutExpired, "timed out", 11)
+                child.wait.assert_called_once_with(timeout=8)
+                child.kill.assert_not_called()
+                child.__exit__.assert_called_once()
+
+    def test_hosted_help_cleanup_errors_fail_closed(self):
+        for action in ("poll", "kill", "__exit__"):
+            with self.subTest(action=action), self.hosted_macos() as child:
+                self.responses["help"] = 0
+                if action == "kill":
+                    self.responses["help"] = subprocess.TimeoutExpired("private output", 10)
+                getattr(child, action).side_effect = OSError("private output")
+                self.assert_help_failure(OSError, "failed", 0)
+                child.__exit__.assert_called_once()
+
+    @contextmanager
+    def hosted_query(self):
         self.identity.pid = 43210
         self.elapsed = {"launch": 2, "getenv": 28, "cleanup": 3}
         self.expired = subprocess.TimeoutExpired("private output", 28)
@@ -546,7 +693,7 @@ class SimulatorStartupTests(unittest.TestCase):
         reader.__enter__.return_value = reader
         reader.returncode = 0
         reader.communicate.return_value = (b"", None)
-        with patch.object(widths, "sys", SimpleNamespace(platform="darwin")), redirect_stderr(self.log):
+        with self.hosted_macos():
             with patch.object(widths.time, "time", lambda: 1704067200.25 + self.now - 1000):
                 yield reader
 

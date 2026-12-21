@@ -317,6 +317,57 @@ def find_primary_simctl():
     return PrimarySimctl(str(tool), identity_environment(developer))
 
 
+def hosted_macos():
+    return (
+        sys.platform == "darwin"
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and os.environ.get("RUNNER_OS") == "macOS"
+    )
+
+
+def stop_if_running(process):
+    running = True
+    try:
+        running = process.poll() is None
+    finally:
+        if running:
+            process.kill()
+
+
+def load_getenv_help(executable, deadline):
+    started = time.monotonic()
+    cutoff = min(started + 10, deadline)
+    outcome = "failed"
+    try:
+        if started >= cutoff:
+            raise subprocess.TimeoutExpired("help getenv", 0)
+        with subprocess.Popen(
+            [executable.path, "help", "getenv"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=executable.env,
+        ) as process:
+            try:
+                remaining = cutoff - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired("help getenv", cutoff - started)
+                code = process.wait(timeout=remaining)
+            finally:
+                stop_if_running(process)
+        if code != 0:
+            raise subprocess.CalledProcessError(code, "help getenv")
+        if time.monotonic() > cutoff:
+            raise subprocess.TimeoutExpired("help getenv", cutoff - started)
+        outcome = "completed"
+    except subprocess.TimeoutExpired:
+        outcome = "timed out"
+        raise
+    finally:
+        print(f"simctl help getenv {outcome} in {time.monotonic() - started:.3f}s")
+
+
 class IdentityLaunchExpired(subprocess.TimeoutExpired):
     pass
 
@@ -338,15 +389,6 @@ def log_time():
 class IdentityLogResult(NamedTuple):
     outcome: str
     activity: str = "unavailable"
-
-
-def stop_log_reader(reader):
-    running = True
-    try:
-        running = reader.poll() is None
-    finally:
-        if running:
-            reader.kill()
 
 
 @dataclass
@@ -429,7 +471,7 @@ class IdentityLog:
             except subprocess.TimeoutExpired:
                 return IdentityLogResult("wait timeout")
             finally:
-                stop_log_reader(reader)
+                stop_if_running(reader)
         if reader.returncode != 0:
             return IdentityLogResult("nonzero exit")
         if time.monotonic() > deadline:
@@ -522,12 +564,7 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
         if observer is not None:
             result = observer.run(args, deadline, timeout)
         elif executable is not None:
-            if (
-                sys.platform == "darwin"
-                and os.environ.get("GITHUB_ACTIONS") == "true"
-                and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-                and os.environ.get("RUNNER_OS") == "macOS"
-            ):
+            if hosted_macos():
                 log = IdentityLog(executable.path)
             cutoff = started + timeout
             if deadline is not None:
@@ -661,6 +698,8 @@ def boot_phone(phone, state, *, primary):
     started = time.monotonic()
     deadline = started + BOOT_TIMEOUT
     if state == "Shutdown":
+        if primary and hosted_macos():
+            load_getenv_help(executable, deadline)
         simctl("boot", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
     if primary:
         check_primary_startup(phone, deadline, cold=state == "Shutdown", executable=executable)
