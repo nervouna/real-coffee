@@ -21,6 +21,7 @@ OTHER_HEADER = b"Monitoring boot status for iPhone 17 Pro Max (" + SECONDARY.enc
 SYSTEM_APP = b"Status=4, isTerminal=NO, Elapsed=01:13.\n"
 FINISHED = b"[2026-12-01 00:01:18 +0000] Status=4294967295, isTerminal=YES, Elapsed=01:18.\r\n    Finished\r\n"
 BOOTED = b"Device already booted, nothing to do.\n"
+BOOTING = b"Booting device...\r\n"
 
 
 def phone(model, udid, state):
@@ -47,6 +48,7 @@ class SimulatorStartupTests(unittest.TestCase):
     def setUp(self):
         self.now = 1000
         self.calls = []
+        self.monitor = ["bootstatus", PRIMARY, "-b"]
         self.sleeps = []
         self.elapsed = {}
         self.responses = {}
@@ -121,8 +123,7 @@ class SimulatorStartupTests(unittest.TestCase):
     def start_process(self, command, *, stdout, stderr, stdin, bufsize, env):
         self.assertIs(widths.os.environ, self.parent)
         self.assertEqual(env, self.expected_env)
-        self.assertEqual(command[:2], [str(self.tool), "bootstatus"])
-        self.assertEqual(len(command), 3)
+        self.assertEqual(command, [str(self.tool), *self.monitor])
         self.assertEqual((stdin, stdout, stderr, bufsize), (subprocess.DEVNULL, 9, subprocess.STDOUT, 0))
         self.calls.append(command[1:])
         self.now += self.elapsed.get("launch", 0)
@@ -175,7 +176,8 @@ class SimulatorStartupTests(unittest.TestCase):
         stage = command[2]
         self.assertEqual(stdout, subprocess.PIPE if stage == "list" else subprocess.DEVNULL)
         self.calls.append(command[2:])
-        self.assertEqual(timeout, {"boot": 180, "list": 30, "shutdown": 60}[stage])
+        self.assertIn(stage, ("list", "shutdown"))
+        self.assertEqual(timeout, {"list": 30, "shutdown": 60}[stage])
         self.now += self.elapsed.get(stage, 0)
         response = self.responses.get(stage)
         if isinstance(response, list):
@@ -196,6 +198,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertEqual(self.child.wait.call_args_list.count(call()), 1)
 
     def primary(self, state="Shutdown"):
+        self.monitor = ["bootstatus", PRIMARY, "-b"] if state == "Shutdown" else ["bootstatus", PRIMARY]
         widths.boot_phone(PRIMARY, state, primary=True)
 
     def reject(self, *chunks, error=ValueError, state="Shutdown"):
@@ -206,6 +209,7 @@ class SimulatorStartupTests(unittest.TestCase):
         return caught.exception
 
     def secondary(self, *chunks, error=None):
+        self.monitor = ["bootstatus", SECONDARY, "-b"]
         self.stream(*chunks)
         if "list" not in self.responses:
             self.responses["list"] = [json.dumps(inventory("Booted")), json.dumps(inventory())]
@@ -302,7 +306,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.configure_runner_basics()
         self.reject(None, error=subprocess.TimeoutExpired)
         self.assert_closed(killed=True)
-        self.assertEqual(self.calls, [["boot", PRIMARY], ["bootstatus", PRIMARY]])
+        self.assertEqual(self.calls, [["bootstatus", PRIMARY, "-b"]])
 
     def test_unexpected_state_or_invalid_target_stops_before_any_command(self):
         for target, state in [(PRIMARY, "private output"), (PRIMARY, None), ("booted", "Shutdown"), (None, "Booted")]:
@@ -312,12 +316,13 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_shutdown_primary_boots_once_and_spends_one_budget(self):
-        self.elapsed = {"boot": 155}
-        self.stream(self.after(10, HEADER), self.after(12, FINISHED))
+        self.elapsed = {"launch": 5}
+        self.stream(self.after(10, HEADER + BOOTING), self.after(150, SYSTEM_APP), self.after(12, FINISHED))
         self.primary()
-        self.assertEqual(self.calls, [["boot", PRIMARY], ["bootstatus", PRIMARY]])
-        self.assertEqual(self.limits, [25, 15, 3])
-        self.assertIn("simctl boot completed", self.log.getvalue())
+        self.assertEqual(self.calls, [["bootstatus", PRIMARY, "-b"]])
+        self.assertEqual(self.limits, [25, 165, 15, 3])
+        self.assertIn("Verified boot identity in 15.000s", self.log.getvalue())
+        self.assertNotIn("simctl boot completed", self.log.getvalue())
         self.assertIn("simctl bootstatus completed", self.log.getvalue())
         self.assertIn("iPhone ready in 177.000s", self.log.getvalue())
         self.assert_closed(killed=False)
@@ -329,10 +334,10 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertIn("iPhone ready in 8.000s", self.log.getvalue())
 
     def test_fast_cold_boot_finishes_without_padding_or_identity_probe(self):
-        self.elapsed = {"boot": 2}
+        self.elapsed = {"launch": 2}
         self.stream(HEADER + BOOTED)
         self.primary()
-        self.assertEqual(self.calls, [["boot", PRIMARY], ["bootstatus", PRIMARY]])
+        self.assertEqual(self.calls, [["bootstatus", PRIMARY, "-b"]])
         self.assertEqual(self.now, 1002)
         self.assert_closed(killed=False)
 
@@ -365,26 +370,42 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.openpty.assert_not_called()
 
-    def test_explicit_boot_failure_aborts_before_monitor(self):
-        for error in (OSError("private output"), subprocess.CalledProcessError(1, "private output"),
-                      subprocess.TimeoutExpired("private output", 180)):
-            with self.subTest(error=type(error)):
+    def test_cold_boot_failure_stops_the_only_monitor_without_retry(self):
+        for chunk, error, killed in (
+            (OSError("private output"), OSError, True),
+            (b"", subprocess.CalledProcessError, False),
+            (None, subprocess.TimeoutExpired, True),
+        ):
+            with self.subTest(error=error):
                 self.calls.clear()
-                self.responses["boot"] = error
-                with self.assertRaises(type(error)):
-                    self.primary()
-                self.assertEqual(self.calls, [["boot", PRIMARY]])
-                self.openpty.assert_not_called()
+                self.launch.reset_mock()
+                self.child.reset_mock()
+                self.close.reset_mock()
+                self.child.returncode = None
+                self.exit_status = 1
+                self.reject(HEADER, BOOTING, chunk, error=error)
+                self.assertEqual(self.calls, [["bootstatus", PRIMARY, "-b"]])
+                self.assert_closed(killed=killed)
 
-    def test_exhausted_or_late_boot_never_dispatches_monitor(self):
-        for elapsed in (180, 181):
+    def test_exhausted_or_late_terminal_setup_never_starts_cold_boot(self):
+        for elapsed in (30, 31, 180, 181):
             with self.subTest(elapsed=elapsed):
-                self.elapsed["boot"] = elapsed
-                self.calls.clear()
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    self.primary()
-                self.assertEqual(self.calls, [["boot", PRIMARY]])
+                self.openpty.side_effect = self.after(elapsed, (8, 9))
+                self.close.reset_mock()
+                self.reject(error=subprocess.TimeoutExpired)
+                self.assertEqual(self.calls, [])
                 self.launch.assert_not_called()
+                self.assertEqual(self.close.call_args_list, [call(9), call(8)])
+
+    def test_booting_notice_is_not_a_monitor_header(self):
+        self.reject(BOOTING, FINISHED)
+        self.assertIn("Malformed boot header", self.log.getvalue())
+        self.assert_closed(killed=True)
+
+    def test_booting_notice_without_terminal_success_fails_even_on_zero_exit(self):
+        self.reject(HEADER + BOOTING)
+        self.assertIn("Missing terminal boot status", self.log.getvalue())
+        self.assert_closed(killed=False)
 
     def test_primary_launch_debits_the_identity_cap(self):
         self.elapsed["launch"] = 7
@@ -394,11 +415,11 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertIn("iPhone ready in 30.000s", self.log.getvalue())
         self.assert_closed(killed=False)
 
-    def test_primary_launch_debits_the_shorter_shared_deadline(self):
-        self.elapsed = {"boot": 170, "launch": 3}
-        self.stream(self.after(6, HEADER), self.after(1, FINISHED))
+    def test_cold_launch_and_progress_debit_the_shared_deadline(self):
+        self.elapsed = {"launch": 3}
+        self.stream(self.after(6, HEADER), self.after(170, SYSTEM_APP), self.after(1, FINISHED))
         self.primary()
-        self.assertEqual(self.limits, [7, 1, 0])
+        self.assertEqual(self.limits, [27, 171, 1, 0])
         self.assertIn("iPhone ready in 180.000s", self.log.getvalue())
 
     def test_terminal_allocation_also_debits_the_identity_cap(self):
@@ -421,7 +442,7 @@ class SimulatorStartupTests(unittest.TestCase):
 
     def test_launch_exhaustion_discards_even_an_exited_child_without_reading(self):
         self.child.returncode = 0
-        self.elapsed = {"boot": 170, "launch": 11}
+        self.elapsed = {"launch": 181}
         self.reject(HEADER, FINISHED, error=subprocess.TimeoutExpired)
         self.read.assert_not_called()
         self.assert_closed(killed=False)
@@ -436,7 +457,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.stream(HEADER.replace(b"\r\n", b"\n"), b"[2026-12-01 00:01:13 +0000] Stat",
                     SYSTEM_APP[4:-1] + b"\r", b"\n", SYSTEM_APP, FINISHED)
         self.primary()
-        self.assertEqual(self.calls, [["boot", PRIMARY], ["bootstatus", PRIMARY]])
+        self.assertEqual(self.calls, [["bootstatus", PRIMARY, "-b"]])
         self.assert_closed(killed=False)
 
     def test_identity_requires_complete_header_even_if_exit_is_successful(self):
@@ -571,6 +592,7 @@ class SimulatorStartupTests(unittest.TestCase):
         for target, header, state in [(PRIMARY, HEADER, "Shutdown"), (PRIMARY, HEADER, "Booted"),
                                       (SECONDARY, OTHER_HEADER, "Shutdown")]:
             with self.subTest(primary=target == PRIMARY, state=state):
+                self.monitor = ["bootstatus", target, "-b"] if state == "Shutdown" else ["bootstatus", target]
                 self.stream(header, b"Status=3, isTerminal=YES, Elapsed=00:27.\n", FINISHED)
                 with self.assertRaisesRegex(ValueError, "Incomplete simulator boot"):
                     widths.boot_phone(target, state, primary=target == PRIMARY)
@@ -578,7 +600,7 @@ class SimulatorStartupTests(unittest.TestCase):
     def test_migration_failure_rejects_successful_bootstatus(self):
         self.child.returncode = 0
         self.reject(HEADER, SYSTEM_APP, b"  Data Migration Failed\r\n")
-        self.assertEqual(self.calls, [["boot", PRIMARY], ["bootstatus", PRIMARY]])
+        self.assertEqual(self.calls, [["bootstatus", PRIMARY, "-b"]])
         self.assert_closed(killed=False)
 
     def test_late_migration_error_after_terminal_status_is_not_discarded(self):
@@ -592,7 +614,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assert_closed(killed=True)
 
     def test_early_readiness_failure_does_not_wait_for_deadline(self):
-        self.elapsed = {"boot": 2}
+        self.elapsed = {"launch": 2}
         self.exit_status = 1
         self.reject(HEADER, self.after(90, SYSTEM_APP), error=subprocess.CalledProcessError)
         self.assertEqual(self.now, 1092)
@@ -622,7 +644,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertNotIn("97", self.log.getvalue())
 
     def test_eof_does_not_extend_wait_or_lose_timeout_phase(self):
-        self.elapsed = {"boot": 3}
+        self.elapsed = {"launch": 3}
         self.exit_status = subprocess.TimeoutExpired("private output", 132)
         self.reject(HEADER, self.after(45, b"Status=2, isTerminal=NO, Elapsed=00:45.\n"),
                     error=subprocess.TimeoutExpired)
@@ -636,10 +658,10 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assert_closed(killed=True)
 
     def test_slow_readiness_reaches_shared_deadline_without_extending_it(self):
-        self.elapsed = {"boot": 3, "launch": 2, "wait": 5}
-        self.stream(self.after(28, HEADER), self.after(142, FINISHED))
+        self.elapsed = {"launch": 2, "wait": 5}
+        self.stream(self.after(28, HEADER), self.after(145, FINISHED))
         self.primary()
-        self.assertEqual(self.limits, [28, 147, 5])
+        self.assertEqual(self.limits, [28, 150, 5])
         self.assertIn("iPhone ready in 180.000s", self.log.getvalue())
 
     def test_late_bootstatus_reports_progress_but_still_fails(self):
@@ -723,16 +745,15 @@ class SimulatorStartupTests(unittest.TestCase):
 
     def test_secondary_gets_its_own_budget_after_shutdown_and_recheck(self):
         self.configure_runner_basics()
-        self.elapsed = {"shutdown": 40, "boot": 130}
-        self.secondary(self.after(20, OTHER_HEADER), self.after(25, FINISHED))
+        self.elapsed = {"shutdown": 40}
+        self.secondary(self.after(20, OTHER_HEADER + BOOTING), self.after(130, SYSTEM_APP), self.after(25, FINISHED))
         self.assertEqual(self.calls, [
             ["list", "devices", "available", "-j"],
             ["shutdown", PRIMARY],
             ["list", "devices", "available", "-j"],
-            ["boot", SECONDARY],
-            ["bootstatus", SECONDARY],
+            ["bootstatus", SECONDARY, "-b"],
         ])
-        self.assertEqual(self.limits, [30, 30, 5])
+        self.assertEqual(self.limits, [30, 160, 30, 5])
         self.assertEqual(self.now, 1215)
         self.assertIn("iPhone ready in 175.000s", self.log.getvalue())
         self.assert_closed(killed=False)
@@ -748,7 +769,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.responses["list"] = json.dumps(inventory())
         self.secondary(OTHER_HEADER, SYSTEM_APP, FINISHED)
         self.assertEqual(self.calls, [
-            ["list", "devices", "available", "-j"], ["boot", SECONDARY], ["bootstatus", SECONDARY],
+            ["list", "devices", "available", "-j"], ["bootstatus", SECONDARY, "-b"],
         ])
 
     def test_secondary_requires_matching_runtime_and_confirmed_shutdown(self):
@@ -804,32 +825,36 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertEqual([args[0] for args in self.calls], ["list", "shutdown", "list"])
 
     def test_secondary_boot_error_does_not_retry_or_install(self):
-        self.responses["boot"] = subprocess.CalledProcessError(1, "private output")
-        self.secondary(error=subprocess.CalledProcessError)
-        self.assertEqual(self.calls[-1], ["boot", SECONDARY])
-        self.launch.assert_not_called()
+        self.exit_status = 1
+        self.secondary(OTHER_HEADER, BOOTING, error=subprocess.CalledProcessError)
+        self.assertEqual(self.calls[-1], ["bootstatus", SECONDARY, "-b"])
+        self.assert_closed(killed=False)
 
     def test_secondary_deadline_can_prevent_or_interrupt_readiness(self):
         for elapsed in (180, 181):
             with self.subTest(elapsed=elapsed):
                 self.responses["list"] = json.dumps(inventory())
-                self.elapsed = {"boot": elapsed}
+                self.openpty.side_effect = self.after(elapsed, (8, 9))
+                self.close.reset_mock()
                 self.secondary(error=subprocess.TimeoutExpired)
                 self.launch.assert_not_called()
-        self.elapsed = {"boot": 160, "launch": 20}
+                self.assertEqual(self.close.call_args_list, [call(9), call(8)])
+        self.openpty.side_effect = None
+        self.close.reset_mock()
+        self.elapsed = {"launch": 30}
         self.secondary(OTHER_HEADER + FINISHED, error=subprocess.TimeoutExpired)
         self.read.assert_not_called()
         self.assert_closed(killed=True)
 
     def test_secondary_launch_debits_cap_without_shared_window_or_schedule(self):
-        self.elapsed = {"boot": 2, "launch": 7}
-        self.secondary(self.after(23, OTHER_HEADER), self.after(73, FINISHED))
-        self.assertEqual(self.limits, [23, 148, 75])
+        self.elapsed = {"launch": 7}
+        self.secondary(self.after(23, OTHER_HEADER), self.after(2, BOOTING), self.after(73, FINISHED))
+        self.assertEqual(self.limits, [23, 150, 148, 75])
         self.assertIn("iPhone ready in 105.000s", self.log.getvalue())
         self.assert_closed(killed=False)
 
     def test_late_secondary_identity_match_stops_before_readiness_and_fixture(self):
-        self.elapsed = {"boot": 155, "launch": 3}
+        self.elapsed = {"launch": 8}
         self.secondary(self.after(23, OTHER_HEADER), FINISHED, error=subprocess.TimeoutExpired)
         self.assertEqual(self.limits, [22])
         self.assert_closed(killed=True)
@@ -842,9 +867,11 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertEqual(self.close.call_args_list, [call(9), call(8)])
 
     def test_secondary_late_success_never_starts_fixture(self):
-        self.elapsed = {"boot": 155}
-        self.secondary(self.after(20, OTHER_HEADER), self.after(6, FINISHED), error=subprocess.TimeoutExpired)
-        self.assertEqual(self.limits, [25, 5])
+        self.secondary(
+            self.after(20, OTHER_HEADER), self.after(155, SYSTEM_APP), self.after(6, FINISHED),
+            error=subprocess.TimeoutExpired,
+        )
+        self.assertEqual(self.limits, [30, 160, 5])
         self.assert_closed(killed=True)
 
     def test_secondary_wait_timeout_after_identity_prevents_fixture(self):
@@ -853,8 +880,8 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assert_closed(killed=True)
 
     def test_secondary_cleanup_delay_blocks_fixture(self):
-        self.elapsed = {"boot": 150, "wait": 29, "cleanup": 2}
-        self.secondary(OTHER_HEADER, FINISHED, error=subprocess.TimeoutExpired)
+        self.elapsed = {"wait": 29, "cleanup": 2}
+        self.secondary(OTHER_HEADER, self.after(150, FINISHED), error=subprocess.TimeoutExpired)
         self.assert_closed(killed=False)
 
     def test_secondary_nonzero_exit_even_with_complete_output_blocks_fixture(self):
@@ -898,13 +925,14 @@ class SimulatorStartupTests(unittest.TestCase):
             widths.prepare_primary()
         self.assertEqual(mask.call_args_list, [call(PRIMARY), call(SECONDARY)])
         self.assertEqual(output.read_text().splitlines(), [f"udid={PRIMARY}", f"secondary={SECONDARY}"])
-        self.assertEqual(self.calls, [["list", "-j"], ["boot", PRIMARY], ["bootstatus", PRIMARY]])
+        self.assertEqual(self.calls, [["list", "-j"], ["bootstatus", PRIMARY, "-b"]])
         self.assert_closed(killed=False)
 
     def test_failed_primary_never_publishes_selection_or_launches_suite(self):
         self.responses["list"] = json.dumps(inventory("Booted"))
         output = self.root / "output"
         self.runner.update(SECOND_WIDTH="false", GITHUB_OUTPUT=str(output))
+        self.monitor = ["bootstatus", PRIMARY]
         self.stream(OTHER_HEADER, FINISHED)
         with patch.object(widths, "mask_phone"), patch.object(widths, "run") as suite:
             self.assertNotEqual(widths.dispatch(["prepare"]), 0)

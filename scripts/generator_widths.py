@@ -338,6 +338,13 @@ def stop_if_running(process):
             process.kill()
 
 
+def check_identity_deadline(started, deadline):
+    cutoff = min(deadline, started + IDENTITY_TIMEOUT)
+    if time.monotonic() >= cutoff:
+        raise subprocess.TimeoutExpired("bootstatus", cutoff - started)
+    return cutoff
+
+
 class BootStatus:
     def __init__(self, phone, model):
         self.model = model.encode("ascii")
@@ -399,9 +406,7 @@ class BootStatus:
             self.record(line.removesuffix(b"\r"))
 
     def read(self, descriptor, started, deadline):
-        identity_deadline = min(deadline, started + IDENTITY_TIMEOUT)
-        if time.monotonic() >= identity_deadline:
-            raise subprocess.TimeoutExpired("bootstatus", identity_deadline - started)
+        identity_deadline = check_identity_deadline(started, deadline)
         while True:
             cutoff = deadline if self.verified else identity_deadline
             remaining = cutoff - time.monotonic()
@@ -419,15 +424,16 @@ class BootStatus:
                 print(f"Verified boot identity in {now - started:.3f}s")
 
 
-def monitor_boot(tool, env, phone, status, started, deadline):
+def monitor_boot(command, env, status, started, deadline):
     expired = None
     try:
         with ExitStack() as cleanup:
             reader, writer = os.openpty()
             cleanup.callback(os.close, reader)
             try:
+                check_identity_deadline(started, deadline)
                 process = subprocess.Popen(
-                    [tool, "bootstatus", phone], stdin=subprocess.DEVNULL,
+                    command, stdin=subprocess.DEVNULL,
                     stdout=writer, stderr=subprocess.STDOUT, bufsize=0, env=env,
                 )
                 cleanup.callback(process.wait)
@@ -467,14 +473,15 @@ def boot_phone(phone, state, *, primary):
     tool, env = find_simctl()
     if time.monotonic() - started > IDENTITY_TIMEOUT:
         raise subprocess.TimeoutExpired("simctl lookup", IDENTITY_TIMEOUT)
+    command = [tool, "bootstatus", phone]
     if state == "Shutdown":
-        simctl("boot", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
+        command.append("-b")
     observing = time.monotonic()
     if observing >= deadline:
         raise subprocess.TimeoutExpired("iPhone startup", BOOT_TIMEOUT)
     status = BootStatus(phone, PRIMARY_MODEL if primary else SECONDARY_MODEL)
     try:
-        monitor_boot(tool, env, phone, status, observing, deadline)
+        monitor_boot(command, env, status, observing, deadline)
         finished = time.monotonic()
         if finished > deadline:
             raise subprocess.TimeoutExpired("iPhone startup", BOOT_TIMEOUT)
@@ -489,12 +496,8 @@ def boot_phone(phone, state, *, primary):
     print(f"iPhone ready in {finished - started:.3f}s")
 
 
-def simctl(command, *arguments, timeout, deadline=None):
+def simctl(command, *arguments, timeout):
     started = time.monotonic()
-    if deadline is not None:
-        timeout = min(timeout, deadline - started)
-        if timeout <= 0:
-            raise subprocess.TimeoutExpired(command, 0)
     try:
         result = subprocess.run(
             ["xcrun", "simctl", command, *arguments],
