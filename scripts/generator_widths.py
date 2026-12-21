@@ -243,6 +243,15 @@ class BootObserver:
         return result
 
 
+def identity_output(phone, output):
+    if not output:
+        return "no stdout observed"
+    expected = phone.encode("ascii")
+    if output in (expected, expected + b"\n", expected + b"\r\n"):
+        return "expected identity observed"
+    return "other stdout observed"
+
+
 def simctl(command, *arguments, timeout, deadline=None, observer=None):
     output = subprocess.PIPE if command in ("list", "getenv", "bootstatus") else subprocess.DEVNULL
     started = time.monotonic()
@@ -251,6 +260,7 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None):
         if timeout <= 0:
             print(f"Boot deadline reached before simctl {command}")
             raise subprocess.TimeoutExpired(command, 0)
+    result = None
     try:
         args = ["xcrun", "simctl", command, *arguments]
         if observer is not None:
@@ -269,6 +279,9 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None):
         print(f"simctl {command} timed out after {time.monotonic() - started:.3f}s (limit {timeout}s)")
         if command == "bootstatus":
             print(f"Last reported boot phase: {boot_phase(error.output)}")
+        elif command == "getenv":
+            cause = "wait expired" if result is None else "late success"
+            print(f"Identity timeout: {cause}, {identity_output(arguments[0], error.output)}")
         raise
     except (OSError, subprocess.CalledProcessError):
         print(f"simctl {command} failed after {time.monotonic() - started:.3f}s")

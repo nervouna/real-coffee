@@ -2,7 +2,7 @@ import io
 import json
 import subprocess
 import unittest
-from contextlib import ExitStack, contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from threading import Event, current_thread
 from unittest.mock import MagicMock, patch
 
@@ -89,6 +89,8 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertIn(stdout, (subprocess.PIPE, subprocess.DEVNULL))
         self.assertIn(stderr, (subprocess.STDOUT, subprocess.DEVNULL))
         stage = command[2]
+        if stage == "getenv":
+            self.assertEqual((stdout, stderr), (subprocess.PIPE, subprocess.DEVNULL))
         self.calls.append((command[2:], timeout))
         self.now += self.elapsed.get(stage, 0)
         response = self.responses.get(stage)
@@ -270,6 +272,82 @@ class SimulatorStartupTests(unittest.TestCase):
         with self.during_system_app(duration=31), self.assertRaises(subprocess.TimeoutExpired):
             widths.boot_phone(PRIMARY, "Shutdown", primary=True)
         self.assertIn("simctl getenv timed out after 31.000s", self.log.getvalue())
+
+    def test_identity_wait_timeout_reports_only_observed_stdout(self):
+        expected = PRIMARY.encode()
+        for output, category in [
+            (None, "no stdout observed"),
+            (b"", "no stdout observed"),
+            (expected, "expected identity observed"),
+            (expected + b"\n", "expected identity observed"),
+            (expected[:-1], "other stdout observed"),
+            (expected + b"\n\n", "other stdout observed"),
+            (expected + b"\nprivate output", "other stdout observed"),
+            (SECONDARY.encode(), "other stdout observed"),
+            (b"\xff\x00private output", "other stdout observed"),
+            (b"\r\n", "other stdout observed"),
+        ]:
+            with self.subTest(category=category):
+                error = subprocess.TimeoutExpired("private output", 30, output=output, stderr=expected)
+                self.check_identity_timeout(error, "wait expired", category)
+
+    def test_late_identity_success_reports_stdout_but_never_starts_tests(self):
+        for output, category in [
+            (b"", "no stdout observed"),
+            (PRIMARY.encode() + b"\r\n", "expected identity observed"),
+            (b"\xffprivate output", "other stdout observed"),
+        ]:
+            with self.subTest(category=category):
+                self.check_identity_timeout(output, "late success", category)
+
+    def check_identity_timeout(self, response, cause, category):
+        self.calls.clear()
+        self.elapsed["getenv"] = 33
+        self.responses["getenv"] = response
+        start = self.log.tell()
+        errors = io.StringIO()
+        with redirect_stderr(errors), patch.object(widths, "run") as suite:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                widths.boot_phone(PRIMARY, "Booted", primary=True)
+            suite.assert_not_called()
+        self.assertEqual(self.calls, [
+            (["bootstatus", PRIMARY], 180),
+            (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
+        ])
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.log.getvalue()[start:].splitlines(), [
+            "Initial iPhone state: Booted",
+            "simctl bootstatus completed in 0.000s",
+            "Identity trigger: ready, observer running: no",
+            "simctl getenv timed out after 33.000s (limit 30s)",
+            f"Identity timeout: {cause}, {category}",
+        ])
+
+    def test_identity_wait_timeout_with_a_match_still_reaps_timed_out_observer(self):
+        error = subprocess.TimeoutExpired("private output", 30, output=PRIMARY.encode())
+        with self.during_system_app(identity=error, duration=33, tail=None):
+            with self.assertRaises(subprocess.TimeoutExpired) as failure:
+                widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertIs(failure.exception, error)
+        self.child.kill.assert_called_once()
+        self.assertIn("Identity timeout: wait expired, expected identity observed", self.log.getvalue())
+        self.assertIn("Last reported boot phase: system app", self.log.getvalue())
+        self.assertNotIn("iPhone ready", self.log.getvalue())
+
+    def test_late_secondary_identity_match_stops_before_readiness_and_fixture(self):
+        self.responses["list"] = self.devices("Shutdown")
+        self.responses["getenv"] = SECONDARY.encode()
+        self.elapsed = {"boot": 155, "getenv": 26}
+        with patch.object(widths, "start_secondary_fixture") as fixture:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                widths.prepare_secondary(PRIMARY, SECONDARY)
+            fixture.assert_not_called()
+        self.assertEqual(self.calls, [
+            (["list", "devices", "available", "-j"], 30),
+            (["boot", SECONDARY], 180),
+            (["getenv", SECONDARY, "SIMULATOR_UDID"], 25),
+        ])
+        self.assertIn("Identity timeout: late success, expected identity observed", self.log.getvalue())
 
     def test_reader_timeout_after_system_app_kills_child_and_keeps_phase(self):
         with self.during_system_app(tail=None, duration=0), self.assertRaises(subprocess.TimeoutExpired):
