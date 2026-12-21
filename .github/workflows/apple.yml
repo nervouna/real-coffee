@@ -64,71 +64,22 @@ jobs:
         run: sudo xcode-select -s /Applications/Xcode_26.6.app
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install xcodegen
         run: brew install xcodegen
-      - run: ./scripts/build-apple-rust.sh --all
-      - run: xcodegen generate --spec apple/project.yml
-      - name: Stage generated Apple inputs
-        run: &copy-apple-inputs |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 - <<'INPUTS'
-          import os
-          import shutil
-          from pathlib import Path
-
-          apple = Path.cwd() / "apple"
-          stage = Path(os.environ["RUNNER_TEMP"]).resolve() / "apple-inputs"
-          if os.environ["GITHUB_JOB"] == "macos":
-              stage.mkdir()
-              source, destination = apple, stage
-          else:
-              source, destination = stage, apple
-
-          framework = Path(".rust-artifacts/RealCoffeeFFI.xcframework")
-          project = Path("RealCoffee.xcodeproj")
-          files = [
-              framework / "Info.plist",
-              Path("Packages/RealCoffeeKit/Sources/RealCoffeeKit/generated/rc_ffi.swift"),
-              project / "project.pbxproj",
-              project / "project.xcworkspace/contents.xcworkspacedata",
-              project / "xcshareddata/xcschemes/RealCoffee.xcscheme",
-              project / "xcshareddata/xcschemes/RealCoffeeiOS.xcscheme",
-          ]
-          for variant in ("macos-arm64", "ios-arm64", "ios-arm64_x86_64-simulator"):
-              for name in ("librc_ffi.a", "Headers/RealCoffeeFFI.h", "Headers/module.modulemap"):
-                  files.append(framework / variant / name)
-
-          for relative in files:
-              path = source / relative
-              target = destination / relative
-              if path.resolve(strict=True) != path or not path.is_file() or not path.stat().st_size:
-                  raise SystemExit(f"Invalid generated input: {relative}")
-              if target.resolve() != target or target.exists():
-                  raise SystemExit(f"Unexpected destination: {relative}")
-              target.parent.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(path, target)
-              print(relative)
-          INPUTS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: &apple-artifact apple-inputs-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
-          path: ${{ runner.temp }}/apple-inputs
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 1
+      - run: ./scripts/build-apple-rust.sh --macos
       - run: swift test --package-path apple/Packages/RealCoffeeKit
+      - run: xcodegen generate --spec apple/project.yml
       - run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
   ios:
-    needs: [changes, macos]
+    needs: changes
     env:
-      IOS_XCODE_APP: /Applications/Xcode_26.6.app
+      IOS_XCODE_APP: /Applications/Xcode_27.2.app
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true') }}
-    runs-on: macos-26-intel
+    runs-on: xcode-27
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -138,13 +89,14 @@ jobs:
         id: runtime_cache
         timeout-minutes: 5
         run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: *apple-artifact
-          path: ${{ runner.temp }}/apple-inputs
-          digest-mismatch: error
-      - name: Install generated Apple inputs
-        run: *copy-apple-inputs
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Install xcodegen
+        run: brew install xcodegen
       - name: Select iPhone simulator
         id: sim
         shell: bash
@@ -164,60 +116,68 @@ jobs:
             echo "PR head $PR_HEAD base $PR_BASE"
           fi
           xcodebuild -version
-          xcrun simctl list devices available -j 2>/dev/null | python3 -Bu -c '
-          import json, os, re, subprocess, sys
+          xcrun simctl list -j 2>/dev/null | python3 -Bu -c '
+          import json, os, subprocess, sys
           from scripts.generator_widths import boot_phone, validate_phone
 
-          def select(output, key, role, device):
-              phone = device["udid"]
+          required = {"iPhone 17"}
+          if os.environ["SECOND_WIDTH"] == "true":
+              required.add("iPhone 18 Pro Max")
+
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime in data["runtimes"]:
+              if not runtime.get("isAvailable") or runtime.get("version") != "27.2":
+                  continue
+              if not runtime.get("name", "").startswith("iOS "):
+                  continue
+              models = {kind["identifier"]: kind["name"] for kind in runtime["supportedDeviceTypes"]}
+              if not required.issubset(models.values()):
+                  continue
+              phones = {}
+              for device in data["devices"].get(runtime["identifier"], []):
+                  name = device.get("name")
+                  if not device.get("isAvailable") or name not in required:
+                      continue
+                  if models.get(device.get("deviceTypeIdentifier")) != name:
+                      continue
+                  if name in phones:
+                      sys.exit("Ambiguous iPhone selection")
+                  phones[name] = device
+              if phones.keys() == required:
+                  candidates.append(phones)
+          if len(candidates) != 1:
+              sys.exit("Expected one compatible iOS 27.2 runtime with the requested iPhones")
+
+          phones = candidates[0]
+          for phone in phones.values():
               try:
-                  validate_phone(phone)
+                  validate_phone(phone.get("udid"))
               except ValueError:
                   sys.exit("Invalid selected iPhone")
-              print("::add-mask::" + phone)
-              print(key + "=" + phone, file=output)
-              model = device["name"]
-              if not re.fullmatch(r"iPhone (?:Air|[0-9]{1,2}(?:e| mini| Plus| Pro(?: Max)?)?)", model):
-                  model = "other iPhone"
-              print(role, model)
+              print("::add-mask::" + phone["udid"])
 
-          data = json.load(sys.stdin)["devices"]
-          prefix = "com.apple.CoreSimulator.SimRuntime.iOS-"
-          runtimes = sorted(
-              (rt for rt in data if rt.startswith(prefix)),
-              key=lambda rt: tuple(int(p) if p.isdigit() else 0 for p in rt.removeprefix(prefix).split("-")),
-              reverse=True,
-          )
-          candidates = [
-              (rt, dev)
-              for rt in runtimes
-              for dev in data[rt]
-              if dev.get("isAvailable") and dev.get("udid") and "iPhone" in dev.get("name", "")
-          ]
-          if not candidates:
-              sys.stderr.write("error: no available iPhone iOS Simulator found\n")
-              sys.exit(1)
-          runtime, chosen = next((pair for pair in candidates if pair[1]["name"] == "iPhone 17"), candidates[0])
-          version = runtime.removeprefix(prefix)
-          if re.fullmatch(r"[0-9]{1,2}(?:-[0-9]{1,2}){1,2}", version):
-              print("Runtime iOS", version.replace("-", "."))
+          chosen = phones["iPhone 17"]
+          secondary = phones.get("iPhone 18 Pro Max")
+          print("Runtime iOS 27.2")
+          print("Primary iPhone 17")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              select(output, "udid", "Primary", chosen)
-              if os.environ["SECOND_WIDTH"] == "true":
-                  for rt, phone in candidates:
-                      if rt != runtime or phone["udid"] == chosen["udid"]:
-                          continue
-                      if phone["name"].endswith("Pro Max") != chosen["name"].endswith("Pro Max"):
-                          if phone.get("state") != "Shutdown":
-                              sys.exit("Expected secondary iPhone to be shut down")
-                          select(output, "secondary", "Secondary", phone)
-                          break
+              print("udid=" + chosen["udid"], file=output)
+              if secondary is not None:
+                  if secondary["udid"].lower() == chosen["udid"].lower():
+                      sys.exit("Expected distinct iPhones")
+                  if secondary.get("state") != "Shutdown":
+                      sys.exit("Expected secondary iPhone to be shut down")
+                  print("Secondary iPhone 18 Pro Max")
+                  print("secondary=" + secondary["udid"], file=output)
           print("Waiting for primary iPhone boot")
           try:
               boot_phone(chosen["udid"], chosen.get("state"), primary=True)
           except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
               sys.exit("Primary iPhone startup failed")
           '
+      - run: ./scripts/build-apple-rust.sh --ios
+      - run: xcodegen generate --spec apple/project.yml
       - name: Test RealCoffeeKit on iOS Simulator
         working-directory: apple/Packages/RealCoffeeKit
         run: >-
