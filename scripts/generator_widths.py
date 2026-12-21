@@ -662,7 +662,7 @@ def check_readiness(phone, deadline, observer=None):
     check_migration(status)
 
 
-def check_primary_startup(phone, deadline, *, cold, executable):
+def check_observed_startup(phone, deadline, *, cold, executable):
     identity_window = deadline - IDENTITY_TIMEOUT
     observer = BootObserver()
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -697,12 +697,14 @@ def boot_phone(phone, state, *, primary):
     print(f"Initial iPhone state: {state}")
     started = time.monotonic()
     deadline = started + BOOT_TIMEOUT
-    if state == "Shutdown":
-        if primary and hosted_macos():
+    cold = state == "Shutdown"
+    hosted_cold = cold and hosted_macos()
+    if cold:
+        if primary and hosted_cold:
             load_getenv_help(executable, deadline)
         simctl("boot", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
-    if primary:
-        check_primary_startup(phone, deadline, cold=state == "Shutdown", executable=executable)
+    if primary or hosted_cold:
+        check_observed_startup(phone, deadline, cold=cold, executable=executable)
     else:
         check_identity(phone, deadline)
         check_readiness(phone, deadline)

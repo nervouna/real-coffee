@@ -122,7 +122,10 @@ class SimulatorStartupTests(unittest.TestCase):
             return self.launch_identity(command)
         self.assertIsNone(env)
         self.assertIsNone(stdin)
-        self.assertEqual(command, ["xcrun", "simctl", "bootstatus", PRIMARY])
+        if self.calls[-1][0] == ["boot", SECONDARY]:
+            self.assertEqual(command, ["xcrun", "simctl", "bootstatus", SECONDARY])
+        else:
+            self.assertEqual(command, ["xcrun", "simctl", "bootstatus", PRIMARY])
         self.assertEqual((stdout, stderr, bufsize), (subprocess.PIPE, subprocess.STDOUT, 0))
         self.observer = current_thread()
         self.child = MagicMock()
@@ -999,7 +1002,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertIn("Identity trigger: ready, observer running: no", self.log.getvalue())
 
     @contextmanager
-    def overlapping_primary(self, *, identity=PRIMARY.encode(), status=b"private output", duration=30):
+    def observe_until_window(self, *, identity, status=b"private output", duration=30):
         started = Event()
         release = Event()
         self.elapsed = {"boot": 3, "getenv": duration}
@@ -1024,6 +1027,11 @@ class SimulatorStartupTests(unittest.TestCase):
         self.responses.update(bootstatus=observe, getenv=identify)
         with patch.object(StartupSignal, "wait", reach_window):
             yield
+
+    @contextmanager
+    def overlapping_primary(self, *, identity=PRIMARY.encode(), status=b"private output", duration=30):
+        with self.observe_until_window(identity=identity, status=status, duration=duration):
+            yield
         self.assertFalse(self.observer.is_alive())
         self.assertEqual(self.sleeps, [])
         self.assertEqual(self.calls, [
@@ -1038,8 +1046,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.assertIn("iPhone ready in 180.000s", self.log.getvalue())
         self.assertIn("Identity trigger: final window, observer running: yes", self.log.getvalue())
 
-    @contextmanager
-    def during_system_app(self, *, tail=b"", identity=PRIMARY.encode(), duration=5):
+    def stage_system_app(self, *, identity, tail=b"", duration=5):
         started = Event()
         self.elapsed = {"boot": 2, "bootstatus": 70, "getenv": duration}
 
@@ -1071,6 +1078,10 @@ class SimulatorStartupTests(unittest.TestCase):
             finish,
         )
         self.responses["getenv"] = identify
+
+    @contextmanager
+    def during_system_app(self, *, tail=b"", identity=PRIMARY.encode(), duration=5):
+        self.stage_system_app(identity=identity, tail=tail, duration=duration)
         yield
         self.assertFalse(self.observer.is_alive())
         self.child.__exit__.assert_called_once()
@@ -1425,6 +1436,148 @@ class SimulatorStartupTests(unittest.TestCase):
                     widths.prepare_secondary(PRIMARY, SECONDARY)
                 fixture.assert_not_called()
             self.assertEqual([args[0] for args, _ in self.calls], stages)
+
+    def check_hosted_secondary(self, *, error=None, identity_limit=30):
+        self.calls.clear()
+        self.now = 1000
+        self.responses["list"] = [self.devices("Booted"), self.devices("Shutdown")]
+        start = self.log.tell()
+
+        def ready(phone):
+            self.assertFalse(self.observer.is_alive())
+            self.assertIn("iPhone ready", self.log.getvalue()[start:])
+
+        with self.hosted_macos(), patch.object(widths, "start_secondary_fixture", side_effect=ready) as fixture:
+            if error is None:
+                widths.prepare_secondary(PRIMARY, SECONDARY)
+                fixture.assert_called_once_with(SECONDARY)
+            else:
+                with self.assertRaises(error):
+                    widths.prepare_secondary(PRIMARY, SECONDARY)
+                fixture.assert_not_called()
+                self.assertNotIn("iPhone ready", self.log.getvalue()[start:])
+        self.assertFalse(self.observer.is_alive())
+        self.child.__exit__.assert_called_once()
+        self.lookup.assert_not_called()
+        self.launch_help.assert_not_called()
+        self.launch_identity.assert_not_called()
+        self.show.assert_not_called()
+        expected = [
+            (["list", "devices", "available", "-j"], 30),
+            (["shutdown", PRIMARY], 60),
+            (["list", "devices", "available", "-j"], 30),
+            (["boot", SECONDARY], 180),
+            (["bootstatus", SECONDARY], 180 - self.elapsed["boot"]),
+        ]
+        if identity_limit is not None:
+            expected.append((["getenv", SECONDARY, "SIMULATOR_UDID"], identity_limit))
+        self.assertEqual(self.calls, expected)
+
+    def test_hosted_secondary_early_readiness_waits_for_its_own_final_window(self):
+        self.configure_runner_basics()
+        self.responses["getenv"] = SECONDARY.encode()
+        self.elapsed = {"shutdown": 40, "boot": 2, "bootstatus": 90, "getenv": 30}
+        self.check_hosted_secondary()
+        self.assertEqual(self.sleeps, [58])
+        self.assertIn("Identity trigger: final window, observer running: no", self.log.getvalue())
+        self.assertIn("iPhone ready in 180.000s", self.log.getvalue())
+
+    def test_hosted_secondary_late_wake_shortens_or_exhausts_identity_window(self):
+        self.responses["getenv"] = SECONDARY.encode()
+        self.elapsed = {"boot": 2, "bootstatus": 90, "oversleep": 4, "getenv": 27}
+        self.check_hosted_secondary(error=subprocess.TimeoutExpired, identity_limit=26)
+        self.assertIn("Identity timeout: late success, expected identity observed", self.log.getvalue())
+        self.elapsed["oversleep"] = 30
+        self.check_hosted_secondary(error=subprocess.TimeoutExpired, identity_limit=None)
+
+    def test_hosted_secondary_overlaps_live_observer_in_final_window(self):
+        with self.observe_until_window(identity=SECONDARY.encode()):
+            self.check_hosted_secondary()
+        self.assertEqual(self.sleeps, [])
+        self.assertIn("Identity trigger: final window, observer running: yes", self.log.getvalue())
+        self.assertIn("iPhone ready in 180.000s", self.log.getvalue())
+
+    def test_hosted_secondary_overlaps_one_isolated_query_on_complete_signal(self):
+        self.configure_runner_basics()
+        self.stage_system_app(identity=SECONDARY.encode())
+        self.check_hosted_secondary()
+        self.child.kill.assert_not_called()
+        self.assertEqual(self.sleeps, [])
+        self.assertIn("Identity trigger: system app, observer running: yes", self.log.getvalue())
+        self.assertIn("iPhone ready in 80.000s", self.log.getvalue())
+
+    def test_hosted_secondary_observer_failure_or_expiry_prevents_identity(self):
+        self.elapsed = {"boot": 2}
+        self.responses["bootstatus"] = (b"Status=3, isTerminal=YES\n" + SYSTEM_APP,)
+        self.check_hosted_secondary(error=ValueError, identity_limit=None)
+        self.child.kill.assert_called_once()
+        self.responses["bootstatus"] = (b"private output",)
+        self.exit_status = 1
+        self.check_hosted_secondary(error=subprocess.CalledProcessError, identity_limit=None)
+        self.exit_status = 0
+        self.elapsed["bootstatus"] = 179
+        self.check_hosted_secondary(error=subprocess.TimeoutExpired, identity_limit=None)
+        self.assertEqual(self.sleeps, [])
+
+    def test_hosted_secondary_signal_cannot_override_exit_or_expired_budget(self):
+        def buffered_signal():
+            self.child.poll.return_value = 1
+            return SYSTEM_APP
+
+        self.elapsed = {"boot": 2}
+        self.responses["bootstatus"] = (buffered_signal,)
+        self.exit_status = 1
+        self.check_hosted_secondary(error=subprocess.CalledProcessError, identity_limit=None)
+        self.exit_status = 0
+        self.responses["bootstatus"] = SYSTEM_APP
+        self.elapsed["bootstatus"] = 178
+        self.check_hosted_secondary(error=subprocess.TimeoutExpired, identity_limit=None)
+        self.assertEqual(self.sleeps, [])
+
+    def test_hosted_secondary_migration_after_signal_stops_before_fixture(self):
+        self.stage_system_app(identity=SECONDARY.encode(), tail=b"Data Migration Failed")
+        self.check_hosted_secondary(error=ValueError)
+        self.child.kill.assert_called_once()
+        self.assertIn("iPhone migration failed", self.log.getvalue())
+
+    def test_hosted_secondary_joins_failed_observer_after_exact_identity(self):
+        with self.observe_until_window(identity=SECONDARY.encode(), status=(None,), duration=0):
+            self.check_hosted_secondary(error=subprocess.TimeoutExpired)
+        self.child.kill.assert_called_once()
+        self.assertIn("Last reported boot phase: unavailable", self.log.getvalue())
+
+    def test_hosted_secondary_failed_or_late_identity_still_joins_observer(self):
+        expired = subprocess.TimeoutExpired("private output", 30, output=SECONDARY.encode())
+        failed = subprocess.CalledProcessError(1, "private output", output=SECONDARY.encode())
+        for response, duration, error in (
+            (PRIMARY.encode(), 5, ValueError),
+            (failed, 5, subprocess.CalledProcessError),
+            (expired, 30, subprocess.TimeoutExpired),
+            (SECONDARY.encode(), 31, subprocess.TimeoutExpired),
+        ):
+            with self.subTest(error=error, duration=duration):
+                self.stage_system_app(identity=response, duration=duration)
+                self.check_hosted_secondary(error=error)
+                self.child.wait.assert_called_once()
+                self.child.kill.assert_not_called()
+        self.assertIn("Identity timeout: late success, expected identity observed", self.log.getvalue())
+
+    def test_secondary_keeps_identity_first_when_warm_or_self_hosted(self):
+        self.responses["getenv"] = SECONDARY.encode()
+        with self.hosted_macos():
+            widths.boot_phone(SECONDARY, "Booted", primary=False)
+            self.runner["RUNNER_ENVIRONMENT"] = "self-hosted"
+            widths.boot_phone(SECONDARY, "Shutdown", primary=False)
+        self.assertEqual(self.calls, [
+            (["getenv", SECONDARY, "SIMULATOR_UDID"], 30),
+            (["bootstatus", SECONDARY], 180),
+            (["boot", SECONDARY], 180),
+            (["getenv", SECONDARY, "SIMULATOR_UDID"], 30),
+            (["bootstatus", SECONDARY], 180),
+        ])
+        self.assertEqual(self.sleeps, [])
+        self.lookup.assert_not_called()
+        self.launch_help.assert_not_called()
 
     def test_secondary_gets_its_own_budget_after_shutdown_and_recheck(self):
         self.responses["list"] = [self.devices("Booted"), self.devices("Shutdown")]
