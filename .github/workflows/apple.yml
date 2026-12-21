@@ -85,6 +85,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Select Xcode
         run: sudo xcode-select -s "$IOS_XCODE_APP"
+      - name: Prepare simulator runtime shared caches
+        timeout-minutes: 5
+        run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
       - name: Select iPhone simulator
         id: sim
         shell: bash
