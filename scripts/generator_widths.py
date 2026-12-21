@@ -243,16 +243,40 @@ class BootObserver:
         return result
 
 
+def matches_identity(phone, output):
+    expected = phone.encode("ascii")
+    return output in (expected, expected + b"\n", expected + b"\r\n")
+
+
 def identity_output(phone, output):
     if not output:
         return "no stdout observed"
-    expected = phone.encode("ascii")
-    if output in (expected, expected + b"\n", expected + b"\r\n"):
+    if matches_identity(phone, output):
         return "expected identity observed"
     return "other stdout observed"
 
 
-def simctl(command, *arguments, timeout, deadline=None, observer=None):
+def find_primary_simctl():
+    xcode = Path(os.environ.get("IOS_XCODE_APP", ""))
+    if not xcode.is_absolute():
+        raise ValueError("Invalid selected Xcode")
+    developer = (xcode / "Contents/Developer").resolve(strict=True)
+    output = subprocess.check_output(
+        ["xcrun", "--find", "simctl"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
+    )
+    path = output.decode("utf-8").removesuffix("\n")
+    tool = Path(path)
+    if not path.isprintable() or not tool.is_absolute() or tool.name != "simctl" or str(tool) != path:
+        raise ValueError("Invalid simctl path")
+    tool = tool.resolve(strict=True)
+    if tool.name != "simctl" or not tool.is_relative_to(developer):
+        raise ValueError("Expected simctl in selected Xcode")
+    if not tool.is_file() or not os.access(tool, os.X_OK):
+        raise ValueError("Expected executable simctl in selected Xcode")
+    return str(tool)
+
+
+def simctl(command, *arguments, timeout, deadline=None, observer=None, executable=None):
     output = subprocess.PIPE if command in ("list", "getenv", "bootstatus") else subprocess.DEVNULL
     started = time.monotonic()
     if deadline is not None:
@@ -262,13 +286,15 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None):
             raise subprocess.TimeoutExpired(command, 0)
     result = None
     try:
-        args = ["xcrun", "simctl", command, *arguments]
+        launcher = [executable] if executable is not None else ["xcrun", "simctl"]
+        args = [*launcher, command, *arguments]
         if observer is not None:
             result = observer.run(args, deadline, timeout)
         else:
             result = subprocess.run(
                 args,
                 check=True,
+                stdin=subprocess.DEVNULL if executable is not None else None,
                 stdout=output,
                 stderr=subprocess.STDOUT if command == "bootstatus" else subprocess.DEVNULL,
                 timeout=timeout,
@@ -333,9 +359,13 @@ def validate_phone(phone):
         raise ValueError("Invalid simulator identifier")
 
 
-def check_identity(phone, deadline):
-    identity = simctl("getenv", phone, "SIMULATOR_UDID", timeout=IDENTITY_TIMEOUT, deadline=deadline)
-    if identity.strip() != phone.encode("ascii"):
+def check_identity(phone, deadline, *, executable=None):
+    identity = simctl(
+        "getenv", phone, "SIMULATOR_UDID", timeout=IDENTITY_TIMEOUT, deadline=deadline, executable=executable
+    )
+    if executable is None:
+        identity = identity.strip()
+    if not matches_identity(phone, identity):
         print("iPhone identity mismatch")
         raise ValueError("Unexpected simulator")
 
@@ -345,7 +375,7 @@ def check_readiness(phone, deadline, observer=None):
     check_migration(status)
 
 
-def check_primary_startup(phone, deadline, *, cold):
+def check_primary_startup(phone, deadline, *, cold, executable):
     identity_window = deadline - IDENTITY_TIMEOUT
     observer = BootObserver()
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -367,7 +397,7 @@ def check_primary_startup(phone, deadline, *, cold):
         elif cold and signaled and time.monotonic() < identity_window:
             trigger = "system app"
         print(f"Identity trigger: {trigger}, observer running: {'yes' if running else 'no'}")
-        check_identity(phone, deadline)
+        check_identity(phone, deadline, executable=executable)
         readiness.result()
 
 
@@ -376,13 +406,14 @@ def boot_phone(phone, state, *, primary):
     if state not in ("Shutdown", "Booted"):
         print("Unexpected iPhone state")
         raise ValueError("Unexpected simulator state")
+    executable = find_primary_simctl() if primary else None
     print(f"Initial iPhone state: {state}")
     started = time.monotonic()
     deadline = started + BOOT_TIMEOUT
     if state == "Shutdown":
         simctl("boot", phone, timeout=BOOT_TIMEOUT, deadline=deadline)
     if primary:
-        check_primary_startup(phone, deadline, cold=state == "Shutdown")
+        check_primary_startup(phone, deadline, cold=state == "Shutdown", executable=executable)
     else:
         check_identity(phone, deadline)
         check_readiness(phone, deadline)

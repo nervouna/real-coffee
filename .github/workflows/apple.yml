@@ -76,13 +76,15 @@ jobs:
       - run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
   ios:
     needs: changes
+    env:
+      IOS_XCODE_APP: /Applications/Xcode_26.6.app
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true') }}
     runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_26.6.app
+        run: sudo xcode-select -s "$IOS_XCODE_APP"
       - name: Select iPhone simulator
         id: sim
         shell: bash
@@ -152,7 +154,7 @@ jobs:
           print("Waiting for primary iPhone boot")
           try:
               boot_phone(chosen["udid"], chosen.get("state"), primary=True)
-          except (OSError, subprocess.SubprocessError, ValueError):
+          except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
               sys.exit("Primary iPhone startup failed")
           '
       - uses: dtolnay/rust-toolchain@stable

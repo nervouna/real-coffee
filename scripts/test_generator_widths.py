@@ -1,8 +1,11 @@
 import io
 import json
+import os
 import subprocess
+import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from pathlib import Path
 from threading import Event, current_thread
 from unittest.mock import MagicMock, patch
 
@@ -29,6 +32,14 @@ class SimulatorStartupTests(unittest.TestCase):
         self.log = io.StringIO()
         stack = ExitStack()
         self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.xcode = self.root / "Selected Xcode.app"
+        self.tool = self.xcode / "Contents/Developer/usr/bin/simctl"
+        self.tool.parent.mkdir(parents=True)
+        self.tool.touch(mode=0o755)
+        stack.enter_context(patch.dict(os.environ, IOS_XCODE_APP=str(self.xcode)))
+        self.lookup = stack.enter_context(patch.object(widths.subprocess, "check_output"))
+        self.lookup.return_value = os.fsencode(self.tool) + b"\n"
         stack.enter_context(redirect_stdout(self.log))
         stack.enter_context(patch.object(widths.time, "monotonic", lambda: self.now))
         stack.enter_context(patch.object(widths.time, "sleep", self.sleep))
@@ -83,15 +94,24 @@ class SimulatorStartupTests(unittest.TestCase):
         self.sleeps.append(seconds)
         self.now += seconds + self.elapsed.get("oversleep", 0)
 
-    def simulate(self, command, *, check, stdout, stderr, timeout):
-        self.assertEqual(command[:2], ["xcrun", "simctl"])
+    def simulate(self, command, *, check, stdout, stderr, timeout, stdin=None):
+        if command[1] == "getenv":
+            self.assertEqual(command, [str(self.tool), "getenv", PRIMARY, "SIMULATOR_UDID"])
+            self.assertEqual(stdin, subprocess.DEVNULL)
+            args = command[1:]
+        else:
+            self.assertEqual(command[:2], ["xcrun", "simctl"])
+            self.assertIsNone(stdin)
+            args = command[2:]
+            if args[0] == "getenv":
+                self.assertEqual(args, ["getenv", SECONDARY, "SIMULATOR_UDID"])
         self.assertTrue(check)
         self.assertIn(stdout, (subprocess.PIPE, subprocess.DEVNULL))
         self.assertIn(stderr, (subprocess.STDOUT, subprocess.DEVNULL))
-        stage = command[2]
+        stage = args[0]
         if stage == "getenv":
             self.assertEqual((stdout, stderr), (subprocess.PIPE, subprocess.DEVNULL))
-        self.calls.append((command[2:], timeout))
+        self.calls.append((args, timeout))
         self.now += self.elapsed.get(stage, 0)
         response = self.responses.get(stage)
         if isinstance(response, list):
@@ -103,8 +123,120 @@ class SimulatorStartupTests(unittest.TestCase):
         return subprocess.CompletedProcess(command, 0, stdout=response)
 
     def tearDown(self):
-        for value in (PRIMARY, SECONDARY, "private output"):
+        for value in (PRIMARY, SECONDARY, "private output", str(self.root)):
             self.assertNotIn(value, self.log.getvalue())
+
+    def test_primary_resolves_once_before_boot_and_isolates_only_identity(self):
+        def lookup(*args, **kwargs):
+            self.assertEqual(self.calls, [])
+            self.now += 2
+            return self.lookup.return_value
+
+        self.now = 998
+        self.lookup.side_effect = lookup
+        with self.during_system_app():
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.lookup.assert_called_once_with(
+            ["xcrun", "--find", "simctl"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
+        )
+        self.assertIn("iPhone ready in 80.000s", self.log.getvalue())
+
+    def test_secondary_does_not_consult_primary_tool(self):
+        self.responses["getenv"] = SECONDARY.encode()
+        widths.boot_phone(SECONDARY, "Shutdown", primary=False)
+        self.lookup.assert_not_called()
+        self.assertEqual(self.calls, [
+            (["boot", SECONDARY], 180),
+            (["getenv", SECONDARY, "SIMULATOR_UDID"], 30),
+            (["bootstatus", SECONDARY], 180),
+        ])
+
+    def test_primary_requires_absolute_xcode_selection(self):
+        for selection in ("", "relative.app"):
+            with self.subTest(selection=selection), patch.dict(os.environ, IOS_XCODE_APP=selection):
+                with self.assertRaises(ValueError):
+                    widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.lookup.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_primary_lookup_failure_never_falls_back(self):
+        for failure in (
+            OSError("private output"),
+            subprocess.CalledProcessError(1, "private output", output=self.lookup.return_value),
+            subprocess.TimeoutExpired("private output", 30, output=self.lookup.return_value),
+        ):
+            with self.subTest(error=type(failure)):
+                self.lookup.reset_mock()
+                self.lookup.side_effect = failure
+                with self.assertRaises(type(failure)):
+                    widths.boot_phone(PRIMARY, "Booted", primary=True)
+                self.lookup.assert_called_once()
+                self.assertEqual(self.calls, [])
+
+    def test_primary_rejects_missing_malformed_or_untrusted_tool_before_boot(self):
+        outside = self.root / "simctl"
+        outside.touch(mode=0o755)
+        link = self.tool.parent / "linked/simctl"
+        link.parent.mkdir()
+        link.symlink_to(outside)
+        other = self.tool.with_name("other")
+        other.touch(mode=0o755)
+        alias = self.tool.parent / "alias/simctl"
+        alias.parent.mkdir()
+        alias.symlink_to(other)
+        tool = os.fsencode(self.tool)
+        for output in (
+            b"", b"simctl", b"\xffprivate output", tool + b"\n\n", tool + b"\n" + tool,
+            tool + b"\0", os.fsencode(self.tool.parent / "missing/simctl"), os.fsencode(outside),
+            os.fsencode(link), os.fsencode(other), os.fsencode(alias),
+        ):
+            with self.subTest(output=output):
+                self.lookup.return_value = output
+                with self.assertRaises((OSError, ValueError)):
+                    widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+                self.assertEqual(self.calls, [])
+
+    def test_primary_rejects_nonexecutable_and_directory_before_boot(self):
+        self.tool.chmod(0o644)
+        with self.assertRaises(ValueError):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.tool.unlink()
+        self.tool.mkdir()
+        with self.assertRaises(ValueError):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assertEqual(self.calls, [])
+
+    def test_direct_primary_query_rejects_mismatch_and_nonzero_exit_after_readiness(self):
+        failed = subprocess.CalledProcessError(1, "private output", output=PRIMARY.encode())
+        for response, error in (
+            (SECONDARY.encode(), ValueError),
+            (PRIMARY.encode() + b"\n\n", ValueError),
+            (failed, subprocess.CalledProcessError),
+        ):
+            with self.subTest(error=error):
+                self.calls.clear()
+                self.responses["getenv"] = response
+                with self.assertRaises(error):
+                    widths.boot_phone(PRIMARY, "Booted", primary=True)
+                self.assertEqual(self.calls, [
+                    (["bootstatus", PRIMARY], 180),
+                    (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
+                ])
+                self.assertNotIn("iPhone ready", self.log.getvalue())
+
+    def test_direct_primary_query_rejects_expired_wait_and_late_match_during_readiness(self):
+        matched = PRIMARY.encode()
+        expired = subprocess.TimeoutExpired("private output", 30, output=matched)
+        for result, cause in ((expired, "wait expired"), (matched, "late success")):
+            with self.subTest(cause=cause):
+                self.now = 1000
+                self.calls.clear()
+                start = self.log.tell()
+                with self.during_system_app(identity=result, duration=31), self.assertRaises(subprocess.TimeoutExpired):
+                    widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+                log = self.log.getvalue()[start:]
+                self.assertIn(f"Identity timeout: {cause}, expected identity observed", log)
+                self.assertNotIn("iPhone ready", log)
 
     def test_shutdown_primary_boots_once_and_spends_one_budget(self):
         self.elapsed = {"boot": 155, "getenv": 10, "bootstatus": 12}
