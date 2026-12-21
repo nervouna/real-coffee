@@ -558,11 +558,14 @@ class SimulatorStartupTests(unittest.TestCase):
         record.update(fields)
         return json.dumps(record).encode() + b"\n"
 
-    def assert_hosted_timeout(self, activity):
+    def assert_hosted_timeout(self, activity, outcome):
         start = self.log.tell()
         with self.assertRaises(subprocess.TimeoutExpired) as caught:
             widths.boot_phone(PRIMARY, "Booted", primary=True)
         self.assertIs(caught.exception, self.expired)
+        lines = self.log.getvalue()[start:].splitlines()
+        self.assertEqual(lines[-4], f"Identity log outcome: {outcome}")
+        self.assertEqual([line for line in lines if line.startswith("Identity log")], [lines[-4], lines[-1]])
         self.assertEqual(self.log.getvalue()[start:].splitlines()[-3:], [
             "simctl getenv timed out after 33.000s (limit 30s)",
             "Identity timeout: wait expired, no stdout observed",
@@ -587,7 +590,9 @@ class SimulatorStartupTests(unittest.TestCase):
                 + self.record("spawn private output")
             )
             reader.communicate.return_value = (data, None)
-            self.assert_hosted_timeout("service connection, device lookup, spawn, IPC timeout, error")
+            self.assert_hosted_timeout(
+                "service connection, device lookup, spawn, IPC timeout, error", "recognized activity"
+            )
             self.show.assert_called_once_with([
                 "/usr/bin/log", "show", "--style", "ndjson", "--info", "--debug",
                 "--last", "1m", "--predicate",
@@ -613,7 +618,7 @@ class SimulatorStartupTests(unittest.TestCase):
             ):
                 data += self.record("spawn private output", messageType="Error", **fields)
             reader.communicate.return_value = (data + self.record(["spawn"]), None)
-            self.assert_hosted_timeout("unclassified")
+            self.assert_hosted_timeout("unclassified", "matched but unclassified activity")
             self.show.assert_called_once()
 
     def test_hosted_identity_log_failure_preserves_original_timeout(self):
@@ -624,14 +629,15 @@ class SimulatorStartupTests(unittest.TestCase):
                     self.show.side_effect = failure
                     reader.returncode = 1
                     reader.communicate.return_value = (self.record("spawn private output"), None)
-                    self.assert_hosted_timeout("unavailable")
+                    outcome = "nonzero exit" if failure is None else "launch failure"
+                    self.assert_hosted_timeout("unavailable", outcome)
                     self.show.assert_called_once()
 
     def test_hosted_identity_log_timeout_discards_partial_records_and_reaps_reader(self):
         with self.hosted_query() as reader:
             reader.poll.return_value = None
             reader.communicate.side_effect = subprocess.TimeoutExpired("private output", 10, self.record("spawn"))
-            self.assert_hosted_timeout("unavailable")
+            self.assert_hosted_timeout("unavailable", "wait timeout")
             self.show.assert_called_once()
             reader.communicate.assert_called_once_with(timeout=10)
             reader.kill.assert_called_once_with()
@@ -641,7 +647,7 @@ class SimulatorStartupTests(unittest.TestCase):
         with self.hosted_query():
             for pid in (None, 0, -1, True, "43210"):
                 self.identity.pid = pid
-                self.assert_hosted_timeout("unavailable")
+                self.assert_hosted_timeout("unavailable", "ineligible query")
             self.identity.pid = 43210
 
             def exited():
@@ -649,7 +655,7 @@ class SimulatorStartupTests(unittest.TestCase):
                 return self.expired
 
             self.responses["getenv"] = exited
-            self.assert_hosted_timeout("unavailable")
+            self.assert_hosted_timeout("unavailable", "ineligible query")
             self.responses["getenv"] = self.expired
             self.identity.wait.side_effect = OSError("private output")
             with self.assertRaises(subprocess.TimeoutExpired) as caught:
@@ -660,7 +666,7 @@ class SimulatorStartupTests(unittest.TestCase):
     def test_hosted_identity_log_skips_uncertain_clock_and_exhausted_reader_launch(self):
         with self.hosted_query() as reader:
             with patch.object(widths.time, "time", side_effect=OSError("private output")):
-                self.assert_hosted_timeout("unavailable")
+                self.assert_hosted_timeout("unavailable", "ineligible query")
             self.show.assert_not_called()
 
             def slow_launch(*args, **kwargs):
@@ -669,11 +675,90 @@ class SimulatorStartupTests(unittest.TestCase):
 
             self.show.side_effect = slow_launch
             reader.poll.return_value = None
-            self.assert_hosted_timeout("unavailable")
+            self.assert_hosted_timeout("unavailable", "budget exhausted at launch")
             self.show.assert_called_once()
             reader.communicate.assert_not_called()
             reader.kill.assert_called_once_with()
             reader.__exit__.assert_called_once()
+
+    def test_identity_log_distinguishes_empty_or_rejected_records_from_a_match(self):
+        with self.hosted_query() as reader:
+            rejected = (
+                b"\xffprivate output\n{}\n"
+                + self.record("spawn", timestamp="2024-01-01 00:00:30.250000+0000")
+                + self.record("spawn", timestamp="2024-01-01 00:00:02.249999+0000")
+                + self.record("spawn", pid=43211)
+                + self.record("spawn", processImagePath="/private output/simctl")
+                + self.record("spawn").replace(b"{", b'{"timestamp":null,')
+                + self.record(["spawn"])
+            )
+            for data in (b"", rejected):
+                with self.subTest(empty=not data):
+                    self.show.reset_mock()
+                    self.now = 1000
+                    reader.communicate.return_value = (data, None)
+                    self.assert_hosted_timeout("unclassified", "no matching records")
+                    self.show.assert_called_once()
+                    reader.__exit__.assert_called_once()
+
+    def test_identity_log_reader_error_terminates_live_reader_without_retry(self):
+        with self.hosted_query() as reader:
+            reader.poll.return_value = None
+            reader.communicate.side_effect = OSError("private output")
+            self.assert_hosted_timeout("unavailable", "reader error")
+            self.show.assert_called_once()
+            reader.communicate.assert_called_once_with(timeout=10)
+            reader.kill.assert_called_once_with()
+            reader.__exit__.assert_called_once()
+
+    def test_identity_log_cleanup_errors_discard_activity_and_preserve_timeout(self):
+        with self.hosted_query() as reader:
+            reader.communicate.return_value = (self.record("spawn private output"), None)
+            reader.poll.return_value = None
+            for action in (reader.poll, reader.kill, reader.__exit__):
+                with self.subTest(action=action):
+                    self.show.reset_mock()
+                    self.now = 1000
+                    action.side_effect = OSError("private output")
+                    try:
+                        self.assert_hosted_timeout("unavailable", "reader error")
+                    finally:
+                        action.side_effect = None
+                    self.show.assert_called_once()
+                    reader.kill.assert_called_once_with()
+                    reader.__exit__.assert_called_once()
+
+    def test_identity_log_late_reader_completion_never_classifies_stdout(self):
+        with self.hosted_query() as reader:
+            def complete(*, timeout):
+                self.now += timeout + 1
+                return self.record("spawn private output"), None
+
+            reader.communicate.side_effect = complete
+            with patch.object(widths.IdentityLog, "classify") as classify:
+                self.assert_hosted_timeout("unavailable", "late completion")
+                classify.assert_not_called()
+            reader.communicate.assert_called_once_with(timeout=10)
+            reader.__exit__.assert_called_once()
+
+    def test_identity_log_late_final_record_discards_all_matching_activity(self):
+        with self.hosted_query() as reader:
+            parse = json.loads
+
+            def slow_parse(line, **options):
+                self.now += 6
+                return parse(line, **options)
+
+            for last in (self.record("spawn"), b"private output\n"):
+                with self.subTest(malformed=not last.startswith(b"{")):
+                    self.show.reset_mock()
+                    self.now = 1000
+                    reader.communicate.return_value = (self.record("device lookup") + last, None)
+                    with patch.object(widths.json, "loads", side_effect=slow_parse) as loads:
+                        self.assert_hosted_timeout("unavailable", "late completion")
+                        self.assertEqual(loads.call_count, 2)
+                    self.show.assert_called_once()
+                    reader.__exit__.assert_called_once()
 
     def test_identity_log_absent_on_success_secondary_timeout_and_nonhosted_run(self):
         with self.hosted_query():
@@ -689,6 +774,7 @@ class SimulatorStartupTests(unittest.TestCase):
                 widths.boot_phone(PRIMARY, "Booted", primary=True)
             self.show.assert_not_called()
             self.assertNotIn("Identity log:", self.log.getvalue())
+            self.assertNotIn("Identity log outcome:", self.log.getvalue())
 
     def test_observer_fails_while_identity_child_is_exiting(self):
         finished = Event()

@@ -335,6 +335,20 @@ def log_time():
         return 0
 
 
+class IdentityLogResult(NamedTuple):
+    outcome: str
+    activity: str = "unavailable"
+
+
+def stop_log_reader(reader):
+    running = True
+    try:
+        running = reader.poll() is None
+    finally:
+        if running:
+            reader.kill()
+
+
 @dataclass
 class IdentityLog:
     path: str
@@ -361,27 +375,34 @@ class IdentityLog:
             "IPC timeout": r"\b(?:XPC|IPC)\b.*\b(?:timeout|timed out)\b",
         }
         observed = set()
+        matched = False
         for line in data.splitlines():
             if time.monotonic() > deadline:
-                return "unavailable"
+                return IdentityLogResult("late completion")
             try:
                 record = json.loads(line, object_pairs_hook=unique_log_fields)
                 if not self.matches(record):
                     continue
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
+            matched = True
             for category, pattern in patterns.items():
                 if re.search(pattern, record["eventMessage"], re.I):
                     observed.add(category)
             if record.get("messageType") in ("Error", "Fault"):
                 observed.add("error")
-        return ", ".join(key for key in (*patterns, "error") if key in observed) or "unclassified"
+        if not matched:
+            return IdentityLogResult("no matching records", "unclassified")
+        if not observed:
+            return IdentityLogResult("matched but unclassified activity", "unclassified")
+        activity = ", ".join(key for key in (*patterns, "error") if key in observed)
+        return IdentityLogResult("recognized activity", activity)
 
     def activity(self):
         if type(self.pid) is not int or self.pid <= 0:
-            return "unavailable"
-        if not 0 < self.start < self.end <= time.time() <= self.start + 60:
-            return "unavailable"
+            return IdentityLogResult("ineligible query")
+        if not 0 < self.start < self.end <= log_time() <= self.start + 60:
+            return IdentityLogResult("ineligible query")
         reference = datetime(2001, 1, 1, tzinfo=timezone.utc).timestamp()
         predicate = (
             f"processIdentifier == {self.pid} AND processImagePath == {json.dumps(self.path)} "
@@ -393,28 +414,39 @@ class IdentityLog:
             "--last", "1m", "--predicate", predicate,
         ]
         deadline = time.monotonic() + 10
-        with subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}
-        ) as reader:
+        try:
+            reader = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}
+            )
+        except Exception:
+            return IdentityLogResult("launch failure")
+        with reader:
             try:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return "unavailable"
+                    return IdentityLogResult("budget exhausted at launch")
                 data, _ = reader.communicate(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                return IdentityLogResult("wait timeout")
             finally:
-                if reader.poll() is None:
-                    reader.kill()
-        if reader.returncode != 0 or time.monotonic() > deadline:
-            return "unavailable"
-        return self.classify(data, deadline)
+                stop_log_reader(reader)
+        if reader.returncode != 0:
+            return IdentityLogResult("nonzero exit")
+        if time.monotonic() > deadline:
+            return IdentityLogResult("late completion")
+        result = self.classify(data, deadline)
+        if time.monotonic() > deadline:
+            return IdentityLogResult("late completion")
+        return result
 
     def report(self):
         try:
-            activity = self.activity()
+            result = self.activity()
         except Exception:
-            activity = "unavailable"
+            result = IdentityLogResult("reader error")
         with suppress(OSError, ValueError):
-            print(f"Identity log: {activity}")
+            print(f"Identity log outcome: {result.outcome}")
+        return result.activity
 
 
 def run_primary_identity(args, started, cutoff, env, log):
@@ -513,7 +545,9 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
         if time.monotonic() - started > timeout:
             raise subprocess.TimeoutExpired(command, timeout, output=result.stdout)
     except subprocess.TimeoutExpired as error:
-        print(f"simctl {command} timed out after {time.monotonic() - started:.3f}s (limit {timeout}s)")
+        elapsed = time.monotonic() - started
+        activity = log.report() if command == "getenv" and log is not None else None
+        print(f"simctl {command} timed out after {elapsed:.3f}s (limit {timeout}s)")
         if command == "bootstatus":
             print(f"Last reported boot phase: {boot_phase(error.output)}")
         elif command == "getenv":
@@ -521,8 +555,9 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
             if isinstance(error, IdentityLaunchExpired):
                 cause = "launch exhausted"
             print(f"Identity timeout: {cause}, {identity_output(arguments[0], error.output)}")
-            if log is not None:
-                log.report()
+            if activity is not None:
+                with suppress(OSError, ValueError):
+                    print(f"Identity log: {activity}")
         raise
     except (OSError, subprocess.CalledProcessError):
         print(f"simctl {command} failed after {time.monotonic() - started:.3f}s")
