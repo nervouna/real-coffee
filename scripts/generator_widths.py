@@ -249,7 +249,16 @@ def report(result, nodes, expected, primary, output):
 
 def xcodebuild(command):
     action = command[1]
-    command.append("CODE_SIGNING_ALLOWED=NO")
+    runner_temp = Path(os.environ["RUNNER_TEMP"])
+    if not runner_temp.is_absolute():
+        raise ValueError("Expected an absolute runner temporary directory")
+    command.extend([
+        "CODE_SIGNING_ALLOWED=NO",
+        "COMPILATION_CACHE_ENABLE_CACHING=YES",
+        f"COMPILATION_CACHE_CAS_PATH={runner_temp / 'RealCoffeeCompilationCache.noindex'}",
+        f"MODULE_CACHE_DIR={runner_temp / 'RealCoffeeModuleCache.noindex'}",
+        "COMPILER_INDEX_STORE_ENABLE=NO",
+    ])
     started = time.monotonic()
     try:
         output = subprocess.DEVNULL if action == "build-for-testing" else subprocess.PIPE
@@ -257,8 +266,7 @@ def xcodebuild(command):
     except OSError:
         print(f"xcodebuild {action} failed after {time.monotonic() - started:.3f}s")
         raise
-    if action != "test":
-        print(f"xcodebuild {action} completed in {time.monotonic() - started:.3f}s")
+    print(f"xcodebuild {action} completed in {time.monotonic() - started:.3f}s")
     print(f"xcodebuild exit {process.returncode}")
     return process
 

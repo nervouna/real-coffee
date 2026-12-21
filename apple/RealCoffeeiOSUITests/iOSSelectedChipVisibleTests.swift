@@ -10,27 +10,47 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         app.launch()
     }
 
-    private func filterBar() -> XCUIElement {
-        let bar = app.scrollViews["categoryFilterBar"]
-        XCTAssertTrue(bar.waitForExistence(timeout: 20))
+    private func requirePresence(_ element: XCUIElement) {
+        XCTAssertTrue(element.exists || element.waitForExistence(timeout: 10))
+    }
+
+    private func boundElement(_ query: XCUIElementQuery, timeout: TimeInterval? = nil) throws -> XCUIElement {
+        var elements = query.allElementsBoundByAccessibilityElement
+        if elements.isEmpty, let timeout {
+            XCTAssertTrue(query.firstMatch.waitForExistence(timeout: timeout))
+            elements = query.allElementsBoundByAccessibilityElement
+        }
+        XCTAssertEqual(elements.count, 1)
+        return try XCTUnwrap(elements.first)
+    }
+
+    private func filterBar() throws -> XCUIElement {
+        try boundElement(app.scrollViews.matching(identifier: "categoryFilterBar"), timeout: 20)
+    }
+
+    private func chip(_ title: String, in bar: XCUIElement) -> XCUIElement {
+        bar.buttons.containing(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+    }
+
+    private func scrollBarToEnd() throws -> XCUIElement {
+        let bar = try filterBar()
+        for _ in 0..<4 { bar.swipeLeft() }
         return bar
     }
 
-    private func chip(_ title: String) -> XCUIElement {
-        filterBar().buttons.containing(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+    private func selectChip(_ title: String) throws {
+        let bar = try scrollBarToEnd()
+        let target = chip(title, in: bar)
+        requirePresence(target)
+        target.tap()
     }
 
-    private func scrollBarToEnd() {
-        let bar = filterBar()
-        for _ in 0..<4 { bar.swipeLeft() }
-    }
-
-    private func isFullyVisible(_ element: XCUIElement) -> Bool {
-        let bar = filterBar().frame
+    private func isFullyVisible(_ element: XCUIElement, in bar: XCUIElement) -> Bool {
+        let bounds = bar.frame
         let deadline = Date().addingTimeInterval(5)
         repeat {
             let frame = element.frame
-            if frame.minX >= bar.minX && frame.maxX <= bar.maxX && element.isHittable {
+            if frame.minX >= bounds.minX && frame.maxX <= bounds.maxX && element.isHittable {
                 return true
             }
             Thread.sleep(forTimeInterval: 0.25)
@@ -38,84 +58,77 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         return false
     }
 
+    private func assertVisibleChip(_ title: String, waitForChip: Bool = false) throws {
+        let bar = try filterBar()
+        let target = chip(title, in: bar)
+        if waitForChip { requirePresence(target) }
+        XCTAssertTrue(isFullyVisible(target, in: bar))
+    }
+
     private func openItemAndGoBack(_ name: String) {
         let row = app.staticTexts[name]
-        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        requirePresence(row)
         row.tap()
         let bar = app.navigationBars[name]
-        XCTAssertTrue(bar.waitForExistence(timeout: 10))
+        requirePresence(bar)
         bar.buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["Vault"].waitForExistence(timeout: 10))
+        requirePresence(app.navigationBars["Vault"])
     }
 
-    func testSelectedLastChipStaysOnScreenAfterOpeningAnItemAndGoingBack() {
+    func testSelectedLastChipStaysOnScreenAfterOpeningAnItemAndGoingBack() throws {
         launchFixture()
-        scrollBarToEnd()
-        let cards = chip("Cards")
-        XCTAssertTrue(cards.waitForExistence(timeout: 10))
-        cards.tap()
+        try selectChip("Cards")
         openItemAndGoBack("Fixture Card")
-        XCTAssertTrue(chip("Cards").waitForExistence(timeout: 10))
-        XCTAssertTrue(isFullyVisible(chip("Cards")))
+        try assertVisibleChip("Cards", waitForChip: true)
     }
 
-    func testReturningFromAnItemRevealsTheManuallyScrolledAwayLastChip() {
+    func testReturningFromAnItemRevealsTheManuallyScrolledAwayLastChip() throws {
         launchFixture(long: true)
-        scrollBarToEnd()
-        let trash = chip("Trash")
-        XCTAssertTrue(isFullyVisible(trash))
+        let initialBar = try scrollBarToEnd()
+        let trash = chip("Trash", in: initialBar)
+        XCTAssertTrue(isFullyVisible(trash, in: initialBar))
         trash.tap()
         let trashedNote = app.staticTexts["Filler Note 16"]
-        XCTAssertTrue(trashedNote.waitForExistence(timeout: 10))
+        requirePresence(trashedNote)
 
-        let bar = filterBar()
+        let bar = try filterBar()
         for _ in 0..<4 { bar.swipeRight() }
-        XCTAssertTrue(isFullyVisible(chip("All")))
-        XCTAssertFalse(trash.frame.intersects(bar.frame))
+        XCTAssertTrue(isFullyVisible(chip("All", in: bar), in: bar))
+        XCTAssertFalse(chip("Trash", in: bar).frame.intersects(bar.frame))
         XCTAssertTrue(trashedNote.isHittable)
 
         openItemAndGoBack("Filler Note 16")
-        XCTAssertTrue(trashedNote.waitForExistence(timeout: 10))
-        XCTAssertTrue(isFullyVisible(chip("Trash")))
+        requirePresence(app.staticTexts["Filler Note 16"])
+        try assertVisibleChip("Trash")
     }
 
-    func testSelectingAChipScrollsItFullyIntoView() {
+    func testSelectingAChipScrollsItFullyIntoView() throws {
         launchFixture()
-        scrollBarToEnd()
-        let cards = chip("Cards")
-        XCTAssertTrue(cards.waitForExistence(timeout: 10))
-        cards.tap()
-        XCTAssertTrue(isFullyVisible(chip("Cards")))
+        try selectChip("Cards")
+        try assertVisibleChip("Cards")
     }
 
-    func testSelectedLastChipStaysOnScreenAfterLeavingTheVaultTabAndComingBack() {
+    func testSelectedLastChipStaysOnScreenAfterLeavingTheVaultTabAndComingBack() throws {
         launchFixture()
-        scrollBarToEnd()
-        let cards = chip("Cards")
-        XCTAssertTrue(cards.waitForExistence(timeout: 10))
-        cards.tap()
+        try selectChip("Cards")
         app.tabBars.buttons["Settings"].tap()
-        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
+        requirePresence(app.navigationBars["Settings"])
         app.tabBars.buttons["Vault"].tap()
-        XCTAssertTrue(chip("Cards").waitForExistence(timeout: 10))
-        XCTAssertTrue(isFullyVisible(chip("Cards")))
+        try assertVisibleChip("Cards", waitForChip: true)
     }
 
-    func testSelectionChangedByCreatingAFolderBringsTheFirstChipBackIntoView() {
+    func testSelectionChangedByCreatingAFolderBringsTheFirstChipBackIntoView() throws {
         launchFixture()
-        scrollBarToEnd()
-        let cards = chip("Cards")
-        XCTAssertTrue(cards.waitForExistence(timeout: 10))
-        cards.tap()
+        try selectChip("Cards")
         app.navigationBars["Vault"].buttons["All Folders"].tap()
         let newFolder = app.buttons["New Folder"]
-        XCTAssertTrue(newFolder.waitForExistence(timeout: 10))
+        requirePresence(newFolder)
         newFolder.tap()
         let field = app.alerts["New Folder"].textFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        requirePresence(field)
         field.typeText("Chip Visibility")
         app.alerts["New Folder"].buttons["Create"].tap()
-        XCTAssertTrue(isFullyVisible(chip("All")))
+        try assertVisibleChip("All")
     }
 
     private func waitForEitherFillerNote() -> Bool {
@@ -134,43 +147,41 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         return false
     }
 
-    func testSelectedChipStaysOnScreenAfterScrollingTheListFarEnoughToReleaseTheBarAndBack() {
+    func testSelectedChipStaysOnScreenAfterScrollingTheListFarEnoughToReleaseTheBarAndBack() throws {
         launchFixture(long: true)
-        scrollBarToEnd()
-        let notes = chip("Notes")
-        XCTAssertTrue(notes.waitForExistence(timeout: 10))
-        notes.tap()
+        try selectChip("Notes")
         XCTAssertTrue(waitForEitherFillerNote())
-        let list = app.collectionViews.firstMatch
+        let list = try boundElement(app.collectionViews)
         for _ in 0..<6 { list.swipeUp() }
         for _ in 0..<8 { list.swipeDown() }
-        XCTAssertTrue(filterBar().waitForExistence(timeout: 10))
-        XCTAssertTrue(isFullyVisible(chip("Notes")))
+        let bar = try filterBar()
+        requirePresence(bar)
+        XCTAssertTrue(isFullyVisible(chip("Notes", in: bar), in: bar))
     }
 
-    private func launchLongFixtureWithNotesSelectedAndListScrolledDown() {
+    private func launchLongFixtureWithNotesSelectedAndListScrolledDown() throws {
         launchFixture(long: true)
-        scrollBarToEnd()
-        let notes = chip("Notes")
-        XCTAssertTrue(notes.waitForExistence(timeout: 10))
-        notes.tap()
-        XCTAssertTrue(app.staticTexts["Filler Note 1"].waitForExistence(timeout: 10))
-        for _ in 0..<6 { app.collectionViews.firstMatch.swipeUp() }
+        try selectChip("Notes")
+        requirePresence(app.staticTexts["Filler Note 1"])
+        let list = try boundElement(app.collectionViews)
+        for _ in 0..<6 { list.swipeUp() }
     }
 
-    func testSelectedChipStaysOnScreenAfterOpeningAnItemFromTheScrolledListAndGoingBack() {
-        launchLongFixtureWithNotesSelectedAndListScrolledDown()
+    func testSelectedChipStaysOnScreenAfterOpeningAnItemFromTheScrolledListAndGoingBack() throws {
+        try launchLongFixtureWithNotesSelectedAndListScrolledDown()
         openItemAndGoBack("Filler Note 15")
-        for _ in 0..<8 { app.collectionViews.firstMatch.swipeDown() }
-        XCTAssertTrue(isFullyVisible(chip("Notes")))
+        let list = try boundElement(app.collectionViews)
+        for _ in 0..<8 { list.swipeDown() }
+        try assertVisibleChip("Notes")
     }
 
-    func testSelectedChipStaysOnScreenAfterTabSwitchWhileTheListIsScrolled() {
-        launchLongFixtureWithNotesSelectedAndListScrolledDown()
+    func testSelectedChipStaysOnScreenAfterTabSwitchWhileTheListIsScrolled() throws {
+        try launchLongFixtureWithNotesSelectedAndListScrolledDown()
         app.tabBars.buttons["Settings"].tap()
-        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
+        requirePresence(app.navigationBars["Settings"])
         app.tabBars.buttons["Vault"].tap()
-        for _ in 0..<8 { app.collectionViews.firstMatch.swipeDown() }
-        XCTAssertTrue(isFullyVisible(chip("Notes")))
+        let list = try boundElement(app.collectionViews)
+        for _ in 0..<8 { list.swipeDown() }
+        try assertVisibleChip("Notes")
     }
 }
