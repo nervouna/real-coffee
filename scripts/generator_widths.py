@@ -8,6 +8,7 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from select import select
 from threading import Event
@@ -276,6 +277,54 @@ def find_primary_simctl():
     return str(tool)
 
 
+class IdentityLaunchExpired(subprocess.TimeoutExpired):
+    pass
+
+
+def run_primary_identity(args, started, cutoff):
+    launched = None
+    expired = None
+    child = "unavailable"
+    try:
+        with ExitStack() as cleanup:
+            process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            cleanup.callback(process.wait)
+            cleanup.callback(process.stdout.close)
+            try:
+                launched = time.monotonic()
+                remaining = cutoff - launched
+                if remaining <= 0:
+                    raise IdentityLaunchExpired("getenv", cutoff - started)
+                output, _ = process.communicate(timeout=remaining)
+            except subprocess.TimeoutExpired as error:
+                expired = error
+                raise
+            finally:
+                finished = launched if isinstance(expired, IdentityLaunchExpired) else time.monotonic()
+                try:
+                    child = "running" if process.poll() is None else "exited"
+                finally:
+                    if child != "exited":
+                        process.kill()
+    except OSError as error:
+        if expired is None:
+            raise
+        print("Identity cleanup failed")
+        raise expired from error
+    finally:
+        ended = time.monotonic()
+        if launched is None:
+            launched = ended
+            finished = ended
+        print(
+            f"Identity timing: launch {launched - started:.3f}s, wait {finished - launched:.3f}s, "
+            f"cleanup {ended - finished:.3f}s, child {child}"
+        )
+    result = subprocess.CompletedProcess(args, process.returncode, output)
+    result.check_returncode()
+    return result
+
+
 def simctl(command, *arguments, timeout, deadline=None, observer=None, executable=None):
     output = subprocess.PIPE if command in ("list", "getenv", "bootstatus") else subprocess.DEVNULL
     started = time.monotonic()
@@ -290,11 +339,15 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
         args = [*launcher, command, *arguments]
         if observer is not None:
             result = observer.run(args, deadline, timeout)
+        elif executable is not None:
+            cutoff = started + timeout
+            if deadline is not None:
+                cutoff = min(cutoff, deadline)
+            result = run_primary_identity(args, started, cutoff)
         else:
             result = subprocess.run(
                 args,
                 check=True,
-                stdin=subprocess.DEVNULL if executable is not None else None,
                 stdout=output,
                 stderr=subprocess.STDOUT if command == "bootstatus" else subprocess.DEVNULL,
                 timeout=timeout,
@@ -307,6 +360,8 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
             print(f"Last reported boot phase: {boot_phase(error.output)}")
         elif command == "getenv":
             cause = "wait expired" if result is None else "late success"
+            if isinstance(error, IdentityLaunchExpired):
+                cause = "launch exhausted"
             print(f"Identity timeout: {cause}, {identity_output(arguments[0], error.output)}")
         raise
     except (OSError, subprocess.CalledProcessError):
