@@ -7,6 +7,7 @@ import unittest
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from threading import Event, current_thread
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import generator_widths as widths
@@ -37,7 +38,25 @@ class SimulatorStartupTests(unittest.TestCase):
         self.tool = self.xcode / "Contents/Developer/usr/bin/simctl"
         self.tool.parent.mkdir(parents=True)
         self.tool.touch(mode=0o755)
-        stack.enter_context(patch.dict(os.environ, IOS_XCODE_APP=str(self.xcode)))
+        self.runner = {
+            "IOS_XCODE_APP": str(self.xcode),
+            "DEVELOPER_DIR": "/private output/other",
+            "PATH": "/private output/bin",
+            "SIMULATOR_UDID": SECONDARY,
+            "SIMULATOR_RUNTIME_VERSION": "private output",
+            "SIMCTL_CHILD_SIMULATOR_UDID": SECONDARY,
+            "DYLD_INSERT_LIBRARIES": "private output",
+            "GITHUB_TOKEN": "private output",
+            "LC_UNRELATED": "private output",
+            "JOB_VARIABLE": "private output",
+        }
+        self.parent = MappingProxyType(self.runner)
+        host = SimpleNamespace(environ=self.parent, access=os.access, X_OK=os.X_OK)
+        stack.enter_context(patch.object(widths, "os", host))
+        self.expected_env = {
+            "DEVELOPER_DIR": str(self.xcode / "Contents/Developer"),
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        }
         self.lookup = stack.enter_context(patch.object(widths.subprocess, "check_output"))
         self.lookup.return_value = os.fsencode(self.tool) + b"\n"
         stack.enter_context(redirect_stdout(self.log))
@@ -79,13 +98,16 @@ class SimulatorStartupTests(unittest.TestCase):
         self.now += self.elapsed.get("cleanup", 0)
         return self.identity.returncode
 
-    def start_process(self, command, *, stdout, stderr, stdin=None, bufsize=None):
+    def start_process(self, command, *, stdout, stderr, stdin=None, bufsize=None, env=None):
+        self.assertIs(widths.os.environ, self.parent)
         if command[1] == "getenv":
+            self.assertEqual(env, self.expected_env)
             self.assertEqual(command, [str(self.tool), "getenv", PRIMARY, "SIMULATOR_UDID"])
             self.assertEqual(stdin, subprocess.DEVNULL)
             self.assertEqual((stdout, stderr), (subprocess.PIPE, subprocess.DEVNULL))
             self.assertIsNone(bufsize)
             return self.launch_identity(command)
+        self.assertIsNone(env)
         self.assertIsNone(stdin)
         self.assertEqual(command, ["xcrun", "simctl", "bootstatus", PRIMARY])
         self.assertEqual((stdout, stderr, bufsize), (subprocess.PIPE, subprocess.STDOUT, 0))
@@ -128,6 +150,7 @@ class SimulatorStartupTests(unittest.TestCase):
         self.now += seconds + self.elapsed.get("oversleep", 0)
 
     def simulate(self, command, *, check, stdout, stderr, timeout, stdin=None):
+        self.assertIs(widths.os.environ, self.parent)
         self.assertEqual(command[:2], ["xcrun", "simctl"])
         self.assertIsNone(stdin)
         args = command[2:]
@@ -154,8 +177,49 @@ class SimulatorStartupTests(unittest.TestCase):
         return subprocess.CompletedProcess(command, 0, stdout=response)
 
     def tearDown(self):
+        self.assertIs(widths.os.environ, self.parent)
         for value in (PRIMARY, SECONDARY, "private output", str(self.root)):
             self.assertNotIn(value, self.log.getvalue())
+
+    def test_primary_child_uses_resolved_xcode_and_only_runner_basics_during_overlap(self):
+        alias = self.root / "Pinned.app"
+        alias.symlink_to(self.xcode)
+        self.runner["IOS_XCODE_APP"] = str(alias)
+        settings = {
+            "HOME": "/private output/home",
+            "USER": "runner",
+            "LOGNAME": "runner",
+            "TMPDIR": "/private output/tmp",
+            "LANG": "en_US.UTF-8",
+            "LC_ALL": "C",
+            "LC_CTYPE": "UTF-8",
+        }
+        self.runner.update(settings)
+        self.expected_env.update(settings)
+        with self.during_system_app():
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assert_identity_cleanup(killed=False)
+
+    def test_isolated_primary_timeout_keeps_observer_and_parent_environment(self):
+        error = subprocess.TimeoutExpired("private output", 30)
+        with self.during_system_app(identity=error, duration=30), self.assertRaises(subprocess.TimeoutExpired):
+            widths.boot_phone(PRIMARY, "Shutdown", primary=True)
+        self.assert_identity_cleanup(killed=True)
+        self.assertIn("Identity timeout: wait expired, no stdout observed", self.log.getvalue())
+        self.assertNotIn("iPhone ready", self.log.getvalue())
+
+    def test_secondary_inherits_runner_environment_after_isolated_primary(self):
+        widths.boot_phone(PRIMARY, "Booted", primary=True)
+        self.responses["getenv"] = SECONDARY.encode()
+        widths.boot_phone(SECONDARY, "Shutdown", primary=False)
+        self.launch_identity.assert_called_once()
+        self.assertEqual(self.calls, [
+            (["bootstatus", PRIMARY], 180),
+            (["getenv", PRIMARY, "SIMULATOR_UDID"], 30),
+            (["boot", SECONDARY], 180),
+            (["getenv", SECONDARY, "SIMULATOR_UDID"], 30),
+            (["bootstatus", SECONDARY], 180),
+        ])
 
     def test_primary_resolves_once_before_boot_and_isolates_only_identity(self):
         def lookup(*args, **kwargs):
@@ -184,7 +248,7 @@ class SimulatorStartupTests(unittest.TestCase):
 
     def test_primary_requires_absolute_xcode_selection(self):
         for selection in ("", "relative.app"):
-            with self.subTest(selection=selection), patch.dict(os.environ, IOS_XCODE_APP=selection):
+            with self.subTest(selection=selection), patch.dict(self.runner, IOS_XCODE_APP=selection):
                 with self.assertRaises(ValueError):
                     widths.boot_phone(PRIMARY, "Shutdown", primary=True)
         self.lookup.assert_not_called()
@@ -551,6 +615,7 @@ class SimulatorStartupTests(unittest.TestCase):
 
         def finish():
             self.assertTrue(started.wait(5))
+            self.assertIs(widths.os.environ, self.parent)
             return tail
 
         def identify():

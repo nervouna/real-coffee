@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from select import select
 from threading import Event
+from typing import NamedTuple
 from uuid import UUID
 
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
@@ -257,6 +258,11 @@ def identity_output(phone, output):
     return "other stdout observed"
 
 
+class PrimarySimctl(NamedTuple):
+    path: str
+    env: dict[str, str]
+
+
 def find_primary_simctl():
     xcode = Path(os.environ.get("IOS_XCODE_APP", ""))
     if not xcode.is_absolute():
@@ -274,20 +280,26 @@ def find_primary_simctl():
         raise ValueError("Expected simctl in selected Xcode")
     if not tool.is_file() or not os.access(tool, os.X_OK):
         raise ValueError("Expected executable simctl in selected Xcode")
-    return str(tool)
+    inherited = ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
+    env = {key: os.environ[key] for key in inherited if key in os.environ}
+    env["DEVELOPER_DIR"] = str(developer)
+    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    return PrimarySimctl(str(tool), env)
 
 
 class IdentityLaunchExpired(subprocess.TimeoutExpired):
     pass
 
 
-def run_primary_identity(args, started, cutoff):
+def run_primary_identity(args, started, cutoff, env):
     launched = None
     expired = None
     child = "unavailable"
     try:
         with ExitStack() as cleanup:
-            process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            process = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env
+            )
             cleanup.callback(process.wait)
             cleanup.callback(process.stdout.close)
             try:
@@ -335,7 +347,7 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
             raise subprocess.TimeoutExpired(command, 0)
     result = None
     try:
-        launcher = [executable] if executable is not None else ["xcrun", "simctl"]
+        launcher = [executable.path] if executable is not None else ["xcrun", "simctl"]
         args = [*launcher, command, *arguments]
         if observer is not None:
             result = observer.run(args, deadline, timeout)
@@ -343,7 +355,7 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
             cutoff = started + timeout
             if deadline is not None:
                 cutoff = min(cutoff, deadline)
-            result = run_primary_identity(args, started, cutoff)
+            result = run_primary_identity(args, started, cutoff, executable.env)
         else:
             result = subprocess.run(
                 args,
