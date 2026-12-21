@@ -24,6 +24,12 @@ SYSTEM_APP = re.compile(
     re.MULTILINE,
 )
 UI = "RealCoffeeiOSUITests"
+FILTER_ERROR = re.compile(
+    rb"^(?:[^:\r\n]*/)?iOSFilterBarEdgeTests\.swift:([1-9][0-9]{0,4}):(?:[0-9]+:)? error: "
+    rb"(?:-\[(?:RealCoffeeiOSUITests\.)?iOSFilterBarEdgeTests (\w+)\]"
+    rb"|(?:RealCoffeeiOSUITests\.)?iOSFilterBarEdgeTests\.(\w+)\(\))",
+    re.MULTILINE,
+)
 GENERATOR = "iOSGeneratorStableLayoutTests"
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 PASSPHRASE_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
@@ -93,6 +99,18 @@ def report_phases(activities, output, case):
         print(line)
 
 
+def report_filter_locations(case, output):
+    method = case.split("/", 1)[1].removesuffix("()").encode()
+    locations = set()
+    for line, objc, swift in FILTER_ERROR.findall(output):
+        if method == (objc or swift):
+            locations.add(int(line))
+    if not locations:
+        print("Filter diagnostic unavailable")
+    for line in sorted(locations):
+        print(f"Filter diagnostic at iOSFilterBarEdgeTests.swift:{line}")
+
+
 def report(result, expected, primary, output):
     data = subprocess.check_output(
         ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result],
@@ -133,6 +151,8 @@ def report(result, expected, primary, output):
             duration = f" {seconds:.3f}s" if isinstance(seconds, (float, int)) else ""
             reason = failure(case) if status == "Failed" else ""
             print(f"{name} {status}{duration}{reason}")
+            if status == "Failed" and name.startswith("iOSFilterBarEdgeTests/"):
+                report_filter_locations(name, output)
             if name not in REQUIRED:
                 continue
             try:
@@ -263,11 +283,23 @@ class PrimarySimctl(NamedTuple):
     env: dict[str, str]
 
 
-def find_primary_simctl():
+def selected_developer():
     xcode = Path(os.environ.get("IOS_XCODE_APP", ""))
     if not xcode.is_absolute():
         raise ValueError("Invalid selected Xcode")
-    developer = (xcode / "Contents/Developer").resolve(strict=True)
+    return (xcode / "Contents/Developer").resolve(strict=True)
+
+
+def identity_environment(developer):
+    inherited = ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
+    env = {key: os.environ[key] for key in inherited if key in os.environ}
+    env["DEVELOPER_DIR"] = str(developer)
+    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    return env
+
+
+def find_primary_simctl():
+    developer = selected_developer()
     output = subprocess.check_output(
         ["xcrun", "--find", "simctl"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
     )
@@ -280,11 +312,7 @@ def find_primary_simctl():
         raise ValueError("Expected simctl in selected Xcode")
     if not tool.is_file() or not os.access(tool, os.X_OK):
         raise ValueError("Expected executable simctl in selected Xcode")
-    inherited = ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
-    env = {key: os.environ[key] for key in inherited if key in os.environ}
-    env["DEVELOPER_DIR"] = str(developer)
-    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-    return PrimarySimctl(str(tool), env)
+    return PrimarySimctl(str(tool), identity_environment(developer))
 
 
 class IdentityLaunchExpired(subprocess.TimeoutExpired):
@@ -339,6 +367,9 @@ def run_primary_identity(args, started, cutoff, env):
 
 def simctl(command, *arguments, timeout, deadline=None, observer=None, executable=None):
     output = subprocess.PIPE if command in ("list", "getenv", "bootstatus") else subprocess.DEVNULL
+    env = None
+    if command == "getenv" and executable is None:
+        env = identity_environment(selected_developer())
     started = time.monotonic()
     if deadline is not None:
         timeout = min(timeout, deadline - started)
@@ -363,6 +394,7 @@ def simctl(command, *arguments, timeout, deadline=None, observer=None, executabl
                 stdout=output,
                 stderr=subprocess.STDOUT if command == "bootstatus" else subprocess.DEVNULL,
                 timeout=timeout,
+                env=env,
             )
         if time.monotonic() - started > timeout:
             raise subprocess.TimeoutExpired(command, timeout, output=result.stdout)

@@ -149,13 +149,16 @@ class SimulatorStartupTests(unittest.TestCase):
         self.sleeps.append(seconds)
         self.now += seconds + self.elapsed.get("oversleep", 0)
 
-    def simulate(self, command, *, check, stdout, stderr, timeout, stdin=None):
+    def simulate(self, command, *, check, stdout, stderr, timeout, stdin=None, env=None):
         self.assertIs(widths.os.environ, self.parent)
         self.assertEqual(command[:2], ["xcrun", "simctl"])
         self.assertIsNone(stdin)
         args = command[2:]
         if args[0] == "getenv":
             self.assertEqual(args, ["getenv", SECONDARY, "SIMULATOR_UDID"])
+            self.assertEqual(env, self.expected_env)
+        else:
+            self.assertIsNone(env)
         self.assertTrue(check)
         self.assertIn(stdout, (subprocess.PIPE, subprocess.DEVNULL))
         self.assertIn(stderr, (subprocess.STDOUT, subprocess.DEVNULL))
@@ -181,7 +184,7 @@ class SimulatorStartupTests(unittest.TestCase):
         for value in (PRIMARY, SECONDARY, "private output", str(self.root)):
             self.assertNotIn(value, self.log.getvalue())
 
-    def test_primary_child_uses_resolved_xcode_and_only_runner_basics_during_overlap(self):
+    def configure_runner_basics(self):
         alias = self.root / "Pinned.app"
         alias.symlink_to(self.xcode)
         self.runner["IOS_XCODE_APP"] = str(alias)
@@ -196,6 +199,9 @@ class SimulatorStartupTests(unittest.TestCase):
         }
         self.runner.update(settings)
         self.expected_env.update(settings)
+
+    def test_primary_child_uses_resolved_xcode_and_only_runner_basics_during_overlap(self):
+        self.configure_runner_basics()
         with self.during_system_app():
             widths.boot_phone(PRIMARY, "Shutdown", primary=True)
         self.assert_identity_cleanup(killed=False)
@@ -245,6 +251,46 @@ class SimulatorStartupTests(unittest.TestCase):
             (["getenv", SECONDARY, "SIMULATOR_UDID"], 30),
             (["bootstatus", SECONDARY], 180),
         ])
+
+    def test_secondary_only_isolates_identity_after_primary_shutdown_and_recheck(self):
+        self.configure_runner_basics()
+        self.responses["list"] = [self.devices("Booted"), self.devices("Shutdown")]
+        self.responses["getenv"] = SECONDARY.encode() + b"\n"
+        with patch.object(widths, "start_secondary_fixture") as fixture:
+            widths.prepare_secondary(PRIMARY, SECONDARY)
+            fixture.assert_called_once_with(SECONDARY)
+        self.lookup.assert_not_called()
+        self.launch_identity.assert_not_called()
+        self.assertEqual(self.calls, [
+            (["list", "devices", "available", "-j"], 30),
+            (["shutdown", PRIMARY], 60),
+            (["list", "devices", "available", "-j"], 30),
+            (["boot", SECONDARY], 180),
+            (["getenv", SECONDARY, "SIMULATOR_UDID"], 30),
+            (["bootstatus", SECONDARY], 180),
+        ])
+
+    def test_isolated_secondary_identity_failure_never_retries_or_starts_fixture(self):
+        self.responses["list"] = self.devices("Shutdown")
+        expired = subprocess.TimeoutExpired("private output", 30, stderr=SECONDARY.encode())
+        for response, error, message in [
+            (expired, subprocess.TimeoutExpired, "Identity timeout: wait expired, no stdout observed"),
+            (PRIMARY.encode(), ValueError, "iPhone identity mismatch"),
+        ]:
+            with self.subTest(error=error), patch.object(widths, "start_secondary_fixture") as fixture:
+                self.calls.clear()
+                self.responses["getenv"] = response
+                with self.assertRaises(error):
+                    widths.prepare_secondary(PRIMARY, SECONDARY)
+                self.assertEqual(self.calls, [
+                    (["list", "devices", "available", "-j"], 30),
+                    (["boot", SECONDARY], 180),
+                    (["getenv", SECONDARY, "SIMULATOR_UDID"], 30),
+                ])
+                self.assertIn(message, self.log.getvalue())
+                self.assertNotIn("iPhone ready", self.log.getvalue())
+                self.lookup.assert_not_called()
+                fixture.assert_not_called()
 
     def test_primary_requires_absolute_xcode_selection(self):
         for selection in ("", "relative.app"):
@@ -1011,3 +1057,84 @@ class SimulatorStartupTests(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 widths.prepare_secondary(PRIMARY, SECONDARY)
             fixture.assert_not_called()
+
+
+class TwoPhoneReportTests(unittest.TestCase):
+    method = "testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge"
+    case = f"iOSFilterBarEdgeTests/{method}()"
+
+    def results(self, cases, failed=None):
+        tests = []
+        for name in sorted(cases):
+            result = "Failed" if name == failed else "Passed"
+            tests.append({"nodeType": "Test Case", "nodeIdentifier": name, "result": result})
+        bundles = [{"nodeType": "UI test bundle", "name": widths.UI, "children": tests}]
+        if self.case in cases:
+            for name in ("RealCoffeeiOSTests", "RealCoffeeiOSAutoFillTests"):
+                unit = {"nodeType": "Test Case", "result": "Passed"}
+                bundles.append({"nodeType": "Unit test bundle", "name": name, "children": [unit]})
+        return json.dumps({"testNodes": bundles}).encode()
+
+    def two_phones(self, output, primary, secondary, *, failed=True):
+        cases = widths.REQUIRED | {self.case}
+        runner = {"PRIMARY": PRIMARY, "SECONDARY": SECONDARY, "SECOND_WIDTH": "true"}
+        builds = [
+            subprocess.CompletedProcess([], primary, stdout=output),
+            subprocess.CompletedProcess([], secondary, stdout=b"private output"),
+        ]
+        results = [self.results(cases, self.case if failed else None), self.results(widths.REQUIRED)]
+        activities = [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
+        log = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(redirect_stdout(log))
+            stack.enter_context(redirect_stderr(log))
+            stack.enter_context(patch.object(widths, "os", SimpleNamespace(environ=runner)))
+            stack.enter_context(patch.object(widths, "expected_cases", return_value=cases))
+            stack.enter_context(patch.object(widths, "prepare_secondary"))
+            stack.enter_context(patch.object(widths.subprocess, "run", side_effect=builds))
+            stack.enter_context(patch.object(widths.subprocess, "check_output", side_effect=results))
+            stack.enter_context(patch.object(widths, "test_activities", side_effect=activities))
+            status = widths.main()
+        self.assertEqual(status, primary or secondary)
+        for value in ("private output", PRIMARY, SECONDARY):
+            self.assertNotIn(value, log.getvalue())
+        lines = log.getvalue().splitlines()
+        self.assertIn(f"xcodebuild exit {primary}", lines)
+        self.assertIn(f"xcodebuild exit {secondary}", lines)
+        self.assertIn("Generator width 402 pt", lines)
+        self.assertIn("Generator width 440 pt", lines)
+        return [line for line in lines if line.startswith("Filter diagnostic")]
+
+    def test_filter_failure_reports_only_matching_line_numbers_and_keeps_both_failures(self):
+        target = f"-[RealCoffeeiOSUITests.iOSFilterBarEdgeTests {self.method}]"
+        output = (
+            f"/private output/iOSFilterBarEdgeTests.swift:52:4: error: {target} : {PRIMARY}\n"
+            f"iOSFilterBarEdgeTests.swift:28: error: iOSFilterBarEdgeTests.{self.method}() : private output\n"
+            f"iOSFilterBarEdgeTests.swift:22: error: {target} : private output\n"
+            f"iOSFilterBarEdgeTests.swift:22: error: {target} : private output\n"
+            f"iOSFilterBarEdgeTests.swift:23: error: {target.replace(self.method, 'testOther')} : private output\n"
+        )
+        self.assertEqual(self.two_phones(output.encode(), 65, 74), [
+            "Filter diagnostic at iOSFilterBarEdgeTests.swift:22",
+            "Filter diagnostic at iOSFilterBarEdgeTests.swift:28",
+            "Filter diagnostic at iOSFilterBarEdgeTests.swift:52",
+        ])
+
+    def test_filter_failure_without_matching_error_reports_unavailable(self):
+        target = f"-[RealCoffeeiOSUITests.iOSFilterBarEdgeTests {self.method}]"
+        output = (
+            f"OtheriOSFilterBarEdgeTests.swift:21: error: {target} : private output\n"
+            f"iOSFilterBarEdgeTests.swift:22: warning: {target} : private output\n"
+            f"iOSFilterBarEdgeTests.swift:123456: error: {target} : private output\n"
+            f"iOSFilterBarEdgeTests.swift:24: error: private output {target}\n"
+            f"Other.swift:25: error: {target} : private output\n"
+        )
+        for data in (b"", output.encode() + b"\xffprivate output"):
+            with self.subTest(empty=not data):
+                self.assertEqual(self.two_phones(data, 65, 0), ["Filter diagnostic unavailable"])
+
+    def test_passing_filter_never_claims_an_error_or_masks_secondary_exit(self):
+        output = f"iOSFilterBarEdgeTests.swift:22: error: -[iOSFilterBarEdgeTests {self.method}] : private output"
+        for status in (0, 74):
+            with self.subTest(secondary=status):
+                self.assertEqual(self.two_phones(output.encode(), 0, status, failed=False), [])
