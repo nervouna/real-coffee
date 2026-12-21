@@ -79,7 +79,7 @@ jobs:
     env:
       IOS_XCODE_APP: /Applications/Xcode_26.6.app
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true') }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
