@@ -51,6 +51,64 @@ def inventory(primary_state="Shutdown", secondary_state="Shutdown"):
     return {"runtimes": [runtime], "devices": {RUNTIME: phones}}
 
 
+class CaseDiscoveryTests(unittest.TestCase):
+    def test_class_members_and_nested_types_preserve_the_enclosing_suite(self):
+        source = MagicMock()
+        source.read_text.return_value = """@MainActor final class iOSGeneratorStableLayoutTests: XCTestCase {
+    override class func setUp() {}
+    func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {}
+    class var enabled: Bool { true }
+    func testPassphraseControlsStayPutAcrossRegenerations() {}
+    private final class Helper {}
+    @MainActor func testSliderPositionHoldsWhileTheSliderIsDragged() {}
+}
+public class AdditionalTests: XCTestCase {
+    func testAdditional() {}
+}
+private extension iOSGeneratorStableLayoutTests {
+    class func prepare() {}
+    func testExtended() {}
+}
+extension AdditionalTests {
+    func testFuture() async throws {}
+}
+"""
+        with patch.object(Path, "rglob", return_value=[source]):
+            self.assertEqual(widths.expected_cases(), widths.REQUIRED | {
+                "AdditionalTests/testAdditional()",
+                "iOSGeneratorStableLayoutTests/testExtended()",
+                "AdditionalTests/testFuture()",
+            })
+
+    def test_checked_out_ui_sources_include_the_current_four_suites(self):
+        cases = widths.expected_cases()
+        generators = {
+            "iOSGeneratorStableLayoutTests/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()",
+            "iOSGeneratorStableLayoutTests/testPassphraseControlsStayPutAcrossRegenerations()",
+            "iOSGeneratorStableLayoutTests/testSliderPositionHoldsWhileTheSliderIsDragged()",
+        }
+        self.assertEqual(widths.REQUIRED, generators)
+        self.assertLessEqual(generators, cases)
+        self.assertLessEqual({
+            "iOSFilterBarEdgeTests/testFirstChipRestsInsetFromTheListCardLikeBefore()",
+            "iOSFilterBarEdgeTests/testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge()",
+        }, cases)
+        selected = {
+            "testSelectedLastChipStaysOnScreenAfterOpeningAnItemAndGoingBack",
+            "testReturningFromAnItemRevealsTheManuallyScrolledAwayLastChip",
+            "testSelectingAChipScrollsItFullyIntoView",
+            "testSelectedLastChipStaysOnScreenAfterLeavingTheVaultTabAndComingBack",
+            "testSelectionChangedByCreatingAFolderBringsTheFirstChipBackIntoView",
+            "testSelectedChipStaysOnScreenAfterScrollingTheListFarEnoughToReleaseTheBarAndBack",
+            "testSelectedChipStaysOnScreenAfterOpeningAnItemFromTheScrolledListAndGoingBack",
+            "testSelectedChipStaysOnScreenAfterTabSwitchWhileTheListIsScrolled",
+        }
+        self.assertLessEqual({f"iOSSelectedChipVisibleTests/{name}()" for name in selected}, cases)
+        details = [case for case in cases if case.startswith("iOSItemDetailTapTests/")]
+        self.assertGreaterEqual(len(details), 18)
+        self.assertGreaterEqual(len(cases), 31)
+
+
 class SimulatorStartupTests(unittest.TestCase):
     def setUp(self):
         self.now = 1000

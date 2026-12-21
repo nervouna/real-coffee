@@ -33,6 +33,10 @@ KIT_LIVE_CASES = {
 }
 EVIDENCE_ERRORS = (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError, AttributeError)
 UI = "RealCoffeeiOSUITests"
+SUITE_DECLARATION = re.compile(
+    r"(?:(?:@\w+(?:\([^)]*\))?|final|open|public|package|internal|fileprivate|private|nonisolated)\s+)*"
+    r"(?:class|extension)\s+(?!(?:func|var|let|subscript)\b)(\w+)"
+)
 FILTER_ERROR = re.compile(
     rb"^(?:[^:\r\n]*/)?iOSFilterBarEdgeTests\.swift:([1-9][0-9]{0,4}):(?:[0-9]+:)? error: "
     rb"(?:-\[(?:RealCoffeeiOSUITests\.)?iOSFilterBarEdgeTests (\w+)\]"
@@ -59,7 +63,7 @@ def expected_cases():
     for path in Path("apple", UI).rglob("*.swift"):
         suite = None
         for line in path.read_text().splitlines():
-            declaration = re.search(r"\b(?:class|extension)\s+(\w+)", line)
+            declaration = SUITE_DECLARATION.match(line)
             if declaration:
                 suite = declaration[1]
             method = re.search(r"\bfunc\s+(test\w*)\s*\(", line)
