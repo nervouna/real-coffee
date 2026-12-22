@@ -196,15 +196,35 @@ def kit_diagnostic(nodes, rejected):
     return f"(node={kind} status={status} context={context})"
 
 
-def live_skip_message(case):
+def direct_failure_message(case):
     children = case.get("children", [])
     if len(children) != 1 or children[0]["nodeType"] != "Failure Message":
         return None
-    message = children[0]
+    return children[0]
+
+
+def has_complete_prefixed_skips(bundle):
+    matched = Counter()
+    for case in walk([bundle]):
+        if case["nodeType"] != "Test Case" or not is_live_skip(case):
+            continue
+        identifier = case["nodeIdentifier"]
+        suite = identifier.split("/")[0]
+        message = direct_failure_message(case)
+        if message is None or message.get("name") != f"Test skipped: {KIT_SKIP_REASONS[suite]}":
+            return False
+        matched[identifier] += 1
+    return matched == Counter(KIT_LIVE_CASES)
+
+
+def live_skip_message(case, allow_prefixed):
+    message = direct_failure_message(case)
+    if message is None:
+        return None
     suite = case["nodeIdentifier"].split("/")[0]
     expected = KIT_SKIP_REASONS[suite]
     name = message.get("name")
-    if name == expected:
+    if name == expected or (allow_prefixed and name == f"Test skipped: {expected}"):
         if set(message) <= {"nodeType", "name", "children"} and message.get("children", []) == []:
             return message
         category = "extra-fields"
@@ -229,6 +249,7 @@ def live_skip_message(case):
 def require_kit_success(nodes, bundle, skipped):
     if bundle["nodeType"] != "Unit test bundle":
         raise EvidenceError("Expected RealCoffeeKit unit test bundle")
+    allow_prefixed = has_complete_prefixed_skips(bundle)
     live = Counter()
     reasons = []
     for node in walk(nodes):
@@ -238,7 +259,7 @@ def require_kit_success(nodes, bundle, skipped):
             if result != "Skipped":
                 raise EvidenceError(f"Expected offline RealCoffeeKit live skip {kit_diagnostic(nodes, node)}")
             live[node["nodeIdentifier"]] += 1
-            message = live_skip_message(node)
+            message = live_skip_message(node, allow_prefixed)
             if message is not None:
                 reasons.append(message)
             continue
@@ -248,7 +269,9 @@ def require_kit_success(nodes, bundle, skipped):
             members = [item for item in walk([node]) if item["nodeType"] == "Test Case"]
             if members and all(item.get("result") == "Skipped" for item in members):
                 continue
-        if kind == "Failure Message" or result != "Passed":
+        name = node.get("name")
+        misplaced_skip = isinstance(name, str) and name.startswith("Test skipped:")
+        if kind == "Failure Message" or misplaced_skip or result != "Passed":
             raise EvidenceError(f"Contradictory RealCoffeeKit results {kit_diagnostic(nodes, node)}")
     if skipped != len(KIT_LIVE_CASES) or live != Counter(KIT_LIVE_CASES):
         raise EvidenceError("Unexpected RealCoffeeKit live skips")

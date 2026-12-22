@@ -620,6 +620,92 @@ private extension iOSSelectedChipVisibleTests {
         kit["children"] = [cases[0], {"nodeType": "Test Suite", "result": "Skipped", "children": cases[1:]}]
         apple.check_results("RealCoffeeKit", [kit])
 
+    def prefixed_kit(self, live=LIVE_CASES):
+        kit = self.kit_bundle(live)
+        for case in kit["children"][1:]:
+            read = case["nodeIdentifier"].startswith("VaultStoreLiveTests/")
+            reason = READ_SKIP if read else WRITE_SKIP
+            case["children"] = [{"nodeType": "Failure Message", "name": f"Test skipped: {reason}"}]
+        return kit
+
+    def check_prefixed_kit(self, kit, valid=False):
+        with patch("sys.stdout", new_callable=io.StringIO) as log:
+            for code in (0, 65, 124):
+                with self.subTest(code=code):
+                    status = apple.finish("RealCoffeeKit", Path("kit"), code, nodes=[kit])
+                    self.assertEqual(status, code or int(not valid))
+        output = log.getvalue() + self.output.getvalue()
+        self.assertNotIn("private", output)
+        self.assertNotIn("Test skipped:", output)
+        self.assertFalse(self.outputs.exists())
+
+    def test_kit_accepts_a_complete_set_of_suite_specific_prefixed_skips(self):
+        kit = self.prefixed_kit(reversed(LIVE_CASES))
+        cases = kit["children"]
+        cases[1]["children"][0]["children"] = []
+        kit["children"] = [cases[0], {"nodeType": "Test Suite", "result": "Skipped", "children": cases[1:]}]
+        self.check_prefixed_kit(kit, valid=True)
+        self.assertIn("RealCoffeeKitTests passed 1, skipped 5, other 0", self.output.getvalue())
+        self.assertNotIn("Live skip diagnostic", self.output.getvalue())
+
+    def test_prefixed_kit_requires_five_distinct_expected_skips(self):
+        for live in (
+            LIVE_CASES[:1], LIVE_CASES[:-1], LIVE_CASES + LIVE_CASES[:1],
+            LIVE_CASES[:-1] + LIVE_CASES[2:3], LIVE_CASES[:-1] + ("Other/testOther()",),
+        ):
+            with self.subTest(live=live):
+                self.check_prefixed_kit(self.prefixed_kit(live))
+        kit = self.prefixed_kit()
+        for status in ("Passed", "Failed", "Expected Failure", "private", None):
+            with self.subTest(status=status), patch.dict(kit["children"][-1], result=status):
+                self.check_prefixed_kit(kit)
+        with patch.dict(kit, result="Failed"):
+            self.check_prefixed_kit(kit)
+        with patch.dict(kit["children"][0], children=kit["children"][1]["children"]):
+            self.check_prefixed_kit(kit)
+
+    def test_prefixed_kit_rejects_missing_mixed_and_wrong_reasons_in_either_suite(self):
+        kit = self.prefixed_kit()
+        for index, expected, wrong in ((1, READ_SKIP, WRITE_SKIP), (-1, WRITE_SKIP, READ_SKIP)):
+            case = kit["children"][index]
+            original = case.pop("children")
+            self.check_prefixed_kit(kit)
+            case["children"] = original
+            for name in (
+                expected, f"Test skipped: {wrong}", f'Test skipped: "{expected}"',
+                f"Test skipped: {expected} private", f"private Test skipped: {expected}", "",
+            ):
+                with self.subTest(index=index, name=name), patch.dict(original[0], name=name):
+                    self.check_prefixed_kit(kit)
+
+    def test_prefixed_kit_requires_one_direct_leaf_without_extra_fields(self):
+        kit = self.prefixed_kit()
+        case = kit["children"][-1]
+        message, = case["children"]
+        activity = {"nodeType": "Activity", "name": "private"}
+        for children in (
+            [], [message, message], [message, activity], [{**activity, "children": [message]}],
+            [{**message, "children": [activity]}], [{**message, "children": {}}],
+            [{**message, "details": "private"}], [{**message, "nodeType": "Skip Message"}],
+            [{"nodeType": "Failure Message"}],
+        ):
+            with self.subTest(children=children), patch.dict(case, children=children):
+                self.check_prefixed_kit(kit)
+        for status in ("Skipped", "Passed", "Failed", "private", None):
+            with self.subTest(status=status), patch.dict(message, result=status):
+                self.check_prefixed_kit(kit)
+
+    def test_prefixed_kit_rejects_relabelled_or_misplaced_messages(self):
+        for kind in ("Skip Message", "Activity", "private"):
+            with self.subTest(kind=kind):
+                kit = self.prefixed_kit()
+                for case in kit["children"][1:]:
+                    case["children"][0]["nodeType"] = kind
+                self.check_prefixed_kit(kit)
+        kit = self.prefixed_kit()
+        kit["children"].append({"nodeType": "Activity", "name": f"Test skipped: {READ_SKIP}"})
+        self.check_prefixed_kit(kit)
+
     @patch("sys.stdout", new_callable=io.StringIO)
     def test_kit_accepts_only_the_exact_direct_reason_for_each_skipped_suite(self, log):
         kit = self.kit_bundle()
