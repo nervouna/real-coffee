@@ -15,6 +15,13 @@ import generator_widths as widths
 
 PRIMARY = "11111111-1111-1111-1111-111111111111"
 SECONDARY = "22222222-2222-2222-2222-222222222222"
+RUNNER_TEMP = "/private output/job"
+COMPILER_SETTINGS = [
+    "COMPILATION_CACHE_ENABLE_CACHING=YES",
+    f"COMPILATION_CACHE_CAS_PATH={RUNNER_TEMP}/RealCoffeeCompilationCache.noindex",
+    f"MODULE_CACHE_DIR={RUNNER_TEMP}/RealCoffeeModuleCache.noindex",
+    "COMPILER_INDEX_STORE_ENABLE=NO",
+]
 RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
 HEADER = b"Monitoring boot status for iPhone 17 (" + PRIMARY.encode() + b").\r\n"
 OTHER_HEADER = b"Monitoring boot status for iPhone 17 Pro Max (" + SECONDARY.encode() + b").\r\n"
@@ -42,6 +49,64 @@ def inventory(primary_state="Shutdown", secondary_state="Shutdown"):
         "isAvailable": True, "supportedDeviceTypes": models,
     }
     return {"runtimes": [runtime], "devices": {RUNTIME: phones}}
+
+
+class CaseDiscoveryTests(unittest.TestCase):
+    def test_class_members_and_nested_types_preserve_the_enclosing_suite(self):
+        source = MagicMock()
+        source.read_text.return_value = """@MainActor final class iOSGeneratorStableLayoutTests: XCTestCase {
+    override class func setUp() {}
+    func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {}
+    class var enabled: Bool { true }
+    func testPassphraseControlsStayPutAcrossRegenerations() {}
+    private final class Helper {}
+    @MainActor func testSliderPositionHoldsWhileTheSliderIsDragged() {}
+}
+public class AdditionalTests: XCTestCase {
+    func testAdditional() {}
+}
+private extension iOSGeneratorStableLayoutTests {
+    class func prepare() {}
+    func testExtended() {}
+}
+extension AdditionalTests {
+    func testFuture() async throws {}
+}
+"""
+        with patch.object(Path, "rglob", return_value=[source]):
+            self.assertEqual(widths.expected_cases(), widths.REQUIRED | {
+                "AdditionalTests/testAdditional()",
+                "iOSGeneratorStableLayoutTests/testExtended()",
+                "AdditionalTests/testFuture()",
+            })
+
+    def test_checked_out_ui_sources_include_the_current_four_suites(self):
+        cases = widths.expected_cases()
+        generators = {
+            "iOSGeneratorStableLayoutTests/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()",
+            "iOSGeneratorStableLayoutTests/testPassphraseControlsStayPutAcrossRegenerations()",
+            "iOSGeneratorStableLayoutTests/testSliderPositionHoldsWhileTheSliderIsDragged()",
+        }
+        self.assertEqual(widths.REQUIRED, generators)
+        self.assertLessEqual(generators, cases)
+        self.assertLessEqual({
+            "iOSFilterBarEdgeTests/testFirstChipRestsInsetFromTheListCardLikeBefore()",
+            "iOSFilterBarEdgeTests/testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge()",
+        }, cases)
+        selected = {
+            "testSelectedLastChipStaysOnScreenAfterOpeningAnItemAndGoingBack",
+            "testReturningFromAnItemRevealsTheManuallyScrolledAwayLastChip",
+            "testSelectingAChipScrollsItFullyIntoView",
+            "testSelectedLastChipStaysOnScreenAfterLeavingTheVaultTabAndComingBack",
+            "testSelectionChangedByCreatingAFolderBringsTheFirstChipBackIntoView",
+            "testSelectedChipStaysOnScreenAfterScrollingTheListFarEnoughToReleaseTheBarAndBack",
+            "testSelectedChipStaysOnScreenAfterOpeningAnItemFromTheScrolledListAndGoingBack",
+            "testSelectedChipStaysOnScreenAfterTabSwitchWhileTheListIsScrolled",
+        }
+        self.assertLessEqual({f"iOSSelectedChipVisibleTests/{name}()" for name in selected}, cases)
+        details = [case for case in cases if case.startswith("iOSItemDetailTapTests/")]
+        self.assertGreaterEqual(len(details), 18)
+        self.assertGreaterEqual(len(cases), 31)
 
 
 class SimulatorStartupTests(unittest.TestCase):
@@ -1196,7 +1261,10 @@ class SecondaryBuildTests(unittest.TestCase):
         self.now = 0
         self.produce_result = True
         self.secondary = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
-        runner = {"PRIMARY": PRIMARY, "SECONDARY": SECONDARY, "SECOND_WIDTH": "true"}
+        runner = {
+            "PRIMARY": PRIMARY, "SECONDARY": SECONDARY, "SECOND_WIDTH": "true",
+            "GITHUB_WORKSPACE": "/private output/workspace", "RUNNER_TEMP": RUNNER_TEMP,
+        }
         stack.enter_context(patch.dict(os.environ, runner))
         stack.enter_context(patch.object(widths, "DERIVED_DATA", self.primary))
         stack.enter_context(patch.object(widths, "expected_cases", return_value=widths.REQUIRED))
@@ -1232,7 +1300,7 @@ class SecondaryBuildTests(unittest.TestCase):
     def execute(self, command, *, stdout, stderr, **options):
         self.now += 2
         if command[0] == "xcodebuild":
-            stage = command[1]
+            stage = "kit" if "RealCoffeeKit" in command else command[1]
             self.commands[stage] = command
             if stage == "build-for-testing":
                 self.derived = command[command.index("-derivedDataPath") + 1]
@@ -1246,7 +1314,7 @@ class SecondaryBuildTests(unittest.TestCase):
                 self.assertNotIn(result, self.paths)
                 self.assertFalse(result.exists())
                 self.paths.append(result)
-                if stage == "test" or self.produce_result:
+                if stage in ("kit", "test") or self.produce_result:
                     result.mkdir()
         else:
             self.assertEqual(command[:2], ["xcrun", "simctl"])
@@ -1271,9 +1339,26 @@ class SecondaryBuildTests(unittest.TestCase):
 
     def evidence(self, command, *, stderr):
         self.assertEqual(command[-1], self.paths[-1])
-        if len(self.paths) == 1:
+        if self.steps[-1] == "kit":
+            return json.dumps(kit_report()).encode()
+        if self.steps[-1] == "test":
             return json.dumps(app_report(widths.REQUIRED, PRIMARY, "iPhone 17")).encode()
         return json.dumps(self.secondary).encode()
+
+    def test_kit_and_both_phones_share_only_job_local_compiler_caches(self):
+        self.assertEqual(widths.run_kit(), 0)
+        self.assertEqual(widths.main(), 0)
+        self.assertEqual(self.steps, ["kit", *self.stages])
+        self.assertEqual(len(set(self.paths)), 3)
+        products = set()
+        for command in self.commands.values():
+            self.assertEqual(command[-4:], COMPILER_SETTINGS)
+            products.add(command[command.index("-derivedDataPath") + 1])
+        kit = Path("/private output/workspace/build/DerivedData/RealCoffeeKit")
+        self.assertEqual(products, {kit, self.primary, self.derived})
+        for path in [*products, *self.paths]:
+            self.assertFalse(path.is_relative_to(RUNNER_TEMP))
+        self.assertEqual(self.log.getvalue().count("xcodebuild test completed in 2.000s"), 2)
 
     def test_secondary_build_install_and_execution_use_the_same_fresh_products_once(self):
         self.assertEqual(widths.main(), 0)
@@ -1289,11 +1374,11 @@ class SecondaryBuildTests(unittest.TestCase):
             "-configuration", "Debug", "-only-testing:RealCoffeeiOSUITests/iOSGeneratorStableLayoutTests",
         ]
         self.assertEqual(self.commands["build-for-testing"], [
-            "xcodebuild", "build-for-testing", *options, "CODE_SIGNING_ALLOWED=NO",
+            "xcodebuild", "build-for-testing", *options, "CODE_SIGNING_ALLOWED=NO", *COMPILER_SETTINGS,
         ])
         self.assertEqual(self.commands["test-without-building"], [
             "xcodebuild", "test-without-building", *options, "-resultBundlePath", self.paths[1],
-            "CODE_SIGNING_ALLOWED=NO",
+            "CODE_SIGNING_ALLOWED=NO", *COMPILER_SETTINGS,
         ])
         for stage in self.stages[2:]:
             self.assertIn(f"{stage} completed in 2.000s", self.log.getvalue())
@@ -1315,6 +1400,8 @@ class SecondaryBuildTests(unittest.TestCase):
         self.codes = {"test": 74, "build-for-testing": OSError("private output")}
         self.assertEqual(widths.main(), 74)
         self.assertEqual(self.steps, self.stages[:3])
+        self.assertIn("xcodebuild test completed in 2.000s", self.log.getvalue())
+        self.assertIn("xcodebuild build-for-testing failed after 2.000s", self.log.getvalue())
 
     def test_successful_build_missing_the_app_cannot_install_the_primary_copy(self):
         self.plist = None
@@ -1385,6 +1472,7 @@ class DestinationTests(unittest.TestCase):
         self.data = None
         self.runner = {
             "PRIMARY": PRIMARY, "SECONDARY": SECONDARY, "SECOND_WIDTH": "false", "GITHUB_WORKSPACE": "/private output",
+            "RUNNER_TEMP": RUNNER_TEMP,
         }
         stack.enter_context(patch.dict(os.environ, self.runner))
         self.build = stack.enter_context(patch.object(widths.subprocess, "run", side_effect=self.xcodebuild))
@@ -1436,10 +1524,21 @@ class DestinationTests(unittest.TestCase):
             "-destination", f"platform=iOS Simulator,id={PRIMARY}",
             "-derivedDataPath", Path("/private output/build/DerivedData/RealCoffeeKit"),
             "-jobs", "2", "-parallel-testing-enabled", "NO",
-            "-resultBundlePath", self.paths[0], "CODE_SIGNING_ALLOWED=NO",
+            "-resultBundlePath", self.paths[0], "CODE_SIGNING_ALLOWED=NO", *COMPILER_SETTINGS,
         ])
         self.assertIn("RealCoffeeKitTests passed 1/6, live skipped 5", self.log.getvalue())
         self.assertIn("Verified test destination iPhone 17, iOS 26.5", self.log.getvalue())
+
+    def test_compiler_paths_follow_the_current_runner_without_a_relative_fallback(self):
+        for root in ("", "relative"):
+            with self.subTest(root=root), patch.dict(os.environ, RUNNER_TEMP=root):
+                self.assertEqual(self.kit(kit_report()), 1)
+        self.build.assert_not_called()
+        with patch.dict(os.environ, RUNNER_TEMP="/private output/other"):
+            self.assertEqual(self.kit(kit_report()), 0)
+        command = self.build.call_args.args[0]
+        self.assertIn("COMPILATION_CACHE_CAS_PATH=/private output/other/RealCoffeeCompilationCache.noindex", command)
+        self.assertIn("MODULE_CACHE_DIR=/private output/other/RealCoffeeModuleCache.noindex", command)
 
     def test_all_invocations_use_distinct_result_paths_and_exact_destinations(self):
         self.assertEqual(self.kit(kit_report()), 0)
@@ -1453,6 +1552,7 @@ class DestinationTests(unittest.TestCase):
         for build, target in zip(self.build.call_args_list[1:], [PRIMARY, SECONDARY]):
             command = build.args[0]
             self.assertEqual(command[command.index("-destination") + 1], f"id={target}")
+            self.assertEqual(command[command.index("-test-timeouts-enabled") + 1], "YES")
             self.assertEqual(command[command.index("-default-test-execution-time-allowance") + 1], "60")
             self.assertEqual(command[command.index("-maximum-test-execution-time-allowance") + 1], "180")
             self.assertEqual(command[command.index("-parallel-testing-enabled") + 1], "NO")
@@ -1694,7 +1794,7 @@ class TwoPhoneReportTests(unittest.TestCase):
 
     def two_phones(self, output, primary, secondary, *, failed=True):
         cases = widths.REQUIRED | {self.case}
-        runner = {"PRIMARY": PRIMARY, "SECONDARY": SECONDARY, "SECOND_WIDTH": "true"}
+        runner = {"PRIMARY": PRIMARY, "SECONDARY": SECONDARY, "SECOND_WIDTH": "true", "RUNNER_TEMP": RUNNER_TEMP}
         builds = [
             subprocess.CompletedProcess([], primary, stdout=output),
             subprocess.CompletedProcess([], secondary, stdout=b"private output"),
