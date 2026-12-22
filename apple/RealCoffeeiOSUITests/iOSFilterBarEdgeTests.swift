@@ -50,9 +50,13 @@ final class iOSFilterBarEdgeTests: XCTestCase {
 
     func testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge() throws {
         let bar = filterBar()
-        let column = listColumn().frame
-        XCTAssertEqual(bar.frame.minX, column.minX, accuracy: 1)
-        XCTAssertEqual(bar.frame.maxX, column.maxX, accuracy: 1)
+        let expectedFrame = if #available(iOS 26.0, *) {
+            listColumn().frame
+        } else {
+            firstItemRow().frame
+        }
+        XCTAssertEqual(bar.frame.minX, expectedFrame.minX, accuracy: 1)
+        XCTAssertEqual(bar.frame.maxX, expectedFrame.maxX, accuracy: 1)
         let leadingButton = bar.buttons.firstMatch
         XCTAssertTrue(leadingButton.waitForExistence(timeout: 10))
         let allChips = bar.buttons.containing(NSPredicate(format: "label BEGINSWITH %@", "All"))
