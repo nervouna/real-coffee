@@ -330,12 +330,12 @@ private extension iOSSelectedChipVisibleTests {
         }
         return json.dumps({"devices": [device], "testNodes": nodes}).encode()
 
-    def check_primary_command(self, command):
+    def check_primary_command(self, command, *, default_allowance):
         self.assertEqual(command[:5], [apple.ROOT / "scripts/deadline", "1800", "--", "xcodebuild", "test"])
         self.assertFalse(any(str(arg).startswith("-only-testing:") for arg in command))
         self.assertEqual(command[command.index("-parallel-testing-enabled") + 1], "NO")
         self.assertEqual(command[command.index("-jobs") + 1], "2")
-        self.assertEqual(command[command.index("-default-test-execution-time-allowance") + 1], "60")
+        self.assertEqual(command[command.index("-default-test-execution-time-allowance") + 1], default_allowance)
         self.assertEqual(command[command.index("-maximum-test-execution-time-allowance") + 1], "180")
         self.assertIn("CODE_SIGNING_ALLOWED=NO", command)
         self.assertIn("COMPILATION_CACHE_ENABLE_CACHING=YES", command)
@@ -357,7 +357,7 @@ private extension iOSSelectedChipVisibleTests {
 
                 def execute(command, **options):
                     if "xcodebuild" in command:
-                        self.check_primary_command(command)
+                        self.check_primary_command(command, default_allowance="120")
                         self.assertEqual(command[command.index("-resultBundlePath") + 1], result)
                         self.assertIn(f"id={self.primary}", command)
                         data = self.make_result(command, self.tests)
@@ -606,7 +606,7 @@ private extension iOSSelectedChipVisibleTests {
                 build.assert_called_once()
                 collect.assert_called_once()
                 command = build.call_args.args[0]
-                self.check_primary_command(command)
+                self.check_primary_command(command, default_allowance="60")
                 self.assertIn(f"platform=iOS Simulator,id={self.primary}", command)
                 self.assertFalse(command[command.index("-resultBundlePath") + 1].exists())
                 self.assertEqual(self.outputs.read_text(), "kit_command_passed=true\n" if code == 0 else "")
