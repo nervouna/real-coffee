@@ -54,7 +54,10 @@ PHASES = {
         rb"controls|minimum|capture-8|maximum|press|measure|correct|capture-128|regenerate-(?:[1-9]|1[0-9]|20)|complete",
     ),
     PASSPHRASE_CASE: ("passphrase", rb"controls|regenerate-(?:[1-9]|1[0-9]|20)|complete"),
-    SLIDER_CASE: ("slider", rb"controls|drag-[048]|complete"),
+    SLIDER_CASE: (
+        "slider",
+        rb"controls|discover|initial-drag|measure|correct|taps|remeasure|no-correction|minimum-ready|drag-[048]|complete",
+    ),
 }
 
 
