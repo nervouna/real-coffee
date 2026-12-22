@@ -1219,7 +1219,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("runs-on: macos-26", job)
             self.assertIn("/Applications/Xcode_26.6.app", job)
             self.assertNotIn("upload-artifact", job)
-        self.assertIn("timeout-minutes: 40", self.ios)
+        self.assertIn("    timeout-minutes: 60", self.ios.splitlines())
         self.assertIn("targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios", self.ios)
         self.assertIn("swift test --package-path apple/Packages/RealCoffeeKit", self.macos)
 
