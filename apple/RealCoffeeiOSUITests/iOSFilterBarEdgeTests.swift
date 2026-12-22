@@ -43,16 +43,29 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         attachScreenshot("filter-bar-rest")
     }
 
-    func testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge() {
+    func testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge() throws {
         let bar = filterBar()
         let column = listColumn().frame
         XCTAssertEqual(bar.frame.minX, column.minX, accuracy: 1)
         XCTAssertEqual(bar.frame.maxX, column.maxX, accuracy: 1)
-        let first = bar.buttons.firstMatch
-        XCTAssertTrue(first.waitForExistence(timeout: 10))
-        let restX = first.frame.minX
+        let leadingButton = bar.buttons.firstMatch
+        XCTAssertTrue(leadingButton.waitForExistence(timeout: 10))
+        let allChips = bar.buttons.containing(NSPredicate(format: "label BEGINSWITH %@", "All"))
+        let matches = allChips.allElementsBoundByAccessibilityElement
+        XCTAssertEqual(matches.count, 1)
+        let first = try XCTUnwrap(matches.first)
+        let restFrame = first.frame
+        XCTAssertFalse(restFrame.isEmpty)
+        XCTAssertEqual(restFrame, leadingButton.frame)
+        let restX = restFrame.minX
+        XCTAssertEqual(restX, firstItemRow().frame.minX + 16, accuracy: 1)
         bar.swipeLeft(velocity: .slow)
-        XCTAssertLessThan(first.frame.minX, restX)
+        XCTAssertEqual(allChips.count, 1)
+        XCTAssertTrue(first.exists)
+        let scrolledFrame = first.frame
+        XCTAssertFalse(scrolledFrame.isEmpty)
+        XCTAssertEqual(scrolledFrame, allChips.element.frame)
+        XCTAssertLessThan(scrolledFrame.minX, restX)
         attachScreenshot("filter-bar-scrolled")
         for _ in 0..<4 { bar.swipeLeft() }
         let last = bar.buttons.element(boundBy: bar.buttons.count - 1)
