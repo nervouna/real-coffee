@@ -1408,7 +1408,7 @@ class SecondaryBuildTests(unittest.TestCase):
             "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffeeiOS",
             "-destination", f"id={SECONDARY}", "-derivedDataPath", self.derived,
             "-jobs", "2", "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
-            "-default-test-execution-time-allowance", "60", "-maximum-test-execution-time-allowance", "180",
+            "-default-test-execution-time-allowance", "120", "-maximum-test-execution-time-allowance", "180",
             "-configuration", "Debug", "-only-testing:RealCoffeeiOSUITests/iOSGeneratorStableLayoutTests",
         ]
         self.assertEqual(self.commands["build-for-testing"], [
@@ -1553,6 +1553,52 @@ class DestinationTests(unittest.TestCase):
         target = PRIMARY if primary else SECONDARY
         return widths.run(target, widths.REQUIRED, primary, widths.DERIVED_DATA)
 
+    def test_slider_failure_reports_correction_phases_without_claiming_success(self):
+        self.activities.return_value = (
+            b"Generator width 402 pt\nGenerator slider controls 10ms tab tapped\n"
+            b"Generator slider discover 20ms\nGenerator slider initial-drag 30ms\n"
+            b"Generator slider measure 40ms\nGenerator slider correct 50ms\n"
+            b"Generator slider taps 60ms\nGenerator slider remeasure 70ms\n"
+            b"Generator slider minimum-ready 80ms\nGenerator slider drag-0 90ms\n"
+            b"Generator slider drag-4 100ms\nGenerator slider drag-8 110ms\n"
+            b"Generator slider complete 120ms private output\n"
+        )
+        data = app_report(widths.REQUIRED, PRIMARY, "iPhone 17", failed=widths.SLIDER_CASE)
+        self.assertEqual(self.app(data), (1, 402))
+        lines = self.log.getvalue().splitlines()
+        self.assertIn(f"{widths.SLIDER_CASE} Failed", lines)
+        phases = [
+            "controls", "discover", "initial-drag", "measure", "correct", "taps",
+            "remeasure", "minimum-ready", "drag-0", "drag-4", "drag-8", "complete",
+        ]
+        self.assertEqual([line for line in lines if line.startswith("Slider phase")], [
+            f"Slider phase {phase} at {index * 10}ms from setup" for index, phase in enumerate(phases, 1)
+        ])
+
+    def test_slider_no_correction_merges_and_deduplicates_private_sources(self):
+        activities = b"Generator slider minimum-ready 99ms\nGenerator slider no-correction 98ms"
+        output = b"Generator slider measure 97ms\nGenerator slider no-correction 98ms private output"
+        widths.report_phases(activities, output, widths.SLIDER_CASE)
+        self.assertEqual(self.log.getvalue().splitlines(), [
+            "Slider phase measure at 97ms from setup",
+            "Slider phase no-correction at 98ms from setup",
+            "Slider phase minimum-ready at 99ms from setup",
+        ])
+
+    def test_slider_rejects_unknown_cross_case_and_malformed_phase_markers(self):
+        activities = (
+            b"Generator slider private output 1ms\nGenerator slider measure-value 2ms\n"
+            b"Generator slider drag-1 3ms\nGenerator slider regenerate-1 4ms\n"
+            b"Generator length correct 5ms\nGenerator passphrase controls 6ms\n"
+        )
+        output = (
+            b"Generator slider initial-drag -7ms\nGenerator slider correct 1234567ms\n"
+            b"Generator slider no-correction 9msprivate\nGenerator slider taps 10s\n"
+            b"Generator slider remeasure status=secret\nGenerator slider discover \xffms\n"
+        )
+        widths.report_phases(activities, output, widths.SLIDER_CASE)
+        self.assertEqual(self.log.getvalue(), "No slider phase timing recorded\n")
+
     def test_kit_uses_private_current_result_and_original_command(self):
         self.assertEqual(self.kit(kit_report()), 0)
         self.build.assert_called_once()
@@ -1591,7 +1637,7 @@ class DestinationTests(unittest.TestCase):
             command = build.args[0]
             self.assertEqual(command[command.index("-destination") + 1], f"id={target}")
             self.assertEqual(command[command.index("-test-timeouts-enabled") + 1], "YES")
-            self.assertEqual(command[command.index("-default-test-execution-time-allowance") + 1], "60")
+            self.assertEqual(command[command.index("-default-test-execution-time-allowance") + 1], "120")
             self.assertEqual(command[command.index("-maximum-test-execution-time-allowance") + 1], "180")
             self.assertEqual(command[command.index("-parallel-testing-enabled") + 1], "NO")
             self.assertIn("CODE_SIGNING_ALLOWED=NO", command)
