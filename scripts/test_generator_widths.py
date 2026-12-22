@@ -1174,7 +1174,45 @@ class FixtureTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/apple.yml"
-        self.macos, self.ios = workflow.read_text().split("\n  ios:\n", 1)
+        self.macos, ios = workflow.read_text().split("\n  ios:\n", 1)
+        self.ios, self.review = ios.split("      - name: Require complete review files\n")
+
+    def test_only_reviewed_synthetic_strips_and_summary_can_be_uploaded(self):
+        self.assertEqual(self.review, """        id: review
+        if: ${{ !cancelled() && steps.kit.outcome == 'success' && steps.revision.outcome == 'success' }}
+        env:
+          ELIGIBLE: ${{ steps.ios_tests.outputs.review }}
+        run: |
+          if [[ "$ELIGIBLE" != true ]]; then
+            echo "::error::Missing or ineligible filter bar test evidence"
+            exit 1
+          fi
+          python3 scripts/hosted_apple.py review
+          test -s "$REVIEW_DIR/summary.txt"
+          test -s "$REVIEW_DIR/filter-bar-rest.png"
+          test -s "$REVIEW_DIR/filter-bar-scrolled.png"
+      - name: Upload reviewed fields and filter bar only
+        if: ${{ !cancelled() && steps.review.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ios-review-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/review/summary.txt
+            ${{ runner.temp }}/review/filter-bar-rest.png
+            ${{ runner.temp }}/review/filter-bar-scrolled.png
+""")
+
+    def test_hosted_execution_runs_once_and_checks_the_revision_before_review(self):
+        self.assertEqual(self.ios.count('scripts/generator_widths.py" kit --hosted'), 1)
+        self.assertEqual(self.ios.count("scripts/generator_widths.py --hosted"), 1)
+        self.assertEqual(self.ios.count("scripts/hosted.py revision"), 2)
+        self.assertLess(self.ios.index("scripts/hosted.py revision"), self.ios.index("scripts/generator_widths.py prepare"))
+        self.assertLess(self.ios.index("scripts/generator_widths.py --hosted"), self.ios.rindex("scripts/hosted.py revision"))
+        self.assertIn("steps.kit.outputs.kit_command_passed == 'true'", self.ios)
+        self.assertIn("steps.ios_tests.outcome == 'failure'", self.ios)
+        self.assertNotIn("continue-on-error", self.ios)
 
     def test_standard_independent_xcode_jobs_and_simulator_architectures(self):
         for job in (self.macos, self.ios):

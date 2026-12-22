@@ -13,6 +13,8 @@ from select import select
 from uuid import UUID
 from xml.parsers.expat import ExpatError
 
+import hosted_apple
+
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
 BOOT_TIMEOUT = 180
 IDENTITY_TIMEOUT = 30
@@ -33,10 +35,6 @@ KIT_LIVE_CASES = {
 }
 EVIDENCE_ERRORS = (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError, AttributeError)
 UI = "RealCoffeeiOSUITests"
-SUITE_DECLARATION = re.compile(
-    r"(?:(?:@\w+(?:\([^)]*\))?|final|open|public|package|internal|fileprivate|private|nonisolated)\s+)*"
-    r"(?:class|extension)\s+(?!(?:func|var|let|subscript)\b)(\w+)"
-)
 FILTER_ERROR = re.compile(
     rb"^(?:[^:\r\n]*/)?iOSFilterBarEdgeTests\.swift:([1-9][0-9]{0,4}):(?:[0-9]+:)? error: "
     rb"(?:-\[(?:RealCoffeeiOSUITests\.)?iOSFilterBarEdgeTests (\w+)\]"
@@ -62,16 +60,7 @@ PHASES = {
 
 
 def expected_cases():
-    cases = set()
-    for path in Path("apple", UI).rglob("*.swift"):
-        suite = None
-        for line in path.read_text().splitlines():
-            declaration = SUITE_DECLARATION.match(line)
-            if declaration:
-                suite = declaration[1]
-            method = re.search(r"\bfunc\s+(test\w*)\s*\(", line)
-            if method:
-                cases.add(f"{suite}/{method[1]}()")
+    cases = hosted_apple.discover_cases(Path("apple", UI))
     if not REQUIRED <= cases:
         sys.exit("Missing required generator cases")
     return cases
@@ -170,6 +159,8 @@ def verified_tests(result, phone, model):
     if "platform" in device and device["platform"] != "iOS Simulator":
         reject("Test platform mismatch")
     print(f"Verified test destination {model}, iOS {IOS_VERSION}")
+    if not isinstance(tests["testNodes"], list):
+        reject("Invalid test nodes")
     return tests["testNodes"]
 
 
@@ -224,6 +215,8 @@ def report(result, nodes, expected, primary, output):
             if name not in expected:
                 continue
             status = case.get("result")
+            if not primary and status == "Passed":
+                hosted_apple.require_consistent_pass(case, UI)
             if status not in ("Passed", "Skipped", "Failed"):
                 status = "Unknown"
             seconds = case.get("durationInSeconds")
@@ -254,7 +247,7 @@ def report(result, nodes, expected, primary, output):
     return valid, width
 
 
-def xcodebuild(command):
+def xcodebuild(command, *, hosted=False):
     action = command[1]
     runner_temp = Path(os.environ["RUNNER_TEMP"])
     if not runner_temp.is_absolute():
@@ -266,6 +259,8 @@ def xcodebuild(command):
         f"MODULE_CACHE_DIR={runner_temp / 'RealCoffeeModuleCache.noindex'}",
         "COMPILER_INDEX_STORE_ENABLE=NO",
     ])
+    if hosted:
+        command = [hosted_apple.ROOT / "scripts/deadline", "1800", "--", *command]
     started = time.monotonic()
     try:
         output = subprocess.DEVNULL if action == "build-for-testing" else subprocess.PIPE
@@ -278,15 +273,23 @@ def xcodebuild(command):
     return process
 
 
-def run_tests(command, phone, model, expected=None):
+def run_tests(command, phone, model, expected=None, *, hosted=False):
     code = 0
     try:
         validate_phone(phone)
-        with tempfile.TemporaryDirectory() as directory:
-            result = Path(directory) / "tests.xcresult"
+        with ExitStack() as stack:
+            if hosted and expected is not None:
+                result = hosted_apple.primary_result()
+                result.parent.mkdir(mode=0o700)
+            else:
+                directory = stack.enter_context(tempfile.TemporaryDirectory())
+                result = Path(directory) / "tests.xcresult"
             command.extend(["-resultBundlePath", result])
-            process = xcodebuild(command)
+            process = xcodebuild(command, hosted=hosted)
             code = process.returncode
+            if hosted and expected is None and code == 0:
+                with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                    print("kit_command_passed=true", file=output)
             if code and expected is not None:
                 locations = re.findall(rb"iOSGeneratorStableLayoutTests\.swift:(\d{1,5}):(?:\d+:)? error:", process.stdout)
                 for line in sorted(set(locations)):
@@ -297,13 +300,21 @@ def run_tests(command, phone, model, expected=None):
                 width = None
             else:
                 valid, width = report(result, nodes, expected, model == PRIMARY_MODEL, process.stdout)
+            if hosted:
+                scheme = "RealCoffeeKit" if expected is None else "RealCoffeeiOS"
+                console = process.stdout.decode(errors="replace")
+                status = hosted_apple.finish(scheme, result, code, console, nodes=nodes)
+                if width:
+                    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                        print(f"width={width}", file=output)
+                return status or int(not valid), width
             return code or int(not valid), width
     except EVIDENCE_ERRORS:
         print("Missing or invalid test evidence")
         return code or 1, None
 
 
-def run_kit():
+def run_kit(*, hosted=False):
     phone = os.environ["PRIMARY"]
     derived = Path(os.environ["GITHUB_WORKSPACE"]) / "build/DerivedData/RealCoffeeKit"
     command = [
@@ -311,7 +322,12 @@ def run_kit():
         "-destination", f"platform=iOS Simulator,id={phone}", "-derivedDataPath", derived,
         "-jobs", "2", "-parallel-testing-enabled", "NO",
     ]
-    code, _ = run_tests(command, phone, PRIMARY_MODEL)
+    if hosted:
+        command.extend([
+            "-test-timeouts-enabled", "YES",
+            "-default-test-execution-time-allowance", "60", "-maximum-test-execution-time-allowance", "180",
+        ])
+    code, _ = run_tests(command, phone, PRIMARY_MODEL, hosted=hosted)
     return code
 
 
@@ -332,14 +348,14 @@ def build_secondary(phone, derived):
     xcodebuild(command).check_returncode()
 
 
-def run(phone, expected, primary, derived):
+def run(phone, expected, primary, derived, *, hosted=False):
     if not phone:
         print("Missing required iPhone on the primary runtime")
         return 1, None
     action = "test" if primary else "test-without-building"
     command = app_command(action, phone, derived)
     model = PRIMARY_MODEL if primary else SECONDARY_MODEL
-    return run_tests(command, phone, model, expected)
+    return run_tests(command, phone, model, expected, hosted=hosted)
 
 
 def selected_developer():
@@ -701,19 +717,13 @@ def prepare_secondary(primary, secondary, derived):
     start_secondary_fixture(secondary, derived)
 
 
-def main():
-    expected = expected_cases()
-    primary = os.environ["PRIMARY"]
-    print("Primary iPhone")
-    status, first = run(primary, expected, primary=True, derived=DERIVED_DATA)
-    if os.environ["SECOND_WIDTH"] == "false":
-        return status
-    secondary = os.environ["SECONDARY"]
+def run_secondary(primary, first):
     other = 0
     try:
+        secondary = os.environ["SECONDARY"]
         if UUID(primary) == UUID(secondary):
             print("Expected two distinct iPhones on the primary runtime")
-            return status or 1
+            return 1
         with tempfile.TemporaryDirectory() as directory:
             derived = Path(directory).resolve(strict=True)
             prepare_secondary(primary, secondary, derived)
@@ -721,16 +731,27 @@ def main():
             other, second = run(secondary, REQUIRED, primary=False, derived=derived)
     except subprocess.TimeoutExpired:
         print("Simulator transition timed out")
-        return status or other or 1
+        return other or 1
     except subprocess.CalledProcessError as error:
         print("Simulator transition failed")
-        return status or other or error.returncode or 1
+        return other or error.returncode or 1
     except EVIDENCE_ERRORS:
         print("Simulator transition failed")
-        return status or other or 1
+        return other or 1
     if not first or not second or first == second:
         print("Expected different logical widths")
-        return status or other or 1
+        return other or 1
+    return other
+
+
+def main(*, hosted=False):
+    expected = expected_cases()
+    primary = os.environ["PRIMARY"]
+    print("Primary iPhone")
+    status, first = run(primary, expected, primary=True, derived=DERIVED_DATA, hosted=hosted)
+    if os.environ["SECOND_WIDTH"] == "false":
+        return status
+    other = run_secondary(primary, first)
     return status or other
 
 
@@ -739,10 +760,10 @@ def dispatch(arguments):
         if arguments == ["prepare"]:
             prepare_primary()
             return 0
-        if arguments == ["kit"]:
-            return run_kit()
-        if not arguments:
-            return main()
+        if arguments in (["kit"], ["kit", "--hosted"]):
+            return run_kit(hosted="--hosted" in arguments)
+        if arguments in ([], ["--hosted"]):
+            return main(hosted="--hosted" in arguments)
     except EVIDENCE_ERRORS:
         print("iOS simulator or test evidence unavailable")
     return 1
