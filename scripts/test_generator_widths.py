@@ -1370,7 +1370,7 @@ class SecondaryBuildTests(unittest.TestCase):
             "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffeeiOS",
             "-destination", f"id={SECONDARY}", "-derivedDataPath", self.derived,
             "-jobs", "2", "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
-            "-default-test-execution-time-allowance", "60", "-maximum-test-execution-time-allowance", "180",
+            "-default-test-execution-time-allowance", "120", "-maximum-test-execution-time-allowance", "180",
             "-configuration", "Debug", "-only-testing:RealCoffeeiOSUITests/iOSGeneratorStableLayoutTests",
         ]
         self.assertEqual(self.commands["build-for-testing"], [
@@ -1599,7 +1599,7 @@ class DestinationTests(unittest.TestCase):
             command = build.args[0]
             self.assertEqual(command[command.index("-destination") + 1], f"id={target}")
             self.assertEqual(command[command.index("-test-timeouts-enabled") + 1], "YES")
-            self.assertEqual(command[command.index("-default-test-execution-time-allowance") + 1], "60")
+            self.assertEqual(command[command.index("-default-test-execution-time-allowance") + 1], "120")
             self.assertEqual(command[command.index("-maximum-test-execution-time-allowance") + 1], "180")
             self.assertEqual(command[command.index("-parallel-testing-enabled") + 1], "NO")
             self.assertIn("CODE_SIGNING_ALLOWED=NO", command)

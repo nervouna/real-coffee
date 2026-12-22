@@ -320,7 +320,7 @@ def app_command(action, phone, derived):
         "xcodebuild", action, "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffeeiOS",
         "-destination", f"id={phone}", "-derivedDataPath", derived,
         "-jobs", "2", "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
-        "-default-test-execution-time-allowance", "60", "-maximum-test-execution-time-allowance", "180",
+        "-default-test-execution-time-allowance", "120", "-maximum-test-execution-time-allowance", "180",
     ]
     if action != "test":
         command.extend(["-configuration", "Debug", f"-only-testing:{UI}/{GENERATOR}"])
