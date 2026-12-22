@@ -14,6 +14,7 @@ import {
   type VaultItem,
   type VaultItemSummary,
 } from "../shared/types.ts";
+import { currentCardFrames, fillCardFrames, findCardPage, type CardPage } from "./cardFill.ts";
 import { isWebUrl } from "./format.ts";
 import { applyApiCredentialExpiry } from "./itemForm.ts";
 import type {
@@ -94,6 +95,8 @@ export class PopupController {
       searchResults: [],
       searchLoading: false,
       selectedItem: null,
+      cardPage: null,
+      cardConsent: null,
       revealedSecrets: [],
       itemFormMode: "none",
       editingItem: null,
@@ -129,7 +132,7 @@ export class PopupController {
   private setState(patch: Partial<PopupState>): void {
     if (patch.status && patch.status.status !== "unlocked") {
       this.resetRepromptSession();
-      patch = { ...patch, reprompt: null };
+      patch = { ...patch, reprompt: null, cardPage: null };
     }
     this.state = { ...this.state, ...patch };
     for (const listener of this.listeners) {
@@ -699,6 +702,19 @@ export class PopupController {
       this.setNotice({ kind: "error", message: "No active browser tab available to fill" });
       return;
     }
+    const { selectedItem, cardPage } = this.state;
+    if (selectedItem?.id === itemId && selectedItem.cipherType === "card") {
+      if (!cardPage || this.state.busyAction || this.state.reprompt) {
+        return;
+      }
+      const run: RepromptRun = (password) => this.performCardFill(selectedItem, cardPage, password);
+      if (requiresReprompt(selectedItem)) {
+        this.openReprompt(selectedItem, run, true);
+        return;
+      }
+      await run(null);
+      return;
+    }
     const subject = await this.resolveRepromptSubject(itemId);
     if (!subject) {
       return;
@@ -741,7 +757,11 @@ export class PopupController {
       return item;
     }
     if (requiresReprompt(item) && !this.verifiedItemIds.has(item.id)) {
-      await this.guardReprompt(item, retry, true);
+      if (item.cipherType === "card") {
+        this.openReprompt(item, retry, true);
+      } else {
+        await this.guardReprompt(item, retry, true);
+      }
       return null;
     }
     return item;
@@ -761,6 +781,138 @@ export class PopupController {
       ...(masterPassword === null ? {} : { masterPassword }),
     });
     return this.acceptRelease(res, grant, masterPassword, retry);
+  }
+
+  private async confirmCardOrigins(
+    page: CardPage,
+    origins: Set<string>,
+  ): Promise<ReadonlySet<string> | null> {
+    try {
+      return await new Promise<ReadonlySet<string> | null>((respond) => {
+        this.setState({ cardConsent: { topOrigin: page.origin, origins: [...origins], respond } });
+      });
+    } finally {
+      this.setState({ cardConsent: null });
+    }
+  }
+
+  private async performCardFill(
+    selected: VaultItem,
+    page: CardPage,
+    masterPassword: string | null,
+  ): Promise<void> {
+    const { status } = this.state;
+    let invalidated = false;
+    const invalidate = () => {
+      invalidated = true;
+      this.state.cardConsent?.respond(null);
+    };
+    const current = () =>
+      !invalidated && this.state.status === status && this.state.cardPage === page &&
+      this.state.selectedItem === selected && this.state.activeViewTab === "vault" &&
+      this.state.itemFormMode === "none";
+    if (status?.status !== "unlocked" || !current()) {
+      return;
+    }
+    const busyAction = `fill:${selected.id}`;
+    this.setState({ busyAction, notice: null });
+    const retry: RepromptRun = (password) => this.performCardFill(selected, page, password);
+    const failure = this.errorNotice("No card field on this page could be filled");
+    const recheck = async (snapshot: CardPage): Promise<CardPage | null> => {
+      const { status: fresh, frames } = await currentCardFrames(this.env, snapshot);
+      if (!current() || this.state.busyAction !== busyAction) {
+        return null;
+      }
+      if (fresh && fresh.status !== "unlocked") {
+        this.setState({ status: fresh, selectedItem: null });
+        return null;
+      }
+      if (
+        !fresh || !frames.length || fresh.transport !== status.transport ||
+        fresh.email !== status.email || fresh.baseUrl !== status.baseUrl
+      ) {
+        this.setNotice(failure);
+        return null;
+      }
+      return { ...snapshot, frames };
+    };
+    const unsubscribe = this.subscribe(() => {
+      if (!current() || this.state.busyAction !== busyAction) {
+        invalidate();
+      }
+    });
+    let stopWatching: (() => void) | undefined;
+    try {
+      stopWatching = this.env.watchCardPage(page, invalidate);
+      const item = await this.fetchItemForRelease(selected.id, true, retry, masterPassword);
+      if (!item || !current()) {
+        return;
+      }
+      if (item.id !== selected.id || item.cipherType !== "card" || !item.card || item.deletedDate) {
+        this.setNotice(failure);
+        return;
+      }
+      const verified = masterPassword !== null;
+      if (requiresReprompt(item) && !verified) {
+        this.openReprompt(item, retry, true);
+        return;
+      }
+      let target = await recheck(page);
+      if (!target || !current()) {
+        return;
+      }
+      const origins = new Set<string>();
+      for (const frame of target.frames) {
+        if (frame.fields.length && frame.origin !== page.origin) {
+          origins.add(frame.origin);
+        }
+      }
+      let approved: ReadonlySet<string> = new Set();
+      if (origins.size) {
+        const choice = await this.confirmCardOrigins(target, origins);
+        if (!choice || !current()) {
+          return;
+        }
+        const result = await this.env.sendRuntimeMessage({ type: "vault:getItem", id: selected.id });
+        if (!current()) {
+          return;
+        }
+        const latest = result.ok ? result.result.item : null;
+        if (!latest || latest.id !== item.id || latest.cipherType !== "card") {
+          this.setNotice(failure);
+          return;
+        }
+        if (requiresReprompt(latest) && !verified) {
+          this.openReprompt(latest, retry, true);
+          return;
+        }
+        if (!isRepromptSummary(latest) && (!latest.card || latest.deletedDate || latest.revisionDate !== item.revisionDate)) {
+          this.setNotice(failure);
+          return;
+        }
+        approved = choice;
+        target = await recheck(target);
+        if (!target || !current()) {
+          return;
+        }
+      }
+      const filled = await fillCardFrames(this.env, target, item.card, approved);
+      if (current()) {
+        const message = `Filled ${filled} ${filled === 1 ? "field" : "fields"}`;
+        this.setNotice(filled ? { kind: "success", message } : failure);
+      }
+    } catch {
+      if (current()) {
+        this.cancelReprompt();
+        this.setNotice(failure);
+      }
+    } finally {
+      unsubscribe();
+      stopWatching?.();
+      if (this.state.busyAction === busyAction) {
+        this.setState({ busyAction: null });
+      }
+    }
   }
 
   private async performFill(itemId: string, masterPassword: string | null): Promise<void> {
@@ -1038,11 +1190,18 @@ export class PopupController {
     this.setState({
       busyAction: null,
       selectedItem: item,
+      cardPage: null,
       revealedSecrets: [],
       itemFormMode: "none",
       editingItem: null,
     });
 
+    if (item.cipherType === "card" && item.card) {
+      const page = await findCardPage(this.env, this.state.activeTab);
+      if (this.state.selectedItem === item && this.state.status?.status === "unlocked") {
+        this.setState({ cardPage: page });
+      }
+    }
     if (item.login?.totp) {
       await this.loadTotpForItem(item.id);
     }
@@ -1051,6 +1210,7 @@ export class PopupController {
   closeItemDetail(): void {
     this.setState({
       selectedItem: null,
+      cardPage: null,
       revealedSecrets: [],
     });
   }
