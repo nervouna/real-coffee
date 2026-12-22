@@ -67,7 +67,7 @@ struct iOSVaultListView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             }
-            .fullWidthSectionMargins(isActive: filterBarSectionMargin != nil)
+            .fullWidthSectionMargins(isActive: false)
 
             if let errorMessage = splitViewModel.errorMessage {
                 Section {
