@@ -285,14 +285,27 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func setLength(_ target: Int, from initial: PasswordLayout) throws -> PasswordLayout {
+    private func boundDecrementButton() throws -> XCUIElement {
+        let stepper = app.steppers.matching(identifier: "generatorLengthStepper").element
+        let buttons = stepper.buttons.allElementsBoundByAccessibilityElement
+        XCTAssertEqual(buttons.count, 2)
+        let decrement = try XCTUnwrap(buttons.first)
+        let increment = try XCTUnwrap(buttons.last)
+        XCTAssertLessThan(decrement.frame.midX, increment.frame.midX)
+        return decrement
+    }
+
+    @MainActor
+    private func setLength(_ target: Int, from initial: PasswordLayout, traceSlider: Bool = false) throws -> PasswordLayout {
         let increasing = target == 128
         try initial.dragSlider(in: app, increasing: increasing)
-        let button = lengthStepper.buttons.element(boundBy: increasing ? 1 : 0)
+        var button = lengthStepper.buttons.element(boundBy: increasing ? 1 : 0)
         if increasing {
             recordPhase("length press")
             button.press(forDuration: 8)
             recordPhase("length measure")
+        } else if traceSlider {
+            recordPhase("slider measure")
         }
         var layout = try PasswordLayout(app)
         let measured = try layout.measuredLength()
@@ -300,11 +313,20 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         if taps > 0 {
             if increasing {
                 recordPhase("length correct")
+            } else if traceSlider {
+                recordPhase("slider correct")
             }
+            if !increasing && taps > 1 {
+                button = try boundDecrementButton()
+            }
+            if traceSlider { recordPhase("slider taps") }
             for _ in 0..<taps {
                 button.tap()
             }
+            if traceSlider { recordPhase("slider remeasure") }
             layout = try PasswordLayout(app)
+        } else if traceSlider {
+            recordPhase("slider no-correction")
         }
         XCTAssertEqual(layout.label, "Length: \(target)")
         layout.assertSingleOutput(length: target)
@@ -378,8 +400,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     @MainActor
     func testSliderPositionHoldsWhileTheSliderIsDragged() throws {
         try launchGenerator("slider controls")
+        recordPhase("slider discover")
         let controls = try lengthControls()
-        let restY = try setLength(8, from: controls).slider.minY
+        recordPhase("slider initial-drag")
+        let restY = try setLength(8, from: controls, traceSlider: true).slider.minY
+        recordPhase("slider minimum-ready")
         let slider = lengthSlider
         var intermediateLengths = Set<Int>()
         let positions = stride(from: 0.0, through: 1.0, by: 0.125)

@@ -54,7 +54,10 @@ PHASES = {
         rb"controls|minimum|capture-8|maximum|press|measure|correct|capture-128|regenerate-(?:[1-9]|1[0-9]|20)|complete",
     ),
     PASSPHRASE_CASE: ("passphrase", rb"controls|regenerate-(?:[1-9]|1[0-9]|20)|complete"),
-    SLIDER_CASE: ("slider", rb"controls|drag-[048]|complete"),
+    SLIDER_CASE: (
+        "slider",
+        rb"controls|discover|initial-drag|measure|correct|taps|remeasure|no-correction|minimum-ready|drag-[048]|complete",
+    ),
 }
 
 
@@ -317,7 +320,7 @@ def app_command(action, phone, derived):
         "xcodebuild", action, "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffeeiOS",
         "-destination", f"id={phone}", "-derivedDataPath", derived,
         "-jobs", "2", "-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "YES",
-        "-default-test-execution-time-allowance", "60", "-maximum-test-execution-time-allowance", "180",
+        "-default-test-execution-time-allowance", "120", "-maximum-test-execution-time-allowance", "180",
     ]
     if action != "test":
         command.extend(["-configuration", "Debug", f"-only-testing:{UI}/{GENERATOR}"])

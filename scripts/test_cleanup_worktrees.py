@@ -425,19 +425,43 @@ class CleanupWorktreesTest(unittest.TestCase):
         )
         return res, xcodebuild_log
 
-    def test_check_apple_xcodebuild_test_invocations_carry_timeout_flags(self) -> None:
+    def assert_apple_test_allowances(self, expected_defaults: dict[str, str], maximum: str) -> None:
         res, xcodebuild_log = self.apple_check_sandbox()
 
         self.assertEqual(res.returncode, 0, res.stderr)
         invocations = xcodebuild_log.read_text(encoding="utf-8").split("---\n")
         invocations = [inv for inv in invocations if inv.strip()]
         self.assertEqual(len(invocations), 3, res.stderr)
+        defaults = {}
         for invocation in invocations:
             args = invocation.splitlines()
-            self.assertIn("-test-timeouts-enabled", args)
+            self.assertEqual(args[0], "test")
+            scheme = args[args.index("-scheme") + 1]
+            self.assertEqual(args.count("-test-timeouts-enabled"), 1)
             self.assertEqual(args[args.index("-test-timeouts-enabled") + 1], "YES")
-            self.assertIn("-default-test-execution-time-allowance", args)
-            self.assertIn("-maximum-test-execution-time-allowance", args)
+            self.assertEqual(args.count("-default-test-execution-time-allowance"), 1)
+            defaults[scheme] = args[args.index("-default-test-execution-time-allowance") + 1]
+            self.assertEqual(args.count("-maximum-test-execution-time-allowance"), 1)
+            self.assertEqual(args[args.index("-maximum-test-execution-time-allowance") + 1], maximum)
+        self.assertEqual(defaults, expected_defaults)
+
+    def test_check_apple_xcodebuild_test_invocations_carry_timeout_flags(self) -> None:
+        with mock.patch.dict(os.environ):
+            os.environ.pop("RC_TEST_DEFAULT_EXECUTION_TIME_ALLOWANCE_SECONDS", None)
+            os.environ.pop("RC_TEST_MAXIMUM_EXECUTION_TIME_ALLOWANCE_SECONDS", None)
+            self.assert_apple_test_allowances(
+                {"RealCoffee": "60", "RealCoffeeKit": "60", "RealCoffeeiOS": "120"}, "180"
+            )
+
+    def test_check_apple_xcodebuild_test_invocations_honor_timeout_overrides(self) -> None:
+        overrides = {
+            "RC_TEST_DEFAULT_EXECUTION_TIME_ALLOWANCE_SECONDS": "90",
+            "RC_TEST_MAXIMUM_EXECUTION_TIME_ALLOWANCE_SECONDS": "150",
+        }
+        with mock.patch.dict(os.environ, overrides):
+            self.assert_apple_test_allowances(
+                {"RealCoffee": "90", "RealCoffeeKit": "90", "RealCoffeeiOS": "90"}, "150"
+            )
 
     def test_check_macos_scheme_xcodebuild_test_is_bounded_by_its_deadline(self) -> None:
         with mock.patch.dict(os.environ, {"RC_MACOS_SCHEME_TEST_DEADLINE_SECONDS": "1"}):
