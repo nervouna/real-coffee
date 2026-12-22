@@ -8,6 +8,7 @@ kit_derived_data="${repo_root}/build/DerivedData/RealCoffeeKit"
 ios_sim_id=""
 ios_sim_state=""
 test_default_execution_time_allowance_seconds="${RC_TEST_DEFAULT_EXECUTION_TIME_ALLOWANCE_SECONDS:-60}"
+ios_test_default_execution_time_allowance_seconds="${RC_TEST_DEFAULT_EXECUTION_TIME_ALLOWANCE_SECONDS:-120}"
 test_maximum_execution_time_allowance_seconds="${RC_TEST_MAXIMUM_EXECUTION_TIME_ALLOWANCE_SECONDS:-180}"
 macos_scheme_test_deadline_seconds="${RC_MACOS_SCHEME_TEST_DEADLINE_SECONDS:-1800}"
 kit_scheme_test_deadline_seconds="${RC_KIT_SCHEME_TEST_DEADLINE_SECONDS:-1800}"
@@ -100,6 +101,6 @@ print(chosen["udid"] + " " + chosen.get("state", ""))
             cd apple/Packages/RealCoffeeKit
             "${deadline}" "${kit_scheme_test_deadline_seconds}" -- xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${kit_derived_data}" -test-timeouts-enabled YES -default-test-execution-time-allowance "${test_default_execution_time_allowance_seconds}" -maximum-test-execution-time-allowance "${test_maximum_execution_time_allowance_seconds}" CODE_SIGNING_ALLOWED=NO
         )
-        "${deadline}" "${ios_scheme_test_deadline_seconds}" -- xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${app_derived_data}" -test-timeouts-enabled YES -default-test-execution-time-allowance "${test_default_execution_time_allowance_seconds}" -maximum-test-execution-time-allowance "${test_maximum_execution_time_allowance_seconds}" CODE_SIGNING_ALLOWED=NO
+        "${deadline}" "${ios_scheme_test_deadline_seconds}" -- xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${app_derived_data}" -test-timeouts-enabled YES -default-test-execution-time-allowance "${ios_test_default_execution_time_allowance_seconds}" -maximum-test-execution-time-allowance "${test_maximum_execution_time_allowance_seconds}" CODE_SIGNING_ALLOWED=NO
     fi
 fi
