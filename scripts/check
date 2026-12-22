@@ -37,7 +37,7 @@ run_suite() {
     local kind="$1"
     shift
     if [[ "$hosted" == true ]]; then
-        if [[ "$kind" == python ]]; then
+        if [[ "$kind" == python && "${!#}" != -v ]]; then
             set -- "$@" -v
         fi
         python3 scripts/hosted.py "$kind" "$@"
@@ -53,6 +53,7 @@ run_suite python python3 -m unittest discover -s scripts -p 'test_lint_*.py'
 run_suite python python3 -m unittest discover -s scripts -p 'test_cleanup_*.py'
 run_suite python python3 -m unittest discover -s scripts -p 'test_driver*.py'
 run_suite python python3 -m unittest discover -s scripts -p 'test_deadline.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_generator_widths.py' -v
 run_suite python python3 -m unittest discover -s scripts -p 'test_verify_release.py'
 run_suite python python3 -m unittest discover -s scripts -p 'test_bundle_versions.py'
 run_suite python python3 -m unittest discover -s scripts -p 'test_entitlements_network.py'

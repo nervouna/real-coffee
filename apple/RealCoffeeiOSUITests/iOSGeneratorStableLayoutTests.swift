@@ -1,10 +1,50 @@
 import XCTest
 
 final class iOSGeneratorStableLayoutTests: XCTestCase {
+    @MainActor private static var sessionPrepared = false
     private var app: XCUIApplication!
     private var startedAt: TimeInterval = 0
     private var tapSeconds: TimeInterval = 0
     private var snapshotSeconds: TimeInterval = 0
+
+    override class func setUp() {
+        super.setUp()
+        let prepare = {
+            MainActor.assumeIsolated { Self.prepareSession() }
+        }
+        if Thread.isMainThread {
+            prepare()
+        } else {
+            DispatchQueue.main.sync(execute: prepare)
+        }
+    }
+
+    @MainActor
+    private static func prepareSession() {
+        sessionPrepared = false
+        let clock = ProcessInfo.processInfo
+
+        func completes(by deadline: TimeInterval, _ check: (TimeInterval) -> Bool) -> Bool {
+            let remaining = deadline - clock.systemUptime
+            guard remaining > 0 else { return false }
+            return check(remaining) && clock.systemUptime <= deadline
+        }
+
+        let readyBy = clock.systemUptime + 60
+        let fixture = XCUIApplication()
+        fixture.launchArguments = ["-rcUITestFixture"]
+        fixture.launch()
+        let foreground = completes(by: readyBy) { fixture.wait(for: .runningForeground, timeout: $0) }
+        let ready = foreground && completes(by: readyBy) { remaining in
+            let tab = fixture.tabBars.buttons.matching(identifier: "Generator").firstMatch
+            return tab.waitForExistence(timeout: remaining) && fixture.state == .runningForeground
+        }
+
+        let stoppedBy = clock.systemUptime + 30
+        fixture.terminate()
+        let stopped = completes(by: stoppedBy) { fixture.wait(for: .notRunning, timeout: $0) }
+        sessionPrepared = ready && stopped
+    }
 
     @MainActor
     private func boundButton(_ query: XCUIElementQuery, timeout: TimeInterval) throws -> XCUIElement {
@@ -22,6 +62,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     private func launchGenerator(_ phase: String) throws {
         startedAt = ProcessInfo.processInfo.systemUptime
         continueAfterFailure = false
+        XCTAssertTrue(Self.sessionPrepared, "Generator fixture preparation failed")
         app = XCUIApplication()
         app.launchArguments = ["-rcUITestFixture"]
         app.launch()

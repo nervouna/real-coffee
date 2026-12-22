@@ -7,11 +7,14 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import generator_widths
 from hosted import KIT_LIVE_CASES, KIT_SKIP_REASONS, report
 
 ROOT = Path(__file__).resolve().parent.parent
 UI = "RealCoffeeiOSUITests"
+SUITE_DECLARATION = re.compile(
+    r"(?:(?:@\w+(?:\([^)]*\))?|final|open|public|package|internal|fileprivate|private|nonisolated)\s+)*"
+    r"(?:class|extension)\s+(?!(?:func|var|let|subscript)\b)(\w+)"
+)
 BUNDLES = {
     "RealCoffee": ("RealCoffeeAppTests", "RealCoffeeAutoFillTests"),
     "RealCoffeeKit": ("RealCoffeeKitTests",),
@@ -49,23 +52,27 @@ def capture_cases(expected):
     return selected
 
 
-def ui_cases():
+def discover_cases(directory):
     cases = set()
-    required = {
-        "iOSFilterBarEdgeTests", "iOSGeneratorStableLayoutTests",
-        "iOSItemDetailTapTests", "iOSSelectedChipVisibleTests",
-    }
-    for path in (ROOT / "apple" / UI).rglob("*.swift"):
+    for path in directory.rglob("*.swift"):
         suite = None
         for line in path.read_text().splitlines():
-            declaration = re.search(r"\b(?:class|extension)\s+(\w+)", line)
+            declaration = SUITE_DECLARATION.match(line)
             if declaration:
                 suite = declaration[1]
             method = re.search(r"\bfunc\s+(test\w*)\s*\(", line)
             if method:
                 cases.add(f"{suite}/{method[1]}()")
-                required.discard(suite)
-    if required:
+    return cases
+
+
+def ui_cases():
+    cases = discover_cases(ROOT / "apple" / UI)
+    required = {
+        "iOSFilterBarEdgeTests", "iOSGeneratorStableLayoutTests",
+        "iOSItemDetailTapTests", "iOSSelectedChipVisibleTests",
+    }
+    if not required <= {name.split("/")[0] for name in cases}:
         raise EvidenceError("Missing required UI class")
     return cases
 
@@ -395,13 +402,17 @@ def review(result):
     return 0
 
 
-def collect(scheme, result, status, console):
-    tests = subprocess.run(
-        ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result],
-        check=True, capture_output=True,
-    )
+def collect(scheme, result, status, console, nodes):
+    if nodes is None:
+        if scheme != "RealCoffee":
+            raise EvidenceError("Missing verified simulator results")
+        tests = subprocess.run(
+            ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result],
+            check=True, capture_output=True,
+        )
+        nodes = json.loads(tests.stdout)["testNodes"]
     try:
-        check_results(scheme, json.loads(tests.stdout)["testNodes"], console)
+        check_results(scheme, nodes, console)
     except UnrelatedUIFailures as error:
         if status != 65:
             raise
@@ -414,11 +425,11 @@ def collect(scheme, result, status, console):
             print("review=true", file=output)
 
 
-def finish(scheme, result, status, console=""):
+def finish(scheme, result, status, console="", *, nodes=None):
     if status:
         report(f"{scheme} xcodebuild exit {status}")
     try:
-        collect(scheme, result, status, console)
+        collect(scheme, result, status, console, nodes)
     except EvidenceError as error:
         report(str(error))
         return status or 1
@@ -428,47 +439,30 @@ def finish(scheme, result, status, console=""):
     return status
 
 
-def run(scheme, simulator=None):
-    destination = "platform=macOS"
-    if simulator:
-        destination = f"platform=iOS Simulator,id={simulator}"
-    result = Path(os.environ["RUNNER_TEMP"]) / f"{scheme}.xcresult"
-    if scheme == "RealCoffeeiOS":
-        if not simulator:
-            raise EvidenceError("Missing primary iPhone")
-        expected = generator_widths.expected_cases()
-        print("Primary iPhone")
-        proc, valid, width = generator_widths.run(simulator, expected, result, primary=True)
-        if width:
-            with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-                print(f"width={width}", file=output)
-        status = finish(scheme, result, proc.returncode, proc.stdout.decode(errors="replace"))
-        return status or int(not valid)
-    command = [ROOT / "scripts/deadline", "1800", "--", "xcodebuild", "test"]
-    directory = ROOT
-    derived = "RealCoffee"
-    if scheme == "RealCoffeeKit":
-        directory = ROOT / "apple/Packages/RealCoffeeKit"
-        derived = "RealCoffeeKit"
-        command.extend(["-jobs", "2", "-parallel-testing-enabled", "NO"])
-    else:
-        command.extend(["-project", "apple/RealCoffee.xcodeproj"])
-    command.extend([
-        "-scheme", scheme, "-destination", destination,
-        "-derivedDataPath", ROOT / "build/DerivedData" / derived,
+def primary_result():
+    directory = Path(os.environ["RUNNER_TEMP"])
+    if not directory.is_absolute():
+        raise EvidenceError("Invalid runner temporary directory")
+    return directory / "primary" / "RealCoffeeiOS.xcresult"
+
+
+def run_macos():
+    result = Path(os.environ["RUNNER_TEMP"]) / "RealCoffee.xcresult"
+    command = [
+        ROOT / "scripts/deadline", "1800", "--", "xcodebuild", "test",
+        "-project", "apple/RealCoffee.xcodeproj", "-scheme", "RealCoffee", "-destination", "platform=macOS",
+        "-derivedDataPath", ROOT / "build/DerivedData/RealCoffee",
         "-resultBundlePath", result, "-test-timeouts-enabled", "YES",
         "-default-test-execution-time-allowance", "60",
         "-maximum-test-execution-time-allowance", "180", "CODE_SIGNING_ALLOWED=NO",
-    ])
-    proc = subprocess.run(command, cwd=directory, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-    status = finish(scheme, result, proc.returncode)
-    if scheme == "RealCoffeeKit" and proc.returncode == 0:
-        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-            print("kit_command_passed=true", file=output)
-    return status
+    ]
+    proc = subprocess.run(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    return finish("RealCoffee", result, proc.returncode)
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "review":
-        sys.exit(review(Path(os.environ["RUNNER_TEMP"]) / "RealCoffeeiOS.xcresult"))
-    sys.exit(run(*sys.argv[1:]))
+    if sys.argv[1:] == ["review"]:
+        sys.exit(review(primary_result()))
+    if sys.argv[1:] == ["RealCoffee"]:
+        sys.exit(run_macos())
+    sys.exit(1)

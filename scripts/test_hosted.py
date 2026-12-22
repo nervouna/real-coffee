@@ -229,6 +229,9 @@ def bundle(name, *cases):
 
 
 class ResultTests(unittest.TestCase):
+    primary = "11111111-1111-1111-1111-111111111111"
+    secondary = "22222222-2222-2222-2222-222222222222"
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -252,11 +255,47 @@ class ResultTests(unittest.TestCase):
             bundle("RealCoffeeAutoFillTests", "AutoFill/testOne()"),
         ]
 
+    def test_class_members_cannot_rename_the_hosted_suite(self):
+        source = self.outputs.parent / "Suites.swift"
+        source.write_text("""@MainActor final class iOSGeneratorStableLayoutTests: XCTestCase {
+    override class func setUp() {}
+    func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() {}
+    class var enabled: Bool { true }
+    func testPassphraseControlsStayPutAcrossRegenerations() {}
+    private final class Helper {}
+    func testSliderPositionHoldsWhileTheSliderIsDragged() {}
+}
+final class iOSFilterBarEdgeTests: XCTestCase {
+    func testFilter() {}
+}
+public class iOSItemDetailTapTests: XCTestCase {
+    func testDetail() {}
+}
+private extension iOSSelectedChipVisibleTests {
+    class func prepare() {}
+    func testChip() {}
+}
+""")
+        with patch.object(Path, "rglob", return_value=[source]):
+            expected = widths.REQUIRED | {
+                "iOSFilterBarEdgeTests/testFilter()",
+                "iOSItemDetailTapTests/testDetail()",
+                "iOSSelectedChipVisibleTests/testChip()",
+            }
+            self.assertEqual(apple.ui_cases(), expected)
+            self.assertEqual(widths.expected_cases(), expected)
+        self.assertEqual(self.ui, widths.expected_cases())
+
+    def test_hosted_requires_all_four_ui_suites(self):
+        source = self.outputs.parent / "Incomplete.swift"
+        source.write_text("final class Other: XCTestCase { func testOne() {} }")
+        with patch.object(Path, "rglob", return_value=[source]):
+            with self.assertRaisesRegex(apple.EvidenceError, "Missing required UI class"):
+                apple.ui_cases()
+
     def check_review(self, status, eligible):
         self.outputs.write_text("")
-        with patch("hosted_apple.subprocess.run") as run:
-            run.return_value.stdout = json.dumps({"testNodes": self.tests})
-            code = apple.finish("RealCoffeeiOS", Path("synthetic"), status)
+        code = apple.finish("RealCoffeeiOS", Path("synthetic"), status, nodes=self.tests)
         self.assertEqual(code, status or int(not eligible))
         self.assertEqual(self.outputs.read_text(), "review=true\n" if eligible else "")
 
@@ -280,61 +319,194 @@ class ResultTests(unittest.TestCase):
         self.check_review(0, False)
         self.check_review(124, False)
 
+    def make_result(self, command, nodes, *, phone=None, model="iPhone 17"):
+        result = command[command.index("-resultBundlePath") + 1]
+        self.assertFalse(result.exists())
+        self.assertEqual(result.parent.stat().st_mode & 0o077, 0)
+        result.mkdir()
+        device = {
+            "deviceId": phone or self.primary, "deviceName": "private",
+            "modelName": model, "osVersion": "26.5", "platform": "iOS Simulator",
+        }
+        return json.dumps({"devices": [device], "testNodes": nodes}).encode()
+
+    def check_primary_command(self, command):
+        self.assertEqual(command[:5], [apple.ROOT / "scripts/deadline", "1800", "--", "xcodebuild", "test"])
+        self.assertFalse(any(str(arg).startswith("-only-testing:") for arg in command))
+        self.assertEqual(command[command.index("-parallel-testing-enabled") + 1], "NO")
+        self.assertEqual(command[command.index("-jobs") + 1], "2")
+        self.assertEqual(command[command.index("-default-test-execution-time-allowance") + 1], "60")
+        self.assertEqual(command[command.index("-maximum-test-execution-time-allowance") + 1], "180")
+        self.assertIn("CODE_SIGNING_ALLOWED=NO", command)
+        self.assertIn("COMPILATION_CACHE_ENABLE_CACHING=YES", command)
+        self.assertIn("COMPILER_INDEX_STORE_ENABLE=NO", command)
+
     def test_primary_shares_one_private_result_and_retains_filtered_review(self):
-        result = self.outputs.parent / "RealCoffeeiOS.xcresult"
         generator = next(case for case in self.tests[-1]["children"] if case["nodeIdentifier"] in widths.REQUIRED)
         for code, valid, expected in ((0, True, 0), (65, False, 65), (0, False, 1)):
             generator["result"] = "Failed" if code else "Passed"
             self.outputs.write_text("")
             with (
                 self.subTest(code=code, valid=valid),
-                patch.dict(os.environ, RUNNER_TEMP=str(self.outputs.parent)),
+                tempfile.TemporaryDirectory() as directory,
+                patch.dict(os.environ, RUNNER_TEMP=directory, PRIMARY=self.primary, SECOND_WIDTH="false"),
                 patch("generator_widths.report", return_value=(valid, 402)) as report,
                 patch("subprocess.run") as commands,
             ):
-                tests = json.dumps({"testNodes": self.tests})
-                commands.side_effect = [
-                    subprocess.CompletedProcess([], code, b"private"),
-                    subprocess.CompletedProcess([], 0, tests),
-                ]
-                self.assertEqual(apple.run("RealCoffeeiOS", "phone"), expected)
+                result = apple.primary_result()
+
+                def execute(command, **options):
+                    if "xcodebuild" in command:
+                        self.check_primary_command(command)
+                        self.assertEqual(command[command.index("-resultBundlePath") + 1], result)
+                        self.assertIn(f"id={self.primary}", command)
+                        data = self.make_result(command, self.tests)
+                        commands.return_value = subprocess.CompletedProcess([], 0, data)
+                        return subprocess.CompletedProcess([], code, b"private")
+                    self.assertEqual(command, ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result])
+                    return commands.return_value
+
+                commands.side_effect = execute
+                self.assertEqual(widths.dispatch(["--hosted"]), expected)
                 self.assertEqual(commands.call_count, 2)
-                command, collector = [call.args[0] for call in commands.call_args_list]
-                self.assertEqual(command[command.index("-resultBundlePath") + 1], result)
-                self.assertEqual(collector[-1], result)
-                self.assertIn("xcodebuild", command)
-                self.assertFalse(any(str(arg).startswith("-only-testing:") for arg in command))
-                self.assertEqual(command[command.index("-parallel-testing-enabled") + 1], "NO")
-                self.assertEqual(command[command.index("-jobs") + 1], "2")
-                report.assert_called_once_with(result, self.ui, True, b"private")
+                self.assertTrue(result.is_dir())
+                report.assert_called_once_with(result, self.tests, self.ui, True, b"private")
                 self.assertEqual(set(self.outputs.read_text().splitlines()), {"review=true", "width=402"})
+                with patch("hosted_apple.captures") as captures:
+                    self.assertEqual(apple.review(apple.primary_result()), 0)
+                    captures.assert_called_once_with(result)
         self.assertNotIn("private", self.output.getvalue())
+
+    def test_ios_review_never_falls_back_to_unverified_nodes(self):
+        self.outputs.write_text("")
+        with patch("subprocess.run") as command:
+            for scheme in ("RealCoffeeKit", "RealCoffeeiOS"):
+                for code in (0, 65):
+                    self.assertEqual(apple.finish(scheme, Path("synthetic"), code), code or 1)
+            command.assert_not_called()
+        self.assertEqual(self.outputs.read_text(), "")
+
+    def test_hosted_generator_failures_on_either_phone_keep_one_primary_review(self):
+        secondary = bundle(widths.UI, *sorted(widths.REQUIRED))
+        secondary["nodeType"] = "UI test bundle"
+        generator = next(case for case in self.tests[-1]["children"] if case["nodeIdentifier"] in widths.REQUIRED)
+        for first, other in ((0, 0), (65, 0), (0, 65), (65, 74)):
+            generator["result"] = "Failed" if first else "Passed"
+            secondary["children"][0]["result"] = "Failed" if other else "Passed"
+            self.outputs.write_text("")
+            with (
+                self.subTest(primary=first, secondary=other),
+                tempfile.TemporaryDirectory() as directory,
+                patch.dict(os.environ, RUNNER_TEMP=directory, PRIMARY=self.primary, SECONDARY=self.secondary, SECOND_WIDTH="true"),
+                patch("generator_widths.prepare_secondary") as prepare,
+                patch("subprocess.run") as build,
+                patch("subprocess.check_output") as collect,
+                patch("generator_widths.test_activities") as activities,
+                patch("sys.stdout", new_callable=io.StringIO) as log,
+            ):
+                primary = apple.primary_result()
+                results = []
+
+                def execute(command, **options):
+                    result = command[command.index("-resultBundlePath") + 1]
+                    results.append(result)
+                    if result == primary:
+                        collect.return_value = self.make_result(command, self.tests)
+                        return subprocess.CompletedProcess([], first, b"private")
+                    collect.return_value = self.make_result(command, [secondary], phone=self.secondary, model="iPhone 17 Pro Max")
+                    return subprocess.CompletedProcess([], other, b"private")
+
+                build.side_effect = execute
+                activities.side_effect = [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
+                self.assertEqual(widths.dispatch(["--hosted"]), first or other)
+                prepare.assert_called_once()
+                self.assertEqual(len(results), 2)
+                self.assertEqual(results[0], primary)
+                self.assertTrue(primary.is_dir())
+                self.assertFalse(results[1].exists())
+                self.assertEqual([call.args[0][-1] for call in collect.call_args_list], results)
+                self.assertEqual([call.args[0] for call in activities.call_args_list], [primary] * 3 + [results[1]] * 3)
+                self.assertEqual(self.outputs.read_text().splitlines(), ["review=true", "width=402"])
+                self.assertIn(f"xcodebuild exit {first}", log.getvalue())
+                self.assertIn(f"xcodebuild exit {other}", log.getvalue())
+                self.assertNotIn("private", log.getvalue() + self.output.getvalue())
+
+    def test_wrong_primary_destination_cannot_supply_width_or_review(self):
+        for code in (0, 65):
+            self.outputs.write_text("")
+            with (
+                self.subTest(code=code),
+                tempfile.TemporaryDirectory() as directory,
+                patch.dict(os.environ, RUNNER_TEMP=directory, PRIMARY=self.primary, SECOND_WIDTH="false"),
+                patch("generator_widths.report") as report,
+                patch("subprocess.run") as build,
+                patch("subprocess.check_output") as collect,
+            ):
+                def execute(command, **options):
+                    collect.return_value = self.make_result(command, self.tests, phone=self.secondary)
+                    return subprocess.CompletedProcess([], code, b"private")
+
+                build.side_effect = execute
+                self.assertEqual(widths.dispatch(["--hosted"]), code or 1)
+                build.assert_called_once()
+                collect.assert_called_once()
+                report.assert_not_called()
+                self.assertEqual(self.outputs.read_text(), "")
+
+    def test_hosted_primary_rejects_a_reused_result_directory_before_testing(self):
+        self.outputs.write_text("")
+        with (
+            patch.dict(os.environ, RUNNER_TEMP=str(self.outputs.parent), PRIMARY=self.primary, SECOND_WIDTH="false"),
+            patch("subprocess.run") as build,
+        ):
+            apple.primary_result().mkdir(parents=True)
+            self.assertEqual(widths.dispatch(["--hosted"]), 1)
+            build.assert_not_called()
+            self.assertEqual(self.outputs.read_text(), "")
 
     def test_secondary_checks_width_and_exit_without_changing_review(self):
         self.outputs.write_text("review=true\nwidth=402\n")
-        primary = "11111111-1111-1111-1111-111111111111"
-        secondary = "22222222-2222-2222-2222-222222222222"
         for code, valid, first, second, expected in (
-            (0, True, "402", 440, 0), (65, False, "402", 440, 65), (124, False, "402", None, 124),
-            (0, True, "402", 402, 1), (0, True, "", 440, 1), (0, False, "402", 440, 1),
+            (0, True, 402, 440, 0), (65, False, 402, 440, 65), (124, False, 402, None, 124),
+            (0, True, 402, 402, 1), (0, True, None, 440, 1), (0, True, "", 440, 1), (0, False, 402, 440, 1),
         ):
             with (
                 self.subTest(code=code, valid=valid, first=first, second=second),
-                patch.dict(os.environ, PRIMARY=primary, SECONDARY=secondary, PRIMARY_WIDTH=first),
+                patch.dict(os.environ, SECONDARY=self.secondary, RUNNER_TEMP=str(self.outputs.parent)),
                 patch("generator_widths.prepare_secondary") as prepare,
+                patch("generator_widths.verified_tests", return_value=self.tests) as verified,
                 patch("generator_widths.report", return_value=(valid, second)) as report,
                 patch("subprocess.run", return_value=subprocess.CompletedProcess([], code, b"private")) as build,
             ):
-                self.assertEqual(widths.main(), expected)
-                prepare.assert_called_once_with(primary, secondary)
+                self.assertEqual(widths.run_secondary(self.primary, first), expected)
                 build.assert_called_once()
                 command = build.call_args.args[0]
-                self.assertIn(f"id={secondary}", command)
+                self.assertEqual(command[:2], ["xcodebuild", "test-without-building"])
+                self.assertIn(f"id={self.secondary}", command)
                 self.assertIn("-only-testing:RealCoffeeiOSUITests/iOSGeneratorStableLayoutTests", command)
+                derived = command[command.index("-derivedDataPath") + 1]
+                prepare.assert_called_once_with(self.primary, self.secondary, derived)
                 result = command[command.index("-resultBundlePath") + 1]
                 self.assertFalse(result.exists())
-                report.assert_called_once_with(result, widths.REQUIRED, False, b"private")
+                self.assertFalse(derived.exists())
+                verified.assert_called_once_with(result, self.secondary, "iPhone 17 Pro Max")
+                report.assert_called_once_with(result, self.tests, widths.REQUIRED, False, b"private")
                 self.assertEqual(self.outputs.read_text(), "review=true\nwidth=402\n")
+
+    def test_contradictory_secondary_pass_stays_red_without_changing_primary_review(self):
+        self.outputs.write_text("review=true\nwidth=402\n")
+        secondary = bundle(widths.UI, *sorted(widths.REQUIRED))
+        secondary["nodeType"] = "UI test bundle"
+        secondary["children"][0]["children"] = [{"nodeType": "Failure Message", "name": "private"}]
+        with (
+            patch.dict(os.environ, SECONDARY=self.secondary, RUNNER_TEMP=str(self.outputs.parent)),
+            patch("generator_widths.prepare_secondary"),
+            patch("generator_widths.verified_tests", return_value=[secondary]),
+            patch("generator_widths.test_activities", return_value=b"Generator width 440 pt"),
+            patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"private")),
+        ):
+            self.assertEqual(widths.run_secondary(self.primary, 402), 1)
+            self.assertEqual(self.outputs.read_text(), "review=true\nwidth=402\n")
 
     def test_ui_result_requires_a_ui_test_bundle(self):
         with patch.dict(self.tests[-1], nodeType="Unit test bundle"):
@@ -421,17 +593,22 @@ class ResultTests(unittest.TestCase):
             self.outputs.write_text("")
             with (
                 self.subTest(code=code),
-                patch.dict(os.environ, RUNNER_TEMP=str(self.outputs.parent)),
-                patch("subprocess.run") as commands,
+                patch.dict(os.environ, RUNNER_TEMP=str(self.outputs.parent), GITHUB_WORKSPACE="/work", PRIMARY=self.primary),
+                patch("subprocess.run") as build,
+                patch("subprocess.check_output") as collect,
             ):
-                commands.side_effect = [
-                    subprocess.CompletedProcess([], code),
-                    subprocess.CompletedProcess([], 0, json.dumps({"testNodes": [kit]})),
-                ]
-                self.assertEqual(apple.run("RealCoffeeKit", "phone"), code or 1)
-                command = commands.call_args_list[0].args[0]
-                self.assertEqual(command[command.index("-parallel-testing-enabled") + 1], "NO")
-                self.assertEqual(command[command.index("-jobs") + 1], "2")
+                def execute(command, **options):
+                    collect.return_value = self.make_result(command, [kit])
+                    return subprocess.CompletedProcess([], code, b"private")
+
+                build.side_effect = execute
+                self.assertEqual(widths.dispatch(["kit", "--hosted"]), code or 1)
+                build.assert_called_once()
+                collect.assert_called_once()
+                command = build.call_args.args[0]
+                self.check_primary_command(command)
+                self.assertIn(f"platform=iOS Simulator,id={self.primary}", command)
+                self.assertFalse(command[command.index("-resultBundlePath") + 1].exists())
                 self.assertEqual(self.outputs.read_text(), "kit_command_passed=true\n" if code == 0 else "")
         self.assertNotIn("private", self.output.getvalue())
 
@@ -474,10 +651,9 @@ class ResultTests(unittest.TestCase):
             (f"Test skipped: {READ_SKIP}", "test-skip"), (f"Skipped: {READ_SKIP}", "skip"),
         ):
             kit["children"][1]["children"] = [{"nodeType": "Failure Message", "name": name}]
-            with self.subTest(category=category), patch("subprocess.run") as run:
-                run.return_value.stdout = json.dumps({"testNodes": [kit]})
+            with self.subTest(category=category):
                 for code in (0, 65, 124):
-                    self.assertEqual(apple.finish("RealCoffeeKit", Path("kit"), code), code or 1)
+                    self.assertEqual(apple.finish("RealCoffeeKit", Path("kit"), code, nodes=[kit]), code or 1)
                 self.assertIn(f"Live skip diagnostic reason={category}", self.output.getvalue())
         self.assertNotIn("private", self.output.getvalue() + log.getvalue())
         self.assertFalse(self.outputs.exists())
@@ -535,12 +711,11 @@ class ResultTests(unittest.TestCase):
         kit["children"][1]["children"] = [
             {"nodeType": "Activity", "children": [rejected, failure]},
         ]
-        with patch("hosted_apple.subprocess.run") as run, patch("hosted_apple.report") as report:
-            run.return_value.stdout = json.dumps({"testNodes": [kit]})
+        with patch("hosted_apple.report") as report:
             for status in (0, 65, 124):
                 with self.subTest(status=status):
                     report.reset_mock()
-                    self.assertEqual(apple.finish("RealCoffeeKit", Path("synthetic"), status), status or 1)
+                    self.assertEqual(apple.finish("RealCoffeeKit", Path("synthetic"), status, nodes=[kit]), status or 1)
                     report.assert_called_with(
                         "Contradictory RealCoffeeKit results (node=other status=other context=under-live-skip)"
                     )
@@ -680,10 +855,9 @@ class ResultTests(unittest.TestCase):
             f"/Users/private/iOSItemDetailTapTests.swift:17: error: {identifier} : XCTAssertTrue failed - private\n"
             f"Test Case '{identifier}' failed (12.456 seconds).\n"
         )
-        with patch("hosted_apple.subprocess.run") as run, patch("hosted_apple.captures") as captures:
-            run.return_value.stdout = json.dumps({"testNodes": self.tests})
+        with patch("hosted_apple.captures") as captures:
             with patch("sys.stdout", new_callable=io.StringIO) as log:
-                self.assertEqual(apple.finish("RealCoffeeiOS", Path("failed"), 65, console), 65)
+                self.assertEqual(apple.finish("RealCoffeeiOS", Path("failed"), 65, console, nodes=self.tests), 65)
             captures.assert_not_called()
         output = self.output.getvalue() + log.getvalue()
         self.assertIn(f"{name} Failed duration=12.456s failure=assertion at iOSItemDetailTapTests.swift:17", output)
@@ -701,9 +875,8 @@ class ResultTests(unittest.TestCase):
                     apple.check_results("RealCoffee", self.mac)
 
     def test_failed_command_with_complete_results_never_publishes_captures(self):
-        with patch("hosted_apple.subprocess.run") as run, patch("hosted_apple.captures") as captures:
-            run.return_value.stdout = json.dumps({"testNodes": self.tests})
-            self.assertEqual(apple.finish("RealCoffeeiOS", Path("failed"), 65), 65)
+        with patch("hosted_apple.captures") as captures:
+            self.assertEqual(apple.finish("RealCoffeeiOS", Path("failed"), 65, nodes=self.tests), 65)
             captures.assert_not_called()
 
     def test_collection_preserves_failed_command_even_when_results_are_missing(self):

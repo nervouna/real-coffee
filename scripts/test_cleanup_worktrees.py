@@ -303,6 +303,7 @@ class CleanupWorktreesTest(unittest.TestCase):
             "test_cleanup_stub.py",
             "test_driver_stub.py",
             "test_deadline.py",
+            "test_generator_widths.py",
             "test_verify_release.py",
             "test_bundle_versions.py",
             "test_entitlements_network.py",

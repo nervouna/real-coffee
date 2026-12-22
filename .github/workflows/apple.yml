@@ -97,6 +97,8 @@ jobs:
         run: python3 scripts/hosted.py revision
   ios:
     needs: changes
+    env:
+      IOS_XCODE_APP: /Applications/Xcode_26.6.app
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true') }}
     runs-on: macos-26
     timeout-minutes: 40
@@ -108,8 +110,11 @@ jobs:
       - run: python3 scripts/hosted.py revision
       - name: Select Xcode
         run: |
-          sudo xcode-select -s /Applications/Xcode_26.6.app
+          sudo xcode-select -s "$IOS_XCODE_APP"
           xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Prepare simulator runtime shared caches
+        timeout-minutes: 5
+        run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
@@ -118,8 +123,6 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install xcodegen
         run: brew install xcodegen
-      - run: ./scripts/build-apple-rust.sh --ios
-      - run: xcodegen generate --spec apple/project.yml
       - name: Select iPhone simulator
         id: sim
         shell: bash
@@ -137,61 +140,24 @@ jobs:
             test "$parents" = "$(printf '%s\n%s' "$PR_BASE" "$PR_HEAD")"
             echo "PR head $PR_HEAD base $PR_BASE"
           fi
-          xcodebuild -version
-          xcrun simctl list devices available -j | python3 -Bu -c '
-          import json, os, subprocess, sys
-          from scripts.generator_widths import wait_for_boot
-
-          data = json.load(sys.stdin)["devices"]
-          prefix = "com.apple.CoreSimulator.SimRuntime.iOS-"
-          runtimes = sorted(
-              (rt for rt in data if rt.startswith(prefix)),
-              key=lambda rt: tuple(int(p) if p.isdigit() else 0 for p in rt.removeprefix(prefix).split("-")),
-              reverse=True,
-          )
-          candidates = [
-              (rt, dev)
-              for rt in runtimes
-              for dev in data[rt]
-              if dev.get("isAvailable") and dev.get("udid") and "iPhone" in dev.get("name", "")
-          ]
-          if not candidates:
-              sys.stderr.write("error: no available iPhone iOS Simulator found\n")
-              sys.exit(1)
-          runtime, chosen = next((pair for pair in candidates if pair[1]["name"] == "iPhone 17"), candidates[0])
-          print("Runtime", runtime, "primary", chosen["name"])
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print("udid=" + chosen["udid"], file=output)
-              if os.environ["SECOND_WIDTH"] == "true":
-                  for rt, phone in candidates:
-                      if rt != runtime or phone["udid"] == chosen["udid"]:
-                          continue
-                      if phone["name"].endswith("Pro Max") != chosen["name"].endswith("Pro Max"):
-                          if phone.get("state") != "Shutdown":
-                              sys.exit("Expected secondary iPhone to be shut down")
-                          print("Secondary", phone["name"])
-                          print("secondary=" + phone["udid"], file=output)
-                          break
-          print("Waiting for primary iPhone boot")
-          try:
-              wait_for_boot(chosen["udid"], timeout=180, start_if_needed=True)
-          except (OSError, subprocess.SubprocessError, ValueError):
-              sys.exit("Primary iPhone startup failed")
-          '
+          xcodebuild -version | grep -Fx 'Xcode 26.6'
+          python3 -Bu scripts/generator_widths.py prepare
+      - run: ./scripts/build-apple-rust.sh --ios
+      - run: xcodegen generate --spec apple/project.yml
       - name: Test RealCoffeeKit on iOS Simulator
         id: kit
-        run: python3 scripts/hosted_apple.py RealCoffeeKit "${{ steps.sim.outputs.udid }}"
-      - name: Test RealCoffeeiOS, AutoFill and the entire UI target
+        working-directory: apple/Packages/RealCoffeeKit
+        env:
+          PRIMARY: ${{ steps.sim.outputs.udid }}
+        run: python3 -Bu "$GITHUB_WORKSPACE/scripts/generator_widths.py" kit --hosted
+      - name: Test RealCoffeeiOS, AutoFill, the full UI target and the selected second width
         id: ios_tests
         if: ${{ !cancelled() && steps.sim.outcome == 'success' && (steps.kit.outcome == 'success' || steps.kit.outputs.kit_command_passed == 'true') }}
-        run: python3 -u scripts/hosted_apple.py RealCoffeeiOS "${{ steps.sim.outputs.udid }}"
-      - name: Test generator on the secondary iPhone
-        if: ${{ !cancelled() && needs.changes.outputs.generator != 'false' && (steps.ios_tests.outcome == 'success' || steps.ios_tests.outcome == 'failure') }}
         env:
           PRIMARY: ${{ steps.sim.outputs.udid }}
           SECONDARY: ${{ steps.sim.outputs.secondary }}
-          PRIMARY_WIDTH: ${{ steps.ios_tests.outputs.width }}
-        run: python3 -u scripts/generator_widths.py
+          SECOND_WIDTH: ${{ needs.changes.outputs.generator != 'false' }}
+        run: python3 -Bu scripts/generator_widths.py --hosted
       - name: Confirm current revision
         id: revision
         if: ${{ !cancelled() && (steps.ios_tests.outcome == 'success' || steps.ios_tests.outcome == 'failure') }}
