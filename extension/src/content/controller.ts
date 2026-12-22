@@ -1,3 +1,6 @@
+import type { CardField } from "../shared/card.ts";
+import type { CardControl } from "./cardFields.ts";
+import { cardField } from "./cardFill.ts";
 import type { ContentScriptPushMessage } from "../shared/messages.ts";
 import {
   DEFAULT_SETTINGS,
@@ -24,6 +27,13 @@ import { InlineDropdown } from "./inlineDropdown.ts";
 import { SaveCaptureController } from "./saveCapture.ts";
 import { ShadowToast, isOwnUiElement } from "./shadowUi.ts";
 
+function isControl(target: EventTarget | null): target is CardControl {
+  return target instanceof HTMLInputElement ||
+    (typeof HTMLSelectElement !== "undefined" && target instanceof HTMLSelectElement);
+}
+
+const repromptNotice = "This item needs your master password. Fill it from the Real Coffee toolbar popup";
+
 export interface ContentControllerOptions {
   doc: Document;
   sendRuntimeMessage: RuntimeSender;
@@ -42,6 +52,9 @@ export class ContentController {
   private settings: ExtensionSettings = DEFAULT_SETTINGS;
   private captureAllowedHere = false;
   private forms: DetectedForm[] = [];
+  private cardAnchor: CardControl | null = null;
+  private pendingCard: CardControl | null = null;
+  private menuRevision = 0;
   private activeInput: HTMLInputElement | null = null;
   private formObserver: FormObserverHandle | null = null;
   private autofilledOnLoad = false;
@@ -80,10 +93,14 @@ export class ContentController {
 
     this.onFocusInBound = (event: Event) => {
       const target = event.target;
-      if (!target || isOwnUiElement(target as Node) || !(target instanceof HTMLInputElement)) {
+      if (!target || isOwnUiElement(target as Node)) {
         return;
       }
-      this.handleInputFocus(target);
+      if (isControl(target)) {
+        this.handleInputFocus(target);
+      } else if (this.cardAnchor) {
+        this.dismissCardMenu();
+      }
     };
 
     this.onKeyDownBound = (event: Event) => {
@@ -129,12 +146,13 @@ export class ContentController {
     await this.maybeAutofillOnPageLoad();
 
     const focused = this.doc.activeElement;
-    if (focused instanceof HTMLInputElement && !isOwnUiElement(focused)) {
+    if (isControl(focused) && !isOwnUiElement(focused)) {
       this.handleInputFocus(focused);
     }
   }
 
   destroy(): void {
+    this.menuRevision++;
     if (this.started) {
       this.doc.removeEventListener("focusin", this.onFocusInBound, true);
       this.doc.removeEventListener("keydown", this.onKeyDownBound, true);
@@ -163,6 +181,9 @@ export class ContentController {
       { type: "content:quickFill" | "content:fillCredentials" }
     >,
   ): Promise<boolean> {
+    if (this.cardAnchor) {
+      this.dismissCardMenu();
+    }
     this.forms = detectForms(this.doc);
 
     if (message.type === "content:quickFill") {
@@ -223,7 +244,29 @@ export class ContentController {
     return { form: firstForm, anchor };
   }
 
-  private handleInputFocus(input: HTMLInputElement): void {
+  private dismissCardMenu(): void {
+    this.menuRevision++;
+    this.cardAnchor = null;
+    this.pendingCard = null;
+    this.dropdown.close();
+  }
+
+  private handleInputFocus(input: CardControl): void {
+    if (input === this.pendingCard) {
+      return;
+    }
+    if (this.cardAnchor) {
+      this.dismissCardMenu();
+    }
+    if (this.settings.showInlineMenu && cardField(input)) {
+      this.dropdown.close();
+      this.cardAnchor = input;
+      void this.openDropdownForAnchor(input).catch(() => {});
+      return;
+    }
+    if (!(input instanceof HTMLInputElement)) {
+      return;
+    }
     this.forms = detectForms(this.doc);
     const form = findFormForInput(input, this.forms);
     if (!form) {
@@ -259,11 +302,12 @@ export class ContentController {
   }
 
   private async openDropdownForAnchor(
-    anchor: HTMLInputElement,
+    anchor: CardControl,
     ignoreActiveCheck = false,
   ): Promise<void> {
+    const revision = ++this.menuRevision;
     const statusRes = await this.sendRuntimeMessage({ type: "vault:getStatus" });
-    if (!statusRes.ok) {
+    if (!statusRes.ok || this.menuRevision !== revision) {
       return;
     }
     const status = statusRes.result;
@@ -287,11 +331,21 @@ export class ContentController {
       return;
     }
 
+    if (anchor === this.cardAnchor) {
+      const field = cardField(anchor);
+      if (field && this.doc.activeElement === anchor) {
+        await this.offerCardChooser(anchor, field, revision);
+      }
+      return;
+    }
+    if (!(anchor instanceof HTMLInputElement)) {
+      return;
+    }
     const listRes = await this.sendRuntimeMessage({
       type: "vault:listItemsForUri",
       uri: this.currentUri(),
     });
-    if (!listRes.ok) {
+    if (!listRes.ok || this.menuRevision !== revision) {
       return;
     }
     const loginItems = this.menuItemsFor(anchor, listRes.result.items);
@@ -299,6 +353,46 @@ export class ContentController {
       this.dropdown.openForItems(anchor, loginItems);
     } else {
       this.dropdown.close();
+    }
+  }
+
+  private async offerCardChooser(anchor: CardControl, field: CardField, revision: number): Promise<void> {
+    const current = () => {
+      const target = cardField(anchor);
+      return this.started && this.menuRevision === revision && this.doc.activeElement === anchor &&
+        anchor.ownerDocument === this.doc && target?.id === field.id && target.kind === field.kind;
+    };
+    const offer = await this.sendRuntimeMessage({ type: "vault:inlineCards", anchor: field });
+    if (!offer.ok || !offer.result || !current()) {
+      return;
+    }
+    const { menu } = offer.result;
+    this.dropdown.openForCardChooser(anchor, () => {
+      if (!current()) {
+        return;
+      }
+      this.pendingCard = anchor;
+      void this.chooseCard(menu, revision);
+    });
+  }
+
+  private async chooseCard(menu: string, revision: number): Promise<void> {
+    try {
+      const reply = await this.sendRuntimeMessage({ type: "vault:chooseInlineCard", menu });
+      if (this.menuRevision !== revision || !reply.ok) {
+        return;
+      }
+      const { filled, reprompt } = reply.result;
+      if (reprompt) {
+        this.toast.show(repromptNotice);
+      } else if (filled) {
+        this.toast.show(`Filled ${filled} ${filled === 1 ? "field" : "fields"}`);
+      }
+    } catch {
+    } finally {
+      if (this.menuRevision === revision) {
+        this.pendingCard = null;
+      }
     }
   }
 
@@ -311,7 +405,7 @@ export class ContentController {
       this.toast.show("Biometric unlock failed");
       return;
     }
-    const { anchor } = this.resolveTargetFormAndInput();
+    const anchor = this.cardAnchor ?? this.resolveTargetFormAndInput().anchor;
     if (anchor) {
       await this.openDropdownForAnchor(anchor, true);
     }
@@ -451,7 +545,7 @@ export class ContentController {
       if (!itemRes.ok && itemRes.error.code !== "repromptRequired") {
         return false;
       }
-      this.toast.show("This item needs your master password. Fill it from the Real Coffee toolbar popup");
+      this.toast.show(repromptNotice);
       return false;
     }
     if (totpOnly && anchor) {
