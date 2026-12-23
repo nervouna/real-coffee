@@ -78,6 +78,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     private enum CaptureFailure: String, Error {
+        case inactive
         case source
         case appVisibility = "app-visibility"
         case foreignWindow = "foreign-window"
@@ -131,6 +132,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let slider: ControlPixels
     }
 
+    private struct ReviewFailure: Encodable {
+        let binding: String
+        let failures: [String: String]
+    }
+
     private struct ControlPixels: Encodable {
         let raster: Data
         let proof: String
@@ -172,15 +178,15 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func isolatedReview(length: Int, layout: PasswordLayout) -> ReviewEndpoint? {
+    private func isolatedReview(length: Int, layout: PasswordLayout) -> Result<ReviewEndpoint, CaptureFailure> {
         autoreleasepool {
             func report(_ stage: String) {
                 XCTContext.runActivity(named: "Generator capture \(length) \(stage)") { _ in }
             }
 
             guard let binding = ProcessInfo.processInfo.environment["RC_GENERATOR_REVIEW"] else {
-                report("inactive")
-                return nil
+                report(CaptureFailure.inactive.rawValue)
+                return .failure(.inactive)
             }
             do {
                 guard app.launchArguments == ["-rcUITestFixture"], app.launchEnvironment["RC_GENERATOR_REVIEW"] == binding,
@@ -199,16 +205,17 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 let stepper = try ControlPixels(key: "stepper", geometry: before, binding: binding, length: length)
                 let slider = try ControlPixels(key: "slider", geometry: before, binding: binding, length: length)
                 report("captured")
-                return ReviewEndpoint(
+                return .success(ReviewEndpoint(
                     binding: binding, length: length, before: before.pixelFrames, after: after.pixelFrames,
                     stepper: stepper, slider: slider
-                )
+                ))
             } catch let failure as CaptureFailure {
                 report(failure.rawValue)
+                return .failure(failure)
             } catch {
                 report(CaptureFailure.snapshot.rawValue)
+                return .failure(.snapshot)
             }
-            return nil
         }
     }
 
@@ -233,9 +240,20 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             && stepper.frame == layout.stepper && stepper.label == layout.label
     }
 
-    private func attachReview(_ low: ReviewEndpoint?, _ high: ReviewEndpoint?) throws {
-        guard let low, let high else { return }
-        let data = try JSONEncoder().encode([low, high])
+    private func attachReview(
+        _ low: Result<ReviewEndpoint, CaptureFailure>, _ high: Result<ReviewEndpoint, CaptureFailure>, binding: String?
+    ) throws {
+        let encoder = JSONEncoder()
+        let data: Data
+        if case let .success(lowEndpoint) = low, case let .success(highEndpoint) = high {
+            data = try encoder.encode([lowEndpoint, highEndpoint])
+        } else {
+            guard let binding else { return }
+            var failures = [String: String]()
+            if case let .failure(code) = low { failures["8"] = code.rawValue }
+            if case let .failure(code) = high { failures["128"] = code.rawValue }
+            data = try encoder.encode(ReviewFailure(binding: binding, failures: failures))
+        }
         let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
         attachment.name = "review-generator-\(Self.digest(data))"
         attachment.lifetime = .keepAlways
@@ -635,7 +653,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             XCTAssertEqual(after.height, short.height, accuracy: 0.5, "regeneration \(attempt)")
         }
         recordPhase("length complete")
-        try attachReview(low, high)
+        try attachReview(low, high, binding: reviewBinding)
     }
 
     @MainActor

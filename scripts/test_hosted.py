@@ -1297,16 +1297,68 @@ class GeneratorCaptureTests(unittest.TestCase):
         }).encode())
         self.assertCountEqual(self.log.getvalue().splitlines(), titles)
 
+    def test_capture_diagnostics_read_root_arrays_and_wrapped_subactivities(self):
+        low = {"title": "Generator capture 8 proof-response"}
+        high = {"title": "Generator capture 128 ax-snapshot"}
+        ignored = {"title": "Generator capture 128 captured"}
+        for data in (
+            [{**low, "subactivities": [high], "attachments": [ignored]}],
+            {"result": {"testIdentifier": widths.LENGTH_CASE, "activities": [
+                {"activity": {**low, "subActivities": [high], "attachment": ignored}},
+            ]}},
+        ):
+            with self.subTest(root=type(data).__name__):
+                self.log.truncate(0)
+                self.log.seek(0)
+                widths.report_capture_stages(json.dumps(data).encode())
+                self.assertEqual(self.log.getvalue().splitlines(), [low["title"], high["title"]])
+
     def test_capture_diagnostics_ignore_malformed_or_unrelated_records_and_attachment_titles(self):
         marker = "Generator capture 128 captured"
         for record in (
             b"Generator capture 128 captured",
             b'{"activities":[{"title":"private","title":"Generator capture 128 captured"}]}',
             json.dumps({"testIdentifier": "Private/testOther()", "activities": [{"title": marker}]}).encode(),
-            json.dumps({"activities": [{"title": "private", "attachments": [{"title": marker}]}]}).encode(),
+            json.dumps({"activities": [
+                {"title": "private", "label": marker, "attachments": [{"activities": [{"title": marker}]}]},
+            ]}).encode(),
+            json.dumps({"activities": [
+                {"title": marker}, {"testIdentifier": "Private/testOther()", "subactivities": [{"title": marker}]},
+            ]}).encode(),
         ):
+            self.log.truncate(0)
+            self.log.seek(0)
             widths.report_capture_stages(record)
-        self.assertEqual(self.log.getvalue(), "")
+            self.assertEqual(self.log.getvalue().splitlines(), ["Generator capture diagnostics unavailable"])
+
+    def test_verified_capture_failure_codes_are_diagnostic_only(self):
+        failure = {"binding": capture.binding(), "failures": {"8": "capture-channel", "128": "ax-markers"}}
+        with patch.object(self, "pair", failure):
+            self.rejected()
+        self.assertIn("Generator capture fallback 8 capture-channel\n", self.log.getvalue())
+        self.assertIn("Generator capture fallback 128 ax-markers\n", self.log.getvalue())
+        self.assertNotIn("Verified generator pair attachment", self.log.getvalue())
+
+    def test_unverified_capture_failure_codes_are_not_reported(self):
+        for change in (
+            {"binding": "a" * 64}, {"failures": {"8": "captured"}}, {"failures": {"8": "ax-markers\n"}},
+            {"failures": {"7": "ax-markers", "8": "ax-snapshot"}}, {"failures": {"128": "private"}},
+        ):
+            failure = {"binding": capture.binding(), "failures": {"8": "ax-markers"}, **change}
+            with self.subTest(fields=list(change)), patch.object(self, "pair", failure):
+                self.rejected()
+        self.assertNotIn("Generator capture fallback", self.log.getvalue())
+
+    def test_export_failure_reports_only_the_fixed_exporter_checkpoint(self):
+        self.error = subprocess.CalledProcessError(65, "private", output=b"private", stderr=b"private")
+        self.rejected()
+        self.assertIn("Generator exporter attachment-export failed\n", self.log.getvalue())
+        self.assertNotIn("Verified generator pair attachment", self.log.getvalue())
+
+    def test_missing_manifest_payload_reports_only_the_fixed_attachment_checkpoint(self):
+        self.missing = True
+        self.rejected()
+        self.assertIn("Generator exporter attachment-validation failed\n", self.log.getvalue())
 
     def test_a_stale_destination_blocks_the_pair_and_removes_the_first_write(self):
         target = self.review / "generator-length-128.png"
@@ -1314,6 +1366,7 @@ class GeneratorCaptureTests(unittest.TestCase):
         self.assertNotEqual(self.run_review(), 0)
         self.assertEqual(list(self.review.iterdir()), [target])
         self.assertEqual(target.read_bytes(), b"private")
+        self.assertIn("Generator exporter image-write failed\n", self.log.getvalue())
 
     def test_only_one_exact_successful_manifest_attachment_can_supply_the_pair(self):
         for transform in (
@@ -1353,6 +1406,8 @@ class GeneratorCaptureTests(unittest.TestCase):
             self.rejected()
         with patch.dict(self.device, modelName="iPhone 17 Pro Max"):
             self.rejected()
+        self.assertIn("Generator exporter eligibility failed\n", self.log.getvalue())
+        self.assertNotIn("Generator exporter attachment-export started", self.log.getvalue())
 
     def test_missing_reordered_or_substituted_controls_and_child_failure_cannot_publish_either_image(self):
         low, high = self.pair

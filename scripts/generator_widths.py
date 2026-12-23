@@ -127,30 +127,43 @@ def report_phases(activities, output, case):
         print(line)
 
 
-CAPTURE_STAGE = re.compile(
-    r"Generator capture (8|128) (inactive|source|app-visibility|foreign-window|"
-    r"surface-bounds|surface-visibility|surface-obstruction|raster|capture-channel|"
-    r"ax-snapshot|ax-controls|ax-markers|ax-bounds|ax-obstruction|"
-    r"proof-response|proof-binding|proof-bounds|proof-payload|unstable|captured)"
-)
+CAPTURE_FAILURES = {
+    "inactive", "source", "app-visibility", "foreign-window", "surface-bounds", "surface-visibility",
+    "surface-obstruction", "raster", "capture-channel", "ax-snapshot", "ax-controls", "ax-markers",
+    "ax-bounds", "ax-obstruction", "proof-response", "proof-binding", "proof-bounds", "proof-payload", "unstable",
+}
+CAPTURE_STAGE = re.compile(r"Generator capture (8|128) (" + "|".join(sorted(CAPTURE_FAILURES | {"captured"})) + ")")
+ACTIVITY_FIELDS = {"activities", "childActivities", "subactivities", "subActivities", "testActivities", "activity"}
+
+
+def length_capture_stages(record):
+    stages = set()
+    pending = [(record, isinstance(record, list))]
+    while pending:
+        node, activity = pending.pop()
+        if isinstance(node, list):
+            pending.extend((item, activity) for item in node)
+        elif isinstance(node, dict):
+            if node.get("testIdentifier", LENGTH_CASE) != LENGTH_CASE:
+                raise ValueError("Unexpected generator activity case")
+            title = node.get("title")
+            match = CAPTURE_STAGE.fullmatch(title) if activity and isinstance(title, str) else None
+            if match:
+                stages.add((int(match[1]), match[2]))
+            for key, value in node.items():
+                if key not in ("attachments", "attachment") and isinstance(value, (dict, list)):
+                    pending.append((value, key in ACTIVITY_FIELDS))
+    return stages
 
 
 def report_capture_stages(activities):
-    stages = set()
     try:
         record = json.loads(activities, object_pairs_hook=unique_fields)
-        if record.get("testIdentifier", LENGTH_CASE) != LENGTH_CASE:
-            return
-        pending = list(record["activities"])
-        while pending:
-            activity = pending.pop()
-            title = activity.get("title")
-            match = CAPTURE_STAGE.fullmatch(title) if isinstance(title, str) else None
-            if match:
-                stages.add((int(match[1]), match[2]))
-            pending.extend(activity.get("childActivities", []))
-    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
-        return
+        stages = length_capture_stages(record)
+    except (ValueError, RecursionError):
+        stages = set()
+    if not stages:
+        print("Generator capture diagnostics unavailable")
     for length, stage in sorted(stages):
         print(f"Generator capture {length} {stage}")
 
@@ -832,7 +845,7 @@ def main(*, hosted=False):
     return status or other
 
 
-def generator_images():
+def generator_result():
     phone = os.environ["PRIMARY"]
     validate_phone(phone)
     if os.environ["PRIMARY_WIDTH"] != "402":
@@ -847,29 +860,57 @@ def generator_images():
     if case["nodeType"] != "Test Case" or case.get("result") != "Passed":
         raise ValueError("Unverified length case")
     hosted_apple.require_consistent_pass(case, UI)
-    with tempfile.TemporaryDirectory(dir=result.parent) as temp:
-        directory = Path(temp) / "export"
-        subprocess.run([
-            "xcrun", "xcresulttool", "export", "attachments", "--path", result,
-            "--test-id", LENGTH_CASE, "--output-path", directory,
-        ], check=True, capture_output=True)
-        pair = generator_capture.read_pair(directory, LENGTH_CASE)
-        print("Verified generator pair attachment")
-        return generator_capture.render_pair(pair)
+    return result
+
+
+def report_capture_failure(record):
+    if set(record) != {"binding", "failures"} or record["binding"] != generator_capture.binding():
+        return
+    failures = record["failures"]
+    if not isinstance(failures, dict) or not failures or not failures.keys() <= {"8", "128"}:
+        return
+    if not all(isinstance(code, str) and code in CAPTURE_FAILURES for code in failures.values()):
+        return
+    for length in sorted(failures, key=int):
+        print(f"Generator capture fallback {length} {failures[length]}")
 
 
 def review_generator():
     created = []
+    checkpoint = "eligibility"
     try:
-        low, high = generator_images()
+        result = generator_result()
+        checkpoint = "attachment-export"
+        print("Generator exporter attachment-export started")
+        with tempfile.TemporaryDirectory(dir=result.parent) as temp:
+            directory = Path(temp) / "export"
+            subprocess.run([
+                "xcrun", "xcresulttool", "export", "attachments", "--path", result,
+                "--test-id", LENGTH_CASE, "--output-path", directory,
+            ], check=True, capture_output=True)
+            checkpoint = "attachment-validation"
+            pair = generator_capture.read_pair(directory, LENGTH_CASE)
+        if isinstance(pair, dict):
+            report_capture_failure(pair)
+            raise ValueError("No captured pair")
+        checkpoint = "pair-validation"
+        if not isinstance(pair, list):
+            raise ValueError("Invalid capture pair record")
+        print("Verified generator pair attachment")
+        low, high = generator_capture.render_pair(pair)
+        checkpoint = "image-write"
         for length, image in ((8, low), (128, high)):
             path = Path(os.environ["REVIEW_DIR"]) / f"generator-length-{length}.png"
             with path.open("xb") as output:
                 created.append(path)
                 output.write(image)
     except EVIDENCE_ERRORS:
+        print(f"Generator exporter {checkpoint} failed")
         for path in created:
-            path.unlink()
+            try:
+                path.unlink()
+            except OSError:
+                print("Generator exporter image cleanup failed")
         hosted_apple.report("Missing or invalid primary generator control evidence")
         return 1
     hosted_apple.report(
