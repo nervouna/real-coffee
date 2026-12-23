@@ -11,7 +11,7 @@ uniffi::setup_scaffolding!();
 pub use engine::{FfiVaultEngine, new_engine, new_engine_with_device_type};
 pub use error::FfiError;
 pub use functions::{
-    analyze_vault, assert_passkey_credential, assess_password, core_version,
+    analyze_dotenv, analyze_vault, assert_passkey_credential, assess_password, core_version,
     create_passkey_credential, find_matching_passkeys, generate_passphrase, generate_password,
     generate_ssh_key, generate_totp, generate_totp_now, import_ssh_key, matching_items,
     matching_items_with_mode, new_api_credential_item, search_items, search_items_with_options,
@@ -20,13 +20,14 @@ pub use functions::{
 pub use types::{
     FfiAssertPasskeyOutcome, FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCharClassRule,
     FfiCipherType, FfiCreatePasskeyOutcome, FfiCreatePasskeyRequest, FfiCreatePasskeyResult,
-    FfiExpiringCredential, FfiFieldType, FfiFrecencyEntry, FfiKdfConfig, FfiMatchedField,
-    FfiPasskeyAlgorithm, FfiPasskeyClientDataInput, FfiPassphraseOptions, FfiPasswordAssessment,
-    FfiPasswordOptions, FfiPasswordStrength, FfiReusedPasswordGroup, FfiSearchHit,
-    FfiSearchOptions, FfiSessionTokens, FfiSignInOutcome, FfiSshKeyMaterial,
+    FfiDotenvAnalysis, FfiDotenvDiagnostic, FfiDotenvDiagnosticKind, FfiDotenvKind,
+    FfiDotenvOccurrence, FfiExpiringCredential, FfiFieldType, FfiFrecencyEntry, FfiKdfConfig,
+    FfiMatchedField, FfiPasskeyAlgorithm, FfiPasskeyClientDataInput, FfiPassphraseOptions,
+    FfiPasswordAssessment, FfiPasswordOptions, FfiPasswordStrength, FfiReusedPasswordGroup,
+    FfiSearchHit, FfiSearchOptions, FfiSessionTokens, FfiSignInOutcome, FfiSshKeyMaterial,
     FfiSyncIfChangedOutcome, FfiSyncSummary, FfiTotpCode, FfiTwoFactorChallenge,
-    FfiTwoFactorProvider, FfiUriMatchMode, FfiVaultCard, FfiVaultFido2Credential, FfiVaultField,
-    FfiVaultFolder, FfiVaultIdentity, FfiVaultItem, FfiVaultLogin, FfiVaultLoginUri,
+    FfiTwoFactorProvider, FfiUriMatchMode, FfiUtf8Range, FfiVaultCard, FfiVaultFido2Credential,
+    FfiVaultField, FfiVaultFolder, FfiVaultIdentity, FfiVaultItem, FfiVaultLogin, FfiVaultLoginUri,
     FfiVaultPasskeyEntry, FfiVaultPasswordHistory, FfiVaultProfile, FfiVaultSecureNote,
     FfiVaultSshKey, FfiVaultStatus, FfiWatchtowerItemRef, FfiWatchtowerReport,
     FfiWeakPasswordFinding, FfiWeakPasswordReason, NewFfiVaultItem,
