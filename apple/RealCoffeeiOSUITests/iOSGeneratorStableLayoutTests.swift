@@ -1,7 +1,7 @@
 import CryptoKit
-import Darwin
 import UIKit
 import XCTest
+import notify
 
 final class iOSGeneratorStableLayoutTests: XCTestCase {
     @MainActor private static var sessionPrepared = false
@@ -217,7 +217,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let name = "io.damao.realcoffee.generator-review.\(binding)"
         var token: Int32 = 0
         guard notify_register_check(name, &token) == NOTIFY_STATUS_OK else { throw CaptureFailure.channel }
-        defer { notify_cancel(token) }
+        defer { _ = notify_cancel(token) }
         guard notify_set_state(token, request) == NOTIFY_STATUS_OK else { throw CaptureFailure.channel }
         let snapshot = try? GeneratorSnapshot(app)
         guard notify_set_state(token, 0) == NOTIFY_STATUS_OK else { throw CaptureFailure.channel }

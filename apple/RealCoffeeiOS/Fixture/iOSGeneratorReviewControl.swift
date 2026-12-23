@@ -1,9 +1,9 @@
 #if DEBUG && targetEnvironment(simulator)
 import Compression
 import CryptoKit
-import Darwin
 import SwiftUI
 import UIKit
+import notify
 
 enum iOSGeneratorReviewFixture {
     static var binding: String? {
@@ -119,7 +119,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
         required init?(coder: NSCoder) { return nil }
 
         deinit {
-            if let requestToken { notify_cancel(requestToken) }
+            if let requestToken { _ = notify_cancel(requestToken) }
         }
 
         override var accessibilityValue: String? {

@@ -49,6 +49,18 @@ FILTER_ERROR = re.compile(
     re.MULTILINE,
 )
 GENERATOR = "iOSGeneratorStableLayoutTests"
+GENERATOR_TEST_ERROR = re.compile(
+    rb"^(?:[^:\r\n]*/)?iOSGeneratorStableLayoutTests\.swift:([1-9][0-9]{0,4}):(?:[0-9]+:)? error: "
+    rb"(?:-\[|(?:RealCoffeeiOSUITests\.)?iOSGeneratorStableLayoutTests\.)",
+    re.MULTILINE,
+)
+GENERATOR_COMPILE_ERROR = re.compile(
+    rb"^(?:/[^:\r\n]*/|\./)?apple/(?:RealCoffeeiOS/Fixture/(iOSGeneratorReviewControl\.swift)"
+    rb"|RealCoffeeiOSUITests/(iOSGeneratorStableLayoutTests\.swift))"
+    rb":([1-9][0-9]{0,4}):[1-9][0-9]{0,4}: error: "
+    rb"(?!-\[|(?:RealCoffeeiOSUITests\.)?iOSGeneratorStableLayoutTests\.)",
+    re.MULTILINE,
+)
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 PASSPHRASE_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
 SLIDER_CASE = f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()"
@@ -318,7 +330,6 @@ def xcodebuild(command, *, hosted=False):
         command = [hosted_apple.ROOT / "scripts/deadline", "1800", "--", *command]
     started = time.monotonic()
     try:
-        output = subprocess.DEVNULL if action == "build-for-testing" else subprocess.PIPE
         options = {}
         key = "TEST_RUNNER_RC_GENERATOR_REVIEW"
         if hosted and action == "test" and "RealCoffeeiOS" in command:
@@ -326,12 +337,16 @@ def xcodebuild(command, *, hosted=False):
         elif key in os.environ:
             options["env"] = os.environ.copy()
             del options["env"][key]
-        process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, **options)
+        process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **options)
     except OSError:
         print(f"xcodebuild {action} failed after {time.monotonic() - started:.3f}s")
         raise
     print(f"xcodebuild {action} completed in {time.monotonic() - started:.3f}s")
     print(f"xcodebuild exit {process.returncode}")
+    if process.returncode and action in ("test", "build-for-testing") and "RealCoffeeiOS" in command:
+        locations = {(app or ui, int(line)) for app, ui, line in GENERATOR_COMPILE_ERROR.findall(process.stdout or b"")}
+        for filename, line in sorted(locations):
+            print(f"Generator Swift compile error at {filename.decode('ascii')}:{line}")
     return process
 
 
@@ -353,9 +368,9 @@ def run_tests(command, phone, model, expected=None, *, hosted=False):
                 with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                     print("kit_command_passed=true", file=output)
             if code and expected is not None:
-                locations = re.findall(rb"iOSGeneratorStableLayoutTests\.swift:(\d{1,5}):(?:\d+:)? error:", process.stdout)
-                for line in sorted(set(locations)):
-                    print(f"Generator diagnostic at {GENERATOR}.swift:{int(line)}")
+                locations = {int(line) for line in GENERATOR_TEST_ERROR.findall(process.stdout)}
+                for line in sorted(locations):
+                    print(f"Generator diagnostic at {GENERATOR}.swift:{line}")
             nodes = verified_tests(result, phone, model)
             if expected is None:
                 valid = report_kit(nodes)

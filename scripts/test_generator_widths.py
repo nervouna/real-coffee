@@ -1308,6 +1308,7 @@ class SecondaryBuildTests(unittest.TestCase):
         self.paths = []
         self.steps = []
         self.codes = {}
+        self.console = {}
         self.now = 0
         self.produce_result = True
         self.secondary = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
@@ -1382,7 +1383,7 @@ class SecondaryBuildTests(unittest.TestCase):
         code = self.codes.get(stage, 0)
         if isinstance(code, Exception):
             raise code
-        result = subprocess.CompletedProcess(command, code, stdout=b"private output")
+        result = subprocess.CompletedProcess(command, code, stdout=self.console.get(stage, b"private output"))
         if options.get("check"):
             result.check_returncode()
         return result
@@ -1438,6 +1439,41 @@ class SecondaryBuildTests(unittest.TestCase):
         self.assertEqual(widths.main(), 65)
         self.assertEqual(self.steps, self.stages[:3])
         self.assertIn("xcodebuild exit 65", self.log.getvalue())
+
+    def test_failed_app_builds_report_only_allowlisted_swift_locations(self):
+        proof = b"/private output/checkout/apple/RealCoffeeiOS/Fixture/iOSGeneratorReviewControl.swift"
+        ui = b"./apple/RealCoffeeiOSUITests/iOSGeneratorStableLayoutTests.swift"
+        reports = (
+            proof + b":114:13: error: private compiler message\n",
+            ui + b":224:15: error: private compiler message\n",
+        )
+        rejected = (
+            b"apple/RealCoffeeiOSUITests/iOSFilterBarEdgeTests.swift:42:15: error: unrelated\n",
+            b"apple/Elsewhere/iOSGeneratorReviewControl.swift:43:15: error: unrelated\n",
+            b"note: " + proof + b":44:15: error: unrelated\n",
+            ui + b":45:15: warning: private warning\n",
+            proof + b":46:0: error: invalid column\n",
+            proof + b":00047:1: error: invalid line\n",
+        )
+        runtime = ui + b":499:5: error: -[iOSGeneratorStableLayoutTests testLength] : private assertion\n"
+        self.codes = {"kit": 65, "test": 65, "build-for-testing": 65}
+        self.console = {
+            "kit": b"".join(reports),
+            "test": reports[0] * 2 + b"".join(rejected) + runtime,
+            "build-for-testing": reports[1] * 2 + b"".join(rejected),
+        }
+
+        self.assertEqual(widths.run_kit(), 65)
+        self.assertEqual(widths.main(), 65)
+        self.assertEqual(self.steps, ["kit", *self.stages[:3]])
+        lines = self.log.getvalue().splitlines()
+        self.assertEqual([line for line in lines if line.startswith("Generator Swift compile error")], [
+            "Generator Swift compile error at iOSGeneratorReviewControl.swift:114",
+            "Generator Swift compile error at iOSGeneratorStableLayoutTests.swift:224",
+        ])
+        self.assertIn("Generator diagnostic at iOSGeneratorStableLayoutTests.swift:499", lines)
+        for detail in ("private", "unrelated", "invalid column", "invalid line", "iOSFilterBarEdgeTests.swift"):
+            self.assertNotIn(detail, self.log.getvalue())
 
     def test_disabled_secondary_keeps_primary_error_without_preparing_products(self):
         self.codes["test"] = 65
