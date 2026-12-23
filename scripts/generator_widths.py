@@ -115,6 +115,12 @@ def report_phases(activities, output, case):
         print(line)
 
 
+def report_capture_stages(activities):
+    stages = re.findall(rb"Generator capture (8|128) (inactive|source|geometry|pixels|unstable|captured)\b", activities)
+    for length, stage in sorted(set(stages)):
+        print(f"Generator capture {int(length)} {stage.decode('ascii')}")
+
+
 def report_filter_motion(result):
     observations = []
 
@@ -257,6 +263,8 @@ def report(result, nodes, expected, primary, output):
             except (OSError, subprocess.SubprocessError):
                 print(f"{name} activities unavailable")
                 activities = b""
+            if primary and name == LENGTH_CASE:
+                report_capture_stages(activities)
             if status == "Failed":
                 report_phases(activities, output, name)
             measured = set(re.findall(rb"Generator width ([1-9]\d{2,3}) pt\b", activities))
@@ -809,6 +817,7 @@ def generator_images():
             "--test-id", LENGTH_CASE, "--output-path", directory,
         ], check=True, capture_output=True)
         pair = generator_capture.read_pair(directory, LENGTH_CASE)
+        print("Verified generator pair attachment")
         return generator_capture.render_pair(pair)
 
 

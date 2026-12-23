@@ -107,15 +107,19 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
 
         @MainActor
-        init?(_ element: XCUIElement, key: String, rect: [Int], screen: CGImage, binding: String, length: Int) {
+        init?(
+            _ element: XCUIElement, key: String, rect: [Int], screen: CGImage, application: CGImage,
+            binding: String, length: Int
+        ) {
             let frame = CGRect(
                 x: CGFloat(rect[0]), y: CGFloat(rect[1]),
                 width: CGFloat(rect[2] - rect[0]), height: CGFloat(rect[3] - rect[1])
             )
             let interior = frame.insetBy(dx: 3, dy: 3)
-            guard !interior.isEmpty, let crop = screen.cropping(to: interior),
+            let live = element.frame.applying(CGAffineTransform(scaleX: 3, y: 3)).integral
+            guard live == frame, !interior.isEmpty, let crop = screen.cropping(to: interior),
                   let sample = Self.rgba(crop),
-                  let image = element.screenshot().image.cgImage,
+                  let image = application.cropping(to: live),
                   let pixels = Self.rgba(image)
             else { return nil }
             width = image.width
@@ -140,21 +144,45 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             attachment.lifetime = .keepAlways
             add(attachment)
 
-            guard let binding = ProcessInfo.processInfo.environment["RC_GENERATOR_REVIEW"],
-                  app.launchArguments == ["-rcUITestFixture"], app.state == .runningForeground,
+            func report(_ stage: String) {
+                XCTContext.runActivity(named: "Generator capture \(length) \(stage)") { _ in }
+            }
+
+            guard let binding = ProcessInfo.processInfo.environment["RC_GENERATOR_REVIEW"] else {
+                report("inactive")
+                return nil
+            }
+            guard app.launchArguments == ["-rcUITestFixture"], app.state == .runningForeground,
                   layout.label == "Length: \(length)", layout.output.value.count == length,
                   let screen = screenshot.image.cgImage, screen.width == 1206, screen.height == 2622,
-                  let before = layout.snapshot.reviewGeometry(layout),
+                  app.frame == layout.snapshot.frame else {
+                report("source")
+                return nil
+            }
+            guard let before = layout.snapshot.reviewGeometry(layout) else {
+                report("geometry")
+                return nil
+            }
+            guard let application = app.screenshot().image.cgImage,
+                  application.width == screen.width, application.height == screen.height,
                   let stepperRect = before["stepper"], let sliderRect = before["slider"],
                   let stepper = ControlPixels(
-                      lengthStepper, key: "stepper", rect: stepperRect, screen: screen, binding: binding, length: length
+                      lengthStepper, key: "stepper", rect: stepperRect, screen: screen, application: application,
+                      binding: binding, length: length
                   ),
                   let slider = ControlPixels(
-                      lengthSlider, key: "slider", rect: sliderRect, screen: screen, binding: binding, length: length
-                  ),
-                  let snapshot = try? GeneratorSnapshot(app), app.state == .runningForeground,
-                  let after = snapshot.reviewGeometry(layout), after == before
-            else { return nil }
+                      lengthSlider, key: "slider", rect: sliderRect, screen: screen, application: application,
+                      binding: binding, length: length
+                  ) else {
+                report("pixels")
+                return nil
+            }
+            guard let snapshot = try? GeneratorSnapshot(app), app.state == .runningForeground,
+                  let after = snapshot.reviewGeometry(layout), after == before else {
+                report("unstable")
+                return nil
+            }
+            report("captured")
             return ReviewEndpoint(
                 binding: binding, length: length, before: before, after: after,
                 stepper: stepper, slider: slider

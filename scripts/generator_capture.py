@@ -83,8 +83,8 @@ def control_pixels(endpoint, key):
     require(set(image) == {"width", "height", "pixels", "sample"})
     width, height = image["width"], image["height"]
     left, top, right, bottom = rect
-    require(type(width) is int and abs(width - (right - left)) <= INSET)
-    require(type(height) is int and abs(height - (bottom - top)) <= INSET)
+    require(type(width) is int and width == right - left)
+    require(type(height) is int and height == bottom - top)
     pixels = base64.b64decode(image["pixels"], validate=True)
     require(len(pixels) == width * height * 4)
     inner_width = right - left - 2 * INSET
@@ -100,6 +100,7 @@ def control_pixels(endpoint, key):
                 rows.append(pixels[offset:offset + 4 * inner_width])
             interior = b"".join(rows)
             if hashlib.sha256(prefix + interior).hexdigest() == image["sample"]:
+                require(x == INSET and y == INSET)
                 require(interior[3::4] == b"\xff" * (inner_width * inner_height))
                 require(interior != interior[:4] * (inner_width * inner_height))
                 matches.append(rows)

@@ -1160,6 +1160,26 @@ class GeneratorCaptureTests(unittest.TestCase):
             with patch.dict(self.pair[1], {control: self.pair[0][control]}):
                 self.rejected()
 
+    def test_a_unique_match_shifted_one_pixel_from_the_measured_frame_is_rejected(self):
+        endpoint = self.pair[0]
+        slider = endpoint["slider"]
+        pixels = base64.b64decode(slider["pixels"])
+        stride = slider["width"] * 4
+        rows = [pixels[i:i + stride] for i in range(0, len(pixels), stride)]
+        interior = b"".join(row[8:-16] for row in rows[3:-3])
+        rect = endpoint["before"]["slider"]
+        slider["sample"] = self.sample("slider", rect, 8, interior)
+        self.rejected()
+
+    def test_capture_diagnostics_only_report_known_stages_and_lengths(self):
+        widths.report_capture_stages(
+            b"Generator capture 8 geometry private Generator capture 128 captured "
+            b"Generator capture 7 source Generator capture 8 unknown"
+        )
+        self.assertCountEqual(self.log.getvalue().splitlines(), [
+            "Generator capture 8 geometry", "Generator capture 128 captured",
+        ])
+
     def test_a_stale_destination_blocks_the_pair_and_removes_the_first_write(self):
         target = self.review / "generator-length-128.png"
         target.write_bytes(b"private")
