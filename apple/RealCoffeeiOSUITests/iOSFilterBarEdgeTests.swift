@@ -30,9 +30,16 @@ final class iOSFilterBarEdgeTests: XCTestCase {
 
     private func dragFromChipGap(in bar: XCUIElement) throws {
         let buttons = bar.buttons.allElementsBoundByAccessibilityElement
-        let labels = buttons.map(\.label)
-        let logins = labels.indices.filter { labels[$0].hasPrefix("Logins") }
-        let notes = labels.indices.filter { labels[$0].hasPrefix("Notes") }
+        var logins = [Int]()
+        var notes = [Int]()
+        for (index, button) in buttons.enumerated() {
+            let label = button.label
+            if label.hasPrefix("Logins") {
+                logins.append(index)
+            } else if label.hasPrefix("Notes") {
+                notes.append(index)
+            }
+        }
         XCTAssertEqual(logins.count, 1)
         XCTAssertEqual(notes.count, 1)
         let left = try XCTUnwrap(logins.first)
