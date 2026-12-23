@@ -115,10 +115,32 @@ def report_phases(activities, output, case):
         print(line)
 
 
+CAPTURE_STAGE = re.compile(
+    r"Generator capture (8|128) (inactive|source|app-visibility|foreign-window|"
+    r"surface-bounds|surface-visibility|surface-obstruction|raster|capture-channel|"
+    r"ax-snapshot|ax-controls|ax-markers|ax-bounds|ax-obstruction|"
+    r"proof-response|proof-binding|proof-bounds|proof-payload|unstable|captured)"
+)
+
+
 def report_capture_stages(activities):
-    stages = re.findall(rb"Generator capture (8|128) (inactive|source|geometry|pixels|unstable|captured)\b", activities)
-    for length, stage in sorted(set(stages)):
-        print(f"Generator capture {int(length)} {stage.decode('ascii')}")
+    stages = set()
+    try:
+        record = json.loads(activities, object_pairs_hook=unique_fields)
+        if record.get("testIdentifier", LENGTH_CASE) != LENGTH_CASE:
+            return
+        pending = list(record["activities"])
+        while pending:
+            activity = pending.pop()
+            title = activity.get("title")
+            match = CAPTURE_STAGE.fullmatch(title) if isinstance(title, str) else None
+            if match:
+                stages.add((int(match[1]), match[2]))
+            pending.extend(activity.get("childActivities", []))
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return
+    for length, stage in sorted(stages):
+        print(f"Generator capture {length} {stage}")
 
 
 def report_filter_motion(result):

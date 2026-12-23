@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import UIKit
 import XCTest
 
@@ -76,6 +77,39 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         recordPhase(phase, checkpoint: "tab tapped")
     }
 
+    private enum CaptureFailure: String, Error {
+        case source
+        case appVisibility = "app-visibility"
+        case foreignWindow = "foreign-window"
+        case surfaceBounds = "surface-bounds"
+        case surfaceVisibility = "surface-visibility"
+        case surfaceObstruction = "surface-obstruction"
+        case raster
+        case channel = "capture-channel"
+        case snapshot = "ax-snapshot"
+        case controls = "ax-controls"
+        case markers = "ax-markers"
+        case bounds = "ax-bounds"
+        case obstruction = "ax-obstruction"
+        case response = "proof-response"
+        case binding = "proof-binding"
+        case proofBounds = "proof-bounds"
+        case payload = "proof-payload"
+        case unstable
+
+        init?(surfaceStage: Substring) {
+            switch surfaceStage {
+            case "app-visibility": self = .appVisibility
+            case "foreign-window": self = .foreignWindow
+            case "surface-bounds": self = .surfaceBounds
+            case "surface-visibility": self = .surfaceVisibility
+            case "surface-obstruction": self = .surfaceObstruction
+            case "raster": self = .raster
+            default: return nil
+            }
+        }
+    }
+
     private struct ReviewGeometry: Equatable {
         let frames: [String: CGRect]
         let proofs: [String: String]
@@ -102,17 +136,20 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let proof: String
         let axProof: String
 
-        init?(key: String, geometry: ReviewGeometry, binding: String, length: Int) {
+        init(key: String, geometry: ReviewGeometry, binding: String, length: Int) throws {
             let frames = geometry.pixelFrames
-            guard let value = geometry.proofs[key], value.utf8.count <= 60_256,
-                  let host = frames["\(key)-host"], let control = frames[key] else { return nil }
+            guard let host = frames["\(key)-host"], let control = frames[key] else { throw CaptureFailure.bounds }
+            guard let value = geometry.proofs[key], value.utf8.count <= 60_256 else { throw CaptureFailure.payload }
+            let identity = "isolated-v2:\(binding):\(length):\(key):"
+            guard value.hasPrefix(identity) else { throw CaptureFailure.binding }
             let hostCoordinates = host.map { String($0) }.joined(separator: ":")
-            let prefix = "isolated-v2:\(binding):\(length):\(key):\(hostCoordinates):"
-            guard value.hasPrefix(prefix) else { return nil }
+            let prefix = "\(identity)\(hostCoordinates):"
+            guard value.hasPrefix(prefix) else { throw CaptureFailure.proofBounds }
             let fields = value.dropFirst(prefix.count).split(separator: ":", omittingEmptySubsequences: false)
             guard fields.count == 2, fields[0].utf8.count == 64, fields[1].utf8.count <= 60_000,
                   let raster = Data(base64Encoded: String(fields[1])), (1...45_000).contains(raster.count),
-                  fields[0] == iOSGeneratorStableLayoutTests.digest(Data(prefix.utf8) + raster) else { return nil }
+                  fields[0] == iOSGeneratorStableLayoutTests.digest(Data(prefix.utf8) + raster)
+            else { throw CaptureFailure.payload }
             let proof = prefix + String(fields[0])
             let axCoordinates = control.map { String($0) }.joined(separator: ":")
             let envelope = "ui-ax-v1:\(axCoordinates):\(hostCoordinates):\(proof):"
@@ -145,34 +182,47 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 report("inactive")
                 return nil
             }
-            guard app.launchArguments == ["-rcUITestFixture"], app.state == .runningForeground,
-                  app.launchEnvironment["RC_GENERATOR_REVIEW"] == binding,
-                  layout.label == "Length: \(length)", layout.output.value.count == length,
-                  app.frame == layout.output.appFrame else {
-                report("source")
-                return nil
+            do {
+                guard app.launchArguments == ["-rcUITestFixture"], app.launchEnvironment["RC_GENERATOR_REVIEW"] == binding,
+                      binding.utf8.count == 64, binding.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                      layout.label == "Length: \(length)", layout.output.value.count == length,
+                      length == 8 || length == 128 else { throw CaptureFailure.source }
+                guard app.state == .runningForeground else { throw CaptureFailure.appVisibility }
+                guard app.frame == layout.output.appFrame else { throw CaptureFailure.bounds }
+                guard liveControlsMatch(layout) else { throw CaptureFailure.controls }
+                let first: UInt64 = length == 8 ? 1 : 3
+                let before = try reviewGeometry(layout, binding: binding, request: first)
+                let after = try reviewGeometry(layout, binding: binding, request: first + 1)
+                guard app.state == .runningForeground else { throw CaptureFailure.appVisibility }
+                guard liveControlsMatch(layout) else { throw CaptureFailure.controls }
+                guard after == before else { throw CaptureFailure.unstable }
+                let stepper = try ControlPixels(key: "stepper", geometry: before, binding: binding, length: length)
+                let slider = try ControlPixels(key: "slider", geometry: before, binding: binding, length: length)
+                report("captured")
+                return ReviewEndpoint(
+                    binding: binding, length: length, before: before.pixelFrames, after: after.pixelFrames,
+                    stepper: stepper, slider: slider
+                )
+            } catch let failure as CaptureFailure {
+                report(failure.rawValue)
+            } catch {
+                report(CaptureFailure.snapshot.rawValue)
             }
-            guard liveControlsMatch(layout), let first = try? GeneratorSnapshot(app),
-                  let before = first.reviewGeometry(layout) else {
-                report("geometry")
-                return nil
-            }
-            guard let snapshot = try? GeneratorSnapshot(app), app.state == .runningForeground,
-                  let after = snapshot.reviewGeometry(layout), after == before, liveControlsMatch(layout) else {
-                report("unstable")
-                return nil
-            }
-            guard let stepper = ControlPixels(key: "stepper", geometry: before, binding: binding, length: length),
-                  let slider = ControlPixels(key: "slider", geometry: before, binding: binding, length: length) else {
-                report("pixels")
-                return nil
-            }
-            report("captured")
-            return ReviewEndpoint(
-                binding: binding, length: length, before: before.pixelFrames, after: after.pixelFrames,
-                stepper: stepper, slider: slider
-            )
+            return nil
         }
+    }
+
+    @MainActor
+    private func reviewGeometry(_ layout: PasswordLayout, binding: String, request: UInt64) throws -> ReviewGeometry {
+        let name = "io.damao.realcoffee.generator-review.\(binding)"
+        var token: Int32 = 0
+        guard notify_register_check(name, &token) == NOTIFY_STATUS_OK else { throw CaptureFailure.channel }
+        defer { notify_cancel(token) }
+        guard notify_set_state(token, request) == NOTIFY_STATUS_OK else { throw CaptureFailure.channel }
+        let snapshot = try? GeneratorSnapshot(app)
+        guard notify_set_state(token, 0) == NOTIFY_STATUS_OK else { throw CaptureFailure.channel }
+        guard let snapshot else { throw CaptureFailure.snapshot }
+        return try snapshot.reviewGeometry(layout, request: request)
     }
 
     @MainActor
@@ -238,7 +288,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     @MainActor
     private struct GeneratorSnapshot {
         let frame: CGRect
-        var reviewProofs = [String: [any XCUIElementSnapshot]]()
+        private static let markerIDs: Set<String> = [
+            "generatorReviewProof-slider", "generatorReviewCorner-slider",
+            "generatorReviewProof-stepper", "generatorReviewCorner-stepper",
+        ]
+        var reviewMarkers = [String: [any XCUIElementSnapshot]]()
         let reviewRoot: any XCUIElementSnapshot
         var blocksReview = false
         var passwordSegments = [any XCUIElementSnapshot]()
@@ -261,9 +315,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             while let element = pending.popLast() {
                 let children = element.children
                 pending.append(contentsOf: children)
-                if element.identifier.hasPrefix("generatorReviewProof-") {
-                    let key = String(element.identifier.dropFirst("generatorReviewProof-".count))
-                    reviewProofs[key, default: []].append(element)
+                if element.identifier.hasPrefix("generatorReviewProof-") || element.identifier.hasPrefix("generatorReviewCorner-") {
+                    reviewMarkers[element.identifier, default: []].append(element)
                 }
                 switch element.elementType {
                 case .alert, .sheet, .keyboard, .popover:
@@ -290,14 +343,34 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             }
         }
 
-        func reviewGeometry(_ layout: PasswordLayout) -> ReviewGeometry? {
-            guard frame == CGRect(x: 0, y: 0, width: 402, height: 874), !blocksReview,
-                  reviewProofs.count == 2,
-                  let sliderMarker = reviewProofs["slider"], sliderMarker.count == 1,
-                  let stepperMarker = reviewProofs["stepper"], stepperMarker.count == 1,
-                  let sliderProof = sliderMarker[0].value as? String, !sliderProof.isEmpty,
-                  let stepperProof = stepperMarker[0].value as? String, !stepperProof.isEmpty,
-                  outputs.count == 1, let output = outputs.first,
+        private func marker(_ id: String) throws -> any XCUIElementSnapshot {
+            guard let matches = reviewMarkers[id], matches.count == 1, let marker = matches.first,
+                  marker.children.isEmpty, marker.frame.size == CGSize(width: 1, height: 1), frame.contains(marker.frame)
+            else { throw CaptureFailure.markers }
+            return marker
+        }
+
+        private func reviewHost(_ key: String, request: UInt64) throws -> (CGRect, String) {
+            let anchor = try marker("generatorReviewProof-\(key)")
+            let corner = try marker("generatorReviewCorner-\(key)")
+            guard anchor.frame.maxX <= corner.frame.minX, anchor.frame.maxY <= corner.frame.minY
+            else { throw CaptureFailure.bounds }
+            let prefix = "\(request):"
+            guard let value = anchor.value as? String else { throw CaptureFailure.response }
+            if value == "capture-channel" { throw CaptureFailure.channel }
+            guard value.hasPrefix(prefix) else { throw CaptureFailure.response }
+            let response = value.dropFirst(prefix.count)
+            if let failure = CaptureFailure(surfaceStage: response) { throw failure }
+            return (anchor.frame.union(corner.frame), String(response))
+        }
+
+        func reviewGeometry(_ layout: PasswordLayout, request: UInt64) throws -> ReviewGeometry {
+            guard frame == CGRect(x: 0, y: 0, width: 402, height: 874) else { throw CaptureFailure.bounds }
+            let windows = reviewRoot.children.filter { $0.elementType == .window }
+            guard windows.count == 1, windows.first?.frame == frame else { throw CaptureFailure.foreignWindow }
+            guard !blocksReview else { throw CaptureFailure.obstruction }
+            guard Set(reviewMarkers.keys) == Self.markerIDs else { throw CaptureFailure.markers }
+            guard outputs.count == 1, let output = outputs.first,
                   output.value as? String == layout.output.value,
                   buttons.count == 1, let button = buttons.first,
                   sliders.count == 1, let slider = sliders.first,
@@ -305,10 +378,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                   slider.identifier == "generatorLengthSlider", slider.frame == layout.slider,
                   stepper.identifier == "generatorLengthStepper", stepper.frame == layout.stepper,
                   stepper.label == layout.label
-            else { return nil }
+            else { throw CaptureFailure.controls }
 
-            let sliderHost = sliderMarker[0].frame
-            let stepperHost = stepperMarker[0].frame
+            let (sliderHost, sliderProof) = try reviewHost("slider", request: request)
+            let (stepperHost, stepperProof) = try reviewHost("stepper", request: request)
             let frames = [
                 "screen": frame, "output": output.frame, "regenerate": button.frame,
                 "slider": slider.frame, "stepper": stepper.frame, "slider-host": sliderHost, "stepper-host": stepperHost
@@ -316,15 +389,13 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             guard frames.values.allSatisfy({ !$0.isEmpty && frame.contains($0) }),
                   sliderHost.contains(slider.frame), stepperHost.contains(stepper.frame),
                   max(output.frame.maxY, button.frame.maxY) + 36 <= stepperHost.minY,
-                  stepperHost.maxY <= sliderHost.minY,
-                  reviewUnobstructed(sliderHost: sliderHost, stepperHost: stepperHost, stepperLabel: layout.label)
-            else { return nil }
+                  stepperHost.maxY <= sliderHost.minY else { throw CaptureFailure.bounds }
+            guard reviewUnobstructed(sliderHost: sliderHost, stepperHost: stepperHost, stepperLabel: layout.label)
+            else { throw CaptureFailure.obstruction }
             return ReviewGeometry(frames: frames, proofs: ["slider": sliderProof, "stepper": stepperProof])
         }
 
         private func reviewUnobstructed(sliderHost: CGRect, stepperHost: CGRect, stepperLabel: String) -> Bool {
-            let windows = reviewRoot.children.filter { $0.elementType == .window }
-            guard windows.count == 1, windows.first?.frame == frame else { return false }
             var allowedLabels = 1
             var pending = reviewRoot.children.map { ($0, frame, false) }
             while let (element, container, listChild) = pending.popLast() {
@@ -347,7 +418,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 }
                 guard !element.frame.isEmpty, element.frame.intersects(sliderHost) || element.frame.intersects(stepperHost)
                 else { continue }
-                if ["generatorReviewProof-slider", "generatorReviewProof-stepper"].contains(element.identifier) {
+                if Self.markerIDs.contains(element.identifier) {
                     continue
                 }
                 if element.elementType == .staticText, element.label == stepperLabel, stepperHost.contains(element.frame) {

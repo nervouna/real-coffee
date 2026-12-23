@@ -1277,14 +1277,36 @@ class GeneratorCaptureTests(unittest.TestCase):
         with patch.object(self, "pair", current_proofs_with_stale_ax):
             self.rejected()
 
-    def test_capture_diagnostics_only_report_known_stages_and_lengths(self):
-        widths.report_capture_stages(
-            b"Generator capture 8 geometry private Generator capture 128 captured "
-            b"Generator capture 7 source Generator capture 8 unknown"
+    def test_capture_diagnostics_only_report_exact_allowlisted_activity_titles(self):
+        stages = (
+            "inactive", "source", "app-visibility", "foreign-window", "surface-bounds", "surface-visibility",
+            "surface-obstruction", "raster", "capture-channel", "ax-snapshot", "ax-controls", "ax-markers",
+            "ax-bounds", "ax-obstruction", "proof-response", "proof-binding", "proof-bounds", "proof-payload",
+            "unstable", "captured",
         )
-        self.assertCountEqual(self.log.getvalue().splitlines(), [
-            "Generator capture 8 geometry", "Generator capture 128 captured",
-        ])
+        titles = [f"Generator capture {length} {stage}" for length in (8, 128) for stage in stages]
+        rejected = [
+            "Generator capture 8 geometry", "Generator capture 7 captured", "Generator capture 8 unknown",
+            "prefix Generator capture 8 ax-bounds", "Generator capture 8 raster private",
+            "Generator capture 128 ax-controls-extra", "Generator capture 128 ax-obstruction\n",
+        ]
+        activities = [{"title": title} for title in titles + rejected + titles[:1]]
+        widths.report_capture_stages(json.dumps({
+            "testIdentifier": widths.LENGTH_CASE,
+            "activities": [{"title": "private", "childActivities": activities}],
+        }).encode())
+        self.assertCountEqual(self.log.getvalue().splitlines(), titles)
+
+    def test_capture_diagnostics_ignore_malformed_or_unrelated_records_and_attachment_titles(self):
+        marker = "Generator capture 128 captured"
+        for record in (
+            b"Generator capture 128 captured",
+            b'{"activities":[{"title":"private","title":"Generator capture 128 captured"}]}',
+            json.dumps({"testIdentifier": "Private/testOther()", "activities": [{"title": marker}]}).encode(),
+            json.dumps({"activities": [{"title": "private", "attachments": [{"title": marker}]}]}).encode(),
+        ):
+            widths.report_capture_stages(record)
+        self.assertEqual(self.log.getvalue(), "")
 
     def test_a_stale_destination_blocks_the_pair_and_removes_the_first_write(self):
         target = self.review / "generator-length-128.png"
