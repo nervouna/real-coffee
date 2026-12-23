@@ -68,7 +68,9 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTAssertEqual(restFrame, leadingButton.frame)
         let restX = restFrame.minX
         XCTAssertEqual(restX, firstItemRow().frame.minX + 16, accuracy: 1)
-        bar.swipeLeft(velocity: .slow)
+        let dragStart = bar.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
+        let dragEnd = bar.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
+        dragStart.press(forDuration: 0.1, thenDragTo: dragEnd, withVelocity: .slow, thenHoldForDuration: 0.1)
         XCTAssertEqual(allChips.count, 1)
         XCTAssertTrue(first.exists)
         let scrolledFrame = first.frame
