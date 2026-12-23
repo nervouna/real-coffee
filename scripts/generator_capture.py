@@ -80,7 +80,7 @@ def validate_geometry(geometry):
 def control_pixels(endpoint, key):
     image = endpoint[key]
     rect = endpoint["before"][key]
-    require(set(image) == {"width", "height", "pixels", "sample"})
+    require(set(image) == {"width", "height", "pixels", "proof"})
     width, height = image["width"], image["height"]
     left, top, right, bottom = rect
     require(type(width) is int and width == right - left)
@@ -90,7 +90,11 @@ def control_pixels(endpoint, key):
     inner_width = right - left - 2 * INSET
     inner_height = bottom - top - 2 * INSET
     coordinates = ":".join(map(str, rect))
-    prefix = f"{endpoint['binding']}:{endpoint['length']}:{key}:{coordinates}:".encode()
+    prefix = f"isolated-v1:{endpoint['binding']}:{endpoint['length']}:{key}:{coordinates}:"
+    proof = image["proof"]
+    require(isinstance(proof, str) and re.fullmatch(re.escape(prefix) + r"[0-9a-f]{64}", proof))
+    digest = proof.removeprefix(prefix)
+    prefix_bytes = prefix.encode()
     matches = []
     for y in range(height - inner_height + 1):
         for x in range(width - inner_width + 1):
@@ -99,7 +103,7 @@ def control_pixels(endpoint, key):
                 offset = 4 * (row * width + x)
                 rows.append(pixels[offset:offset + 4 * inner_width])
             interior = b"".join(rows)
-            if hashlib.sha256(prefix + interior).hexdigest() == image["sample"]:
+            if hashlib.sha256(prefix_bytes + interior).hexdigest() == digest:
                 require(x == INSET and y == INSET)
                 require(interior[3::4] == b"\xff" * (inner_width * inner_height))
                 require(interior != interior[:4] * (inner_width * inner_height))

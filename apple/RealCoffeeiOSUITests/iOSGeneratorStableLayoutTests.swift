@@ -61,18 +61,24 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func launchGenerator(_ phase: String) throws {
+    private func launchGenerator(_ phase: String, reviewBinding: String? = nil) throws {
         startedAt = ProcessInfo.processInfo.systemUptime
         continueAfterFailure = false
         XCTAssertTrue(Self.sessionPrepared, "Generator fixture preparation failed")
         app = XCUIApplication()
         app.launchArguments = ["-rcUITestFixture"]
+        app.launchEnvironment["RC_GENERATOR_REVIEW"] = reviewBinding
         app.launch()
         recordPhase(phase, checkpoint: "launched")
         let tab = try boundButton(app.tabBars.buttons.matching(identifier: "Generator"), timeout: 20)
         recordPhase(phase, checkpoint: "tab found")
         tab.tap()
         recordPhase(phase, checkpoint: "tab tapped")
+    }
+
+    private struct ReviewGeometry: Equatable {
+        let frames: [String: [Int]]
+        let proofs: [String: String]
     }
 
     private struct ReviewEndpoint: Encodable {
@@ -88,7 +94,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let width: Int
         let height: Int
         let pixels: Data
-        let sample: String
+        let proof: String
 
         private static func rgba(_ image: CGImage) -> Data? {
             let stride = image.width * 4
@@ -108,7 +114,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
         @MainActor
         init?(
-            _ element: XCUIElement, key: String, rect: [Int], screen: CGImage, application: CGImage,
+            _ element: XCUIElement, key: String, rect: [Int], screen: CGImage, proof: String,
             binding: String, length: Int
         ) {
             let frame = CGRect(
@@ -118,16 +124,16 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             let interior = frame.insetBy(dx: 3, dy: 3)
             let live = element.frame.applying(CGAffineTransform(scaleX: 3, y: 3)).integral
             guard element.isHittable, live == frame, !interior.isEmpty, let crop = screen.cropping(to: interior),
-                  let sample = Self.rgba(crop),
-                  let image = application.cropping(to: live),
-                  let pixels = Self.rgba(image)
-            else { return nil }
+                  let displayed = Self.rgba(crop) else { return nil }
+            let coordinates = rect.map { String($0) }.joined(separator: ":")
+            let prefix = "isolated-v1:\(binding):\(length):\(key):\(coordinates):"
+            let digest = iOSGeneratorStableLayoutTests.digest(Data(prefix.utf8) + displayed)
+            guard proof == prefix + digest, let image = screen.cropping(to: frame),
+                  let pixels = Self.rgba(image) else { return nil }
             width = image.width
             height = image.height
             self.pixels = pixels
-            let coordinates = rect.map { String($0) }.joined(separator: ":")
-            let prefix = Data("\(binding):\(length):\(key):\(coordinates):".utf8)
-            self.sample = iOSGeneratorStableLayoutTests.digest(prefix + sample)
+            self.proof = proof
         }
     }
 
@@ -153,6 +159,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 return nil
             }
             guard app.launchArguments == ["-rcUITestFixture"], app.state == .runningForeground,
+                  app.launchEnvironment["RC_GENERATOR_REVIEW"] == binding,
                   layout.label == "Length: \(length)", layout.output.value.count == length,
                   let screen = screenshot.image.cgImage, screen.width == 1206, screen.height == 2622,
                   app.frame == layout.snapshot.frame else {
@@ -163,15 +170,14 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 report("geometry")
                 return nil
             }
-            guard let application = app.screenshot().image.cgImage,
-                  application.width == screen.width, application.height == screen.height,
-                  let stepperRect = before["stepper"], let sliderRect = before["slider"],
+            guard let stepperRect = before.frames["stepper"], let stepperProof = before.proofs["stepper"],
+                  let sliderRect = before.frames["slider"], let sliderProof = before.proofs["slider"],
                   let stepper = ControlPixels(
-                      lengthStepper, key: "stepper", rect: stepperRect, screen: screen, application: application,
+                      lengthStepper, key: "stepper", rect: stepperRect, screen: screen, proof: stepperProof,
                       binding: binding, length: length
                   ),
                   let slider = ControlPixels(
-                      lengthSlider, key: "slider", rect: sliderRect, screen: screen, application: application,
+                      lengthSlider, key: "slider", rect: sliderRect, screen: screen, proof: sliderProof,
                       binding: binding, length: length
                   ) else {
                 report("pixels")
@@ -184,7 +190,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             }
             report("captured")
             return ReviewEndpoint(
-                binding: binding, length: length, before: before, after: after,
+                binding: binding, length: length, before: before.frames, after: after.frames,
                 stepper: stepper, slider: slider
             )
         }
@@ -244,8 +250,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     private struct GeneratorSnapshot {
-        let root: any XCUIElementSnapshot
         let frame: CGRect
+        var reviewProofs = [String: [String]]()
+        var blocksReview = false
         var passwordSegments = [any XCUIElementSnapshot]()
         var sliders = [any XCUIElementSnapshot]()
         var steppers = [any XCUIElementSnapshot]()
@@ -260,13 +267,18 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
         init(_ app: XCUIApplication) throws {
             let root = try app.snapshot()
-            self.root = root
             frame = root.frame
             var pending = root.children
             while let element = pending.popLast() {
                 let children = element.children
                 pending.append(contentsOf: children)
+                if element.identifier.hasPrefix("generatorReviewProof-") {
+                    let key = String(element.identifier.dropFirst("generatorReviewProof-".count))
+                    reviewProofs[key, default: []].append(element.value as? String ?? "")
+                }
                 switch element.elementType {
+                case .alert, .sheet, .keyboard, .popover:
+                    blocksReview = true
                 case .segmentedControl:
                     for child in children where child.elementType == .button && Self.matches(child, "Password") {
                         passwordSegments.append(child)
@@ -289,8 +301,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             }
         }
 
-        func reviewGeometry(_ layout: PasswordLayout) -> [String: [Int]]? {
-            guard frame == CGRect(x: 0, y: 0, width: 402, height: 874),
+        func reviewGeometry(_ layout: PasswordLayout) -> ReviewGeometry? {
+            guard frame == CGRect(x: 0, y: 0, width: 402, height: 874), !blocksReview,
+                  reviewProofs.count == 2,
+                  let sliderProof = reviewProofs["slider"], sliderProof.count == 1, !sliderProof[0].isEmpty,
+                  let stepperProof = reviewProofs["stepper"], stepperProof.count == 1, !stepperProof[0].isEmpty,
                   outputs.count == 1, let output = outputs.first,
                   output.value as? String == layout.output.value,
                   buttons.count == 1, let button = buttons.first,
@@ -300,29 +315,6 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                   stepper.identifier == "generatorLengthStepper", stepper.frame == layout.stepper,
                   stepper.label == layout.label, slider.frame.intersection(stepper.frame).isEmpty
             else { return nil }
-
-            let windows = root.children.filter { $0.elementType == .window }
-            guard windows.count == 1, windows.first?.frame == frame else { return nil }
-            var pending = root.children.map { ($0, frame, false) }
-            while let (element, container, listChild) = pending.popLast() {
-                if element.elementType == .slider && element.identifier == "generatorLengthSlider" { continue }
-                if element.elementType == .stepper && element.identifier == "generatorLengthStepper" { continue }
-                if [.alert, .sheet, .keyboard, .popover].contains(element.elementType) { return nil }
-                let children = element.children
-                if !children.isEmpty {
-                    let list = element.elementType == .collectionView || element.elementType == .table
-                    let bounds = list || element.elementType == .cell ? element.frame : container
-                    pending.append(contentsOf: children.map { ($0, bounds, list) })
-                    continue
-                }
-                guard !element.frame.isEmpty else { continue }
-                guard element.frame.intersects(slider.frame) || element.frame.intersects(stepper.frame) else { continue }
-                let blank = element.identifier.isEmpty && element.label.isEmpty && element.title.isEmpty
-                    && element.value == nil && element.placeholderValue == nil && !element.isSelected
-                guard isGeneratorBackground(
-                    type: element.elementType, blank: blank, frame: element.frame, container: container, listChild: listChild
-                ) else { return nil }
-            }
 
             var regions = [String: [Int]]()
             let frames = [
@@ -334,7 +326,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 let pixels = rect.applying(CGAffineTransform(scaleX: 3, y: 3)).integral
                 regions[name] = [Int(pixels.minX), Int(pixels.minY), Int(pixels.maxX), Int(pixels.maxY)]
             }
-            return regions
+            return ReviewGeometry(frames: regions, proofs: ["slider": sliderProof[0], "stepper": stepperProof[0]])
         }
 
         func single(_ matches: [any XCUIElementSnapshot], _ name: String) throws -> any XCUIElementSnapshot {
@@ -504,7 +496,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {
-        try launchGenerator("length controls")
+        let reviewBinding = ProcessInfo.processInfo.environment["RC_GENERATOR_REVIEW"]
+        try launchGenerator("length controls", reviewBinding: reviewBinding)
         let controls = try lengthControls()
         recordPhase("length minimum")
         let minimum = try setLength(8, from: controls)
@@ -593,29 +586,5 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
         XCTAssertGreaterThan(intermediateLengths.count, 1)
         recordPhase("slider complete")
-    }
-}
-
-private func isGeneratorBackground(
-    type: XCUIElement.ElementType, blank: Bool, frame: CGRect, container: CGRect, listChild: Bool
-) -> Bool {
-    guard type == .other, blank, !container.isEmpty else { return false }
-    if frame == container { return true }
-    return listChild && frame.contains(container) && frame.midX == container.midX
-}
-
-final class iOSGeneratorCaptureTests: XCTestCase {
-    func testOnlyAnonymousContainerBackgroundsCanIntersectControls() {
-        let cell = CGRect(x: 20, y: 391, width: 400, height: 61)
-        let list = CGRect(x: 0, y: 391, width: 440, height: 565)
-        let backdrop = CGRect(x: -20, y: -714, width: 480, height: 2498)
-        XCTAssertTrue(isGeneratorBackground(type: .other, blank: true, frame: cell, container: cell, listChild: false))
-        XCTAssertTrue(isGeneratorBackground(type: .other, blank: true, frame: backdrop, container: list, listChild: true))
-        XCTAssertFalse(isGeneratorBackground(type: .other, blank: false, frame: cell, container: cell, listChild: false))
-        XCTAssertFalse(isGeneratorBackground(type: .other, blank: true, frame: backdrop, container: list, listChild: false))
-        XCTAssertFalse(isGeneratorBackground(type: .other, blank: true, frame: cell, container: list, listChild: true))
-        for type in [XCUIElement.ElementType.staticText, .textView, .button, .image, .window] {
-            XCTAssertFalse(isGeneratorBackground(type: type, blank: true, frame: cell, container: cell, listChild: false))
-        }
     }
 }

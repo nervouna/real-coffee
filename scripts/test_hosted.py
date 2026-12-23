@@ -1027,10 +1027,10 @@ class GeneratorCaptureTests(unittest.TestCase):
         for text in ("private", self.primary, self.suffix, capture.binding()):
             self.assertNotIn(text, self.log.getvalue())
 
-    def sample(self, key, rect, length, interior):
+    def proof(self, key, rect, length, interior):
         coordinates = ":".join(map(str, rect))
-        prefix = f"{capture.binding()}:{length}:{key}:{coordinates}:"
-        return hashlib.sha256(prefix.encode() + interior).hexdigest()
+        prefix = f"isolated-v1:{capture.binding()}:{length}:{key}:{coordinates}:"
+        return prefix + hashlib.sha256(prefix.encode() + interior).hexdigest()
 
     def control(self, key, rect, length):
         x, y, right, bottom = rect
@@ -1042,7 +1042,7 @@ class GeneratorCaptureTests(unittest.TestCase):
         interior = b"".join(row[12:-12] for row in rows[3:-3])
         return {
             "width": width, "height": height, "pixels": base64.b64encode(b"".join(rows)).decode(),
-            "sample": self.sample(key, rect, length, interior),
+            "proof": self.proof(key, rect, length, interior),
         }
 
     def endpoint(self, length, shift):
@@ -1144,15 +1144,15 @@ class GeneratorCaptureTests(unittest.TestCase):
             with patch.dict(low["before"], slider=shifted):
                 self.rejected()
 
-    def test_pixels_must_match_a_unique_interior_in_the_same_screen_capture(self):
+    def test_displayed_pixels_must_match_a_unique_isolated_control(self):
         slider = self.pair[1]["slider"]
         blank = b"\xff" * (966 * 102 * 4)
         rect = self.pair[1]["before"]["slider"]
-        blank_sample = self.sample("slider", rect, 128, b"\xff" * (960 * 96 * 4))
+        blank_proof = self.proof("slider", rect, 128, b"\xff" * (960 * 96 * 4))
         for change in (
             {"pixels": self.pair[0]["slider"]["pixels"]}, {"pixels": "private"},
-            {"sample": "0" * 64}, {"width": 965}, {"height": 9999}, {"metadata": "private"},
-            {"pixels": base64.b64encode(blank).decode(), "sample": blank_sample},
+            {"proof": "0" * 64}, {"width": 965}, {"height": 9999}, {"metadata": "private"},
+            {"pixels": base64.b64encode(blank).decode(), "proof": blank_proof},
         ):
             with self.subTest(fields=list(change)), patch.dict(slider, change):
                 self.rejected()
@@ -1168,8 +1168,38 @@ class GeneratorCaptureTests(unittest.TestCase):
         rows = [pixels[i:i + stride] for i in range(0, len(pixels), stride)]
         interior = b"".join(row[8:-16] for row in rows[3:-3])
         rect = endpoint["before"]["slider"]
-        slider["sample"] = self.sample("slider", rect, 8, interior)
+        slider["proof"] = self.proof("slider", rect, 8, interior)
         self.rejected()
+
+    def test_overlay_visible_in_both_composited_captures_cannot_supply_provenance(self):
+        endpoint = self.pair[0]
+        slider = endpoint["slider"]
+        stride = slider["width"] * 4
+        displayed = bytearray(base64.b64decode(slider["pixels"]))
+        displayed[10 * stride + 40:10 * stride + 44] = b"\x20\x40\x60\xff"
+        contaminated = base64.b64encode(displayed).decode()
+        with patch.dict(slider, pixels=contaminated):
+            self.rejected()
+            legacy = deepcopy(self.pair)
+            for old in legacy:
+                for key in ("slider", "stepper"):
+                    control = old[key]
+                    data = base64.b64decode(control["pixels"])
+                    stride = control["width"] * 4
+                    rows = [data[i + 12:i + stride - 12] for i in range(0, len(data), stride)]
+                    coordinates = ":".join(map(str, old["before"][key]))
+                    prefix = f"{capture.binding()}:{old['length']}:{key}:{coordinates}:".encode()
+                    control["sample"] = hashlib.sha256(prefix + b"".join(rows[3:-3])).hexdigest()
+                    del control["proof"]
+            with patch.object(self, "pair", legacy):
+                self.rejected()
+
+    def test_isolated_proof_cannot_be_rebound_to_another_control_or_endpoint(self):
+        low, high = self.pair
+        slider = low["slider"]
+        for proof in (low["stepper"]["proof"], high["slider"]["proof"], slider["proof"].replace(":1680:", ":1681:")):
+            with patch.dict(slider, proof=proof):
+                self.rejected()
 
     def test_capture_diagnostics_only_report_known_stages_and_lengths(self):
         widths.report_capture_stages(

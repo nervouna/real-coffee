@@ -128,20 +128,38 @@ struct iOSGeneratorView: View {
         }
     }
 
+    private var lengthStepper: some View {
+        Stepper("Length: \(viewModel.length)", value: $viewModel.length, in: 8...128)
+            .accessibilityIdentifier("generatorLengthStepper")
+    }
+
+    private var lengthSlider: some View {
+        Slider(
+            value: Binding(
+                get: { Double(viewModel.length) },
+                set: { viewModel.length = Int($0.rounded()) }
+            ),
+            in: 8...64,
+            step: 1
+        )
+        .accessibilityIdentifier("generatorLengthSlider")
+    }
+
     @ViewBuilder
     private var passwordControls: some View {
         Section("Length") {
-            Stepper("Length: \(viewModel.length)", value: $viewModel.length, in: 8...128)
-                .accessibilityIdentifier("generatorLengthStepper")
-            Slider(
-                value: Binding(
-                    get: { Double(viewModel.length) },
-                    set: { viewModel.length = Int($0.rounded()) }
-                ),
-                in: 8...64,
-                step: 1
-            )
-            .accessibilityIdentifier("generatorLengthSlider")
+            #if DEBUG && targetEnvironment(simulator)
+            if let binding = iOSGeneratorReviewFixture.binding {
+                iOSGeneratorReviewControl(content: lengthStepper, kind: .stepper, binding: binding, length: viewModel.length)
+                iOSGeneratorReviewControl(content: lengthSlider, kind: .slider, binding: binding, length: viewModel.length)
+            } else {
+                lengthStepper
+                lengthSlider
+            }
+            #else
+            lengthStepper
+            lengthSlider
+            #endif
         }
         .onChange(of: viewModel.length) { _, _ in viewModel.regenerate() }
 
