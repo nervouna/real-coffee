@@ -2054,3 +2054,93 @@ fn sync_if_changed_reports_unchanged_without_a_sync_request_and_synced_after_a_c
     assert_eq!(sync_requests(), before + 2);
     assert_eq!(engine.status(), FfiVaultStatus::Locked);
 }
+
+#[test]
+fn dotenv_utf8_ranges_preserve_source_and_copy_forms() {
+    fn slice<'a>(source: &'a str, range: &FfiUtf8Range) -> &'a str {
+        let start = usize::try_from(range.start).unwrap();
+        let end = usize::try_from(range.end_exclusive).unwrap();
+        &source[start..end]
+    }
+
+    for newline in ["\n", "\r\n"] {
+        for ending in ["", newline] {
+            let value = format!(" 🫖e\u{301}{newline}#茶=${{HOST}}\\\" ");
+            let source =
+                format!("\u{feff}# 前{newline}export\tK \t= \"{value}\" # 後{newline}Z={ending}");
+            let analysis = analyze_dotenv(source.clone());
+            assert_eq!(analysis.kind, FfiDotenvKind::Complete);
+            assert!(analysis.diagnostics.is_empty());
+            assert_eq!(analysis.occurrences.len(), 2);
+            let first = &analysis.occurrences[0];
+            assert_eq!(first.line, 2);
+            assert_eq!(
+                slice(&source, first.export_prefix.as_ref().unwrap()),
+                "export"
+            );
+            assert_eq!(slice(&source, &first.value), value);
+            let assignment = [
+                slice(&source, &first.name),
+                slice(&source, &first.equals),
+                slice(&source, &first.value_token),
+            ]
+            .concat();
+            assert_eq!(assignment, format!("K=\"{value}\""));
+            assert_eq!(slice(&source, &analysis.comments[0]), "# 前");
+            assert_eq!(slice(&source, &analysis.comments[1]), "# 後");
+            let last = &analysis.occurrences[1];
+            assert_eq!(last.line, 4);
+            assert_eq!(slice(&source, &last.value), "");
+            assert_eq!(slice(&source, &last.value_token), "");
+            let end = usize::try_from(last.value_token.end_exclusive).unwrap();
+            assert_eq!(&source[end..], ending);
+
+            let spans = [
+                &analysis.comments[0],
+                first.export_prefix.as_ref().unwrap(),
+                &first.name,
+                &first.equals,
+                &first.value_token,
+                &analysis.comments[1],
+                &last.name,
+                &last.equals,
+                &last.value_token,
+            ];
+            let mut rebuilt = String::new();
+            let mut cursor = 0;
+            for span in spans {
+                let start = usize::try_from(span.start).unwrap();
+                rebuilt.push_str(&source[cursor..start]);
+                rebuilt.push_str(slice(&source, span));
+                cursor = usize::try_from(span.end_exclusive).unwrap();
+            }
+            rebuilt.push_str(&source[cursor..]);
+            assert_eq!(rebuilt.as_bytes(), source.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn dotenv_diagnostics_and_debug_contain_only_metadata() {
+    let analysis = analyze_dotenv(
+        "TEST_NAME=synthetic-one # private-note\nTEST_NAME=synthetic-two\nBAD-NAME=synthetic-three"
+            .to_owned(),
+    );
+    assert_eq!(analysis.kind, FfiDotenvKind::Invalid);
+    let issues: Vec<_> = analysis
+        .diagnostics
+        .iter()
+        .map(|d| (d.line, d.kind))
+        .collect();
+    assert_eq!(
+        issues,
+        [
+            (2, FfiDotenvDiagnosticKind::DuplicateName),
+            (3, FfiDotenvDiagnosticKind::InvalidName)
+        ]
+    );
+    let debug = format!("{analysis:?}");
+    for marker in ["TEST_NAME", "BAD-NAME", "synthetic", "private-note"] {
+        assert!(!debug.contains(marker));
+    }
+}

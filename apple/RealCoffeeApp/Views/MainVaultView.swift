@@ -375,23 +375,7 @@ private struct VaultItemRow: View {
                 .help(ApiCredentialPresentation.typeTitle(of: item))
                 .accessibilityLabel(ApiCredentialPresentation.typeTitle(of: item))
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(item.name)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                    if item.favorite {
-                        Image(systemName: "star.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.yellow)
-                    }
-                }
-
-                Text(subtitle ?? " ")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            VaultRowLabel(item: item, subtitle: subtitle, subtitleStyle: .secondary)
 
             Spacer()
 
