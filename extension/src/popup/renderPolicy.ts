@@ -15,6 +15,7 @@ export function isOnlyTotpChanged(prev: PopupState | null, next: PopupState): bo
     prev.selectedItem === next.selectedItem &&
     prev.itemFormMode === next.itemFormMode &&
     prev.reprompt === next.reprompt &&
+    prev.cardConsent === next.cardConsent &&
     prev.totpByItemId !== next.totpByItemId
   );
 }

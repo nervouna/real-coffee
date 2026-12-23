@@ -1,3 +1,4 @@
+import type { CardField, CardValue } from "./card.ts";
 import type {
   ExtensionSettings,
   NewApiCredential,
@@ -40,7 +41,7 @@ export interface PendingCapture extends PendingCaptureInput {
 }
 
 export type RuntimeRequest =
-  | { type: "vault:getStatus" }
+  | { type: "vault:getStatus"; cardFill?: true }
   | { type: "vault:getSettings" }
   | { type: "vault:updateSettings"; settings: Partial<ExtensionSettings> }
   | {
@@ -55,6 +56,9 @@ export type RuntimeRequest =
   | { type: "vault:unlockWithBiometrics"; reason?: string }
   | { type: "vault:lock" }
   | { type: "vault:requestQuickFill" }
+  | { type: "vault:inlineCards"; anchor: CardField }
+  | { type: "vault:chooseInlineCard"; menu: string }
+  | { type: "vault:receiveInlineCard"; delivery: string; fields: CardField[] }
   | { type: "vault:sync" }
   | { type: "vault:listItemsForUri"; uri: string; matchMode?: UriMatchMode }
   | { type: "vault:listPasskeyTargets"; uri: string }
@@ -102,7 +106,7 @@ export type RuntimeRequest =
   | { type: "clipboard:clear" };
 
 export type RuntimeResultMap = {
-  "vault:getStatus": VaultStatus;
+  "vault:getStatus": VaultStatus & { cardSession?: string };
   "vault:getSettings": ExtensionSettings;
   "vault:updateSettings": ExtensionSettings;
   "vault:signIn": SignInResult;
@@ -111,6 +115,9 @@ export type RuntimeResultMap = {
   "vault:unlockWithBiometrics": VaultStatus;
   "vault:lock": VaultStatus;
   "vault:requestQuickFill": { frameIds: number[] };
+  "vault:inlineCards": { menu: string } | null;
+  "vault:chooseInlineCard": { filled: number; reprompt?: true };
+  "vault:receiveInlineCard": CardValue[];
   "vault:sync": SyncResult;
   "vault:listItemsForUri": { items: VaultItemSummary[] };
   "vault:listPasskeyTargets": { items: VaultItemSummary[] };

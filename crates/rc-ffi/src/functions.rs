@@ -1,10 +1,10 @@
 use crate::error::FfiError;
 use crate::types::{
     FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCreatePasskeyRequest,
-    FfiCreatePasskeyResult, FfiFrecencyEntry, FfiPassphraseOptions, FfiPasswordAssessment,
-    FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiSshKeyMaterial, FfiTotpCode,
-    FfiUriMatchMode, FfiVaultFido2Credential, FfiVaultField, FfiVaultItem, FfiVaultLogin,
-    FfiVaultPasskeyEntry, FfiWatchtowerReport, NewFfiVaultItem,
+    FfiCreatePasskeyResult, FfiDotenvAnalysis, FfiFrecencyEntry, FfiPassphraseOptions,
+    FfiPasswordAssessment, FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiSshKeyMaterial,
+    FfiTotpCode, FfiUriMatchMode, FfiVaultFido2Credential, FfiVaultField, FfiVaultItem,
+    FfiVaultLogin, FfiVaultPasskeyEntry, FfiWatchtowerReport, NewFfiVaultItem,
 };
 use rc_core::generator::{PassphraseOptions, PasswordOptions};
 use rc_core::model::{
@@ -244,4 +244,11 @@ pub fn verify_passkey_signature(
         &signature,
     )
     .map_err(FfiError::from)
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn analyze_dotenv(source: String) -> FfiDotenvAnalysis {
+    let source = SecretString::from(source);
+    rc_core::dotenv::analyze(source.expose_secret()).into()
 }
