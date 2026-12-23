@@ -100,19 +100,25 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     private struct ControlPixels: Encodable {
         let raster: Data
         let proof: String
+        let axProof: String
 
         init?(key: String, geometry: ReviewGeometry, binding: String, length: Int) {
+            let frames = geometry.pixelFrames
             guard let value = geometry.proofs[key], value.utf8.count <= 60_256,
-                  let host = geometry.pixelFrames["\(key)-host"] else { return nil }
-            let coordinates = host.map { String($0) }.joined(separator: ":")
-            let prefix = "isolated-v2:\(binding):\(length):\(key):\(coordinates):"
+                  let host = frames["\(key)-host"], let control = frames[key] else { return nil }
+            let hostCoordinates = host.map { String($0) }.joined(separator: ":")
+            let prefix = "isolated-v2:\(binding):\(length):\(key):\(hostCoordinates):"
             guard value.hasPrefix(prefix) else { return nil }
             let fields = value.dropFirst(prefix.count).split(separator: ":", omittingEmptySubsequences: false)
             guard fields.count == 2, fields[0].utf8.count == 64, fields[1].utf8.count <= 60_000,
                   let raster = Data(base64Encoded: String(fields[1])), (1...45_000).contains(raster.count),
                   fields[0] == iOSGeneratorStableLayoutTests.digest(Data(prefix.utf8) + raster) else { return nil }
+            let proof = prefix + String(fields[0])
+            let axCoordinates = control.map { String($0) }.joined(separator: ":")
+            let envelope = "ui-ax-v1:\(axCoordinates):\(hostCoordinates):\(proof):"
             self.raster = raster
-            proof = prefix + String(fields[0])
+            self.proof = proof
+            axProof = iOSGeneratorStableLayoutTests.digest(Data(envelope.utf8) + raster)
         }
     }
 
@@ -151,14 +157,14 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 report("geometry")
                 return nil
             }
-            guard let stepper = ControlPixels(key: "stepper", geometry: before, binding: binding, length: length),
-                  let slider = ControlPixels(key: "slider", geometry: before, binding: binding, length: length) else {
-                report("pixels")
-                return nil
-            }
             guard let snapshot = try? GeneratorSnapshot(app), app.state == .runningForeground,
                   let after = snapshot.reviewGeometry(layout), after == before, liveControlsMatch(layout) else {
                 report("unstable")
+                return nil
+            }
+            guard let stepper = ControlPixels(key: "stepper", geometry: before, binding: binding, length: length),
+                  let slider = ControlPixels(key: "slider", geometry: before, binding: binding, length: length) else {
+                report("pixels")
                 return nil
             }
             report("captured")

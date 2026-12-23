@@ -1024,15 +1024,23 @@ class GeneratorCaptureTests(unittest.TestCase):
         self.missing = False
 
     def tearDown(self):
+        log = self.log.getvalue()
         for text in ("private", self.primary, self.suffix, capture.binding()):
-            self.assertNotIn(text, self.log.getvalue())
+            self.assertNotIn(text, log)
+        for endpoint in self.pair:
+            for key in ("slider", "stepper"):
+                for field in ("proof", "axProof", "raster"):
+                    self.assertNotIn(endpoint[key][field], log)
 
-    def raster_record(self, key, rect, length, compressed):
-        coordinates = ":".join(map(str, rect))
-        prefix = f"isolated-v2:{capture.binding()}:{length}:{key}:{coordinates}:"
+    def raster_record(self, key, geometry, length, compressed):
+        host = ":".join(map(str, geometry[f"{key}-host"]))
+        control = ":".join(map(str, geometry[key]))
+        prefix = f"isolated-v2:{capture.binding()}:{length}:{key}:{host}:"
+        proof = prefix + hashlib.sha256(prefix.encode() + compressed).hexdigest()
         return {
             "raster": base64.b64encode(compressed).decode(),
-            "proof": prefix + hashlib.sha256(prefix.encode() + compressed).hexdigest(),
+            "proof": proof,
+            "axProof": hashlib.sha256(f"ui-ax-v1:{control}:{host}:{proof}:".encode() + compressed).hexdigest(),
         }
 
     def control(self, key, geometry, length):
@@ -1046,7 +1054,7 @@ class GeneratorCaptureTests(unittest.TestCase):
         rows[line] = rows[line][:4 * mark] + b"\0\0\0\xff" + rows[line][4 * (mark + 1):]
         outside_ax = 5
         rows[0] = rows[0][:4 * outside_ax] + b"\x33\x33\x33\xff" + rows[0][4 * (outside_ax + 1):]
-        return self.raster_record(key, geometry[f"{key}-host"], length, zlib.compress(b"".join(rows), wbits=-15))
+        return self.raster_record(key, geometry, length, zlib.compress(b"".join(rows), wbits=-15))
 
     def endpoint(self, length, shift):
         geometry = {
@@ -1190,7 +1198,6 @@ class GeneratorCaptureTests(unittest.TestCase):
 
     def test_correct_digest_cannot_rescue_corrupt_oversized_or_invisible_rasters(self):
         endpoint = self.pair[0]
-        rect = endpoint["before"]["slider-host"]
         compressed = base64.b64decode(endpoint["slider"]["raster"])
         pixels = zlib.decompress(compressed, wbits=-15)
         invalid_rasters = (
@@ -1200,7 +1207,8 @@ class GeneratorCaptureTests(unittest.TestCase):
         invalid_streams = [b"not a deflate stream", compressed[:-1], compressed + compressed, b"\0" * 45001]
         invalid_streams.extend(zlib.compress(raster, wbits=-15) for raster in invalid_rasters)
         for invalid in invalid_streams:
-            with self.subTest(size=len(invalid)), patch.dict(endpoint, slider=self.raster_record("slider", rect, 8, invalid)):
+            record = self.raster_record("slider", endpoint["before"], 8, invalid)
+            with self.subTest(size=len(invalid)), patch.dict(endpoint, slider=record):
                 self.rejected()
 
     def test_independent_ax_geometry_rejects_moved_or_clipped_hosts(self):
@@ -1212,10 +1220,11 @@ class GeneratorCaptureTests(unittest.TestCase):
             self.rejected()
         clipped = [108, 1681, 1098, 1795]
         compressed = base64.b64decode(endpoint["slider"]["raster"])
+        geometry = {**endpoint["before"], "slider-host": clipped}
         with (
             patch.dict(endpoint["before"], {"slider-host": clipped}),
             patch.dict(endpoint["after"], {"slider-host": clipped}),
-            patch.dict(endpoint, slider=self.raster_record("slider", clipped, 8, compressed)),
+            patch.dict(endpoint, slider=self.raster_record("slider", geometry, 8, compressed)),
         ):
             self.rejected()
 
@@ -1225,6 +1234,48 @@ class GeneratorCaptureTests(unittest.TestCase):
         for proof in (low["stepper"]["proof"], high["slider"]["proof"], slider["proof"].replace(":1674:", ":1675:")):
             with patch.dict(slider, proof=proof):
                 self.rejected()
+
+    def test_ax_envelope_rejects_rebinding_either_control_on_either_axis(self):
+        for endpoint in self.pair:
+            for key in ("slider", "stepper"):
+                for dx, dy in ((1, 0), (0, 1)):
+                    for region in (key, f"{key}-host"):
+                        left, top, right, bottom = endpoint["before"][region]
+                        shift = {region: [left + dx, top + dy, right + dx, bottom + dy]}
+                        with (
+                            self.subTest(length=endpoint["length"], region=region, dx=dx, dy=dy),
+                            patch.dict(endpoint["before"], shift),
+                            patch.dict(endpoint["after"], shift),
+                        ):
+                            current = endpoint[key]
+                            compressed = base64.b64decode(current["raster"])
+                            record = self.raster_record(key, endpoint["before"], endpoint["length"], compressed)
+                            with patch.dict(endpoint, {key: {**record, "axProof": current["axProof"]}}):
+                                self.rejected()
+
+    def test_ax_envelope_rejects_substitution_and_stale_pairs_with_current_app_proofs(self):
+        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="1"):
+            stale = [self.endpoint(8, 0), self.endpoint(128, 12)]
+        low, high = self.pair
+        for endpoint, other, expired in ((low, high, stale[0]), (high, low, stale[1])):
+            for key, different in (("slider", "stepper"), ("stepper", "slider")):
+                control = endpoint[key]
+                app_only = {field: control[field] for field in ("raster", "proof")}
+                with patch.dict(endpoint, {key: app_only}):
+                    self.rejected()
+                for invalid in (other[key]["axProof"], endpoint[different]["axProof"], expired[key]["axProof"], "private"):
+                    with self.subTest(length=endpoint["length"], key=key), patch.dict(control, axProof=invalid):
+                        self.rejected()
+                compressed = base64.b64decode(other[key]["raster"])
+                record = self.raster_record(key, endpoint["before"], endpoint["length"], compressed)
+                with patch.dict(endpoint, {key: {**record, "axProof": control["axProof"]}}):
+                    self.rejected()
+        current_proofs_with_stale_ax = deepcopy(self.pair)
+        for endpoint, expired in zip(current_proofs_with_stale_ax, stale):
+            for key in ("slider", "stepper"):
+                endpoint[key]["axProof"] = expired[key]["axProof"]
+        with patch.object(self, "pair", current_proofs_with_stale_ax):
+            self.rejected()
 
     def test_capture_diagnostics_only_report_known_stages_and_lengths(self):
         widths.report_capture_stages(

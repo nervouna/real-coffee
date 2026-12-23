@@ -98,15 +98,18 @@ def control_pixels(endpoint, key):
     image = endpoint[key]
     geometry = endpoint["before"]
     rect = geometry[f"{key}-host"]
-    require(set(image) == {"raster", "proof"})
-    coordinates = ":".join(map(str, rect))
-    prefix = f"isolated-v2:{endpoint['binding']}:{endpoint['length']}:{key}:{coordinates}:"
+    require(set(image) == {"raster", "proof", "axProof"})
+    host = ":".join(map(str, rect))
+    prefix = f"isolated-v2:{endpoint['binding']}:{endpoint['length']}:{key}:{host}:"
     proof = image["proof"]
     require(isinstance(proof, str) and re.fullmatch(re.escape(prefix) + r"[0-9a-f]{64}", proof))
     require(isinstance(image["raster"], str) and len(image["raster"]) <= MAX_COMPRESSED * 4 // 3)
     compressed = base64.b64decode(image["raster"], validate=True)
     require(0 < len(compressed) <= MAX_COMPRESSED)
     require(proof == prefix + hashlib.sha256(prefix.encode() + compressed).hexdigest())
+    control = ":".join(map(str, geometry[key]))
+    envelope = f"ui-ax-v1:{control}:{host}:{proof}:"
+    require(image["axProof"] == hashlib.sha256(envelope.encode() + compressed).hexdigest())
     left, top, right, bottom = rect
     rows = isolated_rows(compressed, right - left, bottom - top)
     ax_left, ax_top, ax_right, ax_bottom = geometry[key]
