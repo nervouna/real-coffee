@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import generator_widths as widths
 import hosted
@@ -417,7 +417,7 @@ private extension iOSSelectedChipVisibleTests {
                     return subprocess.CompletedProcess([], other, b"private")
 
                 build.side_effect = execute
-                activities.side_effect = [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
+                activities.side_effect = [b"[]"] + [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
                 self.assertEqual(widths.dispatch(["--hosted"]), first or other)
                 prepare.assert_called_once()
                 self.assertEqual(len(results), 2)
@@ -425,7 +425,8 @@ private extension iOSSelectedChipVisibleTests {
                 self.assertTrue(primary.is_dir())
                 self.assertFalse(results[1].exists())
                 self.assertEqual([call.args[0][-1] for call in collect.call_args_list], results)
-                self.assertEqual([call.args[0] for call in activities.call_args_list], [primary] * 3 + [results[1]] * 3)
+                self.assertEqual(activities.call_args_list[0], call(primary, widths.FILTER_EDGE_CASE))
+                self.assertEqual([call.args[0] for call in activities.call_args_list[1:]], [primary] * 3 + [results[1]] * 3)
                 self.assertEqual(self.outputs.read_text().splitlines(), ["review=true", "width=402"])
                 self.assertIn(f"xcodebuild exit {first}", log.getvalue())
                 self.assertIn(f"xcodebuild exit {other}", log.getvalue())
