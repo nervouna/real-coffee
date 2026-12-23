@@ -13,7 +13,9 @@ from select import select
 from uuid import UUID
 from xml.parsers.expat import ExpatError
 
+import generator_capture
 import hosted_apple
+from generator_capture import unique_fields
 
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
 BOOT_TIMEOUT = 180
@@ -153,13 +155,6 @@ def reject(reason):
     raise ValueError(reason)
 
 
-def unique_fields(fields):
-    record = dict(fields)
-    if len(record) != len(fields):
-        raise ValueError("Duplicate field")
-    return record
-
-
 def verified_tests(result, phone, model):
     if result.is_symlink() or not result.is_dir():
         reject("Missing test result")
@@ -294,7 +289,14 @@ def xcodebuild(command, *, hosted=False):
     started = time.monotonic()
     try:
         output = subprocess.DEVNULL if action == "build-for-testing" else subprocess.PIPE
-        process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT)
+        options = {}
+        key = "TEST_RUNNER_RC_GENERATOR_REVIEW"
+        if hosted and action == "test" and "RealCoffeeiOS" in command:
+            options["env"] = {**os.environ, key: generator_capture.binding()}
+        elif key in os.environ:
+            options["env"] = os.environ.copy()
+            del options["env"][key]
+        process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, **options)
     except OSError:
         print(f"xcodebuild {action} failed after {time.monotonic() - started:.3f}s")
         raise
@@ -785,8 +787,53 @@ def main(*, hosted=False):
     return status or other
 
 
+def generator_images():
+    phone = os.environ["PRIMARY"]
+    validate_phone(phone)
+    if os.environ["PRIMARY_WIDTH"] != "402":
+        raise ValueError("Unexpected primary width")
+    result = hosted_apple.primary_result()
+    nodes = verified_tests(result, phone, PRIMARY_MODEL)
+    bundles = [node for node in walk(nodes) if node["nodeType"] == "UI test bundle" and node["name"] == UI]
+    cases = [node for node in walk(nodes) if node.get("nodeIdentifier") == LENGTH_CASE]
+    if len(bundles) != 1 or len(cases) != 1 or not any(node is cases[0] for node in walk(bundles)):
+        raise ValueError("Missing or ambiguous length case")
+    case = cases[0]
+    if case["nodeType"] != "Test Case" or case.get("result") != "Passed":
+        raise ValueError("Unverified length case")
+    hosted_apple.require_consistent_pass(case, UI)
+    with tempfile.TemporaryDirectory(dir=result.parent) as temp:
+        directory = Path(temp) / "export"
+        subprocess.run([
+            "xcrun", "xcresulttool", "export", "attachments", "--path", result,
+            "--test-id", LENGTH_CASE, "--output-path", directory,
+        ], check=True, capture_output=True)
+        pair = generator_capture.read_pair(directory, LENGTH_CASE)
+        return generator_capture.render_pair(pair)
+
+
+def review_generator():
+    created = []
+    try:
+        low, high = generator_images()
+        for length, image in ((8, low), (128, high)):
+            path = Path(os.environ["REVIEW_DIR"]) / f"generator-length-{length}.png"
+            with path.open("xb") as output:
+                created.append(path)
+                output.write(image)
+    except EVIDENCE_ERRORS:
+        for path in created:
+            path.unlink()
+        hosted_apple.report("Missing or invalid primary generator control evidence")
+        return 1
+    hosted_apple.report(f"{LENGTH_CASE} {PRIMARY_MODEL} 402 pt at 3x, shared origin, lengths 8 and 128")
+    return 0
+
+
 def dispatch(arguments):
     try:
+        if arguments == ["review-generator"]:
+            return review_generator()
         if arguments == ["prepare"]:
             prepare_primary()
             return 0

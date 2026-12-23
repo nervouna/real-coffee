@@ -50,7 +50,7 @@ jobs:
             exit 0
           fi
           files="$(git diff --name-only --no-renames "${from}" "${to}")"
-          if grep -Eq '^(apple/.*Generator|crates/.*generator|scripts/(check|generator_widths\.py)$|\.github/workflows/apple\.yml$)' <<< "${files}"; then
+          if grep -Eq '^(apple/.*Generator|crates/.*generator|scripts/(check|generator_(widths|capture)\.py)$|\.github/workflows/apple\.yml$)' <<< "${files}"; then
             echo "generator=true" >> "$GITHUB_OUTPUT"
           else
             echo "generator=false" >> "$GITHUB_OUTPUT"
@@ -176,7 +176,17 @@ jobs:
           test -s "$REVIEW_DIR/summary.txt"
           test -s "$REVIEW_DIR/filter-bar-rest.png"
           test -s "$REVIEW_DIR/filter-bar-scrolled.png"
-      - name: Upload reviewed fields and filter bar only
+      - name: Require both primary generator controls
+        id: generator_review
+        if: ${{ !cancelled() && steps.review.outcome == 'success' }}
+        env:
+          PRIMARY: ${{ steps.sim.outputs.udid }}
+          PRIMARY_WIDTH: ${{ steps.ios_tests.outputs.width }}
+        run: |
+          python3 -Bu scripts/generator_widths.py review-generator
+          test -s "$REVIEW_DIR/generator-length-8.png"
+          test -s "$REVIEW_DIR/generator-length-128.png"
+      - name: Upload reviewed fields, filter bar and eligible generator controls
         if: ${{ !cancelled() && steps.review.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -187,3 +197,5 @@ jobs:
             ${{ runner.temp }}/review/summary.txt
             ${{ runner.temp }}/review/filter-bar-rest.png
             ${{ runner.temp }}/review/filter-bar-scrolled.png
+            ${{ steps.generator_review.outcome == 'success' && format('{0}/review/generator-length-8.png', runner.temp) || '' }}
+            ${{ steps.generator_review.outcome == 'success' && format('{0}/review/generator-length-128.png', runner.temp) || '' }}

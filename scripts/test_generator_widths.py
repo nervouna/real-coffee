@@ -1191,7 +1191,17 @@ class WorkflowTests(unittest.TestCase):
           test -s "$REVIEW_DIR/summary.txt"
           test -s "$REVIEW_DIR/filter-bar-rest.png"
           test -s "$REVIEW_DIR/filter-bar-scrolled.png"
-      - name: Upload reviewed fields and filter bar only
+      - name: Require both primary generator controls
+        id: generator_review
+        if: ${{ !cancelled() && steps.review.outcome == 'success' }}
+        env:
+          PRIMARY: ${{ steps.sim.outputs.udid }}
+          PRIMARY_WIDTH: ${{ steps.ios_tests.outputs.width }}
+        run: |
+          python3 -Bu scripts/generator_widths.py review-generator
+          test -s "$REVIEW_DIR/generator-length-8.png"
+          test -s "$REVIEW_DIR/generator-length-128.png"
+      - name: Upload reviewed fields, filter bar and eligible generator controls
         if: ${{ !cancelled() && steps.review.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -1202,6 +1212,8 @@ class WorkflowTests(unittest.TestCase):
             ${{ runner.temp }}/review/summary.txt
             ${{ runner.temp }}/review/filter-bar-rest.png
             ${{ runner.temp }}/review/filter-bar-scrolled.png
+            ${{ steps.generator_review.outcome == 'success' && format('{0}/review/generator-length-8.png', runner.temp) || '' }}
+            ${{ steps.generator_review.outcome == 'success' && format('{0}/review/generator-length-128.png', runner.temp) || '' }}
 """)
 
     def test_hosted_execution_runs_once_and_checks_the_revision_before_review(self):

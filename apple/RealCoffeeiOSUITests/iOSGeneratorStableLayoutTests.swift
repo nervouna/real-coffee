@@ -1,3 +1,5 @@
+import CryptoKit
+import UIKit
 import XCTest
 
 final class iOSGeneratorStableLayoutTests: XCTestCase {
@@ -73,13 +75,100 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         recordPhase(phase, checkpoint: "tab tapped")
     }
 
-    private func attachScreenshot(_ name: String) {
+    private struct ReviewEndpoint: Encodable {
+        let binding: String
+        let length: Int
+        let before: [String: [Int]]
+        let after: [String: [Int]]
+        let stepper: ControlPixels
+        let slider: ControlPixels
+    }
+
+    private struct ControlPixels: Encodable {
+        let width: Int
+        let height: Int
+        let pixels: Data
+        let sample: String
+
+        private static func rgba(_ image: CGImage) -> Data? {
+            let stride = image.width * 4
+            let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            guard let color = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(
+                      data: nil, width: image.width, height: image.height,
+                      bitsPerComponent: 8, bytesPerRow: stride, space: color, bitmapInfo: format
+                  )
+            else { return nil }
+            context.setBlendMode(.copy)
+            let bounds = CGRect(x: 0, y: 0, width: CGFloat(image.width), height: CGFloat(image.height))
+            context.draw(image, in: bounds)
+            guard let bytes = context.data else { return nil }
+            return Data(bytes: bytes, count: stride * image.height)
+        }
+
+        @MainActor
+        init?(_ element: XCUIElement, key: String, rect: [Int], screen: CGImage, binding: String, length: Int) {
+            let frame = CGRect(
+                x: CGFloat(rect[0]), y: CGFloat(rect[1]),
+                width: CGFloat(rect[2] - rect[0]), height: CGFloat(rect[3] - rect[1])
+            )
+            let interior = frame.insetBy(dx: 3, dy: 3)
+            guard !interior.isEmpty, let crop = screen.cropping(to: interior),
+                  let sample = Self.rgba(crop),
+                  let image = element.screenshot().image.cgImage,
+                  let pixels = Self.rgba(image)
+            else { return nil }
+            width = image.width
+            height = image.height
+            self.pixels = pixels
+            let coordinates = rect.map { String($0) }.joined(separator: ":")
+            let prefix = Data("\(binding):\(length):\(key):\(coordinates):".utf8)
+            self.sample = iOSGeneratorStableLayoutTests.digest(prefix + sample)
+        }
+    }
+
+    private static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    @MainActor
+    private func attachScreenshot(_ name: String, length: Int, layout: PasswordLayout) -> ReviewEndpoint? {
         autoreleasepool {
-            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            let screenshot = XCUIScreen.main.screenshot()
+            let attachment = XCTAttachment(screenshot: screenshot)
             attachment.name = name
             attachment.lifetime = .keepAlways
             add(attachment)
+
+            guard let binding = ProcessInfo.processInfo.environment["RC_GENERATOR_REVIEW"],
+                  app.launchArguments == ["-rcUITestFixture"], app.state == .runningForeground,
+                  layout.label == "Length: \(length)", layout.output.value.count == length,
+                  let screen = screenshot.image.cgImage, screen.width == 1206, screen.height == 2622,
+                  let before = layout.snapshot.reviewGeometry(layout),
+                  let stepperRect = before["stepper"], let sliderRect = before["slider"],
+                  let stepper = ControlPixels(
+                      lengthStepper, key: "stepper", rect: stepperRect, screen: screen, binding: binding, length: length
+                  ),
+                  let slider = ControlPixels(
+                      lengthSlider, key: "slider", rect: sliderRect, screen: screen, binding: binding, length: length
+                  ),
+                  let snapshot = try? GeneratorSnapshot(app), app.state == .runningForeground,
+                  let after = snapshot.reviewGeometry(layout), after == before
+            else { return nil }
+            return ReviewEndpoint(
+                binding: binding, length: length, before: before, after: after,
+                stepper: stepper, slider: slider
+            )
         }
+    }
+
+    private func attachReview(_ low: ReviewEndpoint?, _ high: ReviewEndpoint?) throws {
+        guard let low, let high else { return }
+        let data = try JSONEncoder().encode([low, high])
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+        attachment.name = "review-generator-\(Self.digest(data))"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     @MainActor
@@ -127,6 +216,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     private struct GeneratorSnapshot {
+        let root: any XCUIElementSnapshot
         let frame: CGRect
         var passwordSegments = [any XCUIElementSnapshot]()
         var sliders = [any XCUIElementSnapshot]()
@@ -142,6 +232,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
         init(_ app: XCUIApplication) throws {
             let root = try app.snapshot()
+            self.root = root
             frame = root.frame
             var pending = root.children
             while let element = pending.popLast() {
@@ -168,6 +259,43 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                     break
                 }
             }
+        }
+
+        func reviewGeometry(_ layout: PasswordLayout) -> [String: [Int]]? {
+            guard frame == CGRect(x: 0, y: 0, width: 402, height: 874),
+                  outputs.count == 1, let output = outputs.first,
+                  output.value as? String == layout.output.value,
+                  buttons.count == 1, let button = buttons.first,
+                  sliders.count == 1, let slider = sliders.first,
+                  steppers.count == 1, let stepper = steppers.first,
+                  slider.identifier == "generatorLengthSlider", slider.frame == layout.slider,
+                  stepper.identifier == "generatorLengthStepper", stepper.frame == layout.stepper,
+                  stepper.label == layout.label, slider.frame.intersection(stepper.frame).isEmpty
+            else { return nil }
+
+            var pending = root.children
+            while let element = pending.popLast() {
+                if element.elementType == .slider && element.identifier == "generatorLengthSlider" { continue }
+                if element.elementType == .stepper && element.identifier == "generatorLengthStepper" { continue }
+                if [.alert, .sheet, .keyboard].contains(element.elementType) { return nil }
+                let children = element.children
+                pending.append(contentsOf: children)
+                guard children.isEmpty, !element.frame.isEmpty else { continue }
+                if !element.frame.intersection(slider.frame).isEmpty { return nil }
+                if !element.frame.intersection(stepper.frame).isEmpty { return nil }
+            }
+
+            var regions = [String: [Int]]()
+            let frames = [
+                "screen": frame, "output": output.frame, "regenerate": button.frame,
+                "slider": slider.frame, "stepper": stepper.frame
+            ]
+            for (name, rect) in frames {
+                guard !rect.isEmpty, frame.contains(rect) else { return nil }
+                let pixels = rect.applying(CGAffineTransform(scaleX: 3, y: 3)).integral
+                regions[name] = [Int(pixels.minX), Int(pixels.minY), Int(pixels.maxX), Int(pixels.maxY)]
+            }
+            return regions
         }
 
         func single(_ matches: [any XCUIElementSnapshot], _ name: String) throws -> any XCUIElementSnapshot {
@@ -225,6 +353,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     private struct PasswordLayout {
+        let snapshot: GeneratorSnapshot
         let slider: CGRect
         let stepper: CGRect
         let label: String
@@ -235,6 +364,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
 
         init(_ snapshot: GeneratorSnapshot) throws {
+            self.snapshot = snapshot
             slider = try snapshot.single(snapshot.sliders, "generatorLengthSlider").frame
             let control = try snapshot.single(snapshot.steppers, "generatorLengthStepper")
             stepper = control.frame
@@ -341,13 +471,13 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let minimum = try setLength(8, from: controls)
         let short = minimum.offsets
         recordPhase("length capture-8")
-        attachScreenshot("generator-length-8")
+        let low = attachScreenshot("generator-length-8", length: 8, layout: minimum)
 
         recordPhase("length maximum")
         var layout = try setLength(128, from: minimum)
         let long = layout.offsets
         recordPhase("length capture-128")
-        attachScreenshot("generator-length-max")
+        let high = attachScreenshot("generator-length-max", length: 128, layout: layout)
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
         XCTAssertEqual(long.stepper, short.stepper, accuracy: 0.5)
         XCTAssertEqual(long.height, short.height, accuracy: 0.5)
@@ -367,6 +497,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             XCTAssertEqual(after.height, short.height, accuracy: 0.5, "regeneration \(attempt)")
         }
         recordPhase("length complete")
+        try attachReview(low, high)
     }
 
     @MainActor

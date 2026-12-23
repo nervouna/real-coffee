@@ -1,12 +1,18 @@
+import base64
+import hashlib
 import io
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import unittest
+import zlib
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import call, patch
 
+import generator_capture as capture
 import generator_widths as widths
 import hosted
 import hosted_apple as apple
@@ -236,7 +242,10 @@ class ResultTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.outputs = Path(directory.name) / "outputs"
-        environment = patch.dict(os.environ, GITHUB_OUTPUT=str(self.outputs))
+        environment = patch.dict(
+            os.environ, GITHUB_OUTPUT=str(self.outputs), GITHUB_RUN_ID="1234", GITHUB_RUN_ATTEMPT="2",
+            GITHUB_SHA="a" * 40,
+        )
         environment.start()
         self.addCleanup(environment.stop)
         self.output = io.StringIO()
@@ -411,8 +420,10 @@ private extension iOSSelectedChipVisibleTests {
                     result = command[command.index("-resultBundlePath") + 1]
                     results.append(result)
                     if result == primary:
+                        self.assertEqual(options["env"]["TEST_RUNNER_RC_GENERATOR_REVIEW"], capture.binding())
                         collect.return_value = self.make_result(command, self.tests)
                         return subprocess.CompletedProcess([], first, b"private")
+                    self.assertNotIn("TEST_RUNNER_RC_GENERATOR_REVIEW", options.get("env", os.environ))
                     collect.return_value = self.make_result(command, [secondary], phone=self.secondary, model="iPhone 17 Pro Max")
                     return subprocess.CompletedProcess([], other, b"private")
 
@@ -971,6 +982,243 @@ private extension iOSSelectedChipVisibleTests {
             self.assertEqual(apple.finish("RealCoffeeiOS", Path("missing"), 65), 65)
             self.assertNotEqual(apple.finish("RealCoffeeiOS", Path("missing"), 0), 0)
         self.assertNotIn("private value", self.output.getvalue())
+
+
+class GeneratorCaptureTests(unittest.TestCase):
+    primary = "11111111-1111-1111-1111-111111111111"
+    suffix = "_0_BCF7BE1B-06FD-4D53-B1AE-0227DBB4B0E6.json"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.review = self.root / "review"
+        self.review.mkdir()
+        env = patch.dict(
+            os.environ, PRIMARY=self.primary, PRIMARY_WIDTH="402", GITHUB_RUN_ID="1234",
+            GITHUB_RUN_ATTEMPT="2", GITHUB_SHA="a" * 40, RUNNER_TEMP=str(self.root), REVIEW_DIR=str(self.review),
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.result = apple.primary_result()
+        self.result.mkdir(parents=True)
+        self.log = io.StringIO()
+        for name in ("sys.stdout", "sys.stderr"):
+            output = patch(name, self.log)
+            output.start()
+            self.addCleanup(output.stop)
+        reporter = patch("hosted_apple.report", self.log.write)
+        reporter.start()
+        self.addCleanup(reporter.stop)
+        self.bundle = bundle(apple.UI, widths.LENGTH_CASE)
+        self.bundle["nodeType"] = "UI test bundle"
+        self.device = {
+            "deviceId": self.primary, "deviceName": "private", "modelName": "iPhone 17",
+            "osVersion": "26.5", "platform": "iOS Simulator",
+        }
+        self.pair = [self.endpoint(8, 0), self.endpoint(128, 12)]
+        self.case = widths.LENGTH_CASE
+        self.payload = None
+        self.transform = lambda items: items
+        self.error = None
+        self.missing = False
+
+    def tearDown(self):
+        for text in ("private", self.primary, self.suffix, capture.binding()):
+            self.assertNotIn(text, self.log.getvalue())
+
+    def sample(self, key, rect, length, interior):
+        coordinates = ":".join(map(str, rect))
+        prefix = f"{capture.binding()}:{length}:{key}:{coordinates}:"
+        return hashlib.sha256(prefix.encode() + interior).hexdigest()
+
+    def control(self, key, rect, length):
+        x, y, right, bottom = rect
+        width = right - x
+        height = bottom - y
+        rows = [b"\xff" * (4 * width) for _ in range(height)]
+        mark = 16 if length == 8 else width - 17
+        rows[10] = rows[10][:4 * mark] + b"\0\0\0\xff" + rows[10][4 * (mark + 1):]
+        interior = b"".join(row[12:-12] for row in rows[3:-3])
+        return {
+            "width": width, "height": height, "pixels": base64.b64encode(b"".join(rows)).decode(),
+            "sample": self.sample(key, rect, length, interior),
+        }
+
+    def endpoint(self, length, shift):
+        geometry = {
+            "screen": [0, 0, 1206, 2622], "output": [108, 610, 910, 1160],
+            "regenerate": [940, 830, 1050, 940], "stepper": [810, 1530 + shift, 1086, 1632 + shift],
+            "slider": [120, 1680 + shift, 1086, 1782 + shift],
+        }
+        return {
+            "binding": capture.binding(), "length": length, "before": geometry, "after": deepcopy(geometry),
+            "stepper": self.control("stepper", geometry["stepper"], length),
+            "slider": self.control("slider", geometry["slider"], length),
+        }
+
+    def export(self, command, *, check, capture_output):
+        self.assertTrue(check and capture_output)
+        self.assertEqual(command[:-1], [
+            "xcrun", "xcresulttool", "export", "attachments", "--path", self.result,
+            "--test-id", widths.LENGTH_CASE, "--output-path",
+        ])
+        directory = command[-1]
+        directory.mkdir()
+        data = json.dumps(self.pair).encode()
+        digest = hashlib.sha256(data).hexdigest()
+        label = "review-generator-" + digest + self.suffix
+        raw = {"suggestedHumanReadableName": "generator-length-8.png", "exportedFileName": "full.png"}
+        item = {"suggestedHumanReadableName": label, "exportedFileName": "pair.json", "isAssociatedWithFailure": False}
+        manifest = [{"testIdentifier": self.case, "attachments": self.transform([raw, item])}]
+        (directory / "manifest.json").write_text(json.dumps(manifest))
+        (directory / "full.png").write_bytes(b"private")
+        if not self.missing:
+            (directory / "pair.json").write_bytes(self.payload or data)
+        if self.error:
+            raise self.error
+
+    def run_review(self):
+        device = json.dumps({"devices": [self.device], "testNodes": [self.bundle]}).encode()
+        with patch("subprocess.check_output", return_value=device), patch("subprocess.run", side_effect=self.export):
+            return widths.dispatch(["review-generator"])
+
+    def rejected(self):
+        self.assertNotEqual(self.run_review(), 0)
+        self.assertEqual(list(self.review.iterdir()), [])
+
+    def raster(self, length):
+        png = (self.review / f"generator-length-{length}.png").read_bytes()
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        chunks = []
+        remaining = png[8:]
+        while remaining:
+            size, kind = struct.unpack(">I4s", remaining[:8])
+            body = remaining[8:8 + size]
+            self.assertEqual(remaining[8 + size:12 + size], struct.pack(">I", zlib.crc32(kind + body)))
+            chunks.append((kind, body))
+            remaining = remaining[12 + size:]
+        self.assertEqual([kind for kind, _ in chunks], [b"IHDR", b"IDAT", b"IEND"])
+        w, h, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", chunks[0][1])
+        self.assertEqual((w, depth, color, compression, filtering, interlace), (1206, 8, 6, 0, 0, 0))
+        data = zlib.decompress(chunks[1][1])
+        stride = 4 * w + 1
+        self.assertEqual(len(data), stride * h)
+        self.assertEqual(data[::stride], b"\0" * h)
+        return [data[index + 1:index + stride] for index in range(0, len(data), stride)]
+
+    def test_pair_keeps_native_scale_and_known_displacement_on_a_shared_blank_canvas(self):
+        self.assertEqual(self.run_review(), 0)
+        self.assertEqual(sorted(path.name for path in self.review.iterdir()), [
+            "generator-length-128.png", "generator-length-8.png",
+        ])
+        low, high = self.raster(8), self.raster(128)
+        self.assertEqual(len(low), len(high))
+        for rows, endpoint in zip((low, high), self.pair):
+            expected = [bytearray(b"\xee\xee\xee\xff" * 1206) for _ in rows]
+            for control in ("slider", "stepper"):
+                x, y, right, bottom = endpoint["before"][control]
+                pixels = base64.b64decode(endpoint[control]["pixels"])
+                stride = 4 * (right - x)
+                for line in range(3, bottom - y - 3):
+                    source = pixels[line * stride + 12:(line + 1) * stride - 12]
+                    expected[y - 1530 + 24 + line][4 * (x + 3):4 * (right - 3)] = source
+            self.assertTrue(rows == expected)
+
+    def test_unstable_clipped_overlapping_and_non_control_regions_never_leave_the_runner(self):
+        for key, rect in (
+            ("stepper", [810, 1632, 1086, 1734]), ("slider", [-1, 1680, 965, 1782]),
+            ("slider", [120, 1680, 1207, 1782]), ("slider", [120, 2490, 1086, 2592]),
+            ("slider", [120, 1680, 1086, 1680]), ("slider", [120, 1680, 1086, 2140]),
+            ("stepper", [0, 0, 276, 102]), ("stepper", [810, 1530, 1086, 1632.5]),
+            ("output", [108, 610, 910, 1550]), ("regenerate", [940, 1510, 1050, 1620]),
+            ("screen", [0, 0, 1320, 2868]),
+        ):
+            low = self.pair[0]
+            with self.subTest(key=key, rect=rect), patch.dict(low["before"], {key: rect}), patch.dict(low["after"], {key: rect}):
+                self.rejected()
+        low = self.pair[0]
+        shifted = [120, 1681, 1086, 1783]
+        with patch.dict(low["after"], slider=shifted):
+            self.rejected()
+            with patch.dict(low["before"], slider=shifted):
+                self.rejected()
+
+    def test_pixels_must_match_a_unique_interior_in_the_same_screen_capture(self):
+        slider = self.pair[1]["slider"]
+        blank = b"\xff" * (966 * 102 * 4)
+        rect = self.pair[1]["before"]["slider"]
+        blank_sample = self.sample("slider", rect, 128, b"\xff" * (960 * 96 * 4))
+        for change in (
+            {"pixels": self.pair[0]["slider"]["pixels"]}, {"pixels": "private"},
+            {"sample": "0" * 64}, {"width": 965}, {"height": 9999}, {"metadata": "private"},
+            {"pixels": base64.b64encode(blank).decode(), "sample": blank_sample},
+        ):
+            with self.subTest(fields=list(change)), patch.dict(slider, change):
+                self.rejected()
+        for control in ("stepper", "slider"):
+            with patch.dict(self.pair[1], {control: self.pair[0][control]}):
+                self.rejected()
+
+    def test_a_stale_destination_blocks_the_pair_and_removes_the_first_write(self):
+        target = self.review / "generator-length-128.png"
+        target.write_bytes(b"private")
+        self.assertNotEqual(self.run_review(), 0)
+        self.assertEqual(list(self.review.iterdir()), [target])
+        self.assertEqual(target.read_bytes(), b"private")
+
+    def test_only_one_exact_successful_manifest_attachment_can_supply_the_pair(self):
+        for transform in (
+            lambda items: items[:1], lambda items: items + items[1:],
+            lambda items: [items[1], {**items[0], "exportedFileName": "PAIR.JSON"}],
+            lambda items: [{**items[1], "isAssociatedWithFailure": True}],
+            lambda items: [{**items[1], "exportedFileName": "../pair.json"}],
+            lambda items: [{**items[1], "suggestedHumanReadableName": items[1]["suggestedHumanReadableName"] + ".png"}],
+        ):
+            self.transform = transform
+            self.rejected()
+
+    def test_revision_run_attempt_phone_and_case_cannot_be_mixed(self):
+        for key, stale in (
+            ("GITHUB_RUN_ID", "999"), ("GITHUB_RUN_ATTEMPT", "1"), ("GITHUB_SHA", "b" * 40),
+            ("PRIMARY", "22222222-2222-2222-2222-222222222222"),
+        ):
+            with patch.dict(os.environ, {key: stale}):
+                other = capture.binding()
+                self.rejected()
+            with patch.dict(self.pair[1], binding=other):
+                self.rejected()
+        with patch.dict(os.environ, PRIMARY_WIDTH="440"):
+            self.rejected()
+        self.case = widths.SLIDER_CASE
+        self.rejected()
+
+    def test_failed_duplicate_or_contradictory_case_cannot_export_even_a_valid_pair(self):
+        case, = self.bundle["children"]
+        for change in (
+            {"result": "Failed"}, {"result": "Skipped"}, {"nodeIdentifier": widths.SLIDER_CASE},
+            {"children": [{"nodeType": "Failure Message", "name": "private"}]},
+        ):
+            with patch.dict(case, change):
+                self.rejected()
+        with patch.dict(self.bundle, children=[case, case]):
+            self.rejected()
+        with patch.dict(self.device, modelName="iPhone 17 Pro Max"):
+            self.rejected()
+
+    def test_missing_reordered_or_substituted_controls_and_child_failure_cannot_publish_either_image(self):
+        low, high = self.pair
+        for pair in ([low], [high, low], [low, low], [low, high, high], [low, {**high, "stepper": None}]):
+            with patch.object(self, "pair", pair):
+                self.rejected()
+        self.payload = json.dumps([low, low]).encode()
+        self.rejected()
+        self.payload = None
+        self.missing = True
+        self.rejected()
+        self.missing = False
+        self.error = subprocess.CalledProcessError(65, "private")
+        self.rejected()
 
 
 class AttachmentTests(unittest.TestCase):
