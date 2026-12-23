@@ -117,7 +117,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             )
             let interior = frame.insetBy(dx: 3, dy: 3)
             let live = element.frame.applying(CGAffineTransform(scaleX: 3, y: 3)).integral
-            guard live == frame, !interior.isEmpty, let crop = screen.cropping(to: interior),
+            guard element.isHittable, live == frame, !interior.isEmpty, let crop = screen.cropping(to: interior),
                   let sample = Self.rgba(crop),
                   let image = application.cropping(to: live),
                   let pixels = Self.rgba(image)
@@ -301,16 +301,27 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                   stepper.label == layout.label, slider.frame.intersection(stepper.frame).isEmpty
             else { return nil }
 
-            var pending = root.children
-            while let element = pending.popLast() {
+            let windows = root.children.filter { $0.elementType == .window }
+            guard windows.count == 1, windows.first?.frame == frame else { return nil }
+            var pending = root.children.map { ($0, frame, false) }
+            while let (element, container, listChild) = pending.popLast() {
                 if element.elementType == .slider && element.identifier == "generatorLengthSlider" { continue }
                 if element.elementType == .stepper && element.identifier == "generatorLengthStepper" { continue }
-                if [.alert, .sheet, .keyboard].contains(element.elementType) { return nil }
+                if [.alert, .sheet, .keyboard, .popover].contains(element.elementType) { return nil }
                 let children = element.children
-                pending.append(contentsOf: children)
-                guard children.isEmpty, !element.frame.isEmpty else { continue }
-                if !element.frame.intersection(slider.frame).isEmpty { return nil }
-                if !element.frame.intersection(stepper.frame).isEmpty { return nil }
+                if !children.isEmpty {
+                    let list = element.elementType == .collectionView || element.elementType == .table
+                    let bounds = list || element.elementType == .cell ? element.frame : container
+                    pending.append(contentsOf: children.map { ($0, bounds, list) })
+                    continue
+                }
+                guard !element.frame.isEmpty else { continue }
+                guard element.frame.intersects(slider.frame) || element.frame.intersects(stepper.frame) else { continue }
+                let blank = element.identifier.isEmpty && element.label.isEmpty && element.title.isEmpty
+                    && element.value == nil && element.placeholderValue == nil && !element.isSelected
+                guard isGeneratorBackground(
+                    type: element.elementType, blank: blank, frame: element.frame, container: container, listChild: listChild
+                ) else { return nil }
             }
 
             var regions = [String: [Int]]()
@@ -582,5 +593,29 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
         XCTAssertGreaterThan(intermediateLengths.count, 1)
         recordPhase("slider complete")
+    }
+}
+
+private func isGeneratorBackground(
+    type: XCUIElement.ElementType, blank: Bool, frame: CGRect, container: CGRect, listChild: Bool
+) -> Bool {
+    guard type == .other, blank, !container.isEmpty else { return false }
+    if frame == container { return true }
+    return listChild && frame.contains(container) && frame.midX == container.midX
+}
+
+final class iOSGeneratorCaptureTests: XCTestCase {
+    func testOnlyAnonymousContainerBackgroundsCanIntersectControls() {
+        let cell = CGRect(x: 20, y: 391, width: 400, height: 61)
+        let list = CGRect(x: 0, y: 391, width: 440, height: 565)
+        let backdrop = CGRect(x: -20, y: -714, width: 480, height: 2498)
+        XCTAssertTrue(isGeneratorBackground(type: .other, blank: true, frame: cell, container: cell, listChild: false))
+        XCTAssertTrue(isGeneratorBackground(type: .other, blank: true, frame: backdrop, container: list, listChild: true))
+        XCTAssertFalse(isGeneratorBackground(type: .other, blank: false, frame: cell, container: cell, listChild: false))
+        XCTAssertFalse(isGeneratorBackground(type: .other, blank: true, frame: backdrop, container: list, listChild: false))
+        XCTAssertFalse(isGeneratorBackground(type: .other, blank: true, frame: cell, container: list, listChild: true))
+        for type in [XCUIElement.ElementType.staticText, .textView, .button, .image, .window] {
+            XCTAssertFalse(isGeneratorBackground(type: type, blank: true, frame: cell, container: cell, listChild: false))
+        }
     }
 }
