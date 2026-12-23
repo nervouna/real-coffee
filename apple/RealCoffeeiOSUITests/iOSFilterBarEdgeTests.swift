@@ -3,10 +3,15 @@ import XCTest
 final class iOSFilterBarEdgeTests: XCTestCase {
     private var app: XCUIApplication!
 
-    override func setUp() {
+    private func launchFixture(observeMotion: Bool = false) {
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments = ["-rcUITestFixture"]
+        #if DEBUG
+        if observeMotion {
+            app.launchArguments.append("-rcObserveFilterMotion")
+        }
+        #endif
         app.launch()
     }
 
@@ -28,6 +33,43 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         return bar
     }
 
+    private func dragFromChipGap(in bar: XCUIElement) throws {
+        let buttons = bar.buttons.allElementsBoundByAccessibilityElement
+        var logins = [Int]()
+        var notes = [Int]()
+        for (index, button) in buttons.enumerated() {
+            let label = button.label
+            if label.hasPrefix("Logins") {
+                logins.append(index)
+            } else if label.hasPrefix("Notes") {
+                notes.append(index)
+            }
+        }
+        XCTAssertEqual(logins.count, 1)
+        XCTAssertEqual(notes.count, 1)
+        let left = try XCTUnwrap(logins.first)
+        let right = try XCTUnwrap(notes.first)
+        XCTAssertEqual(right, left + 1)
+
+        let bounds = bar.frame
+        XCTAssertFalse(bounds.isEmpty)
+        let loginFrame = buttons[left].frame.intersection(bounds)
+        let noteFrame = buttons[right].frame.intersection(bounds)
+        for frame in [loginFrame, noteFrame] {
+            XCTAssertFalse(frame.isEmpty)
+            XCTAssertLessThan(frame.minY, bounds.midY)
+            XCTAssertGreaterThan(frame.maxY, bounds.midY)
+        }
+        XCTAssertLessThan(loginFrame.maxX, noteFrame.minX)
+        let gapMidX = (loginFrame.maxX + noteFrame.minX) / 2
+        let start = (gapMidX - bounds.minX) / bounds.width
+        XCTAssertGreaterThan(start, 0.5)
+        XCTAssertLessThan(start, 1)
+        let dragStart = bar.coordinate(withNormalizedOffset: CGVector(dx: start, dy: 0.5))
+        let dragEnd = bar.coordinate(withNormalizedOffset: CGVector(dx: start - 0.5, dy: 0.5))
+        dragStart.press(forDuration: 0.1, thenDragTo: dragEnd, withVelocity: .slow, thenHoldForDuration: 0.1)
+    }
+
     private func listColumn() -> XCUIElement {
         let list = app.collectionViews.firstMatch
         XCTAssertTrue(list.waitForExistence(timeout: 20))
@@ -40,7 +82,19 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         return row
     }
 
+    #if DEBUG
+    @MainActor
+    private func motionLabel(in bar: XCUIElement) -> String {
+        let unknown = "Filter motion unknown reveal unknown"
+        guard #available(iOS 18.0, *), let label = try? bar.snapshot().label else { return unknown }
+        let allowed = /Filter motion (unknown|stationary|departed|returned|redeparted) reveal (unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after)/
+        guard label.wholeMatch(of: allowed) != nil else { return unknown }
+        return label
+    }
+    #endif
+
     func testFirstChipRestsInsetFromTheListCardLikeBefore() {
+        launchFixture()
         let bar = filterBar()
         let first = bar.buttons.firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 10))
@@ -48,7 +102,9 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         attachScreenshot("filter-bar-rest")
     }
 
+    @MainActor
     func testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge() throws {
+        launchFixture(observeMotion: true)
         let bar = filterBar()
         let expectedFrame = if #available(iOS 26.0, *) {
             listColumn().frame
@@ -68,12 +124,15 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTAssertEqual(restFrame, leadingButton.frame)
         let restX = restFrame.minX
         XCTAssertEqual(restX, firstItemRow().frame.minX + 16, accuracy: 1)
-        bar.swipeLeft(velocity: .slow)
+        try dragFromChipGap(in: bar)
         XCTAssertEqual(allChips.count, 1)
         XCTAssertTrue(first.exists)
         let scrolledFrame = first.frame
         XCTAssertFalse(scrolledFrame.isEmpty)
         XCTAssertEqual(scrolledFrame, allChips.element.frame)
+        #if DEBUG
+        XCTContext.runActivity(named: motionLabel(in: bar)) { _ in }
+        #endif
         XCTAssertLessThan(scrolledFrame.minX, restX)
         attachScreenshot("filter-bar-scrolled")
         for _ in 0..<4 { bar.swipeLeft() }

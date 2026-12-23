@@ -1876,7 +1876,7 @@ class TwoPhoneReportTests(unittest.TestCase):
             data = app_report(cases, SECONDARY, "iPhone 17 Pro Max")
         return json.dumps(data).encode()
 
-    def two_phones(self, output, primary, secondary, *, failed=True):
+    def two_phones(self, output, primary, secondary, *, failed=True, motion=b"[]"):
         cases = widths.REQUIRED | {self.case}
         runner = {"PRIMARY": PRIMARY, "SECONDARY": SECONDARY, "SECOND_WIDTH": "true", "RUNNER_TEMP": RUNNER_TEMP}
         builds = [
@@ -1884,7 +1884,7 @@ class TwoPhoneReportTests(unittest.TestCase):
             subprocess.CompletedProcess([], secondary, stdout=b"private output"),
         ]
         results = [self.results(cases, self.case if failed else None), self.results(widths.REQUIRED)]
-        activities = [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
+        activities = [motion] + [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
 
         def build(command, **kwargs):
             command[command.index("-resultBundlePath") + 1].mkdir()
@@ -1909,7 +1909,39 @@ class TwoPhoneReportTests(unittest.TestCase):
         self.assertIn(f"xcodebuild exit {secondary}", lines)
         self.assertIn("Generator width 402 pt", lines)
         self.assertIn("Generator width 440 pt", lines)
+        self.motion = [line for line in lines if line.startswith("Filter motion")]
         return [line for line in lines if line.startswith("Filter diagnostic")]
+
+    def test_returned_motion_cannot_override_final_displacement_failure(self):
+        marker = "Filter motion returned reveal before-after"
+        activities = json.dumps({"activities": [{"title": marker}]}).encode()
+        target = f"-[RealCoffeeiOSUITests.iOSFilterBarEdgeTests {self.method}]"
+        failure = f"iOSFilterBarEdgeTests.swift:114: error: {target} : XCTAssertLessThan failed"
+        locations = self.two_phones(failure.encode(), 65, 0, motion=activities)
+        self.assertEqual(locations, ["Filter diagnostic at iOSFilterBarEdgeTests.swift:114"])
+        self.assertEqual(self.motion, [marker])
+
+    def test_passing_filter_also_reports_its_own_motion(self):
+        marker = "Filter motion departed reveal before"
+        activities = json.dumps([{"title": marker}]).encode()
+        self.two_phones(b"Filter motion stationary reveal unobserved", 0, 0, failed=False, motion=activities)
+        self.assertEqual(self.motion, [marker])
+
+    def test_missing_ambiguous_unrelated_and_noncanonical_output_stays_unknown(self):
+        marker = "Filter motion stationary reveal during"
+        for data in (
+            b"", b"[]", b"private output", OSError("private output"),
+            json.dumps({"message": marker}).encode(),
+            json.dumps({"testIdentifier": "Other/testOther()", "activities": [{"title": marker}]}).encode(),
+            json.dumps([{"title": marker}, {"title": marker}]).encode(),
+            json.dumps({"title": marker + " private output"}).encode(),
+            json.dumps({"title": "private output " + marker}).encode(),
+            json.dumps({"title": "Filter motion inferred reveal before"}).encode(),
+            json.dumps({"title": "Filter motion returned reveal during-before"}).encode(),
+        ):
+            with self.subTest(data=data):
+                self.two_phones(marker.encode(), 65, 0, motion=data)
+                self.assertEqual(self.motion, ["Filter motion unknown reveal unknown"])
 
     def test_filter_failure_reports_only_matching_line_numbers_and_keeps_both_failures(self):
         target = f"-[RealCoffeeiOSUITests.iOSFilterBarEdgeTests {self.method}]"
