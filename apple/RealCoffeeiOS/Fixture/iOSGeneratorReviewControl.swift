@@ -1,4 +1,5 @@
 #if DEBUG && targetEnvironment(simulator)
+import Compression
 import CryptoKit
 import SwiftUI
 import UIKit
@@ -75,8 +76,8 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                 surface.bottomAnchor.constraint(equalTo: view.bottomAnchor),
                 proof.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
                 proof.topAnchor.constraint(equalTo: surface.topAnchor),
-                proof.widthAnchor.constraint(equalToConstant: 1),
-                proof.heightAnchor.constraint(equalToConstant: 1),
+                proof.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
+                proof.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
             ])
         }
     }
@@ -95,7 +96,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             isUserInteractionEnabled = false
             isAccessibilityElement = true
             accessibilityIdentifier = "generatorReviewProof-\(key)"
-            accessibilityLabel = "Generator control proof"
+            accessibilityLabel = "Isolated generator control render"
         }
 
         required init?(coder: NSCoder) { return nil }
@@ -105,39 +106,78 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             set {}
         }
 
+        private func visible(_ surface: UIView, in window: UIWindow, rect: CGRect) -> Bool {
+            guard window.isKeyWindow, window.bounds.inset(by: window.safeAreaInsets).contains(rect) else { return false }
+            var ancestor: UIView? = surface
+            while let view = ancestor {
+                guard !view.isHidden, view.alpha == 1, view.transform.isIdentity,
+                      CATransform3DIsIdentity(view.layer.transform), CATransform3DIsIdentity(view.layer.sublayerTransform),
+                      view.layer.mask == nil else { return false }
+                if view.clipsToBounds && !view.bounds.contains(surface.convert(surface.bounds, to: view)) {
+                    return false
+                }
+                ancestor = view.superview
+            }
+            let fractions: [CGFloat] = [0.05, 0.5, 0.95]
+            for x in fractions {
+                for y in fractions {
+                    let point = CGPoint(x: rect.minX + x * rect.width, y: rect.minY + y * rect.height)
+                    guard let hit = window.hitTest(point, with: nil),
+                          hit === surface || hit.isDescendant(of: surface) || surface.isDescendant(of: hit)
+                    else { return false }
+                }
+            }
+            return true
+        }
+
         private func controlProof() -> String? {
             guard length == 8 || length == 128, let surface, surface.bounds.origin == .zero,
-                  let window = surface.window,
-                  let scene = window.windowScene, scene.activationState == .foregroundActive,
-                  scene.screen.scale == 3, scene.screen.bounds == CGRect(x: 0, y: 0, width: 402, height: 874),
-                  let color = CGColorSpace(name: CGColorSpace.sRGB)
+                  let window = surface.window, let scene = window.windowScene,
+                  scene.activationState == .foregroundActive,
+                  !scene.windows.contains(where: { $0 !== window && !$0.isHidden && $0.alpha > 0 }),
+                  scene.screen.scale == 3, scene.screen.bounds == CGRect(x: 0, y: 0, width: 402, height: 874)
             else { return nil }
             let inWindow = surface.convert(surface.bounds, to: window)
             let onScreen = window.convert(inWindow, to: scene.screen.coordinateSpace)
             let native = onScreen.applying(CGAffineTransform(scaleX: 3, y: 3))
             let frame = native.integral
-            let interior = frame.insetBy(dx: 3, dy: 3)
-            guard CGRect(x: 0, y: 0, width: 1206, height: 2622).contains(frame),
+            guard !frame.isEmpty, CGRect(x: 30, y: 780, width: 1146, height: 1587).contains(frame),
                   abs(native.width - surface.bounds.width * 3) < 0.001,
                   abs(native.height - surface.bounds.height * 3) < 0.001,
-                  !interior.isEmpty, interior.height <= 198
+                  frame.height <= 204, visible(surface, in: window, rect: inWindow),
+                  let raster = isolatedRaster(surface, native: native, frame: frame)
             else { return nil }
-            let width = Int(interior.width)
-            let height = Int(interior.height)
+            let coordinates = [frame.minX, frame.minY, frame.maxX, frame.maxY].map { String(Int($0)) }
+            let prefix = "isolated-v2:\(binding):\(length):\(key):\(coordinates.joined(separator: ":")):"
+            let digest = SHA256.hash(data: Data(prefix.utf8) + raster).map { String(format: "%02x", $0) }.joined()
+            return prefix + digest + ":" + raster.base64EncodedString()
+        }
+
+        private func isolatedRaster(_ surface: UIView, native: CGRect, frame: CGRect) -> Data? {
+            let width = Int(frame.width)
+            let height = Int(frame.height)
             let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-            guard let bitmap = CGContext(
-                data: nil, width: width, height: height, bitsPerComponent: 8,
-                bytesPerRow: width * 4, space: color, bitmapInfo: format
-            ), let bytes = bitmap.data else { return nil }
-            bitmap.translateBy(x: native.minX - interior.minX, y: interior.maxY - native.minY)
+            guard let color = CGColorSpace(name: CGColorSpace.sRGB),
+                  let background = surface.backgroundColor?.resolvedColor(with: surface.traitCollection),
+                  let bitmap = CGContext(
+                      data: nil, width: width, height: height, bitsPerComponent: 8,
+                      bytesPerRow: width * 4, space: color, bitmapInfo: format
+                  ), let bytes = bitmap.data else { return nil }
+            bitmap.setFillColor(background.cgColor)
+            bitmap.fill(CGRect(origin: .zero, size: frame.size))
+            bitmap.translateBy(x: native.minX - frame.minX, y: frame.maxY - native.minY)
             bitmap.scaleBy(x: 3, y: -3)
             surface.layer.render(in: bitmap)
-            let coordinates = [frame.minX, frame.minY, frame.maxX, frame.maxY].map { String(Int($0)) }
-            let prefix = "isolated-v1:\(binding):\(length):\(key):\(coordinates.joined(separator: ":")):"
-            var digest = SHA256()
-            digest.update(data: Data(prefix.utf8))
-            digest.update(data: Data(bytes: bytes, count: width * height * 4))
-            return prefix + digest.finalize().map { String(format: "%02x", $0) }.joined()
+            var compressed = Data(count: 45_000)
+            let byteCount = compressed.withUnsafeMutableBytes { buffer -> Int in
+                guard let destination = buffer.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_encode_buffer(
+                    destination, buffer.count, bytes.assumingMemoryBound(to: UInt8.self),
+                    width * height * 4, nil, COMPRESSION_ZLIB
+                )
+            }
+            guard byteCount > 0 else { return nil }
+            return compressed.prefix(byteCount)
         }
     }
 }

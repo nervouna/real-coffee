@@ -1027,34 +1027,39 @@ class GeneratorCaptureTests(unittest.TestCase):
         for text in ("private", self.primary, self.suffix, capture.binding()):
             self.assertNotIn(text, self.log.getvalue())
 
-    def proof(self, key, rect, length, interior):
+    def raster_record(self, key, rect, length, compressed):
         coordinates = ":".join(map(str, rect))
-        prefix = f"isolated-v1:{capture.binding()}:{length}:{key}:{coordinates}:"
-        return prefix + hashlib.sha256(prefix.encode() + interior).hexdigest()
+        prefix = f"isolated-v2:{capture.binding()}:{length}:{key}:{coordinates}:"
+        return {
+            "raster": base64.b64encode(compressed).decode(),
+            "proof": prefix + hashlib.sha256(prefix.encode() + compressed).hexdigest(),
+        }
 
-    def control(self, key, rect, length):
-        x, y, right, bottom = rect
+    def control(self, key, geometry, length):
+        x, y, right, bottom = geometry[f"{key}-host"]
+        ax_left, ax_top, ax_right, _ = geometry[key]
         width = right - x
         height = bottom - y
         rows = [b"\xff" * (4 * width) for _ in range(height)]
-        mark = 16 if length == 8 else width - 17
-        rows[10] = rows[10][:4 * mark] + b"\0\0\0\xff" + rows[10][4 * (mark + 1):]
-        interior = b"".join(row[12:-12] for row in rows[3:-3])
-        return {
-            "width": width, "height": height, "pixels": base64.b64encode(b"".join(rows)).decode(),
-            "proof": self.proof(key, rect, length, interior),
-        }
+        mark = (ax_left + 16 if length == 8 else ax_right - 17) - x
+        line = ax_top - y + 10
+        rows[line] = rows[line][:4 * mark] + b"\0\0\0\xff" + rows[line][4 * (mark + 1):]
+        outside_ax = 5
+        rows[0] = rows[0][:4 * outside_ax] + b"\x33\x33\x33\xff" + rows[0][4 * (outside_ax + 1):]
+        return self.raster_record(key, geometry[f"{key}-host"], length, zlib.compress(b"".join(rows), wbits=-15))
 
     def endpoint(self, length, shift):
         geometry = {
             "screen": [0, 0, 1206, 2622], "output": [108, 610, 910, 1160],
             "regenerate": [940, 830, 1050, 940], "stepper": [810, 1530 + shift, 1086, 1632 + shift],
             "slider": [120, 1680 + shift, 1086, 1782 + shift],
+            "stepper-host": [108, 1524 + shift, 1098, 1638 + shift],
+            "slider-host": [108, 1674 + shift, 1098, 1788 + shift],
         }
         return {
             "binding": capture.binding(), "length": length, "before": geometry, "after": deepcopy(geometry),
-            "stepper": self.control("stepper", geometry["stepper"], length),
-            "slider": self.control("slider", geometry["slider"], length),
+            "stepper": self.control("stepper", geometry, length),
+            "slider": self.control("slider", geometry, length),
         }
 
     def export(self, command, *, check, capture_output):
@@ -1117,12 +1122,12 @@ class GeneratorCaptureTests(unittest.TestCase):
         for rows, endpoint in zip((low, high), self.pair):
             expected = [bytearray(b"\xee\xee\xee\xff" * 1206) for _ in rows]
             for control in ("slider", "stepper"):
-                x, y, right, bottom = endpoint["before"][control]
-                pixels = base64.b64decode(endpoint[control]["pixels"])
+                x, y, right, bottom = endpoint["before"][f"{control}-host"]
+                pixels = zlib.decompress(base64.b64decode(endpoint[control]["raster"]), wbits=-15)
                 stride = 4 * (right - x)
-                for line in range(3, bottom - y - 3):
-                    source = pixels[line * stride + 12:(line + 1) * stride - 12]
-                    expected[y - 1530 + 24 + line][4 * (x + 3):4 * (right - 3)] = source
+                for line in range(bottom - y):
+                    source = pixels[line * stride:(line + 1) * stride]
+                    expected[y - 1524 + 24 + line][4 * x:4 * right] = source
             self.assertTrue(rows == expected)
 
     def test_unstable_clipped_overlapping_and_non_control_regions_never_leave_the_runner(self):
@@ -1133,6 +1138,8 @@ class GeneratorCaptureTests(unittest.TestCase):
             ("stepper", [0, 0, 276, 102]), ("stepper", [810, 1530, 1086, 1632.5]),
             ("output", [108, 610, 910, 1550]), ("regenerate", [940, 1510, 1050, 1620]),
             ("screen", [0, 0, 1320, 2868]),
+            ("stepper-host", [811, 1524, 1098, 1638]), ("slider-host", [108, 1637, 1098, 1788]),
+            ("slider-host", [108, 1674, 1098, 1781]), ("stepper-host", [29, 1524, 1098, 1638]),
         ):
             low = self.pair[0]
             with self.subTest(key=key, rect=rect), patch.dict(low["before"], {key: rect}), patch.dict(low["after"], {key: rect}):
@@ -1144,60 +1151,78 @@ class GeneratorCaptureTests(unittest.TestCase):
             with patch.dict(low["before"], slider=shifted):
                 self.rejected()
 
-    def test_displayed_pixels_must_match_a_unique_isolated_control(self):
-        slider = self.pair[1]["slider"]
-        blank = b"\xff" * (966 * 102 * 4)
-        rect = self.pair[1]["before"]["slider"]
-        blank_proof = self.proof("slider", rect, 128, b"\xff" * (960 * 96 * 4))
+    def test_isolated_payload_requires_an_exact_digest_and_current_schema(self):
+        low, high = self.pair
+        slider = high["slider"]
         for change in (
-            {"pixels": self.pair[0]["slider"]["pixels"]}, {"pixels": "private"},
-            {"proof": "0" * 64}, {"width": 965}, {"height": 9999}, {"metadata": "private"},
-            {"pixels": base64.b64encode(blank).decode(), "proof": blank_proof},
+            {"raster": low["slider"]["raster"]}, {"raster": "private!"},
+            {"proof": "0" * 64}, {"metadata": "private"},
+            {"proof": slider["proof"].replace("isolated-v2:", "isolated-v1:")},
         ):
             with self.subTest(fields=list(change)), patch.dict(slider, change):
                 self.rejected()
         for control in ("stepper", "slider"):
-            with patch.dict(self.pair[1], {control: self.pair[0][control]}):
+            with patch.dict(high, {control: low[control]}):
                 self.rejected()
 
-    def test_a_unique_match_shifted_one_pixel_from_the_measured_frame_is_rejected(self):
-        endpoint = self.pair[0]
-        slider = endpoint["slider"]
-        pixels = base64.b64decode(slider["pixels"])
-        stride = slider["width"] * 4
-        rows = [pixels[i:i + stride] for i in range(0, len(pixels), stride)]
-        interior = b"".join(row[8:-16] for row in rows[3:-3])
-        rect = endpoint["before"]["slider"]
-        slider["proof"] = self.proof("slider", rect, 8, interior)
-        self.rejected()
-
-    def test_overlay_visible_in_both_composited_captures_cannot_supply_provenance(self):
-        endpoint = self.pair[0]
-        slider = endpoint["slider"]
-        stride = slider["width"] * 4
-        displayed = bytearray(base64.b64decode(slider["pixels"]))
-        displayed[10 * stride + 40:10 * stride + 44] = b"\x20\x40\x60\xff"
-        contaminated = base64.b64encode(displayed).decode()
-        with patch.dict(slider, pixels=contaminated):
+    def test_digest_of_composited_pixels_is_not_isolated_provenance(self):
+        legacy = deepcopy(self.pair)
+        for endpoint in legacy:
+            for geometry in (endpoint["before"], endpoint["after"]):
+                del geometry["slider-host"]
+                del geometry["stepper-host"]
+            for key in ("slider", "stepper"):
+                rect = endpoint["before"][key]
+                left, top, right, bottom = rect
+                width = right - left
+                height = bottom - top
+                rows = [bytearray(b"\xff" * (4 * width)) for _ in range(height)]
+                rows[10][40:44] = b"\x20\x40\x60\xff"
+                interior = b"".join(row[12:-12] for row in rows[3:-3])
+                coords = ":".join(map(str, rect))
+                prefix = f"isolated-v1:{endpoint['binding']}:{endpoint['length']}:{key}:{coords}:"
+                endpoint[key] = {
+                    "width": width, "height": height, "pixels": base64.b64encode(b"".join(rows)).decode(),
+                    "proof": prefix + hashlib.sha256(prefix.encode() + interior).hexdigest(),
+                }
+        with patch.object(self, "pair", legacy):
             self.rejected()
-            legacy = deepcopy(self.pair)
-            for old in legacy:
-                for key in ("slider", "stepper"):
-                    control = old[key]
-                    data = base64.b64decode(control["pixels"])
-                    stride = control["width"] * 4
-                    rows = [data[i + 12:i + stride - 12] for i in range(0, len(data), stride)]
-                    coordinates = ":".join(map(str, old["before"][key]))
-                    prefix = f"{capture.binding()}:{old['length']}:{key}:{coordinates}:".encode()
-                    control["sample"] = hashlib.sha256(prefix + b"".join(rows[3:-3])).hexdigest()
-                    del control["proof"]
-            with patch.object(self, "pair", legacy):
+
+    def test_correct_digest_cannot_rescue_corrupt_oversized_or_invisible_rasters(self):
+        endpoint = self.pair[0]
+        rect = endpoint["before"]["slider-host"]
+        compressed = base64.b64decode(endpoint["slider"]["raster"])
+        pixels = zlib.decompress(compressed, wbits=-15)
+        invalid_rasters = (
+            pixels + b"\xff", pixels[4:], pixels[:3] + b"\0" + pixels[4:],
+            b"\xff" * len(pixels), pixels[:40] + b"\xff" * (len(pixels) - 40),
+        )
+        invalid_streams = [b"not a deflate stream", compressed[:-1], compressed + compressed, b"\0" * 45001]
+        invalid_streams.extend(zlib.compress(raster, wbits=-15) for raster in invalid_rasters)
+        for invalid in invalid_streams:
+            with self.subTest(size=len(invalid)), patch.dict(endpoint, slider=self.raster_record("slider", rect, 8, invalid)):
                 self.rejected()
+
+    def test_independent_ax_geometry_rejects_moved_or_clipped_hosts(self):
+        endpoint = self.pair[0]
+        with patch.dict(endpoint["after"], {"slider-host": [108, 1675, 1098, 1789]}):
+            self.rejected()
+        moved = {"slider-host": [108, 1675, 1098, 1789]}
+        with patch.dict(endpoint["before"], moved), patch.dict(endpoint["after"], moved):
+            self.rejected()
+        clipped = [108, 1681, 1098, 1795]
+        compressed = base64.b64decode(endpoint["slider"]["raster"])
+        with (
+            patch.dict(endpoint["before"], {"slider-host": clipped}),
+            patch.dict(endpoint["after"], {"slider-host": clipped}),
+            patch.dict(endpoint, slider=self.raster_record("slider", clipped, 8, compressed)),
+        ):
+            self.rejected()
 
     def test_isolated_proof_cannot_be_rebound_to_another_control_or_endpoint(self):
         low, high = self.pair
         slider = low["slider"]
-        for proof in (low["stepper"]["proof"], high["slider"]["proof"], slider["proof"].replace(":1680:", ":1681:")):
+        for proof in (low["stepper"]["proof"], high["slider"]["proof"], slider["proof"].replace(":1674:", ":1675:")):
             with patch.dict(slider, proof=proof):
                 self.rejected()
 

@@ -835,7 +835,9 @@ def review_generator():
             path.unlink()
         hosted_apple.report("Missing or invalid primary generator control evidence")
         return 1
-    hosted_apple.report(f"{LENGTH_CASE} {PRIMARY_MODEL} 402 pt at 3x, shared origin, lengths 8 and 128")
+    hosted_apple.report(
+        f"{LENGTH_CASE} {PRIMARY_MODEL} isolated control renders, 402 pt at 3x, shared origin, lengths 8 and 128"
+    )
     return 0
 
 
