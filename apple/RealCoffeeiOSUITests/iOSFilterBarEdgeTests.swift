@@ -28,6 +28,36 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         return bar
     }
 
+    private func dragFromChipGap(in bar: XCUIElement) throws {
+        let buttons = bar.buttons.allElementsBoundByAccessibilityElement
+        let labels = buttons.map(\.label)
+        let logins = labels.indices.filter { labels[$0].hasPrefix("Logins") }
+        let notes = labels.indices.filter { labels[$0].hasPrefix("Notes") }
+        XCTAssertEqual(logins.count, 1)
+        XCTAssertEqual(notes.count, 1)
+        let left = try XCTUnwrap(logins.first)
+        let right = try XCTUnwrap(notes.first)
+        XCTAssertEqual(right, left + 1)
+
+        let bounds = bar.frame
+        XCTAssertFalse(bounds.isEmpty)
+        let loginFrame = buttons[left].frame.intersection(bounds)
+        let noteFrame = buttons[right].frame.intersection(bounds)
+        for frame in [loginFrame, noteFrame] {
+            XCTAssertFalse(frame.isEmpty)
+            XCTAssertLessThan(frame.minY, bounds.midY)
+            XCTAssertGreaterThan(frame.maxY, bounds.midY)
+        }
+        XCTAssertLessThan(loginFrame.maxX, noteFrame.minX)
+        let gapMidX = (loginFrame.maxX + noteFrame.minX) / 2
+        let start = (gapMidX - bounds.minX) / bounds.width
+        XCTAssertGreaterThan(start, 0.5)
+        XCTAssertLessThan(start, 1)
+        let dragStart = bar.coordinate(withNormalizedOffset: CGVector(dx: start, dy: 0.5))
+        let dragEnd = bar.coordinate(withNormalizedOffset: CGVector(dx: start - 0.5, dy: 0.5))
+        dragStart.press(forDuration: 0.1, thenDragTo: dragEnd, withVelocity: .slow, thenHoldForDuration: 0.1)
+    }
+
     private func listColumn() -> XCUIElement {
         let list = app.collectionViews.firstMatch
         XCTAssertTrue(list.waitForExistence(timeout: 20))
@@ -68,9 +98,7 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTAssertEqual(restFrame, leadingButton.frame)
         let restX = restFrame.minX
         XCTAssertEqual(restX, firstItemRow().frame.minX + 16, accuracy: 1)
-        let dragStart = bar.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
-        let dragEnd = bar.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
-        dragStart.press(forDuration: 0.1, thenDragTo: dragEnd, withVelocity: .slow, thenHoldForDuration: 0.1)
+        try dragFromChipGap(in: bar)
         XCTAssertEqual(allChips.count, 1)
         XCTAssertTrue(first.exists)
         let scrolledFrame = first.frame
