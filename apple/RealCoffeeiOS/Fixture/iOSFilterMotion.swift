@@ -20,9 +20,13 @@ final class iOSFilterMotion {
         case before, during, after
     }
 
+    private enum Baseline {
+        case unseen, edge, awaitingTransition, unavailable
+    }
+
     private var timing = Timing.before
     private var reveals = Set<Timing>()
-    private var startedAtEdge = false
+    private var baseline = Baseline.unseen
     private var motion = Motion.unknown
 
     var label: String {
@@ -40,19 +44,44 @@ final class iOSFilterMotion {
     }
 
     func phaseChanged(touching: Bool, atEdge: Bool?) {
-        if touching && timing == .before {
+        if timing == .before {
+            if !touching {
+                baseline = atEdge == true ? .edge : .unavailable
+                return
+            }
             timing = .during
-            startedAtEdge = atEdge == true
+            if atEdge == true {
+                baseline = .edge
+            } else if atEdge == false && baseline == .unseen {
+                baseline = .awaitingTransition
+                return
+            }
         } else if !touching && timing == .during {
             timing = .after
         }
         sample(atEdge: atEdge)
     }
 
+    func geometryChanged(from previous: Bool?, to current: Bool?) {
+        if timing == .before || previous == nil {
+            sample(atEdge: previous)
+        } else if baseline == .awaitingTransition && previous == true && current == false {
+            baseline = .edge
+        }
+        sample(atEdge: current)
+    }
+
     func sample(atEdge: Bool?) {
-        guard startedAtEdge else { return }
-        guard let atEdge else {
-            startedAtEdge = false
+        if timing == .before {
+            if atEdge == true {
+                baseline = .edge
+            } else if atEdge == nil || baseline == .unseen {
+                baseline = .unavailable
+            }
+            return
+        }
+        guard baseline == .edge, let atEdge else {
+            baseline = .unavailable
             motion = .unknown
             return
         }
@@ -76,8 +105,8 @@ struct iOSFilterMotionObservation: ViewModifier {
             content
                 .onScrollGeometryChange(for: Bool?.self) { geometry in
                     Self.atEdge(geometry)
-                } action: { _, atEdge in
-                    observation.sample(atEdge: atEdge)
+                } action: { previous, current in
+                    observation.geometryChanged(from: previous, to: current)
                 }
                 .onScrollPhaseChange { _, phase, context in
                     observation.phaseChanged(

@@ -31,6 +31,82 @@ struct iOSFilterMotionTests {
     }
 
     @Test
+    func firstTouchAwayFromObservedRestCanDepartAndReturn() {
+        let observation = iOSFilterMotion()
+        observation.revealed()
+        observation.sample(atEdge: true)
+        observation.phaseChanged(touching: true, atEdge: false)
+        #expect(observation.label == "Filter motion departed reveal before")
+        observation.phaseChanged(touching: false, atEdge: true)
+        #expect(observation.label == "Filter motion returned reveal before")
+    }
+
+    @Test
+    func edgeTransitionCanArriveOnEitherSideOfFirstTouch() {
+        for geometryFirst in [true, false] {
+            let observation = iOSFilterMotion()
+            if geometryFirst {
+                observation.geometryChanged(from: true, to: false)
+                #expect(observation.label == "Filter motion unknown reveal unobserved")
+            }
+            observation.phaseChanged(touching: true, atEdge: false)
+            if !geometryFirst {
+                #expect(observation.label == "Filter motion unknown reveal unobserved")
+                observation.geometryChanged(from: true, to: false)
+            }
+            observation.phaseChanged(touching: false, atEdge: false)
+            #expect(observation.label == "Filter motion departed reveal unobserved")
+            observation.geometryChanged(from: false, to: true)
+            #expect(observation.label == "Filter motion returned reveal unobserved")
+        }
+    }
+
+    @Test
+    func preTouchExcursionEndingAtRestIsNotADrag() {
+        let observation = iOSFilterMotion()
+        observation.geometryChanged(from: true, to: false)
+        observation.geometryChanged(from: false, to: true)
+        observation.phaseChanged(touching: true, atEdge: true)
+        observation.phaseChanged(touching: false, atEdge: true)
+        #expect(observation.label == "Filter motion stationary reveal unobserved")
+    }
+
+    @Test
+    func invalidSamplesBreakContinuityEvenWithPriorRest() {
+        let samples: [(Bool?, Bool?, Bool?)] = [(nil, false, true), (true, nil, true), (true, false, nil)]
+        for (prior, touch, previous) in samples {
+            let observation = iOSFilterMotion()
+            observation.sample(atEdge: true)
+            observation.sample(atEdge: prior)
+            observation.phaseChanged(touching: true, atEdge: touch)
+            observation.geometryChanged(from: previous, to: false)
+            observation.phaseChanged(touching: false, atEdge: true)
+            #expect(observation.label == "Filter motion unknown reveal unobserved")
+        }
+    }
+
+    @Test
+    func aNonTouchPhaseAwayFromRestSupersedesAnEarlierEdge() {
+        let observation = iOSFilterMotion()
+        observation.sample(atEdge: true)
+        observation.phaseChanged(touching: false, atEdge: false)
+        observation.phaseChanged(touching: true, atEdge: false)
+        observation.phaseChanged(touching: false, atEdge: true)
+        #expect(observation.label == "Filter motion unknown reveal unobserved")
+    }
+
+    @Test
+    func laterTransitionsCannotSupplyMissingInitialEvidence() {
+        let observation = iOSFilterMotion()
+        observation.phaseChanged(touching: true, atEdge: false)
+        observation.geometryChanged(from: nil, to: false)
+        observation.geometryChanged(from: false, to: true)
+        observation.geometryChanged(from: true, to: false)
+        observation.phaseChanged(touching: false, atEdge: false)
+        #expect(observation.label == "Filter motion unknown reveal unobserved")
+    }
+
+    @Test
     func appearanceAndRevealBeforeTrackingCannotCountAsDragMotion() {
         let observation = iOSFilterMotion()
         observation.revealed()
