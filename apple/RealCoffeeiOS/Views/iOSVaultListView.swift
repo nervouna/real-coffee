@@ -203,6 +203,9 @@ struct iOSVaultListView: View {
             withAnimation {
                 proxy.scrollTo(selected, anchor: .center)
             }
+            #if DEBUG
+            iOSFilterMotion.fixture?.revealed()
+            #endif
         }
     }
 
@@ -245,6 +248,9 @@ struct iOSVaultListView: View {
         }
         .contentMargins(.horizontal, filterBarSectionMargin ?? 0, for: .scrollContent)
         .accessibilityIdentifier("categoryFilterBar")
+        #if DEBUG
+        .modifier(iOSFilterMotionObservation())
+        #endif
     }
 
     private var sortMenu: some View {
@@ -434,23 +440,8 @@ private struct iOSVaultItemRow: View {
                 .frame(width: 28)
                 .accessibilityLabel(iOSVaultRowAppearance.typeLabel(of: item))
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(item.name)
-                        .font(.body.weight(.medium))
-                        .lineLimit(1)
-                    if item.favorite {
-                        Image(systemName: "star.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.yellow)
-                    }
-                }
-
-                Text(subtitle ?? " ")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            VaultRowLabel(item: item, subtitle: subtitle, subtitleStyle: .secondary)
+                .font(.body)
 
             Spacer()
 
