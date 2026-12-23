@@ -58,6 +58,12 @@ await Promise.all([
   build({
     ...sharedBuildOptions,
     format: "esm",
+    entryPoints: [path.join(extensionDir, "src", "cardConsent", "index.ts")],
+    outfile: path.join(distDir, "cardConsent.js"),
+  }),
+  build({
+    ...sharedBuildOptions,
+    format: "esm",
     entryPoints: [path.join(extensionDir, "src", "reprompt", "index.ts")],
     outfile: path.join(distDir, "reprompt.js"),
   }),
@@ -76,6 +82,10 @@ const staticCopies = [
   [
     path.join(extensionDir, "src", "offscreen", "offscreen.html"),
     path.join(distDir, "offscreen.html"),
+  ],
+  [
+    path.join(extensionDir, "src", "cardConsent", "cardConsent.html"),
+    path.join(distDir, "cardConsent.html"),
   ],
   [
     path.join(extensionDir, "src", "reprompt", "reprompt.html"),

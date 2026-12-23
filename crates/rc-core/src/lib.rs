@@ -1,5 +1,6 @@
 pub mod api;
 pub mod crypto;
+pub mod dotenv;
 pub mod error;
 pub mod generator;
 pub mod model;

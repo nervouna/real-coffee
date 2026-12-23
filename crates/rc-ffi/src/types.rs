@@ -2,6 +2,7 @@ use crate::error::FfiError;
 use rc_core::api::{TwoFactorChallenge, TwoFactorProvider};
 use rc_core::crypto::KdfConfig;
 use rc_core::crypto::ssh::SshKeyMaterial;
+use rc_core::dotenv;
 use rc_core::generator::{CharClassRule, PassphraseOptions, PasswordOptions};
 use rc_core::model::{
     CipherType, FieldType, NewVaultItem, VaultCard, VaultFido2Credential, VaultField,
@@ -1754,6 +1755,119 @@ impl From<&VaultAssertPasskeyOutcome> for FfiAssertPasskeyOutcome {
         Self {
             item: FfiVaultItem::from(&value.item),
             response: FfiAssertPasskeyResult::from(&value.response),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiDotenvKind {
+    Ordinary,
+    Invalid,
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiDotenvDiagnosticKind {
+    MissingAssignment,
+    InvalidName,
+    UnterminatedQuote,
+    UnexpectedSuffix,
+    DuplicateName,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDotenvDiagnostic {
+    pub line: u64,
+    pub kind: FfiDotenvDiagnosticKind,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiUtf8Range {
+    pub start: u64,
+    pub end_exclusive: u64,
+}
+
+impl From<std::ops::Range<usize>> for FfiUtf8Range {
+    fn from(range: std::ops::Range<usize>) -> Self {
+        Self {
+            start: usize_to_u64(range.start),
+            end_exclusive: usize_to_u64(range.end),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDotenvOccurrence {
+    pub line: u64,
+    pub export_prefix: Option<FfiUtf8Range>,
+    pub name: FfiUtf8Range,
+    pub equals: FfiUtf8Range,
+    pub value_token: FfiUtf8Range,
+    pub value: FfiUtf8Range,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDotenvAnalysis {
+    pub kind: FfiDotenvKind,
+    pub occurrences: Vec<FfiDotenvOccurrence>,
+    pub comments: Vec<FfiUtf8Range>,
+    pub diagnostics: Vec<FfiDotenvDiagnostic>,
+}
+
+impl From<dotenv::Occurrence> for FfiDotenvOccurrence {
+    fn from(row: dotenv::Occurrence) -> Self {
+        Self {
+            line: usize_to_u64(row.line),
+            export_prefix: row.export_prefix.map(FfiUtf8Range::from),
+            name: row.name.into(),
+            equals: row.equals.into(),
+            value_token: row.value_token.into(),
+            value: row.value.into(),
+        }
+    }
+}
+
+impl From<dotenv::Diagnostic> for FfiDotenvDiagnostic {
+    fn from(diagnostic: dotenv::Diagnostic) -> Self {
+        use dotenv::DiagnosticKind;
+        let kind = match diagnostic.kind {
+            DiagnosticKind::MissingAssignment => FfiDotenvDiagnosticKind::MissingAssignment,
+            DiagnosticKind::InvalidName => FfiDotenvDiagnosticKind::InvalidName,
+            DiagnosticKind::UnterminatedQuote => FfiDotenvDiagnosticKind::UnterminatedQuote,
+            DiagnosticKind::UnexpectedSuffix => FfiDotenvDiagnosticKind::UnexpectedSuffix,
+            DiagnosticKind::DuplicateName => FfiDotenvDiagnosticKind::DuplicateName,
+        };
+        Self {
+            line: usize_to_u64(diagnostic.line),
+            kind,
+        }
+    }
+}
+
+impl From<dotenv::Analysis> for FfiDotenvAnalysis {
+    fn from(analysis: dotenv::Analysis) -> Self {
+        let kind = match analysis.kind {
+            dotenv::DocumentKind::Ordinary => FfiDotenvKind::Ordinary,
+            dotenv::DocumentKind::Invalid => FfiDotenvKind::Invalid,
+            dotenv::DocumentKind::Complete => FfiDotenvKind::Complete,
+        };
+        Self {
+            kind,
+            occurrences: analysis
+                .occurrences
+                .into_iter()
+                .map(FfiDotenvOccurrence::from)
+                .collect(),
+            comments: analysis
+                .comments
+                .into_iter()
+                .map(FfiUtf8Range::from)
+                .collect(),
+            diagnostics: analysis
+                .diagnostics
+                .into_iter()
+                .map(FfiDotenvDiagnostic::from)
+                .collect(),
         }
     }
 }

@@ -203,6 +203,9 @@ struct iOSVaultListView: View {
             withAnimation {
                 proxy.scrollTo(selected, anchor: .center)
             }
+            #if DEBUG
+            iOSFilterMotion.fixture?.revealed()
+            #endif
         }
     }
 
@@ -245,6 +248,9 @@ struct iOSVaultListView: View {
         }
         .contentMargins(.horizontal, filterBarSectionMargin ?? 0, for: .scrollContent)
         .accessibilityIdentifier("categoryFilterBar")
+        #if DEBUG
+        .modifier(iOSFilterMotionObservation())
+        #endif
     }
 
     private var sortMenu: some View {
