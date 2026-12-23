@@ -3,10 +3,15 @@ import XCTest
 final class iOSFilterBarEdgeTests: XCTestCase {
     private var app: XCUIApplication!
 
-    override func setUp() {
+    private func launchFixture(observeMotion: Bool = false) {
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments = ["-rcUITestFixture"]
+        #if DEBUG
+        if observeMotion {
+            app.launchArguments.append("-rcObserveFilterMotion")
+        }
+        #endif
         app.launch()
     }
 
@@ -77,7 +82,19 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         return row
     }
 
+    #if DEBUG
+    @MainActor
+    private func motionLabel(in bar: XCUIElement) -> String {
+        let unknown = "Filter motion unknown reveal unknown"
+        guard #available(iOS 18.0, *), let label = try? bar.snapshot().label else { return unknown }
+        let allowed = /Filter motion (unknown|stationary|departed|returned|redeparted) reveal (unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after)/
+        guard label.wholeMatch(of: allowed) != nil else { return unknown }
+        return label
+    }
+    #endif
+
     func testFirstChipRestsInsetFromTheListCardLikeBefore() {
+        launchFixture()
         let bar = filterBar()
         let first = bar.buttons.firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 10))
@@ -85,7 +102,9 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         attachScreenshot("filter-bar-rest")
     }
 
+    @MainActor
     func testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge() throws {
+        launchFixture(observeMotion: true)
         let bar = filterBar()
         let expectedFrame = if #available(iOS 26.0, *) {
             listColumn().frame
@@ -111,6 +130,9 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         let scrolledFrame = first.frame
         XCTAssertFalse(scrolledFrame.isEmpty)
         XCTAssertEqual(scrolledFrame, allChips.element.frame)
+        #if DEBUG
+        XCTContext.runActivity(named: motionLabel(in: bar)) { _ in }
+        #endif
         XCTAssertLessThan(scrolledFrame.minX, restX)
         attachScreenshot("filter-bar-scrolled")
         for _ in 0..<4 { bar.swipeLeft() }

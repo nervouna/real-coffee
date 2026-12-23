@@ -35,6 +35,11 @@ KIT_LIVE_CASES = {
 }
 EVIDENCE_ERRORS = (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError, AttributeError)
 UI = "RealCoffeeiOSUITests"
+FILTER_EDGE_CASE = "iOSFilterBarEdgeTests/testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge()"
+FILTER_MOTION = re.compile(
+    r"Filter motion (unknown|stationary|departed|returned|redeparted) reveal "
+    r"(unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after)"
+)
 FILTER_ERROR = re.compile(
     rb"^(?:[^:\r\n]*/)?iOSFilterBarEdgeTests\.swift:([1-9][0-9]{0,4}):(?:[0-9]+:)? error: "
     rb"(?:-\[(?:RealCoffeeiOSUITests\.)?iOSFilterBarEdgeTests (\w+)\]"
@@ -106,6 +111,29 @@ def report_phases(activities, output, case):
         if taps:
             line += f", cumulative taps {int(taps)}ms and snapshots {int(snapshots)}ms"
         print(line)
+
+
+def report_filter_motion(result):
+    observations = []
+
+    def collect(fields):
+        record = unique_fields(fields)
+        if "testIdentifier" in record and record["testIdentifier"] != FILTER_EDGE_CASE:
+            raise ValueError("Unexpected filter activity case")
+        title = record.get("title")
+        if isinstance(title, str) and FILTER_MOTION.fullmatch(title):
+            observations.append(title)
+        return record
+
+    try:
+        activities = test_activities(result, FILTER_EDGE_CASE)
+        json.loads(activities, object_pairs_hook=collect)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        observations.clear()
+    if len(observations) == 1:
+        print(observations[0])
+    else:
+        print("Filter motion unknown reveal unknown")
 
 
 def report_filter_locations(case, output):
@@ -223,6 +251,8 @@ def report(result, nodes, expected, primary, output):
             duration = f" {seconds:.3f}s" if isinstance(seconds, (float, int)) else ""
             reason = failure(case) if status == "Failed" else ""
             print(f"{name} {status}{duration}{reason}")
+            if primary and name == FILTER_EDGE_CASE and status in ("Passed", "Failed"):
+                report_filter_motion(result)
             if status == "Failed" and name.startswith("iOSFilterBarEdgeTests/"):
                 report_filter_locations(name, output)
             if name not in REQUIRED:
