@@ -129,8 +129,14 @@ def report_phases(activities, output, case):
 
 CAPTURE_FAILURES = {
     "inactive", "source", "app-visibility", "foreign-window", "surface-bounds", "surface-visibility",
-    "surface-obstruction", "raster", "capture-channel", "ax-snapshot", "ax-controls", "ax-markers",
-    "ax-bounds", "ax-obstruction", "proof-response", "proof-binding", "proof-bounds", "proof-payload", "unstable",
+    "surface-obstruction", "raster", "capture-channel", "ax-snapshot", "ax-markers", "ax-marker-frame",
+    "ax-bounds", "ax-obstruction", "proof-response", "proof-request", "proof-binding", "proof-bounds",
+    "proof-payload", "unstable", "live-slider-identity", "live-slider-frame", "live-slider-hit",
+    "live-stepper-identity", "live-stepper-frame", "live-stepper-label", "live-stepper-actions",
+    "live-stepper-action-frame", "live-stepper-action-state", "live-stepper-action-hit", "live-stepper-action-unstable",
+    "ax-output-identity", "ax-output-value", "ax-regenerate-identity", "ax-regenerate-frame", "ax-slider-identity",
+    "ax-slider-frame", "ax-stepper-identity", "ax-stepper-frame", "ax-stepper-label", "ax-host-frame",
+    "ax-control-containment", "ax-output-separation", "ax-host-overlap",
 }
 CAPTURE_STAGE = re.compile(r"Generator capture (8|128) (" + "|".join(sorted(CAPTURE_FAILURES | {"captured"})) + ")")
 ACTIVITY_FIELDS = {"activities", "childActivities", "subactivities", "subActivities", "testActivities", "activity"}
@@ -869,10 +875,14 @@ def report_capture_failure(record):
     failures = record["failures"]
     if not isinstance(failures, dict) or not failures or not failures.keys() <= {"8", "128"}:
         return
-    if not all(isinstance(code, str) and code in CAPTURE_FAILURES for code in failures.values()):
-        return
+    for codes in failures.values():
+        if not isinstance(codes, list) or not 1 <= len(codes) <= len(CAPTURE_FAILURES):
+            return
+        if not all(isinstance(code, str) and code in CAPTURE_FAILURES for code in codes) or len(set(codes)) != len(codes):
+            return
     for length in sorted(failures, key=int):
-        print(f"Generator capture fallback {length} {failures[length]}")
+        for code in sorted(failures[length]):
+            print(f"Generator capture fallback {length} {code}")
 
 
 def review_generator():

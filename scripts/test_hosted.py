@@ -1280,9 +1280,14 @@ class GeneratorCaptureTests(unittest.TestCase):
     def test_capture_diagnostics_only_report_exact_allowlisted_activity_titles(self):
         stages = (
             "inactive", "source", "app-visibility", "foreign-window", "surface-bounds", "surface-visibility",
-            "surface-obstruction", "raster", "capture-channel", "ax-snapshot", "ax-controls", "ax-markers",
-            "ax-bounds", "ax-obstruction", "proof-response", "proof-binding", "proof-bounds", "proof-payload",
-            "unstable", "captured",
+            "surface-obstruction", "raster", "capture-channel", "ax-snapshot", "ax-markers", "ax-marker-frame",
+            "ax-bounds", "ax-obstruction", "proof-response", "proof-request", "proof-binding", "proof-bounds",
+            "proof-payload", "unstable", "captured", "live-slider-identity", "live-slider-frame", "live-slider-hit",
+            "live-stepper-identity", "live-stepper-frame", "live-stepper-label", "live-stepper-actions",
+            "live-stepper-action-frame", "live-stepper-action-state", "live-stepper-action-hit",
+            "live-stepper-action-unstable", "ax-output-identity", "ax-output-value", "ax-regenerate-identity",
+            "ax-regenerate-frame", "ax-slider-identity", "ax-slider-frame", "ax-stepper-identity", "ax-stepper-frame",
+            "ax-stepper-label", "ax-host-frame", "ax-control-containment", "ax-output-separation", "ax-host-overlap",
         )
         titles = [f"Generator capture {length} {stage}" for length in (8, 128) for stage in stages]
         rejected = [
@@ -1300,18 +1305,19 @@ class GeneratorCaptureTests(unittest.TestCase):
     def test_capture_diagnostics_read_root_arrays_and_wrapped_subactivities(self):
         low = {"title": "Generator capture 8 proof-response"}
         high = {"title": "Generator capture 128 ax-snapshot"}
+        action = {"title": "Generator capture 8 live-stepper-action-hit"}
         ignored = {"title": "Generator capture 128 captured"}
         for data in (
-            [{**low, "subactivities": [high], "attachments": [ignored]}],
+            [{**low, "subactivities": [high, action], "attachments": [ignored]}],
             {"result": {"testIdentifier": widths.LENGTH_CASE, "activities": [
-                {"activity": {**low, "subActivities": [high], "attachment": ignored}},
+                {"activity": {**low, "subActivities": [high, action], "attachment": ignored}},
             ]}},
         ):
             with self.subTest(root=type(data).__name__):
                 self.log.truncate(0)
                 self.log.seek(0)
                 widths.report_capture_stages(json.dumps(data).encode())
-                self.assertEqual(self.log.getvalue().splitlines(), [low["title"], high["title"]])
+                self.assertEqual(self.log.getvalue().splitlines(), [action["title"], low["title"], high["title"]])
 
     def test_capture_diagnostics_ignore_malformed_or_unrelated_records_and_attachment_titles(self):
         marker = "Generator capture 128 captured"
@@ -1332,19 +1338,25 @@ class GeneratorCaptureTests(unittest.TestCase):
             self.assertEqual(self.log.getvalue().splitlines(), ["Generator capture diagnostics unavailable"])
 
     def test_verified_capture_failure_codes_are_diagnostic_only(self):
-        failure = {"binding": capture.binding(), "failures": {"8": "capture-channel", "128": "ax-markers"}}
+        failures = {"8": ["live-stepper-action-hit", "proof-request"], "128": ["ax-marker-frame"]}
+        failure = {"binding": capture.binding(), "failures": failures}
         with patch.object(self, "pair", failure):
             self.rejected()
-        self.assertIn("Generator capture fallback 8 capture-channel\n", self.log.getvalue())
-        self.assertIn("Generator capture fallback 128 ax-markers\n", self.log.getvalue())
+        self.assertIn("Generator capture fallback 8 live-stepper-action-hit\n", self.log.getvalue())
+        self.assertIn("Generator capture fallback 8 proof-request\n", self.log.getvalue())
+        self.assertIn("Generator capture fallback 128 ax-marker-frame\n", self.log.getvalue())
         self.assertNotIn("Verified generator pair attachment", self.log.getvalue())
 
     def test_unverified_capture_failure_codes_are_not_reported(self):
         for change in (
-            {"binding": "a" * 64}, {"failures": {"8": "captured"}}, {"failures": {"8": "ax-markers\n"}},
-            {"failures": {"7": "ax-markers", "8": "ax-snapshot"}}, {"failures": {"128": "private"}},
+            {"binding": "a" * 64}, {"failures": {"8": ["captured"]}}, {"failures": {"8": ["ax-markers\n"]}},
+            {"failures": {"7": ["ax-markers"], "8": ["ax-snapshot"]}}, {"failures": {"128": ["private"]}},
+            {"failures": {"8": ["ax-markers"], "128": []}},
+            {"failures": {"8": ["ax-markers", "ax-markers"]}},
+            {"failures": {"8": ["live-stepper-action-hit", "private"]}},
+            {"failures": {"8": "ax-markers"}}, {"failures": {"8": [["ax-markers"]]}},
         ):
-            failure = {"binding": capture.binding(), "failures": {"8": "ax-markers"}, **change}
+            failure = {"binding": capture.binding(), "failures": {"8": ["ax-markers"]}, **change}
             with self.subTest(fields=list(change)), patch.object(self, "pair", failure):
                 self.rejected()
         self.assertNotIn("Generator capture fallback", self.log.getvalue())

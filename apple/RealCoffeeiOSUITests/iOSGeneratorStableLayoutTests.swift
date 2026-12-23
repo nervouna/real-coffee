@@ -77,7 +77,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         recordPhase(phase, checkpoint: "tab tapped")
     }
 
-    private enum CaptureFailure: String, Error {
+    private enum CaptureFailure: String, Error, Hashable {
         case inactive
         case source
         case appVisibility = "app-visibility"
@@ -88,11 +88,36 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case raster
         case channel = "capture-channel"
         case snapshot = "ax-snapshot"
-        case controls = "ax-controls"
+        case liveSliderIdentity = "live-slider-identity"
+        case liveSliderFrame = "live-slider-frame"
+        case liveSliderHit = "live-slider-hit"
+        case liveStepperIdentity = "live-stepper-identity"
+        case liveStepperFrame = "live-stepper-frame"
+        case liveStepperLabel = "live-stepper-label"
+        case liveStepperActions = "live-stepper-actions"
+        case liveStepperActionFrame = "live-stepper-action-frame"
+        case liveStepperActionState = "live-stepper-action-state"
+        case liveStepperActionHit = "live-stepper-action-hit"
+        case liveStepperActionUnstable = "live-stepper-action-unstable"
+        case outputIdentity = "ax-output-identity"
+        case outputValue = "ax-output-value"
+        case regenerateIdentity = "ax-regenerate-identity"
+        case regenerateFrame = "ax-regenerate-frame"
+        case sliderIdentity = "ax-slider-identity"
+        case sliderFrame = "ax-slider-frame"
+        case stepperIdentity = "ax-stepper-identity"
+        case stepperFrame = "ax-stepper-frame"
+        case stepperLabel = "ax-stepper-label"
         case markers = "ax-markers"
+        case markerFrame = "ax-marker-frame"
         case bounds = "ax-bounds"
+        case hostFrame = "ax-host-frame"
+        case containment = "ax-control-containment"
+        case outputSeparation = "ax-output-separation"
+        case hostOverlap = "ax-host-overlap"
         case obstruction = "ax-obstruction"
         case response = "proof-response"
+        case request = "proof-request"
         case binding = "proof-binding"
         case proofBounds = "proof-bounds"
         case payload = "proof-payload"
@@ -111,9 +136,48 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
     }
 
+    private struct CaptureFailures: Error {
+        let codes: [CaptureFailure]
+    }
+
+    private enum ProofResponse: Equatable {
+        case proof(String)
+        case failure(CaptureFailure)
+
+        init(value: Any?, request: UInt64) {
+            guard let value = value as? String else {
+                self = .failure(.response)
+                return
+            }
+            if value == "capture-channel" {
+                self = .failure(.channel)
+                return
+            }
+            let prefix = "\(request):"
+            guard value.hasPrefix(prefix) else {
+                self = .failure(.request)
+                return
+            }
+            let response = value.dropFirst(prefix.count)
+            if let failure = CaptureFailure(surfaceStage: response) {
+                self = .failure(failure)
+            } else {
+                self = .proof(String(response))
+            }
+        }
+
+        func verifiedValue() throws -> String {
+            switch self {
+            case let .proof(value): return value
+            case let .failure(code): throw code
+            }
+        }
+    }
+
     private struct ReviewGeometry: Equatable {
         let frames: [String: CGRect]
-        let proofs: [String: String]
+        let proofs: [String: ProofResponse]
+        let unobstructed: Bool
 
         var pixelFrames: [String: [Int]] {
             frames.mapValues { frame in
@@ -134,7 +198,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     private struct ReviewFailure: Encodable {
         let binding: String
-        let failures: [String: String]
+        let failures: [String: [String]]
     }
 
     private struct ControlPixels: Encodable {
@@ -145,7 +209,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         init(key: String, geometry: ReviewGeometry, binding: String, length: Int) throws {
             let frames = geometry.pixelFrames
             guard let host = frames["\(key)-host"], let control = frames[key] else { throw CaptureFailure.bounds }
-            guard let value = geometry.proofs[key], value.utf8.count <= 60_256 else { throw CaptureFailure.payload }
+            guard let response = geometry.proofs[key] else { throw CaptureFailure.response }
+            let value = try response.verifiedValue()
+            guard value.utf8.count <= 60_256 else { throw CaptureFailure.payload }
             let identity = "isolated-v2:\(binding):\(length):\(key):"
             guard value.hasPrefix(identity) else { throw CaptureFailure.binding }
             let hostCoordinates = host.map { String($0) }.joined(separator: ":")
@@ -178,44 +244,84 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func isolatedReview(length: Int, layout: PasswordLayout) -> Result<ReviewEndpoint, CaptureFailure> {
+    private func isolatedReview(length: Int, layout: PasswordLayout) -> Result<ReviewEndpoint, CaptureFailures> {
         autoreleasepool {
+            var failures = Set<CaptureFailure>()
+
             func report(_ stage: String) {
                 XCTContext.runActivity(named: "Generator capture \(length) \(stage)") { _ in }
             }
 
+            func rejected() -> Result<ReviewEndpoint, CaptureFailures> {
+                let codes = failures.sorted { $0.rawValue < $1.rawValue }
+                for code in codes { report(code.rawValue) }
+                return .failure(CaptureFailures(codes: codes))
+            }
+
+            @discardableResult
+            func inspect<T>(_ check: () throws -> T) -> T? {
+                do {
+                    return try check()
+                } catch let failure as CaptureFailure {
+                    failures.insert(failure)
+                } catch {
+                    failures.insert(.snapshot)
+                }
+                return nil
+            }
+
             guard let binding = ProcessInfo.processInfo.environment["RC_GENERATOR_REVIEW"] else {
-                report(CaptureFailure.inactive.rawValue)
-                return .failure(.inactive)
+                failures.insert(.inactive)
+                return rejected()
             }
-            do {
-                guard app.launchArguments == ["-rcUITestFixture"], app.launchEnvironment["RC_GENERATOR_REVIEW"] == binding,
-                      binding.utf8.count == 64, binding.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-                      layout.label == "Length: \(length)", layout.output.value.count == length,
-                      length == 8 || length == 128 else { throw CaptureFailure.source }
-                guard app.state == .runningForeground else { throw CaptureFailure.appVisibility }
-                guard app.frame == layout.output.appFrame else { throw CaptureFailure.bounds }
-                guard liveControlsMatch(layout) else { throw CaptureFailure.controls }
-                let first: UInt64 = length == 8 ? 1 : 3
-                let before = try reviewGeometry(layout, binding: binding, request: first)
-                let after = try reviewGeometry(layout, binding: binding, request: first + 1)
-                guard app.state == .runningForeground else { throw CaptureFailure.appVisibility }
-                guard liveControlsMatch(layout) else { throw CaptureFailure.controls }
-                guard after == before else { throw CaptureFailure.unstable }
-                let stepper = try ControlPixels(key: "stepper", geometry: before, binding: binding, length: length)
-                let slider = try ControlPixels(key: "slider", geometry: before, binding: binding, length: length)
-                report("captured")
-                return .success(ReviewEndpoint(
-                    binding: binding, length: length, before: before.pixelFrames, after: after.pixelFrames,
-                    stepper: stepper, slider: slider
-                ))
-            } catch let failure as CaptureFailure {
-                report(failure.rawValue)
-                return .failure(failure)
-            } catch {
-                report(CaptureFailure.snapshot.rawValue)
-                return .failure(.snapshot)
+            guard app.launchArguments == ["-rcUITestFixture"], app.launchEnvironment["RC_GENERATOR_REVIEW"] == binding,
+                  binding.utf8.count == 64, binding.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  layout.label == "Length: \(length)", layout.output.value.count == length,
+                  length == 8 || length == 128 else {
+                failures.insert(.source)
+                return rejected()
             }
+            guard app.state == .runningForeground else {
+                failures.insert(.appVisibility)
+                return rejected()
+            }
+            guard app.frame == layout.output.appFrame else {
+                failures.insert(.bounds)
+                return rejected()
+            }
+
+            inspect { try verifyLiveSlider(layout) }
+            let actionsBefore = inspect { try liveStepperActions(layout, length: length) }
+            let first: UInt64 = length == 8 ? 1 : 3
+            let before = inspect { try reviewGeometry(layout, binding: binding, request: first) }
+            let after = inspect { try reviewGeometry(layout, binding: binding, request: first + 1) }
+            if app.state == .runningForeground {
+                inspect { try verifyLiveSlider(layout) }
+                let actionsAfter = inspect { try liveStepperActions(layout, length: length) }
+                if let actionsBefore, let actionsAfter, actionsBefore != actionsAfter {
+                    failures.insert(.liveStepperActionUnstable)
+                }
+            } else {
+                failures.insert(.appVisibility)
+            }
+            if let before, let after, before != after { failures.insert(.unstable) }
+
+            func inspectSnapshot(_ geometry: ReviewGeometry) -> (stepper: ControlPixels?, slider: ControlPixels?) {
+                if !geometry.unobstructed { failures.insert(.obstruction) }
+                let stepper = inspect { try ControlPixels(key: "stepper", geometry: geometry, binding: binding, length: length) }
+                let slider = inspect { try ControlPixels(key: "slider", geometry: geometry, binding: binding, length: length) }
+                return (stepper, slider)
+            }
+
+            let pixels = before.map(inspectSnapshot)
+            if let after, after != before { _ = inspectSnapshot(after) }
+            guard failures.isEmpty, let before, let after, let stepper = pixels?.stepper, let slider = pixels?.slider
+            else { return rejected() }
+            report("captured")
+            return .success(ReviewEndpoint(
+                binding: binding, length: length, before: before.pixelFrames, after: after.pixelFrames,
+                stepper: stepper, slider: slider
+            ))
         }
     }
 
@@ -233,15 +339,42 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func liveControlsMatch(_ layout: PasswordLayout) -> Bool {
-        let slider = lengthSlider
-        let stepper = lengthStepper
-        return slider.isHittable && stepper.isHittable && slider.frame == layout.slider
-            && stepper.frame == layout.stepper && stepper.label == layout.label
+    private func verifyLiveSlider(_ layout: PasswordLayout) throws {
+        let sliders = app.sliders.matching(identifier: "generatorLengthSlider").allElementsBoundByAccessibilityElement
+        guard sliders.count == 1, let slider = sliders.first, slider.identifier == "generatorLengthSlider"
+        else { throw CaptureFailure.liveSliderIdentity }
+        let frame = slider.frame
+        guard frame == layout.slider, !frame.isEmpty, layout.output.appFrame.contains(frame)
+        else { throw CaptureFailure.liveSliderFrame }
+        guard slider.isHittable else { throw CaptureFailure.liveSliderHit }
+    }
+
+    @MainActor
+    private func liveStepperActions(_ layout: PasswordLayout, length: Int) throws -> [CGRect] {
+        let steppers = app.steppers.matching(identifier: "generatorLengthStepper").allElementsBoundByAccessibilityElement
+        guard steppers.count == 1, let stepper = steppers.first, stepper.identifier == "generatorLengthStepper"
+        else { throw CaptureFailure.liveStepperIdentity }
+        let frame = stepper.frame
+        guard frame == layout.stepper, !frame.isEmpty, layout.output.appFrame.contains(frame)
+        else { throw CaptureFailure.liveStepperFrame }
+        guard stepper.label == layout.label else { throw CaptureFailure.liveStepperLabel }
+        let buttons = stepper.buttons.allElementsBoundByAccessibilityElement
+        guard buttons.count == 2, let decrement = buttons.first, let increment = buttons.last
+        else { throw CaptureFailure.liveStepperActions }
+        let decrementFrame = decrement.frame
+        let incrementFrame = increment.frame
+        guard !decrementFrame.isEmpty, !incrementFrame.isEmpty, frame.contains(decrementFrame),
+              frame.contains(incrementFrame), decrementFrame.maxX <= incrementFrame.minX
+        else { throw CaptureFailure.liveStepperActionFrame }
+        guard decrement.isEnabled == (length == 128), increment.isEnabled == (length == 8)
+        else { throw CaptureFailure.liveStepperActionState }
+        let availableAction = length == 8 ? increment : decrement
+        guard availableAction.isHittable else { throw CaptureFailure.liveStepperActionHit }
+        return [decrementFrame, incrementFrame]
     }
 
     private func attachReview(
-        _ low: Result<ReviewEndpoint, CaptureFailure>, _ high: Result<ReviewEndpoint, CaptureFailure>, binding: String?
+        _ low: Result<ReviewEndpoint, CaptureFailures>, _ high: Result<ReviewEndpoint, CaptureFailures>, binding: String?
     ) throws {
         let encoder = JSONEncoder()
         let data: Data
@@ -249,9 +382,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             data = try encoder.encode([lowEndpoint, highEndpoint])
         } else {
             guard let binding else { return }
-            var failures = [String: String]()
-            if case let .failure(code) = low { failures["8"] = code.rawValue }
-            if case let .failure(code) = high { failures["128"] = code.rawValue }
+            var failures = [String: [String]]()
+            if case let .failure(result) = low { failures["8"] = result.codes.map(\.rawValue) }
+            if case let .failure(result) = high { failures["128"] = result.codes.map(\.rawValue) }
             data = try encoder.encode(ReviewFailure(binding: binding, failures: failures))
         }
         let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
@@ -362,24 +495,19 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
 
         private func marker(_ id: String) throws -> any XCUIElementSnapshot {
-            guard let matches = reviewMarkers[id], matches.count == 1, let marker = matches.first,
-                  marker.children.isEmpty, marker.frame.size == CGSize(width: 1, height: 1), frame.contains(marker.frame)
+            guard let matches = reviewMarkers[id], matches.count == 1, let marker = matches.first, marker.children.isEmpty
             else { throw CaptureFailure.markers }
+            guard marker.frame.size == CGSize(width: 1, height: 1), frame.contains(marker.frame)
+            else { throw CaptureFailure.markerFrame }
             return marker
         }
 
-        private func reviewHost(_ key: String, request: UInt64) throws -> (CGRect, String) {
+        private func reviewHost(_ key: String, request: UInt64) throws -> (CGRect, ProofResponse) {
             let anchor = try marker("generatorReviewProof-\(key)")
             let corner = try marker("generatorReviewCorner-\(key)")
             guard anchor.frame.maxX <= corner.frame.minX, anchor.frame.maxY <= corner.frame.minY
-            else { throw CaptureFailure.bounds }
-            let prefix = "\(request):"
-            guard let value = anchor.value as? String else { throw CaptureFailure.response }
-            if value == "capture-channel" { throw CaptureFailure.channel }
-            guard value.hasPrefix(prefix) else { throw CaptureFailure.response }
-            let response = value.dropFirst(prefix.count)
-            if let failure = CaptureFailure(surfaceStage: response) { throw failure }
-            return (anchor.frame.union(corner.frame), String(response))
+            else { throw CaptureFailure.markerFrame }
+            return (anchor.frame.union(corner.frame), ProofResponse(value: anchor.value, request: request))
         }
 
         func reviewGeometry(_ layout: PasswordLayout, request: UInt64) throws -> ReviewGeometry {
@@ -388,29 +516,38 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             guard windows.count == 1, windows.first?.frame == frame else { throw CaptureFailure.foreignWindow }
             guard !blocksReview else { throw CaptureFailure.obstruction }
             guard Set(reviewMarkers.keys) == Self.markerIDs else { throw CaptureFailure.markers }
-            guard outputs.count == 1, let output = outputs.first,
-                  output.value as? String == layout.output.value,
-                  buttons.count == 1, let button = buttons.first,
-                  sliders.count == 1, let slider = sliders.first,
-                  steppers.count == 1, let stepper = steppers.first,
-                  slider.identifier == "generatorLengthSlider", slider.frame == layout.slider,
-                  stepper.identifier == "generatorLengthStepper", stepper.frame == layout.stepper,
-                  stepper.label == layout.label
-            else { throw CaptureFailure.controls }
+            guard outputs.count == 1, let output = outputs.first else { throw CaptureFailure.outputIdentity }
+            guard output.value as? String == layout.output.value else { throw CaptureFailure.outputValue }
+            guard buttons.count == 1, let button = buttons.first else { throw CaptureFailure.regenerateIdentity }
+            guard !button.frame.isEmpty, frame.contains(button.frame) else { throw CaptureFailure.regenerateFrame }
+            guard sliders.count == 1, let slider = sliders.first, slider.identifier == "generatorLengthSlider"
+            else { throw CaptureFailure.sliderIdentity }
+            guard slider.frame == layout.slider, !slider.frame.isEmpty, frame.contains(slider.frame)
+            else { throw CaptureFailure.sliderFrame }
+            guard steppers.count == 1, let stepper = steppers.first, stepper.identifier == "generatorLengthStepper"
+            else { throw CaptureFailure.stepperIdentity }
+            guard stepper.frame == layout.stepper, !stepper.frame.isEmpty, frame.contains(stepper.frame)
+            else { throw CaptureFailure.stepperFrame }
+            guard stepper.label == layout.label else { throw CaptureFailure.stepperLabel }
 
             let (sliderHost, sliderProof) = try reviewHost("slider", request: request)
             let (stepperHost, stepperProof) = try reviewHost("stepper", request: request)
+            guard !sliderHost.isEmpty, !stepperHost.isEmpty, frame.contains(sliderHost), frame.contains(stepperHost)
+            else { throw CaptureFailure.hostFrame }
+            guard sliderHost.contains(slider.frame), stepperHost.contains(stepper.frame)
+            else { throw CaptureFailure.containment }
+            guard !output.frame.isEmpty, frame.contains(output.frame),
+                  max(output.frame.maxY, button.frame.maxY) + 36 <= stepperHost.minY
+            else { throw CaptureFailure.outputSeparation }
+            guard stepperHost.maxY <= sliderHost.minY else { throw CaptureFailure.hostOverlap }
+            let unobstructed = reviewUnobstructed(sliderHost: sliderHost, stepperHost: stepperHost, stepperLabel: layout.label)
             let frames = [
                 "screen": frame, "output": output.frame, "regenerate": button.frame,
                 "slider": slider.frame, "stepper": stepper.frame, "slider-host": sliderHost, "stepper-host": stepperHost
             ]
-            guard frames.values.allSatisfy({ !$0.isEmpty && frame.contains($0) }),
-                  sliderHost.contains(slider.frame), stepperHost.contains(stepper.frame),
-                  max(output.frame.maxY, button.frame.maxY) + 36 <= stepperHost.minY,
-                  stepperHost.maxY <= sliderHost.minY else { throw CaptureFailure.bounds }
-            guard reviewUnobstructed(sliderHost: sliderHost, stepperHost: stepperHost, stepperLabel: layout.label)
-            else { throw CaptureFailure.obstruction }
-            return ReviewGeometry(frames: frames, proofs: ["slider": sliderProof, "stepper": stepperProof])
+            return ReviewGeometry(
+                frames: frames, proofs: ["slider": sliderProof, "stepper": stepperProof], unobstructed: unobstructed
+            )
         }
 
         private func reviewUnobstructed(sliderHost: CGRect, stepperHost: CGRect, stepperLabel: String) -> Bool {
