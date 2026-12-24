@@ -173,7 +173,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
 
         static func rect(_ fields: ArraySlice<Substring>) -> CGRect? {
-            let edges = fields.compactMap(Int.init)
+            guard fields.count == 4 else { return nil }
+            let edges = fields.compactMap { Int($0) }
             guard edges.count == 4, edges[0] >= 0, edges[1] >= 0,
                   edges[0] < edges[2], edges[1] < edges[3], edges[2] <= 1206, edges[3] <= 2622
             else { return nil }
@@ -319,6 +320,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 failures.insert(.appVisibility)
                 return rejected()
             }
+            @MainActor
             func snapshot(_ request: UInt64) -> ReviewGeometry? {
                 guard let snapshot = inspect({ try reviewSnapshot(binding: binding, request: request) }) else { return nil }
                 return snapshot.reviewGeometry(layout, request: request, failures: &failures)
