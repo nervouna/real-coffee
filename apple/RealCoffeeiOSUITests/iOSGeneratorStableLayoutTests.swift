@@ -51,19 +51,28 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func boundButton(_ query: XCUIElementQuery, timeout: TimeInterval) throws -> XCUIElement {
-        let buttons = query.allElementsBoundByAccessibilityElement
-        if buttons.isEmpty {
-            let button = query.element
-            XCTAssertTrue(button.waitForExistence(timeout: timeout))
-            return button
+    private func boundButton(_ query: XCUIElementQuery, timeout: TimeInterval) async throws -> XCUIElement {
+        let clock = ProcessInfo.processInfo
+        let deadline = clock.systemUptime + timeout
+        var buttons: [XCUIElement] = []
+        let predicate = NSPredicate { _, _ in
+            MainActor.assumeIsolated {
+                guard clock.systemUptime < deadline else { return false }
+                buttons = query.allElementsBoundByAccessibilityElement
+                guard buttons.count == 1, let button = buttons.first else { return false }
+                return button.isEnabled && button.isHittable && clock.systemUptime <= deadline
+            }
         }
+        let ready = XCTNSPredicateExpectation(predicate: predicate, object: nil)
+        let outcome = await XCTWaiter().fulfillment(of: [ready], timeout: max(0, deadline - clock.systemUptime))
         XCTAssertEqual(buttons.count, 1)
-        return try XCTUnwrap(buttons.first)
+        XCTAssertEqual(outcome, .completed)
+        let button = outcome == .completed && buttons.count == 1 ? buttons.first : nil
+        return try XCTUnwrap(button)
     }
 
     @MainActor
-    private func launchGenerator(_ phase: String, reviewBinding: String? = nil) throws {
+    private func launchGenerator(_ phase: String, reviewBinding: String? = nil) async throws {
         startedAt = ProcessInfo.processInfo.systemUptime
         continueAfterFailure = false
         XCTAssertTrue(Self.sessionPrepared, "Generator fixture preparation failed")
@@ -72,7 +81,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         app.launchEnvironment["RC_GENERATOR_REVIEW"] = reviewBinding
         app.launch()
         recordPhase(phase, checkpoint: "launched")
-        let tab = try boundButton(app.tabBars.buttons.matching(identifier: "Generator"), timeout: 20)
+        let tab = try await boundButton(app.tabBars.buttons.matching(identifier: "Generator"), timeout: 20)
         recordPhase(phase, checkpoint: "tab found")
         tab.tap()
         recordPhase(phase, checkpoint: "tab tapped")
@@ -795,7 +804,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {
+    func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() async throws {
         let reviewBinding = ProcessInfo.processInfo.environment["RC_GENERATOR_REVIEW"]
         let directory = reviewBinding.flatMap { Self.reviewDirectory(binding: $0) }
         defer {
@@ -809,7 +818,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 XCTFail("Generator capture transport regression could not be staged")
             }
         }
-        try launchGenerator("length controls", reviewBinding: reviewBinding)
+        try await launchGenerator("length controls", reviewBinding: reviewBinding)
         let controls = try lengthControls()
         recordPhase("length minimum")
         let minimum = try setLength(8, from: controls)
@@ -847,8 +856,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    func testPassphraseControlsStayPutAcrossRegenerations() throws {
-        try launchGenerator("passphrase controls")
+    func testPassphraseControlsStayPutAcrossRegenerations() async throws {
+        try await launchGenerator("passphrase controls")
         _ = try selectPasswordMode()
         app.segmentedControls.buttons["Passphrase"].tap()
         var snapshot = try GeneratorSnapshot(app)
@@ -875,8 +884,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    func testSliderPositionHoldsWhileTheSliderIsDragged() throws {
-        try launchGenerator("slider controls")
+    func testSliderPositionHoldsWhileTheSliderIsDragged() async throws {
+        try await launchGenerator("slider controls")
         recordPhase("slider discover")
         let controls = try lengthControls()
         recordPhase("slider initial-drag")
