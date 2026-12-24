@@ -208,13 +208,14 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
 
         private static func rejectionReport(_ fields: [Substring]) -> Self? {
-            guard fields.count == 4 else { return nil }
+            guard fields.count == 4 || fields.count == 7 else { return nil }
             let names = fields[1].isEmpty ? [] : fields[1].split(separator: ",", omittingEmptySubsequences: false)
             var codes = names.compactMap { CaptureFailure(rawValue: String($0)) }
             guard codes.count == names.count, Set(codes).count == codes.count, codes.allSatisfy(\.isSurfaceCheck)
             else { return nil }
+            let trees = ["model", "presentation"]
             var layers = [String]()
-            for (tree, flags) in zip(["model", "presentation"], fields[2...3]) {
+            for (tree, flags) in zip(trees, fields[2...3]) {
                 guard Set(flags).count == flags.count else { return nil }
                 for flag in flags {
                     guard let reason = layerReasons[flag] else { return nil }
@@ -223,7 +224,33 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             }
             if !layers.isEmpty { codes.append(.surfaceLayers) }
             guard !codes.isEmpty else { return nil }
+            if fields.count == 7 {
+                let outcomes = Array(fields[4])
+                guard outcomes.count == trees.count else { return nil }
+                for (index, tree) in trees.enumerated() {
+                    guard let diagnostics = treeDiagnostics(tree, outcome: outcomes[index], sites: fields[5 + index])
+                    else { return nil }
+                    layers.append(contentsOf: diagnostics)
+                }
+            }
             return .rejections(codes, layers: layers)
+        }
+
+        private static func treeDiagnostics(_ tree: String, outcome: Character, sites: Substring) -> [String]? {
+            let outcomes: [Character: String] = ["m": "equal", "d": "different", "u": "unavailable"]
+            let locations: [Character: String] = ["s": "same-cell", "r": "other-cell", "d": "reusable-view", "n": "unidentified"]
+            let intersections: [Character: String] = ["o": "overlap", "d": "disjoint", "u": "unknown"]
+            guard let result = outcomes[outcome] else { return nil }
+            var diagnostics = ["surface-\(tree)-window-\(result)"]
+            let flags = sites.isEmpty ? [] : sites.split(separator: ",", omittingEmptySubsequences: false)
+            guard Set(flags).count == flags.count else { return nil }
+            for flag in flags {
+                guard flag.count == 2, let first = flag.first, let last = flag.last,
+                      let location = locations[first], let intersection = intersections[last]
+                else { return nil }
+                diagnostics.append("surface-\(tree)-sibling-site-\(location)-bounds-\(intersection)")
+            }
+            return diagnostics
         }
 
         static func rect(_ fields: ArraySlice<Substring>) -> CGRect? {
@@ -459,6 +486,20 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         ))
         reject(.surfaceHit) { try decode(report) }
         reject(.surfaceLayers) { try decode("\(request):surface-reject:::I") }
+        let visibility = "\(request):surface-reject:surface-visual:F:U:dm:rd:so,nu"
+        XCTAssertEqual(ProofResponse(value: visibility, request: request), .rejections(
+            [.surfaceVisual, .surfaceLayers], layers: [
+                "surface-model-sibling-filter", "surface-presentation-sibling-unbounded-subclass",
+                "surface-model-window-different", "surface-model-sibling-site-other-cell-bounds-disjoint",
+                "surface-presentation-window-equal", "surface-presentation-sibling-site-same-cell-bounds-overlap",
+                "surface-presentation-sibling-site-unidentified-bounds-unknown",
+            ]
+        ))
+        reject(.surfaceVisual) { try decode(visibility) }
+        reject(.surfaceLayers) { try decode("\(request):surface-reject::F::mu:dd:") }
+        for invalid in ["F:U:dz:rd:so", "F:U:dm:rd,rd:so", "F:U:dm:private:so", "::mm::"] {
+            reject(.response) { try decode("\(request):surface-reject::\(invalid)") }
+        }
         for invalid in ["::", "::z", "::II", "surface-hit,surface-hit::", "proof-binding::", "surface-hit,::"] {
             reject(.response) { try decode("\(request):surface-reject:\(invalid)") }
         }
@@ -492,10 +533,12 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         autoreleasepool {
             var failures = Set<CaptureFailure>()
 
+            @MainActor
             func report(_ stage: String) {
                 XCTContext.runActivity(named: "Generator capture \(length) \(stage)") { _ in }
             }
 
+            @MainActor
             func rejected() -> Result<ReviewEndpoint, CaptureFailures> {
                 let codes = failures.sorted { $0.rawValue < $1.rawValue }
                 for code in codes { report(code.rawValue) }
@@ -533,6 +576,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 failures.insert(.appVisibility)
                 return rejected()
             }
+            @MainActor
             func diagnose(_ key: String, _ source: String, _ inner: CGRect, _ host: CGRect) {
                 for (edge, delta) in [("left", host.minX - inner.minX), ("top", host.minY - inner.minY),
                                       ("right", inner.maxX - host.maxX), ("bottom", inner.maxY - host.maxY)] where delta > 0 {
@@ -547,6 +591,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 }
             }
 
+            @MainActor
             func inspectControl(_ key: String, _ geometry: ReviewGeometry, request: UInt64) -> ControlPixels? {
                 if let hit = geometry.frames[key], let host = geometry.frames["\(key)-host"] {
                     diagnose(key, "hit", hit, host)

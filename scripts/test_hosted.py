@@ -1355,6 +1355,25 @@ class GeneratorCaptureTests(unittest.TestCase):
         }).encode())
         self.assertCountEqual(self.log.getvalue().splitlines(), titles)
 
+    def test_window_and_sibling_diagnostics_only_report_fixed_outcomes(self):
+        prefix = "Generator capture 8 slider-surface-"
+        stages = [f"{tree}-window-{outcome}" for tree in ("model", "presentation")
+                  for outcome in ("equal", "different", "unavailable")]
+        stages.extend(
+            f"{tree}-sibling-site-{site}-bounds-{bounds}"
+            for tree in ("model", "presentation")
+            for site in ("same-cell", "other-cell", "reusable-view", "unidentified")
+            for bounds in ("overlap", "disjoint", "unknown")
+        )
+        allowed = [prefix + stage for stage in stages]
+        rejected = [prefix + stage for stage in (
+            "window-equal", "model-window-private", "presentation-window-equal extra",
+            "model-sibling-site-other-cell-bounds-123", "model-sibling-site-private-bounds-overlap",
+            "presentation-sibling-site-same-cell-bounds-overlap\n",
+        )]
+        widths.report_capture_stages(json.dumps({"activities": [{"title": title} for title in allowed + rejected]}).encode())
+        self.assertCountEqual(self.log.getvalue().splitlines(), allowed)
+
     def test_leaf_diagnostics_only_report_bounded_unambiguous_structural_codes(self):
         leaf = (
             "Generator capture 8 ax-leaf-before-1-stepper_ax-obstruction-leaf-frame"

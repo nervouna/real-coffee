@@ -126,7 +126,31 @@ private enum GeneratorLayerOrder {
               obstructions(ink, from: control, through: root, within: overlay, in: root) == [.branchIdentity],
               obstructions(ink, from: control, through: CALayer(), within: root, in: root) == [.branchIdentity]
         else { return false }
-        return windowComparisonPasses()
+        return windowComparisonPasses() && siblingSitesPass()
+    }()
+
+    private static func siblingSitesPass() -> Bool {
+        let area = CGRect(x: 0, y: 0, width: 80, height: 80)
+        let ink = CGRect(x: 12, y: 12, width: 20, height: 20)
+        let list = UIView(frame: area)
+        let row = UICollectionViewCell(frame: area)
+        let other = UICollectionViewCell(frame: area.offsetBy(dx: 80, dy: 0))
+        let reusable = UICollectionReusableView(frame: area.offsetBy(dx: 0, dy: 80))
+        let control = UIView(frame: area)
+        list.addSubview(row)
+        row.contentView.addSubview(control)
+        let overlay = CALayer()
+        overlay.frame = ink
+        overlay.backgroundColor = UIColor.black.cgColor
+        row.contentView.layer.addSublayer(overlay)
+        for view in [other, reusable] {
+            view.layer.shadowOpacity = 1
+            list.addSubview(view)
+        }
+
+        let result = audit(ink, from: control.layer, through: list.layer, within: list.layer, in: list.layer)
+        return result.reasons.isSuperset(of: [.siblingBackground, .siblingShadow])
+            && result.sites.isSuperset(of: ["so", "rd", "dd"])
     }()
 
     private static func windowComparisonPasses() -> Bool {
@@ -149,18 +173,21 @@ private enum GeneratorLayerOrder {
         GeneratorReviewRaster.render(control, into: reference, origin: CGPoint(x: 15, y: 21))
         let screenInk = CGRect(x: 45, y: 51, width: 60, height: 60)
         @MainActor
-        func matches() -> Bool { GeneratorReviewRaster.matches(screenInk, reference: reference, window: window) }
+        func matches() -> Bool { GeneratorReviewRaster.compare(screenInk, reference: reference, window: window) == .equal }
         @MainActor
         func ordered() -> Bool { obstructions(ink, from: control, through: window, within: list, in: window).isEmpty }
 
-        guard ordered(), matches() else { return false }
+        guard ordered(), matches(),
+              GeneratorReviewRaster.compare(screenInk, reference: reference, window: nil) == .unavailable
+        else { return false }
         let chrome = CALayer()
         chrome.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
         chrome.backgroundColor = UIColor.red.cgColor
         window.addSublayer(chrome)
         guard ordered(), matches() else { return false }
         chrome.frame = CGRect(x: 15, y: 17, width: 1.0 / 3, height: 1.0 / 3)
-        guard ordered(), !matches() else { return false }
+        guard ordered(), GeneratorReviewRaster.compare(screenInk, reference: reference, window: window) == .different
+        else { return false }
         chrome.backgroundColor = UIColor.black.cgColor
         guard matches() else { return false }
         chrome.removeFromSuperlayer()
@@ -198,8 +225,56 @@ private enum GeneratorLayerOrder {
         case siblingDisplay = "N"
     }
 
-    static func obstructions(
+    struct Audit {
+        let reasons: Set<Rejection>
+        let sites: Set<String>
+    }
+
+    private enum ListItem {
+        case cell(CALayer)
+        case reusableView
+    }
+
+    private typealias SiblingRejection = @MainActor (CALayer, Bool?) -> Void
+
+    static func audit(
         _ ink: CGRect, from surface: CALayer, through root: CALayer, within list: CALayer, in tree: CALayer?
+    ) -> Audit {
+        let controlItem = listItem(containing: surface, within: list)
+        var sites = Set<String>()
+        let reasons = obstructions(ink, from: surface, through: root, within: list, in: tree) { layer, overlaps in
+            let site: String
+            switch (listItem(containing: layer.model(), within: list), controlItem) {
+            case let (.cell(cell)?, .cell(controlCell)?): site = cell === controlCell ? "s" : "r"
+            case (.reusableView?, _): site = "d"
+            default: site = "n"
+            }
+            let bounds = overlaps.map { $0 ? "o" : "d" } ?? "u"
+            sites.insert(site + bounds)
+        }
+        return Audit(reasons: reasons, sites: sites)
+    }
+
+    private static func listItem(containing layer: CALayer, within list: CALayer) -> ListItem? {
+        var ancestor: CALayer? = layer
+        var item: ListItem?
+        while let current = ancestor {
+            if current === list { return item }
+            if item == nil, let view = current.delegate as? UIView, view.layer === current {
+                if view is UICollectionViewCell || view is UITableViewCell {
+                    item = .cell(current)
+                } else if view is UICollectionReusableView || view is UITableViewHeaderFooterView {
+                    item = .reusableView
+                }
+            }
+            ancestor = current.superlayer
+        }
+        return nil
+    }
+
+    private static func obstructions(
+        _ ink: CGRect, from surface: CALayer, through root: CALayer, within list: CALayer, in tree: CALayer?,
+        rejectedSibling: SiblingRejection = { _, _ in }
     ) -> Set<Rejection> {
         guard let tree, tree.model() === root else { return [.branchIdentity] }
         let presentation = tree !== root
@@ -262,15 +337,22 @@ private enum GeneratorLayerOrder {
             for (offset, sibling) in siblings.enumerated() where offset != position {
                 guard (sibling !== sibling.model()) == presentation else {
                     reasons.insert(.siblingIdentity)
+                    rejectedSibling(sibling, nil)
                     continue
                 }
                 guard sibling.zPosition.isFinite else {
                     reasons.insert(.siblingGeometry)
+                    rejectedSibling(sibling, nil)
                     continue
                 }
                 let inFront = sibling.zPosition > branch.zPosition ||
                     (sibling.zPosition == branch.zPosition && offset > position)
-                if inFront { foreground(sibling, over: converted, in: parent, presentation: presentation, reasons: &reasons) }
+                if inFront {
+                    foreground(
+                        sibling, over: converted, in: parent, presentation: presentation,
+                        allReasons: &reasons, rejectedSibling: rejectedSibling
+                    )
+                }
             }
         }
         return reasons
@@ -316,8 +398,17 @@ private enum GeneratorLayerOrder {
     }
 
     private static func foreground(
-        _ layer: CALayer, over region: CGRect, in parent: CALayer, presentation: Bool, reasons: inout Set<Rejection>
+        _ layer: CALayer, over region: CGRect, in parent: CALayer, presentation: Bool,
+        allReasons: inout Set<Rejection>, rejectedSibling: SiblingRejection
     ) {
+        var reasons = Set<Rejection>()
+        var overlap: Bool?
+        defer {
+            if !reasons.isEmpty {
+                allReasons.formUnion(reasons)
+                rejectedSibling(layer, overlap)
+            }
+        }
         guard (layer !== layer.model()) == presentation, type(of: layer) == type(of: layer.model()) else {
             reasons.insert(.siblingIdentity)
             return
@@ -331,6 +422,7 @@ private enum GeneratorLayerOrder {
 
         let clipped = placed ? layer.bounds.intersection(local) : .null
         let overlaps = !clipped.isEmpty
+        if placed { overlap = overlaps }
         let filters = hasFilters(layer)
         let shadow = layer.shadowOpacity != 0
         if placed && !moving && !overlaps && layer.masksToBounds && !filters && !layer.shouldRasterize && !shadow { return }
@@ -372,13 +464,22 @@ private enum GeneratorLayerOrder {
             }
         }
         for child in layer.sublayers ?? [] {
-            foreground(child, over: childRegion, in: layer, presentation: presentation, reasons: &reasons)
+            foreground(
+                child, over: childRegion, in: layer, presentation: presentation,
+                allReasons: &allReasons, rejectedSibling: rejectedSibling
+            )
         }
     }
 }
 
 @MainActor
 private enum GeneratorReviewRaster {
+    enum Comparison: String {
+        case equal = "m"
+        case different = "d"
+        case unavailable = "u"
+    }
+
     static func bitmap(width: Int, height: Int) -> CGContext? {
         guard let color = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
@@ -396,11 +497,11 @@ private enum GeneratorReviewRaster {
         bitmap.restoreGState()
     }
 
-    static func matches(_ ink: CGRect, reference: CGContext, window: CALayer) -> Bool {
+    static func compare(_ ink: CGRect, reference: CGContext, window: CALayer?) -> Comparison {
         let bounds = CGRect(x: 0, y: 0, width: reference.width, height: reference.height)
-        guard !ink.isEmpty, ink == ink.integral, bounds.contains(ink), let expected = reference.data,
+        guard let window, !ink.isEmpty, ink == ink.integral, bounds.contains(ink), let expected = reference.data,
               let comparison = bitmap(width: Int(ink.width), height: Int(ink.height)), let actual = comparison.data
-        else { return false }
+        else { return .unavailable }
         defer { withExtendedLifetime((reference, comparison)) {} }
         comparison.clear(CGRect(x: 0, y: 0, width: comparison.width, height: comparison.height))
         render(window, into: comparison, origin: CGPoint(x: -ink.minX, y: -ink.minY))
@@ -409,9 +510,9 @@ private enum GeneratorReviewRaster {
         for row in 0..<comparison.height {
             let expectedRow = expected.advanced(by: (top + row) * reference.bytesPerRow + left)
             let actualRow = actual.advanced(by: row * comparison.bytesPerRow)
-            if memcmp(expectedRow, actualRow, comparison.width * 4) != 0 { return false }
+            if memcmp(expectedRow, actualRow, comparison.width * 4) != 0 { return .different }
         }
-        return true
+        return .equal
     }
 }
 
@@ -661,24 +762,30 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                 if !rejected.isEmpty { return rejectionReport(rejected + ["surface-visual"]) }
                 return "ink-overflow:\(coordinates(host)):\(coordinates(ink))"
             case let .pixels(ink, reference):
-                guard rejected.isEmpty, let list, let listFrame else { return rejectionReport(rejected) }
                 let root = window.layer
-                guard let presentation = root.presentation(), presentation !== root else {
-                    return rejectionReport([], presentation: [.branchIdentity])
+                let presentation: CALayer? = root.presentation().flatMap { layer in
+                    layer !== root && layer.model() === root ? layer : nil
+                }
+                let modelComparison = GeneratorReviewRaster.compare(ink, reference: reference, window: root)
+                let shownComparison = GeneratorReviewRaster.compare(ink, reference: reference, window: presentation)
+                let comparisons = modelComparison.rawValue + shownComparison.rawValue
+                if modelComparison != .equal || shownComparison != .equal {
+                    rejected.append("surface-visual")
                 }
                 let translatedInk = ink.offsetBy(dx: -origin.x, dy: -origin.y)
                 let localInk = translatedInk.applying(CGAffineTransform(scaleX: 1.0 / 3, y: 1.0 / 3))
-                let model = GeneratorLayerOrder.obstructions(
-                    localInk, from: surface.layer, through: root, within: list.layer, in: root
-                )
-                let shown = GeneratorLayerOrder.obstructions(
-                    localInk, from: surface.layer, through: root, within: list.layer, in: presentation
-                )
-                guard model.isEmpty, shown.isEmpty else { return rejectionReport([], model: model, presentation: shown) }
-                guard GeneratorReviewRaster.matches(ink, reference: reference, window: root),
-                      GeneratorReviewRaster.matches(ink, reference: reference, window: presentation)
-                else { return rejectionReport(["surface-visual"]) }
-                guard let data = encodeIsolatedRaster(reference, frame: frame) else { return rejectionReport(["raster"]) }
+                let model = list.map {
+                    GeneratorLayerOrder.audit(localInk, from: surface.layer, through: root, within: $0.layer, in: root)
+                }
+                let shown = list.map {
+                    GeneratorLayerOrder.audit(localInk, from: surface.layer, through: root, within: $0.layer, in: presentation)
+                }
+                guard rejected.isEmpty, model?.reasons.isEmpty == true, shown?.reasons.isEmpty == true, let listFrame else {
+                    return rejectionReport(rejected, model: model, presentation: shown, comparisons: comparisons)
+                }
+                guard let data = encodeIsolatedRaster(reference, frame: frame) else {
+                    return rejectionReport(["raster"], comparisons: comparisons)
+                }
                 let prefix = "isolated-v2:\(binding):\(value):\(kind.rawValue):\(coordinates(frame)):"
                 let digest = hexDigest(Data(prefix.utf8) + data)
                 let visual = "\(coordinates(ink)):\(coordinates(listFrame))"
@@ -695,11 +802,14 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
         }
 
         private func rejectionReport(
-            _ codes: [String], model: Set<GeneratorLayerOrder.Rejection> = [], presentation: Set<GeneratorLayerOrder.Rejection> = []
+            _ codes: [String], model: GeneratorLayerOrder.Audit? = nil, presentation: GeneratorLayerOrder.Audit? = nil,
+            comparisons: String = "uu"
         ) -> String {
-            let modelCodes = model.map(\.rawValue).sorted().joined()
-            let presentationCodes = presentation.map(\.rawValue).sorted().joined()
-            return "surface-reject:\(codes.joined(separator: ",")):\(modelCodes):\(presentationCodes)"
+            let modelCodes = model?.reasons.map(\.rawValue).sorted().joined() ?? ""
+            let presentationCodes = presentation?.reasons.map(\.rawValue).sorted().joined() ?? ""
+            let modelSites = model?.sites.sorted().joined(separator: ",") ?? ""
+            let presentationSites = presentation?.sites.sorted().joined(separator: ",") ?? ""
+            return "surface-reject:\(codes.joined(separator: ",")):\(modelCodes):\(presentationCodes):\(comparisons):\(modelSites):\(presentationSites)"
         }
 
         private func nativeList(containing surface: UIView) -> UIView? {

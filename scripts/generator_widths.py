@@ -131,10 +131,12 @@ SURFACE_OBSTRUCTIONS = {
     "surface-hit", "surface-layer-fixtures", "surface-list", "surface-list-bounds", "surface-layers",
     "surface-visibility", "surface-stepper-range", "surface-visual", "raster",
 }
-LAYER_REASONS = (
+LAYER_DIAGNOSTICS = (
     r"branch-(?:identity|placement|geometry|animation|visibility|mask|filter|rasterization|subclass|clip|border)"
     r"|sibling-(?:identity|geometry|animation|filter|rasterization|shadow|subclass|unbounded-subclass|contents"
     r"|unbounded-contents|background|border|shape|shape-geometry|display)"
+    r"|window-(?:equal|different|unavailable)"
+    r"|sibling-site-(?:same-cell|other-cell|reusable-view|unidentified)-bounds-(?:overlap|disjoint|unknown)"
 )
 CAPTURE_FAILURES = SURFACE_OBSTRUCTIONS | {
     "inactive", "source", "app-visibility", "foreign-window", "surface-bounds", "capture-channel", "ax-snapshot",
@@ -164,7 +166,7 @@ CAPTURE_STAGE = re.compile(
     r"Generator capture (8|128) (" + "|".join(sorted(CAPTURE_FAILURES | CAPTURE_PASS))
     + "|" + CAPTURE_DIAGNOSTIC + "|" + LEAF_DIAGNOSTIC
     + "|(?:slider|stepper)-(?:" + "|".join(sorted(SURFACE_OBSTRUCTIONS))
-    + "|surface-(?:model|presentation)-(?:" + LAYER_REASONS + ")))"
+    + "|surface-(?:model|presentation)-(?:" + LAYER_DIAGNOSTICS + ")))"
 )
 ACTIVITY_FIELDS = {"activities", "childActivities", "subactivities", "subActivities", "testActivities", "activity"}
 
