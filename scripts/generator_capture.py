@@ -114,10 +114,10 @@ def control_pixels(endpoint, key):
     rows = isolated_rows(compressed, right - left, bottom - top)
     ax_left, ax_top, ax_right, ax_bottom = geometry[key]
     start, end = 4 * (ax_left - left), 4 * (ax_right - left)
-    first = rows[ax_top - top][start:start + 4]
-    flat = first * (ax_right - ax_left)
-    require(any(row[start:end] != flat for row in rows[ax_top - top:ax_bottom - top]))
-    return rows
+    ink = [row[start:end] for row in rows[ax_top - top:ax_bottom - top]]
+    flat = ink[0][:4] * (ax_right - ax_left)
+    require(any(row != flat for row in ink))
+    return ink
 
 
 def chunk(kind, body):
@@ -151,9 +151,9 @@ def render_pair(pair):
         require(geometry == endpoint["after"])
         controls = {}
         for key in CONTROLS:
-            controls[key] = (geometry[f"{key}-host"], control_pixels(endpoint, key))
+            controls[key] = (geometry[key], control_pixels(endpoint, key))
         frames.append(controls)
     require(frames[0]["slider"][1] != frames[1]["slider"][1])
-    top = min(frame["stepper"][0][1] for frame in frames) - 24
-    bottom = max(frame["slider"][0][3] for frame in frames) + 24
+    top = min(endpoint["before"]["stepper-host"][1] for endpoint in pair) - 24
+    bottom = max(endpoint["before"]["slider-host"][3] for endpoint in pair) + 24
     return [render(frame, top, bottom) for frame in frames]

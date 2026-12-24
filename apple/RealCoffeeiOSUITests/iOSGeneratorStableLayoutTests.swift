@@ -282,9 +282,6 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let proofs: [String: ProofResponse]
         let actions: [CGRect]
         let actionIDs: [[String]]
-        let unobstructed: Bool
-        let leaves: [LeafDiagnostic]
-        let leafOverflow: Bool
 
         func pixelFrames(stepper: ControlPixels, slider: ControlPixels) -> [String: [Int]] {
             var visual = frames
@@ -292,6 +289,13 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             visual["slider"] = slider.ink
             return visual.mapValues(iOSGeneratorStableLayoutTests.edges)
         }
+    }
+
+    private struct CheckedSnapshot {
+        let geometry: ReviewGeometry
+        let stepper: ControlPixels
+        let slider: ControlPixels
+        let backdrop: CGRect?
     }
 
     private struct ReviewEndpoint: Encodable {
@@ -314,6 +318,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let axProof: String
         let host: CGRect
         let ink: CGRect
+        let nativeList: CGRect
 
         private enum CodingKeys: String, CodingKey {
             case raster, proof, axProof
@@ -325,15 +330,17 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             let identity = "isolated-v2:\(binding):\(length):\(key):"
             guard value.hasPrefix(identity) else { throw CaptureFailure.binding }
             let fields = value.dropFirst(identity.count).split(separator: ":", omittingEmptySubsequences: false)
-            guard fields.count == 10, fields[4].utf8.count == 64, fields[9].utf8.count == 64
+            guard fields.count == 14, fields[4].utf8.count == 64, fields[13].utf8.count == 64
             else { throw CaptureFailure.proofFormat }
-            guard let host = ProofResponse.rect(fields[0..<4]), let ink = ProofResponse.rect(fields[5..<9])
+            guard let host = ProofResponse.rect(fields[0..<4]), let ink = ProofResponse.rect(fields[5..<9]),
+                  let list = ProofResponse.rect(fields[9..<13]), list.contains(host)
             else { throw CaptureFailure.proofBounds }
             let hostCoordinates = fields[0..<4].joined(separator: ":")
             let prefix = "\(identity)\(hostCoordinates):"
             let proof = prefix + String(fields[4])
             let coordinates = fields[5..<9].joined(separator: ":")
-            guard fields[9] == iOSGeneratorStableLayoutTests.digest(Data("\(proof):\(coordinates)".utf8))
+            let listCoordinates = fields[9..<13].joined(separator: ":")
+            guard fields[13] == iOSGeneratorStableLayoutTests.digest(Data("\(proof):\(coordinates):\(listCoordinates)".utf8))
             else { throw CaptureFailure.payload }
             let raster = try Self.readRaster(source)
             guard fields[4] == iOSGeneratorStableLayoutTests.digest(Data(prefix.utf8) + raster)
@@ -343,6 +350,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             self.proof = proof
             self.host = host
             self.ink = ink
+            nativeList = list
             axProof = iOSGeneratorStableLayoutTests.digest(Data(envelope.utf8) + raster)
         }
 
@@ -377,8 +385,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let prefix = "isolated-v2:\(binding):8:slider:30:900:1000:1020:"
         let proof = prefix + Self.digest(Data(prefix.utf8) + raster)
         let ink = "40:920:990:1000"
-        let witness = Self.digest(Data("\(proof):\(ink)".utf8))
-        let value = "\(request):\(proof):\(ink):\(witness)"
+        let list = "0:300:1206:2000"
+        let witness = Self.digest(Data("\(proof):\(ink):\(list)".utf8))
+        let value = "\(request):\(proof):\(ink):\(list):\(witness)"
 
         func decode(_ input: String? = nil, sequence: UInt64? = nil) throws -> ControlPixels {
             let response = ProofResponse(value: input ?? value, request: sequence ?? request)
@@ -401,7 +410,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertTrue(try decode().raster == raster)
         reject(.request) { try decode(sequence: 1) }
         reject(.proofFormat) { try decode("\(request):\(proof):\(ink)") }
-        reject(.proofBounds) { try decode("\(request):\(proof):40:920:990:9999:\(witness)") }
+        reject(.proofBounds) { try decode("\(request):\(proof):40:920:990:9999:\(list):\(witness)") }
+        reject(.payload) { try decode("\(request):\(proof):\(ink):0:301:1206:2000:\(witness)") }
         try Data(repeating: 0x5b, count: raster.count).write(to: source)
         reject(.payload) { try decode() }
         try Data(repeating: 0x5a, count: raster.count + 1).write(to: source)
@@ -468,12 +478,6 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 failures.insert(.appVisibility)
                 return rejected()
             }
-            @MainActor
-            func snapshot(_ request: UInt64) -> ReviewGeometry? {
-                guard let snapshot = inspect({ try reviewSnapshot(binding: binding, request: request) }) else { return nil }
-                return snapshot.reviewGeometry(layout, request: request, failures: &failures)
-            }
-
             func diagnose(_ key: String, _ source: String, _ inner: CGRect, _ host: CGRect) {
                 for (edge, delta) in [("left", host.minX - inner.minX), ("top", host.minY - inner.minY),
                                       ("right", inner.maxX - host.maxX), ("bottom", inner.maxY - host.maxY)] where delta > 0 {
@@ -522,54 +526,70 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 return pixels
             }
 
-            func inspectSnapshot(_ geometry: ReviewGeometry, request: UInt64) -> (stepper: ControlPixels?, slider: ControlPixels?) {
-                if geometry.unobstructed { report("ax-obstruction-clear") }
-                let stepper = inspectControl("stepper", geometry, request: request)
-                let slider = inspectControl("slider", geometry, request: request)
-                let phase = request.isMultiple(of: 2) ? "after" : "before"
-                if geometry.leafOverflow { report("ax-leaf-\(phase)-overflow") }
-                for leaf in geometry.leaves {
-                    guard let host = geometry.frames["\(leaf.key)-host"] else { continue }
-                    let proof = leaf.key == "stepper" ? stepper : slider
-                    let ink: CGRect? = proof.flatMap { pixels in
-                        pixels.host == host && host.contains(pixels.ink) ? pixels.ink : nil
-                    }
-                    let hostRelation = RejectedLeaf.relation(leaf.bounds, to: host)
-                    let inkRelation = RejectedLeaf.relation(leaf.bounds, to: ink)
-                    report("ax-leaf-\(phase)-\(leaf.slot)-\(leaf.key)_\(leaf.code)_host-\(hostRelation)_ink-\(inkRelation)")
+            @MainActor
+            func inspectSnapshot(_ request: UInt64) -> CheckedSnapshot? {
+                guard let snapshot = inspect({ try reviewSnapshot(binding: binding, request: request) }) else { return nil }
+                let geometry = snapshot.reviewGeometry(layout, request: request, failures: &failures)
+                let verifiedStepper = inspectControl("stepper", geometry, request: request)
+                let verifiedSlider = inspectControl("slider", geometry, request: request)
+                guard let stepper = verifiedStepper, let slider = verifiedSlider,
+                      stepper.host == geometry.frames["stepper-host"], slider.host == geometry.frames["slider-host"],
+                      stepper.host.contains(stepper.ink), slider.host.contains(slider.ink)
+                else { return nil }
+                var leaves = [LeafDiagnostic]()
+                var leafOverflow = false
+                var backdrop: CGRect?
+                let obstructions = snapshot.reviewObstructions(
+                    slider: slider, stepper: stepper, stepperLabel: layout.label,
+                    leaves: &leaves, leafOverflow: &leafOverflow, backdrop: &backdrop
+                )
+                if !obstructions.isEmpty {
+                    failures.insert(.obstruction)
+                    failures.formUnion(obstructions)
+                } else if !snapshot.blocksReview {
+                    report("ax-obstruction-clear")
                 }
-                return (stepper, slider)
+                let phase = request.isMultiple(of: 2) ? "after" : "before"
+                if leafOverflow { report("ax-leaf-\(phase)-overflow") }
+                for leaf in leaves {
+                    let proof = leaf.key == "stepper" ? stepper : slider
+                    let host = RejectedLeaf.relation(leaf.bounds, to: proof.host)
+                    let ink = RejectedLeaf.relation(leaf.bounds, to: proof.ink)
+                    report("ax-leaf-\(phase)-\(leaf.slot)-\(leaf.key)_\(leaf.code)_host-\(host)_ink-\(ink)")
+                }
+                return CheckedSnapshot(geometry: geometry, stepper: stepper, slider: slider, backdrop: backdrop)
             }
 
             inspect { try verifyLiveSlider() }
             let actionsBefore = inspect { try liveStepperActions(layout, length: length) }
             let first: UInt64 = length == 8 ? 1 : 3
-            let before = snapshot(first)
-            let after = snapshot(first + 1)
+            let before = inspectSnapshot(first)
+            let after = inspectSnapshot(first + 1)
             if app.state == .runningForeground {
                 inspect { try verifyLiveSlider() }
                 let actionsAfter = inspect { try liveStepperActions(layout, length: length) }
                 if let actionsBefore, let actionsAfter, actionsBefore != actionsAfter {
                     failures.insert(.liveStepperActionUnstable)
                 }
-                if let after, let actionsAfter, after.actionIDs != actionsAfter { failures.insert(.liveStepperActions) }
+                if let after, let actionsAfter, after.geometry.actionIDs != actionsAfter {
+                    failures.insert(.liveStepperActions)
+                }
             } else {
                 failures.insert(.appVisibility)
             }
-            if let before, let after, before != after { failures.insert(.unstable) }
-            if let before, let actionsBefore, before.actionIDs != actionsBefore { failures.insert(.liveStepperActions) }
-            let beforePixels = before.map { inspectSnapshot($0, request: first) }
-            let afterPixels = after.map { inspectSnapshot($0, request: first + 1) }
-            guard failures.isEmpty, let before, let after,
-                  let stepper = beforePixels?.stepper, let slider = beforePixels?.slider,
-                  let afterStepper = afterPixels?.stepper, let afterSlider = afterPixels?.slider
-            else { return rejected() }
+            if let before, let after, before.geometry != after.geometry || before.backdrop != after.backdrop {
+                failures.insert(.unstable)
+            }
+            if let before, let actionsBefore, before.geometry.actionIDs != actionsBefore {
+                failures.insert(.liveStepperActions)
+            }
+            guard failures.isEmpty, let before, let after else { return rejected() }
             report("captured")
             return .success(ReviewEndpoint(
                 binding: binding, length: length,
-                before: before.pixelFrames(stepper: stepper, slider: slider),
-                after: after.pixelFrames(stepper: afterStepper, slider: afterSlider),
-                stepper: stepper, slider: slider
+                before: before.geometry.pixelFrames(stepper: before.stepper, slider: before.slider),
+                after: after.geometry.pixelFrames(stepper: after.stepper, slider: after.slider),
+                stepper: before.stepper, slider: before.slider
             ))
         }
     }
@@ -823,28 +843,13 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                     failures.insert(.hostFrame)
                 }
             }
-            var unobstructed = false
-            var leaves = [LeafDiagnostic]()
-            var leafOverflow = false
             if let stepper = frames["stepper-host"], let slider = frames["slider-host"] {
                 if !screen.contains(stepper) || !screen.contains(slider) { failures.insert(.hostFrame) }
                 if let output = frames["output"], let button = frames["regenerate"],
                    max(output.maxY, button.maxY) + 108 > stepper.minY { failures.insert(.outputSeparation) }
                 if stepper.maxY > slider.minY { failures.insert(.hostOverlap) }
-                let obstructions = reviewObstructions(
-                    sliderHost: slider, stepperHost: stepper, stepperLabel: layout.label,
-                    leaves: &leaves, leafOverflow: &leafOverflow
-                )
-                unobstructed = obstructions.isEmpty && !blocksReview
-                if !obstructions.isEmpty {
-                    failures.insert(.obstruction)
-                    failures.formUnion(obstructions)
-                }
             }
-            return ReviewGeometry(
-                frames: frames, proofs: proofs, actions: actions, actionIDs: actionIDs, unobstructed: unobstructed,
-                leaves: leaves, leafOverflow: leafOverflow
-            )
+            return ReviewGeometry(frames: frames, proofs: proofs, actions: actions, actionIDs: actionIDs)
         }
 
         static func leafFailure(
@@ -857,13 +862,26 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             return nil
         }
 
-        private func reviewObstructions(
-            sliderHost: CGRect, stepperHost: CGRect, stepperLabel: String,
-            leaves: inout [LeafDiagnostic], leafOverflow: inout Bool
+        static func overlapsInk(_ bounds: CGRect, stepper: CGRect, slider: CGRect) -> Bool {
+            !bounds.intersection(stepper).isEmpty || !bounds.intersection(slider).isEmpty
+        }
+
+        static func provenBackdrop(
+            _ bounds: CGRect, listChild: Bool, anonymous: Bool, stepperHost: CGRect, sliderHost: CGRect,
+            parent: CGRect, listProof: CGRect?
+        ) -> Bool {
+            listChild && anonymous && parent == listProof && parent.contains(stepperHost) && parent.contains(sliderHost)
+                && bounds.contains(stepperHost) && bounds.contains(sliderHost)
+        }
+
+        func reviewObstructions(
+            slider: ControlPixels, stepper: ControlPixels, stepperLabel: String,
+            leaves: inout [LeafDiagnostic], leafOverflow: inout Bool, backdrop: inout CGRect?
         ) -> Set<CaptureFailure> {
             var failures = Set<CaptureFailure>()
             var allowedLabels = 1
             var rejected = [RejectedLeaf]()
+            var backdropPath: [Int]?
             var locations = [String: [AXLocation]]()
             let controls = [("stepper", "generatorLengthStepper"), ("slider", "generatorLengthSlider")]
             let pixels = iOSGeneratorStableLayoutTests.nativePixels
@@ -880,7 +898,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                     continue
                 }
                 if Self.markerIDs.contains(id) { locations[id, default: []].append(location) }
-                let overlaps = bounds.intersects(sliderHost) || bounds.intersects(stepperHost)
+                let overlaps = Self.overlapsInk(bounds, stepper: stepper.ink, slider: slider.ink)
                 let children = element.children
                 if !children.isEmpty {
                     let isControl = [.button, .slider, .stepper, .staticText, .textView, .image].contains(type)
@@ -898,7 +916,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 guard !bounds.isEmpty, overlaps, !Self.markerIDs.contains(id) else { continue }
                 let failure: CaptureFailure?
                 if type == .staticText, element.label == stepperLabel {
-                    if stepperHost.contains(bounds) {
+                    if stepper.host.contains(bounds) {
                         allowedLabels -= 1
                         failure = allowedLabels < 0 ? .duplicateLabelObstruction : nil
                     } else {
@@ -908,9 +926,19 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                     let isOther = type == .other
                     let anonymous = isOther && id.isEmpty && element.label.isEmpty && element.title.isEmpty
                         && element.value == nil && element.placeholderValue == nil && !element.isSelected
-                    failure = Self.leafFailure(
-                        bounds, enclosing: enclosing, listChild: listChild, isOther: isOther, anonymous: anonymous
-                    )
+                    if Self.provenBackdrop(
+                        bounds, listChild: listChild, anonymous: anonymous, stepperHost: stepper.host,
+                        sliderHost: slider.host, parent: parentBounds.intersection(screen),
+                        listProof: slider.nativeList == stepper.nativeList ? slider.nativeList : nil
+                    ), backdrop == nil {
+                        backdrop = bounds
+                        backdropPath = Array(location.path.dropLast())
+                        failure = nil
+                    } else {
+                        failure = Self.leafFailure(
+                            bounds, enclosing: enclosing, listChild: listChild, isOther: isOther, anonymous: anonymous
+                        ) ?? (listChild ? .leafFrameObstruction : nil)
+                    }
                 }
                 guard let failure else { continue }
                 failures.insert(failure)
@@ -926,6 +954,17 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             func uniqueLocation(_ id: String) -> AXLocation? {
                 guard let matches = locations[id], matches.count == 1 else { return nil }
                 return matches.first
+            }
+            if let backdropPath {
+                let required = controls.map(\.1) + Self.markerIDs.sorted()
+                for id in required {
+                    guard let location = uniqueLocation(id), location.listDepth == backdropPath.count,
+                          location.path.starts(with: backdropPath)
+                    else {
+                        failures.insert(.leafFrameObstruction)
+                        continue
+                    }
+                }
             }
             for (index, leaf) in rejected.enumerated() {
                 for (key, control) in controls {
@@ -1112,6 +1151,30 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertEqual(leafFailure(padding, row, false, true, true), .leafFrameObstruction)
         XCTAssertEqual(RejectedLeaf.relation(padding, to: padding), "equal")
         XCTAssertEqual(RejectedLeaf.relation(padding, to: ink), "below")
+
+        let slider = row.offsetBy(dx: 0, dy: 80)
+        let sliderInk = ink.offsetBy(dx: 0, dy: 80)
+        XCTAssertFalse(GeneratorSnapshot.overlapsInk(padding, stepper: ink, slider: sliderInk))
+        XCTAssertFalse(GeneratorSnapshot.overlapsInk(
+            CGRect(x: 30, y: 90, width: 100, height: 30), stepper: ink, slider: sliderInk
+        ))
+        XCTAssertTrue(GeneratorSnapshot.overlapsInk(ink.offsetBy(dx: 0, dy: 1), stepper: ink, slider: sliderInk))
+
+        let list = CGRect(x: 0, y: 80, width: 200, height: 280)
+        let backdrop = row.union(slider).insetBy(dx: -5, dy: -5)
+        func accepts(_ bounds: CGRect, listChild: Bool = true, anonymous: Bool = true, proof: CGRect?) -> Bool {
+            GeneratorSnapshot.provenBackdrop(
+                bounds, listChild: listChild, anonymous: anonymous, stepperHost: row, sliderHost: slider,
+                parent: list, listProof: proof
+            )
+        }
+        XCTAssertTrue(accepts(backdrop, proof: list))
+        XCTAssertFalse(accepts(backdrop, proof: nil))
+        XCTAssertFalse(accepts(backdrop, proof: list.offsetBy(dx: 1, dy: 0)))
+        XCTAssertFalse(accepts(backdrop, listChild: false, proof: list))
+        XCTAssertFalse(accepts(backdrop, anonymous: false, proof: list))
+        XCTAssertFalse(accepts(row, proof: list))
+        XCTAssertFalse(accepts(ink.union(sliderInk), proof: list))
 
         let leaf = AXLocation(path: [0, 0, 1, 0, 0], cellDepth: 3, listDepth: 2)
         let marker = AXLocation(path: [0, 0, 1, 0, 1], cellDepth: 3, listDepth: 2)

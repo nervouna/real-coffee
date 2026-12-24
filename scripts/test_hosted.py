@@ -1130,12 +1130,15 @@ class GeneratorCaptureTests(unittest.TestCase):
         for rows, endpoint in zip((low, high), self.pair):
             expected = [bytearray(b"\xee\xee\xee\xff" * 1206) for _ in rows]
             for control in ("slider", "stepper"):
-                x, y, right, bottom = endpoint["before"][f"{control}-host"]
+                host_x, host_y, host_right, _ = endpoint["before"][f"{control}-host"]
+                x, y, right, bottom = endpoint["before"][control]
                 pixels = zlib.decompress(base64.b64decode(endpoint[control]["raster"]), wbits=-15)
-                stride = 4 * (right - x)
-                for line in range(bottom - y):
-                    source = pixels[line * stride:(line + 1) * stride]
-                    expected[y - 1524 + 24 + line][4 * x:4 * right] = source
+                self.assertEqual(pixels[20:24], b"\x33\x33\x33\xff")
+                stride = 4 * (host_right - host_x)
+                for line in range(y, bottom):
+                    offset = (line - host_y) * stride + 4 * (x - host_x)
+                    source = pixels[offset:offset + 4 * (right - x)]
+                    expected[line - 1524 + 24][4 * x:4 * right] = source
             self.assertTrue(rows == expected)
 
     def test_aligned_endpoints_with_distinct_slider_pixels_are_accepted(self):
@@ -1151,6 +1154,10 @@ class GeneratorCaptureTests(unittest.TestCase):
         low, high = self.pair
         raster = base64.b64decode(low["slider"]["raster"])
         with patch.dict(high, slider=self.raster_record("slider", high["before"], 128, raster)):
+            self.rejected()
+        padding_changed = b"\xaa\xaa\xaa\xff" + zlib.decompress(raster, wbits=-15)[4:]
+        compressed = zlib.compress(padding_changed, wbits=-15)
+        with patch.dict(high, slider=self.raster_record("slider", high["before"], 128, compressed)):
             self.rejected()
 
     def test_geometry_diagnostics_are_bounded_and_do_not_export(self):

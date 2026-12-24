@@ -26,6 +26,96 @@ enum iOSGeneratorReviewFixture {
     }
 }
 
+@MainActor
+private enum GeneratorLayerOrder {
+    static let syntheticCasesPass: Bool = {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let root = CALayer()
+        let row = CALayer()
+        let control = CALayer()
+        let backdrop = CALayer()
+        let overlay = CALayer()
+        let area = CGRect(x: 0, y: 0, width: 80, height: 80)
+        let ink = CGRect(x: 12, y: 12, width: 20, height: 20)
+        for layer in [root, row, control, backdrop] { layer.frame = area }
+        backdrop.backgroundColor = UIColor.white.cgColor
+        overlay.backgroundColor = UIColor.black.cgColor
+        root.addSublayer(backdrop)
+        root.addSublayer(row)
+        row.addSublayer(control)
+        guard clear(ink, from: control, through: root) else { return false }
+        root.addSublayer(overlay)
+        overlay.frame = ink.offsetBy(dx: 40, dy: 0)
+        guard clear(ink, from: control, through: root) else { return false }
+        overlay.frame = ink.offsetBy(dx: 10, dy: 0)
+        guard !clear(ink, from: control, through: root) else { return false }
+        overlay.removeFromSuperlayer()
+        backdrop.zPosition = 1
+        guard !clear(ink, from: control, through: root) else { return false }
+        backdrop.zPosition = 0
+        let wrapper = CALayer()
+        wrapper.frame = CGRect(x: 0, y: 0, width: 4, height: 4)
+        root.addSublayer(wrapper)
+        wrapper.addSublayer(overlay)
+        guard !clear(ink, from: control, through: root) else { return false }
+        wrapper.masksToBounds = true
+        return clear(ink, from: control, through: root)
+    }()
+
+    static func clear(_ ink: CGRect, from surface: CALayer, through root: CALayer) -> Bool {
+        var branch = surface
+        var region = ink.insetBy(dx: -1, dy: -1)
+        while branch !== root && branch.model() !== root {
+            guard stable(branch), !branch.isHidden, branch.opacity == 1, branch.mask == nil,
+                  let parent = branch.superlayer, stable(parent), let siblings = parent.sublayers,
+                  let position = siblings.firstIndex(where: { $0 === branch })
+            else { return false }
+            region = branch.convert(region, to: parent)
+            for (index, sibling) in siblings.enumerated() where index != position {
+                guard sibling.zPosition.isFinite,
+                      sibling.presentation().map({ $0.zPosition == sibling.zPosition }) != false
+                else { return false }
+                let inFront = sibling.zPosition > branch.zPosition ||
+                    (sibling.zPosition == branch.zPosition && index > position)
+                if inFront && !disjoint(sibling, from: region, in: parent) { return false }
+            }
+            branch = parent
+        }
+        return stable(branch) && !branch.isHidden && branch.opacity == 1 && branch.mask == nil
+    }
+
+    private static func stable(_ layer: CALayer) -> Bool {
+        let bounds = layer.bounds
+        guard !(layer is CATransformLayer), layer.zPosition.isFinite,
+              bounds.minX.isFinite, bounds.minY.isFinite, bounds.maxX.isFinite, bounds.maxY.isFinite,
+              layer.position.x.isFinite, layer.position.y.isFinite, layer.anchorPoint.x.isFinite, layer.anchorPoint.y.isFinite,
+              CATransform3DIsIdentity(layer.transform), CATransform3DIsIdentity(layer.sublayerTransform),
+              layer.animationKeys()?.isEmpty != false else { return false }
+        guard let shown = layer.presentation() else { return true }
+        return shown.bounds == layer.bounds && shown.position == layer.position && shown.anchorPoint == layer.anchorPoint
+            && shown.isHidden == layer.isHidden && shown.opacity == layer.opacity && shown.zPosition == layer.zPosition
+            && shown.masksToBounds == layer.masksToBounds && shown.shadowOpacity == layer.shadowOpacity
+            && CATransform3DIsIdentity(shown.transform)
+            && CATransform3DIsIdentity(shown.sublayerTransform)
+    }
+
+    private static func disjoint(_ layer: CALayer, from region: CGRect, in parent: CALayer) -> Bool {
+        guard stable(layer) else { return false }
+        if layer.isHidden || layer.opacity == 0 { return true }
+        guard layer.shadowOpacity == 0, !(layer is CAEmitterLayer), !(layer is CAReplicatorLayer) else { return false }
+        let local = layer.convert(region, from: parent)
+        if !layer.bounds.intersection(local).isEmpty { return false }
+        if layer.masksToBounds { return true }
+        if let shape = layer as? CAShapeLayer, let path = shape.path {
+            let stroke = shape.lineWidth * max(1, shape.miterLimit)
+            if !path.boundingBoxOfPath.insetBy(dx: -stroke, dy: -stroke).intersection(local).isEmpty { return false }
+        }
+        return (layer.sublayers ?? []).allSatisfy { disjoint($0, from: local, in: layer) }
+    }
+}
+
 struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
     enum Kind: String {
         case slider
@@ -253,9 +343,17 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             case .failure: return "raster"
             case let .overflow(host, ink): return "ink-overflow:\(coordinates(host)):\(coordinates(ink))"
             case let .pixels(ink, data):
+                let translatedInk = ink.offsetBy(dx: -origin.x, dy: -origin.y)
+                let localInk = translatedInk.applying(CGAffineTransform(scaleX: 1.0 / 3, y: 1.0 / 3))
+                guard GeneratorLayerOrder.syntheticCasesPass,
+                      GeneratorLayerOrder.clear(localInk, from: surface.layer, through: window.layer),
+                      let shownSurface = surface.layer.presentation(),
+                      GeneratorLayerOrder.clear(localInk, from: shownSurface, through: window.layer),
+                      let list = nativeList(containing: surface)
+                else { return "surface-obstruction" }
                 let prefix = "isolated-v2:\(binding):\(value):\(kind.rawValue):\(coordinates(frame)):"
                 let digest = hexDigest(Data(prefix.utf8) + data)
-                let visual = coordinates(ink)
+                let visual = "\(coordinates(ink)):\(coordinates(list))"
                 let witness = hexDigest(Data("\(prefix)\(digest):\(visual)".utf8))
                 guard let directory = iOSGeneratorReviewFixture.directory(binding: binding) else { return "proof-transport" }
                 let destination = directory.appendingPathComponent("\(request)-\(kind.rawValue)")
@@ -266,6 +364,20 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                 }
                 return "\(prefix)\(digest):\(visual):\(witness)"
             }
+        }
+
+        private func nativeList(containing surface: UIView) -> CGRect? {
+            var ancestor = surface.superview
+            while let view = ancestor {
+                if view is UICollectionView || view is UITableView {
+                    let screen = UIAccessibility.convertToScreenCoordinates(view.bounds, in: view)
+                    let native = screen.applying(CGAffineTransform(scaleX: 3, y: 3)).integral
+                    let clipped = native.intersection(CGRect(x: 0, y: 0, width: 1206, height: 2622))
+                    return clipped.isEmpty ? nil : clipped
+                }
+                ancestor = view.superview
+            }
+            return nil
         }
 
         private func hexDigest(_ data: Data) -> String {
