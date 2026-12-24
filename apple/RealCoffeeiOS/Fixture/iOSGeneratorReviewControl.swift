@@ -46,39 +46,46 @@ private enum GeneratorLayerOrder {
         root.addSublayer(row)
         row.addSublayer(control)
         @MainActor
-        func rejection() -> Rejection? { obstruction(ink, from: control, through: root) }
+        func rejection() -> Set<Rejection> { obstructions(ink, from: control, through: root) }
 
-        guard rejection() == nil else { return false }
+        guard rejection().isEmpty else { return false }
         root.addSublayer(overlay)
         overlay.frame = ink.offsetBy(dx: 40, dy: 0)
-        guard rejection() == nil else { return false }
+        guard rejection().isEmpty else { return false }
         overlay.frame = ink.offsetBy(dx: 10, dy: 0)
-        guard rejection() == .paint else { return false }
+        guard rejection() == [.siblingBackground] else { return false }
         overlay.removeFromSuperlayer()
         backdrop.zPosition = 1
-        guard rejection() == .paint else { return false }
+        guard rejection() == [.siblingBackground] else { return false }
         backdrop.zPosition = 0
         row.borderColor = UIColor.black.cgColor
         row.borderWidth = 16
-        guard rejection() == .paint else { return false }
+        guard rejection() == [.branchBorder] else { return false }
         row.borderWidth = 0
+        row.bounds.size = CGSize(width: 32, height: 32)
+        row.masksToBounds = true
+        guard rejection().isEmpty else { return false }
+        row.bounds.size.width = 31
+        guard rejection() == [.branchClip] else { return false }
+        row.frame = area
+        row.masksToBounds = false
 
         let wrapper = CALayer()
         wrapper.frame = area
         wrapper.backgroundColor = UIColor.clear.cgColor
         root.addSublayer(wrapper)
-        guard rejection() == nil else { return false }
+        guard rejection().isEmpty else { return false }
         wrapper.addSublayer(overlay)
-        guard rejection() == .paint else { return false }
+        guard rejection() == [.siblingBackground] else { return false }
         wrapper.frame = CGRect(x: 0, y: 0, width: 4, height: 4)
-        guard rejection() == .paint else { return false }
+        guard rejection() == [.siblingBackground] else { return false }
         wrapper.masksToBounds = true
-        guard rejection() == nil else { return false }
+        guard rejection().isEmpty else { return false }
         wrapper.shadowOpacity = 1
-        guard rejection() == .unknown else { return false }
+        guard rejection() == [.siblingShadow] else { return false }
         wrapper.shadowOpacity = 0
         wrapper.shouldRasterize = true
-        guard rejection() == .unknown else { return false }
+        guard rejection() == [.siblingRasterization] else { return false }
         wrapper.removeFromSuperlayer()
 
         let shape = CAShapeLayer()
@@ -86,80 +93,140 @@ private enum GeneratorLayerOrder {
         shape.path = CGPath(rect: ink, transform: nil)
         shape.fillColor = UIColor.black.cgColor
         root.addSublayer(shape)
-        guard rejection() == .paint else { return false }
+        guard rejection().contains(.siblingShape) else { return false }
         shape.removeFromSuperlayer()
         let effect = CAReplicatorLayer()
         effect.frame = area
         root.addSublayer(effect)
-        guard rejection() == .unknown else { return false }
+        guard rejection() == [.siblingSubclass] else { return false }
+        effect.frame = ink.offsetBy(dx: 40, dy: 0)
+        guard rejection() == [.siblingUnboundedSubclass] else { return false }
+        effect.masksToBounds = true
+        guard rejection().isEmpty else { return false }
+        effect.shadowOpacity = 1
+        row.mask = CALayer()
+        row.shouldRasterize = true
+        guard rejection() == [.branchMask, .branchRasterization, .siblingShadow, .siblingUnboundedSubclass]
+        else { return false }
+        row.mask = nil
+        row.shouldRasterize = false
         effect.removeFromSuperlayer()
         let pending = CALayer()
         pending.frame = area
         root.addSublayer(pending)
         pending.setNeedsDisplay()
-        guard rejection() == .unknown else { return false }
+        guard rejection() == [.siblingDisplay] else { return false }
         pending.removeFromSuperlayer()
 
         control.transform = CATransform3DMakeTranslation(1, 0, 0)
-        guard rejection() == .unstable else { return false }
+        guard rejection() == [.branchGeometry] else { return false }
         control.transform = CATransform3DIdentity
-        guard obstruction(ink, from: control, through: root, presentation: true) == .unstable else { return false }
-        return obstruction(ink, from: control, through: CALayer()) == .unstable
+        guard obstructions(ink, from: control, through: root, presentation: true) == [.branchIdentity] else { return false }
+        return obstructions(ink, from: control, through: CALayer()) == [.branchIdentity]
     }()
 
     enum Rejection: String {
-        case unstable
-        case paint
-        case unknown
+        case branchIdentity = "i"
+        case branchPlacement = "p"
+        case branchGeometry = "g"
+        case branchAnimation = "a"
+        case branchVisibility = "v"
+        case branchMask = "m"
+        case branchFilter = "f"
+        case branchRasterization = "r"
+        case branchSubclass = "s"
+        case branchClip = "c"
+        case branchBorder = "b"
+        case siblingIdentity = "I"
+        case siblingGeometry = "G"
+        case siblingAnimation = "A"
+        case siblingFilter = "F"
+        case siblingRasterization = "R"
+        case siblingShadow = "H"
+        case siblingSubclass = "S"
+        case siblingUnboundedSubclass = "U"
+        case siblingContents = "C"
+        case siblingUnboundedContents = "X"
+        case siblingBackground = "B"
+        case siblingBorder = "D"
+        case siblingShape = "P"
+        case siblingShapeGeometry = "Q"
+        case siblingDisplay = "N"
     }
 
-    static func obstruction(
+    static func obstructions(
         _ ink: CGRect, from surface: CALayer, through root: CALayer, presentation: Bool = false
-    ) -> Rejection? {
+    ) -> Set<Rejection> {
         var models = [surface]
         while let layer = models.last, layer !== root {
-            guard let parent = layer.superlayer else { return .unstable }
+            guard let parent = layer.superlayer else { return [.branchIdentity] }
             models.append(parent)
         }
 
         var layers = [root]
         if presentation {
-            guard let shown = root.presentation(), shown !== root, shown.model() === root else { return .unstable }
+            guard let shown = root.presentation(), shown !== root, shown.model() === root else { return [.branchIdentity] }
             layers = [shown]
         }
-        for model in models.reversed().dropFirst() {
-            guard let parent = layers.last else { return .unstable }
-            let matches = (parent.sublayers ?? []).filter { $0.model() === model }
-            guard matches.count == 1, let child = matches.first, (child !== model) == presentation else { return .unstable }
-            if presentation && !samePlacement(child, model) { return .unstable }
+        var reasons = Set<Rejection>()
+        for model in models.dropLast().reversed() {
+            let matches = (layers[layers.count - 1].sublayers ?? []).filter { $0.model() === model }
+            guard matches.count == 1, let child = matches.first, (child !== model) == presentation else {
+                reasons.insert(.branchIdentity)
+                break
+            }
             layers.append(child)
         }
-        if presentation && !samePlacement(layers[0], root) { return .unstable }
 
-        var region = ink.insetBy(dx: -1, dy: -1)
-        for index in layers.indices.reversed() {
-            let branch = layers[index]
-            guard stable(branch), !branch.isHidden, branch.opacity == 1 else { return .unstable }
-            guard branch.mask == nil, !hasEffects(branch), !(branch is CAReplicatorLayer), !(branch is CAEmitterLayer)
-            else { return .unknown }
-            if branch.masksToBounds && !insideRoundedBounds(region, of: branch, inset: 0) { return .unknown }
-            if borderPaints(branch, over: region) { return .paint }
-            guard index > 0 else { return nil }
+        var region: CGRect? = layers.count == models.count ? ink : nil
+        for (index, branch) in layers.enumerated().reversed() {
+            if presentation && !samePlacement(branch, models[models.count - 1 - index]) {
+                reasons.insert(.branchPlacement)
+            }
+            if !hasGeometry(branch) {
+                reasons.insert(.branchGeometry)
+                region = nil
+            }
+            if animating(branch) { reasons.insert(.branchAnimation) }
+            if branch.isHidden || branch.opacity != 1 { reasons.insert(.branchVisibility) }
+            if branch.mask != nil { reasons.insert(.branchMask) }
+            if hasFilters(branch) { reasons.insert(.branchFilter) }
+            if branch.shouldRasterize { reasons.insert(.branchRasterization) }
+            if branch is CAReplicatorLayer || branch is CAEmitterLayer { reasons.insert(.branchSubclass) }
+
+            guard let local = region else { continue }
+            if branch.masksToBounds && !insideRoundedBounds(local, of: branch, inset: 0) { reasons.insert(.branchClip) }
+            if borderPaints(branch, over: local) { reasons.insert(.branchBorder) }
+            guard index > 0 else { continue }
             let parent = layers[index - 1]
-            guard stable(parent), let siblings = parent.sublayers,
-                  let position = siblings.firstIndex(where: { $0.model() === branch.model() }) else { return .unstable }
-            region = branch.convert(region, to: parent)
-            guard finite(region) else { return .unstable }
+            region = nil
+            guard hasGeometry(parent) else { continue }
+            let converted = branch.convert(local, to: parent)
+            guard finite(converted) else {
+                reasons.insert(.branchGeometry)
+                continue
+            }
+            guard let siblings = parent.sublayers,
+                  let position = siblings.firstIndex(where: { $0.model() === branch.model() }) else {
+                reasons.insert(.branchIdentity)
+                continue
+            }
+            region = converted
             for (offset, sibling) in siblings.enumerated() where offset != position {
-                guard sibling.zPosition.isFinite, (sibling !== sibling.model()) == presentation else { return .unstable }
+                guard (sibling !== sibling.model()) == presentation else {
+                    reasons.insert(.siblingIdentity)
+                    continue
+                }
+                guard sibling.zPosition.isFinite else {
+                    reasons.insert(.siblingGeometry)
+                    continue
+                }
                 let inFront = sibling.zPosition > branch.zPosition ||
                     (sibling.zPosition == branch.zPosition && offset > position)
-                if inFront, let rejection = foreground(sibling, over: region, in: parent, presentation: presentation) {
-                    return rejection
-                }
+                if inFront { foreground(sibling, over: converted, in: parent, presentation: presentation, reasons: &reasons) }
             }
         }
-        return .unstable
+        return reasons
     }
 
     private static func samePlacement(_ shown: CALayer, _ model: CALayer) -> Bool {
@@ -172,19 +239,21 @@ private enum GeneratorLayerOrder {
         rect.minX.isFinite && rect.minY.isFinite && rect.maxX.isFinite && rect.maxY.isFinite
     }
 
-    private static func stable(_ layer: CALayer) -> Bool {
+    private static func hasGeometry(_ layer: CALayer) -> Bool {
         !(layer is CATransformLayer) && finite(layer.bounds) && layer.zPosition.isFinite && (0...1).contains(layer.opacity)
             && layer.position.x.isFinite && layer.position.y.isFinite
             && layer.anchorPoint.x.isFinite && layer.anchorPoint.y.isFinite && layer.anchorPointZ == 0
             && !layer.isGeometryFlipped && layer.cornerRadius.isFinite && layer.cornerRadius >= 0
             && layer.borderWidth.isFinite && layer.borderWidth >= 0
             && CATransform3DIsIdentity(layer.transform) && CATransform3DIsIdentity(layer.sublayerTransform)
-            && layer.model().animationKeys()?.isEmpty != false
     }
 
-    private static func hasEffects(_ layer: CALayer) -> Bool {
+    private static func animating(_ layer: CALayer) -> Bool {
+        layer.model().animationKeys()?.isEmpty == false
+    }
+
+    private static func hasFilters(_ layer: CALayer) -> Bool {
         layer.compositingFilter != nil || layer.filters?.isEmpty == false || layer.backgroundFilters?.isEmpty == false
-            || layer.shouldRasterize
     }
 
     private static func insideRoundedBounds(_ region: CGRect, of layer: CALayer, inset: CGFloat) -> Bool {
@@ -200,40 +269,64 @@ private enum GeneratorLayerOrder {
     }
 
     private static func foreground(
-        _ layer: CALayer, over region: CGRect, in parent: CALayer, presentation: Bool
-    ) -> Rejection? {
-        guard (layer !== layer.model()) == presentation, stable(layer) else { return .unstable }
-        if layer.isHidden || layer.opacity == 0 { return nil }
-        guard type(of: layer) == type(of: layer.model()), !hasEffects(layer), layer.shadowOpacity == 0
-        else { return .unknown }
+        _ layer: CALayer, over region: CGRect, in parent: CALayer, presentation: Bool, reasons: inout Set<Rejection>
+    ) {
+        guard (layer !== layer.model()) == presentation, type(of: layer) == type(of: layer.model()) else {
+            reasons.insert(.siblingIdentity)
+            return
+        }
+        let local = hasGeometry(layer) ? layer.convert(region, from: parent) : .null
+        let placed = finite(local)
+        if !placed { reasons.insert(.siblingGeometry) }
+        let moving = animating(layer)
+        if moving { reasons.insert(.siblingAnimation) }
+        if layer.isHidden || layer.opacity == 0 { return }
+
+        let clipped = placed ? layer.bounds.intersection(local) : .null
+        let overlaps = !clipped.isEmpty
+        let filters = hasFilters(layer)
+        let shadow = layer.shadowOpacity != 0
+        if placed && !moving && !overlaps && layer.masksToBounds && !filters && !layer.shouldRasterize && !shadow { return }
+        if filters { reasons.insert(.siblingFilter) }
+        if shadow { reasons.insert(.siblingShadow) }
+        if layer.shouldRasterize { reasons.insert(.siblingRasterization) }
+
         let shape = type(of: layer) == CAShapeLayer.self ? layer as? CAShapeLayer : nil
-        guard type(of: layer) == CALayer.self || shape != nil else { return .unknown }
-        let local = layer.convert(region, from: parent)
-        guard finite(local) else { return .unstable }
-        let overlaps = !layer.bounds.intersection(local).isEmpty
-        if !overlaps && layer.masksToBounds { return nil }
+        if type(of: layer) != CALayer.self && shape == nil {
+            reasons.insert(overlaps ? .siblingSubclass : .siblingUnboundedSubclass)
+        }
+        guard placed else { return }
         let boundedContents = layer.contentsGravity == .resize || layer.contentsGravity == .resizeAspect
-        if (overlaps || !boundedContents) && layer.contents != nil { return overlaps ? .paint : .unknown }
-        if overlaps && ((layer.backgroundColor?.alpha ?? 0) != 0 || borderPaints(layer, over: local)) { return .paint }
+        if overlaps || !boundedContents {
+            if layer.contents != nil { reasons.insert(overlaps ? .siblingContents : .siblingUnboundedContents) }
+            if layer.model().needsDisplay() || layer.drawsAsynchronously { reasons.insert(.siblingDisplay) }
+        }
+        if overlaps && (layer.backgroundColor?.alpha ?? 0) != 0 { reasons.insert(.siblingBackground) }
+        if overlaps && borderPaints(layer, over: local) { reasons.insert(.siblingBorder) }
+
+        let childRegion = layer.masksToBounds ? clipped : local
+        guard !childRegion.isEmpty else { return }
         if let shape, let path = shape.path, !path.isEmpty {
             let fill = (shape.fillColor?.alpha ?? 0) != 0
             let stroke = (shape.strokeColor?.alpha ?? 0) != 0
             if fill || stroke {
                 let width = stroke ? shape.lineWidth * max(1, shape.miterLimit) : 0
-                guard width.isFinite, width >= 0 else { return .unknown }
-                let padding = stroke ? max(1, width) : 0
-                let extent = path.boundingBoxOfPath.insetBy(dx: -padding, dy: -padding)
-                guard finite(extent) else { return .unknown }
-                if !extent.intersection(local).isEmpty { return .paint }
+                if width.isFinite && width >= 0 {
+                    let padding = stroke ? max(1, width) : 0
+                    let extent = path.boundingBoxOfPath.insetBy(dx: -padding, dy: -padding)
+                    if !finite(extent) {
+                        reasons.insert(.siblingShapeGeometry)
+                    } else if !extent.intersection(childRegion).isEmpty {
+                        reasons.insert(.siblingShape)
+                    }
+                } else {
+                    reasons.insert(.siblingShapeGeometry)
+                }
             }
         }
-        if (overlaps || !boundedContents) && (layer.model().needsDisplay() || layer.drawsAsynchronously) {
-            return .unknown
-        }
         for child in layer.sublayers ?? [] {
-            if let rejection = foreground(child, over: local, in: layer, presentation: presentation) { return rejection }
+            foreground(child, over: childRegion, in: layer, presentation: presentation, reasons: &reasons)
         }
-        return nil
     }
 }
 
@@ -440,42 +533,55 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             else { return "surface-bounds" }
             guard let region = region(on: surface) else { return "surface-row" }
             let inWindow = surface.convert(region, to: window)
-            guard window.bounds.inset(by: window.safeAreaInsets).contains(inWindow), visible(surface, region: region)
-            else { return "surface-visibility" }
+            var rejected = [String]()
+            if !window.bounds.inset(by: window.safeAreaInsets).contains(inWindow) || !visible(surface, region: region) {
+                rejected.append("surface-visibility")
+            }
             let onScreen = window.convert(inWindow, to: scene.screen.coordinateSpace)
             let scale = CGAffineTransform(scaleX: 3, y: 3)
             let native = onScreen.applying(scale)
             let surfaceOrigin = surface.convert(CGPoint.zero, to: window)
             let origin = window.convert(surfaceOrigin, to: scene.screen.coordinateSpace).applying(scale)
             let frame = native.integral
-            guard !frame.isEmpty, CGRect(x: 30, y: 780, width: 1146, height: 1587).contains(frame),
+            guard origin.x.isFinite, origin.y.isFinite,
+                  !frame.isEmpty, CGRect(x: 30, y: 780, width: 1146, height: 1587).contains(frame),
                   abs(native.width - region.width * 3) < 0.001,
                   abs(native.height - region.height * 3) < 0.001, frame.height <= 204
             else { return "surface-bounds" }
-            guard GeneratorLayerOrder.syntheticCasesPass else { return "surface-layer-fixtures" }
-            guard unobstructed(surface, in: window, rect: inWindow) else { return "surface-hit" }
+            if !GeneratorLayerOrder.syntheticCasesPass { rejected.append("surface-layer-fixtures") }
+            if !unobstructed(surface, in: window, rect: inWindow) { rejected.append("surface-hit") }
             if kind == .stepper {
                 let canIncrement = value < stepperRange.upperBound
                 let canDecrement = value > stepperRange.lowerBound
-                guard stepperRange == 8...128, stepperRange.contains(value),
-                      (value == 8 && canIncrement && !canDecrement) || (value == 128 && canDecrement && !canIncrement)
-                else { return "surface-stepper-range" }
+                let correctActions = (value == 8 && canIncrement && !canDecrement)
+                    || (value == 128 && canDecrement && !canIncrement)
+                if stepperRange != 8...128 || !stepperRange.contains(value) || !correctActions {
+                    rejected.append("surface-stepper-range")
+                }
             }
+            let list = nativeList(containing: surface)
+            if let list {
+                if !list.contains(frame) { rejected.append("surface-list-bounds") }
+            } else {
+                rejected.append("surface-list")
+            }
+
             switch isolatedRaster(surface, origin: origin, native: native, frame: frame) {
-            case .failure: return "raster"
-            case let .overflow(host, ink): return "ink-overflow:\(coordinates(host)):\(coordinates(ink))"
+            case .failure:
+                return rejectionReport(rejected + ["raster"])
+            case let .overflow(host, ink):
+                if !rejected.isEmpty { return rejectionReport(rejected + ["surface-visual"]) }
+                return "ink-overflow:\(coordinates(host)):\(coordinates(ink))"
             case let .pixels(ink, data):
                 let translatedInk = ink.offsetBy(dx: -origin.x, dy: -origin.y)
                 let localInk = translatedInk.applying(CGAffineTransform(scaleX: 1.0 / 3, y: 1.0 / 3))
-                if let failure = GeneratorLayerOrder.obstruction(localInk, from: surface.layer, through: window.layer) {
-                    return "surface-model-\(failure.rawValue)"
-                }
-                if let failure = GeneratorLayerOrder.obstruction(
+                let model = GeneratorLayerOrder.obstructions(localInk, from: surface.layer, through: window.layer)
+                let shown = GeneratorLayerOrder.obstructions(
                     localInk, from: surface.layer, through: window.layer, presentation: true
-                ) {
-                    return "surface-presentation-\(failure.rawValue)"
+                )
+                guard rejected.isEmpty, model.isEmpty, shown.isEmpty, let list else {
+                    return rejectionReport(rejected, model: model, presentation: shown)
                 }
-                guard let list = nativeList(containing: surface), list.contains(frame) else { return "surface-list" }
                 let prefix = "isolated-v2:\(binding):\(value):\(kind.rawValue):\(coordinates(frame)):"
                 let digest = hexDigest(Data(prefix.utf8) + data)
                 let visual = "\(coordinates(ink)):\(coordinates(list))"
@@ -489,6 +595,14 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                 }
                 return "\(prefix)\(digest):\(visual):\(witness)"
             }
+        }
+
+        private func rejectionReport(
+            _ codes: [String], model: Set<GeneratorLayerOrder.Rejection> = [], presentation: Set<GeneratorLayerOrder.Rejection> = []
+        ) -> String {
+            let modelCodes = model.map(\.rawValue).sorted().joined()
+            let presentationCodes = presentation.map(\.rawValue).sorted().joined()
+            return "surface-reject:\(codes.joined(separator: ",")):\(modelCodes):\(presentationCodes)"
         }
 
         private func nativeList(containing surface: UIView) -> CGRect? {

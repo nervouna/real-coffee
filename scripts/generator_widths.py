@@ -128,13 +128,16 @@ def report_phases(activities, output, case):
 
 
 SURFACE_OBSTRUCTIONS = {
-    "surface-hit", "surface-layer-fixtures", "surface-list",
-    "surface-model-unstable", "surface-model-paint", "surface-model-unknown",
-    "surface-presentation-unstable", "surface-presentation-paint", "surface-presentation-unknown",
+    "surface-hit", "surface-layer-fixtures", "surface-list", "surface-list-bounds", "surface-layers",
+    "surface-visibility", "surface-stepper-range", "surface-visual", "raster",
 }
+LAYER_REASONS = (
+    r"branch-(?:identity|placement|geometry|animation|visibility|mask|filter|rasterization|subclass|clip|border)"
+    r"|sibling-(?:identity|geometry|animation|filter|rasterization|shadow|subclass|unbounded-subclass|contents"
+    r"|unbounded-contents|background|border|shape|shape-geometry|display)"
+)
 CAPTURE_FAILURES = SURFACE_OBSTRUCTIONS | {
-    "inactive", "source", "app-visibility", "foreign-window", "surface-bounds", "surface-visibility",
-    "surface-visual", "surface-stepper-range", "raster", "capture-channel", "ax-snapshot",
+    "inactive", "source", "app-visibility", "foreign-window", "surface-bounds", "capture-channel", "ax-snapshot",
     "ax-markers", "ax-marker-frame",
     "ax-bounds", "ax-obstruction", "ax-obstruction-modal", "ax-obstruction-branch-control",
     "ax-obstruction-leaf-control", "ax-obstruction-leaf-identity", "ax-obstruction-leaf-frame",
@@ -160,7 +163,8 @@ LEAF_DIAGNOSTIC = (
 CAPTURE_STAGE = re.compile(
     r"Generator capture (8|128) (" + "|".join(sorted(CAPTURE_FAILURES | CAPTURE_PASS))
     + "|" + CAPTURE_DIAGNOSTIC + "|" + LEAF_DIAGNOSTIC
-    + "|(?:slider|stepper)-(?:" + "|".join(sorted(SURFACE_OBSTRUCTIONS)) + "))"
+    + "|(?:slider|stepper)-(?:" + "|".join(sorted(SURFACE_OBSTRUCTIONS))
+    + "|surface-(?:model|presentation)-(?:" + LAYER_REASONS + ")))"
 )
 ACTIVITY_FIELDS = {"activities", "childActivities", "subactivities", "subActivities", "testActivities", "activity"}
 

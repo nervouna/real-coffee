@@ -89,12 +89,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case surfaceHit = "surface-hit"
         case surfaceLayerFixtures = "surface-layer-fixtures"
         case surfaceList = "surface-list"
-        case surfaceModelUnstable = "surface-model-unstable"
-        case surfaceModelPaint = "surface-model-paint"
-        case surfaceModelUnknown = "surface-model-unknown"
-        case surfacePresentationUnstable = "surface-presentation-unstable"
-        case surfacePresentationPaint = "surface-presentation-paint"
-        case surfacePresentationUnknown = "surface-presentation-unknown"
+        case surfaceListBounds = "surface-list-bounds"
+        case surfaceLayers = "surface-layers"
         case raster
         case surfaceVisual = "surface-visual"
         case surfaceStepperRange = "surface-stepper-range"
@@ -142,10 +138,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case payload = "proof-payload"
         case unstable
 
-        var isSurfaceObstruction: Bool {
+        var isSurfaceCheck: Bool {
             switch self {
-            case .surfaceHit, .surfaceLayerFixtures, .surfaceList, .surfaceModelUnstable, .surfaceModelPaint,
-                 .surfaceModelUnknown, .surfacePresentationUnstable, .surfacePresentationPaint, .surfacePresentationUnknown:
+            case .surfaceHit, .surfaceLayerFixtures, .surfaceList, .surfaceListBounds, .surfaceVisibility,
+                 .surfaceStepperRange, .surfaceVisual, .raster:
                 return true
             default:
                 return false
@@ -155,12 +151,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         init?(surfaceStage: Substring) {
             guard let code = Self(rawValue: String(surfaceStage)) else { return nil }
             switch code {
-            case .appVisibility, .foreignWindow, .surfaceBounds, .surfaceRow, .transport,
-                 .surfaceVisibility, .raster, .surfaceStepperRange:
+            case .appVisibility, .foreignWindow, .surfaceBounds, .surfaceRow, .transport:
                 self = code
             default:
-                guard code.isSurfaceObstruction else { return nil }
-                self = code
+                return nil
             }
         }
     }
@@ -173,6 +167,17 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case proof(String)
         case overflow(host: CGRect, ink: CGRect)
         case failure(CaptureFailure)
+        case rejections([CaptureFailure], layers: [String])
+
+        private static let layerReasons: [Character: String] = [
+            "i": "branch-identity", "p": "branch-placement", "g": "branch-geometry", "a": "branch-animation",
+            "v": "branch-visibility", "m": "branch-mask", "f": "branch-filter", "r": "branch-rasterization",
+            "s": "branch-subclass", "c": "branch-clip", "b": "branch-border",
+            "I": "sibling-identity", "G": "sibling-geometry", "A": "sibling-animation", "F": "sibling-filter",
+            "R": "sibling-rasterization", "H": "sibling-shadow", "S": "sibling-subclass", "U": "sibling-unbounded-subclass",
+            "C": "sibling-contents", "X": "sibling-unbounded-contents", "B": "sibling-background", "D": "sibling-border",
+            "P": "sibling-shape", "Q": "sibling-shape-geometry", "N": "sibling-display",
+        ]
 
         init(value: Any?, request: UInt64) {
             guard let value = value as? String, value.utf8.count <= 320 else {
@@ -193,11 +198,32 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             if edges.count == 9, edges[0] == "ink-overflow",
                let host = Self.rect(edges[1..<5]), let ink = Self.rect(edges[5..<9]) {
                 self = .overflow(host: host, ink: ink)
+            } else if edges.first == "surface-reject" {
+                self = Self.rejectionReport(edges) ?? .failure(.response)
             } else if let failure = CaptureFailure(surfaceStage: response) {
                 self = .failure(failure)
             } else {
                 self = .proof(String(response))
             }
+        }
+
+        private static func rejectionReport(_ fields: [Substring]) -> Self? {
+            guard fields.count == 4 else { return nil }
+            let names = fields[1].isEmpty ? [] : fields[1].split(separator: ",", omittingEmptySubsequences: false)
+            var codes = names.compactMap { CaptureFailure(rawValue: String($0)) }
+            guard codes.count == names.count, Set(codes).count == codes.count, codes.allSatisfy(\.isSurfaceCheck)
+            else { return nil }
+            var layers = [String]()
+            for (tree, flags) in zip(["model", "presentation"], fields[2...3]) {
+                guard Set(flags).count == flags.count else { return nil }
+                for flag in flags {
+                    guard let reason = layerReasons[flag] else { return nil }
+                    layers.append("surface-\(tree)-\(reason)")
+                }
+            }
+            if !layers.isEmpty { codes.append(.surfaceLayers) }
+            guard !codes.isEmpty else { return nil }
+            return .rejections(codes, layers: layers)
         }
 
         static func rect(_ fields: ArraySlice<Substring>) -> CGRect? {
@@ -214,6 +240,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             case let .proof(value): return value
             case .overflow: throw CaptureFailure.surfaceVisual
             case let .failure(code): throw code
+            case let .rejections(codes, _): throw codes.first ?? CaptureFailure.response
             }
         }
     }
@@ -423,12 +450,17 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         reject(.transport) { try decode() }
         try raster.write(to: source)
         XCTAssertTrue(try decode().raster == raster)
-        let obstructionCodes: [CaptureFailure] = [
-            .surfaceHit, .surfaceLayerFixtures, .surfaceList, .surfaceModelUnstable, .surfaceModelPaint,
-            .surfaceModelUnknown, .surfacePresentationUnstable, .surfacePresentationPaint, .surfacePresentationUnknown,
-        ]
-        for code in obstructionCodes {
-            reject(code) { try decode("\(request):\(code.rawValue)") }
+        let report = "\(request):surface-reject:surface-hit,surface-list-bounds:Sc:Im"
+        XCTAssertTrue(ProofResponse(value: report, request: request) == .rejections(
+            [.surfaceHit, .surfaceListBounds, .surfaceLayers], layers: [
+                "surface-model-sibling-subclass", "surface-model-branch-clip",
+                "surface-presentation-sibling-identity", "surface-presentation-branch-mask",
+            ]
+        ))
+        reject(.surfaceHit) { try decode(report) }
+        reject(.surfaceLayers) { try decode("\(request):surface-reject:::I") }
+        for invalid in ["::", "::z", "::II", "surface-hit,surface-hit::", "proof-binding::", "surface-hit,::"] {
+            reject(.response) { try decode("\(request):surface-reject:\(invalid)") }
         }
         reject(.binding) { try decode("\(request):surface-model-private") }
         reject(.request) { try decode(sequence: 1) }
@@ -522,7 +554,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 }
                 let response = geometry.proofs[key]
                 if case let .overflow(host, ink)? = response { diagnose(key, "ink", ink, host) }
-                if case let .failure(code)? = response, code.isSurfaceObstruction { report("\(key)-\(code.rawValue)") }
+                if case let .rejections(codes, layers)? = response {
+                    failures.formUnion(codes)
+                    for stage in codes.map(\.rawValue) + layers { report("\(key)-\(stage)") }
+                    return nil
+                }
                 let source = directory.appendingPathComponent("\(request)-\(key)")
                 guard let pixels = inspect({
                     try ControlPixels(key: key, response: response, binding: binding, length: length, source: source)
