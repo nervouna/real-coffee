@@ -14,6 +14,13 @@ enum iOSGeneratorReviewFixture {
         return binding
     }
 
+    static func directory(binding: String) -> URL? {
+        guard let root = ProcessInfo.processInfo.environment["SIMULATOR_SHARED_RESOURCES_DIRECTORY"], root.hasPrefix("/")
+        else { return nil }
+        return URL(fileURLWithPath: root, isDirectory: true)
+            .appendingPathComponent("realcoffee-generator-review-\(binding)", isDirectory: true)
+    }
+
     private static func isLowerHex(_ byte: UInt8) -> Bool {
         (48...57).contains(byte) || (97...102).contains(byte)
     }
@@ -49,17 +56,13 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
     final class Controller: UIViewController {
         let host: UIHostingController<Content>
         let proof: Proof
-        private let farCorner = UIView()
+        private let farCorner: Anchor
 
         init(content: Content, proof: Proof) {
             host = UIHostingController(rootView: content)
             self.proof = proof
+            farCorner = Anchor(kind: proof.kind, isCorner: true)
             super.init(nibName: nil, bundle: nil)
-            farCorner.isOpaque = false
-            farCorner.isUserInteractionEnabled = false
-            farCorner.isAccessibilityElement = true
-            farCorner.accessibilityIdentifier = "generatorReviewCorner-\(proof.kind.rawValue)"
-            farCorner.accessibilityLabel = "Generator control corner"
         }
 
         required init?(coder: NSCoder) { return nil }
@@ -70,12 +73,12 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             guard let surface = host.view else { return }
             addChild(host)
             surface.backgroundColor = .secondarySystemGroupedBackground
-            surface.clipsToBounds = true
+            surface.clipsToBounds = false
             surface.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(surface)
             host.didMove(toParent: self)
-            proof.surface = surface
             for marker in [proof, farCorner] {
+                marker.surface = surface
                 marker.translatesAutoresizingMaskIntoConstraints = false
                 view.addSubview(marker)
                 marker.widthAnchor.constraint(equalToConstant: 1).isActive = true
@@ -94,10 +97,56 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
         }
     }
 
-    final class Proof: UIView {
+    class Anchor: UIView {
         weak var surface: UIView?
-        var length: Binding<Int>
         let kind: Kind
+        private let isCorner: Bool
+
+        init(kind: Kind, isCorner: Bool) {
+            self.kind = kind
+            self.isCorner = isCorner
+            super.init(frame: .zero)
+            isOpaque = false
+            isUserInteractionEnabled = false
+            isAccessibilityElement = true
+            let marker = isCorner ? "generatorReviewCorner" : "generatorReviewProof"
+            accessibilityIdentifier = "\(marker)-\(kind.rawValue)"
+            accessibilityLabel = isCorner ? "Generator control corner" : "Isolated generator control render"
+        }
+
+        required init?(coder: NSCoder) { return nil }
+
+        func region(on surface: UIView) -> CGRect? {
+            let bounds = surface.bounds
+            guard kind == .stepper else { return bounds }
+            var ancestor = surface.superview
+            while let view = ancestor {
+                let contentView = (view as? UICollectionViewCell)?.contentView ?? (view as? UITableViewCell)?.contentView
+                if let contentView {
+                    guard surface.isDescendant(of: contentView) else { return nil }
+                    let row = contentView.convert(contentView.bounds, to: surface)
+                    guard row.contains(bounds) else { return nil }
+                    return CGRect(x: bounds.minX, y: row.minY, width: bounds.width, height: row.height)
+                }
+                ancestor = view.superview
+            }
+            return nil
+        }
+
+        override var accessibilityFrame: CGRect {
+            get {
+                guard let surface, let region = region(on: surface), surface.window != nil else { return .zero }
+                let x = isCorner ? region.maxX - 1 : region.minX
+                let y = isCorner ? region.maxY - 1 : region.minY
+                let rect = CGRect(x: x, y: y, width: 1, height: 1)
+                return UIAccessibility.convertToScreenCoordinates(rect, in: surface)
+            }
+            set { super.accessibilityFrame = newValue }
+        }
+    }
+
+    final class Proof: Anchor {
+        var length: Binding<Int>
         private let stepperRange: ClosedRange<Int>
         private let binding: String
         private let requestToken: Int32?
@@ -105,19 +154,13 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
         private var response: String?
 
         init(kind: Kind, binding: String, length: Binding<Int>, stepperRange: ClosedRange<Int>) {
-            self.kind = kind
             self.binding = binding
             self.length = length
             self.stepperRange = stepperRange
             var token: Int32 = 0
             let name = "io.damao.realcoffee.generator-review.\(binding)"
             requestToken = notify_register_check(name, &token) == NOTIFY_STATUS_OK ? token : nil
-            super.init(frame: .zero)
-            isOpaque = false
-            isUserInteractionEnabled = false
-            isAccessibilityElement = true
-            accessibilityIdentifier = "generatorReviewProof-\(kind.rawValue)"
-            accessibilityLabel = "Isolated generator control render"
+            super.init(kind: kind, isCorner: false)
         }
 
         required init?(coder: NSCoder) { return nil }
@@ -141,22 +184,21 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                 }
                 if request != lastRequest {
                     lastRequest = request
-                    response = nil
-                    let proof = controlProof(value: value)
-                    response = "\(request):\(proof)"
+                    response = "\(request):\(controlProof(value: value, request: request))"
                 }
                 return response
             }
             set {}
         }
 
-        private func visible(_ surface: UIView) -> Bool {
+        private func visible(_ surface: UIView, region: CGRect) -> Bool {
             var ancestor: UIView? = surface
             while let view = ancestor {
                 guard !view.isHidden, view.alpha == 1, view.transform.isIdentity,
                       CATransform3DIsIdentity(view.layer.transform), CATransform3DIsIdentity(view.layer.sublayerTransform),
                       view.layer.mask == nil else { return false }
-                if view.clipsToBounds && !view.bounds.contains(surface.convert(surface.bounds, to: view)) {
+                let clips = view.clipsToBounds || view.layer.masksToBounds
+                if clips && !view.bounds.contains(surface.convert(region, to: view)) {
                     return false
                 }
                 ancestor = view.superview
@@ -177,7 +219,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             return true
         }
 
-        private func controlProof(value: Int) -> String {
+        private func controlProof(value: Int, request: UInt64) -> String {
             guard let surface, let window = surface.window, let scene = window.windowScene,
                   scene.activationState == .foregroundActive, window.isKeyWindow else { return "app-visibility" }
             guard !scene.windows.contains(where: { $0 !== window && !$0.isHidden && $0.alpha > 0 })
@@ -185,18 +227,21 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             guard surface.bounds.origin == .zero,
                   scene.screen.scale == 3, scene.screen.bounds == CGRect(x: 0, y: 0, width: 402, height: 874)
             else { return "surface-bounds" }
-            let inWindow = surface.convert(surface.bounds, to: window)
-            guard window.bounds.inset(by: window.safeAreaInsets).contains(inWindow), visible(surface)
+            guard let region = region(on: surface) else { return "surface-row" }
+            let inWindow = surface.convert(region, to: window)
+            guard window.bounds.inset(by: window.safeAreaInsets).contains(inWindow), visible(surface, region: region)
             else { return "surface-visibility" }
             let onScreen = window.convert(inWindow, to: scene.screen.coordinateSpace)
-            let native = onScreen.applying(CGAffineTransform(scaleX: 3, y: 3))
+            let scale = CGAffineTransform(scaleX: 3, y: 3)
+            let native = onScreen.applying(scale)
+            let surfaceOrigin = surface.convert(CGPoint.zero, to: window)
+            let origin = window.convert(surfaceOrigin, to: scene.screen.coordinateSpace).applying(scale)
             let frame = native.integral
             guard !frame.isEmpty, CGRect(x: 30, y: 780, width: 1146, height: 1587).contains(frame),
-                  abs(native.width - surface.bounds.width * 3) < 0.001,
-                  abs(native.height - surface.bounds.height * 3) < 0.001, frame.height <= 204
+                  abs(native.width - region.width * 3) < 0.001,
+                  abs(native.height - region.height * 3) < 0.001, frame.height <= 204
             else { return "surface-bounds" }
             guard unobstructed(surface, in: window, rect: inWindow) else { return "surface-obstruction" }
-            let raster = isolatedRaster(surface, native: native, frame: frame)
             if kind == .stepper {
                 let canIncrement = value < stepperRange.upperBound
                 let canDecrement = value > stepperRange.lowerBound
@@ -204,7 +249,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                       (value == 8 && canIncrement && !canDecrement) || (value == 128 && canDecrement && !canIncrement)
                 else { return "surface-stepper-range" }
             }
-            switch raster {
+            switch isolatedRaster(surface, origin: origin, native: native, frame: frame) {
             case .failure: return "raster"
             case let .overflow(host, ink): return "ink-overflow:\(coordinates(host)):\(coordinates(ink))"
             case let .pixels(ink, data):
@@ -212,7 +257,14 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                 let digest = hexDigest(Data(prefix.utf8) + data)
                 let visual = coordinates(ink)
                 let witness = hexDigest(Data("\(prefix)\(digest):\(visual)".utf8))
-                return "\(prefix)\(digest):\(data.base64EncodedString()):\(visual):\(witness)"
+                guard let directory = iOSGeneratorReviewFixture.directory(binding: binding) else { return "proof-transport" }
+                let destination = directory.appendingPathComponent("\(request)-\(kind.rawValue)")
+                do {
+                    try data.write(to: destination, options: .withoutOverwriting)
+                } catch {
+                    return "proof-transport"
+                }
+                return "\(prefix)\(digest):\(visual):\(witness)"
             }
         }
 
@@ -230,7 +282,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             case pixels(CGRect, Data)
         }
 
-        private func isolatedRaster(_ surface: UIView, native: CGRect, frame: CGRect) -> Raster {
+        private func isolatedRaster(_ surface: UIView, origin: CGPoint, native: CGRect, frame: CGRect) -> Raster {
             let width = 1206
             let height = 2622
             let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
@@ -244,16 +296,9 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
             let pixels = bytes.assumingMemoryBound(to: UInt32.self)
             let blank = pixels[0]
-            bitmap.translateBy(x: native.minX, y: CGFloat(height) - native.minY)
+            bitmap.translateBy(x: origin.x, y: CGFloat(height) - origin.y)
             bitmap.scaleBy(x: 3, y: -3)
-            let layer = surface.layer
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            let clipped = layer.masksToBounds
-            layer.masksToBounds = false
-            layer.render(in: bitmap)
-            layer.masksToBounds = clipped
-            CATransaction.commit()
+            surface.layer.render(in: bitmap)
 
             var left = width
             var top = height

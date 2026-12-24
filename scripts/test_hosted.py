@@ -1365,13 +1365,19 @@ class GeneratorCaptureTests(unittest.TestCase):
             self.assertEqual(self.log.getvalue().splitlines(), ["Generator capture diagnostics unavailable"])
 
     def test_verified_capture_failure_codes_are_diagnostic_only(self):
-        failures = {"8": ["live-stepper-action-hit", "proof-request"], "128": ["ax-marker-frame"]}
+        failures = {
+            "8": ["live-stepper-action-hit", "proof-format", "proof-transport"],
+            "128": ["ax-marker-frame", "ax-obstruction-leaf-frame", "proof-bounds"],
+        }
         failure = {"binding": capture.binding(), "failures": failures}
         with patch.object(self, "pair", failure):
             self.rejected()
         self.assertIn("Generator capture fallback 8 live-stepper-action-hit\n", self.log.getvalue())
-        self.assertIn("Generator capture fallback 8 proof-request\n", self.log.getvalue())
+        self.assertIn("Generator capture fallback 8 proof-format\n", self.log.getvalue())
+        self.assertIn("Generator capture fallback 8 proof-transport\n", self.log.getvalue())
         self.assertIn("Generator capture fallback 128 ax-marker-frame\n", self.log.getvalue())
+        self.assertIn("Generator capture fallback 128 ax-obstruction-leaf-frame\n", self.log.getvalue())
+        self.assertIn("Generator capture fallback 128 proof-bounds\n", self.log.getvalue())
         self.assertNotIn("Verified generator pair attachment", self.log.getvalue())
 
     def test_unverified_capture_failure_codes_are_not_reported(self):

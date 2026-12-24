@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import UIKit
 import XCTest
 import notify
@@ -83,6 +84,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case appVisibility = "app-visibility"
         case foreignWindow = "foreign-window"
         case surfaceBounds = "surface-bounds"
+        case surfaceRow = "surface-row"
         case surfaceVisibility = "surface-visibility"
         case surfaceObstruction = "surface-obstruction"
         case raster
@@ -116,7 +118,16 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case outputSeparation = "ax-output-separation"
         case hostOverlap = "ax-host-overlap"
         case obstruction = "ax-obstruction"
+        case modalObstruction = "ax-obstruction-modal"
+        case branchObstruction = "ax-obstruction-branch-control"
+        case leafObstruction = "ax-obstruction-leaf-control"
+        case leafIdentityObstruction = "ax-obstruction-leaf-identity"
+        case leafFrameObstruction = "ax-obstruction-leaf-frame"
+        case labelFrameObstruction = "ax-obstruction-label-frame"
+        case duplicateLabelObstruction = "ax-obstruction-label-duplicate"
         case response = "proof-response"
+        case proofFormat = "proof-format"
+        case transport = "proof-transport"
         case request = "proof-request"
         case binding = "proof-binding"
         case proofBounds = "proof-bounds"
@@ -128,6 +139,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             case "app-visibility": self = .appVisibility
             case "foreign-window": self = .foreignWindow
             case "surface-bounds": self = .surfaceBounds
+            case "surface-row": self = .surfaceRow
+            case "proof-transport": self = .transport
             case "surface-visibility": self = .surfaceVisibility
             case "surface-obstruction": self = .surfaceObstruction
             case "raster": self = .raster
@@ -147,7 +160,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case failure(CaptureFailure)
 
         init(value: Any?, request: UInt64) {
-            guard let value = value as? String else {
+            guard let value = value as? String, value.utf8.count <= 320 else {
                 self = .failure(.response)
                 return
             }
@@ -238,24 +251,24 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             case raster, proof, axProof
         }
 
-        init(key: String, response: ProofResponse?, binding: String, length: Int) throws {
+        init(key: String, response: ProofResponse?, binding: String, length: Int, source: URL) throws {
             guard let response else { throw CaptureFailure.response }
             let value = try response.verifiedValue()
-            guard value.utf8.count <= 60_320 else { throw CaptureFailure.payload }
             let identity = "isolated-v2:\(binding):\(length):\(key):"
             guard value.hasPrefix(identity) else { throw CaptureFailure.binding }
             let fields = value.dropFirst(identity.count).split(separator: ":", omittingEmptySubsequences: false)
-            guard fields.count == 11, let host = ProofResponse.rect(fields[0..<4]),
-                  let ink = ProofResponse.rect(fields[6..<10]) else { throw CaptureFailure.proofBounds }
+            guard fields.count == 10, fields[4].utf8.count == 64, fields[9].utf8.count == 64
+            else { throw CaptureFailure.proofFormat }
+            guard let host = ProofResponse.rect(fields[0..<4]), let ink = ProofResponse.rect(fields[5..<9])
+            else { throw CaptureFailure.proofBounds }
             let hostCoordinates = fields[0..<4].joined(separator: ":")
             let prefix = "\(identity)\(hostCoordinates):"
-            guard fields[4].utf8.count == 64, fields[5].utf8.count <= 60_000,
-                  let raster = Data(base64Encoded: String(fields[5])), (1...45_000).contains(raster.count),
-                  fields[4] == iOSGeneratorStableLayoutTests.digest(Data(prefix.utf8) + raster)
-            else { throw CaptureFailure.payload }
             let proof = prefix + String(fields[4])
-            let coordinates = fields[6..<10].joined(separator: ":")
-            guard fields[10] == iOSGeneratorStableLayoutTests.digest(Data("\(proof):\(coordinates)".utf8))
+            let coordinates = fields[5..<9].joined(separator: ":")
+            guard fields[9] == iOSGeneratorStableLayoutTests.digest(Data("\(proof):\(coordinates)".utf8))
+            else { throw CaptureFailure.payload }
+            let raster = try Self.readRaster(source)
+            guard fields[4] == iOSGeneratorStableLayoutTests.digest(Data(prefix.utf8) + raster)
             else { throw CaptureFailure.payload }
             let envelope = "ui-ax-v1:\(coordinates):\(hostCoordinates):\(proof):"
             self.raster = raster
@@ -264,6 +277,67 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             self.ink = ink
             axProof = iOSGeneratorStableLayoutTests.digest(Data(envelope.utf8) + raster)
         }
+
+        private static func readRaster(_ source: URL) throws -> Data {
+            let descriptor = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            guard descriptor >= 0 else { throw CaptureFailure.transport }
+            let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            defer { try? file.close() }
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+                  (1...45_000).contains(info.st_size), let bytes = try? file.read(upToCount: 45_001),
+                  bytes.count == Int(info.st_size) else { throw CaptureFailure.transport }
+            return bytes
+        }
+    }
+
+    private static func reviewDirectory(binding: String) -> URL? {
+        guard binding.utf8.count == 64, binding.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let root = ProcessInfo.processInfo.environment["SIMULATOR_SHARED_RESOURCES_DIRECTORY"], root.hasPrefix("/")
+        else { return nil }
+        let directory = URL(fileURLWithPath: root, isDirectory: true)
+            .appendingPathComponent("realcoffee-generator-review-\(binding)", isDirectory: true)
+        guard Darwin.mkdir(directory.path, 0o700) == 0 else { return nil }
+        return directory
+    }
+
+    private func verifyReviewTransport(in directory: URL, binding: String) throws {
+        let request: UInt64 = 0
+        let source = directory.appendingPathComponent("transport-test")
+        defer { try? FileManager.default.removeItem(at: source) }
+        let raster = Data(repeating: 0x5a, count: 45_000)
+        let prefix = "isolated-v2:\(binding):8:slider:30:900:1000:1020:"
+        let proof = prefix + Self.digest(Data(prefix.utf8) + raster)
+        let ink = "40:920:990:1000"
+        let witness = Self.digest(Data("\(proof):\(ink)".utf8))
+        let value = "\(request):\(proof):\(ink):\(witness)"
+
+        func decode(_ input: String? = nil, sequence: UInt64? = nil) throws -> ControlPixels {
+            let response = ProofResponse(value: input ?? value, request: sequence ?? request)
+            return try ControlPixels(key: "slider", response: response, binding: binding, length: 8, source: source)
+        }
+
+        func reject(_ expected: CaptureFailure, _ check: () throws -> ControlPixels) {
+            do {
+                _ = try check()
+                XCTFail("Unexpected generator proof acceptance")
+            } catch let failure as CaptureFailure {
+                XCTAssertEqual(failure, expected)
+            } catch {
+                XCTFail("Unexpected generator proof error")
+            }
+        }
+
+        reject(.transport) { try decode() }
+        try raster.write(to: source)
+        XCTAssertTrue(try decode().raster == raster)
+        reject(.request) { try decode(sequence: 1) }
+        reject(.proofFormat) { try decode("\(request):\(proof):\(ink)") }
+        reject(.proofBounds) { try decode("\(request):\(proof):40:920:990:9999:\(witness)") }
+        try Data(repeating: 0x5b, count: raster.count).write(to: source)
+        reject(.payload) { try decode() }
+        try Data(repeating: 0x5a, count: raster.count + 1).write(to: source)
+        reject(.transport) { try decode() }
     }
 
     private static func digest(_ data: Data) -> String {
@@ -279,7 +353,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func isolatedReview(length: Int, layout: PasswordLayout) -> Result<ReviewEndpoint, CaptureFailures> {
+    private func isolatedReview(
+        length: Int, layout: PasswordLayout, directory: URL?
+    ) -> Result<ReviewEndpoint, CaptureFailures> {
         autoreleasepool {
             var failures = Set<CaptureFailure>()
 
@@ -316,6 +392,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 failures.insert(.source)
                 return rejected()
             }
+            guard let directory else {
+                failures.insert(.transport)
+                return rejected()
+            }
             guard app.state == .runningForeground else {
                 failures.insert(.appVisibility)
                 return rejected()
@@ -340,14 +420,17 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 }
             }
 
-            func inspectControl(_ key: String, _ geometry: ReviewGeometry) -> ControlPixels? {
+            func inspectControl(_ key: String, _ geometry: ReviewGeometry, request: UInt64) -> ControlPixels? {
                 if let hit = geometry.frames[key], let host = geometry.frames["\(key)-host"] {
                     diagnose(key, "hit", hit, host)
+                    if key == "stepper", !host.contains(hit) { failures.insert(.containment) }
                 }
                 let response = geometry.proofs[key]
                 if case let .overflow(host, ink)? = response { diagnose(key, "ink", ink, host) }
-                guard let pixels = inspect({ try ControlPixels(key: key, response: response, binding: binding, length: length) })
-                else { return nil }
+                let source = directory.appendingPathComponent("\(request)-\(key)")
+                guard let pixels = inspect({
+                    try ControlPixels(key: key, response: response, binding: binding, length: length, source: source)
+                }) else { return nil }
                 report("\(key)-proof-verified")
                 if geometry.frames["\(key)-host"] != pixels.host {
                     if let marker = geometry.frames["\(key)-host"] {
@@ -371,9 +454,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 return pixels
             }
 
-            func inspectSnapshot(_ geometry: ReviewGeometry) -> (stepper: ControlPixels?, slider: ControlPixels?) {
+            func inspectSnapshot(_ geometry: ReviewGeometry, request: UInt64) -> (stepper: ControlPixels?, slider: ControlPixels?) {
                 if geometry.unobstructed { report("ax-obstruction-clear") }
-                return (inspectControl("stepper", geometry), inspectControl("slider", geometry))
+                return (inspectControl("stepper", geometry, request: request), inspectControl("slider", geometry, request: request))
             }
 
             inspect { try verifyLiveSlider() }
@@ -393,8 +476,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             }
             if let before, let after, before != after { failures.insert(.unstable) }
             if let before, let actionsBefore, before.actionIDs != actionsBefore { failures.insert(.liveStepperActions) }
-            let beforePixels = before.map(inspectSnapshot)
-            let afterPixels = after.map(inspectSnapshot)
+            let beforePixels = before.map { inspectSnapshot($0, request: first) }
+            let afterPixels = after.map { inspectSnapshot($0, request: first + 1) }
             guard failures.isEmpty, let before, let after,
                   let stepper = beforePixels?.stepper, let slider = beforePixels?.slider,
                   let afterStepper = afterPixels?.stepper, let afterSlider = afterPixels?.slider
@@ -598,7 +681,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             }
             let windows = reviewRoot.children.filter { $0.elementType == .window }
             if windows.count != 1 || windows.first.map({ pixels($0.frame) }) != screen { failures.insert(.foreignWindow) }
-            if blocksReview { failures.insert(.obstruction) }
+            if blocksReview {
+                failures.insert(.obstruction)
+                failures.insert(.modalObstruction)
+            }
             if Set(reviewMarkers.keys) != Self.markerIDs { failures.insert(.markers) }
 
             func unique(_ elements: [any XCUIElementSnapshot], _ failure: CaptureFailure) -> (any XCUIElementSnapshot)? {
@@ -661,16 +747,19 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 if let output = frames["output"], let button = frames["regenerate"],
                    max(output.maxY, button.maxY) + 108 > stepper.minY { failures.insert(.outputSeparation) }
                 if stepper.maxY > slider.minY { failures.insert(.hostOverlap) }
-                let clear = reviewUnobstructed(sliderHost: slider, stepperHost: stepper, stepperLabel: layout.label)
-                unobstructed = clear && !blocksReview
-                if !unobstructed { failures.insert(.obstruction) }
+                let obstruction = reviewObstruction(sliderHost: slider, stepperHost: stepper, stepperLabel: layout.label)
+                unobstructed = obstruction == nil && !blocksReview
+                if let obstruction {
+                    failures.insert(.obstruction)
+                    failures.insert(obstruction)
+                }
             }
             return ReviewGeometry(
                 frames: frames, proofs: proofs, actions: actions, actionIDs: actionIDs, unobstructed: unobstructed
             )
         }
 
-        private func reviewUnobstructed(sliderHost: CGRect, stepperHost: CGRect, stepperLabel: String) -> Bool {
+        private func reviewObstruction(sliderHost: CGRect, stepperHost: CGRect, stepperLabel: String) -> CaptureFailure? {
             var allowedLabels = 1
             let pixels = iOSGeneratorStableLayoutTests.nativePixels
             var pending = reviewRoot.children.map { ($0, pixels(frame), false) }
@@ -686,7 +775,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 if !children.isEmpty {
                     let isControl = [.button, .slider, .stepper, .staticText, .textView, .image].contains(element.elementType)
                     if isControl && (bounds.intersects(sliderHost) || bounds.intersects(stepperHost)) {
-                        return false
+                        return .branchObstruction
                     }
                     let list = element.elementType == .collectionView || element.elementType == .table
                     let enclosing = list || element.elementType == .cell ? bounds : container
@@ -698,18 +787,19 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 if Self.markerIDs.contains(element.identifier) {
                     continue
                 }
-                if element.elementType == .staticText, element.label == stepperLabel, stepperHost.contains(bounds) {
+                if element.elementType == .staticText, element.label == stepperLabel {
+                    guard stepperHost.contains(bounds) else { return .labelFrameObstruction }
                     allowedLabels -= 1
-                    if allowedLabels < 0 { return false }
+                    if allowedLabels < 0 { return .duplicateLabelObstruction }
                     continue
                 }
-                guard element.elementType == .other, element.identifier.isEmpty, element.label.isEmpty,
-                      element.title.isEmpty, element.value == nil, element.placeholderValue == nil, !element.isSelected,
-                      !container.isEmpty else { return false }
+                guard element.elementType == .other else { return .leafObstruction }
+                guard element.identifier.isEmpty, element.label.isEmpty, element.title.isEmpty, element.value == nil,
+                      element.placeholderValue == nil, !element.isSelected else { return .leafIdentityObstruction }
                 let listBackdrop = listChild && bounds.contains(container) && bounds.midX == container.midX
-                guard bounds == container || listBackdrop else { return false }
+                guard !container.isEmpty, bounds == container || listBackdrop else { return .leafFrameObstruction }
             }
-            return true
+            return nil
         }
 
         func single(_ matches: [any XCUIElementSnapshot], _ name: String) throws -> any XCUIElementSnapshot {
@@ -878,6 +968,17 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     @MainActor
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {
         let reviewBinding = ProcessInfo.processInfo.environment["RC_GENERATOR_REVIEW"]
+        let directory = reviewBinding.flatMap { Self.reviewDirectory(binding: $0) }
+        defer {
+            if let directory { try? FileManager.default.removeItem(at: directory) }
+        }
+        if let directory, let reviewBinding {
+            do {
+                try verifyReviewTransport(in: directory, binding: reviewBinding)
+            } catch {
+                XCTFail("Generator proof transport regression could not be staged")
+            }
+        }
         try launchGenerator("length controls", reviewBinding: reviewBinding)
         let controls = try lengthControls()
         recordPhase("length minimum")
@@ -885,14 +986,14 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let short = minimum.offsets
         recordPhase("length capture-8")
         attachLocalScreenshot("generator-length-8")
-        let low = isolatedReview(length: 8, layout: minimum)
+        let low = isolatedReview(length: 8, layout: minimum, directory: directory)
 
         recordPhase("length maximum")
         var layout = try setLength(128, from: minimum)
         let long = layout.offsets
         recordPhase("length capture-128")
         attachLocalScreenshot("generator-length-max")
-        let high = isolatedReview(length: 128, layout: layout)
+        let high = isolatedReview(length: 128, layout: layout, directory: directory)
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
         XCTAssertEqual(long.stepper, short.stepper, accuracy: 0.5)
         XCTAssertEqual(long.height, short.height, accuracy: 0.5)
