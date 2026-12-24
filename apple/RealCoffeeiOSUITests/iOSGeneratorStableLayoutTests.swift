@@ -211,12 +211,80 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         [Int(frame.minX), Int(frame.minY), Int(frame.maxX), Int(frame.maxY)]
     }
 
+    private struct AXLocation {
+        let path: [Int]
+        let cellDepth: Int
+        let listDepth: Int
+
+        func relation(to target: AXLocation?) -> String {
+            guard let target else { return "unknown" }
+            if path.dropLast() == target.path.dropLast() { return "sibling" }
+            let shared = zip(path, target.path).prefix { $0.0 == $0.1 }.count
+            if cellDepth > 0, shared == cellDepth { return "cell" }
+            if listDepth > 0, shared == listDepth { return "list" }
+            if shared > 1 { return "branch" }
+            return shared == 1 ? "window" : "separate"
+        }
+    }
+
+    private struct RejectedLeaf {
+        static let limit = 8
+        let bounds: CGRect
+        let failure: CaptureFailure
+        let location: AXLocation
+        let parentType: XCUIElement.ElementType
+        let parentBounds: CGRect
+        let enclosing: CGRect
+
+        private var parent: String {
+            switch parentType {
+            case .window: return "window"
+            case .cell: return "cell"
+            case .collectionView, .table: return "list"
+            case .other: return "other"
+            default: return "element"
+            }
+        }
+
+        static func relation(_ bounds: CGRect, to region: CGRect?) -> String {
+            guard let region, !region.isEmpty else { return "unknown" }
+            if bounds == region { return "equal" }
+            if region.contains(bounds) { return "inside" }
+            if bounds.contains(region) { return "contains" }
+            if bounds.maxY <= region.minY { return "above" }
+            if bounds.minY >= region.maxY { return "below" }
+            if bounds.maxX <= region.minX || bounds.minX >= region.maxX { return "beside" }
+            if bounds.minY < region.minY && bounds.maxY > region.maxY { return "vertical" }
+            if bounds.minY < region.minY { return "top" }
+            if bounds.maxY > region.maxY { return "bottom" }
+            return "side"
+        }
+
+        func code(control: AXLocation?, marker: AXLocation?) -> String {
+            let frameRelation = Self.relation(bounds, to: parentBounds)
+            let enclosingRelation = Self.relation(bounds, to: enclosing)
+            let controlRelation = location.relation(to: control)
+            let markerRelation = location.relation(to: marker)
+            let ancestry = "parent-\(parent)-\(frameRelation)_enclosing-\(enclosingRelation)"
+            return "\(failure.rawValue)_\(ancestry)_control-\(controlRelation)_marker-\(markerRelation)"
+        }
+    }
+
+    private struct LeafDiagnostic: Equatable {
+        let slot: Int
+        let key: String
+        let bounds: CGRect
+        let code: String
+    }
+
     private struct ReviewGeometry: Equatable {
         let frames: [String: CGRect]
         let proofs: [String: ProofResponse]
         let actions: [CGRect]
         let actionIDs: [[String]]
         let unobstructed: Bool
+        let leaves: [LeafDiagnostic]
+        let leafOverflow: Bool
 
         func pixelFrames(stepper: ControlPixels, slider: ControlPixels) -> [String: [Int]] {
             var visual = frames
@@ -456,7 +524,21 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
             func inspectSnapshot(_ geometry: ReviewGeometry, request: UInt64) -> (stepper: ControlPixels?, slider: ControlPixels?) {
                 if geometry.unobstructed { report("ax-obstruction-clear") }
-                return (inspectControl("stepper", geometry, request: request), inspectControl("slider", geometry, request: request))
+                let stepper = inspectControl("stepper", geometry, request: request)
+                let slider = inspectControl("slider", geometry, request: request)
+                let phase = request.isMultiple(of: 2) ? "after" : "before"
+                if geometry.leafOverflow { report("ax-leaf-\(phase)-overflow") }
+                for leaf in geometry.leaves {
+                    guard let host = geometry.frames["\(leaf.key)-host"] else { continue }
+                    let proof = leaf.key == "stepper" ? stepper : slider
+                    let ink: CGRect? = proof.flatMap { pixels in
+                        pixels.host == host && host.contains(pixels.ink) ? pixels.ink : nil
+                    }
+                    let hostRelation = RejectedLeaf.relation(leaf.bounds, to: host)
+                    let inkRelation = RejectedLeaf.relation(leaf.bounds, to: ink)
+                    report("ax-leaf-\(phase)-\(leaf.slot)-\(leaf.key)_\(leaf.code)_host-\(hostRelation)_ink-\(inkRelation)")
+                }
+                return (stepper, slider)
             }
 
             inspect { try verifyLiveSlider() }
@@ -742,64 +824,116 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 }
             }
             var unobstructed = false
+            var leaves = [LeafDiagnostic]()
+            var leafOverflow = false
             if let stepper = frames["stepper-host"], let slider = frames["slider-host"] {
                 if !screen.contains(stepper) || !screen.contains(slider) { failures.insert(.hostFrame) }
                 if let output = frames["output"], let button = frames["regenerate"],
                    max(output.maxY, button.maxY) + 108 > stepper.minY { failures.insert(.outputSeparation) }
                 if stepper.maxY > slider.minY { failures.insert(.hostOverlap) }
-                let obstruction = reviewObstruction(sliderHost: slider, stepperHost: stepper, stepperLabel: layout.label)
-                unobstructed = obstruction == nil && !blocksReview
-                if let obstruction {
+                let obstructions = reviewObstructions(
+                    sliderHost: slider, stepperHost: stepper, stepperLabel: layout.label,
+                    leaves: &leaves, leafOverflow: &leafOverflow
+                )
+                unobstructed = obstructions.isEmpty && !blocksReview
+                if !obstructions.isEmpty {
                     failures.insert(.obstruction)
-                    failures.insert(obstruction)
+                    failures.formUnion(obstructions)
                 }
             }
             return ReviewGeometry(
-                frames: frames, proofs: proofs, actions: actions, actionIDs: actionIDs, unobstructed: unobstructed
+                frames: frames, proofs: proofs, actions: actions, actionIDs: actionIDs, unobstructed: unobstructed,
+                leaves: leaves, leafOverflow: leafOverflow
             )
         }
 
-        private func reviewObstruction(sliderHost: CGRect, stepperHost: CGRect, stepperLabel: String) -> CaptureFailure? {
+        static func leafFailure(
+            _ bounds: CGRect, enclosing: CGRect, listChild: Bool, isOther: Bool, anonymous: Bool
+        ) -> CaptureFailure? {
+            guard isOther else { return .leafObstruction }
+            guard anonymous else { return .leafIdentityObstruction }
+            let listBackdrop = listChild && bounds.contains(enclosing) && bounds.midX == enclosing.midX
+            guard !enclosing.isEmpty, bounds == enclosing || listBackdrop else { return .leafFrameObstruction }
+            return nil
+        }
+
+        private func reviewObstructions(
+            sliderHost: CGRect, stepperHost: CGRect, stepperLabel: String,
+            leaves: inout [LeafDiagnostic], leafOverflow: inout Bool
+        ) -> Set<CaptureFailure> {
+            var failures = Set<CaptureFailure>()
             var allowedLabels = 1
+            var rejected = [RejectedLeaf]()
+            var locations = [String: [AXLocation]]()
+            let controls = [("stepper", "generatorLengthStepper"), ("slider", "generatorLengthSlider")]
             let pixels = iOSGeneratorStableLayoutTests.nativePixels
-            var pending = reviewRoot.children.map { ($0, pixels(frame), false) }
-            while let (element, container, listChild) = pending.popLast() {
+            let screen = pixels(frame)
+            var pending = reviewRoot.children.enumerated().map { index, node in
+                (node, screen, false, AXLocation(path: [index], cellDepth: 0, listDepth: 0), reviewRoot.elementType, screen)
+            }
+            while let (element, enclosing, listChild, location, parentType, parentBounds) = pending.popLast() {
+                let type = element.elementType
+                let id = element.identifier
                 let bounds = pixels(element.frame)
-                switch (element.elementType, element.identifier) {
-                case (.slider, "generatorLengthSlider"), (.stepper, "generatorLengthStepper"):
+                if (type == .slider && id == "generatorLengthSlider") || (type == .stepper && id == "generatorLengthStepper") {
+                    locations[id, default: []].append(location)
                     continue
-                default:
-                    break
                 }
+                if Self.markerIDs.contains(id) { locations[id, default: []].append(location) }
+                let overlaps = bounds.intersects(sliderHost) || bounds.intersects(stepperHost)
                 let children = element.children
                 if !children.isEmpty {
-                    let isControl = [.button, .slider, .stepper, .staticText, .textView, .image].contains(element.elementType)
-                    if isControl && (bounds.intersects(sliderHost) || bounds.intersects(stepperHost)) {
-                        return .branchObstruction
+                    let isControl = [.button, .slider, .stepper, .staticText, .textView, .image].contains(type)
+                    if isControl && overlaps { failures.insert(.branchObstruction) }
+                    let list = type == .collectionView || type == .table
+                    let childEnclosing = list || type == .cell ? bounds : enclosing
+                    let cellDepth = type == .cell ? location.path.count : location.cellDepth
+                    let listDepth = list ? location.path.count : location.listDepth
+                    pending.append(contentsOf: children.enumerated().map { index, node in
+                        let child = AXLocation(path: location.path + [index], cellDepth: cellDepth, listDepth: listDepth)
+                        return (node, childEnclosing, list, child, type, bounds)
+                    })
+                    continue
+                }
+                guard !bounds.isEmpty, overlaps, !Self.markerIDs.contains(id) else { continue }
+                let failure: CaptureFailure?
+                if type == .staticText, element.label == stepperLabel {
+                    if stepperHost.contains(bounds) {
+                        allowedLabels -= 1
+                        failure = allowedLabels < 0 ? .duplicateLabelObstruction : nil
+                    } else {
+                        failure = .labelFrameObstruction
                     }
-                    let list = element.elementType == .collectionView || element.elementType == .table
-                    let enclosing = list || element.elementType == .cell ? bounds : container
-                    pending.append(contentsOf: children.map { ($0, enclosing, list) })
+                } else {
+                    let isOther = type == .other
+                    let anonymous = isOther && id.isEmpty && element.label.isEmpty && element.title.isEmpty
+                        && element.value == nil && element.placeholderValue == nil && !element.isSelected
+                    failure = Self.leafFailure(
+                        bounds, enclosing: enclosing, listChild: listChild, isOther: isOther, anonymous: anonymous
+                    )
+                }
+                guard let failure else { continue }
+                failures.insert(failure)
+                if rejected.count == RejectedLeaf.limit {
+                    leafOverflow = true
                     continue
                 }
-                guard !bounds.isEmpty, bounds.intersects(sliderHost) || bounds.intersects(stepperHost)
-                else { continue }
-                if Self.markerIDs.contains(element.identifier) {
-                    continue
-                }
-                if element.elementType == .staticText, element.label == stepperLabel {
-                    guard stepperHost.contains(bounds) else { return .labelFrameObstruction }
-                    allowedLabels -= 1
-                    if allowedLabels < 0 { return .duplicateLabelObstruction }
-                    continue
-                }
-                guard element.elementType == .other else { return .leafObstruction }
-                guard element.identifier.isEmpty, element.label.isEmpty, element.title.isEmpty, element.value == nil,
-                      element.placeholderValue == nil, !element.isSelected else { return .leafIdentityObstruction }
-                let listBackdrop = listChild && bounds.contains(container) && bounds.midX == container.midX
-                guard !container.isEmpty, bounds == container || listBackdrop else { return .leafFrameObstruction }
+                rejected.append(RejectedLeaf(
+                    bounds: bounds, failure: failure, location: location, parentType: parentType,
+                    parentBounds: parentBounds, enclosing: enclosing
+                ))
             }
-            return nil
+            func uniqueLocation(_ id: String) -> AXLocation? {
+                guard let matches = locations[id], matches.count == 1 else { return nil }
+                return matches.first
+            }
+            for (index, leaf) in rejected.enumerated() {
+                for (key, control) in controls {
+                    let code = leaf.code(control: uniqueLocation(control), marker: uniqueLocation("generatorReviewProof-\(key)"))
+                    leaves.append(LeafDiagnostic(slot: index + 1, key: key, bounds: leaf.bounds, code: code))
+                }
+            }
+            return failures
         }
 
         func single(_ matches: [any XCUIElementSnapshot], _ name: String) throws -> any XCUIElementSnapshot {
@@ -966,12 +1100,36 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
+    private func verifyReviewObstructions() {
+        let row = CGRect(x: 0, y: 100, width: 200, height: 60)
+        let ink = CGRect(x: 20, y: 120, width: 160, height: 20)
+        let padding = CGRect(x: 20, y: 145, width: 160, height: 10)
+        let leafFailure = GeneratorSnapshot.leafFailure
+        XCTAssertNil(leafFailure(row, row, false, true, true))
+        XCTAssertNil(leafFailure(row.insetBy(dx: -10, dy: 0), row, true, true, true))
+        XCTAssertEqual(leafFailure(row, row, false, false, false), .leafObstruction)
+        XCTAssertEqual(leafFailure(row, row, false, true, false), .leafIdentityObstruction)
+        XCTAssertEqual(leafFailure(padding, row, false, true, true), .leafFrameObstruction)
+        XCTAssertEqual(RejectedLeaf.relation(padding, to: padding), "equal")
+        XCTAssertEqual(RejectedLeaf.relation(padding, to: ink), "below")
+
+        let leaf = AXLocation(path: [0, 0, 1, 0, 0], cellDepth: 3, listDepth: 2)
+        let marker = AXLocation(path: [0, 0, 1, 0, 1], cellDepth: 3, listDepth: 2)
+        let stepper = AXLocation(path: [0, 0, 1, 1], cellDepth: 3, listDepth: 2)
+        let slider = AXLocation(path: [0, 0, 2, 0], cellDepth: 3, listDepth: 2)
+        XCTAssertEqual(leaf.relation(to: marker), "sibling")
+        XCTAssertEqual(leaf.relation(to: stepper), "cell")
+        XCTAssertEqual(leaf.relation(to: slider), "list")
+    }
+
+    @MainActor
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {
         let reviewBinding = ProcessInfo.processInfo.environment["RC_GENERATOR_REVIEW"]
         let directory = reviewBinding.flatMap { Self.reviewDirectory(binding: $0) }
         defer {
             if let directory { try? FileManager.default.removeItem(at: directory) }
         }
+        if reviewBinding != nil { verifyReviewObstructions() }
         if let directory, let reviewBinding {
             do {
                 try verifyReviewTransport(in: directory, binding: reviewBinding)

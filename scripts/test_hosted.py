@@ -1329,6 +1329,21 @@ class GeneratorCaptureTests(unittest.TestCase):
         }).encode())
         self.assertCountEqual(self.log.getvalue().splitlines(), titles)
 
+    def test_leaf_diagnostics_only_report_bounded_unambiguous_structural_codes(self):
+        leaf = (
+            "Generator capture 8 ax-leaf-before-1-stepper_ax-obstruction-leaf-frame"
+            "_parent-other-equal_enclosing-inside_control-cell_marker-sibling_host-bottom_ink-below"
+        )
+        overflow = "Generator capture 8 ax-leaf-before-overflow"
+        conflict = leaf.replace("before-1", "before-2")
+        titles = [
+            leaf, leaf, overflow, conflict, conflict.replace("ink-below", "ink-inside"),
+            leaf.replace("before-1", "before-9"), leaf.replace("parent-other", "parent-private"),
+            leaf.replace("ink-below", "ink-401"), leaf + "\n", leaf + " private",
+        ]
+        widths.report_capture_stages(json.dumps({"activities": [{"title": title} for title in titles]}).encode())
+        self.assertCountEqual(self.log.getvalue().splitlines(), [leaf, overflow])
+
     def test_capture_diagnostics_read_root_arrays_and_wrapped_subactivities(self):
         low = {"title": "Generator capture 8 proof-response"}
         high = {"title": "Generator capture 128 ax-snapshot"}

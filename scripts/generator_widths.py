@@ -144,14 +144,24 @@ CAPTURE_FAILURES = {
 }
 CAPTURE_DIAGNOSTIC = r"(?:slider|stepper)-(?:hit|ink|marker|proof)-host-(?:left|top|right|bottom)-(?:1px|2to3px|4to12px|over12px)"
 CAPTURE_PASS = {"captured", "slider-proof-verified", "stepper-proof-verified", "ax-obstruction-clear"}
+AX_EDGE = r"(?:unknown|equal|inside|contains|above|below|beside|vertical|top|bottom|side)"
+AX_ANCESTRY = r"(?:unknown|sibling|cell|list|branch|window|separate)"
+LEAF_DIAGNOSTIC = (
+    r"ax-leaf-(?:before|after)-overflow|(?P<leaf_slot>ax-leaf-(?:before|after)-[1-8]-(?:stepper|slider))"
+    r"_ax-obstruction-(?:leaf-(?:control|identity|frame)|label-(?:frame|duplicate))"
+    rf"_parent-(?:window|cell|list|other|element)-{AX_EDGE}_enclosing-{AX_EDGE}"
+    rf"_control-{AX_ANCESTRY}_marker-{AX_ANCESTRY}_host-{AX_EDGE}_ink-{AX_EDGE}"
+)
 CAPTURE_STAGE = re.compile(
-    r"Generator capture (8|128) (" + "|".join(sorted(CAPTURE_FAILURES | CAPTURE_PASS)) + "|" + CAPTURE_DIAGNOSTIC + ")"
+    r"Generator capture (8|128) (" + "|".join(sorted(CAPTURE_FAILURES | CAPTURE_PASS))
+    + "|" + CAPTURE_DIAGNOSTIC + "|" + LEAF_DIAGNOSTIC + ")"
 )
 ACTIVITY_FIELDS = {"activities", "childActivities", "subactivities", "subActivities", "testActivities", "activity"}
 
 
 def length_capture_stages(record):
     stages = set()
+    leaves = {}
     pending = [(record, isinstance(record, list))]
     while pending:
         node, activity = pending.pop()
@@ -163,10 +173,16 @@ def length_capture_stages(record):
             title = node.get("title")
             match = CAPTURE_STAGE.fullmatch(title) if activity and isinstance(title, str) else None
             if match:
-                stages.add((int(match[1]), match[2]))
+                length, stage = int(match[1]), match[2]
+                slot = match["leaf_slot"]
+                if slot is None:
+                    stages.add((length, stage))
+                elif leaves.setdefault((length, slot), stage) != stage:
+                    leaves[length, slot] = None
             for key, value in node.items():
                 if key not in ("attachments", "attachment") and isinstance(value, (dict, list)):
                     pending.append((value, key in ACTIVITY_FIELDS))
+    stages.update((length, stage) for (length, _), stage in leaves.items() if stage is not None)
     return stages
 
 
