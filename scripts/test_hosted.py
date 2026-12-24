@@ -1350,6 +1350,10 @@ class GeneratorCaptureTests(unittest.TestCase):
             {"title": "Generator review ax-restored"}, {"title": "Generator review ax-obstructions"},
             {"title": "Generator review stepper omission private"}, {"title": "Generator review ax-geometry private"},
             {"title": "Generator review ax-unknown"}, {"title": "Generator review slider ax-restored"},
+            {"title": "Generator review slider preflight"}, {"title": "Generator review slider hit"},
+            {"title": "Generator review stepper synthetic"}, {"title": "Generator review slider isolate"},
+            {"title": "Generator review slider traits"}, {"title": "Generator review stepper encode"},
+            {"title": "Generator review slider traits private"}, {"title": "Generator review stepper capture"},
         ]}
         capture_start = self.log.tell()
         widths.report_review_failures(json.dumps(activities).encode())
@@ -1359,9 +1363,15 @@ class GeneratorCaptureTests(unittest.TestCase):
             "Generator review ax-obstructions failed\n"
             "Generator review ax-restored failed\n"
             "Generator review slider ax-binding failed\n"
+            "Generator review slider hit failed\n"
             "Generator review slider ink failed\n"
+            "Generator review slider isolate failed\n"
+            "Generator review slider preflight failed\n"
+            "Generator review slider traits failed\n"
             "Generator review stepper ax-binding failed\n"
+            "Generator review stepper encode failed\n"
             "Generator review stepper overflow failed\n"
+            "Generator review stepper synthetic failed\n"
         ))
 
     def test_a_stale_destination_blocks_the_pair_and_removes_the_first_write(self):

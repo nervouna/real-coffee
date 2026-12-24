@@ -51,7 +51,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
     final class Controller: UIViewController {
         let host: UIHostingController<Content>
         var length: Binding<Int>
-        private let wrapper = UIView()
+        private let wrapper = GeneratorReviewBackdrop()
         private let kind: Kind
         private let binding: String
         private let stepperRange: ClosedRange<Int>
@@ -127,7 +127,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             } catch let failure as GeneratorReviewPlane.Failure {
                 data = Data(failure.rawValue.utf8)
             } catch {
-                data = Data(GeneratorReviewPlane.Failure.capture.rawValue.utf8)
+                data = Data(GeneratorReviewPlane.Failure.encode.rawValue.utf8)
             }
             var current: UInt64 = 0
             let destination = directory.appendingPathComponent("\(request)-\(kind.rawValue)")
@@ -140,7 +140,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             guard Int(request) == length.wrappedValue, stepperRange == 8...128,
                   let surface = host.view, let window = surface.window,
                   let frame = GeneratorReviewPlane.rowFrame(on: surface, in: window, fullWidth: kind == .slider)
-            else { throw GeneratorReviewPlane.Failure.capture }
+            else { throw GeneratorReviewPlane.Failure.preflight }
             let result = try GeneratorReviewPlane.capture(surface, wrapper: wrapper, frame: frame, in: window)
             guard Int(request) == length.wrappedValue else { throw GeneratorReviewPlane.Failure.restored }
             let coordinates = result.frame.map(String.init).joined(separator: ":")
@@ -203,6 +203,13 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
     }
 }
 
+private final class GeneratorReviewBackdrop: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return hit === self ? nil : hit
+    }
+}
+
 @MainActor
 private enum GeneratorReviewPlane {
     private static let screen = CGRect(x: 0, y: 0, width: 402, height: 874)
@@ -217,7 +224,8 @@ private enum GeneratorReviewPlane {
     }
 
     enum Failure: String, Error {
-        case capture, original, restored, empty, overflow, ink, omission
+        case preflight, hit, synthetic, isolate, traits, encode
+        case original, restored, empty, overflow, ink, omission
     }
 
     static func rowFrame(on surface: UIView, in coordinateView: UIView, fullWidth: Bool) -> CGRect? {
@@ -259,27 +267,29 @@ private enum GeneratorReviewPlane {
               ownsContent(wrapper, surface: surface),
               let background = wrapper.backgroundColor?.resolvedColor(with: wrapper.traitCollection),
               wrapper.isOpaque, background.cgColor.alpha == 1, let list = visibleList(surface, region: region, in: window)
-        else { throw Failure.capture }
+        else { throw Failure.preflight }
         let padded = frame.insetBy(dx: -CGFloat(band), dy: -CGFloat(band))
         let position = surface.convert(surface.bounds, to: window)
         let middle = CGPoint(x: position.midX, y: position.midY)
         guard CGRect(x: 30, y: 780, width: 1146, height: 1587).contains(frame), !frame.isEmpty, frame.height <= 204,
-              window.bounds.inset(by: window.safeAreaInsets).applying(scale).contains(padded),
-              let hit = window.hitTest(middle, with: nil),
-              hit === surface || hit.isDescendant(of: surface) || hit === parent,
-              syntheticCasesPass else { throw Failure.capture }
+              window.bounds.inset(by: window.safeAreaInsets).applying(scale).contains(padded)
+        else { throw Failure.preflight }
+        guard let hit = window.hitTest(middle, with: nil),
+              hit === surface || hit.isDescendant(of: surface) || hit === parent else { throw Failure.hit }
+        guard syntheticCasesPass else { throw Failure.synthetic }
         guard let reference = pixels(window, in: padded) else { throw Failure.original }
         guard let withoutControl = omission(of: surface, in: window, padded: padded) else { throw Failure.omission }
-        let isolated = isolate(wrapper, surface: surface, parent: parent, position: position, background: background,
-                               in: window, padded: padded)
+        let isolated = Result {
+            try isolate(wrapper, surface: surface, parent: parent, position: position, background: background,
+                        in: window, padded: padded)
+        }
         guard let restored = pixels(window, in: padded),
               restored.cropped(margin: band) == reference.cropped(margin: band),
               wrapper.superview === parent, parent.subviews.first === wrapper, ownsContent(wrapper, surface: surface),
               !wrapper.isHidden, !wrapper.layer.isHidden, !surface.isHidden, !surface.layer.isHidden,
               surface.convert(surface.bounds, to: window) == position else { throw Failure.restored }
-        guard let isolated else { throw Failure.capture }
-        let (raster, ink) = try isolated.verified(margin: band, reference: reference, withoutControl: withoutControl)
-        guard let compressed = compress(raster) else { throw Failure.capture }
+        let (raster, ink) = try isolated.get().verified(margin: band, reference: reference, withoutControl: withoutControl)
+        guard let compressed = compress(raster) else { throw Failure.encode }
         let nativeInk = ink.offsetBy(dx: padded.minX, dy: padded.minY)
         return Capture(raster: compressed, frame: coordinates(frame), ink: coordinates(nativeInk), list: coordinates(list))
     }
@@ -313,12 +323,13 @@ private enum GeneratorReviewPlane {
     private static func isolate(
         _ wrapper: UIView, surface: UIView, parent: UIView, position: CGRect, background: UIColor,
         in window: UIWindow, padded: CGRect
-    ) -> Raster? {
+    ) throws -> Raster {
         let originalViews = window.subviews.map { ($0, $0.isHidden) }
         let originalLayers = (window.layer.sublayers ?? []).map { ($0, $0.isHidden) }
         let location = wrapper.frame
         let wrapperPosition = wrapper.convert(wrapper.bounds, to: window)
         let surfaceFrame = surface.frame
+        let wrapperTraits = wrapper.traitCollection
         let traits = surface.traitCollection
         let tint = surface.tintColor
         let tintMode = surface.tintAdjustmentMode
@@ -328,9 +339,7 @@ private enum GeneratorReviewPlane {
         plane.isOpaque = true
         plane.tintColor = wrapper.tintColor
         plane.tintAdjustmentMode = wrapper.tintAdjustmentMode
-        if wrapper.traitCollection.userInterfaceStyle != window.traitCollection.userInterfaceStyle {
-            plane.overrideUserInterfaceStyle = wrapper.traitCollection.userInterfaceStyle
-        }
+        setPlaneTraits(wrapperTraits, inherited: window.traitCollection, on: plane)
         window.addSubview(plane)
         plane.addSubview(wrapper)
         wrapper.frame = wrapperPosition
@@ -340,23 +349,36 @@ private enum GeneratorReviewPlane {
             wrapper.frame = location
             plane.removeFromSuperview()
             setHidden(views: originalViews, layers: originalLayers)
+            wrapper.updateTraitsIfNeeded()
         }
-        func ownsVisibleSource() -> Bool {
-            window.subviews.filter { !$0.isHidden } == [plane] && plane.subviews == [wrapper]
-                && soleVisiblePlane(plane.layer, containing: wrapper.layer, in: window.layer)
-                && ownsContent(wrapper, surface: surface)
-                && plane.frame == window.bounds && plane.transform.isIdentity && plane.isOpaque && plane.alpha == 1
-                && plane.layer.opacity == 1 && plane.layer.mask == nil && plane.layer.backgroundColor?.alpha == 1
-                && window.layer.borderWidth == 0
-                && wrapper.frame == wrapperPosition && !wrapper.isHidden && !wrapper.layer.isHidden
-                && wrapper.layer.backgroundColor == background.cgColor
-                && surface.frame == surfaceFrame && surface.convert(surface.bounds, to: window) == position
-                && surface.traitCollection == traits && surface.tintColor == tint && surface.tintAdjustmentMode == tintMode
-                && !surface.isHidden && !surface.layer.isHidden
+        plane.updateTraitsIfNeeded()
+        func verifySource() throws {
+            guard window.subviews.filter({ !$0.isHidden }) == [plane], plane.subviews == [wrapper],
+                  soleVisiblePlane(plane.layer, containing: wrapper.layer, in: window.layer),
+                  ownsContent(wrapper, surface: surface),
+                  plane.frame == window.bounds, plane.transform.isIdentity, plane.isOpaque, plane.alpha == 1,
+                  plane.layer.opacity == 1, plane.layer.mask == nil, plane.layer.backgroundColor?.alpha == 1,
+                  window.layer.borderWidth == 0,
+                  wrapper.frame == wrapperPosition, !wrapper.isHidden, !wrapper.layer.isHidden,
+                  surface.frame == surfaceFrame, surface.convert(surface.bounds, to: window) == position,
+                  !surface.isHidden, !surface.layer.isHidden else { throw Failure.isolate }
+            guard wrapper.traitCollection == wrapperTraits, surface.traitCollection == traits,
+                  surface.tintColor == tint, surface.tintAdjustmentMode == tintMode else { throw Failure.traits }
+            guard wrapper.layer.backgroundColor == background.cgColor else { throw Failure.isolate }
         }
-        guard ownsVisibleSource() else { return nil }
-        let raster = pixels(window, in: padded)
-        return ownsVisibleSource() ? raster : nil
+        try verifySource()
+        guard let raster = pixels(window, in: padded) else { throw Failure.isolate }
+        try verifySource()
+        return raster
+    }
+
+    private static func setPlaneTraits(_ traits: UITraitCollection, inherited: UITraitCollection, on plane: UIView) {
+        if traits.userInterfaceStyle != inherited.userInterfaceStyle {
+            plane.overrideUserInterfaceStyle = traits.userInterfaceStyle
+        }
+        if #available(iOS 18.0, *), traits.listEnvironment != inherited.listEnvironment {
+            plane.traitOverrides.listEnvironment = traits.listEnvironment
+        }
     }
 
     private static func setHidden(views: [(UIView, Bool)], layers: [(CALayer, Bool)]) {
@@ -419,6 +441,33 @@ private enum GeneratorReviewPlane {
     }
 
     private static let syntheticCasesPass: Bool = {
+        let parent = UIView(frame: CGRect(x: 0, y: 0, width: 80, height: 40))
+        let backdrop = GeneratorReviewBackdrop(frame: parent.bounds)
+        let surface = UIView(frame: backdrop.bounds)
+        parent.addSubview(backdrop)
+        backdrop.addSubview(surface)
+        let middle = CGPoint(x: 40, y: 20)
+        guard parent.hitTest(middle, with: nil) === surface else { return false }
+        surface.isUserInteractionEnabled = false
+        guard parent.hitTest(middle, with: nil) === parent else { return false }
+        let obstruction = UIView(frame: parent.bounds)
+        parent.addSubview(obstruction)
+        guard parent.hitTest(middle, with: nil) === obstruction else { return false }
+        if #available(iOS 18.0, *) {
+            let traits = UITraitCollection { traits in
+                traits.userInterfaceStyle = .dark
+                traits.listEnvironment = .insetGrouped
+            }
+            let inherited = UITraitCollection { traits in
+                traits.userInterfaceStyle = .light
+                traits.listEnvironment = .none
+            }
+            let plane = UIView()
+            setPlaneTraits(traits, inherited: inherited, on: plane)
+            guard plane.overrideUserInterfaceStyle == .dark,
+                  plane.traitOverrides.listEnvironment == .insetGrouped else { return false }
+        }
+
         let cell = UICollectionViewCell(frame: CGRect(x: 20, y: 40, width: 200, height: 48))
         let content = cell.contentView
         content.frame = cell.bounds
@@ -430,8 +479,10 @@ private enum GeneratorReviewPlane {
         guard rowFrame(on: control, in: control, fullWidth: true) == CGRect(x: -48, y: -24, width: 600, height: 144),
               rowFrame(on: control, in: control, fullWidth: false) == CGRect(x: 0, y: -24, width: 504, height: 144),
               ownsContent(wrapper, surface: control) else { return false }
+        let insetFrame = wrapper.frame
         wrapper.frame.origin.y -= 9
         guard rowFrame(on: control, in: control, fullWidth: true) == nil else { return false }
+        wrapper.frame = insetFrame
         cell.addSubview(wrapper)
         guard rowFrame(on: control, in: control, fullWidth: true) == nil else { return false }
         let foreignView = UIView()

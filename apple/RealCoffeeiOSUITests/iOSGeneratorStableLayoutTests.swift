@@ -93,7 +93,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case axBinding = "ax-binding"
         case axRestored = "ax-restored"
         case axObstructions = "ax-obstructions"
-        case transport, capture, original, restored, empty, overflow, ink, omission
+        case preflight, hit, synthetic, isolate, traits, encode
+        case transport, original, restored, empty, overflow, ink, omission
     }
 
     private enum ReviewControl: String {
@@ -193,7 +194,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         guard fstat(descriptor, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
               (1...65_536).contains(info.st_size), let bytes = try? file.read(upToCount: 65_537),
               bytes.count == Int(info.st_size) else { throw CaptureFailure.transport }
-        if bytes.count <= 8 {
+        if bytes.count <= 9 {
             let stage = CaptureFailure(rawValue: String(decoding: bytes, as: UTF8.self))
             throw stage ?? .transport
         }
@@ -235,7 +236,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         try Data(count: 65_537).write(to: path)
         XCTAssertNil(try? Self.readRecord(path))
         for (payload, stage) in [
-            ("empty", CaptureFailure.empty), ("overflow", .overflow), ("ink", .ink), ("private", .transport),
+            ("preflight", CaptureFailure.preflight), ("hit", .hit), ("synthetic", .synthetic),
+            ("isolate", .isolate), ("traits", .traits), ("encode", .encode),
+            ("empty", .empty), ("overflow", .overflow), ("ink", .ink), ("private", .transport),
         ] {
             try Data(payload.utf8).write(to: path)
             XCTAssertThrowsError(try Self.readRecord(path)) { error in

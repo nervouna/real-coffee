@@ -125,7 +125,10 @@ def report_review_failures(activities):
         "ax-markers", "ax-geometry", "ax-restored", "ax-obstructions", "transport",
     )}
     for control in ("stepper", "slider"):
-        for stage in ("ax-binding", "capture", "empty", "ink", "omission", "original", "overflow", "restored", "transport"):
+        for stage in (
+            "ax-binding", "empty", "encode", "hit", "ink", "isolate", "omission",
+            "original", "overflow", "preflight", "restored", "synthetic", "traits", "transport",
+        ):
             stages.add(f"Generator review {control} {stage}")
     titles = set()
 
