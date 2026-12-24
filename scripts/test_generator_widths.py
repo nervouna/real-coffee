@@ -1440,7 +1440,7 @@ class SecondaryBuildTests(unittest.TestCase):
         self.assertEqual(self.steps, self.stages[:3])
         self.assertIn("xcodebuild exit 65", self.log.getvalue())
 
-    def test_failed_app_builds_report_only_allowlisted_swift_locations(self):
+    def test_failed_app_builds_discard_compile_diagnostics_and_preserve_exit(self):
         proof = b"/private output/checkout/apple/RealCoffeeiOS/Fixture/iOSGeneratorReviewControl.swift"
         ui = b"./apple/RealCoffeeiOSUITests/iOSGeneratorStableLayoutTests.swift"
         reports = (
@@ -1467,10 +1467,8 @@ class SecondaryBuildTests(unittest.TestCase):
         self.assertEqual(widths.main(), 65)
         self.assertEqual(self.steps, ["kit", *self.stages[:3]])
         lines = self.log.getvalue().splitlines()
-        self.assertEqual([line for line in lines if line.startswith("Generator Swift compile error")], [
-            "Generator Swift compile error at iOSGeneratorReviewControl.swift:114",
-            "Generator Swift compile error at iOSGeneratorStableLayoutTests.swift:224",
-        ])
+        self.assertNotIn("Generator Swift compile error", self.log.getvalue())
+        self.assertNotIn("iOSGeneratorReviewControl.swift", self.log.getvalue())
         self.assertIn("Generator diagnostic at iOSGeneratorStableLayoutTests.swift:499", lines)
         for detail in ("private", "unrelated", "invalid column", "invalid line", "iOSFilterBarEdgeTests.swift"):
             self.assertNotIn(detail, self.log.getvalue())

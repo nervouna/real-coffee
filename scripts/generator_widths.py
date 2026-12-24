@@ -54,13 +54,6 @@ GENERATOR_TEST_ERROR = re.compile(
     rb"(?:-\[|(?:RealCoffeeiOSUITests\.)?iOSGeneratorStableLayoutTests\.)",
     re.MULTILINE,
 )
-GENERATOR_COMPILE_ERROR = re.compile(
-    rb"^(?:/[^:\r\n]*/|\./)?apple/(?:RealCoffeeiOS/Fixture/(iOSGeneratorReviewControl\.swift)"
-    rb"|RealCoffeeiOSUITests/(iOSGeneratorStableLayoutTests\.swift))"
-    rb":([1-9][0-9]{0,4}):[1-9][0-9]{0,4}: error: "
-    rb"(?!-\[|(?:RealCoffeeiOSUITests\.)?iOSGeneratorStableLayoutTests\.)",
-    re.MULTILINE,
-)
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 PASSPHRASE_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
 SLIDER_CASE = f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()"
@@ -125,89 +118,6 @@ def report_phases(activities, output, case):
         if taps:
             line += f", cumulative taps {int(taps)}ms and snapshots {int(snapshots)}ms"
         print(line)
-
-
-SURFACE_OBSTRUCTIONS = {
-    "surface-hit", "surface-layer-fixtures", "surface-list", "surface-list-bounds", "surface-layers",
-    "surface-visibility", "surface-stepper-range", "surface-visual", "raster",
-}
-LAYER_DIAGNOSTICS = (
-    r"branch-(?:identity|placement|geometry|animation|visibility|mask|filter|rasterization|subclass|clip|border)"
-    r"|sibling-(?:identity|geometry|animation|filter|rasterization|shadow|subclass|unbounded-subclass|contents"
-    r"|unbounded-contents|background|border|shape|shape-geometry|display)"
-    r"|window-(?:equal|different|unavailable)"
-    r"|sibling-site-(?:same-cell|other-cell|reusable-view|unidentified)-bounds-(?:overlap|disjoint|unknown)"
-)
-CAPTURE_FAILURES = SURFACE_OBSTRUCTIONS | {
-    "inactive", "source", "app-visibility", "foreign-window", "surface-bounds", "capture-channel", "ax-snapshot",
-    "ax-markers", "ax-marker-frame",
-    "ax-bounds", "ax-obstruction", "ax-obstruction-modal", "ax-obstruction-branch-control",
-    "ax-obstruction-leaf-control", "ax-obstruction-leaf-identity", "ax-obstruction-leaf-frame",
-    "ax-obstruction-label-frame", "ax-obstruction-label-duplicate", "surface-row",
-    "proof-response", "proof-request", "proof-binding", "proof-bounds", "proof-format", "proof-transport",
-    "proof-payload", "unstable", "live-slider-identity", "live-slider-frame", "live-slider-hit",
-    "live-stepper-identity", "live-stepper-frame", "live-stepper-label", "live-stepper-actions",
-    "live-stepper-action-frame", "live-stepper-action-state", "live-stepper-action-hit", "live-stepper-action-unstable",
-    "ax-output-identity", "ax-output-value", "ax-regenerate-identity", "ax-regenerate-frame", "ax-slider-identity",
-    "ax-slider-frame", "ax-stepper-identity", "ax-stepper-frame", "ax-stepper-label", "ax-host-frame",
-    "ax-control-containment", "ax-output-separation", "ax-host-overlap",
-}
-CAPTURE_DIAGNOSTIC = r"(?:slider|stepper)-(?:hit|ink|marker|proof)-host-(?:left|top|right|bottom)-(?:1px|2to3px|4to12px|over12px)"
-CAPTURE_PASS = {"captured", "slider-proof-verified", "stepper-proof-verified", "ax-obstruction-clear"}
-AX_EDGE = r"(?:unknown|equal|inside|contains|above|below|beside|vertical|top|bottom|side)"
-AX_ANCESTRY = r"(?:unknown|sibling|cell|list|branch|window|separate)"
-LEAF_DIAGNOSTIC = (
-    r"ax-leaf-(?:before|after)-overflow|(?P<leaf_slot>ax-leaf-(?:before|after)-[1-8]-(?:stepper|slider))"
-    r"_ax-obstruction-(?:leaf-(?:control|identity|frame)|label-(?:frame|duplicate))"
-    rf"_parent-(?:window|cell|list|other|element)-{AX_EDGE}_enclosing-{AX_EDGE}"
-    rf"_control-{AX_ANCESTRY}_marker-{AX_ANCESTRY}_host-{AX_EDGE}_ink-{AX_EDGE}"
-)
-CAPTURE_STAGE = re.compile(
-    r"Generator capture (8|128) (" + "|".join(sorted(CAPTURE_FAILURES | CAPTURE_PASS))
-    + "|" + CAPTURE_DIAGNOSTIC + "|" + LEAF_DIAGNOSTIC
-    + "|(?:slider|stepper)-(?:" + "|".join(sorted(SURFACE_OBSTRUCTIONS))
-    + "|surface-(?:model|presentation)-(?:" + LAYER_DIAGNOSTICS + ")))"
-)
-ACTIVITY_FIELDS = {"activities", "childActivities", "subactivities", "subActivities", "testActivities", "activity"}
-
-
-def length_capture_stages(record):
-    stages = set()
-    leaves = {}
-    pending = [(record, isinstance(record, list))]
-    while pending:
-        node, activity = pending.pop()
-        if isinstance(node, list):
-            pending.extend((item, activity) for item in node)
-        elif isinstance(node, dict):
-            if node.get("testIdentifier", LENGTH_CASE) != LENGTH_CASE:
-                raise ValueError("Unexpected generator activity case")
-            title = node.get("title")
-            match = CAPTURE_STAGE.fullmatch(title) if activity and isinstance(title, str) else None
-            if match:
-                length, stage = int(match[1]), match[2]
-                slot = match["leaf_slot"]
-                if slot is None:
-                    stages.add((length, stage))
-                elif leaves.setdefault((length, slot), stage) != stage:
-                    leaves[length, slot] = None
-            for key, value in node.items():
-                if key not in ("attachments", "attachment") and isinstance(value, (dict, list)):
-                    pending.append((value, key in ACTIVITY_FIELDS))
-    stages.update((length, stage) for (length, _), stage in leaves.items() if stage is not None)
-    return stages
-
-
-def report_capture_stages(activities):
-    try:
-        record = json.loads(activities, object_pairs_hook=unique_fields)
-        stages = length_capture_stages(record)
-    except (ValueError, RecursionError):
-        stages = set()
-    if not stages:
-        print("Generator capture diagnostics unavailable")
-    for length, stage in sorted(stages):
-        print(f"Generator capture {length} {stage}")
 
 
 def report_filter_motion(result):
@@ -352,8 +262,6 @@ def report(result, nodes, expected, primary, output):
             except (OSError, subprocess.SubprocessError):
                 print(f"{name} activities unavailable")
                 activities = b""
-            if primary and name == LENGTH_CASE:
-                report_capture_stages(activities)
             if status == "Failed":
                 report_phases(activities, output, name)
             measured = set(re.findall(rb"Generator width ([1-9]\d{2,3}) pt\b", activities))
@@ -392,16 +300,13 @@ def xcodebuild(command, *, hosted=False):
         elif key in os.environ:
             options["env"] = os.environ.copy()
             del options["env"][key]
-        process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **options)
+        output = subprocess.DEVNULL if action == "build-for-testing" else subprocess.PIPE
+        process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, **options)
     except OSError:
         print(f"xcodebuild {action} failed after {time.monotonic() - started:.3f}s")
         raise
     print(f"xcodebuild {action} completed in {time.monotonic() - started:.3f}s")
     print(f"xcodebuild exit {process.returncode}")
-    if process.returncode and action in ("test", "build-for-testing") and "RealCoffeeiOS" in command:
-        locations = {(app or ui, int(line)) for app, ui, line in GENERATOR_COMPILE_ERROR.findall(process.stdout or b"")}
-        for filename, line in sorted(locations):
-            print(f"Generator Swift compile error at {filename.decode('ascii')}:{line}")
     return process
 
 
@@ -905,22 +810,6 @@ def generator_result():
     return result
 
 
-def report_capture_failure(record):
-    if set(record) != {"binding", "failures"} or record["binding"] != generator_capture.binding():
-        return
-    failures = record["failures"]
-    if not isinstance(failures, dict) or not failures or not failures.keys() <= {"8", "128"}:
-        return
-    for codes in failures.values():
-        if not isinstance(codes, list) or not 1 <= len(codes) <= len(CAPTURE_FAILURES):
-            return
-        if not all(isinstance(code, str) and code in CAPTURE_FAILURES for code in codes) or len(set(codes)) != len(codes):
-            return
-    for length in sorted(failures, key=int):
-        for code in sorted(failures[length]):
-            print(f"Generator capture fallback {length} {code}")
-
-
 def review_generator():
     created = []
     checkpoint = "eligibility"
@@ -936,13 +825,9 @@ def review_generator():
             ], check=True, capture_output=True)
             checkpoint = "attachment-validation"
             pair = generator_capture.read_pair(directory, LENGTH_CASE)
-        if isinstance(pair, dict):
-            report_capture_failure(pair)
-            raise ValueError("No captured pair")
         checkpoint = "pair-validation"
         if not isinstance(pair, list):
             raise ValueError("Invalid capture pair record")
-        print("Verified generator pair attachment")
         low, high = generator_capture.render_pair(pair)
         checkpoint = "image-write"
         for length, image in ((8, low), (128, high)):

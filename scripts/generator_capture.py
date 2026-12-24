@@ -100,7 +100,7 @@ def control_pixels(endpoint, key):
     rect = geometry[f"{key}-host"]
     require(set(image) == {"raster", "proof", "axProof"})
     host = ":".join(map(str, rect))
-    prefix = f"isolated-v2:{endpoint['binding']}:{endpoint['length']}:{key}:{host}:"
+    prefix = f"isolated-plane-v1:{endpoint['binding']}:{endpoint['length']}:{key}:{host}:"
     proof = image["proof"]
     require(isinstance(proof, str) and re.fullmatch(re.escape(prefix) + r"[0-9a-f]{64}", proof))
     require(isinstance(image["raster"], str) and len(image["raster"]) <= MAX_COMPRESSED * 4 // 3)

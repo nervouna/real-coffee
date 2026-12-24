@@ -1035,7 +1035,7 @@ class GeneratorCaptureTests(unittest.TestCase):
     def raster_record(self, key, geometry, length, compressed):
         host = ":".join(map(str, geometry[f"{key}-host"]))
         control = ":".join(map(str, geometry[key]))
-        prefix = f"isolated-v2:{capture.binding()}:{length}:{key}:{host}:"
+        prefix = f"isolated-plane-v1:{capture.binding()}:{length}:{key}:{host}:"
         proof = prefix + hashlib.sha256(prefix.encode() + compressed).hexdigest()
         return {
             "raster": base64.b64encode(compressed).decode(),
@@ -1160,18 +1160,6 @@ class GeneratorCaptureTests(unittest.TestCase):
         with patch.dict(high, slider=self.raster_record("slider", high["before"], 128, compressed)):
             self.rejected()
 
-    def test_geometry_diagnostics_are_bounded_and_do_not_export(self):
-        valid = "Generator capture 8 slider-hit-host-top-4to12px"
-        stages = [valid, "Generator capture 128 stepper-ink-host-right-over12px"]
-        invalid = [
-            "Generator capture 8 slider-hit-host-top-402px",
-            "Generator capture 8 slider-ink-host-center-1px",
-            "Generator capture 8 slider-hit-host-top-4to12px private",
-        ]
-        widths.report_capture_stages(json.dumps({"activities": [{"title": title} for title in invalid + stages]}))
-        self.assertEqual(self.log.getvalue().splitlines(), stages)
-        self.assertEqual(list(self.review.iterdir()), [])
-
     def test_unstable_clipped_overlapping_and_non_control_regions_never_leave_the_runner(self):
         for key, rect in (
             ("stepper", [810, 1632, 1086, 1734]), ("slider", [-1, 1680, 965, 1782]),
@@ -1199,7 +1187,7 @@ class GeneratorCaptureTests(unittest.TestCase):
         for change in (
             {"raster": low["slider"]["raster"]}, {"raster": "private!"},
             {"proof": "0" * 64}, {"metadata": "private"},
-            {"proof": slider["proof"].replace("isolated-v2:", "isolated-v1:")},
+            {"proof": slider["proof"].replace("isolated-plane-v1:", "isolated-v2:")},
         ):
             with self.subTest(fields=list(change)), patch.dict(slider, change):
                 self.rejected()
@@ -1311,150 +1299,20 @@ class GeneratorCaptureTests(unittest.TestCase):
         with patch.object(self, "pair", current_proofs_with_stale_ax):
             self.rejected()
 
-    def test_capture_diagnostics_only_report_exact_allowlisted_activity_titles(self):
-        stages = (
-            "inactive", "source", "app-visibility", "foreign-window", "surface-bounds",
-            "capture-channel", "ax-snapshot", "ax-markers", "ax-marker-frame",
-            "ax-bounds", "ax-obstruction", "proof-response", "proof-request", "proof-binding", "proof-bounds",
-            "proof-payload", "unstable", "captured", "live-slider-identity", "live-slider-frame", "live-slider-hit",
-            "live-stepper-identity", "live-stepper-frame", "live-stepper-label", "live-stepper-actions",
-            "live-stepper-action-frame", "live-stepper-action-state", "live-stepper-action-hit",
-            "live-stepper-action-unstable", "ax-output-identity", "ax-output-value", "ax-regenerate-identity",
-            "ax-regenerate-frame", "ax-slider-identity", "ax-slider-frame", "ax-stepper-identity", "ax-stepper-frame",
-            "ax-stepper-label", "ax-host-frame", "ax-control-containment", "ax-output-separation", "ax-host-overlap",
-        )
-        obstruction = (
-            "surface-hit", "surface-layer-fixtures", "surface-list", "surface-list-bounds", "surface-layers",
-            "surface-visibility", "surface-stepper-range", "surface-visual", "raster",
-        )
-        layer_reasons = (
-            "branch-identity", "branch-placement", "branch-geometry", "branch-animation", "branch-visibility",
-            "branch-mask", "branch-filter", "branch-rasterization", "branch-subclass", "branch-clip", "branch-border",
-            "sibling-identity", "sibling-geometry", "sibling-animation", "sibling-filter", "sibling-rasterization",
-            "sibling-shadow", "sibling-subclass", "sibling-unbounded-subclass", "sibling-contents",
-            "sibling-unbounded-contents", "sibling-background", "sibling-border", "sibling-shape",
-            "sibling-shape-geometry", "sibling-display",
-        )
-        layers = tuple(f"surface-{tree}-{reason}" for tree in ("model", "presentation") for reason in layer_reasons)
-        scoped = tuple(f"{key}-{code}" for key in ("slider", "stepper") for code in obstruction + layers)
-        titles = [f"Generator capture {length} {stage}" for length in (8, 128) for stage in stages + obstruction + scoped]
-        rejected = [
-            "Generator capture 8 geometry", "Generator capture 7 captured", "Generator capture 8 unknown",
-            "prefix Generator capture 8 ax-bounds", "Generator capture 8 raster private",
-            "Generator capture 128 ax-controls-extra", "Generator capture 128 ax-obstruction\n",
-            "Generator capture 8 surface-obstruction", "Generator capture 8 surface-model-private",
-            "Generator capture 128 private-surface-list", "Generator capture 128 stepper-surface-presentation-unknown extra",
-            "Generator capture 8 slider-surface-model-branch-private", "Generator capture 8 slider-surface-model-branch-123",
-            "Generator capture 8 slider-surface-model-sibling-clip", "Generator capture 8 surface-model-branch-clip",
-            "Generator capture 128 stepper-surface-presentation-sibling-filter extra",
-        ]
-        activities = [{"title": title} for title in titles + rejected + titles[:1]]
-        widths.report_capture_stages(json.dumps({
-            "testIdentifier": widths.LENGTH_CASE,
-            "activities": [{"title": "private", "childActivities": activities}],
-        }).encode())
-        self.assertCountEqual(self.log.getvalue().splitlines(), titles)
-
-    def test_window_and_sibling_diagnostics_only_report_fixed_outcomes(self):
-        prefix = "Generator capture 8 slider-surface-"
-        stages = [f"{tree}-window-{outcome}" for tree in ("model", "presentation")
-                  for outcome in ("equal", "different", "unavailable")]
-        stages.extend(
-            f"{tree}-sibling-site-{site}-bounds-{bounds}"
-            for tree in ("model", "presentation")
-            for site in ("same-cell", "other-cell", "reusable-view", "unidentified")
-            for bounds in ("overlap", "disjoint", "unknown")
-        )
-        allowed = [prefix + stage for stage in stages]
-        rejected = [prefix + stage for stage in (
-            "window-equal", "model-window-private", "presentation-window-equal extra",
-            "model-sibling-site-other-cell-bounds-123", "model-sibling-site-private-bounds-overlap",
-            "presentation-sibling-site-same-cell-bounds-overlap\n",
-        )]
-        widths.report_capture_stages(json.dumps({"activities": [{"title": title} for title in allowed + rejected]}).encode())
-        self.assertCountEqual(self.log.getvalue().splitlines(), allowed)
-
-    def test_leaf_diagnostics_only_report_bounded_unambiguous_structural_codes(self):
-        leaf = (
-            "Generator capture 8 ax-leaf-before-1-stepper_ax-obstruction-leaf-frame"
-            "_parent-other-equal_enclosing-inside_control-cell_marker-sibling_host-bottom_ink-below"
-        )
-        overflow = "Generator capture 8 ax-leaf-before-overflow"
-        conflict = leaf.replace("before-1", "before-2")
-        titles = [
-            leaf, leaf, overflow, conflict, conflict.replace("ink-below", "ink-inside"),
-            leaf.replace("before-1", "before-9"), leaf.replace("parent-other", "parent-private"),
-            leaf.replace("ink-below", "ink-401"), leaf + "\n", leaf + " private",
-        ]
-        widths.report_capture_stages(json.dumps({"activities": [{"title": title} for title in titles]}).encode())
-        self.assertCountEqual(self.log.getvalue().splitlines(), [leaf, overflow])
-
-    def test_capture_diagnostics_read_root_arrays_and_wrapped_subactivities(self):
-        low = {"title": "Generator capture 8 proof-response"}
-        high = {"title": "Generator capture 128 ax-snapshot"}
-        action = {"title": "Generator capture 8 live-stepper-action-hit"}
-        ignored = {"title": "Generator capture 128 captured"}
-        for data in (
-            [{**low, "subactivities": [high, action], "attachments": [ignored]}],
-            {"result": {"testIdentifier": widths.LENGTH_CASE, "activities": [
-                {"activity": {**low, "subActivities": [high, action], "attachment": ignored}},
-            ]}},
+    def test_no_diagnostics_payload_can_substitute_for_a_pair_or_reach_the_report(self):
+        for diagnostic in (
+            {"activities": [{"title": "Generator capture 8 surface-visual"}]},
+            {"activities": [{"childActivities": [{"title": "private"}]}]},
+            {"attachments": [{"label": "private"}]},
+            {"binding": capture.binding(), "failures": {"8": ["surface-layers"], "128": ["private"]}},
+            {"binding": "a" * 64, "failures": {"8": ["captured"]}},
+            {"binding": capture.binding(), "failures": {"7": ["ax-marker-frame"]}},
+            {"binding": capture.binding(), "failures": {"8": ["ax-snapshot", "ax-snapshot"]}},
         ):
-            with self.subTest(root=type(data).__name__):
-                self.log.truncate(0)
-                self.log.seek(0)
-                widths.report_capture_stages(json.dumps(data).encode())
-                self.assertEqual(self.log.getvalue().splitlines(), [action["title"], low["title"], high["title"]])
-
-    def test_capture_diagnostics_ignore_malformed_or_unrelated_records_and_attachment_titles(self):
-        marker = "Generator capture 128 captured"
-        for record in (
-            b"Generator capture 128 captured",
-            b'{"activities":[{"title":"private","title":"Generator capture 128 captured"}]}',
-            json.dumps({"testIdentifier": "Private/testOther()", "activities": [{"title": marker}]}).encode(),
-            json.dumps({"activities": [
-                {"title": "private", "label": marker, "attachments": [{"activities": [{"title": marker}]}]},
-            ]}).encode(),
-            json.dumps({"activities": [
-                {"title": marker}, {"testIdentifier": "Private/testOther()", "subactivities": [{"title": marker}]},
-            ]}).encode(),
-        ):
-            self.log.truncate(0)
-            self.log.seek(0)
-            widths.report_capture_stages(record)
-            self.assertEqual(self.log.getvalue().splitlines(), ["Generator capture diagnostics unavailable"])
-
-    def test_verified_capture_failure_codes_are_diagnostic_only(self):
-        failures = {
-            "8": ["live-stepper-action-hit", "proof-format", "proof-transport", "surface-layers"],
-            "128": ["ax-marker-frame", "ax-obstruction-leaf-frame", "proof-bounds", "surface-list-bounds"],
-        }
-        failure = {"binding": capture.binding(), "failures": failures}
-        with patch.object(self, "pair", failure):
-            self.rejected()
-        self.assertIn("Generator capture fallback 8 live-stepper-action-hit\n", self.log.getvalue())
-        self.assertIn("Generator capture fallback 8 proof-format\n", self.log.getvalue())
-        self.assertIn("Generator capture fallback 8 proof-transport\n", self.log.getvalue())
-        self.assertIn("Generator capture fallback 128 ax-marker-frame\n", self.log.getvalue())
-        self.assertIn("Generator capture fallback 128 ax-obstruction-leaf-frame\n", self.log.getvalue())
-        self.assertIn("Generator capture fallback 128 proof-bounds\n", self.log.getvalue())
-        self.assertIn("Generator capture fallback 8 surface-layers\n", self.log.getvalue())
-        self.assertIn("Generator capture fallback 128 surface-list-bounds\n", self.log.getvalue())
-        self.assertNotIn("Verified generator pair attachment", self.log.getvalue())
-
-    def test_unverified_capture_failure_codes_are_not_reported(self):
-        for change in (
-            {"binding": "a" * 64}, {"failures": {"8": ["captured"]}}, {"failures": {"8": ["ax-markers\n"]}},
-            {"failures": {"7": ["ax-markers"], "8": ["ax-snapshot"]}}, {"failures": {"128": ["private"]}},
-            {"failures": {"8": ["ax-markers"], "128": []}},
-            {"failures": {"8": ["ax-markers", "ax-markers"]}},
-            {"failures": {"8": ["live-stepper-action-hit", "private"]}},
-            {"failures": {"8": "ax-markers"}}, {"failures": {"8": [["ax-markers"]]}},
-        ):
-            failure = {"binding": capture.binding(), "failures": {"8": ["ax-markers"]}, **change}
-            with self.subTest(fields=list(change)), patch.object(self, "pair", failure):
+            with patch.object(self, "pair", diagnostic):
                 self.rejected()
-        self.assertNotIn("Generator capture fallback", self.log.getvalue())
+        self.assertNotIn("Generator capture", self.log.getvalue())
+        self.assertNotIn("ax-marker-frame", self.log.getvalue())
 
     def test_export_failure_reports_only_the_fixed_exporter_checkpoint(self):
         self.error = subprocess.CalledProcessError(65, "private", output=b"private", stderr=b"private")
