@@ -1179,10 +1179,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let leaf = AXLocation(path: [0, 0, 1, 0, 0], cellDepth: 3, listDepth: 2)
         let marker = AXLocation(path: [0, 0, 1, 0, 1], cellDepth: 3, listDepth: 2)
         let stepper = AXLocation(path: [0, 0, 1, 1], cellDepth: 3, listDepth: 2)
-        let slider = AXLocation(path: [0, 0, 2, 0], cellDepth: 3, listDepth: 2)
+        let sliderLocation = AXLocation(path: [0, 0, 2, 0], cellDepth: 3, listDepth: 2)
         XCTAssertEqual(leaf.relation(to: marker), "sibling")
         XCTAssertEqual(leaf.relation(to: stepper), "cell")
-        XCTAssertEqual(leaf.relation(to: slider), "list")
+        XCTAssertEqual(leaf.relation(to: sliderLocation), "list")
     }
 
     @MainActor
