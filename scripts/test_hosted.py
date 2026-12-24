@@ -1345,13 +1345,22 @@ class GeneratorCaptureTests(unittest.TestCase):
             {"title": "Generator review private ink"}, {"label": "Generator review capture"},
             {"title": "Generator review slider ink"}, {"title": "Generator review slider ink"},
             {"title": "Generator review stepper overflow"}, {"title": "Generator review ax"},
-            {"title": "Generator review stepper omission private"},
+            {"title": "Generator review ax-markers"}, {"title": "Generator review ax-geometry"},
+            {"title": "Generator review stepper ax-binding"}, {"title": "Generator review slider ax-binding"},
+            {"title": "Generator review ax-restored"}, {"title": "Generator review ax-obstructions"},
+            {"title": "Generator review stepper omission private"}, {"title": "Generator review ax-geometry private"},
+            {"title": "Generator review ax-unknown"}, {"title": "Generator review slider ax-restored"},
         ]}
         capture_start = self.log.tell()
         widths.report_review_failures(json.dumps(activities).encode())
         self.assertEqual(self.log.getvalue()[capture_start:], (
-            "Generator review ax failed\n"
+            "Generator review ax-geometry failed\n"
+            "Generator review ax-markers failed\n"
+            "Generator review ax-obstructions failed\n"
+            "Generator review ax-restored failed\n"
+            "Generator review slider ax-binding failed\n"
             "Generator review slider ink failed\n"
+            "Generator review stepper ax-binding failed\n"
             "Generator review stepper overflow failed\n"
         ))
 

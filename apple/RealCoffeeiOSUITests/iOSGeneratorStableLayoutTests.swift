@@ -88,7 +88,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     private enum CaptureFailure: String, Error {
-        case invalid = "ax"
+        case axMarkers = "ax-markers"
+        case axGeometry = "ax-geometry"
+        case axBinding = "ax-binding"
+        case axRestored = "ax-restored"
+        case axObstructions = "ax-obstructions"
         case transport, capture, original, restored, empty, overflow, ink, omission
     }
 
@@ -139,11 +143,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                   let ink = Self.rect(record.ink), let nativeList = Self.rect(record.list),
                   hostRect.contains(ink), nativeList.contains(hostRect),
                   ink.contains(CGPoint(x: controlRect.midX, y: controlRect.midY)),
-                  (1...45_000).contains(record.raster.count) else { throw CaptureFailure.invalid }
+                  (1...45_000).contains(record.raster.count) else { throw CaptureFailure.axBinding }
             if key == "stepper" {
                 guard hostRect.contains(controlRect),
                       geometry.actions.allSatisfy({ ink.contains(CGPoint(x: $0.midX, y: $0.midY)) })
-                else { throw CaptureFailure.invalid }
+                else { throw CaptureFailure.axBinding }
             }
             let hostCoordinates = host.map(String.init).joined(separator: ":")
             let prefix = "isolated-plane-v1:\(binding):\(length):\(key):\(hostCoordinates):"
@@ -214,6 +218,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let decoded = try Self.readRecord(path)
         let valid = try ControlPixels(decoded, key: "slider", binding: binding, length: 8, geometry: geometry)
         XCTAssertTrue(valid.raster == raster)
+        let shifted = ReviewGeometry(frames: ["slider": ink, "slider-host": [31, 900, 1000, 1020]], actions: [], actionIDs: [])
+        XCTAssertThrowsError(try ControlPixels(decoded, key: "slider", binding: binding, length: 8, geometry: shifted)) {
+            XCTAssertEqual($0 as? CaptureFailure, .axBinding)
+        }
         for (key, length) in [("stepper", 8), ("slider", 128)] {
             XCTAssertNil(try? ControlPixels(decoded, key: key, binding: binding, length: length, geometry: geometry))
         }
@@ -242,6 +250,20 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     private static func nativePixels(_ rect: CGRect) -> CGRect {
         rect.applying(CGAffineTransform(scaleX: 3, y: 3)).integral
+    }
+
+    private static func markerHost(_ anchor: CGRect, _ corner: CGRect) -> CGRect? {
+        let markerSize = CGSize(width: 1, height: 1)
+        guard anchor.size == markerSize, corner.size == markerSize else { return nil }
+        let pixels = [anchor.minX, anchor.minY, corner.minX, corner.minY].map { 3 * $0 }
+        let rounded = pixels.map { $0.rounded() }
+        guard zip(pixels, rounded).allSatisfy({ abs($0.0 - $0.1) < 1e-9 }) else { return nil }
+        let left = rounded[0]
+        let top = rounded[1]
+        let right = rounded[2] + 3
+        let bottom = rounded[3] + 3
+        guard right - left >= 6, bottom - top >= 6 else { return nil }
+        return CGRect(x: left, y: top, width: right - left, height: bottom - top)
     }
 
     @MainActor
@@ -293,7 +315,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             guard let directory else { throw CaptureFailure.transport }
             return try captureEndpoint(length: length, layout: layout, binding: binding, directory: directory)
         } catch {
-            let stage = (error as? CaptureFailure) ?? .invalid
+            let stage = (error as? CaptureFailure) ?? .axGeometry
             XCTContext.runActivity(named: "Generator review \(stage.rawValue)") { _ in }
             return nil
         }
@@ -305,22 +327,21 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             guard app.state == .runningForeground, app.launchArguments == ["-rcUITestFixture"],
                   app.launchEnvironment["RC_GENERATOR_REVIEW"] == binding,
                   layout.label == "Length: \(length)", layout.output.value.count == length,
-                  length == 8 || length == 128 else { throw CaptureFailure.invalid }
+                  length == 8 || length == 128 else { throw CaptureFailure.axGeometry }
             try verifyLiveSlider()
             let actions = try liveStepperActions(layout, length: length)
             let original = try GeneratorSnapshot(app)
             let before = try original.reviewGeometry(layout)
-            guard before.actionIDs == actions else { throw CaptureFailure.invalid }
+            guard before.actionIDs == actions else { throw CaptureFailure.axGeometry }
             guard let (stepper, slider) = try requestPlanes(directory: directory, binding: binding, length: length,
                                                            geometry: before) else { return nil }
-            let restored = try GeneratorSnapshot(app)
-            let after = try restored.reviewGeometry(layout)
-            guard before == after, app.state == .runningForeground,
-                  try liveStepperActions(layout, length: length) == actions,
-                  let first = original.reviewObstructions(slider: slider, stepper: stepper, stepperLabel: layout.label),
+            guard let restored = try? GeneratorSnapshot(app), let after = try? restored.reviewGeometry(layout),
+                  before == after, app.state == .runningForeground,
+                  (try? liveStepperActions(layout, length: length)) == actions else { throw CaptureFailure.axRestored }
+            guard let first = original.reviewObstructions(slider: slider, stepper: stepper, stepperLabel: layout.label),
                   let last = restored.reviewObstructions(slider: slider, stepper: stepper, stepperLabel: layout.label),
-                  first == last else { throw CaptureFailure.invalid }
-            try verifyLiveSlider()
+                  first == last else { throw CaptureFailure.axObstructions }
+            try verifyLiveSlider(failure: .axRestored)
             func exportFrames(_ geometry: ReviewGeometry) -> [String: [Int]] {
                 var frames = geometry.frames
                 frames["stepper"] = stepper.inkEdges
@@ -333,21 +354,21 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func verifyLiveSlider() throws {
+    private func verifyLiveSlider(failure: CaptureFailure = .axGeometry) throws {
         let sliders = app.sliders.matching(identifier: "generatorLengthSlider").allElementsBoundByAccessibilityElement
         guard sliders.count == 1, let slider = sliders.first, slider.identifier == "generatorLengthSlider",
-              slider.isEnabled, slider.isHittable else { throw CaptureFailure.invalid }
+              slider.isEnabled, slider.isHittable else { throw failure }
     }
 
     @MainActor
     private func liveStepperActions(_ layout: PasswordLayout, length: Int) throws -> [[String]] {
         let steppers = app.steppers.matching(identifier: "generatorLengthStepper").allElementsBoundByAccessibilityElement
         guard steppers.count == 1, let stepper = steppers.first, stepper.identifier == "generatorLengthStepper",
-              stepper.label == layout.label else { throw CaptureFailure.invalid }
+              stepper.label == layout.label else { throw CaptureFailure.axGeometry }
         let buttons = stepper.buttons.allElementsBoundByAccessibilityElement
-        guard buttons.count == 2 else { throw CaptureFailure.invalid }
+        guard buttons.count == 2 else { throw CaptureFailure.axGeometry }
         let available = buttons[length == 8 ? 1 : 0]
-        guard available.isEnabled, available.isHittable else { throw CaptureFailure.invalid }
+        guard available.isEnabled, available.isHittable else { throw CaptureFailure.axGeometry }
         return buttons.map { [$0.identifier, $0.label] }
     }
 
@@ -470,19 +491,18 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             }
         }
 
-        private func marker(_ id: String) throws -> any XCUIElementSnapshot {
-            guard let matches = reviewMarkers[id], matches.count == 1, let marker = matches.first, marker.children.isEmpty
-            else { throw CaptureFailure.invalid }
-            guard marker.frame.size == CGSize(width: 1, height: 1), frame.contains(marker.frame)
-            else { throw CaptureFailure.invalid }
-            return marker
+        private func markerFrame(_ id: String) throws -> CGRect {
+            guard let matches = reviewMarkers[id], matches.count == 1, let marker = matches.first, marker.children.isEmpty,
+                  frame.contains(marker.frame) else { throw CaptureFailure.axMarkers }
+            return marker.frame
         }
 
         private func reviewHost(_ key: String) throws -> CGRect {
-            let anchor = iOSGeneratorStableLayoutTests.nativePixels(try marker("generatorReviewProof-\(key)").frame)
-            let corner = iOSGeneratorStableLayoutTests.nativePixels(try marker("generatorReviewCorner-\(key)").frame)
-            guard anchor.maxX <= corner.minX, anchor.maxY <= corner.minY else { throw CaptureFailure.invalid }
-            return anchor.union(corner)
+            let anchor = try markerFrame("generatorReviewProof-\(key)")
+            let corner = try markerFrame("generatorReviewCorner-\(key)")
+            guard let host = iOSGeneratorStableLayoutTests.markerHost(anchor, corner)
+            else { throw CaptureFailure.axMarkers }
+            return host
         }
 
         private func actionSnapshots(_ stepper: any XCUIElementSnapshot) -> [any XCUIElementSnapshot] {
@@ -497,25 +517,27 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             let windows = reviewRoot.children.filter { $0.elementType == .window }
             guard screen == CGRect(x: 0, y: 0, width: 1206, height: 2622), screen == pixels(layout.output.appFrame),
                   windows.count == 1, windows.first.map({ pixels($0.frame) }) == screen, !blocksReview,
-                  Set(reviewMarkers.keys) == Self.markerIDs, outputs.count == 1, buttons.count == 1,
-                  sliders.count == 1, steppers.count == 1, let output = outputs.first, let button = buttons.first,
+                  outputs.count == 1, buttons.count == 1, sliders.count == 1, steppers.count == 1,
+                  let output = outputs.first, let button = buttons.first,
                   let slider = sliders.first, let stepper = steppers.first,
                   output.value as? String == layout.output.value, slider.identifier == "generatorLengthSlider",
                   stepper.identifier == "generatorLengthStepper", stepper.label == layout.label,
                   pixels(slider.frame) == pixels(layout.slider), pixels(stepper.frame) == pixels(layout.stepper)
-            else { throw CaptureFailure.invalid }
+            else { throw CaptureFailure.axGeometry }
+            guard Set(reviewMarkers.keys) == Self.markerIDs else { throw CaptureFailure.axMarkers }
             let stepperHost = try reviewHost("stepper")
             let sliderHost = try reviewHost("slider")
             guard max(pixels(output.frame).maxY, pixels(button.frame).maxY) + 108 <= stepperHost.minY,
-                  stepperHost.maxY <= sliderHost.minY else { throw CaptureFailure.invalid }
+                  stepperHost.maxY <= sliderHost.minY else { throw CaptureFailure.axGeometry }
             let children = actionSnapshots(stepper)
             let actions = children.map { pixels($0.frame) }
             guard actions.count == 2, actions[0].maxX <= actions[1].minX,
-                  actions.allSatisfy({ !$0.isEmpty && pixels(stepper.frame).contains($0) }) else { throw CaptureFailure.invalid }
+                  actions.allSatisfy({ !$0.isEmpty && pixels(stepper.frame).contains($0) })
+            else { throw CaptureFailure.axGeometry }
             let frames = ["screen": screen, "output": pixels(output.frame), "regenerate": pixels(button.frame),
                           "slider": pixels(slider.frame), "stepper": pixels(stepper.frame),
                           "slider-host": sliderHost, "stepper-host": stepperHost]
-            guard frames.values.allSatisfy({ !$0.isEmpty && screen.contains($0) }) else { throw CaptureFailure.invalid }
+            guard frames.values.allSatisfy({ !$0.isEmpty && screen.contains($0) }) else { throw CaptureFailure.axGeometry }
             return ReviewGeometry(frames: frames.mapValues { rect in
                 [rect.minX, rect.minY, rect.maxX, rect.maxY].map { Int($0) }
             }, actions: actions, actionIDs: children.map { [$0.identifier, $0.label] })
@@ -768,6 +790,12 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     private func verifyReviewObstructions() {
+        let anchor = CGRect(x: 109.0 / 3, y: 122.0 / 3, width: 1, height: 1)
+        let corner = CGRect(x: 611.0 / 3, y: 262.0 / 3, width: 1, height: 1)
+        XCTAssertEqual(Self.markerHost(anchor, corner), CGRect(x: 109, y: 122, width: 505, height: 143))
+        XCTAssertNil(Self.markerHost(anchor.offsetBy(dx: 0, dy: 0.1), corner))
+        XCTAssertNil(Self.markerHost(anchor.insetBy(dx: 0.1, dy: 0), corner))
+        XCTAssertNil(Self.markerHost(corner, anchor))
         let row = CGRect(x: 0, y: 100, width: 200, height: 60)
         let ink = CGRect(x: 20, y: 120, width: 160, height: 20)
         let padding = CGRect(x: 20, y: 145, width: 160, height: 10)

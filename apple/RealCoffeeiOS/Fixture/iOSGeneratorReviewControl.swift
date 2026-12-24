@@ -139,9 +139,9 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
         private func captureRecord(_ request: UInt64) throws -> Data {
             guard Int(request) == length.wrappedValue, stepperRange == 8...128,
                   let surface = host.view, let window = surface.window,
-                  let region = GeneratorReviewPlane.rowRegion(on: surface, fullWidth: kind == .slider)
+                  let frame = GeneratorReviewPlane.rowFrame(on: surface, in: window, fullWidth: kind == .slider)
             else { throw GeneratorReviewPlane.Failure.capture }
-            let result = try GeneratorReviewPlane.capture(surface, wrapper: wrapper, region: region, in: window)
+            let result = try GeneratorReviewPlane.capture(surface, wrapper: wrapper, frame: frame, in: window)
             guard Int(request) == length.wrappedValue else { throw GeneratorReviewPlane.Failure.restored }
             let coordinates = result.frame.map(String.init).joined(separator: ":")
             let prefix = "isolated-plane-v1:\(binding):\(request):\(kind.rawValue):\(coordinates):"
@@ -190,12 +190,13 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
 
         override var accessibilityFrame: CGRect {
             get {
-                guard let surface, surface.window != nil,
-                      let rect = GeneratorReviewPlane.rowRegion(on: surface, fullWidth: kind == .slider)
+                guard let surface, let window = surface.window,
+                      let frame = GeneratorReviewPlane.rowFrame(on: surface, in: window, fullWidth: kind == .slider)
                 else { return .zero }
-                let x = corner ? rect.maxX - 1 : rect.minX
-                let y = corner ? rect.maxY - 1 : rect.minY
-                return UIAccessibility.convertToScreenCoordinates(CGRect(x: x, y: y, width: 1, height: 1), in: surface)
+                let x = corner ? frame.maxX - 3 : frame.minX
+                let y = corner ? frame.maxY - 3 : frame.minY
+                let marker = CGRect(x: x / 3, y: y / 3, width: 1, height: 1)
+                return UIAccessibility.convertToScreenCoordinates(marker, in: window)
             }
             set { super.accessibilityFrame = newValue }
         }
@@ -219,24 +220,37 @@ private enum GeneratorReviewPlane {
         case capture, original, restored, empty, overflow, ink, omission
     }
 
-    static func rowRegion(on surface: UIView, fullWidth: Bool) -> CGRect? {
-        let bounds = surface.bounds
+    static func rowFrame(on surface: UIView, in coordinateView: UIView, fullWidth: Bool) -> CGRect? {
+        let bounds = surface.convert(surface.bounds, to: coordinateView)
         var ancestor = surface.superview
         while let view = ancestor {
             let content = (view as? UICollectionViewCell)?.contentView ?? (view as? UITableViewCell)?.contentView
             if let content {
                 guard surface.isDescendant(of: content) else { return nil }
-                let row = content.convert(content.bounds, to: surface)
-                guard row.contains(bounds) else { return nil }
-                if fullWidth { return row }
-                return CGRect(x: bounds.minX, y: row.minY, width: bounds.width, height: row.height)
+                let row = content.convert(content.bounds, to: coordinateView)
+                return wholeRowPixels(row, bounds: bounds, fullWidth: fullWidth)
             }
             ancestor = view.superview
         }
         return nil
     }
 
-    static func capture(_ surface: UIView, wrapper: UIView, region: CGRect, in window: UIWindow) throws -> Capture {
+    private static func wholeRowPixels(_ row: CGRect, bounds: CGRect, fullWidth: Bool) -> CGRect? {
+        guard row.contains(bounds) else { return nil }
+        let pixels = row.applying(scale)
+        let top = ceil(pixels.minY)
+        let bottom = floor(pixels.maxY)
+        let rowLeft = ceil(pixels.minX)
+        let rowRight = floor(pixels.maxX)
+        let control = bounds.applying(scale).integral
+        let left = fullWidth ? rowLeft : control.minX
+        let right = fullWidth ? rowRight : control.maxX
+        guard top < bottom, rowLeft <= left, left < right, right <= rowRight else { return nil }
+        return CGRect(x: left, y: top, width: right - left, height: bottom - top)
+    }
+
+    static func capture(_ surface: UIView, wrapper: UIView, frame: CGRect, in window: UIWindow) throws -> Capture {
+        let region = CGRect(x: frame.minX / 3, y: frame.minY / 3, width: frame.width / 3, height: frame.height / 3)
         guard let scene = window.windowScene, scene.activationState == .foregroundActive,
               window.isKeyWindow, scene.windows.filter({ !$0.isHidden && $0.alpha > 0 }) == [window],
               scene.screen.scale == 3, scene.screen.bounds == screen, window.bounds == screen,
@@ -246,7 +260,6 @@ private enum GeneratorReviewPlane {
               let background = wrapper.backgroundColor?.resolvedColor(with: wrapper.traitCollection),
               wrapper.isOpaque, background.cgColor.alpha == 1, let list = visibleList(surface, region: region, in: window)
         else { throw Failure.capture }
-        let frame = surface.convert(region, to: window).applying(scale).integral
         let padded = frame.insetBy(dx: -CGFloat(band), dy: -CGFloat(band))
         let position = surface.convert(surface.bounds, to: window)
         let middle = CGPoint(x: position.midX, y: position.midY)
@@ -275,7 +288,7 @@ private enum GeneratorReviewPlane {
         var ancestor: UIView? = surface
         var list: CGRect?
         while let view = ancestor {
-            let rect = surface.convert(region, to: view)
+            let rect = window.convert(region, to: view)
             guard !view.isHidden, view.alpha == 1, view.transform.isIdentity,
                   CATransform3DIsIdentity(view.layer.transform), CATransform3DIsIdentity(view.layer.sublayerTransform),
                   view.layer.mask == nil, view.layer.animationKeys()?.isEmpty != false,
@@ -412,22 +425,29 @@ private enum GeneratorReviewPlane {
         let wrapper = UIView(frame: content.bounds.insetBy(dx: 16, dy: 8))
         let control = UIView(frame: wrapper.bounds)
         wrapper.addSubview(control)
-        guard rowRegion(on: control, fullWidth: true) == nil else { return false }
+        guard rowFrame(on: control, in: control, fullWidth: true) == nil else { return false }
         content.addSubview(wrapper)
-        let row = CGRect(x: -16, y: -8, width: 200, height: 48)
-        guard rowRegion(on: control, fullWidth: true) == row,
-              rowRegion(on: control, fullWidth: false) == CGRect(x: 0, y: -8, width: 168, height: 48),
+        guard rowFrame(on: control, in: control, fullWidth: true) == CGRect(x: -48, y: -24, width: 600, height: 144),
+              rowFrame(on: control, in: control, fullWidth: false) == CGRect(x: 0, y: -24, width: 504, height: 144),
               ownsContent(wrapper, surface: control) else { return false }
         wrapper.frame.origin.y -= 9
-        guard rowRegion(on: control, fullWidth: true) == nil else { return false }
+        guard rowFrame(on: control, in: control, fullWidth: true) == nil else { return false }
         cell.addSubview(wrapper)
-        guard rowRegion(on: control, fullWidth: true) == nil else { return false }
+        guard rowFrame(on: control, in: control, fullWidth: true) == nil else { return false }
         let foreignView = UIView()
         wrapper.addSubview(foreignView)
         guard !ownsContent(wrapper, surface: control) else { return false }
         foreignView.removeFromSuperview()
         wrapper.layer.addSublayer(CALayer())
         guard !ownsContent(wrapper, surface: control) else { return false }
+
+        let topRow = CGRect(x: 20.5, y: 40.5, width: 200, height: 48)
+        let bottomRow = topRow.offsetBy(dx: 0, dy: topRow.height)
+        let stepper = wholeRowPixels(topRow, bounds: topRow.insetBy(dx: 16, dy: 8), fullWidth: false)
+        let slider = wholeRowPixels(bottomRow, bounds: bottomRow.insetBy(dx: 16, dy: 8), fullWidth: true)
+        guard stepper == CGRect(x: 109, y: 122, width: 505, height: 143),
+              slider == CGRect(x: 62, y: 266, width: 599, height: 143),
+              wholeRowPixels(topRow, bounds: topRow, fullWidth: false) == nil else { return false }
 
         let root = CALayer()
         let plane = CALayer()
@@ -457,6 +477,7 @@ private enum GeneratorReviewPlane {
         let isolated = raster(controlRow)
         let empty = raster(blankRow)
         let overflow = raster(controlRow, top: controlRow)
+        let edgeInk = raster(controlRow, top: white + black + Data(repeating: 255, count: 20))
         let reference = raster(white + privatePixel + black + white + black + white + white, top: controlRow)
         let changedInterior = raster(white + white + black + privatePixel + black + white + white)
         let obstructedInk = raster(white + white + privatePixel + white + black + white + white)
@@ -473,6 +494,7 @@ private enum GeneratorReviewPlane {
               pixels == host, ink == CGRect(x: 2, y: 1, width: 3, height: 1) else { return false }
         return failure(empty, reference: reference, omitted: empty) == .empty
             && failure(overflow, reference: reference, omitted: empty) == .overflow
+            && failure(edgeInk, reference: reference, omitted: empty) == .overflow
             && failure(isolated, reference: changedInterior, omitted: empty) == .ink
             && failure(isolated, reference: obstructedInk, omitted: empty) == .ink
             && failure(isolated, reference: reference, omitted: sameColorOverlay) == .omission
