@@ -109,13 +109,30 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
 
         private func capture(_ token: Int32) {
             var request: UInt64 = 0
-            guard notify_get_state(token, &request) == NOTIFY_STATUS_OK,
-                  request == 8 || request == 128, Int(request) == length.wrappedValue,
-                  stepperRange == 8...128, handled.insert(request).inserted,
-                  let surface = host.view, let window = surface.window,
-                  let region = Anchor.region(kind, on: surface),
-                  let result = GeneratorReviewPlane.capture(surface, region: region, in: window),
+            guard notify_get_state(token, &request) == NOTIFY_STATUS_OK, request == 8 || request == 128,
+                  handled.insert(request).inserted,
                   let directory = iOSGeneratorReviewFixture.directory(binding: binding) else { return }
+            let data: Data
+            do {
+                data = try captureRecord(request)
+            } catch let failure as GeneratorReviewPlane.Failure {
+                data = Data(failure.rawValue.utf8)
+            } catch {
+                data = Data(GeneratorReviewPlane.Failure.capture.rawValue.utf8)
+            }
+            var current: UInt64 = 0
+            let destination = directory.appendingPathComponent("\(request)-\(kind.rawValue)")
+            guard notify_get_state(token, &current) == NOTIFY_STATUS_OK, current == request,
+                  !FileManager.default.fileExists(atPath: destination.path) else { return }
+            try? data.write(to: destination, options: .atomic)
+        }
+
+        private func captureRecord(_ request: UInt64) throws -> Data {
+            guard Int(request) == length.wrappedValue, stepperRange == 8...128,
+                  let surface = host.view, let window = surface.window, let region = Anchor.region(kind, on: surface)
+            else { throw GeneratorReviewPlane.Failure.capture }
+            let result = try GeneratorReviewPlane.capture(surface, region: region, in: window)
+            guard Int(request) == length.wrappedValue else { throw GeneratorReviewPlane.Failure.restored }
             let coordinates = result.frame.map(String.init).joined(separator: ":")
             let prefix = "isolated-plane-v1:\(binding):\(request):\(kind.rawValue):\(coordinates):"
             let proof = prefix + hexDigest(Data(prefix.utf8) + result.raster)
@@ -124,10 +141,9 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             let witness = hexDigest(Data("\(proof):\(ink):\(list)".utf8))
             let record = Record(raster: result.raster, proof: proof, frame: result.frame, ink: result.ink,
                                 list: result.list, witness: witness)
-            guard let data = try? JSONEncoder().encode(record) else { return }
-            let destination = directory.appendingPathComponent("\(request)-\(kind.rawValue)")
-            guard !FileManager.default.fileExists(atPath: destination.path) else { return }
-            try? data.write(to: destination, options: .atomic)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            return try encoder.encode(record)
         }
 
         private func hexDigest(_ data: Data) -> String {
@@ -203,7 +219,11 @@ private enum GeneratorReviewPlane {
         let list: [Int]
     }
 
-    static func capture(_ surface: UIView, region: CGRect, in window: UIWindow) -> Capture? {
+    enum Failure: String, Error {
+        case capture, original, restored, ink, omission
+    }
+
+    static func capture(_ surface: UIView, region: CGRect, in window: UIWindow) throws -> Capture {
         guard let scene = window.windowScene, scene.activationState == .foregroundActive,
               window.isKeyWindow, scene.windows.filter({ !$0.isHidden && $0.alpha > 0 }) == [window],
               scene.screen.scale == 3, scene.screen.bounds == screen, window.bounds == screen,
@@ -211,7 +231,7 @@ private enum GeneratorReviewPlane {
               let parent = surface.superview, parent.subviews.first === surface,
               let background = surface.backgroundColor?.resolvedColor(with: surface.traitCollection),
               background.cgColor.alpha == 1, let list = visibleList(surface, region: region, in: window)
-        else { return nil }
+        else { throw Failure.capture }
         let frame = surface.convert(region, to: window).applying(scale).integral
         let padded = frame.insetBy(dx: -CGFloat(band), dy: -CGFloat(band))
         let position = surface.convert(surface.bounds, to: window)
@@ -219,14 +239,17 @@ private enum GeneratorReviewPlane {
         guard CGRect(x: 30, y: 780, width: 1146, height: 1587).contains(frame), !frame.isEmpty, frame.height <= 204,
               window.bounds.inset(by: window.safeAreaInsets).applying(scale).contains(padded),
               let hit = window.hitTest(middle, with: nil), hit === surface || hit.isDescendant(of: surface) || hit === parent,
-              syntheticCasesPass, let reference = pixels(window, in: frame),
-              let withoutControl = omission(of: surface, in: window, frame: frame),
-              let isolated = isolate(surface, parent: parent, position: position, background: background,
-                                     in: window, padded: padded),
-              let restored = pixels(window, in: frame), restored.data == reference.data,
-              surface.convert(surface.bounds, to: window) == position,
-              let (raster, ink) = isolated.verified(margin: band, reference: reference, withoutControl: withoutControl),
-              let compressed = compress(raster) else { return nil }
+              syntheticCasesPass else { throw Failure.capture }
+        guard let reference = pixels(window, in: frame) else { throw Failure.original }
+        guard let withoutControl = omission(of: surface, in: window, frame: frame) else { throw Failure.omission }
+        let isolated = isolate(surface, parent: parent, position: position, background: background,
+                               in: window, padded: padded)
+        guard let restored = pixels(window, in: frame), restored.data == reference.data,
+              surface.superview === parent, parent.subviews.first === surface, !surface.isHidden,
+              surface.convert(surface.bounds, to: window) == position else { throw Failure.restored }
+        guard let isolated else { throw Failure.capture }
+        let (raster, ink) = try isolated.verified(margin: band, reference: reference, withoutControl: withoutControl)
+        guard let compressed = compress(raster) else { throw Failure.capture }
         let nativeInk = ink.offsetBy(dx: padded.minX, dy: padded.minY)
         return Capture(raster: compressed, frame: coordinates(frame), ink: coordinates(nativeInk), list: coordinates(list))
     }
@@ -366,10 +389,22 @@ private enum GeneratorReviewPlane {
         let isolated = Raster(data: blank.data + control.data + blank.data, width: 3, height: 3)
         let overflow = Raster(data: control.data + control.data + blank.data, width: 3, height: 3)
         let obstructed = Raster(data: privatePixel, width: 1, height: 1)
-        return isolated.verified(margin: 1, reference: reference, withoutControl: omission) != nil
-            && isolated.verified(margin: 1, reference: obstructed, withoutControl: omission) == nil
-            && isolated.verified(margin: 1, reference: reference, withoutControl: reference) == nil
-            && overflow.verified(margin: 1, reference: reference, withoutControl: omission) == nil
+        let blankBand = Data(repeating: 255, count: 28)
+        let inkRow = white + black + white + black + white
+        let padded = Raster(data: blankBand + white + inkRow + white + blankBand, width: 7, height: 3)
+        let rowWithSeparator = Raster(data: privatePixel + black + white + black + white, width: 5, height: 1)
+        let blankRow = Raster(data: Data(repeating: 255, count: 20), width: 5, height: 1)
+        let changedInterior = Raster(data: white + black + privatePixel + black + white, width: 5, height: 1)
+        let sameColorOverlay = Raster(data: white + black + white + white + white, width: 5, height: 1)
+        guard let (raster, ink) = try? padded.verified(margin: 1, reference: rowWithSeparator, withoutControl: blankRow),
+              raster == inkRow, ink == CGRect(x: 2, y: 1, width: 3, height: 1),
+              (try? padded.verified(margin: 1, reference: changedInterior, withoutControl: blankRow)) == nil,
+              (try? padded.verified(margin: 1, reference: rowWithSeparator, withoutControl: sameColorOverlay)) == nil
+        else { return false }
+        return (try? isolated.verified(margin: 1, reference: reference, withoutControl: omission)) != nil
+            && (try? isolated.verified(margin: 1, reference: obstructed, withoutControl: omission)) == nil
+            && (try? isolated.verified(margin: 1, reference: reference, withoutControl: reference)) == nil
+            && (try? overflow.verified(margin: 1, reference: reference, withoutControl: omission)) == nil
     }()
 
     private struct Raster {
@@ -377,17 +412,26 @@ private enum GeneratorReviewPlane {
         let width: Int
         let height: Int
 
-        func verified(margin: Int, reference: Raster, withoutControl: Raster) -> (Data, CGRect)? {
+        func verified(margin: Int, reference: Raster, withoutControl: Raster) throws -> (Data, CGRect) {
             let inkLimit = CGRect(x: margin, y: margin, width: width - 2 * margin, height: height - 2 * margin)
-            guard let ink = ink(), inkLimit.contains(ink), let raster = cropped(margin: margin),
-                  raster == reference.data, withoutControl.data.count == raster.count else { return nil }
+            guard let ink = ink(), inkLimit.contains(ink),
+                  reference.width == Int(inkLimit.width), reference.height == Int(inkLimit.height)
+            else { throw Failure.ink }
+            guard withoutControl.width == reference.width, withoutControl.height == reference.height
+            else { throw Failure.omission }
             let blank = data.prefix(4)
-            for offset in stride(from: 0, to: raster.count, by: 4) {
-                let range = offset..<offset + 4
-                let pixel = raster[range]
-                if pixel != blank && pixel == withoutControl.data[range] { return nil }
+            for row in Int(ink.minY)..<Int(ink.maxY) {
+                let originalRow = (row - margin) * reference.width
+                for column in Int(ink.minX)..<Int(ink.maxX) {
+                    let isolatedOffset = 4 * (row * width + column)
+                    let originalOffset = 4 * (originalRow + column - margin)
+                    let originalRange = originalOffset..<originalOffset + 4
+                    let pixel = data[isolatedOffset..<isolatedOffset + 4]
+                    guard pixel == reference.data[originalRange] else { throw Failure.ink }
+                    if pixel != blank && pixel == withoutControl.data[originalRange] { throw Failure.omission }
+                }
             }
-            return (raster, ink)
+            return (cropped(margin: margin), ink)
         }
 
         private func ink() -> CGRect? {
@@ -412,8 +456,7 @@ private enum GeneratorReviewPlane {
             }
         }
 
-        private func cropped(margin: Int) -> Data? {
-            guard width > 2 * margin, height > 2 * margin else { return nil }
+        private func cropped(margin: Int) -> Data {
             var cropped = Data()
             for row in margin..<height - margin {
                 let offset = 4 * row * width

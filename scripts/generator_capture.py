@@ -39,25 +39,35 @@ def unique_fields(fields):
     return record
 
 
+class AttachmentError(ValueError):
+    pass
+
+
+def require_attachment(condition, stage):
+    if not condition:
+        raise AttachmentError(stage)
+
+
 def read_pair(directory, case):
     manifest = directory / "manifest.json"
-    require(not manifest.is_symlink() and manifest.is_file())
+    require_attachment(not manifest.is_symlink() and manifest.is_file(), "manifest")
     entries = json.loads(manifest.read_bytes(), object_pairs_hook=unique_fields)
-    require(isinstance(entries, list) and len(entries) == 1 and entries[0]["testIdentifier"] == case)
+    require_attachment(isinstance(entries, list) and len(entries) == 1 and entries[0]["testIdentifier"] == case,
+                       "manifest")
     items = entries[0]["attachments"]
     selected = [item for item in items if item["suggestedHumanReadableName"].casefold().startswith(PREFIX)]
-    require(len(selected) == 1)
+    require_attachment(len(selected) == 1, "selection")
     item = selected[0]
     name = NAME.fullmatch(item["suggestedHumanReadableName"])
-    require(name and item.get("isAssociatedWithFailure") is False)
     filename = item["exportedFileName"]
-    require(re.fullmatch(r"[a-zA-Z0-9_-]+\.json", filename))
+    require_attachment(name and item.get("isAssociatedWithFailure") is False
+                       and re.fullmatch(r"[a-zA-Z0-9_-]+\.json", filename), "format")
     counts = Counter(entry["exportedFileName"].casefold() for entry in items)
-    require(counts[filename.casefold()] == 1)
+    require_attachment(counts[filename.casefold()] == 1, "file")
     path = directory / filename
-    require(not path.is_symlink() and path.is_file() and path.stat().st_size <= 6_000_000)
+    require_attachment(not path.is_symlink() and path.is_file() and path.stat().st_size <= 6_000_000, "file")
     data = path.read_bytes()
-    require(hashlib.sha256(data).hexdigest() == name[1])
+    require_attachment(hashlib.sha256(data).hexdigest() == name[1], "payload")
     return json.loads(data, object_pairs_hook=unique_fields)
 
 

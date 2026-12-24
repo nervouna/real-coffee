@@ -78,8 +78,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         recordPhase(phase, checkpoint: "tab tapped")
     }
 
-    private enum CaptureFailure: Error {
-        case invalid
+    private enum CaptureFailure: String, Error {
+        case invalid = "ax"
+        case transport, capture, original, restored, ink, omission
     }
 
     private struct ReviewGeometry: Equatable {
@@ -137,7 +138,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             let list = record.list.map(String.init).joined(separator: ":")
             guard record.proof == prefix + iOSGeneratorStableLayoutTests.digest(Data(prefix.utf8) + record.raster),
                   record.witness == iOSGeneratorStableLayoutTests.digest(Data("\(record.proof):\(coordinates):\(list)".utf8))
-            else { throw CaptureFailure.invalid }
+            else { throw CaptureFailure.transport }
             let envelope = "ui-ax-v1:\(coordinates):\(hostCoordinates):\(record.proof):"
             raster = record.raster
             proof = record.proof
@@ -168,14 +169,19 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     private static func readRecord(_ source: URL) throws -> PlaneRecord {
         let descriptor = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard descriptor >= 0 else { throw CaptureFailure.invalid }
+        guard descriptor >= 0 else { throw CaptureFailure.transport }
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? file.close() }
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
-              (1...65_536).contains(info.st_size), let bytes = try file.read(upToCount: 65_537),
-              bytes.count == Int(info.st_size) else { throw CaptureFailure.invalid }
-        return try JSONDecoder().decode(PlaneRecord.self, from: bytes)
+              (1...65_536).contains(info.st_size), let bytes = try? file.read(upToCount: 65_537),
+              bytes.count == Int(info.st_size) else { throw CaptureFailure.transport }
+        if bytes.count <= 8 {
+            let stage = CaptureFailure(rawValue: String(decoding: bytes, as: UTF8.self))
+            throw stage ?? .transport
+        }
+        guard let record = try? JSONDecoder().decode(PlaneRecord.self, from: bytes) else { throw CaptureFailure.transport }
+        return record
     }
 
     private func verifyReviewTransport(directory: URL, binding: String) throws {
@@ -207,6 +213,12 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
         try Data(count: 65_537).write(to: path)
         XCTAssertNil(try? Self.readRecord(path))
+        for (payload, stage) in [("ink", CaptureFailure.ink), ("private", .transport)] {
+            try Data(payload.utf8).write(to: path)
+            XCTAssertThrowsError(try Self.readRecord(path)) { error in
+                XCTAssertEqual(error as? CaptureFailure, stage)
+            }
+        }
     }
 
     private static func digest(_ data: Data) -> String {
@@ -221,13 +233,13 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     private func requestPlanes(directory: URL, binding: String, length: Int) throws -> [String: PlaneRecord] {
         let name = "io.damao.realcoffee.generator-review.\(binding)"
         var token: Int32 = 0
-        guard notify_register_check(name, &token) == NOTIFY_STATUS_OK else { throw CaptureFailure.invalid }
+        guard notify_register_check(name, &token) == NOTIFY_STATUS_OK else { throw CaptureFailure.transport }
         defer {
             _ = notify_set_state(token, 0)
             _ = notify_cancel(token)
         }
         guard notify_set_state(token, UInt64(length)) == NOTIFY_STATUS_OK,
-              notify_post(name) == NOTIFY_STATUS_OK else { throw CaptureFailure.invalid }
+              notify_post(name) == NOTIFY_STATUS_OK else { throw CaptureFailure.transport }
         let stepper = directory.appendingPathComponent("\(length)-stepper")
         let slider = directory.appendingPathComponent("\(length)-slider")
         let deadline = ProcessInfo.processInfo.systemUptime + 2
@@ -237,13 +249,25 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             }
             Thread.sleep(forTimeInterval: 0.02)
         }
-        throw CaptureFailure.invalid
+        throw CaptureFailure.transport
     }
 
     @MainActor
     private func isolatedReview(length: Int, layout: PasswordLayout, binding: String?, directory: URL?) -> ReviewEndpoint? {
-        guard let binding, let directory else { return nil }
-        return try? autoreleasepool {
+        guard let binding else { return nil }
+        do {
+            guard let directory else { throw CaptureFailure.transport }
+            return try captureEndpoint(length: length, layout: layout, binding: binding, directory: directory)
+        } catch {
+            let stage = (error as? CaptureFailure) ?? .invalid
+            XCTContext.runActivity(named: "Generator review \(stage.rawValue)") { _ in }
+            return nil
+        }
+    }
+
+    @MainActor
+    private func captureEndpoint(length: Int, layout: PasswordLayout, binding: String, directory: URL) throws -> ReviewEndpoint {
+        try autoreleasepool {
             guard app.state == .runningForeground, app.launchArguments == ["-rcUITestFixture"],
                   app.launchEnvironment["RC_GENERATOR_REVIEW"] == binding,
                   layout.label == "Length: \(length)", layout.output.value.count == length,
@@ -254,7 +278,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             let before = try original.reviewGeometry(layout)
             guard before.actionIDs == actions else { throw CaptureFailure.invalid }
             let records = try requestPlanes(directory: directory, binding: binding, length: length)
-            guard let sliderRecord = records["slider"], let stepperRecord = records["stepper"] else { throw CaptureFailure.invalid }
+            guard let sliderRecord = records["slider"], let stepperRecord = records["stepper"] else {
+                throw CaptureFailure.transport
+            }
             let slider = try ControlPixels(sliderRecord, key: "slider", binding: binding, length: length, geometry: before)
             let stepper = try ControlPixels(stepperRecord, key: "stepper", binding: binding, length: length, geometry: before)
             let restored = try GeneratorSnapshot(app)

@@ -1324,6 +1324,31 @@ class GeneratorCaptureTests(unittest.TestCase):
         self.missing = True
         self.rejected()
         self.assertIn("Generator exporter attachment-validation failed\n", self.log.getvalue())
+        self.assertIn("Generator attachment file rejected\n", self.log.getvalue())
+
+    def test_manifest_checkpoints_never_report_attachment_data(self):
+        for stage, transform in (
+            ("selection", lambda items: items[:1]),
+            ("format", lambda items: [{**items[1], "exportedFileName": "private.png"}]),
+        ):
+            with self.subTest(stage=stage):
+                self.transform = transform
+                self.rejected()
+                self.assertIn(f"Generator attachment {stage} rejected\n", self.log.getvalue())
+        self.transform = lambda items: items
+        self.payload = b"private"
+        self.rejected()
+        self.assertIn("Generator attachment payload rejected\n", self.log.getvalue())
+
+    def test_review_failure_activities_report_only_fixed_stages(self):
+        activities = {"activities": [
+            {"title": "Generator review private"}, {"label": "Generator review capture"},
+            {"title": "Generator review ink"}, {"title": "Generator review ink"},
+            {"title": "Generator review ax"}, {"title": "Generator review omission private"},
+        ]}
+        capture_start = self.log.tell()
+        widths.report_review_failures(json.dumps(activities).encode())
+        self.assertEqual(self.log.getvalue()[capture_start:], "Generator review ax failed\nGenerator review ink failed\n")
 
     def test_a_stale_destination_blocks_the_pair_and_removes_the_first_write(self):
         target = self.review / "generator-length-128.png"

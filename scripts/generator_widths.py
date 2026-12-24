@@ -120,6 +120,27 @@ def report_phases(activities, output, case):
         print(line)
 
 
+def report_review_failures(activities):
+    stages = {f"Generator review {stage}" for stage in (
+        "ax", "capture", "ink", "omission", "original", "restored", "transport",
+    )}
+    titles = set()
+
+    def collect(fields):
+        record = unique_fields(fields)
+        title = record.get("title")
+        if isinstance(title, str) and title in stages:
+            titles.add(title)
+        return record
+
+    try:
+        json.loads(activities, object_pairs_hook=collect)
+    except (ValueError, RecursionError):
+        return
+    for title in sorted(titles):
+        print(f"{title} failed")
+
+
 def report_filter_motion(result):
     observations = []
 
@@ -262,6 +283,8 @@ def report(result, nodes, expected, primary, output):
             except (OSError, subprocess.SubprocessError):
                 print(f"{name} activities unavailable")
                 activities = b""
+            if primary and name == LENGTH_CASE:
+                report_review_failures(activities)
             if status == "Failed":
                 report_phases(activities, output, name)
             measured = set(re.findall(rb"Generator width ([1-9]\d{2,3}) pt\b", activities))
@@ -835,8 +858,10 @@ def review_generator():
             with path.open("xb") as output:
                 created.append(path)
                 output.write(image)
-    except EVIDENCE_ERRORS:
+    except EVIDENCE_ERRORS as error:
         print(f"Generator exporter {checkpoint} failed")
+        if isinstance(error, generator_capture.AttachmentError):
+            print(f"Generator attachment {error} rejected")
         for path in created:
             try:
                 path.unlink()
