@@ -151,7 +151,7 @@ private enum GeneratorLayerOrder {
         let result = audit(ink, from: control.layer, through: list.layer, within: list.layer, in: list.layer)
         return result.reasons.isSuperset(of: [.siblingBackground, .siblingShadow])
             && result.sites.isSuperset(of: ["so", "rd", "dd"])
-    }()
+    }
 
     private static func windowComparisonPasses() -> Bool {
         let window = CALayer()
