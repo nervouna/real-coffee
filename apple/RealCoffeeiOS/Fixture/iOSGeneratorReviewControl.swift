@@ -45,6 +45,7 @@ private enum GeneratorLayerOrder {
         root.addSublayer(backdrop)
         root.addSublayer(row)
         row.addSublayer(control)
+        @MainActor
         func rejection() -> Rejection? { obstruction(ink, from: control, through: root) }
 
         guard rejection() == nil else { return false }
