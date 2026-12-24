@@ -129,7 +129,8 @@ def report_phases(activities, output, case):
 
 CAPTURE_FAILURES = {
     "inactive", "source", "app-visibility", "foreign-window", "surface-bounds", "surface-visibility",
-    "surface-obstruction", "raster", "capture-channel", "ax-snapshot", "ax-markers", "ax-marker-frame",
+    "surface-obstruction", "surface-visual", "surface-stepper-range", "raster", "capture-channel", "ax-snapshot",
+    "ax-markers", "ax-marker-frame",
     "ax-bounds", "ax-obstruction", "proof-response", "proof-request", "proof-binding", "proof-bounds",
     "proof-payload", "unstable", "live-slider-identity", "live-slider-frame", "live-slider-hit",
     "live-stepper-identity", "live-stepper-frame", "live-stepper-label", "live-stepper-actions",
@@ -138,7 +139,11 @@ CAPTURE_FAILURES = {
     "ax-slider-frame", "ax-stepper-identity", "ax-stepper-frame", "ax-stepper-label", "ax-host-frame",
     "ax-control-containment", "ax-output-separation", "ax-host-overlap",
 }
-CAPTURE_STAGE = re.compile(r"Generator capture (8|128) (" + "|".join(sorted(CAPTURE_FAILURES | {"captured"})) + ")")
+CAPTURE_DIAGNOSTIC = r"(?:slider|stepper)-(?:hit|ink|marker|proof)-host-(?:left|top|right|bottom)-(?:1px|2to3px|4to12px|over12px)"
+CAPTURE_PASS = {"captured", "slider-proof-verified", "stepper-proof-verified", "ax-obstruction-clear"}
+CAPTURE_STAGE = re.compile(
+    r"Generator capture (8|128) (" + "|".join(sorted(CAPTURE_FAILURES | CAPTURE_PASS)) + "|" + CAPTURE_DIAGNOSTIC + ")"
+)
 ACTIVITY_FIELDS = {"activities", "childActivities", "subactivities", "subActivities", "testActivities", "activity"}
 
 

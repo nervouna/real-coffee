@@ -1138,6 +1138,33 @@ class GeneratorCaptureTests(unittest.TestCase):
                     expected[y - 1524 + 24 + line][4 * x:4 * right] = source
             self.assertTrue(rows == expected)
 
+    def test_aligned_endpoints_with_distinct_slider_pixels_are_accepted(self):
+        self.pair[1] = self.endpoint(128, 0)
+        self.assertEqual(self.run_review(), 0)
+        x, y, right, bottom = self.pair[0]["before"]["slider-host"]
+        row = y - self.pair[0]["before"]["stepper-host"][1] + 24
+        low = self.raster(8)[row:row + bottom - y]
+        high = self.raster(128)[row:row + bottom - y]
+        self.assertNotEqual([line[4 * x:4 * right] for line in low], [line[4 * x:4 * right] for line in high])
+
+    def test_identical_slider_pixels_at_different_heights_are_rejected(self):
+        low, high = self.pair
+        raster = base64.b64decode(low["slider"]["raster"])
+        with patch.dict(high, slider=self.raster_record("slider", high["before"], 128, raster)):
+            self.rejected()
+
+    def test_geometry_diagnostics_are_bounded_and_do_not_export(self):
+        valid = "Generator capture 8 slider-hit-host-top-4to12px"
+        stages = [valid, "Generator capture 128 stepper-ink-host-right-over12px"]
+        invalid = [
+            "Generator capture 8 slider-hit-host-top-402px",
+            "Generator capture 8 slider-ink-host-center-1px",
+            "Generator capture 8 slider-hit-host-top-4to12px private",
+        ]
+        widths.report_capture_stages(json.dumps({"activities": [{"title": title} for title in invalid + stages]}))
+        self.assertEqual(self.log.getvalue().splitlines(), stages)
+        self.assertEqual(list(self.review.iterdir()), [])
+
     def test_unstable_clipped_overlapping_and_non_control_regions_never_leave_the_runner(self):
         for key, rect in (
             ("stepper", [810, 1632, 1086, 1734]), ("slider", [-1, 1680, 965, 1782]),

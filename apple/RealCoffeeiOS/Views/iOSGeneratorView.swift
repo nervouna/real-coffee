@@ -128,8 +128,10 @@ struct iOSGeneratorView: View {
         }
     }
 
+    private let lengthStepperRange = 8...128
+
     private var lengthStepper: some View {
-        Stepper("Length: \(viewModel.length)", value: $viewModel.length, in: 8...128)
+        Stepper("Length: \(viewModel.length)", value: $viewModel.length, in: lengthStepperRange)
             .accessibilityIdentifier("generatorLengthStepper")
     }
 
@@ -150,8 +152,14 @@ struct iOSGeneratorView: View {
         Section("Length") {
             #if DEBUG && targetEnvironment(simulator)
             if let binding = iOSGeneratorReviewFixture.binding {
-                iOSGeneratorReviewControl(content: lengthStepper, kind: .stepper, binding: binding, length: viewModel.length)
-                iOSGeneratorReviewControl(content: lengthSlider, kind: .slider, binding: binding, length: viewModel.length)
+                iOSGeneratorReviewControl(
+                    content: lengthStepper, kind: .stepper, binding: binding,
+                    length: $viewModel.length, stepperRange: lengthStepperRange
+                )
+                iOSGeneratorReviewControl(
+                    content: lengthSlider, kind: .slider, binding: binding,
+                    length: $viewModel.length, stepperRange: lengthStepperRange
+                )
             } else {
                 lengthStepper
                 lengthSlider

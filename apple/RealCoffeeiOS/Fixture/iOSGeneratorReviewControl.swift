@@ -28,10 +28,11 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
     let content: Content
     let kind: Kind
     let binding: String
-    let length: Int
+    let length: Binding<Int>
+    let stepperRange: ClosedRange<Int>
 
     func makeUIViewController(context: Context) -> Controller {
-        Controller(content: content, key: kind.rawValue, binding: binding)
+        Controller(content: content, proof: Proof(kind: kind, binding: binding, length: length, stepperRange: stepperRange))
     }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
@@ -50,14 +51,14 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
         let proof: Proof
         private let farCorner = UIView()
 
-        init(content: Content, key: String, binding: String) {
+        init(content: Content, proof: Proof) {
             host = UIHostingController(rootView: content)
-            proof = Proof(key: key, binding: binding)
+            self.proof = proof
             super.init(nibName: nil, bundle: nil)
             farCorner.isOpaque = false
             farCorner.isUserInteractionEnabled = false
             farCorner.isAccessibilityElement = true
-            farCorner.accessibilityIdentifier = "generatorReviewCorner-\(key)"
+            farCorner.accessibilityIdentifier = "generatorReviewCorner-\(proof.kind.rawValue)"
             farCorner.accessibilityLabel = "Generator control corner"
         }
 
@@ -95,16 +96,19 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
 
     final class Proof: UIView {
         weak var surface: UIView?
-        var length = 0
-        private let key: String
+        var length: Binding<Int>
+        let kind: Kind
+        private let stepperRange: ClosedRange<Int>
         private let binding: String
         private let requestToken: Int32?
         private var lastRequest: UInt64 = 0
         private var response: String?
 
-        init(key: String, binding: String) {
-            self.key = key
+        init(kind: Kind, binding: String, length: Binding<Int>, stepperRange: ClosedRange<Int>) {
+            self.kind = kind
             self.binding = binding
+            self.length = length
+            self.stepperRange = stepperRange
             var token: Int32 = 0
             let name = "io.damao.realcoffee.generator-review.\(binding)"
             requestToken = notify_register_check(name, &token) == NOTIFY_STATUS_OK ? token : nil
@@ -112,7 +116,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             isOpaque = false
             isUserInteractionEnabled = false
             isAccessibilityElement = true
-            accessibilityIdentifier = "generatorReviewProof-\(key)"
+            accessibilityIdentifier = "generatorReviewProof-\(kind.rawValue)"
             accessibilityLabel = "Isolated generator control render"
         }
 
@@ -124,11 +128,12 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
 
         override var accessibilityValue: String? {
             get {
-                guard length == 8 || length == 128 else { return nil }
+                let value = length.wrappedValue
+                guard value == 8 || value == 128 else { return nil }
                 guard let requestToken else { return "capture-channel" }
                 var request: UInt64 = 0
                 guard notify_get_state(requestToken, &request) == NOTIFY_STATUS_OK else { return "capture-channel" }
-                switch (length, request) {
+                switch (value, request) {
                 case (8, 1), (8, 2), (128, 3), (128, 4):
                     break
                 default:
@@ -137,7 +142,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                 if request != lastRequest {
                     lastRequest = request
                     response = nil
-                    let proof = controlProof()
+                    let proof = controlProof(value: value)
                     response = "\(request):\(proof)"
                 }
                 return response
@@ -172,7 +177,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             return true
         }
 
-        private func controlProof() -> String {
+        private func controlProof(value: Int) -> String {
             guard let surface, let window = surface.window, let scene = window.windowScene,
                   scene.activationState == .foregroundActive, window.isKeyWindow else { return "app-visibility" }
             guard !scene.windows.contains(where: { $0 !== window && !$0.isHidden && $0.alpha > 0 })
@@ -191,38 +196,107 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                   abs(native.height - surface.bounds.height * 3) < 0.001, frame.height <= 204
             else { return "surface-bounds" }
             guard unobstructed(surface, in: window, rect: inWindow) else { return "surface-obstruction" }
-            guard let raster = isolatedRaster(surface, native: native, frame: frame) else { return "raster" }
-            let coordinates = [frame.minX, frame.minY, frame.maxX, frame.maxY].map { String(Int($0)) }
-            let prefix = "isolated-v2:\(binding):\(length):\(key):\(coordinates.joined(separator: ":")):"
-            let digest = SHA256.hash(data: Data(prefix.utf8) + raster).map { String(format: "%02x", $0) }.joined()
-            return prefix + digest + ":" + raster.base64EncodedString()
+            let raster = isolatedRaster(surface, native: native, frame: frame)
+            if kind == .stepper {
+                let canIncrement = value < stepperRange.upperBound
+                let canDecrement = value > stepperRange.lowerBound
+                guard stepperRange == 8...128, stepperRange.contains(value),
+                      (value == 8 && canIncrement && !canDecrement) || (value == 128 && canDecrement && !canIncrement)
+                else { return "surface-stepper-range" }
+            }
+            switch raster {
+            case .failure: return "raster"
+            case let .overflow(host, ink): return "ink-overflow:\(coordinates(host)):\(coordinates(ink))"
+            case let .pixels(ink, data):
+                let prefix = "isolated-v2:\(binding):\(value):\(kind.rawValue):\(coordinates(frame)):"
+                let digest = hexDigest(Data(prefix.utf8) + data)
+                let visual = coordinates(ink)
+                let witness = hexDigest(Data("\(prefix)\(digest):\(visual)".utf8))
+                return "\(prefix)\(digest):\(data.base64EncodedString()):\(visual):\(witness)"
+            }
         }
 
-        private func isolatedRaster(_ surface: UIView, native: CGRect, frame: CGRect) -> Data? {
-            let width = Int(frame.width)
-            let height = Int(frame.height)
+        private func hexDigest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+
+        private func coordinates(_ frame: CGRect) -> String {
+            [frame.minX, frame.minY, frame.maxX, frame.maxY].map { String(Int($0)) }.joined(separator: ":")
+        }
+
+        private enum Raster {
+            case failure
+            case overflow(host: CGRect, ink: CGRect)
+            case pixels(CGRect, Data)
+        }
+
+        private func isolatedRaster(_ surface: UIView, native: CGRect, frame: CGRect) -> Raster {
+            let width = 1206
+            let height = 2622
             let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
             guard let color = CGColorSpace(name: CGColorSpace.sRGB),
                   let background = surface.backgroundColor?.resolvedColor(with: surface.traitCollection),
                   let bitmap = CGContext(
                       data: nil, width: width, height: height, bitsPerComponent: 8,
                       bytesPerRow: width * 4, space: color, bitmapInfo: format
-                  ), let bytes = bitmap.data else { return nil }
+                  ), let bytes = bitmap.data else { return .failure }
             bitmap.setFillColor(background.cgColor)
-            bitmap.fill(CGRect(origin: .zero, size: frame.size))
-            bitmap.translateBy(x: native.minX - frame.minX, y: frame.maxY - native.minY)
+            bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let pixels = bytes.assumingMemoryBound(to: UInt32.self)
+            let blank = pixels[0]
+            bitmap.translateBy(x: native.minX, y: CGFloat(height) - native.minY)
             bitmap.scaleBy(x: 3, y: -3)
-            surface.layer.render(in: bitmap)
+            let layer = surface.layer
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let clipped = layer.masksToBounds
+            layer.masksToBounds = false
+            layer.render(in: bitmap)
+            layer.masksToBounds = clipped
+            CATransaction.commit()
+
+            var left = width
+            var top = height
+            var right = 0
+            var bottom = 0
+            for y in 0..<height {
+                let row = pixels + y * width
+                for x in 0..<width where row[x] != blank {
+                    left = min(left, x)
+                    right = max(right, x + 1)
+                    top = min(top, y)
+                    bottom = y + 1
+                }
+            }
+            guard left < right, top < bottom else { return .failure }
+            let ink = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+            let inside = CGRect(
+                x: ceil(native.minX), y: ceil(native.minY),
+                width: floor(native.maxX) - ceil(native.minX), height: floor(native.maxY) - ceil(native.minY)
+            )
+            guard inside.contains(ink) else { return .overflow(host: inside, ink: ink) }
+
+            var rgba = Data()
+            rgba.reserveCapacity(Int(frame.width * frame.height) * 4)
+            let rowWidth = Int(frame.width)
+            for y in Int(frame.minY)..<Int(frame.maxY) {
+                let row = pixels + y * width + Int(frame.minX)
+                let alphaMask = UInt32(bigEndian: 0xff)
+                guard (0..<rowWidth).allSatisfy({ row[$0] & alphaMask == alphaMask }) else { return .failure }
+                row.withMemoryRebound(to: UInt8.self, capacity: rowWidth * 4) { bytes in
+                    rgba.append(bytes, count: rowWidth * 4)
+                }
+            }
             var compressed = Data(count: 45_000)
             let byteCount = compressed.withUnsafeMutableBytes { buffer -> Int in
-                guard let destination = buffer.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_encode_buffer(
-                    destination, buffer.count, bytes.assumingMemoryBound(to: UInt8.self),
-                    width * height * 4, nil, COMPRESSION_ZLIB
-                )
+                rgba.withUnsafeBytes { source -> Int in
+                    guard let destination = buffer.bindMemory(to: UInt8.self).baseAddress,
+                          let data = source.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return compression_encode_buffer(destination, buffer.count, data, source.count, nil, COMPRESSION_ZLIB)
+                }
             }
-            guard byteCount > 0 else { return nil }
-            return compressed.prefix(byteCount)
+            guard byteCount > 0 else { return .failure }
+            return .pixels(ink, compressed.prefix(byteCount))
         }
     }
 }
