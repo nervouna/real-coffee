@@ -1314,7 +1314,7 @@ class GeneratorCaptureTests(unittest.TestCase):
     def test_capture_diagnostics_only_report_exact_allowlisted_activity_titles(self):
         stages = (
             "inactive", "source", "app-visibility", "foreign-window", "surface-bounds", "surface-visibility",
-            "surface-obstruction", "raster", "capture-channel", "ax-snapshot", "ax-markers", "ax-marker-frame",
+            "raster", "capture-channel", "ax-snapshot", "ax-markers", "ax-marker-frame",
             "ax-bounds", "ax-obstruction", "proof-response", "proof-request", "proof-binding", "proof-bounds",
             "proof-payload", "unstable", "captured", "live-slider-identity", "live-slider-frame", "live-slider-hit",
             "live-stepper-identity", "live-stepper-frame", "live-stepper-label", "live-stepper-actions",
@@ -1323,11 +1323,19 @@ class GeneratorCaptureTests(unittest.TestCase):
             "ax-regenerate-frame", "ax-slider-identity", "ax-slider-frame", "ax-stepper-identity", "ax-stepper-frame",
             "ax-stepper-label", "ax-host-frame", "ax-control-containment", "ax-output-separation", "ax-host-overlap",
         )
-        titles = [f"Generator capture {length} {stage}" for length in (8, 128) for stage in stages]
+        obstruction = (
+            "surface-hit", "surface-layer-fixtures", "surface-list",
+            "surface-model-unstable", "surface-model-paint", "surface-model-unknown",
+            "surface-presentation-unstable", "surface-presentation-paint", "surface-presentation-unknown",
+        )
+        scoped = tuple(f"{key}-{code}" for key in ("slider", "stepper") for code in obstruction)
+        titles = [f"Generator capture {length} {stage}" for length in (8, 128) for stage in stages + obstruction + scoped]
         rejected = [
             "Generator capture 8 geometry", "Generator capture 7 captured", "Generator capture 8 unknown",
             "prefix Generator capture 8 ax-bounds", "Generator capture 8 raster private",
             "Generator capture 128 ax-controls-extra", "Generator capture 128 ax-obstruction\n",
+            "Generator capture 8 surface-obstruction", "Generator capture 8 surface-model-private",
+            "Generator capture 128 private-surface-list", "Generator capture 128 stepper-surface-presentation-unknown extra",
         ]
         activities = [{"title": title} for title in titles + rejected + titles[:1]]
         widths.report_capture_stages(json.dumps({
@@ -1388,8 +1396,8 @@ class GeneratorCaptureTests(unittest.TestCase):
 
     def test_verified_capture_failure_codes_are_diagnostic_only(self):
         failures = {
-            "8": ["live-stepper-action-hit", "proof-format", "proof-transport"],
-            "128": ["ax-marker-frame", "ax-obstruction-leaf-frame", "proof-bounds"],
+            "8": ["live-stepper-action-hit", "proof-format", "proof-transport", "surface-model-unknown"],
+            "128": ["ax-marker-frame", "ax-obstruction-leaf-frame", "proof-bounds", "surface-presentation-unstable"],
         }
         failure = {"binding": capture.binding(), "failures": failures}
         with patch.object(self, "pair", failure):
@@ -1400,6 +1408,8 @@ class GeneratorCaptureTests(unittest.TestCase):
         self.assertIn("Generator capture fallback 128 ax-marker-frame\n", self.log.getvalue())
         self.assertIn("Generator capture fallback 128 ax-obstruction-leaf-frame\n", self.log.getvalue())
         self.assertIn("Generator capture fallback 128 proof-bounds\n", self.log.getvalue())
+        self.assertIn("Generator capture fallback 8 surface-model-unknown\n", self.log.getvalue())
+        self.assertIn("Generator capture fallback 128 surface-presentation-unstable\n", self.log.getvalue())
         self.assertNotIn("Verified generator pair attachment", self.log.getvalue())
 
     def test_unverified_capture_failure_codes_are_not_reported(self):

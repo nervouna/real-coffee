@@ -86,7 +86,15 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case surfaceBounds = "surface-bounds"
         case surfaceRow = "surface-row"
         case surfaceVisibility = "surface-visibility"
-        case surfaceObstruction = "surface-obstruction"
+        case surfaceHit = "surface-hit"
+        case surfaceLayerFixtures = "surface-layer-fixtures"
+        case surfaceList = "surface-list"
+        case surfaceModelUnstable = "surface-model-unstable"
+        case surfaceModelPaint = "surface-model-paint"
+        case surfaceModelUnknown = "surface-model-unknown"
+        case surfacePresentationUnstable = "surface-presentation-unstable"
+        case surfacePresentationPaint = "surface-presentation-paint"
+        case surfacePresentationUnknown = "surface-presentation-unknown"
         case raster
         case surfaceVisual = "surface-visual"
         case surfaceStepperRange = "surface-stepper-range"
@@ -134,18 +142,25 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case payload = "proof-payload"
         case unstable
 
+        var isSurfaceObstruction: Bool {
+            switch self {
+            case .surfaceHit, .surfaceLayerFixtures, .surfaceList, .surfaceModelUnstable, .surfaceModelPaint,
+                 .surfaceModelUnknown, .surfacePresentationUnstable, .surfacePresentationPaint, .surfacePresentationUnknown:
+                return true
+            default:
+                return false
+            }
+        }
+
         init?(surfaceStage: Substring) {
-            switch surfaceStage {
-            case "app-visibility": self = .appVisibility
-            case "foreign-window": self = .foreignWindow
-            case "surface-bounds": self = .surfaceBounds
-            case "surface-row": self = .surfaceRow
-            case "proof-transport": self = .transport
-            case "surface-visibility": self = .surfaceVisibility
-            case "surface-obstruction": self = .surfaceObstruction
-            case "raster": self = .raster
-            case "surface-stepper-range": self = .surfaceStepperRange
-            default: return nil
+            guard let code = Self(rawValue: String(surfaceStage)) else { return nil }
+            switch code {
+            case .appVisibility, .foreignWindow, .surfaceBounds, .surfaceRow, .transport,
+                 .surfaceVisibility, .raster, .surfaceStepperRange:
+                self = code
+            default:
+                guard code.isSurfaceObstruction else { return nil }
+                self = code
             }
         }
     }
@@ -408,6 +423,14 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         reject(.transport) { try decode() }
         try raster.write(to: source)
         XCTAssertTrue(try decode().raster == raster)
+        let obstructionCodes: [CaptureFailure] = [
+            .surfaceHit, .surfaceLayerFixtures, .surfaceList, .surfaceModelUnstable, .surfaceModelPaint,
+            .surfaceModelUnknown, .surfacePresentationUnstable, .surfacePresentationPaint, .surfacePresentationUnknown,
+        ]
+        for code in obstructionCodes {
+            reject(code) { try decode("\(request):\(code.rawValue)") }
+        }
+        reject(.binding) { try decode("\(request):surface-model-private") }
         reject(.request) { try decode(sequence: 1) }
         reject(.proofFormat) { try decode("\(request):\(proof):\(ink)") }
         reject(.proofBounds) { try decode("\(request):\(proof):40:920:990:9999:\(list):\(witness)") }
@@ -499,6 +522,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                 }
                 let response = geometry.proofs[key]
                 if case let .overflow(host, ink)? = response { diagnose(key, "ink", ink, host) }
+                if case let .failure(code)? = response, code.isSurfaceObstruction { report("\(key)-\(code.rawValue)") }
                 let source = directory.appendingPathComponent("\(request)-\(key)")
                 guard let pixels = inspect({
                     try ControlPixels(key: key, response: response, binding: binding, length: length, source: source)
