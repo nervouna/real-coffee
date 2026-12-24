@@ -1,6 +1,7 @@
 #if DEBUG && targetEnvironment(simulator)
 import Compression
 import CryptoKit
+import Darwin
 import SwiftUI
 import UIKit
 import notify
@@ -46,7 +47,7 @@ private enum GeneratorLayerOrder {
         root.addSublayer(row)
         row.addSublayer(control)
         @MainActor
-        func rejection() -> Set<Rejection> { obstructions(ink, from: control, through: root) }
+        func rejection() -> Set<Rejection> { obstructions(ink, from: control, through: root, within: root, in: root) }
 
         guard rejection().isEmpty else { return false }
         root.addSublayer(overlay)
@@ -121,9 +122,52 @@ private enum GeneratorLayerOrder {
         control.transform = CATransform3DMakeTranslation(1, 0, 0)
         guard rejection() == [.branchGeometry] else { return false }
         control.transform = CATransform3DIdentity
-        guard obstructions(ink, from: control, through: root, presentation: true) == [.branchIdentity] else { return false }
-        return obstructions(ink, from: control, through: CALayer()) == [.branchIdentity]
+        guard obstructions(ink, from: control, through: root, within: root, in: nil) == [.branchIdentity],
+              obstructions(ink, from: control, through: root, within: overlay, in: root) == [.branchIdentity],
+              obstructions(ink, from: control, through: CALayer(), within: root, in: root) == [.branchIdentity]
+        else { return false }
+        return windowComparisonPasses()
     }()
+
+    private static func windowComparisonPasses() -> Bool {
+        let window = CALayer()
+        window.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let list = CALayer()
+        list.frame = CGRect(x: 5, y: 7, width: 80, height: 80)
+        window.addSublayer(list)
+        let control = CALayer()
+        control.frame = list.bounds
+        control.backgroundColor = UIColor.white.cgColor
+        list.addSublayer(control)
+        let ink = CGRect(x: 10, y: 10, width: 20, height: 20)
+        let mark = CALayer()
+        mark.frame = ink
+        mark.backgroundColor = UIColor.black.cgColor
+        control.addSublayer(mark)
+
+        guard let reference = GeneratorReviewRaster.bitmap(width: 300, height: 300) else { return false }
+        GeneratorReviewRaster.render(control, into: reference, origin: CGPoint(x: 15, y: 21))
+        let screenInk = CGRect(x: 45, y: 51, width: 60, height: 60)
+        @MainActor
+        func matches() -> Bool { GeneratorReviewRaster.matches(screenInk, reference: reference, window: window) }
+        @MainActor
+        func ordered() -> Bool { obstructions(ink, from: control, through: window, within: list, in: window).isEmpty }
+
+        guard ordered(), matches() else { return false }
+        let chrome = CALayer()
+        chrome.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        chrome.backgroundColor = UIColor.red.cgColor
+        window.addSublayer(chrome)
+        guard ordered(), matches() else { return false }
+        chrome.frame = CGRect(x: 15, y: 17, width: 1.0 / 3, height: 1.0 / 3)
+        guard ordered(), !matches() else { return false }
+        chrome.backgroundColor = UIColor.black.cgColor
+        guard matches() else { return false }
+        chrome.removeFromSuperlayer()
+        chrome.frame = CGRect(x: 10, y: 10, width: 1, height: 1)
+        list.addSublayer(chrome)
+        return matches() && !ordered()
+    }
 
     enum Rejection: String {
         case branchIdentity = "i"
@@ -155,21 +199,23 @@ private enum GeneratorLayerOrder {
     }
 
     static func obstructions(
-        _ ink: CGRect, from surface: CALayer, through root: CALayer, presentation: Bool = false
+        _ ink: CGRect, from surface: CALayer, through root: CALayer, within list: CALayer, in tree: CALayer?
     ) -> Set<Rejection> {
+        guard let tree, tree.model() === root else { return [.branchIdentity] }
+        let presentation = tree !== root
         var models = [surface]
         while let layer = models.last, layer !== root {
             guard let parent = layer.superlayer else { return [.branchIdentity] }
             models.append(parent)
         }
 
-        var layers = [root]
-        if presentation {
-            guard let shown = root.presentation(), shown !== root, shown.model() === root else { return [.branchIdentity] }
-            layers = [shown]
+        models.reverse()
+        guard let listIndex = models.firstIndex(where: { $0 === list }), listIndex < models.count - 1 else {
+            return [.branchIdentity]
         }
+        var layers = [tree]
         var reasons = Set<Rejection>()
-        for model in models.dropLast().reversed() {
+        for model in models.dropFirst() {
             let matches = (layers[layers.count - 1].sublayers ?? []).filter { $0.model() === model }
             guard matches.count == 1, let child = matches.first, (child !== model) == presentation else {
                 reasons.insert(.branchIdentity)
@@ -180,7 +226,7 @@ private enum GeneratorLayerOrder {
 
         var region: CGRect? = layers.count == models.count ? ink : nil
         for (index, branch) in layers.enumerated().reversed() {
-            if presentation && !samePlacement(branch, models[models.count - 1 - index]) {
+            if presentation && !samePlacement(branch, models[index]) {
                 reasons.insert(.branchPlacement)
             }
             if !hasGeometry(branch) {
@@ -206,12 +252,13 @@ private enum GeneratorLayerOrder {
                 reasons.insert(.branchGeometry)
                 continue
             }
+            region = converted
+            guard index > listIndex else { continue }
             guard let siblings = parent.sublayers,
                   let position = siblings.firstIndex(where: { $0.model() === branch.model() }) else {
                 reasons.insert(.branchIdentity)
                 continue
             }
-            region = converted
             for (offset, sibling) in siblings.enumerated() where offset != position {
                 guard (sibling !== sibling.model()) == presentation else {
                     reasons.insert(.siblingIdentity)
@@ -327,6 +374,44 @@ private enum GeneratorLayerOrder {
         for child in layer.sublayers ?? [] {
             foreground(child, over: childRegion, in: layer, presentation: presentation, reasons: &reasons)
         }
+    }
+}
+
+@MainActor
+private enum GeneratorReviewRaster {
+    static func bitmap(width: Int, height: Int) -> CGContext? {
+        guard let color = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        return CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: color, bitmapInfo: format
+        )
+    }
+
+    static func render(_ layer: CALayer, into bitmap: CGContext, origin: CGPoint) {
+        bitmap.saveGState()
+        bitmap.translateBy(x: origin.x, y: CGFloat(bitmap.height) - origin.y)
+        bitmap.scaleBy(x: 3, y: -3)
+        layer.render(in: bitmap)
+        bitmap.restoreGState()
+    }
+
+    static func matches(_ ink: CGRect, reference: CGContext, window: CALayer) -> Bool {
+        let bounds = CGRect(x: 0, y: 0, width: reference.width, height: reference.height)
+        guard !ink.isEmpty, ink == ink.integral, bounds.contains(ink), let expected = reference.data,
+              let comparison = bitmap(width: Int(ink.width), height: Int(ink.height)), let actual = comparison.data
+        else { return false }
+        defer { withExtendedLifetime((reference, comparison)) {} }
+        comparison.clear(CGRect(x: 0, y: 0, width: comparison.width, height: comparison.height))
+        render(window, into: comparison, origin: CGPoint(x: -ink.minX, y: -ink.minY))
+        let left = Int(ink.minX) * 4
+        let top = Int(ink.minY)
+        for row in 0..<comparison.height {
+            let expectedRow = expected.advanced(by: (top + row) * reference.bytesPerRow + left)
+            let actualRow = actual.advanced(by: row * comparison.bytesPerRow)
+            if memcmp(expectedRow, actualRow, comparison.width * 4) != 0 { return false }
+        }
+        return true
     }
 }
 
@@ -529,7 +614,9 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             guard !scene.windows.contains(where: { $0 !== window && !$0.isHidden && $0.alpha > 0 })
             else { return "foreign-window" }
             guard surface.bounds.origin == .zero,
-                  scene.screen.scale == 3, scene.screen.bounds == CGRect(x: 0, y: 0, width: 402, height: 874)
+                  scene.screen.scale == 3, scene.screen.bounds == CGRect(x: 0, y: 0, width: 402, height: 874),
+                  window.bounds == scene.screen.bounds, window.layer.bounds == window.bounds,
+                  window.convert(window.bounds, to: scene.screen.coordinateSpace) == scene.screen.bounds
             else { return "surface-bounds" }
             guard let region = region(on: surface) else { return "surface-row" }
             let inWindow = surface.convert(region, to: window)
@@ -560,31 +647,41 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                 }
             }
             let list = nativeList(containing: surface)
-            if let list {
-                if !list.contains(frame) { rejected.append("surface-list-bounds") }
+            let listFrame = list.flatMap { nativeListFrame($0) }
+            if let listFrame {
+                if !listFrame.contains(frame) { rejected.append("surface-list-bounds") }
             } else {
                 rejected.append("surface-list")
             }
 
-            switch isolatedRaster(surface, origin: origin, native: native, frame: frame) {
+            switch isolatedRaster(surface, origin: origin, native: native) {
             case .failure:
                 return rejectionReport(rejected + ["raster"])
             case let .overflow(host, ink):
                 if !rejected.isEmpty { return rejectionReport(rejected + ["surface-visual"]) }
                 return "ink-overflow:\(coordinates(host)):\(coordinates(ink))"
-            case let .pixels(ink, data):
+            case let .pixels(ink, reference):
+                guard rejected.isEmpty, let list, let listFrame else { return rejectionReport(rejected) }
+                let root = window.layer
+                guard let presentation = root.presentation(), presentation !== root else {
+                    return rejectionReport([], presentation: [.branchIdentity])
+                }
                 let translatedInk = ink.offsetBy(dx: -origin.x, dy: -origin.y)
                 let localInk = translatedInk.applying(CGAffineTransform(scaleX: 1.0 / 3, y: 1.0 / 3))
-                let model = GeneratorLayerOrder.obstructions(localInk, from: surface.layer, through: window.layer)
-                let shown = GeneratorLayerOrder.obstructions(
-                    localInk, from: surface.layer, through: window.layer, presentation: true
+                let model = GeneratorLayerOrder.obstructions(
+                    localInk, from: surface.layer, through: root, within: list.layer, in: root
                 )
-                guard rejected.isEmpty, model.isEmpty, shown.isEmpty, let list else {
-                    return rejectionReport(rejected, model: model, presentation: shown)
-                }
+                let shown = GeneratorLayerOrder.obstructions(
+                    localInk, from: surface.layer, through: root, within: list.layer, in: presentation
+                )
+                guard model.isEmpty, shown.isEmpty else { return rejectionReport([], model: model, presentation: shown) }
+                guard GeneratorReviewRaster.matches(ink, reference: reference, window: root),
+                      GeneratorReviewRaster.matches(ink, reference: reference, window: presentation)
+                else { return rejectionReport(["surface-visual"]) }
+                guard let data = encodeIsolatedRaster(reference, frame: frame) else { return rejectionReport(["raster"]) }
                 let prefix = "isolated-v2:\(binding):\(value):\(kind.rawValue):\(coordinates(frame)):"
                 let digest = hexDigest(Data(prefix.utf8) + data)
-                let visual = "\(coordinates(ink)):\(coordinates(list))"
+                let visual = "\(coordinates(ink)):\(coordinates(listFrame))"
                 let witness = hexDigest(Data("\(prefix)\(digest):\(visual)".utf8))
                 guard let directory = iOSGeneratorReviewFixture.directory(binding: binding) else { return "proof-transport" }
                 let destination = directory.appendingPathComponent("\(request)-\(kind.rawValue)")
@@ -605,18 +702,20 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             return "surface-reject:\(codes.joined(separator: ",")):\(modelCodes):\(presentationCodes)"
         }
 
-        private func nativeList(containing surface: UIView) -> CGRect? {
+        private func nativeList(containing surface: UIView) -> UIView? {
             var ancestor = surface.superview
             while let view = ancestor {
-                if view is UICollectionView || view is UITableView {
-                    let screen = UIAccessibility.convertToScreenCoordinates(view.bounds, in: view)
-                    let native = screen.applying(CGAffineTransform(scaleX: 3, y: 3)).integral
-                    let clipped = native.intersection(CGRect(x: 0, y: 0, width: 1206, height: 2622))
-                    return clipped.isEmpty ? nil : clipped
-                }
+                if view is UICollectionView || view is UITableView { return view }
                 ancestor = view.superview
             }
             return nil
+        }
+
+        private func nativeListFrame(_ list: UIView) -> CGRect? {
+            let screen = UIAccessibility.convertToScreenCoordinates(list.bounds, in: list)
+            let native = screen.applying(CGAffineTransform(scaleX: 3, y: 3)).integral
+            let clipped = native.intersection(CGRect(x: 0, y: 0, width: 1206, height: 2622))
+            return clipped.isEmpty ? nil : clipped
         }
 
         private func hexDigest(_ data: Data) -> String {
@@ -630,26 +729,20 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
         private enum Raster {
             case failure
             case overflow(host: CGRect, ink: CGRect)
-            case pixels(CGRect, Data)
+            case pixels(CGRect, CGContext)
         }
 
-        private func isolatedRaster(_ surface: UIView, origin: CGPoint, native: CGRect, frame: CGRect) -> Raster {
+        private func isolatedRaster(_ surface: UIView, origin: CGPoint, native: CGRect) -> Raster {
             let width = 1206
             let height = 2622
-            let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-            guard let color = CGColorSpace(name: CGColorSpace.sRGB),
-                  let background = surface.backgroundColor?.resolvedColor(with: surface.traitCollection),
-                  let bitmap = CGContext(
-                      data: nil, width: width, height: height, bitsPerComponent: 8,
-                      bytesPerRow: width * 4, space: color, bitmapInfo: format
-                  ), let bytes = bitmap.data else { return .failure }
+            guard let background = surface.backgroundColor?.resolvedColor(with: surface.traitCollection),
+                  let bitmap = GeneratorReviewRaster.bitmap(width: width, height: height), let bytes = bitmap.data
+            else { return .failure }
             bitmap.setFillColor(background.cgColor)
             bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
             let pixels = bytes.assumingMemoryBound(to: UInt32.self)
             let blank = pixels[0]
-            bitmap.translateBy(x: origin.x, y: CGFloat(height) - origin.y)
-            bitmap.scaleBy(x: 3, y: -3)
-            surface.layer.render(in: bitmap)
+            GeneratorReviewRaster.render(surface.layer, into: bitmap, origin: origin)
 
             var left = width
             var top = height
@@ -671,14 +764,21 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                 width: floor(native.maxX) - ceil(native.minX), height: floor(native.maxY) - ceil(native.minY)
             )
             guard inside.contains(ink) else { return .overflow(host: inside, ink: ink) }
+            return .pixels(ink, bitmap)
+        }
 
+        private func encodeIsolatedRaster(_ bitmap: CGContext, frame: CGRect) -> Data? {
+            guard let bytes = bitmap.data else { return nil }
+            defer { withExtendedLifetime(bitmap) {} }
+            let pixels = bytes.assumingMemoryBound(to: UInt32.self)
+            let stride = bitmap.bytesPerRow / 4
             var rgba = Data()
             rgba.reserveCapacity(Int(frame.width * frame.height) * 4)
             let rowWidth = Int(frame.width)
             for y in Int(frame.minY)..<Int(frame.maxY) {
-                let row = pixels + y * width + Int(frame.minX)
+                let row = pixels + y * stride + Int(frame.minX)
                 let alphaMask = UInt32(bigEndian: 0xff)
-                guard (0..<rowWidth).allSatisfy({ row[$0] & alphaMask == alphaMask }) else { return .failure }
+                guard (0..<rowWidth).allSatisfy({ row[$0] & alphaMask == alphaMask }) else { return nil }
                 row.withMemoryRebound(to: UInt8.self, capacity: rowWidth * 4) { bytes in
                     rgba.append(bytes, count: rowWidth * 4)
                 }
@@ -691,8 +791,8 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                     return compression_encode_buffer(destination, buffer.count, data, source.count, nil, COMPRESSION_ZLIB)
                 }
             }
-            guard byteCount > 0 else { return .failure }
-            return .pixels(ink, compressed.prefix(byteCount))
+            guard byteCount > 0 else { return nil }
+            return compressed.prefix(byteCount)
         }
     }
 }
