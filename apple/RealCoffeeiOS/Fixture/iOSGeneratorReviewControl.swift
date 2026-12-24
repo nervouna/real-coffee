@@ -220,7 +220,7 @@ private enum GeneratorReviewPlane {
     }
 
     enum Failure: String, Error {
-        case capture, original, restored, ink, omission
+        case capture, original, restored, empty, overflow, ink, omission
     }
 
     static func capture(_ surface: UIView, region: CGRect, in window: UIWindow) throws -> Capture {
@@ -240,12 +240,14 @@ private enum GeneratorReviewPlane {
               window.bounds.inset(by: window.safeAreaInsets).applying(scale).contains(padded),
               let hit = window.hitTest(middle, with: nil), hit === surface || hit.isDescendant(of: surface) || hit === parent,
               syntheticCasesPass else { throw Failure.capture }
-        guard let reference = pixels(window, in: frame) else { throw Failure.original }
-        guard let withoutControl = omission(of: surface, in: window, frame: frame) else { throw Failure.omission }
+        guard let reference = pixels(window, in: padded) else { throw Failure.original }
+        guard let withoutControl = omission(of: surface, in: window, padded: padded) else { throw Failure.omission }
         let isolated = isolate(surface, parent: parent, position: position, background: background,
                                in: window, padded: padded)
-        guard let restored = pixels(window, in: frame), restored.data == reference.data,
-              surface.superview === parent, parent.subviews.first === surface, !surface.isHidden,
+        guard let restored = pixels(window, in: padded),
+              restored.cropped(margin: band) == reference.cropped(margin: band),
+              surface.superview === parent, parent.subviews.first === surface,
+              !surface.isHidden, !surface.layer.isHidden,
               surface.convert(surface.bounds, to: window) == position else { throw Failure.restored }
         guard let isolated else { throw Failure.capture }
         let (raster, ink) = try isolated.verified(margin: band, reference: reference, withoutControl: withoutControl)
@@ -273,17 +275,18 @@ private enum GeneratorReviewPlane {
         return nil
     }
 
-    private static func omission(of surface: UIView, in window: UIWindow, frame: CGRect) -> Raster? {
+    private static func omission(of surface: UIView, in window: UIWindow, padded: CGRect) -> Raster? {
         surface.isHidden = true
         defer { surface.isHidden = false }
-        let raster = pixels(window, in: frame)
-        return surface.isHidden ? raster : nil
+        let raster = pixels(window, in: padded)
+        return surface.isHidden && surface.layer.isHidden ? raster : nil
     }
 
     private static func isolate(
         _ surface: UIView, parent: UIView, position: CGRect, background: UIColor, in window: UIWindow, padded: CGRect
     ) -> Raster? {
-        let original = (window.layer.sublayers ?? []).map { ($0, $0.isHidden) }
+        let originalViews = window.subviews.map { ($0, $0.isHidden) }
+        let originalLayers = (window.layer.sublayers ?? []).map { ($0, $0.isHidden) }
         let location = surface.frame
         let plane = UIView(frame: window.bounds)
         plane.isUserInteractionEnabled = false
@@ -292,26 +295,31 @@ private enum GeneratorReviewPlane {
         window.addSubview(plane)
         plane.addSubview(surface)
         surface.frame = position
-        setHidden(original.map { ($0.0, true) })
+        setHidden(views: originalViews.map { ($0.0, true) }, layers: originalLayers.map { ($0.0, true) })
         defer {
             parent.insertSubview(surface, at: 0)
             surface.frame = location
             plane.removeFromSuperview()
-            setHidden(original)
+            setHidden(views: originalViews, layers: originalLayers)
         }
         func ownsVisibleSource() -> Bool {
-            plane.subviews == [surface] && soleVisiblePlane(plane.layer, containing: surface.layer, in: window.layer)
-                && plane.frame == window.bounds && surface.frame == position && !surface.isHidden
+            window.subviews.filter { !$0.isHidden } == [plane] && plane.subviews == [surface]
+                && soleVisiblePlane(plane.layer, containing: surface.layer, in: window.layer)
+                && plane.frame == window.bounds && plane.transform.isIdentity && plane.isOpaque && plane.alpha == 1
+                && plane.layer.opacity == 1 && plane.layer.mask == nil && plane.layer.backgroundColor?.alpha == 1
+                && window.layer.borderWidth == 0
+                && surface.frame == position && !surface.isHidden && !surface.layer.isHidden
         }
         guard ownsVisibleSource() else { return nil }
-        let raster = pixels(plane, in: padded)
+        let raster = pixels(window, in: padded)
         return ownsVisibleSource() ? raster : nil
     }
 
-    private static func setHidden(_ states: [(CALayer, Bool)]) {
+    private static func setHidden(views: [(UIView, Bool)], layers: [(CALayer, Bool)]) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for (layer, hidden) in states { layer.isHidden = hidden }
+        for (view, hidden) in views { view.isHidden = hidden }
+        for (layer, hidden) in layers { layer.isHidden = hidden }
         CATransaction.commit()
     }
 
@@ -319,7 +327,7 @@ private enum GeneratorReviewPlane {
         plane.sublayers == [surface] && root.sublayers?.filter({ !$0.isHidden }) == [plane]
     }
 
-    private static func pixels(_ source: UIView, in frame: CGRect) -> Raster? {
+    private static func pixels(_ window: UIWindow, in frame: CGRect) -> Raster? {
         let width = Int(frame.width)
         let height = Int(frame.height)
         let format = UIGraphicsImageRendererFormat()
@@ -330,7 +338,7 @@ private enum GeneratorReviewPlane {
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         var complete = false
         let image = renderer.image { _ in
-            complete = source.drawHierarchy(in: source.bounds.offsetBy(dx: -frame.minX / 3, dy: -frame.minY / 3),
+            complete = window.drawHierarchy(in: window.bounds.offsetBy(dx: -frame.minX / 3, dy: -frame.minY / 3),
                                             afterScreenUpdates: true)
         }
         let crop = CGRect(x: 0, y: 0, width: width, height: height)
@@ -382,29 +390,35 @@ private enum GeneratorReviewPlane {
         let white = Data([255, 255, 255, 255])
         let black = Data([0, 0, 0, 255])
         let privatePixel = Data([9, 123, 55, 255])
-        let blank = Raster(data: white + white + white, width: 3, height: 1)
-        let control = Raster(data: white + black + white, width: 3, height: 1)
-        let reference = Raster(data: black, width: 1, height: 1)
-        let omission = Raster(data: white, width: 1, height: 1)
-        let isolated = Raster(data: blank.data + control.data + blank.data, width: 3, height: 3)
-        let overflow = Raster(data: control.data + control.data + blank.data, width: 3, height: 3)
-        let obstructed = Raster(data: privatePixel, width: 1, height: 1)
-        let blankBand = Data(repeating: 255, count: 28)
-        let inkRow = white + black + white + black + white
-        let padded = Raster(data: blankBand + white + inkRow + white + blankBand, width: 7, height: 3)
-        let rowWithSeparator = Raster(data: privatePixel + black + white + black + white, width: 5, height: 1)
-        let blankRow = Raster(data: Data(repeating: 255, count: 20), width: 5, height: 1)
-        let changedInterior = Raster(data: white + black + privatePixel + black + white, width: 5, height: 1)
-        let sameColorOverlay = Raster(data: white + black + white + white + white, width: 5, height: 1)
-        guard let (raster, ink) = try? padded.verified(margin: 1, reference: rowWithSeparator, withoutControl: blankRow),
-              raster == inkRow, ink == CGRect(x: 2, y: 1, width: 3, height: 1),
-              (try? padded.verified(margin: 1, reference: changedInterior, withoutControl: blankRow)) == nil,
-              (try? padded.verified(margin: 1, reference: rowWithSeparator, withoutControl: sameColorOverlay)) == nil
-        else { return false }
-        return (try? isolated.verified(margin: 1, reference: reference, withoutControl: omission)) != nil
-            && (try? isolated.verified(margin: 1, reference: obstructed, withoutControl: omission)) == nil
-            && (try? isolated.verified(margin: 1, reference: reference, withoutControl: reference)) == nil
-            && (try? overflow.verified(margin: 1, reference: reference, withoutControl: omission)) == nil
+        let blankRow = Data(repeating: 255, count: 28)
+        func raster(_ row: Data, top: Data? = nil) -> Raster {
+            Raster(data: (top ?? blankRow) + row + blankRow, width: 7, height: 3)
+        }
+        let host = white + black + white + black + white
+        let controlRow = white + host + white
+        let isolated = raster(controlRow)
+        let empty = raster(blankRow)
+        let overflow = raster(controlRow, top: controlRow)
+        let reference = raster(white + privatePixel + black + white + black + white + white, top: controlRow)
+        let changedInterior = raster(white + white + black + privatePixel + black + white + white)
+        let obstructedInk = raster(white + white + privatePixel + white + black + white + white)
+        let sameColorOverlay = raster(white + white + black + white + white + white + white)
+        func failure(_ source: Raster, reference: Raster, omitted: Raster) -> Failure? {
+            do {
+                _ = try source.verified(margin: 1, reference: reference, withoutControl: omitted)
+                return nil
+            } catch {
+                return error as? Failure
+            }
+        }
+        guard let (pixels, ink) = try? isolated.verified(margin: 1, reference: reference, withoutControl: empty),
+              pixels == host, ink == CGRect(x: 2, y: 1, width: 3, height: 1) else { return false }
+        return failure(empty, reference: reference, omitted: empty) == .empty
+            && failure(overflow, reference: reference, omitted: empty) == .overflow
+            && failure(isolated, reference: changedInterior, omitted: empty) == .ink
+            && failure(isolated, reference: obstructedInk, omitted: empty) == .ink
+            && failure(isolated, reference: reference, omitted: sameColorOverlay) == .omission
+            && failure(isolated, reference: reference, omitted: reference) == .omission
     }()
 
     private struct Raster {
@@ -414,21 +428,18 @@ private enum GeneratorReviewPlane {
 
         func verified(margin: Int, reference: Raster, withoutControl: Raster) throws -> (Data, CGRect) {
             let inkLimit = CGRect(x: margin, y: margin, width: width - 2 * margin, height: height - 2 * margin)
-            guard let ink = ink(), inkLimit.contains(ink),
-                  reference.width == Int(inkLimit.width), reference.height == Int(inkLimit.height)
-            else { throw Failure.ink }
-            guard withoutControl.width == reference.width, withoutControl.height == reference.height
-            else { throw Failure.omission }
+            guard let ink = ink() else { throw Failure.empty }
+            guard inkLimit.contains(ink) else { throw Failure.overflow }
+            guard reference.width == width, reference.height == height else { throw Failure.original }
+            guard withoutControl.width == width, withoutControl.height == height else { throw Failure.omission }
             let blank = data.prefix(4)
             for row in Int(ink.minY)..<Int(ink.maxY) {
-                let originalRow = (row - margin) * reference.width
                 for column in Int(ink.minX)..<Int(ink.maxX) {
-                    let isolatedOffset = 4 * (row * width + column)
-                    let originalOffset = 4 * (originalRow + column - margin)
-                    let originalRange = originalOffset..<originalOffset + 4
-                    let pixel = data[isolatedOffset..<isolatedOffset + 4]
-                    guard pixel == reference.data[originalRange] else { throw Failure.ink }
-                    if pixel != blank && pixel == withoutControl.data[originalRange] { throw Failure.omission }
+                    let offset = 4 * (row * width + column)
+                    let range = offset..<offset + 4
+                    let pixel = data[range]
+                    guard pixel == reference.data[range] else { throw Failure.ink }
+                    if pixel != blank && pixel == withoutControl.data[range] { throw Failure.omission }
                 }
             }
             return (cropped(margin: margin), ink)
@@ -456,7 +467,7 @@ private enum GeneratorReviewPlane {
             }
         }
 
-        private func cropped(margin: Int) -> Data {
+        func cropped(margin: Int) -> Data {
             var cropped = Data()
             for row in margin..<height - margin {
                 let offset = 4 * row * width

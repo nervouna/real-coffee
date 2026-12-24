@@ -121,9 +121,10 @@ def report_phases(activities, output, case):
 
 
 def report_review_failures(activities):
-    stages = {f"Generator review {stage}" for stage in (
-        "ax", "capture", "ink", "omission", "original", "restored", "transport",
-    )}
+    stages = {"Generator review ax", "Generator review transport"}
+    for control in ("stepper", "slider"):
+        for stage in ("ax", "capture", "empty", "ink", "omission", "original", "overflow", "restored", "transport"):
+            stages.add(f"Generator review {control} {stage}")
     titles = set()
 
     def collect(fields):

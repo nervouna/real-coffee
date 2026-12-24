@@ -1342,13 +1342,18 @@ class GeneratorCaptureTests(unittest.TestCase):
 
     def test_review_failure_activities_report_only_fixed_stages(self):
         activities = {"activities": [
-            {"title": "Generator review private"}, {"label": "Generator review capture"},
-            {"title": "Generator review ink"}, {"title": "Generator review ink"},
-            {"title": "Generator review ax"}, {"title": "Generator review omission private"},
+            {"title": "Generator review private ink"}, {"label": "Generator review capture"},
+            {"title": "Generator review slider ink"}, {"title": "Generator review slider ink"},
+            {"title": "Generator review stepper overflow"}, {"title": "Generator review ax"},
+            {"title": "Generator review stepper omission private"},
         ]}
         capture_start = self.log.tell()
         widths.report_review_failures(json.dumps(activities).encode())
-        self.assertEqual(self.log.getvalue()[capture_start:], "Generator review ax failed\nGenerator review ink failed\n")
+        self.assertEqual(self.log.getvalue()[capture_start:], (
+            "Generator review ax failed\n"
+            "Generator review slider ink failed\n"
+            "Generator review stepper overflow failed\n"
+        ))
 
     def test_a_stale_destination_blocks_the_pair_and_removes_the_first_write(self):
         target = self.review / "generator-length-128.png"
