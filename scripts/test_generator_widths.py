@@ -1191,7 +1191,17 @@ class WorkflowTests(unittest.TestCase):
           test -s "$REVIEW_DIR/summary.txt"
           test -s "$REVIEW_DIR/filter-bar-rest.png"
           test -s "$REVIEW_DIR/filter-bar-scrolled.png"
-      - name: Upload reviewed fields and filter bar only
+      - name: Require both primary generator controls
+        id: generator_review
+        if: ${{ !cancelled() && steps.review.outcome == 'success' }}
+        env:
+          PRIMARY: ${{ steps.sim.outputs.udid }}
+          PRIMARY_WIDTH: ${{ steps.ios_tests.outputs.width }}
+        run: |
+          python3 -Bu scripts/generator_widths.py review-generator
+          test -s "$REVIEW_DIR/generator-length-8.png"
+          test -s "$REVIEW_DIR/generator-length-128.png"
+      - name: Upload reviewed fields, filter bar and eligible generator controls
         if: ${{ !cancelled() && steps.review.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -1202,6 +1212,8 @@ class WorkflowTests(unittest.TestCase):
             ${{ runner.temp }}/review/summary.txt
             ${{ runner.temp }}/review/filter-bar-rest.png
             ${{ runner.temp }}/review/filter-bar-scrolled.png
+            ${{ steps.generator_review.outcome == 'success' && format('{0}/review/generator-length-8.png', runner.temp) || '' }}
+            ${{ steps.generator_review.outcome == 'success' && format('{0}/review/generator-length-128.png', runner.temp) || '' }}
 """)
 
     def test_hosted_execution_runs_once_and_checks_the_revision_before_review(self):
@@ -1296,6 +1308,7 @@ class SecondaryBuildTests(unittest.TestCase):
         self.paths = []
         self.steps = []
         self.codes = {}
+        self.console = {}
         self.now = 0
         self.produce_result = True
         self.secondary = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
@@ -1370,7 +1383,7 @@ class SecondaryBuildTests(unittest.TestCase):
         code = self.codes.get(stage, 0)
         if isinstance(code, Exception):
             raise code
-        result = subprocess.CompletedProcess(command, code, stdout=b"private output")
+        result = subprocess.CompletedProcess(command, code, stdout=self.console.get(stage, b"private output"))
         if options.get("check"):
             result.check_returncode()
         return result
@@ -1426,6 +1439,39 @@ class SecondaryBuildTests(unittest.TestCase):
         self.assertEqual(widths.main(), 65)
         self.assertEqual(self.steps, self.stages[:3])
         self.assertIn("xcodebuild exit 65", self.log.getvalue())
+
+    def test_failed_app_builds_discard_compile_diagnostics_and_preserve_exit(self):
+        proof = b"/private output/checkout/apple/RealCoffeeiOS/Fixture/iOSGeneratorReviewControl.swift"
+        ui = b"./apple/RealCoffeeiOSUITests/iOSGeneratorStableLayoutTests.swift"
+        reports = (
+            proof + b":114:13: error: private compiler message\n",
+            ui + b":224:15: error: private compiler message\n",
+        )
+        rejected = (
+            b"apple/RealCoffeeiOSUITests/iOSFilterBarEdgeTests.swift:42:15: error: unrelated\n",
+            b"apple/Elsewhere/iOSGeneratorReviewControl.swift:43:15: error: unrelated\n",
+            b"note: " + proof + b":44:15: error: unrelated\n",
+            ui + b":45:15: warning: private warning\n",
+            proof + b":46:0: error: invalid column\n",
+            proof + b":00047:1: error: invalid line\n",
+        )
+        runtime = ui + b":499:5: error: -[iOSGeneratorStableLayoutTests testLength] : private assertion\n"
+        self.codes = {"kit": 65, "test": 65, "build-for-testing": 65}
+        self.console = {
+            "kit": b"".join(reports),
+            "test": reports[0] * 2 + b"".join(rejected) + runtime,
+            "build-for-testing": reports[1] * 2 + b"".join(rejected),
+        }
+
+        self.assertEqual(widths.run_kit(), 65)
+        self.assertEqual(widths.main(), 65)
+        self.assertEqual(self.steps, ["kit", *self.stages[:3]])
+        lines = self.log.getvalue().splitlines()
+        self.assertNotIn("Generator Swift compile error", self.log.getvalue())
+        self.assertNotIn("iOSGeneratorReviewControl.swift", self.log.getvalue())
+        self.assertIn("Generator diagnostic at iOSGeneratorStableLayoutTests.swift:499", lines)
+        for detail in ("private", "unrelated", "invalid column", "invalid line", "iOSFilterBarEdgeTests.swift"):
+            self.assertNotIn(detail, self.log.getvalue())
 
     def test_disabled_secondary_keeps_primary_error_without_preparing_products(self):
         self.codes["test"] = 65

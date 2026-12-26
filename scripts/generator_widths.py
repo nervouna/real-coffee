@@ -13,7 +13,9 @@ from select import select
 from uuid import UUID
 from xml.parsers.expat import ExpatError
 
+import generator_capture
 import hosted_apple
+from generator_capture import unique_fields
 
 DERIVED_DATA = Path("build/DerivedData/RealCoffee")
 BOOT_TIMEOUT = 180
@@ -47,6 +49,11 @@ FILTER_ERROR = re.compile(
     re.MULTILINE,
 )
 GENERATOR = "iOSGeneratorStableLayoutTests"
+GENERATOR_TEST_ERROR = re.compile(
+    rb"^(?:[^:\r\n]*/)?iOSGeneratorStableLayoutTests\.swift:([1-9][0-9]{0,4}):(?:[0-9]+:)? error: "
+    rb"(?:-\[|(?:RealCoffeeiOSUITests\.)?iOSGeneratorStableLayoutTests\.)",
+    re.MULTILINE,
+)
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 PASSPHRASE_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
 SLIDER_CASE = f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()"
@@ -113,6 +120,38 @@ def report_phases(activities, output, case):
         print(line)
 
 
+def report_review_failures(activities):
+    stages = {f"Generator review {stage}" for stage in (
+        "ax-markers", "ax-geometry", "ax-restored", "ax-obstructions", "transport",
+    )}
+    for control in ("stepper", "slider"):
+        for stage in (
+            "ax-binding", "blanks", "empty", "encode", "hit", "ink", "isolate", "live-gap", "live-mark", "omission",
+            "original", "overflow", "preflight", "restored", "synthetic", "traits", "transport",
+        ):
+            stages.add(f"Generator review {control} {stage}")
+        stages.update(
+            f"Generator review {control} {endpoint} live-gap-{region}"
+            for endpoint in ("minimum", "maximum")
+            for region in ("row-top", "row-bottom", "host-interior", "host-edge", "outside-host", "mixed")
+        )
+    titles = set()
+
+    def collect(fields):
+        record = unique_fields(fields)
+        title = record.get("title")
+        if isinstance(title, str) and title in stages:
+            titles.add(title)
+        return record
+
+    try:
+        json.loads(activities, object_pairs_hook=collect)
+    except (ValueError, RecursionError):
+        return
+    for title in sorted(titles):
+        print(f"{title} failed")
+
+
 def report_filter_motion(result):
     observations = []
 
@@ -151,13 +190,6 @@ def report_filter_locations(case, output):
 def reject(reason):
     print(reason)
     raise ValueError(reason)
-
-
-def unique_fields(fields):
-    record = dict(fields)
-    if len(record) != len(fields):
-        raise ValueError("Duplicate field")
-    return record
 
 
 def verified_tests(result, phone, model):
@@ -262,6 +294,8 @@ def report(result, nodes, expected, primary, output):
             except (OSError, subprocess.SubprocessError):
                 print(f"{name} activities unavailable")
                 activities = b""
+            if primary and name == LENGTH_CASE:
+                report_review_failures(activities)
             if status == "Failed":
                 report_phases(activities, output, name)
             measured = set(re.findall(rb"Generator width ([1-9]\d{2,3}) pt\b", activities))
@@ -293,8 +327,15 @@ def xcodebuild(command, *, hosted=False):
         command = [hosted_apple.ROOT / "scripts/deadline", "1800", "--", *command]
     started = time.monotonic()
     try:
+        options = {}
+        key = "TEST_RUNNER_RC_GENERATOR_REVIEW"
+        if hosted and action == "test" and "RealCoffeeiOS" in command:
+            options["env"] = {**os.environ, key: generator_capture.binding()}
+        elif key in os.environ:
+            options["env"] = os.environ.copy()
+            del options["env"][key]
         output = subprocess.DEVNULL if action == "build-for-testing" else subprocess.PIPE
-        process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT)
+        process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, **options)
     except OSError:
         print(f"xcodebuild {action} failed after {time.monotonic() - started:.3f}s")
         raise
@@ -321,9 +362,9 @@ def run_tests(command, phone, model, expected=None, *, hosted=False):
                 with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                     print("kit_command_passed=true", file=output)
             if code and expected is not None:
-                locations = re.findall(rb"iOSGeneratorStableLayoutTests\.swift:(\d{1,5}):(?:\d+:)? error:", process.stdout)
-                for line in sorted(set(locations)):
-                    print(f"Generator diagnostic at {GENERATOR}.swift:{int(line)}")
+                locations = {int(line) for line in GENERATOR_TEST_ERROR.findall(process.stdout)}
+                for line in sorted(locations):
+                    print(f"Generator diagnostic at {GENERATOR}.swift:{line}")
             nodes = verified_tests(result, phone, model)
             if expected is None:
                 valid = report_kit(nodes)
@@ -785,8 +826,70 @@ def main(*, hosted=False):
     return status or other
 
 
+def generator_result():
+    phone = os.environ["PRIMARY"]
+    validate_phone(phone)
+    if os.environ["PRIMARY_WIDTH"] != "402":
+        raise ValueError("Unexpected primary width")
+    result = hosted_apple.primary_result()
+    nodes = verified_tests(result, phone, PRIMARY_MODEL)
+    bundles = [node for node in walk(nodes) if node["nodeType"] == "UI test bundle" and node["name"] == UI]
+    cases = [node for node in walk(nodes) if node.get("nodeIdentifier") == LENGTH_CASE]
+    if len(bundles) != 1 or len(cases) != 1 or not any(node is cases[0] for node in walk(bundles)):
+        raise ValueError("Missing or ambiguous length case")
+    case = cases[0]
+    if case["nodeType"] != "Test Case" or case.get("result") != "Passed":
+        raise ValueError("Unverified length case")
+    hosted_apple.require_consistent_pass(case, UI)
+    return result
+
+
+def review_generator():
+    created = []
+    checkpoint = "eligibility"
+    try:
+        result = generator_result()
+        checkpoint = "attachment-export"
+        print("Generator exporter attachment-export started")
+        with tempfile.TemporaryDirectory(dir=result.parent) as temp:
+            directory = Path(temp) / "export"
+            subprocess.run([
+                "xcrun", "xcresulttool", "export", "attachments", "--path", result,
+                "--test-id", LENGTH_CASE, "--output-path", directory,
+            ], check=True, capture_output=True)
+            checkpoint = "attachment-validation"
+            pair = generator_capture.read_pair(directory, LENGTH_CASE)
+        checkpoint = "pair-validation"
+        if not isinstance(pair, list):
+            raise ValueError("Invalid capture pair record")
+        low, high = generator_capture.render_pair(pair)
+        checkpoint = "image-write"
+        for length, image in ((8, low), (128, high)):
+            path = Path(os.environ["REVIEW_DIR"]) / f"generator-length-{length}.png"
+            with path.open("xb") as output:
+                created.append(path)
+                output.write(image)
+    except EVIDENCE_ERRORS as error:
+        print(f"Generator exporter {checkpoint} failed")
+        if isinstance(error, generator_capture.AttachmentError):
+            print(f"Generator attachment {error} rejected")
+        for path in created:
+            try:
+                path.unlink()
+            except OSError:
+                print("Generator exporter image cleanup failed")
+        hosted_apple.report("Missing or invalid primary generator control evidence")
+        return 1
+    hosted_apple.report(
+        f"{LENGTH_CASE} {PRIMARY_MODEL} isolated control renders, 402 pt at 3x, shared origin, lengths 8 and 128"
+    )
+    return 0
+
+
 def dispatch(arguments):
     try:
+        if arguments == ["review-generator"]:
+            return review_generator()
         if arguments == ["prepare"]:
             prepare_primary()
             return 0
