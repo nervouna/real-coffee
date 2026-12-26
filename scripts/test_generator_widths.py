@@ -59,6 +59,7 @@ class CaseDiscoveryTests(unittest.TestCase):
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {}
     class var enabled: Bool { true }
     func testPassphraseControlsStayPutAcrossRegenerations() {}
+    func testOutputAndActionsStayPinnedAboveOptions() {}
     private final class Helper {}
     @MainActor func testSliderPositionHoldsWhileTheSliderIsDragged() {}
 }
@@ -86,6 +87,7 @@ extension AdditionalTests {
             "iOSGeneratorStableLayoutTests/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()",
             "iOSGeneratorStableLayoutTests/testPassphraseControlsStayPutAcrossRegenerations()",
             "iOSGeneratorStableLayoutTests/testSliderPositionHoldsWhileTheSliderIsDragged()",
+            "iOSGeneratorStableLayoutTests/testOutputAndActionsStayPinnedAboveOptions()",
         }
         self.assertEqual(widths.REQUIRED, generators)
         self.assertLessEqual(generators, cases)
@@ -1312,7 +1314,7 @@ class SecondaryBuildTests(unittest.TestCase):
         self.sleep = stack.enter_context(patch.object(widths.time, "sleep"))
         stack.enter_context(patch.object(widths.subprocess, "run", side_effect=self.execute))
         stack.enter_context(patch.object(widths.subprocess, "check_output", side_effect=self.evidence))
-        activities = [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
+        activities = [b"Generator width 402 pt"] * 4 + [b"Generator width 440 pt"] * 4
         stack.enter_context(patch.object(widths, "test_activities", side_effect=activities))
 
     def tearDown(self):
@@ -1830,7 +1832,7 @@ class DestinationTests(unittest.TestCase):
         result["testNodes"].append(kit_bundle())
         self.assertEqual(self.app(result, primary=False)[0], 1)
 
-    def test_secondary_requires_only_the_three_generator_cases_once_each(self):
+    def test_secondary_requires_only_the_four_generator_cases_once_each(self):
         for fault in ("skip", "duplicate", "missing", "extra", "other bundle"):
             with self.subTest(fault=fault):
                 result = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
@@ -1884,7 +1886,7 @@ class TwoPhoneReportTests(unittest.TestCase):
             subprocess.CompletedProcess([], secondary, stdout=b"private output"),
         ]
         results = [self.results(cases, self.case if failed else None), self.results(widths.REQUIRED)]
-        activities = [motion] + [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
+        activities = [motion] + [b"Generator width 402 pt"] * 4 + [b"Generator width 440 pt"] * 4
 
         def build(command, **kwargs):
             command[command.index("-resultBundlePath") + 1].mkdir()
