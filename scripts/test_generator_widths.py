@@ -1190,6 +1190,15 @@ class WorkflowTests(unittest.TestCase):
             ((*lint_files, "apple/RealCoffeeiOS/App.swift"), "generator=false\nrun=true\n"),
             (("scripts/lint_no_comments.py.extra",), "generator=false\nrun=true\n"),
             ((".github/workflows/apple.yml",), "generator=true\nrun=true\n"),
+            (("apple/RealCoffeeiOS/Views/iOSGeneratorView.swift",), "generator=true\nrun=true\n"),
+            (("crates/rc-core/src/generator.rs",), "generator=true\nrun=true\n"),
+            (("scripts/generator_widths.py",), "generator=true\nrun=true\n"),
+            (("scripts/test_generator_widths.py",), "generator=true\nrun=true\n"),
+            (("scripts/hosted.py",), "generator=true\nrun=true\n"),
+            (("scripts/hosted_apple.py",), "generator=true\nrun=true\n"),
+            (("scripts/test_hosted.py",), "generator=true\nrun=true\n"),
+            (("scripts/deadline",), "generator=true\nrun=true\n"),
+            (("apple/RealCoffeeiOS/Views/Settings.swift",), "generator=false\nrun=true\n"),
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1299,6 +1308,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("SECONDARY: ${{ steps.sim.outputs.secondary }}", self.ios)
 
 
+def width_activity(points):
+    return json.dumps([{"title": f"Generator width {points} pt"}]).encode()
+
+
 def destination(udid, model):
     return {
         "deviceId": udid,
@@ -1373,7 +1386,7 @@ class SecondaryBuildTests(unittest.TestCase):
         self.sleep = stack.enter_context(patch.object(widths.time, "sleep"))
         stack.enter_context(patch.object(widths.subprocess, "run", side_effect=self.execute))
         stack.enter_context(patch.object(widths.subprocess, "check_output", side_effect=self.evidence))
-        activities = [b"Generator width 402 pt"] * 4 + [b"Generator width 440 pt"] * 4
+        activities = [width_activity(402)] * 4 + [width_activity(440)] * 4
         stack.enter_context(patch.object(widths, "test_activities", side_effect=activities))
 
     def tearDown(self):
@@ -1576,7 +1589,7 @@ class DestinationTests(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ, self.runner))
         self.build = stack.enter_context(patch.object(widths.subprocess, "run", side_effect=self.xcodebuild))
         self.collect = stack.enter_context(patch.object(widths.subprocess, "check_output", side_effect=self.evidence))
-        self.activities = stack.enter_context(patch.object(widths, "test_activities", return_value=b"Generator width 402 pt"))
+        self.activities = stack.enter_context(patch.object(widths, "test_activities", return_value=width_activity(402)))
 
     def tearDown(self):
         for path in self.paths:
@@ -1615,7 +1628,7 @@ class DestinationTests(unittest.TestCase):
         return widths.run(target, widths.REQUIRED, primary, widths.DERIVED_DATA)
 
     def test_slider_failure_reports_correction_phases_without_claiming_success(self):
-        self.activities.return_value = (
+        records = (
             b"Generator width 402 pt\nGenerator slider controls 10ms tab tapped\n"
             b"Generator slider discover 20ms\nGenerator slider initial-drag 30ms\n"
             b"Generator slider measure 40ms\nGenerator slider correct 50ms\n"
@@ -1624,6 +1637,7 @@ class DestinationTests(unittest.TestCase):
             b"Generator slider drag-4 100ms\nGenerator slider drag-8 110ms\n"
             b"Generator slider complete 120ms private output\n"
         )
+        self.activities.return_value = json.dumps([{"title": line} for line in records.decode().splitlines()]).encode()
         data = app_report(widths.REQUIRED, PRIMARY, "iPhone 17", failed=widths.SLIDER_CASE)
         self.assertEqual(self.app(data), (1, 402))
         lines = self.log.getvalue().splitlines()
@@ -1688,7 +1702,7 @@ class DestinationTests(unittest.TestCase):
     def test_all_invocations_use_distinct_result_paths_and_exact_destinations(self):
         self.assertEqual(self.kit(kit_report()), 0)
         self.assertEqual(self.app(app_report(widths.REQUIRED, PRIMARY, "iPhone 17")), (0, 402))
-        self.activities.return_value = b"Generator width 440 pt"
+        self.activities.return_value = width_activity(440)
         other = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
         self.assertEqual(self.app(other, primary=False), (0, 440))
         self.assertEqual(len(set(self.paths)), 3)
@@ -1908,10 +1922,32 @@ class DestinationTests(unittest.TestCase):
                     result["testNodes"].append({"nodeType": "UI test bundle", "name": "other", "children": cases})
                 self.assertEqual(self.app(result, primary=False)[0], 1)
 
+    def test_secondary_rejects_a_failed_or_skipped_bundle_despite_four_passing_cases(self):
+        for status in ("Skipped", "Failed"):
+            with self.subTest(status=status):
+                data = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
+                data["testNodes"][0]["result"] = status
+                self.assertEqual(self.app(data, primary=False)[0], 1)
+
     def test_missing_or_ambiguous_measured_width_fails_even_with_valid_identity(self):
         for data in (b"", b"Generator width 402 pt Generator width 440 pt"):
             self.activities.return_value = data
             self.assertEqual(self.app(app_report(widths.REQUIRED, PRIMARY, "iPhone 17"))[0], 1)
+
+    def test_width_requires_a_single_exact_activity_for_each_case(self):
+        title = "Generator width 440 pt"
+        for invalid in (
+            [{"message": title}],
+            [{"title": "private output " + title}],
+            [{"title": title + " private output"}],
+            [{"title": title}, {"title": title}],
+            [{"title": title}, {"title": "Generator width 402 pt"}],
+            {"testIdentifier": "Other/testOther()", "activities": [{"title": title}]},
+        ):
+            with self.subTest(invalid=invalid):
+                self.activities.side_effect = [width_activity(440)] * 3 + [json.dumps(invalid).encode()]
+                result = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
+                self.assertEqual(self.app(result, primary=False), (1, None))
 
     def test_equal_measured_widths_fail_after_both_real_destinations_are_checked(self):
         reports = [
@@ -1945,7 +1981,7 @@ class TwoPhoneReportTests(unittest.TestCase):
             subprocess.CompletedProcess([], secondary, stdout=b"private output"),
         ]
         results = [self.results(cases, self.case if failed else None), self.results(widths.REQUIRED)]
-        activities = [motion] + [b"Generator width 402 pt"] * 4 + [b"Generator width 440 pt"] * 4
+        activities = [motion] + [width_activity(402)] * 4 + [width_activity(440)] * 4
 
         def build(command, **kwargs):
             command[command.index("-resultBundlePath") + 1].mkdir()

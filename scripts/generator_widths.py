@@ -47,6 +47,7 @@ FILTER_ERROR = re.compile(
     re.MULTILINE,
 )
 GENERATOR = "iOSGeneratorStableLayoutTests"
+WIDTH = re.compile(r"Generator width ([1-9][0-9]{2,3}) pt")
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 PASSPHRASE_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
 SLIDER_CASE = f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()"
@@ -115,23 +116,31 @@ def report_phases(activities, output, case):
         print(line)
 
 
-def report_filter_motion(result):
+def activity_titles(activities, case, pattern):
     observations = []
 
     def collect(fields):
         record = unique_fields(fields)
-        if "testIdentifier" in record and record["testIdentifier"] != FILTER_EDGE_CASE:
-            raise ValueError("Unexpected filter activity case")
+        if "testIdentifier" in record and record["testIdentifier"] != case:
+            raise ValueError("Unexpected activity case")
         title = record.get("title")
-        if isinstance(title, str) and FILTER_MOTION.fullmatch(title):
+        if isinstance(title, str) and pattern.fullmatch(title):
             observations.append(title)
         return record
 
     try:
-        activities = test_activities(result, FILTER_EDGE_CASE)
         json.loads(activities, object_pairs_hook=collect)
-    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
-        observations.clear()
+    except (ValueError, RecursionError):
+        return []
+    return observations
+
+
+def report_filter_motion(result):
+    try:
+        activities = test_activities(result, FILTER_EDGE_CASE)
+        observations = activity_titles(activities, FILTER_EDGE_CASE, FILTER_MOTION)
+    except (OSError, subprocess.SubprocessError):
+        observations = []
     if len(observations) == 1:
         print(observations[0])
     else:
@@ -217,7 +226,7 @@ def report(result, nodes, expected, primary, output):
     if primary:
         targets.extend(["RealCoffeeiOSTests", "RealCoffeeiOSAutoFillTests"])
     valid = True
-    widths = set()
+    widths = {}
     if not primary and any(node["nodeType"] == "Unit test bundle" and node.get("children") for node in walk(nodes)):
         print("Unexpected secondary unit tests")
         valid = False
@@ -266,15 +275,19 @@ def report(result, nodes, expected, primary, output):
                 activities = b""
             if status == "Failed":
                 report_phases(activities, output, name)
-            measured = set(re.findall(rb"Generator width ([1-9]\d{2,3}) pt\b", activities))
-            if len(measured) != 1:
+            measured = activity_titles(activities, name, WIDTH)
+            if len(measured) != 1 or name in widths:
                 print(f"{name} missing or ambiguous generator width")
                 valid = False
-            widths.update(measured)
-    if len(widths) != 1:
+                continue
+            widths[name] = int(WIDTH.fullmatch(measured[0])[1])
+    if not primary and valid:
+        for node in nodes:
+            hosted_apple.require_consistent_pass(node, UI)
+    if widths.keys() != REQUIRED or len(set(widths.values())) != 1:
         print("Missing or inconsistent generator widths")
         return False, None
-    width = int(widths.pop())
+    width = next(iter(widths.values()))
     print(f"Generator width {width} pt")
     return valid, width
 
@@ -305,19 +318,42 @@ def xcodebuild(command, *, hosted=False):
     return process
 
 
+def finish_app(result, nodes, model, code, console, width):
+    primary = model == PRIMARY_MODEL
+    role = "Primary" if primary else "Secondary"
+    hosted_apple.report(f"{role} {model}, iOS {IOS_VERSION}")
+    if width:
+        hosted_apple.report(f"Generator width {width} pt")
+    else:
+        hosted_apple.report("Generator width unavailable")
+    if primary:
+        status = hosted_apple.finish("RealCoffeeiOS", result, code, console, nodes=nodes)
+        if width:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print(f"width={width}", file=output)
+        return status
+    hosted_apple.report(f"Secondary RealCoffeeiOS xcodebuild exit {code}")
+    bundles = [node for node in walk(nodes) if node["nodeType"] == "UI test bundle" and node["name"] == UI]
+    cases = [node for node in walk(bundles) if node["nodeType"] == "Test Case"]
+    hosted_apple.report_counts(UI, cases)
+    hosted_apple.report_ui_cases(cases, REQUIRED, console)
+    return code
+
+
 def run_tests(command, phone, model, expected=None, *, hosted=False):
     code = 0
     try:
         validate_phone(phone)
+        primary = model == PRIMARY_MODEL
         with ExitStack() as stack:
-            if hosted and expected is not None:
+            if hosted and primary and expected is not None:
                 result = hosted_apple.primary_result()
                 result.parent.mkdir(mode=0o700)
             else:
                 directory = stack.enter_context(tempfile.TemporaryDirectory())
                 result = Path(directory) / "tests.xcresult"
             command.extend(["-resultBundlePath", result])
-            process = xcodebuild(command, hosted=hosted)
+            process = xcodebuild(command, hosted=hosted and primary)
             code = process.returncode
             if hosted and expected is None and code == 0:
                 with open(os.environ["GITHUB_OUTPUT"], "a") as output:
@@ -331,15 +367,13 @@ def run_tests(command, phone, model, expected=None, *, hosted=False):
                 valid = report_kit(nodes)
                 width = None
             else:
-                valid, width = report(result, nodes, expected, model == PRIMARY_MODEL, process.stdout)
+                valid, width = report(result, nodes, expected, primary, process.stdout)
             if hosted:
-                scheme = "RealCoffeeKit" if expected is None else "RealCoffeeiOS"
                 console = process.stdout.decode(errors="replace")
-                status = hosted_apple.finish(scheme, result, code, console, nodes=nodes)
-                if width:
-                    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                        print(f"width={width}", file=output)
-                return status or int(not valid), width
+                if expected is None:
+                    code = hosted_apple.finish("RealCoffeeKit", result, code, console, nodes=nodes)
+                else:
+                    code = finish_app(result, nodes, model, code, console, width)
             return code or int(not valid), width
     except EVIDENCE_ERRORS:
         print("Missing or invalid test evidence")
@@ -749,7 +783,7 @@ def prepare_secondary(primary, secondary, derived):
     start_secondary_fixture(secondary, derived)
 
 
-def run_secondary(primary, first):
+def run_secondary(primary, first, *, hosted=False):
     other = 0
     try:
         secondary = os.environ["SECONDARY"]
@@ -760,7 +794,7 @@ def run_secondary(primary, first):
             derived = Path(directory).resolve(strict=True)
             prepare_secondary(primary, secondary, derived)
             print("Secondary iPhone")
-            other, second = run(secondary, REQUIRED, primary=False, derived=derived)
+            other, second = run(secondary, REQUIRED, primary=False, derived=derived, hosted=hosted)
     except subprocess.TimeoutExpired:
         print("Simulator transition timed out")
         return other or 1
@@ -783,7 +817,7 @@ def main(*, hosted=False):
     status, first = run(primary, expected, primary=True, derived=DERIVED_DATA, hosted=hosted)
     if os.environ["SECOND_WIDTH"] == "false":
         return status
-    other = run_secondary(primary, first)
+    other = run_secondary(primary, first, hosted=hosted)
     return status or other
 
 

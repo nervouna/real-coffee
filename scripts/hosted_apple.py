@@ -277,6 +277,29 @@ def require_kit_success(nodes, bundle, skipped):
         raise EvidenceError("Unexpected RealCoffeeKit live skips")
 
 
+def report_counts(target, cases):
+    counts = Counter(case.get("result") for case in cases)
+    passed = counts["Passed"]
+    skipped = counts["Skipped"]
+    report(f"{target} passed {passed}, skipped {skipped}, other {len(cases) - passed - skipped}")
+    return counts
+
+
+def report_ui_cases(cases, expected, console):
+    logs = xctest_lines(console, expected)
+    for case in cases:
+        name = case.get("nodeIdentifier")
+        if name in expected:
+            status = case.get("result")
+            if status not in ("Passed", "Skipped", "Failed"):
+                status = "Unknown"
+            lines = logs[name]
+            summary = f"{name} {status} duration={duration(case, lines)}"
+            if status == "Failed":
+                summary += ui_failure(case, lines)
+            report(summary)
+
+
 def check_results(scheme, nodes, console=""):
     for target in BUNDLES[scheme]:
         bundles = [
@@ -286,10 +309,9 @@ def check_results(scheme, nodes, console=""):
         if len(bundles) != 1:
             raise EvidenceError(f"Missing or duplicate {target} result")
         cases = [node for node in walk(bundles) if node["nodeType"] == "Test Case"]
-        counts = Counter(case.get("result") for case in cases)
+        counts = report_counts(target, cases)
         passed = counts["Passed"]
         skipped = counts["Skipped"]
-        report(f"{target} passed {passed}, skipped {skipped}, other {len(cases) - passed - skipped}")
         if target != UI:
             for node in walk(bundles):
                 if node["nodeType"] == "Failure Message":
@@ -309,19 +331,8 @@ def check_results(scheme, nodes, console=""):
             if bundles[0]["nodeType"] != "UI test bundle":
                 raise EvidenceError("Expected UI test bundle")
             expected = ui_cases()
-            logs = xctest_lines(console, expected)
+            report_ui_cases(cases, expected, console)
             actual = Counter(case.get("nodeIdentifier") for case in cases)
-            for case in cases:
-                name = case.get("nodeIdentifier")
-                if name in expected:
-                    status = case.get("result")
-                    if status not in ("Passed", "Skipped", "Failed"):
-                        status = "Unknown"
-                    lines = logs[name]
-                    summary = f"{name} {status} duration={duration(case, lines)}"
-                    if status == "Failed":
-                        summary += ui_failure(case, lines)
-                    report(summary)
             if actual != Counter(expected) or passed + counts["Failed"] != len(expected):
                 raise EvidenceError("Incomplete UI target")
             required = set(capture_cases(expected).values())
