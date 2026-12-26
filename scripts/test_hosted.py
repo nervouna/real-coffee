@@ -418,7 +418,11 @@ private extension iOSSelectedChipVisibleTests {
                     return subprocess.CompletedProcess([], other, b"private")
 
                 build.side_effect = execute
-                activities.side_effect = [b"[]"] + [b"Generator width 402 pt"] * 4 + [b"Generator width 440 pt"] * 4
+                first_width = b'[{"title":"Generator width 402 pt"}]'
+                other_width = b'[{"title":"Generator width 440 pt"}]'
+                activities.side_effect = [b"[]"] + [first_width] * 4 + [other_width] * 4
+                self.output.seek(0)
+                self.output.truncate()
                 self.assertEqual(widths.dispatch(["--hosted"]), first or other)
                 prepare.assert_called_once()
                 self.assertEqual(len(results), 2)
@@ -432,6 +436,89 @@ private extension iOSSelectedChipVisibleTests {
                 self.assertIn(f"xcodebuild exit {first}", log.getvalue())
                 self.assertIn(f"xcodebuild exit {other}", log.getvalue())
                 self.assertNotIn("private", log.getvalue() + self.output.getvalue())
+
+                summary = self.output.getvalue()
+                self.assertIn("Primary iPhone 17, iOS 26.5", summary)
+                primary_summary, secondary_summary = summary.split("Secondary iPhone 17 Pro Max, iOS 26.5")
+                self.assertIn("Generator width 402 pt", primary_summary)
+                self.assertIn("Generator width 440 pt", secondary_summary)
+                self.assertIn(f"RealCoffeeiOSUITests passed {len(self.ui) - bool(first)}, skipped 0", primary_summary)
+                self.assertIn(f"RealCoffeeiOSUITests passed {4 - bool(other)}, skipped 0", secondary_summary)
+                self.assertIn(f"xcodebuild exit {other}", secondary_summary)
+                for case in secondary["children"]:
+                    name = case["nodeIdentifier"]
+                    self.assertEqual(primary_summary.count(name), 1)
+                    self.assertEqual(secondary_summary.count(name), 1)
+                    self.assertIn(f"{name} {case['result']}", secondary_summary)
+                for value in (self.primary, self.secondary, ".xcresult", "private"):
+                    self.assertNotIn(value, summary)
+
+    def test_secondary_never_reuses_an_earlier_attempt_or_primary_result(self):
+        secondary = bundle(widths.UI, *sorted(widths.REQUIRED))
+        secondary["nodeType"] = "UI test bundle"
+        attempts = []
+        with (
+            patch.dict(os.environ, SECONDARY=self.secondary, RUNNER_TEMP=str(self.outputs.parent)),
+            patch("generator_widths.prepare_secondary"),
+            patch("subprocess.run") as build,
+            patch("subprocess.check_output") as collect,
+            patch("generator_widths.test_activities", return_value=b'[{"title":"Generator width 440 pt"}]'),
+        ):
+            apple.primary_result().mkdir(parents=True)
+
+            def execute(command, **options):
+                path = command[command.index("-resultBundlePath") + 1]
+                self.assertNotEqual(path, apple.primary_result())
+                self.assertNotIn(path, attempts)
+                attempts.append(path)
+                if len(attempts) == 1:
+                    collect.return_value = self.make_result(command, [secondary], phone=self.secondary, model="iPhone 17 Pro Max")
+                elif len(attempts) == 2:
+                    path.symlink_to(apple.primary_result(), target_is_directory=True)
+                return subprocess.CompletedProcess([], 0, b"private")
+
+            build.side_effect = execute
+            for attempt, expected in enumerate((0, 1, 1), 1):
+                with patch.dict(os.environ, GITHUB_RUN_ATTEMPT=str(attempt)):
+                    self.assertEqual(widths.run_secondary(self.primary, 402, hosted=True), expected)
+            self.assertEqual(len(attempts), 3)
+            collect.assert_called_once()
+            self.assertEqual(self.output.getvalue().count("Generator width 440 pt"), 1)
+
+    def test_secondary_failure_exports_only_reviewed_fields_to_both_summaries(self):
+        secondary = bundle(widths.UI, *sorted(widths.REQUIRED))
+        secondary["nodeType"] = "UI test bundle"
+        secondary["children"][0].update(result="Failed", children=[
+            {"nodeType": "Failure Message", "name": "XCTFail private output"},
+            {"nodeType": "Attachment", "name": "private.png"},
+        ])
+        root = self.outputs.parent
+        review = root / "review"
+        step = root / "step"
+        runner = {
+            "SECONDARY": self.secondary, "RUNNER_TEMP": str(root),
+            "REVIEW_DIR": str(review), "GITHUB_STEP_SUMMARY": str(step),
+        }
+        activity = b'[{"title":"Generator width 440 pt"},{"title":"private output"}]'
+        with (
+            patch.dict(os.environ, runner),
+            patch("hosted_apple.report", hosted.report),
+            patch("generator_widths.prepare_secondary"),
+            patch("generator_widths.verified_tests", return_value=[secondary]),
+            patch("generator_widths.test_activities", return_value=activity),
+            patch("subprocess.run", return_value=subprocess.CompletedProcess([], 65, b"private output")),
+            patch("sys.stdout", new_callable=io.StringIO) as log,
+        ):
+            self.assertEqual(widths.run_secondary(self.primary, 402, hosted=True), 65)
+        self.assertEqual(list(review.iterdir()), [review / "summary.txt"])
+        self.assertFalse(self.outputs.exists())
+        for summary in (step.read_text(), (review / "summary.txt").read_text()):
+            self.assertIn("Generator width 440 pt", summary)
+            self.assertIn("RealCoffeeiOSUITests passed 3, skipped 0, other 1", summary)
+            self.assertIn("failure=assertion", summary)
+            self.assertIn("xcodebuild exit 65", summary)
+            for value in ("private", ".png", ".mov", ".xcresult", self.secondary):
+                self.assertNotIn(value, summary + log.getvalue())
 
     def test_wrong_primary_destination_cannot_supply_width_or_review(self):
         for code in (0, 65):
@@ -504,7 +591,7 @@ private extension iOSSelectedChipVisibleTests {
             patch.dict(os.environ, SECONDARY=self.secondary, RUNNER_TEMP=str(self.outputs.parent)),
             patch("generator_widths.prepare_secondary"),
             patch("generator_widths.verified_tests", return_value=[secondary]),
-            patch("generator_widths.test_activities", return_value=b"Generator width 440 pt"),
+            patch("generator_widths.test_activities", return_value=b'[{"title":"Generator width 440 pt"}]'),
             patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"private")),
         ):
             self.assertEqual(widths.run_secondary(self.primary, 402), 1)
