@@ -8,6 +8,7 @@ use crate::types::{
 };
 use rc_core::generator::{PassphraseOptions, PasswordOptions};
 use rc_core::model::{
+    API_CREDENTIAL_EXPIRES_NAME, API_CREDENTIAL_MARKER_NAME, API_CREDENTIAL_MARKER_VALUE,
     CredentialDate, NewVaultItem, VaultFido2Credential, VaultField, VaultFolder, VaultItem,
     VaultLogin,
 };
@@ -162,6 +163,24 @@ pub fn assess_password(password: String) -> FfiPasswordAssessment {
 pub fn analyze_vault(items: Vec<FfiVaultItem>) -> FfiWatchtowerReport {
     let core_items: Vec<VaultItem> = items.into_iter().map(VaultItem::from).collect();
     FfiWatchtowerReport::from(&rc_core::watchtower::analyze_vault(&core_items))
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn api_credential_marker_name() -> String {
+    API_CREDENTIAL_MARKER_NAME.to_owned()
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn api_credential_marker_value() -> String {
+    API_CREDENTIAL_MARKER_VALUE.to_owned()
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn api_credential_expires_name() -> String {
+    API_CREDENTIAL_EXPIRES_NAME.to_owned()
 }
 
 #[uniffi::export]

@@ -11,7 +11,8 @@ uniffi::setup_scaffolding!();
 pub use engine::{FfiVaultEngine, new_engine, new_engine_with_device_type};
 pub use error::FfiError;
 pub use functions::{
-    analyze_dotenv, analyze_vault, assert_passkey_credential, assess_password, core_version,
+    analyze_dotenv, analyze_vault, api_credential_expires_name, api_credential_marker_name,
+    api_credential_marker_value, assert_passkey_credential, assess_password, core_version,
     create_passkey_credential, find_matching_passkeys, generate_passphrase, generate_password,
     generate_ssh_key, generate_totp, generate_totp_now, import_ssh_key, matching_items,
     matching_items_with_mode, new_api_credential_item, search_items, search_items_with_options,

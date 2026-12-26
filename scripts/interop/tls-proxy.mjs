@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 
@@ -43,5 +43,15 @@ const server = https.createServer(
 const stop = () => server.close(() => process.exit(0));
 process.on("SIGTERM", stop);
 process.on("SIGINT", stop);
+
+if (process.env.RC_VW_BACKEND === "docker") {
+  const parent = process.ppid;
+  setInterval(() => {
+    if (process.ppid !== parent || !existsSync(certPath)) {
+      server.closeAllConnections();
+      stop();
+    }
+  }, 500).unref();
+}
 
 server.listen(Number(port), "127.0.0.1");

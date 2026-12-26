@@ -112,6 +112,53 @@ struct iOSAuthAndBiometricTests {
 
     @Test
     @MainActor
+    func lockPasswordSubmitIgnoresEmptyAndBusyAttemptsAndUnlocksOnce() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        let password = " synthetic password "
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: password
+        )
+        try await harness.store.lock()
+
+        let auth = AuthViewModel()
+        let lockView = iOSLockView(
+            store: harness.store,
+            authViewModel: auth,
+            lifecycleCoordinator: iOSAppLifecycleCoordinator(store: harness.store)
+        )
+        var unlockCount = 0
+        harness.store.onPromptedUnlock = { unlockCount += 1 }
+        auth.errorMessage = "Previous attempt"
+        await lockView.performPasswordUnlock()
+        #expect(harness.store.status == .locked)
+        #expect(auth.errorMessage == "Previous attempt")
+        #expect(!auth.isLoading)
+
+        auth.unlockPassword = password
+        auth.isLoading = true
+        await lockView.performPasswordUnlock()
+        #expect(harness.store.status == .locked)
+        #expect(auth.isLoading)
+        #expect(auth.errorMessage == "Previous attempt")
+        #expect(unlockCount == 0)
+
+        auth.isLoading = false
+        let go = Task { await lockView.performPasswordUnlock() }
+        let tap = Task { await lockView.performPasswordUnlock() }
+        await go.value
+        await tap.value
+        #expect(harness.store.status == .unlocked)
+        #expect(unlockCount == 1)
+        #expect(auth.unlockPassword.isEmpty)
+        #expect(auth.errorMessage == nil)
+        #expect(!auth.isLoading)
+    }
+
+    @Test
+    @MainActor
     func faceIdReadRefusedForMissingInteractionShowsNoErrorAndKeepsTheAutomaticAttempt() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }

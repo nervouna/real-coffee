@@ -244,6 +244,7 @@ struct iOSVaultListView: View {
                     .id(chip.section)
                 }
             }
+            .contentShape(.interaction, Rectangle())
             .padding(.horizontal, 16)
         }
         .contentMargins(.horizontal, filterBarSectionMargin ?? 0, for: .scrollContent)

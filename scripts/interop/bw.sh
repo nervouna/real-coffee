@@ -24,6 +24,14 @@ if [[ "${ca_cert}" != "${scratch_root}"/* || ! -f "${ca_cert}" ]]; then
 fi
 
 cli_url="${RC_INTEROP_CLI_URL:?bw.sh: RC_INTEROP_CLI_URL must name the TLS proxy URL}"
+if [[ "${RC_VW_BACKEND:-}" == docker ]]; then
+  [[ "${RC_VW_JOB:-}" =~ ^[0-9a-f]{32}$ && "${RC_VW_INSTANCE:-}" =~ ^[0-9a-f]{32}$ ]] || exit 2
+  instance="${scratch_root}/${RC_VW_JOB}/${RC_VW_INSTANCE}"
+  [[ "${RC_INTEROP_SCRATCH}" == "${instance}" && "${appdata_dir}" == "${instance}"/*/bw ]] || exit 2
+  [[ "${ca_cert}" == "${instance}/tls/cert.pem" && ! -L "${ca_cert}" ]] || exit 2
+  [[ "${RC_INTEROP_PROXY_PORT}" =~ ^[0-9]+$ && "${cli_url}" == "https://127.0.0.1:${RC_INTEROP_PROXY_PORT}" ]] || exit 2
+  export NODE_TLS_REJECT_UNAUTHORIZED=1
+fi
 if [[ "${cli_url}" != https://127.0.0.1:* ]]; then
   printf 'bw.sh: RC_INTEROP_CLI_URL must be https://127.0.0.1:<port>\n' >&2
   exit 2

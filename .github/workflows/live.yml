@@ -1,0 +1,63 @@
+name: Live Vaultwarden
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/live.yml"
+      - ".cargo/**"
+      - "Cargo.*"
+      - "crates/**"
+      - "extension/**"
+      - "scripts/**"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/live.yml"
+      - ".cargo/**"
+      - "Cargo.*"
+      - "crates/**"
+      - "extension/**"
+      - "scripts/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        with:
+          persist-credentials: false
+      - name: Check integration
+        run: python3 scripts/vw_hosted.py revision
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Prepare disposable Docker harness
+        run: python3 scripts/vw_hosted.py prepare
+      - name: Test harness lifecycle, isolation and failed startup
+        run: |
+          python3 scripts/vw_hosted.py harness ./scripts/deadline 900 -- \
+            python3 -m unittest discover -s scripts -p 'test_vw_harness.py' -v
+      - name: Run live core, extension WASM and pinned CLI
+        run: |
+          python3 scripts/vw_hosted.py e2e ./scripts/deadline 7200 -- \
+            ./scripts/test-e2e.sh --core --extension --interop
+      - name: Remove disposable state
+        if: always() && steps.checkout.outcome == 'success'
+        timeout-minutes: 3
+        run: python3 scripts/vw_hosted.py cleanup
+      - name: Verify tested revision and checkout
+        if: always() && steps.checkout.outcome == 'success'
+        timeout-minutes: 3
+        run: python3 scripts/vw_hosted.py revision
