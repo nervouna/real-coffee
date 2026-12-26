@@ -4,6 +4,7 @@ import os
 import plistlib
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -1178,6 +1179,64 @@ class WorkflowTests(unittest.TestCase):
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/apple.yml"
         self.macos, ios = workflow.read_text().split("\n  ios:\n", 1)
         self.ios, self.review = ios.split("      - name: Require complete review files\n")
+
+    def test_apple_change_detection_excludes_only_comment_lint(self):
+        changes = self.macos.split("\n  macos:\n", 1)[0]
+        detector = changes.split("      - name: Detect Apple-relevant changes\n", 1)[1]
+        script = textwrap.dedent(detector.split("        run: |\n", 1)[1])
+        lint_files = ("scripts/lint_no_comments.py", "scripts/test_lint_no_comments.py")
+        cases = (
+            (lint_files, "generator=false\nrun=false\n"),
+            ((*lint_files, "apple/RealCoffeeiOS/App.swift"), "generator=false\nrun=true\n"),
+            (("scripts/lint_no_comments.py.extra",), "generator=false\nrun=true\n"),
+            ((".github/workflows/apple.yml",), "generator=true\nrun=true\n"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "output"
+
+            def git(*args):
+                command = [
+                    "git",
+                    "-c", "user.name=Test",
+                    "-c", "user.email=test@example.com",
+                    "-c", "commit.gpgSign=false",
+                    "-c", "core.hooksPath=/dev/null",
+                    *args,
+                ]
+                return subprocess.check_output(command, cwd=root, text=True).strip()
+
+            def detect(base, head, event):
+                output.write_text("")
+                env = {
+                    **os.environ,
+                    "EVENT_NAME": event,
+                    "PR_BASE": base,
+                    "PR_HEAD": head,
+                    "PUSH_BEFORE": base,
+                    "PUSH_AFTER": head,
+                    "GITHUB_OUTPUT": str(output),
+                    "GITHUB_STEP_SUMMARY": str(root / "summary"),
+                }
+                subprocess.run(["bash", "-c", script], cwd=root, env=env, check=True)
+                return output.read_text()
+
+            git("init", "-q")
+            git("commit", "--allow-empty", "-qm", "Base")
+            base = git("rev-parse", "HEAD")
+            for index, (paths, expected) in enumerate(cases):
+                with self.subTest(paths=paths):
+                    for name in paths:
+                        path = root / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(f"{index}\n")
+                    git("add", "--", *paths)
+                    git("commit", "-qm", "Change")
+                    head = git("rev-parse", "HEAD")
+                    self.assertEqual(detect(base, head, "pull_request"), expected)
+                    self.assertEqual(detect(base, head, "push"), expected)
+                    base = head
+            self.assertEqual(detect("0" * 40, base, "push"), "run=true\n")
 
     def test_only_reviewed_synthetic_strips_and_summary_can_be_uploaded(self):
         self.assertEqual(self.review, """        id: review
