@@ -265,15 +265,19 @@ struct iOSAuthAndBiometricTests {
     func twoFactorCodeUsesTheNumberPadOnlyForSixDigitProviders() {
         let input = " 01-a2 34!5678"
         for provider in [FfiTwoFactorProvider.authenticator, .email] {
-            #expect(iOSTwoFactorChallengeSheet.codeKeyboardType(for: provider) == .numberPad)
-            #expect(iOSTwoFactorChallengeSheet.filteredCode(input, for: provider) == "012345")
+            let keyboard = iOSTwoFactorChallengeSheet.codeKeyboardType(for: provider)
+            let code = iOSTwoFactorChallengeSheet.filteredCode(input, for: provider)
+            #expect(keyboard == .numberPad)
+            #expect(code == "012345")
         }
         let otherProviders: [FfiTwoFactorProvider] = [
             .duo, .yubiKey, .u2f, .remember, .organizationDuo, .webAuthn, .recoveryCode, .other(code: 42)
         ]
         for provider in otherProviders {
-            #expect(iOSTwoFactorChallengeSheet.codeKeyboardType(for: provider) == .numbersAndPunctuation)
-            #expect(iOSTwoFactorChallengeSheet.filteredCode(input, for: provider) == input)
+            let keyboard = iOSTwoFactorChallengeSheet.codeKeyboardType(for: provider)
+            let code = iOSTwoFactorChallengeSheet.filteredCode(input, for: provider)
+            #expect(keyboard == .numbersAndPunctuation)
+            #expect(code == input)
         }
     }
 
@@ -291,9 +295,11 @@ struct iOSAuthAndBiometricTests {
             store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults
         )
         auth.twoFactorCode = "12345"
-        #expect(iOSTwoFactorSubmission(auth) == nil)
+        let incomplete = iOSTwoFactorSubmission(auth)
+        #expect(incomplete == nil)
         auth.twoFactorCode = "123456"
-        let queued = try #require(iOSTwoFactorSubmission(auth))
+        let queuedSubmission = iOSTwoFactorSubmission(auth)
+        let queued = try #require(queuedSubmission)
         auth.errorMessage = "Previous attempt"
         sheet.selectProvider(.email)
         #expect(auth.twoFactorCode.isEmpty)
@@ -309,7 +315,8 @@ struct iOSAuthAndBiometricTests {
         await queued.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
         #expect(harness.engine.lastTwoFactorCode == nil)
 
-        let cancelled = try #require(iOSTwoFactorSubmission(auth))
+        let cancelledSubmission = iOSTwoFactorSubmission(auth)
+        let cancelled = try #require(cancelledSubmission)
         auth.cancelTwoFactor()
         await cancelled.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
         #expect(harness.engine.lastTwoFactorCode == nil)
@@ -332,9 +339,11 @@ struct iOSAuthAndBiometricTests {
         #expect(auth.isTwoFactorSheetPresented)
 
         auth.twoFactorCode = "123456"
-        let attempt = try #require(iOSTwoFactorSubmission(auth))
+        let readySubmission = iOSTwoFactorSubmission(auth)
+        let attempt = try #require(readySubmission)
         auth.isLoading = true
-        #expect(iOSTwoFactorSubmission(auth) == nil)
+        let busy = iOSTwoFactorSubmission(auth)
+        #expect(busy == nil)
         await attempt.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
         #expect(harness.store.status == .signedOut)
         #expect(harness.engine.lastTwoFactorCode == nil)

@@ -50,7 +50,37 @@ jobs:
             -resultBundlePath "$RUNNER_TEMP/challenge.xcresult" CODE_SIGNING_ALLOWED=NO \
             > "$RUNNER_TEMP/challenge.log" 2>&1 || status=$?
           grep -E '^Test Case .*iOSTwoFactorSheetTests.*(passed|failed)' "$RUNNER_TEMP/challenge.log" || true
-          grep -Eo '(iOSSignInView|iOSTwoFactorSheetTests|iOSAuthAndBiometricTests)\.swift:[0-9]+(:[0-9]+)?: error:' "$RUNNER_TEMP/challenge.log" || true
+          if [[ "$status" != 0 ]]; then
+            python3 - "$RUNNER_TEMP/challenge.log" <<'PYTHON'
+          import re
+          import sys
+          from pathlib import Path
+
+          log = Path(sys.argv[1]).read_text(errors="replace")
+          log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+          location = r"(?:\w{1,90}\.swift|macro expansion #\w+):[0-9]+(?::[0-9]+)?"
+          categories = (
+              "cannot convert", "ambiguous", "cannot infer", "cannot find", "cannot be used",
+              "has no member", "is inaccessible", "unavailable", "could not be inferred",
+              "no exact matches", "does not conform", "missing argument", "extra argument",
+              "initialization", "cannot be referenced", "cannot be mutated", "type-check",
+              "main actor-isolated", "nonisolated", "Sendable", "escaping closure",
+              "must be initialized", "requires explicit", "macro expansion", "in expansion of macro",
+              "unable to resolve", "linker command failed", "Undefined symbols", "failed to launch",
+              "failed to install", "failed to build", "building for", "timed out", "crashed",
+          )
+          messages = set()
+          for line in log.splitlines():
+              if "error:" not in line and "in expansion of macro" not in line:
+                  continue
+              match = re.search(location, line)
+              source = match[0] if match else "build"
+              hits = [word for word in categories if word.lower() in line.lower()]
+              messages.add(f"{source} diagnosis: {', '.join(hits) or 'unknown'}")
+          for message in sorted(messages)[:40]:
+              print(message)
+          PYTHON
+          fi
           exit "$status"
       - name: Select only the four synthetic sheet screenshots
         run: |
