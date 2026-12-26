@@ -117,10 +117,11 @@ struct iOSSettingsView: View {
                         if autoFillHelper.isRefreshing && !autoFillHelper.hasCheckedStatus {
                             ProgressView()
                         } else {
-                            Label(
-                                autoFillHelper.isEnabled ? "Enabled" : "Not Enabled",
-                                systemImage: autoFillHelper.isEnabled ? "checkmark.circle.fill" : "exclamationmark.circle"
-                            )
+                            HStack {
+                                Image(systemName: autoFillHelper.isEnabled ? "checkmark.circle.fill" : "exclamationmark.circle")
+                                    .accessibilityHidden(true)
+                                Text(autoFillHelper.isEnabled ? "Enabled" : "Not Enabled")
+                            }
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(autoFillHelper.isEnabled ? .green : .orange)
                         }
