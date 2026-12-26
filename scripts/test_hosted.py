@@ -262,6 +262,7 @@ class ResultTests(unittest.TestCase):
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() {}
     class var enabled: Bool { true }
     func testPassphraseControlsStayPutAcrossRegenerations() {}
+    func testOutputAndActionsStayPinnedAboveOptions() {}
     private final class Helper {}
     func testSliderPositionHoldsWhileTheSliderIsDragged() {}
 }
@@ -417,7 +418,7 @@ private extension iOSSelectedChipVisibleTests {
                     return subprocess.CompletedProcess([], other, b"private")
 
                 build.side_effect = execute
-                activities.side_effect = [b"[]"] + [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
+                activities.side_effect = [b"[]"] + [b"Generator width 402 pt"] * 4 + [b"Generator width 440 pt"] * 4
                 self.assertEqual(widths.dispatch(["--hosted"]), first or other)
                 prepare.assert_called_once()
                 self.assertEqual(len(results), 2)
@@ -426,7 +427,7 @@ private extension iOSSelectedChipVisibleTests {
                 self.assertFalse(results[1].exists())
                 self.assertEqual([call.args[0][-1] for call in collect.call_args_list], results)
                 self.assertEqual(activities.call_args_list[0], call(primary, widths.FILTER_EDGE_CASE))
-                self.assertEqual([call.args[0] for call in activities.call_args_list[1:]], [primary] * 3 + [results[1]] * 3)
+                self.assertEqual([call.args[0] for call in activities.call_args_list[1:]], [primary] * 4 + [results[1]] * 4)
                 self.assertEqual(self.outputs.read_text().splitlines(), ["review=true", "width=402"])
                 self.assertIn(f"xcodebuild exit {first}", log.getvalue())
                 self.assertIn(f"xcodebuild exit {other}", log.getvalue())

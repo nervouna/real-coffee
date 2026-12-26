@@ -49,7 +49,9 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          files="$(git diff --name-only --no-renames "${from}" "${to}")"
+          files="$(git diff --name-only --no-renames "${from}" "${to}" -- \
+            ':(top,exclude,literal)scripts/lint_no_comments.py' \
+            ':(top,exclude,literal)scripts/test_lint_no_comments.py')"
           if grep -Eq '^(apple/.*Generator|crates/.*generator|scripts/(check|generator_widths\.py)$|\.github/workflows/apple\.yml$)' <<< "${files}"; then
             echo "generator=true" >> "$GITHUB_OUTPUT"
           else

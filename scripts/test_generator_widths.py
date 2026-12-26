@@ -4,6 +4,7 @@ import os
 import plistlib
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -59,6 +60,7 @@ class CaseDiscoveryTests(unittest.TestCase):
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {}
     class var enabled: Bool { true }
     func testPassphraseControlsStayPutAcrossRegenerations() {}
+    func testOutputAndActionsStayPinnedAboveOptions() {}
     private final class Helper {}
     @MainActor func testSliderPositionHoldsWhileTheSliderIsDragged() {}
 }
@@ -86,6 +88,7 @@ extension AdditionalTests {
             "iOSGeneratorStableLayoutTests/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()",
             "iOSGeneratorStableLayoutTests/testPassphraseControlsStayPutAcrossRegenerations()",
             "iOSGeneratorStableLayoutTests/testSliderPositionHoldsWhileTheSliderIsDragged()",
+            "iOSGeneratorStableLayoutTests/testOutputAndActionsStayPinnedAboveOptions()",
         }
         self.assertEqual(widths.REQUIRED, generators)
         self.assertLessEqual(generators, cases)
@@ -1177,6 +1180,64 @@ class WorkflowTests(unittest.TestCase):
         self.macos, ios = workflow.read_text().split("\n  ios:\n", 1)
         self.ios, self.review = ios.split("      - name: Require complete review files\n")
 
+    def test_apple_change_detection_excludes_only_comment_lint(self):
+        changes = self.macos.split("\n  macos:\n", 1)[0]
+        detector = changes.split("      - name: Detect Apple-relevant changes\n", 1)[1]
+        script = textwrap.dedent(detector.split("        run: |\n", 1)[1])
+        lint_files = ("scripts/lint_no_comments.py", "scripts/test_lint_no_comments.py")
+        cases = (
+            (lint_files, "generator=false\nrun=false\n"),
+            ((*lint_files, "apple/RealCoffeeiOS/App.swift"), "generator=false\nrun=true\n"),
+            (("scripts/lint_no_comments.py.extra",), "generator=false\nrun=true\n"),
+            ((".github/workflows/apple.yml",), "generator=true\nrun=true\n"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "output"
+
+            def git(*args):
+                command = [
+                    "git",
+                    "-c", "user.name=Test",
+                    "-c", "user.email=test@example.com",
+                    "-c", "commit.gpgSign=false",
+                    "-c", "core.hooksPath=/dev/null",
+                    *args,
+                ]
+                return subprocess.check_output(command, cwd=root, text=True).strip()
+
+            def detect(base, head, event):
+                output.write_text("")
+                env = {
+                    **os.environ,
+                    "EVENT_NAME": event,
+                    "PR_BASE": base,
+                    "PR_HEAD": head,
+                    "PUSH_BEFORE": base,
+                    "PUSH_AFTER": head,
+                    "GITHUB_OUTPUT": str(output),
+                    "GITHUB_STEP_SUMMARY": str(root / "summary"),
+                }
+                subprocess.run(["bash", "-c", script], cwd=root, env=env, check=True)
+                return output.read_text()
+
+            git("init", "-q")
+            git("commit", "--allow-empty", "-qm", "Base")
+            base = git("rev-parse", "HEAD")
+            for index, (paths, expected) in enumerate(cases):
+                with self.subTest(paths=paths):
+                    for name in paths:
+                        path = root / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(f"{index}\n")
+                    git("add", "--", *paths)
+                    git("commit", "-qm", "Change")
+                    head = git("rev-parse", "HEAD")
+                    self.assertEqual(detect(base, head, "pull_request"), expected)
+                    self.assertEqual(detect(base, head, "push"), expected)
+                    base = head
+            self.assertEqual(detect("0" * 40, base, "push"), "run=true\n")
+
     def test_only_reviewed_synthetic_strips_and_summary_can_be_uploaded(self):
         self.assertEqual(self.review, """        id: review
         if: ${{ !cancelled() && steps.kit.outcome == 'success' && steps.revision.outcome == 'success' }}
@@ -1312,7 +1373,7 @@ class SecondaryBuildTests(unittest.TestCase):
         self.sleep = stack.enter_context(patch.object(widths.time, "sleep"))
         stack.enter_context(patch.object(widths.subprocess, "run", side_effect=self.execute))
         stack.enter_context(patch.object(widths.subprocess, "check_output", side_effect=self.evidence))
-        activities = [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
+        activities = [b"Generator width 402 pt"] * 4 + [b"Generator width 440 pt"] * 4
         stack.enter_context(patch.object(widths, "test_activities", side_effect=activities))
 
     def tearDown(self):
@@ -1830,7 +1891,7 @@ class DestinationTests(unittest.TestCase):
         result["testNodes"].append(kit_bundle())
         self.assertEqual(self.app(result, primary=False)[0], 1)
 
-    def test_secondary_requires_only_the_three_generator_cases_once_each(self):
+    def test_secondary_requires_only_the_four_generator_cases_once_each(self):
         for fault in ("skip", "duplicate", "missing", "extra", "other bundle"):
             with self.subTest(fault=fault):
                 result = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
@@ -1884,7 +1945,7 @@ class TwoPhoneReportTests(unittest.TestCase):
             subprocess.CompletedProcess([], secondary, stdout=b"private output"),
         ]
         results = [self.results(cases, self.case if failed else None), self.results(widths.REQUIRED)]
-        activities = [motion] + [b"Generator width 402 pt"] * 3 + [b"Generator width 440 pt"] * 3
+        activities = [motion] + [b"Generator width 402 pt"] * 4 + [b"Generator width 440 pt"] * 4
 
         def build(command, **kwargs):
             command[command.index("-resultBundlePath") + 1].mkdir()

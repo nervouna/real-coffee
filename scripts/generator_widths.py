@@ -50,13 +50,15 @@ GENERATOR = "iOSGeneratorStableLayoutTests"
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 PASSPHRASE_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
 SLIDER_CASE = f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()"
-REQUIRED = {LENGTH_CASE, PASSPHRASE_CASE, SLIDER_CASE}
+PINNED_CASE = f"{GENERATOR}/testOutputAndActionsStayPinnedAboveOptions()"
+REQUIRED = {LENGTH_CASE, PASSPHRASE_CASE, SLIDER_CASE, PINNED_CASE}
 PHASES = {
     LENGTH_CASE: (
         "length",
         rb"controls|minimum|maximum|press|measure|correct|regenerate-(?:[1-9]|1[0-9]|20)|complete",
     ),
     PASSPHRASE_CASE: ("passphrase", rb"controls|regenerate-(?:[1-9]|1[0-9]|20)|complete"),
+    PINNED_CASE: ("pinned", rb"controls|complete"),
     SLIDER_CASE: (
         "slider",
         rb"controls|discover|initial-drag|measure|correct|taps|remeasure|no-correction|minimum-ready|drag-[048]|complete",
