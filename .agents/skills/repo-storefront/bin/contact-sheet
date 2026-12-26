@@ -1,0 +1,51 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pillow"]
+# ///
+"""Tile images into one labelled sheet, to review banners or screenshots in a single look.
+
+Usage: contact-sheet <out.jpg> <image>... [--cols 2] [--width 640]
+
+Each tile is scaled to --width and labelled with its path (the last two parts).
+"""
+import argparse
+import pathlib
+
+from PIL import Image, ImageDraw, ImageFont
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("out")
+    ap.add_argument("images", nargs="+")
+    ap.add_argument("--cols", type=int, default=2)
+    ap.add_argument("--width", type=int, default=640)
+    a = ap.parse_args()
+
+    label_h, pad = 28, 12
+    tiles = []
+    for p in a.images:
+        im = Image.open(p).convert("RGB")
+        im = im.resize((a.width, round(im.height * a.width / im.width)), Image.LANCZOS)
+        tiles.append(("/".join(pathlib.Path(p).parts[-2:]), im))
+    tile_h = max(im.height for _, im in tiles) + label_h
+    cols = min(a.cols, len(tiles))
+    rows = -(-len(tiles) // cols)
+    sheet = Image.new("RGB", (cols * (a.width + pad) + pad, rows * (tile_h + pad) + pad), "#f2f2f2")
+    draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.load_default(size=16)
+    except TypeError:  # Pillow < 10.1
+        font = ImageFont.load_default()
+    for i, (label, im) in enumerate(tiles):
+        x = pad + (i % cols) * (a.width + pad)
+        y = pad + (i // cols) * (tile_h + pad)
+        draw.text((x, y + 4), label, fill="#333333", font=font)
+        sheet.paste(im, (x, y + label_h))
+    sheet.save(a.out, quality=88)
+    print(a.out)
+
+
+if __name__ == "__main__":
+    main()

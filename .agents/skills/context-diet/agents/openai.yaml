@@ -1,0 +1,6 @@
+interface:
+  display_name: "context-diet"
+  short_description: "Turn agent instructions into checks and ablation-test the rest"
+  default_prompt: "Use $context-diet to audit this repository's agent instructions, skills and docs, move what can be enforced into lints and tests, and run a blind ablation on what is left."
+policy:
+  allow_implicit_invocation: true
