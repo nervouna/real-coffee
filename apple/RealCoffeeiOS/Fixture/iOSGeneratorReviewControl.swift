@@ -325,10 +325,9 @@ private enum GeneratorReviewPlane {
             }
         }
         try verifySource()
-        guard let restored = pixels(window, in: padded),
-              restored.cropped(margin: band) == reference.cropped(margin: band) else { throw Failure.restored }
+        guard let restored = pixels(window, in: padded) else { throw Failure.restored }
         try verifySource()
-        let (raster, ink) = try isolated.get()
+        let (raster, ink) = try reference.validatedCapture(isolated, restored: restored, margin: band)
         guard let compressed = compress(raster) else { throw Failure.encode }
         let nativeInk = ink.offsetBy(dx: padded.minX, dy: padded.minY)
         return Capture(raster: compressed, frame: coordinates(frame), ink: coordinates(nativeInk), list: coordinates(list))
@@ -397,6 +396,7 @@ private enum GeneratorReviewPlane {
             }
             return false
         }
+        let backgrounds = path.map { ($0.0, $0.0.backgroundColor) }
         let position = surface.convert(surface.bounds, to: root)
         let traits = surface.traitCollection
         let tint = surface.tintColor
@@ -411,6 +411,7 @@ private enum GeneratorReviewPlane {
             withoutAnimations {
                 surface.layer.isHidden = false
                 plate.removeFromSuperlayer()
+                for (layer, color) in backgrounds { layer.backgroundColor = color }
                 for layer in siblings { layer.isHidden = false }
             }
         }
@@ -426,6 +427,7 @@ private enum GeneratorReviewPlane {
         func render(_ color: UIColor, hidden: Bool) throws -> Raster {
             withoutAnimations {
                 plate.backgroundColor = color.cgColor
+                for (layer, _) in backgrounds { layer.backgroundColor = color.cgColor }
                 surface.layer.isHidden = hidden
             }
             try verify(hidden: hidden)
@@ -560,16 +562,20 @@ private enum GeneratorReviewPlane {
             layer.backgroundColor = UIColor.green.cgColor
         }
         let foreign = (parent.layer.sublayers ?? []).filter { $0 !== backdrop.layer }
+        let originalColor = parent.layer.backgroundColor
         let probe = CGRect(x: 29, y: 32, width: 7, height: 5)
         let source = try? isolatedPixels(backdrop, surface: surface, excluding: obstruction, in: parent, margin: 0) {
-            guard foreign.allSatisfy({ $0.isHidden }) else { return nil }
+            guard foreign.allSatisfy({ $0.isHidden }),
+                  let plate = backdrop.layer.sublayers?.first,
+                  parent.layer.backgroundColor == plate.backgroundColor else { return nil }
             return pixels(in: probe) { context in
                 context.translateBy(x: -probe.minX / 3, y: -probe.minY / 3)
                 parent.layer.render(in: context)
                 return true
             }
         }
-        guard foreign.allSatisfy({ !$0.isHidden }), ownsContent(backdrop, surface: surface) else { return false }
+        guard foreign.allSatisfy({ !$0.isHidden }), ownsContent(backdrop, surface: surface),
+              parent.layer.backgroundColor == originalColor else { return false }
         var drewUnsafeSource = false
         let unsafe = try? isolatedPixels(backdrop, surface: surface, excluding: surface, in: parent, margin: 0) {
             drewUnsafeSource = true
@@ -582,7 +588,8 @@ private enum GeneratorReviewPlane {
             return Raster(data: Data(repeating: 255, count: 140), width: 7, height: 5)
         }
         extra.removeFromSuperlayer()
-        guard invalid == nil, !surface.layer.isHidden, foreign.allSatisfy({ !$0.isHidden }),
+        guard invalid == nil, !surface.layer.isHidden, parent.layer.backgroundColor == originalColor,
+              foreign.allSatisfy({ !$0.isHidden }),
               ownsContent(backdrop, surface: surface) else { return false }
         let whiteLine = Data(repeating: 255, count: 28)
         let blackCenter = Data([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
@@ -635,6 +642,22 @@ private enum GeneratorReviewPlane {
         guard let (sample, ink) = try? isolated.verified(margin: 1, reference: reference, withoutControl: omitted,
                                                          light: empty, dark: dark),
               sample == host, ink == CGRect(x: 2, y: 1, width: 3, height: 1) else { return false }
+        let matchingIsolates = Result {
+            try isolated.verified(margin: 1, reference: isolated, withoutControl: empty, light: empty, dark: dark)
+        }
+        func captureFailure(_ original: Raster, restored: Raster) -> Failure? {
+            do {
+                _ = try original.validatedCapture(matchingIsolates, restored: restored, margin: 1)
+                return nil
+            } catch {
+                return error as? Failure
+            }
+        }
+        guard let live = try? reference.validatedCapture(matchingIsolates, restored: reference, margin: 1),
+              live.0 == host, live.1 == ink,
+              captureFailure(obstructedInk, restored: obstructedInk) == .ink,
+              captureFailure(changedInterior, restored: changedInterior) == .ink,
+              captureFailure(reference, restored: changedPadding) == .restored else { return false }
         return failure(empty, reference: reference, omitted: omitted) == .empty
             && failure(overflow, reference: reference, omitted: omitted) == .overflow
             && failure(edgeInk, reference: reference, omitted: omitted) == .overflow
@@ -676,6 +699,27 @@ private enum GeneratorReviewPlane {
             }
             let result = Raster(data: clean, width: width, height: height)
             return (result.cropped(margin: margin), ink)
+        }
+
+        func validatedCapture(
+            _ isolated: Result<(Data, CGRect), any Error>, restored: Raster, margin: Int
+        ) throws -> (Data, CGRect) {
+            guard restored.width == width, restored.height == height else { throw Failure.restored }
+            let original = cropped(margin: margin)
+            guard restored.cropped(margin: margin) == original else { throw Failure.restored }
+            let (pixels, ink) = try isolated.get()
+            let rowWidth = width - 2 * margin
+            let interior = CGRect(x: margin, y: margin, width: rowWidth, height: height - 2 * margin)
+            guard pixels.count == original.count, !ink.isEmpty, ink == ink.integral, interior.contains(ink)
+            else { throw Failure.overflow }
+            let left = Int(ink.minX) - margin
+            let span = 4 * Int(ink.width)
+            for row in Int(ink.minY)..<Int(ink.maxY) {
+                let start = 4 * ((row - margin) * rowWidth + left)
+                let range = start..<start + span
+                guard pixels[range] == original[range] else { throw Failure.ink }
+            }
+            return (pixels, ink)
         }
 
         private func sameMargin(as other: Raster, margin: Int) -> Bool {
