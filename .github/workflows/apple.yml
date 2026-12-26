@@ -52,7 +52,7 @@ jobs:
           files="$(git diff --name-only --no-renames "${from}" "${to}" -- \
             ':(top,exclude,literal)scripts/lint_no_comments.py' \
             ':(top,exclude,literal)scripts/test_lint_no_comments.py')"
-          if grep -Eq '^(apple/.*Generator|crates/.*generator|scripts/(check|generator_widths\.py)$|\.github/workflows/apple\.yml$)' <<< "${files}"; then
+          if grep -Eq '^(apple/.*Generator|crates/.*generator|scripts/(check|deadline|(test_)?(generator_widths|hosted)\.py|hosted_apple\.py)$|\.github/workflows/apple\.yml$)' <<< "${files}"; then
             echo "generator=true" >> "$GITHUB_OUTPUT"
           else
             echo "generator=false" >> "$GITHUB_OUTPUT"
