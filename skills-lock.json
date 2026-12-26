@@ -1,8 +1,8 @@
 {
   "skills": {
     "agent-guard": {
-      "commit": "c434342d1acd9c33dead1c36b1072d1459d9c2c8",
-      "computedHash": "91dc9c349b9271667349c4b87f0b42c29a40322253dd8421f9148a686d513d5f",
+      "commit": "f86bbc95e58f2030e940cc54614ee29fb6179274",
+      "computedHash": "1d59361a4f76b7b331d79dd98b6d3fbfd8cbc73677d825f0016a70d6854ffee7",
       "skillPath": "skills/agent-guard/SKILL.md",
       "source": "nervouna/agent-workflows",
       "sourceType": "github"

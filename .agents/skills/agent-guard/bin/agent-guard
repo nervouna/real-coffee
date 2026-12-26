@@ -681,9 +681,6 @@ def rule_mode(rule, conf):
     return DEFAULT_MODE
 
 
-SECRET_ASSIGNMENT = re.compile(r"\b([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Za-z0-9_]*=)\S+", re.I)
-
-
 def log(entry):
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
@@ -728,15 +725,14 @@ def cmd_hook(args):
             if mode == "off":
                 continue
             log({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "agent": agent, "rule": f.rule, "mode": mode,
-                 "decision": "refused" if mode == "enforce" else "observed", "summary": f.summary,
-                 "cwd": cwd, "command": SECRET_ASSIGNMENT.sub(r"\1***", command)[:2000]})
+                 "decision": "refused" if mode == "enforce" else "observed"})
             if mode == "enforce":
                 refused.append(f)
         if not refused:
             return 0
         reason = "\n\n".join(f.message for f in refused)
-    except Exception as e:  # never get in the way because of a guard bug
-        log({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "agent": agent, "error": repr(e)[:500]})
+    except Exception:  # never get in the way because of a guard bug
+        log({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "agent": agent, "error": True})
         return 0
     if agent == "agy":
         print(json.dumps({"decision": "deny", "reason": reason}))
@@ -811,10 +807,10 @@ def cmd_log(args):
         except ValueError:
             continue
         if "error" in e:
-            print("%s  %-6s error %s" % (e.get("time", "?"), e.get("agent", "?"), e["error"]))
+            print("%s  %-6s error" % (e.get("time", "?"), e.get("agent", "?")))
         else:
-            print("%s  %-6s %-8s %-13s %s" % (e.get("time", "?"), e.get("agent", "?"), e.get("decision", "?"),
-                                               e.get("rule", "?"), e.get("summary", "")))
+            print("%s  %-6s %-8s %s" % (e.get("time", "?"), e.get("agent", "?"), e.get("decision", "?"),
+                                        e.get("rule", "?")))
     return 0
 
 

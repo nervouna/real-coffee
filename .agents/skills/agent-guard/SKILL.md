@@ -40,7 +40,7 @@ Files (`AGENT_GUARD_CONFIG_DIR` and `AGENT_GUARD_STATE_DIR` move the folders):
 
 - `${XDG_CONFIG_HOME:-~/.config}/agent-guard/config`: `mode=observe`, `mode.<rule>=enforce`, `#` comments.
 - `${XDG_CONFIG_HOME:-~/.config}/agent-guard/simulators`: the simulators agents may use, one `<UDID> <name>` per line, `#` comments. Other tools may read it too, for example to know which simulators to keep.
-- `${XDG_STATE_HOME:-~/.local/state}/agent-guard/log.jsonl`: one JSON object per finding (`time`, `agent`, `rule`, `mode`, `decision`, `summary`, `cwd`, `command`), values of `*KEY*`/`*TOKEN*`/`*SECRET*`/`*PASSWORD*` assignments masked.
+- `${XDG_STATE_HOME:-~/.local/state}/agent-guard/log.jsonl`: one JSON object per finding (`time`, `agent`, `rule`, `mode`, `decision`).
 
 A bug in the guard never blocks a command: on any error it lets the command through and logs the error.
 

@@ -233,6 +233,11 @@ rm -f "$CONF/config"
 check allow "$HOME" "cp ~/.zshrc ~/.zshrc.bak"
 check allow "$HOME" "SECRET_TOKEN=abc123 cp ~/.zshrc ~/.zshrc.bak"
 grep -q abc123 "$LOG" && bad "the log keeps a secret assignment" || ok
+check allow "$HOME" "PASSWORD='fixture quoted value' xcrun simctl create t X Y"
+jq -se 'last | .rule == "simctl-create" and (keys == ["agent", "decision", "mode", "rule", "time"])' \
+  "$LOG" >/dev/null && ok || bad "log entry retains command details"
+printf '%s\n' '{"summary":"private fixture","rule":"config-backup"}' '{"error":"private fixture"}' >> "$LOG"
+"$GUARD" log | grep -q 'private fixture' && bad "log displays old command details" || ok
 "$GUARD" mode enforce --rule simctl-create >/dev/null
 "$GUARD" mode observe >/dev/null
 [ "$("$GUARD" mode | awk '$1 == "simctl-create" {print $2}')" = enforce ] && ok || bad "mode --rule is not kept"
