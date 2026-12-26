@@ -1,0 +1,54 @@
+include: project.yml
+name: HostedMenu
+targets:
+  HostedMenuHost:
+    type: application
+    platform: macOS
+    sources:
+      - path: HostedMenuHost
+      - path: RealCoffeeAppTests/TestSupport.swift
+      - path: RealCoffeeApp/ViewModels/ApiCredentialPresentation.swift
+      - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
+      - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift
+      - path: RealCoffeeApp/ViewModels/LargeTypeField.swift
+      - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
+      - path: RealCoffeeApp/Views/GeneratorView.swift
+      - path: RealCoffeeApp/Views/ItemDetailView.swift
+      - path: RealCoffeeApp/Views/MoveToTrashConfirmation.swift
+      - path: RealCoffeeApp/Views/RomanOnlyInput.swift
+    dependencies:
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT).menu
+        GENERATE_INFOPLIST_FILE: YES
+  HostedMenuTests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources:
+      - path: HostedMenuTests
+      - path: HostedMenuHost/MenuRun.swift
+    dependencies:
+      - target: HostedMenuHost
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT).menu.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  HostedMenu:
+    build:
+      targets:
+        HostedMenuHost: all
+        HostedMenuTests: [test]
+    test:
+      targets:
+        - HostedMenuTests
+      environmentVariables:
+        GITHUB_ACTIONS: "${GITHUB_ACTIONS}"
+        GITHUB_REPOSITORY: "${GITHUB_REPOSITORY}"
+        GITHUB_JOB: "${GITHUB_JOB}"
+        RUNNER_ENVIRONMENT: "${RUNNER_ENVIRONMENT}"
+        RUNNER_TEMP: "${RUNNER_TEMP}"
+        RUNNER_OS: "${RUNNER_OS}"
+        RC_MENU_INPUT: "${RC_MENU_INPUT}"
+        RC_MENU_DIRECTORY: "${RC_MENU_DIRECTORY}"

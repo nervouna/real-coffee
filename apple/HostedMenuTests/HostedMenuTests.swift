@@ -1,0 +1,489 @@
+import AppKit
+import XCTest
+
+final class HostedMenuTests: XCTestCase {
+    @MainActor
+    func testSecondaryInput() throws {
+        continueAfterFailure = false
+        let environment = ProcessInfo.processInfo.environment
+        let executable = try XCTUnwrap(Bundle.main.executableURL)
+        let run = try XCTUnwrap(MenuRun(environment: environment, executable: executable))
+        for key in Array(MenuRun.requirements.keys) + ["RUNNER_TEMP", "RC_MENU_DIRECTORY"] {
+            var missing = environment
+            missing.removeValue(forKey: key)
+            XCTAssertNil(MenuRun(environment: missing, executable: executable))
+        }
+        var local = environment
+        local["RUNNER_ENVIRONMENT"] = "self-hosted"
+        XCTAssertNil(MenuRun(environment: local, executable: executable))
+        XCTAssertNil(MenuRun(environment: environment, executable: URL(filePath: "/Applications/Local")))
+        try run.report("RC_MENU prerequisites refused-unsafe-input")
+
+        let app = XCUIApplication()
+        app.launchEnvironment = environment.filter { key, _ in
+            MenuRun.requirements[key] != nil || key == "RUNNER_TEMP" || key == "RC_MENU_DIRECTORY"
+        }
+        let forwarded = try XCTUnwrap(MenuRun(environment: app.launchEnvironment, executable: executable))
+        XCTAssertEqual(forwarded.root, run.root)
+        addTeardownBlock {
+            let terminated = await MainActor.run {
+                app.terminate()
+                return app.wait(for: .notRunning, timeout: 5)
+            }
+            XCTAssertTrue(terminated)
+            if terminated {
+                try run.report("RC_MENU host terminated")
+            }
+        }
+        try run.report("RC_MENU host launching")
+        app.launch()
+        try run.report("RC_MENU host launched")
+        let window = app.windows[run.title]
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        try run.report("RC_MENU window located")
+        let probe = MenuProbe(run: run, app: app, window: window)
+        try probe.measure()
+    }
+}
+
+@MainActor
+private struct MenuProbe {
+    private enum InputError: Error {
+        case focusLost
+        case wrongWindow
+        case unsafeTarget
+        case missedClick
+        case unexpectedMenu
+    }
+
+    let run: MenuRun
+    let app: XCUIApplication
+    let window: XCUIElement
+
+    func measure() throws {
+        try run.report("RC_MENU receipt checking")
+        let initial = try requireFocus()
+        try run.report("RC_MENU receipt received")
+        XCTAssertEqual(initial.count, 0)
+        XCTAssertEqual(initial.menuStarts, 0)
+        XCTAssertEqual(initial.menuEnds, 0)
+        try run.report("RC_MENU host focused")
+        try run.report("RC_MENU username locating")
+        let username = try textFrame("Username")
+        try run.report("RC_MENU username located")
+        var previous = try click("username", at: username.center, after: initial, expectedLargeType: false)
+        for state in ["masked", "revealed"] {
+            try run.report("RC_MENU \(state) locating")
+            let label = try textFrame("Password")
+            let value = try textFrame(state == "masked" ? "••••••••••••" : MenuRun.password)
+            XCTAssertLessThan(label.midY, value.minY)
+            XCTAssertLessThan(abs(label.minX - value.minX), 12)
+            let row = label.union(value)
+            let buttons = window.buttons.allElementsBoundByIndex.filter {
+                let frame = $0.frame
+                return frame.minX > row.maxX && abs(frame.midY - row.midY) < 8
+            }.sorted { $0.frame.minX < $1.frame.minX }
+            XCTAssertEqual(buttons.count, 2)
+            let eye = try XCTUnwrap(buttons.first)
+            let copy = try XCTUnwrap(buttons.last)
+            XCTAssertLessThan(eye.frame.maxX, copy.frame.minX)
+            XCTAssertTrue(eye.isHittable)
+            let eyeFrame = eye.frame
+            XCTAssertGreaterThan(eye.frame.minX - row.maxX, 40)
+            let gap = CGPoint(x: (row.maxX + eye.frame.minX) / 2, y: row.midY)
+            previous = try click("\(state)-label", at: label.center, after: previous, expectedLargeType: true)
+            previous = try click("\(state)-value", at: value.center, after: previous)
+            previous = try click("\(state)-gap", at: gap, after: previous)
+            if state == "masked" {
+                _ = try requireFocus()
+                guard eye.isHittable, eye.frame == eyeFrame, window.frame.contains(eyeFrame) else {
+                    try run.report("RC_MENU host unsafe-target")
+                    throw InputError.unsafeTarget
+                }
+                previous = try requireIdle(after: previous)
+                eye.click()
+            }
+        }
+    }
+
+    private func textFrame(_ text: String) throws -> CGRect {
+        let match = NSPredicate(format: "value == %@ OR label == %@ OR title == %@", text, text, text)
+        let element = window.descendants(matching: .any).matching(match).firstMatch
+        XCTAssertTrue(element.waitForExistence(timeout: 5))
+        let frame = element.frame
+        XCTAssertTrue(window.frame.contains(frame))
+        XCTAssertGreaterThan(frame.width, 8)
+        XCTAssertGreaterThan(frame.height, 8)
+        return frame
+    }
+
+    private func requireFocus() throws -> MenuReceipt {
+        guard window.exists, window.title == run.title else {
+            try run.report("RC_MENU window mismatch")
+            throw InputError.wrongWindow
+        }
+        guard app.state == .runningForeground else {
+            try run.report("RC_MENU host background")
+            throw InputError.focusLost
+        }
+        return try focusedReceipt()
+    }
+
+    private func focusedReceipt() throws -> MenuReceipt {
+        let receipt: MenuReceipt
+        do {
+            receipt = try run.receipt()
+        } catch {
+            try run.report("RC_MENU receipt unavailable")
+            throw error
+        }
+        guard receipt.focused else {
+            try run.report("RC_MENU host focus-lost")
+            throw InputError.focusLost
+        }
+        return receipt
+    }
+
+    private var hasHittableMenu: Bool {
+        let menus = app.menus.allElementsBoundByAccessibilityElement
+        if menus.contains(where: { $0.isHittable }) {
+            return true
+        }
+        return app.menuItems.allElementsBoundByAccessibilityElement.contains { $0.isHittable }
+    }
+
+    private func requireIdle(after previous: MenuReceipt, escapeSentAt: UInt64? = nil) throws -> MenuReceipt {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while true {
+            let state = try focusedReceipt()
+            guard state.count == previous.count, state.menuStarts == previous.menuStarts else {
+                try run.report("RC_MENU host interaction-changed")
+                throw InputError.unexpectedMenu
+            }
+            if state.menuEnds == previous.menuStarts && !hasHittableMenu {
+                let verified = try requireFocus()
+                guard escapeSentAt == nil || ContinuousClock.now < deadline else {
+                    try run.report("RC_MENU host dismissal-timeout")
+                    throw InputError.unexpectedMenu
+                }
+                guard verified.count == previous.count, verified.menuStarts == previous.menuStarts,
+                      verified.menuEnds == previous.menuStarts else {
+                    try run.report("RC_MENU host interaction-changed")
+                    throw InputError.unexpectedMenu
+                }
+                if let escapeSentAt, verified.endedAt < escapeSentAt {
+                    try run.report("RC_MENU host tracking-ended")
+                    throw InputError.unexpectedMenu
+                }
+                return verified
+            }
+            guard escapeSentAt != nil, ContinuousClock.now < deadline else {
+                if state.menuEnds != previous.menuStarts {
+                    try run.report("RC_MENU host tracking-active")
+                } else {
+                    try run.report("RC_MENU host popup-visible")
+                }
+                throw InputError.unexpectedMenu
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
+    private func isTracking(_ state: MenuReceipt, after previous: MenuReceipt) throws -> Bool {
+        guard state.count == previous.count + 1 else {
+            try run.report("RC_MENU host interaction-changed")
+            throw InputError.unexpectedMenu
+        }
+        if state.menuStarts == previous.menuStarts && state.menuEnds == previous.menuEnds {
+            return false
+        }
+        guard state.menuStarts == previous.menuStarts + 1, state.trackingClick == state.count else {
+            try run.report("RC_MENU host interaction-changed")
+            throw InputError.unexpectedMenu
+        }
+        guard state.menuEnds == previous.menuEnds else {
+            try run.report("RC_MENU host tracking-ended")
+            throw InputError.unexpectedMenu
+        }
+        return true
+    }
+
+    private func descendants(
+        _ type: XCUIElement.ElementType, in node: any XCUIElementSnapshot
+    ) -> [any XCUIElementSnapshot] {
+        var matches: [any XCUIElementSnapshot] = []
+        for child in node.children {
+            if child.elementType == type {
+                matches.append(child)
+            }
+            matches.append(contentsOf: descendants(type, in: child))
+        }
+        return matches
+    }
+
+    private struct PopupObservation {
+        var sawAnyMenu = false
+        var sawMenu = false
+        var sawItems = false
+        var sawFrame = false
+
+        var failure: String {
+            if !sawMenu && sawAnyMenu { return "RC_MENU host popup-unmatched-identifier" }
+            if !sawMenu { return "RC_MENU host popup-no-menu" }
+            if !sawItems { return "RC_MENU host popup-no-descendants" }
+            if !sawFrame { return "RC_MENU host popup-empty-frames" }
+            return "RC_MENU host popup-no-hittable-items"
+        }
+    }
+
+    private struct PopupHit {
+        let menu: XCUIElement
+        let item: XCUIElement
+        let frame: CGRect
+        let itemCount: Int
+    }
+
+    private func snapshotHit(observation: inout PopupObservation) throws -> PopupHit? {
+        let snapshots = descendants(.menu, in: try app.snapshot())
+        observation.sawAnyMenu = observation.sawAnyMenu || !snapshots.isEmpty
+        let menus = app.menus.allElementsBoundByAccessibilityElement
+        guard menus.count == snapshots.count else {
+            try run.report("RC_MENU host interaction-changed")
+            throw InputError.unexpectedMenu
+        }
+        var popup: PopupHit?
+        for (index, snapshot) in snapshots.enumerated() {
+            let nodes = descendants(.menuItem, in: snapshot)
+            let visible = nodes.indices.filter { !nodes[$0].frame.isEmpty }
+            guard !visible.isEmpty else { continue }
+            let menu = menus[index]
+            let items = menu.menuItems.allElementsBoundByAccessibilityElement
+            guard items.count == nodes.count else {
+                try run.report("RC_MENU host interaction-changed")
+                throw InputError.unexpectedMenu
+            }
+            guard let hit = visible.first(where: { items[$0].isHittable }) else { continue }
+            guard items[hit].frame == nodes[hit].frame else {
+                try run.report("RC_MENU host interaction-changed")
+                throw InputError.unexpectedMenu
+            }
+            guard popup == nil else {
+                try run.report("RC_MENU host multiple-popups")
+                throw InputError.unexpectedMenu
+            }
+            popup = PopupHit(menu: menu, item: items[hit], frame: nodes[hit].frame, itemCount: items.count)
+        }
+        return popup
+    }
+
+    private func visiblePopup(identifier: String, observation: inout PopupObservation) throws -> XCUIElement? {
+        let matches = app.menus.matching(.menu, identifier: identifier).allElementsBoundByAccessibilityElement
+        guard matches.count <= 1 else {
+            try run.report("RC_MENU host multiple-popups")
+            throw InputError.unexpectedMenu
+        }
+        let hit = try snapshotHit(observation: &observation)
+        if let hit, matches.isEmpty || hit.menu.identifier != identifier {
+            try run.report("RC_MENU host popup-identity-mismatch")
+            throw InputError.unexpectedMenu
+        }
+        guard let menu = matches.first else { return nil }
+        guard menu.identifier == identifier else {
+            try run.report("RC_MENU host popup-identity-mismatch")
+            throw InputError.unexpectedMenu
+        }
+        observation.sawMenu = true
+        if let hit {
+            guard hit.itemCount == menu.menuItems.count, try hit.item.snapshot().frame == hit.frame,
+                  menu.identifier == identifier else {
+                try run.report("RC_MENU host interaction-changed")
+                throw InputError.unexpectedMenu
+            }
+            return menu
+        }
+        let items = menu.menuItems.allElementsBoundByAccessibilityElement
+        guard items.count == menu.menuItems.count else {
+            try run.report("RC_MENU host interaction-changed")
+            throw InputError.unexpectedMenu
+        }
+        guard !items.isEmpty else { return nil }
+        observation.sawItems = true
+        for item in items {
+            let frame = item.frame
+            guard !frame.isEmpty else { continue }
+            observation.sawFrame = true
+            guard item.isHittable else { continue }
+            let snapshot = try item.snapshot()
+            guard snapshot.frame == frame, menu.identifier == identifier else {
+                try run.report("RC_MENU host interaction-changed")
+                throw InputError.unexpectedMenu
+            }
+            return menu
+        }
+        return nil
+    }
+
+    private func hasCurrentMenu(_ state: MenuReceipt) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        return state.menuPopulated && state.menuSampledAt >= state.receivedAt
+            && state.menuSampledAt <= now && now - state.menuSampledAt < 2_000_000_000
+    }
+
+    private func popup(after previous: MenuReceipt) throws -> XCUIElement? {
+        let deadline = ContinuousClock.now + .seconds(2)
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let identifier = run.menuIdentifier(for: previous.count + 1)
+        var observation = PopupObservation()
+        var requestedExposure = false
+        repeat {
+            let state = try focusedReceipt()
+            if try isTracking(state, after: previous), state.menuSampledAt >= startedAt,
+               hasCurrentMenu(state), state.menuInWindow == requestedExposure {
+                let menu = try visiblePopup(identifier: identifier, observation: &observation)
+                let confirmed = try focusedReceipt()
+                guard try isTracking(confirmed, after: previous), hasCurrentMenu(confirmed),
+                      confirmed.menuSampledAt >= state.menuSampledAt, confirmed.menuInWindow == requestedExposure else {
+                    try run.report("RC_MENU host interaction-changed")
+                    throw InputError.unexpectedMenu
+                }
+                if let menu {
+                    guard ContinuousClock.now < deadline else {
+                        try run.report("RC_MENU host popup-late")
+                        throw InputError.unexpectedMenu
+                    }
+                    if requestedExposure {
+                        try run.report("RC_MENU host xcui-live-after-exposure")
+                    } else {
+                        try run.report("RC_MENU host xcui-live-native")
+                    }
+                    return menu
+                }
+                if !observation.sawMenu, !requestedExposure, ContinuousClock.now < deadline {
+                    if observation.sawAnyMenu {
+                        try run.report("RC_MENU host xcui-native-unmatched")
+                    } else {
+                        try run.report("RC_MENU host xcui-native-no-menus")
+                    }
+                    try Data().write(to: run.exposureRequest(for: state.count), options: .withoutOverwriting)
+                    requestedExposure = true
+                    observation = PopupObservation()
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        } while ContinuousClock.now < deadline
+        let state = try focusedReceipt()
+        if try isTracking(state, after: previous) {
+            if state.menuSampledAt == 0 {
+                try run.report("RC_MENU host appkit-unsampled")
+            } else if !state.menuPopulated {
+                try run.report("RC_MENU host appkit-no-items")
+            } else if state.menuSampledAt < startedAt || !hasCurrentMenu(state) {
+                try run.report("RC_MENU host appkit-stale")
+            } else if state.menuInWindow != requestedExposure {
+                try run.report("RC_MENU host appkit-exposure-missing")
+            } else {
+                try run.report(observation.failure)
+            }
+            throw InputError.unexpectedMenu
+        }
+        guard state.completed == state.count, state.released == state.count else {
+            try run.report("RC_MENU host delivery-missing")
+            throw InputError.missedClick
+        }
+        return nil
+    }
+
+    private func click(
+        _ region: String, at point: CGPoint, after previous: MenuReceipt, expectedLargeType: Bool? = nil
+    ) throws -> MenuReceipt {
+        try run.report("RC_MENU \(region) checking-target")
+        _ = try requireFocus()
+        let frame = window.frame
+        guard frame.contains(point) else {
+            try run.report("RC_MENU host unsafe-target")
+            throw InputError.unsafeTarget
+        }
+        let offset = CGVector(dx: point.x - frame.minX, dy: point.y - frame.minY)
+        let target = window.coordinate(withNormalizedOffset: .zero).withOffset(offset)
+        try run.report("RC_MENU \(region) checking-menu")
+        if region == "username" && app.menus.firstMatch.exists {
+            try run.report("RC_MENU username menu-node-present")
+        }
+        let before = try requireIdle(after: previous)
+        try run.report("RC_MENU \(region) sending")
+        let ready = try focusedReceipt()
+        guard ready.count == before.count, ready.menuStarts == before.menuStarts, ready.menuEnds == before.menuEnds else {
+            try run.report("RC_MENU host interaction-changed")
+            throw InputError.unexpectedMenu
+        }
+        let sentAt = DispatchTime.now().uptimeNanoseconds
+        target.rightClick()
+        let delivery = try requireFocus()
+        guard delivery.count == before.count + 1, delivery.receivedAt >= sentAt,
+              delivery.kind == "right-click" || delivery.kind == "control-click" else {
+            try run.report("RC_MENU host delivery-missing")
+            throw InputError.missedClick
+        }
+        guard abs(delivery.point.x - offset.dx) <= 2, abs(delivery.point.y - offset.dy) <= 2 else {
+            try run.report("RC_MENU host delivery-misplaced")
+            throw InputError.missedClick
+        }
+        try run.report("RC_MENU \(region) \(delivery.kind)")
+
+        let completed: MenuReceipt
+        let outcome: String
+        if let menu = try popup(after: before) {
+            let items = menu.menuItems
+            XCTAssertGreaterThan(items.count, 0)
+            let large = items["Show in Large Type"]
+            if large.exists {
+                XCTAssertTrue(large.isEnabled)
+                XCTAssertTrue(large.isHittable)
+                outcome = "large-type"
+            } else if items["Copy"].exists || items["Select All"].exists || items["Speech"].exists {
+                outcome = "text"
+            } else {
+                outcome = "other"
+            }
+            XCTAssertTrue(menu.exists)
+            XCTAssertTrue(items.allElementsBoundByAccessibilityElement.contains { $0.isHittable })
+            guard menu.identifier == run.menuIdentifier(for: delivery.count) else {
+                try run.report("RC_MENU host popup-identity-mismatch")
+                throw InputError.unexpectedMenu
+            }
+            let active = try requireFocus()
+            guard try isTracking(active, after: before), hasCurrentMenu(active) else {
+                try run.report("RC_MENU host interaction-changed")
+                throw InputError.unexpectedMenu
+            }
+            try run.report("RC_MENU \(region) \(outcome) escape-sending")
+            let readyForEscape = try focusedReceipt()
+            guard try isTracking(readyForEscape, after: before), hasCurrentMenu(readyForEscape),
+                  readyForEscape.menuSampledAt >= active.menuSampledAt,
+                  readyForEscape.menuInWindow == active.menuInWindow else {
+                try run.report("RC_MENU host interaction-changed")
+                throw InputError.unexpectedMenu
+            }
+            let escapeSentAt = DispatchTime.now().uptimeNanoseconds
+            app.typeKey(.escape, modifierFlags: [])
+            completed = try requireIdle(after: active, escapeSentAt: escapeSentAt)
+            try run.report("RC_MENU \(region) \(outcome) escape-dismissed")
+        } else {
+            completed = try requireIdle(after: delivery)
+            XCTAssertEqual(completed.count, delivery.count)
+            XCTAssertEqual(completed.completed, delivery.count)
+            XCTAssertEqual(completed.released, delivery.count)
+            XCTAssertEqual(completed.menuStarts, before.menuStarts)
+            outcome = "none"
+            try run.report("RC_MENU \(region) none dispatch-complete")
+        }
+        if let expectedLargeType {
+            XCTAssertEqual(outcome == "large-type", expectedLargeType)
+        }
+        return completed
+    }
+}
+
+private extension CGRect {
+    var center: CGPoint { CGPoint(x: midX, y: midY) }
+}

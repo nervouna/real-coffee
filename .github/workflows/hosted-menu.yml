@@ -1,0 +1,162 @@
+name: Hosted menu
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/hosted-menu.yml
+      - apple/hosted-menu.yml
+      - apple/HostedMenuHost/**
+      - apple/HostedMenuTests/**
+      - apple/RealCoffeeApp/Views/ItemDetailView.swift
+
+permissions:
+  contents: read
+
+jobs:
+  hosted-menu:
+    if: github.repository == 'nervouna/real-coffee' && github.event.pull_request.head.repo.full_name == github.repository && endsWith(github.head_ref, '-hosted-menu')
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: 'false'
+      - run: brew install xcodegen
+      - run: nice -n 15 ./scripts/build-apple-rust.sh --macos
+      - name: Exercise native secondary clicks and Escape
+        shell: bash
+        env:
+          RC_MENU_INPUT: enabled
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          git cat-file commit HEAD | grep -E '^(tree|parent) [0-9a-f]{40}$'
+          echo "head=$HEAD_SHA integration=$GITHUB_SHA runner=$RUNNER_OS job=$GITHUB_JOB attempt=$GITHUB_RUN_ATTEMPT"
+          umask 077
+          RC_MENU_DIRECTORY="$(mktemp -d "$RUNNER_TEMP/rc-menu.XXXXXXXX")"
+          export RC_MENU_DIRECTORY
+          trap 'rm -rf -- "$RC_MENU_DIRECTORY"' EXIT
+          : > "$RC_MENU_DIRECTORY/events"
+          xcodegen generate --spec apple/hosted-menu.yml
+          status=0
+          nice -n 15 xcodebuild test -project apple/HostedMenu.xcodeproj -scheme HostedMenu \
+            -destination 'platform=macOS' -derivedDataPath "$RC_MENU_DIRECTORY/DerivedData" \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 180 \
+            CODE_SIGNING_ALLOWED=NO > "$RC_MENU_DIRECTORY/test.log" 2>&1 || status=$?
+          python3 - "$status" <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(os.environ["RC_MENU_DIRECTORY"])
+          lines = (root / "events").read_text().splitlines()
+          region = r"(username|(?:masked|revealed)-(?:label|value|gap))"
+          events = r"(checking-target|checking-menu|sending|right-click|control-click|(?:large-type|text|other) escape-sending)"
+          outcomes = r"((?:large-type|text|other) escape-dismissed|none dispatch-complete)"
+          startup = {
+              "RC_MENU host launching", "RC_MENU host environment-accepted", "RC_MENU host launched",
+              "RC_MENU fixture signing-in", "RC_MENU fixture ready",
+              "RC_MENU window created", "RC_MENU window presented", "RC_MENU window located",
+              "RC_MENU receipt checking", "RC_MENU receipt received", "RC_MENU host focused",
+              "RC_MENU username locating", "RC_MENU username located",
+          }
+          observations = {
+              "RC_MENU host appkit-identifier-retained", "RC_MENU host appkit-empty", "RC_MENU host appkit-populated",
+              "RC_MENU host xcui-native-unmatched", "RC_MENU host xcui-native-no-menus",
+              "RC_MENU host appkit-window-exposure", "RC_MENU host xcui-live-native", "RC_MENU host xcui-live-after-exposure",
+          }
+          failures = {
+              "RC_MENU fixture mismatch", "RC_MENU window mismatch", "RC_MENU receipt unavailable",
+              "RC_MENU host background", "RC_MENU host focus-lost",
+              "RC_MENU host invalid-tracking", "RC_MENU host refused-click", "RC_MENU host unsafe-target",
+              "RC_MENU host interaction-changed", "RC_MENU host tracking-active", "RC_MENU host popup-visible",
+              "RC_MENU host multiple-popups", "RC_MENU host tracking-ended", "RC_MENU host dismissal-timeout",
+              "RC_MENU host popup-no-candidates", "RC_MENU host popup-no-hittable-items", "RC_MENU host popup-late",
+              "RC_MENU host appkit-identifier-lost", "RC_MENU host appkit-unsampled", "RC_MENU host appkit-no-items",
+              "RC_MENU host appkit-stale", "RC_MENU host appkit-exposure-missing", "RC_MENU host popup-unmatched-identifier",
+              "RC_MENU host popup-no-menu", "RC_MENU host popup-no-descendants",
+              "RC_MENU host popup-empty-frames", "RC_MENU host popup-identity-mismatch",
+              "RC_MENU host delivery-missing", "RC_MENU host delivery-misplaced",
+          }
+          expected = {"username"}
+          for state in ("masked", "revealed"):
+              for part in ("label", "value", "gap"):
+                  expected.add(f"{state}-{part}")
+          unsent = expected.copy()
+          undelivered = expected.copy()
+          for line in lines:
+              if line in startup or line in observations or line in failures or line in (
+                  "RC_MENU prerequisites refused-unsafe-input", "RC_MENU host terminated",
+                  "RC_MENU username menu-node-present", "RC_MENU masked locating", "RC_MENU revealed locating",
+              ):
+                  print(line)
+              event = re.fullmatch(rf"RC_MENU {region} {events}", line)
+              if event:
+                  print(line)
+                  if event[2] == "sending":
+                      unsent.remove(event[1])
+                  if event[2] in ("right-click", "control-click"):
+                      undelivered.remove(event[1])
+              result = re.fullmatch(rf"RC_MENU {region} {outcomes}", line)
+              if result:
+                  print(line)
+                  expected.remove(result[1])
+          if int(sys.argv[1]):
+              log = (root / "test.log").read_text(errors="replace")
+              if re.search(r"(?i)not authorized|accessibility permission|not permitted to (control|send)", log):
+                  print("RC_MENU host permission-denied")
+              elif re.search(r"(?i)timed out|timeout exceeded|execution time allowance", log):
+                  print("RC_MENU host timeout")
+              elif "** TEST BUILD FAILED **" in log or "Testing cancelled because the build failed" in log:
+                  print("RC_MENU host build-failed")
+                  categories = {
+                      "missing-symbol": r"cannot find|no such module|has no member",
+                      "isolation": r"actor.isolated|sendable|data races",
+                      "availability": r"unavailable|only available",
+                      "type": r"cannot convert|does not conform|ambiguous",
+                  }
+                  source = re.compile(
+                      re.escape(str(pathlib.Path.cwd())) +
+                      r"/(apple/(?:HostedMenuHost|HostedMenuTests|RealCoffeeAppTests|RealCoffeeApp/Views|"
+                      r"RealCoffeeApp/ViewModels)/[A-Za-z0-9_]+\.swift):([0-9]{1,5}):[0-9]+: error: (.*)"
+                  )
+                  build_errors = set()
+                  for line in log.splitlines():
+                      match = source.fullmatch(line)
+                      if not match or not pathlib.Path(match[1]).is_file():
+                          continue
+                      category = "compile"
+                      for name, pattern in categories.items():
+                          if re.search(pattern, match[3], re.IGNORECASE):
+                              category = name
+                              break
+                      build_errors.add(f"RC_MENU build {category}")
+                  for failure in sorted(build_errors)[:10]:
+                      print(failure)
+              elif re.search(r"(?i)failed to launch|unable to launch|could not launch", log):
+                  print("RC_MENU host launch-failed")
+              elif re.search(r"(?i)crashed|exited unexpectedly|unexpectedly quit", log):
+                  print("RC_MENU host unexpected-exit")
+              else:
+                  print("RC_MENU host test-failed")
+              sys.exit(int(sys.argv[1]))
+          if expected or unsent or undelivered or not lines or lines[0] != "RC_MENU prerequisites refused-unsafe-input":
+              sys.exit("RC_MENU host incomplete")
+          if startup.difference(lines) or failures.intersection(lines):
+              sys.exit("RC_MENU host incomplete")
+          if lines[-1] != "RC_MENU host terminated":
+              sys.exit("RC_MENU host incomplete")
+          PY
