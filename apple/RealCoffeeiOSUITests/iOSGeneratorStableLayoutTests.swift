@@ -138,8 +138,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             case raster, proof, axProof
         }
 
-        init(_ record: PlaneRecord, key: String, binding: String, length: Int, geometry: ReviewGeometry) throws {
-            guard let control = geometry.frames[key], let host = geometry.frames["\(key)-host"],
+        init(
+            _ record: PlaneRecord, key: String, binding: String, request: UInt64, length: Int, geometry: ReviewGeometry
+        ) throws {
+            guard request > 255, Int(request & 255) == length, length == 8 || length == 128,
+                  let control = geometry.frames[key], let host = geometry.frames["\(key)-host"],
                   host == record.frame, let controlRect = Self.rect(control), let hostRect = Self.rect(host),
                   let ink = Self.rect(record.ink), let nativeList = Self.rect(record.list),
                   hostRect.contains(ink), nativeList.contains(hostRect),
@@ -155,7 +158,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             let coordinates = record.ink.map(String.init).joined(separator: ":")
             let list = record.list.map(String.init).joined(separator: ":")
             guard record.proof == prefix + iOSGeneratorStableLayoutTests.digest(Data(prefix.utf8) + record.raster),
-                  record.witness == iOSGeneratorStableLayoutTests.digest(Data("\(record.proof):\(coordinates):\(list)".utf8))
+                  record.witness == iOSGeneratorStableLayoutTests.digest(Data("\(request):\(record.proof):\(coordinates):\(list)".utf8))
             else { throw CaptureFailure.transport }
             let envelope = "ui-ax-v1:\(coordinates):\(hostCoordinates):\(record.proof):"
             raster = record.raster
@@ -208,30 +211,35 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let ink = [40, 920, 990, 1000]
         let list = [0, 300, 1206, 2000]
         let raster = Data(repeating: 0x5a, count: 45_000)
+        let request: UInt64 = 0x108
         let prefix = "isolated-plane-v1:\(binding):8:slider:30:900:1000:1020:"
         let proof = prefix + Self.digest(Data(prefix.utf8) + raster)
-        let witness = Self.digest(Data("\(proof):40:920:990:1000:0:300:1206:2000".utf8))
+        let witness = Self.digest(Data("\(request):\(proof):40:920:990:1000:0:300:1206:2000".utf8))
         let record = PlaneRecord(raster: raster, proof: proof, frame: host, ink: ink, list: list, witness: witness)
         let geometry = ReviewGeometry(frames: ["slider": ink, "slider-host": host], actions: [], actionIDs: [])
 
         XCTAssertNil(try? Self.readRecord(path))
         try JSONEncoder().encode(record).write(to: path)
         let decoded = try Self.readRecord(path)
-        let valid = try ControlPixels(decoded, key: "slider", binding: binding, length: 8, geometry: geometry)
+        let valid = try ControlPixels(decoded, key: "slider", binding: binding, request: request, length: 8, geometry: geometry)
         XCTAssertTrue(valid.raster == raster)
+        for stale in [UInt64(8), 0x208, 0x180] {
+            XCTAssertNil(try? ControlPixels(decoded, key: "slider", binding: binding, request: stale,
+                                            length: 8, geometry: geometry))
+        }
         let shifted = ReviewGeometry(frames: ["slider": ink, "slider-host": [31, 900, 1000, 1020]], actions: [], actionIDs: [])
-        XCTAssertThrowsError(try ControlPixels(decoded, key: "slider", binding: binding, length: 8, geometry: shifted)) {
+        XCTAssertThrowsError(try ControlPixels(decoded, key: "slider", binding: binding, request: request, length: 8, geometry: shifted)) {
             XCTAssertEqual($0 as? CaptureFailure, .axBinding)
         }
         for (key, length) in [("stepper", 8), ("slider", 128)] {
-            XCTAssertNil(try? ControlPixels(decoded, key: key, binding: binding, length: length, geometry: geometry))
+            XCTAssertNil(try? ControlPixels(decoded, key: key, binding: binding, request: request, length: length, geometry: geometry))
         }
         for altered in [
             PlaneRecord(raster: Data([0x5b]), proof: proof, frame: host, ink: ink, list: list, witness: witness),
             PlaneRecord(raster: raster, proof: proof, frame: host, ink: ink, list: [0, 301, 1206, 2000], witness: witness),
             PlaneRecord(raster: raster, proof: proof, frame: host, ink: [40, 920, 990, 1021], list: list, witness: witness),
         ] {
-            XCTAssertNil(try? ControlPixels(altered, key: "slider", binding: binding, length: 8, geometry: geometry))
+            XCTAssertNil(try? ControlPixels(altered, key: "slider", binding: binding, request: request, length: 8, geometry: geometry))
         }
         try Data(count: 65_537).write(to: path)
         XCTAssertNil(try? Self.readRecord(path))
@@ -271,11 +279,12 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     private func readPlane(
-        _ control: ReviewControl, at source: URL, binding: String, length: Int, geometry: ReviewGeometry
+        _ control: ReviewControl, at source: URL, binding: String, request: UInt64, length: Int, geometry: ReviewGeometry
     ) -> ControlPixels? {
         do {
             let record = try Self.readRecord(source)
-            return try ControlPixels(record, key: control.rawValue, binding: binding, length: length, geometry: geometry)
+            return try ControlPixels(record, key: control.rawValue, binding: binding, request: request,
+                                     length: length, geometry: geometry)
         } catch {
             let stage = (error as? CaptureFailure) ?? .transport
             XCTContext.runActivity(named: "Generator review \(control.rawValue) \(stage.rawValue)") { _ in }
@@ -294,16 +303,25 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             _ = notify_set_state(token, 0)
             _ = notify_cancel(token)
         }
-        guard notify_set_state(token, UInt64(length)) == NOTIFY_STATUS_OK,
+        let nonce = UInt64.random(in: 1...(UInt64.max >> 8))
+        let request = (nonce << 8) | UInt64(length)
+        let stepper = directory.appendingPathComponent("\(request)-stepper")
+        let slider = directory.appendingPathComponent("\(request)-slider")
+        guard !FileManager.default.fileExists(atPath: stepper.path),
+              !FileManager.default.fileExists(atPath: slider.path),
+              notify_set_state(token, request) == NOTIFY_STATUS_OK,
               notify_post(name) == NOTIFY_STATUS_OK else { throw CaptureFailure.transport }
-        let stepper = directory.appendingPathComponent("\(length)-stepper")
-        let slider = directory.appendingPathComponent("\(length)-slider")
         let deadline = ProcessInfo.processInfo.systemUptime + 2
         while ProcessInfo.processInfo.systemUptime < deadline {
             if FileManager.default.fileExists(atPath: stepper.path) && FileManager.default.fileExists(atPath: slider.path) {
-                let stepperPixels = readPlane(.stepper, at: stepper, binding: binding, length: length, geometry: geometry)
-                let sliderPixels = readPlane(.slider, at: slider, binding: binding, length: length, geometry: geometry)
-                guard let stepperPixels, let sliderPixels else { return nil }
+                let stepperPixels = readPlane(.stepper, at: stepper, binding: binding, request: request,
+                                              length: length, geometry: geometry)
+                let sliderPixels = readPlane(.slider, at: slider, binding: binding, request: request,
+                                             length: length, geometry: geometry)
+                var current: UInt64 = 0
+                guard let stepperPixels, let sliderPixels,
+                      notify_get_state(token, &current) == NOTIFY_STATUS_OK, current == request,
+                      ProcessInfo.processInfo.systemUptime <= deadline else { return nil }
                 return (stepperPixels, sliderPixels)
             }
             Thread.sleep(forTimeInterval: 0.02)
