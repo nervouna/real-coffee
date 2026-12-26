@@ -83,6 +83,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             wrapper.backgroundColor = iOSGeneratorReviewFixture.backdropColor
             wrapper.isOpaque = true
             wrapper.clipsToBounds = false
+            wrapper.autoresizesSubviews = kind != .slider
             wrapper.frame = view.bounds
             view.addSubview(wrapper)
             surface.backgroundColor = .clear
@@ -111,11 +112,15 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             }
         }
 
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            if kind == .slider { view.setNeedsLayout() }
+        }
+
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
             guard wrapper.superview === view else { return }
-            wrapper.frame = view.bounds
-            host.view.frame = wrapper.bounds
+            wrapper.layoutSurface(host.view, sliderIn: kind == .slider ? view.window : nil)
         }
 
         private func capture(_ token: Int32) {
@@ -146,7 +151,8 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
                   let surface = host.view, let window = surface.window,
                   let frame = GeneratorReviewPlane.rowFrame(on: surface, in: window, includeSideInsets: kind == .slider)
             else { throw GeneratorReviewPlane.Failure.preflight }
-            let result = try GeneratorReviewPlane.capture(surface, wrapper: wrapper, frame: frame, in: window)
+            let result = try GeneratorReviewPlane.capture(surface, wrapper: wrapper, slider: kind == .slider,
+                                                           frame: frame, in: window)
             guard endpoint == length.wrappedValue, host.view === surface, surface.window === window,
                   GeneratorReviewPlane.rowFrame(on: surface, in: window, includeSideInsets: kind == .slider) == frame
             else { throw GeneratorReviewPlane.Failure.restored }
@@ -211,6 +217,17 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
 }
 
 private final class GeneratorReviewBackdrop: UIView {
+    func layoutSurface(_ surface: UIView, sliderIn root: UIView?) {
+        guard let owner = superview, surface.superview === self else { return }
+        guard let root, let row = GeneratorReviewPlane.sliderBacking(on: owner, in: root) else {
+            frame = owner.bounds
+            surface.frame = bounds
+            return
+        }
+        frame = row
+        surface.frame = convert(owner.bounds, from: owner)
+    }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
         return hit === self ? nil : hit
@@ -303,7 +320,14 @@ private enum GeneratorReviewPlane {
         return CGRect(x: left, y: top, width: right - left, height: bottom - top)
     }
 
-    static func capture(_ surface: UIView, wrapper: GeneratorReviewBackdrop, frame: CGRect, in window: UIWindow) throws -> Capture {
+    static func sliderBacking(on owner: UIView, in root: UIView) -> CGRect? {
+        guard let row = rowFrame(on: owner, in: root, includeSideInsets: true), row.height <= 204 else { return nil }
+        return owner.convert(row.applying(scale.inverted()), from: root)
+    }
+
+    static func capture(
+        _ surface: UIView, wrapper: GeneratorReviewBackdrop, slider: Bool, frame: CGRect, in window: UIWindow
+    ) throws -> Capture {
         guard let scene = window.windowScene, scene.activationState == .foregroundActive,
               window.isKeyWindow, scene.windows.filter({ !$0.isHidden && $0.alpha > 0 }) == [window],
               scene.screen.scale == 3, scene.screen.bounds == screen, window.bounds == screen,
@@ -338,6 +362,10 @@ private enum GeneratorReviewPlane {
                   wrapper.isOpaque, wrapper.layer.opacity == 1, wrapper.layer.backgroundColor == background.cgColor,
                   window.layer.borderWidth == 0, visibleList(surface, region: frame, in: window) == list
             else { throw Failure.isolate }
+            if slider {
+                guard sliderBacking(on: parent, in: window) == wrapper.frame,
+                      parent.convert(parent.bounds, to: window) == position else { throw Failure.isolate }
+            }
             guard views.map(\.traitCollection) == traits, views.map(\.tintColor) == tints,
                   views.map(\.tintAdjustmentMode) == tintModes else { throw Failure.traits }
         }
@@ -427,6 +455,7 @@ private enum GeneratorReviewPlane {
         let backings = [wrapper.layer] + path.map { $0.parent }
         let backgrounds = backings.map { ($0, $0.backgroundColor) }
         let position = surface.convert(surface.bounds, to: root)
+        let wrapperPosition = wrapper.convert(wrapper.bounds, to: root)
         let traits = surface.traitCollection
         let tint = surface.tintColor
         withoutAnimations {
@@ -446,6 +475,7 @@ private enum GeneratorReviewPlane {
             guard excludesOutput(), ownsContent(wrapper, surface: surface),
                   backings.allSatisfy({ $0.backgroundColor == color }),
                   surface.layer.isHidden == hidden, !root.layer.isHidden,
+                  wrapper.convert(wrapper.bounds, to: root) == wrapperPosition,
                   surface.convert(surface.bounds, to: root) == position else { throw Failure.isolate }
             guard surface.traitCollection == traits, surface.tintColor == tint else { throw Failure.traits }
         }
@@ -543,13 +573,13 @@ private enum GeneratorReviewPlane {
                 return true
             }
         }
-        func capture() throws -> CGRect {
+        func capture(host: CGRect? = nil) throws -> CGRect {
             guard let original = draw() else { throw Failure.original }
             let isolated = Result {
                 try isolatedPixels(backdrop, surface: surface, excluding: unrelated, in: row, margin: 1, draw: draw)
             }
             guard let restored = draw() else { throw Failure.restored }
-            return try original.validatedCapture(isolated, restored: restored, margin: 1).1
+            return try original.validatedCapture(isolated, restored: restored, margin: 1, host: host).1
         }
         guard (try? capture()) == CGRect(x: 6, y: 12, width: 12, height: 3) else { return false }
         row.backgroundColor = .red
@@ -557,8 +587,36 @@ private enum GeneratorReviewPlane {
             _ = try capture()
             return false
         } catch {
-            return (error as? Failure) == .liveGap
+            guard (error as? Failure) == .liveGap else { return false }
         }
+
+        let root = UIView(frame: screen)
+        let cell = UICollectionViewCell(frame: CGRect(x: 32, y: 300, width: 12, height: 9))
+        root.addSubview(cell)
+        cell.contentView.frame = cell.bounds
+        cell.contentView.addSubview(row)
+        let owner = UIView(frame: backdrop.frame)
+        row.insertSubview(owner, belowSubview: unrelated)
+        owner.addSubview(backdrop)
+        backdrop.frame = owner.bounds
+        let host = surface.convert(surface.bounds, to: row).applying(scale)
+        let overhang = UIView(frame: CGRect(x: 6, y: 3, width: 1, height: 1))
+        overhang.backgroundColor = .black
+        surface.addSubview(overhang)
+        backdrop.layoutSurface(surface, sliderIn: root)
+        guard backdrop.convert(backdrop.bounds, to: row) == row.bounds,
+              surface.convert(surface.bounds, to: row).applying(scale) == host,
+              (try? capture(host: host)) == CGRect(x: 6, y: 12, width: 27, height: 3) else { return false }
+        unrelated.frame = CGRect(x: 9, y: 4, width: 1, height: 1)
+        do {
+            _ = try capture(host: host)
+            return false
+        } catch {
+            guard (error as? GapLocation) == .outsideHost else { return false }
+        }
+        root.addSubview(row)
+        backdrop.layoutSurface(surface, sliderIn: root)
+        return backdrop.frame == owner.bounds && surface.convert(surface.bounds, to: row).applying(scale) == host
     }
 
     private static func syntheticGapLocationsPass() -> Bool {
@@ -750,6 +808,12 @@ private enum GeneratorReviewPlane {
                 return (error as? Failure) == failure && restored()
             }
         }
+        let backingFrame = backdrop.frame
+        guard rejected(.isolate, draw: {
+            backdrop.frame.size.width += 1
+            return isolated
+        }) else { return false }
+        backdrop.frame = backingFrame
         var blanks = [isolated, empty, dark, contaminated, isolated].makeIterator()
         var controls = [isolated, empty, dark, empty, changedInterior].makeIterator()
         guard rejected(.blanks, draw: { blanks.next() }),
