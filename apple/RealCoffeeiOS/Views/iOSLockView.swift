@@ -7,6 +7,11 @@ struct iOSLockView: View {
     @Bindable var authViewModel: AuthViewModel
     let lifecycleCoordinator: iOSAppLifecycleCoordinator
     @State private var isConfirmingSignOut = false
+    @State private var isSubmittingPassword = false
+
+    private var canSubmitPassword: Bool {
+        !authViewModel.isLoading && !authViewModel.unlockPassword.isEmpty
+    }
 
     private var biometricButtonTitle: String {
         let context = LAContext()
@@ -67,6 +72,8 @@ struct iOSLockView: View {
 
                 Section("Master Password") {
                     SecureField("Enter master password", text: $authViewModel.unlockPassword)
+                        .submitLabel(.go)
+                        .onSubmit(submitPassword)
 
                     if let errorMessage = authViewModel.errorMessage {
                         Text(errorMessage)
@@ -74,11 +81,7 @@ struct iOSLockView: View {
                             .foregroundStyle(.red)
                     }
 
-                    Button {
-                        Task {
-                            await authViewModel.unlockWithPassword(store: store)
-                        }
-                    } label: {
+                    Button(action: submitPassword) {
                         HStack(spacing: 8) {
                             Spacer()
                             if authViewModel.isLoading {
@@ -89,7 +92,7 @@ struct iOSLockView: View {
                             Spacer()
                         }
                     }
-                    .disabled(authViewModel.isLoading)
+                    .disabled(isSubmittingPassword || !canSubmitPassword)
                 }
 
                 Section {
@@ -118,5 +121,23 @@ struct iOSLockView: View {
                 Text("Local encrypted vault data and saved biometric keys on this device will be cleared.")
             }
         }
+    }
+
+    private func submitPassword() {
+        guard !isSubmittingPassword, canSubmitPassword else {
+            return
+        }
+        isSubmittingPassword = true
+        Task {
+            defer { isSubmittingPassword = false }
+            await performPasswordUnlock()
+        }
+    }
+
+    func performPasswordUnlock() async {
+        guard canSubmitPassword else {
+            return
+        }
+        await authViewModel.unlockWithPassword(store: store)
     }
 }
