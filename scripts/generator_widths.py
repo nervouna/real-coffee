@@ -54,7 +54,7 @@ REQUIRED = {LENGTH_CASE, PASSPHRASE_CASE, SLIDER_CASE}
 PHASES = {
     LENGTH_CASE: (
         "length",
-        rb"controls|minimum|capture-8|maximum|press|measure|correct|capture-128|regenerate-(?:[1-9]|1[0-9]|20)|complete",
+        rb"controls|minimum|maximum|press|measure|correct|regenerate-(?:[1-9]|1[0-9]|20)|complete",
     ),
     PASSPHRASE_CASE: ("passphrase", rb"controls|regenerate-(?:[1-9]|1[0-9]|20)|complete"),
     SLIDER_CASE: (

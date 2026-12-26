@@ -73,15 +73,6 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         recordPhase(phase, checkpoint: "tab tapped")
     }
 
-    private func attachScreenshot(_ name: String) {
-        autoreleasepool {
-            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            attachment.name = name
-            attachment.lifetime = .keepAlways
-            add(attachment)
-        }
-    }
-
     @MainActor
     private var lengthSlider: XCUIElement {
         app.sliders.matching(identifier: "generatorLengthSlider").firstMatch
@@ -340,14 +331,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         recordPhase("length minimum")
         let minimum = try setLength(8, from: controls)
         let short = minimum.offsets
-        recordPhase("length capture-8")
-        attachScreenshot("generator-length-8")
 
         recordPhase("length maximum")
         var layout = try setLength(128, from: minimum)
         let long = layout.offsets
-        recordPhase("length capture-128")
-        attachScreenshot("generator-length-max")
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
         XCTAssertEqual(long.stepper, short.stepper, accuracy: 0.5)
         XCTAssertEqual(long.height, short.height, accuracy: 0.5)
