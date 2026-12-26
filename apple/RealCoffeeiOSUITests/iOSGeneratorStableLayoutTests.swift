@@ -94,7 +94,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case axRestored = "ax-restored"
         case axObstructions = "ax-obstructions"
         case preflight, hit, synthetic, isolate, traits, encode
-        case transport, original, restored, empty, overflow, ink, omission
+        case transport, original, restored, empty, overflow, ink, omission, blanks
+        case liveMark = "live-mark"
+        case liveGap = "live-gap"
     }
 
     private enum ReviewControl: String {
@@ -247,6 +249,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             ("preflight", CaptureFailure.preflight), ("hit", .hit), ("synthetic", .synthetic),
             ("isolate", .isolate), ("traits", .traits), ("encode", .encode),
             ("empty", .empty), ("overflow", .overflow), ("ink", .ink), ("private", .transport),
+            ("blanks", .blanks), ("omission", .omission), ("live-mark", .liveMark), ("live-gap", .liveGap),
+            ("live", .transport), ("live-gap private", .transport),
         ] {
             try Data(payload.utf8).write(to: path)
             XCTAssertThrowsError(try Self.readRecord(path)) { error in

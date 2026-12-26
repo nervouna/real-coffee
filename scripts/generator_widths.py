@@ -126,7 +126,7 @@ def report_review_failures(activities):
     )}
     for control in ("stepper", "slider"):
         for stage in (
-            "ax-binding", "empty", "encode", "hit", "ink", "isolate", "omission",
+            "ax-binding", "blanks", "empty", "encode", "hit", "ink", "isolate", "live-gap", "live-mark", "omission",
             "original", "overflow", "preflight", "restored", "synthetic", "traits", "transport",
         ):
             stages.add(f"Generator review {control} {stage}")

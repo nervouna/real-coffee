@@ -1344,6 +1344,9 @@ class GeneratorCaptureTests(unittest.TestCase):
         activities = {"activities": [
             {"title": "Generator review private ink"}, {"label": "Generator review capture"},
             {"title": "Generator review slider ink"}, {"title": "Generator review slider ink"},
+            {"title": "Generator review slider live-gap"}, {"title": "Generator review slider live-mark"},
+            {"title": "Generator review stepper blanks"}, {"title": "Generator review stepper omission"},
+            {"title": "Generator review slider live-gap private"}, {"title": "Generator review private live-mark"},
             {"title": "Generator review stepper overflow"}, {"title": "Generator review ax"},
             {"title": "Generator review ax-markers"}, {"title": "Generator review ax-geometry"},
             {"title": "Generator review stepper ax-binding"}, {"title": "Generator review slider ax-binding"},
@@ -1366,10 +1369,14 @@ class GeneratorCaptureTests(unittest.TestCase):
             "Generator review slider hit failed\n"
             "Generator review slider ink failed\n"
             "Generator review slider isolate failed\n"
+            "Generator review slider live-gap failed\n"
+            "Generator review slider live-mark failed\n"
             "Generator review slider preflight failed\n"
             "Generator review slider traits failed\n"
             "Generator review stepper ax-binding failed\n"
+            "Generator review stepper blanks failed\n"
             "Generator review stepper encode failed\n"
+            "Generator review stepper omission failed\n"
             "Generator review stepper overflow failed\n"
             "Generator review stepper synthetic failed\n"
         ))

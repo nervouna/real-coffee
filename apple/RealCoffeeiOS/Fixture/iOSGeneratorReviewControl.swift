@@ -229,7 +229,9 @@ private enum GeneratorReviewPlane {
 
     enum Failure: String, Error {
         case preflight, hit, synthetic, isolate, traits, encode
-        case original, restored, empty, overflow, ink, omission
+        case original, restored, empty, overflow, ink, omission, blanks
+        case liveMark = "live-mark"
+        case liveGap = "live-gap"
     }
 
     static func rowFrame(on surface: UIView, in coordinateView: UIView, includeSideInsets: Bool) -> CGRect? {
@@ -379,60 +381,58 @@ private enum GeneratorReviewPlane {
         _ wrapper: UIView, surface: UIView, excluding output: UIView, in root: UIView, margin: Int, draw: () -> Raster?
     ) throws -> (Data, CGRect) {
         guard ownsContent(wrapper, surface: surface), !surface.layer.isHidden else { throw Failure.isolate }
-        var path = [(CALayer, CALayer)]()
-        var siblings = [CALayer]()
+        var path = [(parent: CALayer, child: CALayer, layers: [CALayer])]()
+        var siblings = [(layer: CALayer, hidden: Bool)]()
         var child = wrapper.layer
         while child !== root.layer {
             guard let parent = child.superlayer, let layers = parent.sublayers else { throw Failure.isolate }
-            path.append((parent, child))
-            siblings.append(contentsOf: layers.filter { $0 !== child && !$0.isHidden })
+            path.append((parent, child, layers))
+            for layer in layers where layer !== child {
+                siblings.append((layer, layer.isHidden))
+            }
             child = parent
         }
         func excludesOutput() -> Bool {
             var ancestor: CALayer? = output.layer
             while let layer = ancestor {
-                if siblings.contains(layer) { return layer.isHidden }
+                if siblings.contains(where: { $0.layer === layer && !$0.hidden }) { return layer.isHidden }
                 ancestor = layer.superlayer
             }
             return false
         }
-        let backgrounds = path.map { ($0.0, $0.0.backgroundColor) }
+        let backings = [wrapper.layer] + path.map { $0.parent }
+        let backgrounds = backings.map { ($0, $0.backgroundColor) }
         let position = surface.convert(surface.bounds, to: root)
         let traits = surface.traitCollection
         let tint = surface.tintColor
-        let plate = CALayer()
-        plate.frame = wrapper.convert(root.bounds, from: root)
-        plate.isOpaque = true
         withoutAnimations {
-            for layer in siblings { layer.isHidden = true }
-            wrapper.layer.insertSublayer(plate, at: 0)
+            for (layer, hidden) in siblings where !hidden { layer.isHidden = true }
         }
         defer {
             withoutAnimations {
                 surface.layer.isHidden = false
-                plate.removeFromSuperlayer()
                 for (layer, color) in backgrounds { layer.backgroundColor = color }
-                for layer in siblings { layer.isHidden = false }
+                for (layer, hidden) in siblings where layer.isHidden != hidden { layer.isHidden = hidden }
             }
         }
-        func verify(hidden: Bool) throws {
-            for (parent, child) in path {
-                guard parent.sublayers?.filter({ !$0.isHidden }) == [child] else { throw Failure.isolate }
+        func verify(_ color: CGColor, hidden: Bool) throws {
+            for (parent, child, layers) in path {
+                guard parent.sublayers == layers, layers.filter({ !$0.isHidden }) == [child] else { throw Failure.isolate }
             }
-            guard excludesOutput(), wrapper.subviews == [surface], wrapper.layer.sublayers == [plate, surface.layer],
-                  !plate.isHidden, surface.layer.isHidden == hidden, !root.layer.isHidden,
+            guard excludesOutput(), ownsContent(wrapper, surface: surface),
+                  backings.allSatisfy({ $0.backgroundColor == color }),
+                  surface.layer.isHidden == hidden, !root.layer.isHidden,
                   surface.convert(surface.bounds, to: root) == position else { throw Failure.isolate }
             guard surface.traitCollection == traits, surface.tintColor == tint else { throw Failure.traits }
         }
         func render(_ color: UIColor, hidden: Bool) throws -> Raster {
             withoutAnimations {
-                plate.backgroundColor = color.cgColor
-                for (layer, _) in backgrounds { layer.backgroundColor = color.cgColor }
+                for layer in backings { layer.backgroundColor = color.cgColor }
                 surface.layer.isHidden = hidden
             }
-            try verify(hidden: hidden)
+            try verify(color.cgColor, hidden: hidden)
             guard let raster = draw() else { throw Failure.isolate }
-            try verify(hidden: hidden)
+            try verify(color.cgColor, hidden: hidden)
             return raster
         }
         let first = try render(.white, hidden: false)
@@ -440,7 +440,7 @@ private enum GeneratorReviewPlane {
         let dark = try render(.black, hidden: true)
         let light = try render(.white, hidden: true)
         let last = try render(.white, hidden: false)
-        guard omitted.data == light.data else { throw Failure.omission }
+        guard omitted.data == light.data else { throw Failure.blanks }
         return try last.verified(margin: margin, reference: first, withoutControl: omitted, light: light, dark: dark)
     }
 
@@ -547,7 +547,7 @@ private enum GeneratorReviewPlane {
               wholeRowPixels(topRow, bounds: topRow, sliderInterior: nil) == nil else { return false }
 
         parent.backgroundColor = .red
-        backdrop.backgroundColor = .white
+        backdrop.backgroundColor = .blue
         backdrop.isOpaque = true
         backdrop.frame = CGRect(x: 10, y: 11, width: 1, height: 1)
         surface.frame = backdrop.bounds
@@ -562,35 +562,42 @@ private enum GeneratorReviewPlane {
             layer.backgroundColor = UIColor.green.cgColor
         }
         let foreign = (parent.layer.sublayers ?? []).filter { $0 !== backdrop.layer }
+        let hidden = CALayer()
+        hidden.isHidden = true
+        parent.layer.addSublayer(hidden)
         let originalColor = parent.layer.backgroundColor
+        let backdropColor = backdrop.layer.backgroundColor
+        @MainActor
+        func restored() -> Bool {
+            !surface.layer.isHidden && hidden.isHidden && foreign.allSatisfy({ !$0.isHidden })
+                && ownsContent(backdrop, surface: surface) && parent.layer.backgroundColor == originalColor
+                && backdrop.layer.backgroundColor == backdropColor
+        }
         let probe = CGRect(x: 29, y: 32, width: 7, height: 5)
         let source = try? isolatedPixels(backdrop, surface: surface, excluding: obstruction, in: parent, margin: 0) {
-            guard foreign.allSatisfy({ $0.isHidden }),
-                  let plate = backdrop.layer.sublayers?.first,
-                  parent.layer.backgroundColor == plate.backgroundColor else { return nil }
+            guard foreign.allSatisfy({ $0.isHidden }), hidden.isHidden,
+                  ownsContent(backdrop, surface: surface),
+                  parent.layer.backgroundColor == backdrop.layer.backgroundColor else { return nil }
             return pixels(in: probe) { context in
                 context.translateBy(x: -probe.minX / 3, y: -probe.minY / 3)
                 parent.layer.render(in: context)
                 return true
             }
         }
-        guard foreign.allSatisfy({ !$0.isHidden }), ownsContent(backdrop, surface: surface),
-              parent.layer.backgroundColor == originalColor else { return false }
+        guard restored() else { return false }
         var drewUnsafeSource = false
         let unsafe = try? isolatedPixels(backdrop, surface: surface, excluding: surface, in: parent, margin: 0) {
             drewUnsafeSource = true
             return nil
         }
-        guard unsafe == nil, !drewUnsafeSource else { return false }
+        guard unsafe == nil, !drewUnsafeSource, restored() else { return false }
         let extra = CALayer()
         let invalid = try? isolatedPixels(backdrop, surface: surface, excluding: obstruction, in: parent, margin: 0) {
             parent.layer.addSublayer(extra)
             return Raster(data: Data(repeating: 255, count: 140), width: 7, height: 5)
         }
         extra.removeFromSuperlayer()
-        guard invalid == nil, !surface.layer.isHidden, parent.layer.backgroundColor == originalColor,
-              foreign.allSatisfy({ !$0.isHidden }),
-              ownsContent(backdrop, surface: surface) else { return false }
+        guard invalid == nil, restored() else { return false }
         let whiteLine = Data(repeating: 255, count: 28)
         let blackCenter = Data([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
         let centerLine = whiteLine.prefix(4) + blackCenter + whiteLine.suffix(12)
@@ -620,6 +627,33 @@ private enum GeneratorReviewPlane {
         let contaminated = raster(white + white + white + privatePixel + white + white + white)
         let covered = Raster(data: blackLine + blackLine.prefix(12) + privatePixel + blackLine.suffix(12) + blackLine,
                              width: 7, height: 3)
+        @MainActor
+        func rejected(_ failure: Failure, draw: () -> Raster?) -> Bool {
+            do {
+                _ = try isolatedPixels(backdrop, surface: surface, excluding: obstruction, in: parent, margin: 1, draw: draw)
+                return false
+            } catch {
+                return (error as? Failure) == failure && restored()
+            }
+        }
+        var blanks = [isolated, empty, dark, contaminated, isolated].makeIterator()
+        var controls = [isolated, empty, dark, empty, changedInterior].makeIterator()
+        guard rejected(.blanks, draw: { blanks.next() }),
+              rejected(.ink, draw: { controls.next() }) else { return false }
+        var interrupted = false
+        guard rejected(.isolate, draw: {
+            if !surface.layer.isHidden { return isolated }
+            if backdrop.layer.backgroundColor == UIColor.white.cgColor { return empty }
+            interrupted = true
+            return nil
+        }), interrupted else { return false }
+        guard rejected(.isolate, draw: {
+            backdrop.layer.backgroundColor = UIColor.green.cgColor
+            return isolated
+        }), rejected(.isolate, draw: {
+            hidden.isHidden = false
+            return isolated
+        }) else { return false }
         func proven(_ light: Raster, _ black: Raster) -> Data? {
             let result = try? isolated.verified(margin: 1, reference: isolated, withoutControl: light,
                                                 light: light, dark: black)
@@ -655,8 +689,8 @@ private enum GeneratorReviewPlane {
         }
         guard let live = try? reference.validatedCapture(matchingIsolates, restored: reference, margin: 1),
               live.0 == host, live.1 == ink,
-              captureFailure(obstructedInk, restored: obstructedInk) == .ink,
-              captureFailure(changedInterior, restored: changedInterior) == .ink,
+              captureFailure(obstructedInk, restored: obstructedInk) == .liveMark,
+              captureFailure(changedInterior, restored: changedInterior) == .liveGap,
               captureFailure(reference, restored: changedPadding) == .restored else { return false }
         return failure(empty, reference: reference, omitted: omitted) == .empty
             && failure(overflow, reference: reference, omitted: omitted) == .overflow
@@ -714,11 +748,19 @@ private enum GeneratorReviewPlane {
             else { throw Failure.overflow }
             let left = Int(ink.minX) - margin
             let span = 4 * Int(ink.width)
+            let white = Data(repeating: 255, count: 4)
+            var changedGap = false
             for row in Int(ink.minY)..<Int(ink.maxY) {
                 let start = 4 * ((row - margin) * rowWidth + left)
                 let range = start..<start + span
-                guard pixels[range] == original[range] else { throw Failure.ink }
+                if pixels[range] == original[range] { continue }
+                changedGap = true
+                for offset in stride(from: start, to: start + span, by: 4) {
+                    let pixel = offset..<offset + 4
+                    if pixels[pixel] != original[pixel], pixels[pixel] != white { throw Failure.liveMark }
+                }
             }
+            guard !changedGap else { throw Failure.liveGap }
             return (pixels, ink)
         }
 
