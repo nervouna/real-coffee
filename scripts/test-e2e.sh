@@ -50,15 +50,33 @@ if [[ $# -gt 0 ]]; then
 fi
 
 interop_scratch="$(pwd -P)/.local-test/interop"
+hosted=false
+if [[ "${RC_VW_BACKEND:-}" == docker ]]; then
+  hosted=true
+  umask 077
+  [[ "${RC_VW_JOB:-}" =~ ^[0-9a-f]{32}$ && "${RC_VW_INSTANCE:-}" =~ ^[0-9a-f]{32}$ ]] || exit 2
+  job_dir="$(pwd -P)/.local-test/${RC_VW_JOB}"
+  [[ ! -L .local-test && ! -L "${job_dir}" ]] || exit 2
+  interop_scratch="${job_dir}/${RC_VW_INSTANCE}"
+  mkdir "${interop_scratch}"
+fi
 interop_tls="${interop_scratch}/tls"
 proxy_port="${RC_INTEROP_PROXY_PORT:-18443}"
 proxy_pid=""
 
 stop_proxy() {
   if [[ -n "${proxy_pid}" ]]; then
-    kill "${proxy_pid}" >/dev/null 2>&1 || true
-    wait "${proxy_pid}" >/dev/null 2>&1 || true
+    local proxy_status=0
+    local requested=true
+    kill "${proxy_pid}" >/dev/null 2>&1 || requested=false
+    wait "${proxy_pid}" >/dev/null 2>&1 || proxy_status=$?
     proxy_pid=""
+    if [[ "${hosted}" == true && ( "${proxy_status}" != 143 || "${requested}" == false ) ]]; then
+      if [[ "${proxy_status}" == 0 ]]; then
+        return 1
+      fi
+      return "${proxy_status}"
+    fi
   fi
 }
 
@@ -94,19 +112,21 @@ start_proxy() {
 }
 
 cleanup() {
-  stop_proxy
-  ./scripts/vw-test.sh down >/dev/null 2>&1 || true
-  rm -rf "${interop_scratch}"
-}
-
-on_signal() {
-  trap - EXIT INT TERM
-  cleanup
-  exit 130
+  local status=$?
+  local cleanup_status=0
+  trap - EXIT
+  trap '' INT TERM HUP
+  stop_proxy || cleanup_status=$?
+  ./scripts/vw-test.sh down >/dev/null 2>&1 || cleanup_status=$?
+  rm -rf "${interop_scratch}" || cleanup_status=$?
+  if [[ "${status}" == 0 && "${hosted}" == true ]]; then
+    status="${cleanup_status}"
+  fi
+  exit "${status}"
 }
 
 trap cleanup EXIT
-trap on_signal INT TERM
+trap 'exit 130' INT TERM HUP
 
 reset_harness() {
   local reset_json
@@ -123,7 +143,11 @@ fi
 
 if [[ "${run_extension}" == true ]]; then
   ./scripts/build-extension-wasm.sh
-  "${DEADLINE}" "${EXTENSION_E2E_DEADLINE_SECONDS}" -- node --test extension/tests/e2e/vaultwarden_wasm_e2e.ts
+  node_args=(--test)
+  if [[ "${hosted}" == true ]]; then
+    node_args+=(--test-reporter=tap)
+  fi
+  "${DEADLINE}" "${EXTENSION_E2E_DEADLINE_SECONDS}" -- node "${node_args[@]}" extension/tests/e2e/vaultwarden_wasm_e2e.ts
 fi
 
 if [[ "${run_interop}" == true ]]; then
@@ -131,11 +155,21 @@ if [[ "${run_interop}" == true ]]; then
     reset_harness
   fi
   "${DEADLINE}" "${NPM_CI_DEADLINE_SECONDS}" -- npm ci --prefix scripts/interop --ignore-scripts --no-audit --no-fund
-  rm -rf "${interop_scratch}"
-  mkdir -p "${interop_scratch}"
+  if [[ "${hosted}" == false ]]; then
+    rm -rf "${interop_scratch}"
+    mkdir -p "${interop_scratch}"
+  fi
   start_proxy
   RC_INTEROP_BW="$(pwd -P)/scripts/interop/bw.sh" RC_INTEROP_SCRATCH="${interop_scratch}" \
     "${DEADLINE}" "${INTEROP_E2E_DEADLINE_SECONDS}" -- cargo test -p rc-core --test interop_e2e -- --ignored --nocapture --test-threads=1
+  if [[ "${hosted}" == true ]]; then
+    profiles=("${interop_scratch}"/*/bw/data.json)
+    [[ "${#profiles[@]}" -eq 3 ]]
+    for profile in "${profiles[@]}"; do
+      [[ -s "${profile}" && ! -L "${profile}" ]]
+    done
+    printf 'Verified three isolated CLI profiles\n'
+  fi
 fi
 
 if [[ "${run_apple}" == true ]]; then

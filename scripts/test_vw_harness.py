@@ -1,16 +1,22 @@
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
+
+import vw_docker
+import vw_hosted
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "vw-test.sh"
+DOCKER = os.environ.get("RC_VW_BACKEND") == "docker"
 
 
 def harness_env(**overrides):
@@ -158,11 +164,15 @@ class VaultwardenHarnessTests(unittest.TestCase):
         self.assertEqual(after_status_data["url"], self.expected_url)
         self.assertEqual(after_status_data["container"], self.container_name)
 
+        listing = ["container", "ls", "--all", "-q"]
+        if DOCKER:
+            listing = ["docker", "ps", "--all", "--format", "{{.Names}}"]
         ls_res = subprocess.run(
-            ["container", "ls", "--all", "-q"],
+            listing,
             capture_output=True,
             text=True,
             check=True,
+            timeout=30,
         )
         containers = [line.strip() for line in ls_res.stdout.splitlines() if line.strip()]
         self.assertNotIn(self.container_name, containers)
@@ -171,6 +181,142 @@ class VaultwardenHarnessTests(unittest.TestCase):
         down_again_data = json.loads(down_again_res.stdout.strip())
         self.assertEqual(down_again_data["status"], "stopped")
         self.assertEqual(down_again_data["container"], self.container_name)
+
+
+@unittest.skipUnless(DOCKER, "requires the hosted Docker harness")
+class DockerIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.env = vw_hosted.instance_env()
+        self.server = vw_docker.Server(self.env)
+        self.addCleanup(self.server.down)
+
+    def run_command(self, command, env, expected):
+        result = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=180, cwd=REPO_ROOT
+        )
+        self.assertEqual(result.returncode, expected)
+
+    def test_failed_reset_cannot_adopt_or_remove_another_server(self):
+        self.server.up()
+        first = self.server.container_id()
+        other = vw_docker.Server(vw_hosted.instance_env())
+        self.addCleanup(other.down)
+        other.up()
+        self.assertNotEqual(self.server.url, other.url)
+        self.assertNotEqual(first, other.container_id())
+        other.down()
+        for override in (
+            {"RC_VW_PORT": self.env["RC_VW_PORT"]},
+            {"RC_VW_INSTANCE": self.env["RC_VW_INSTANCE"]},
+        ):
+            with self.subTest(target=next(iter(override))):
+                wrong = vw_hosted.instance_env()
+                wrong.update(override)
+                target = vw_docker.Server(wrong)
+                self.addCleanup(target.down)
+                self.run_command([SCRIPT_PATH, "reset"], wrong, 1)
+                self.assertIsNone(target.container_id())
+                self.assertEqual(first, self.server.container_id())
+                self.assertTrue(self.server.alive(first))
+
+    def test_start_failure_and_interruption_remove_created_container(self):
+        docker = vw_docker.docker
+        for error in (RuntimeError(), SystemExit(143), subprocess.TimeoutExpired("docker", 1)):
+            def interrupt_after_create(*args, **kwargs):
+                output = docker(*args, **kwargs)
+                if args[0] == "run":
+                    self.assertEqual(output, self.server.container_id())
+                    raise error
+                return output
+
+            with self.subTest(error=type(error).__name__):
+                with mock.patch.object(vw_docker, "docker", interrupt_after_create):
+                    with self.assertRaises(type(error)) as caught:
+                        self.server.up()
+                self.assertIs(caught.exception, error)
+                self.assertIsNone(self.server.container_id())
+
+    def test_readiness_timeout_removes_container(self):
+        env = dict(self.env, RC_VW_ALIVE_DEADLINE_SECONDS="0.001")
+        self.run_command([SCRIPT_PATH, "reset"], env, 124)
+        self.assertIsNone(self.server.container_id())
+
+    def test_existing_profile_is_never_used_or_removed(self):
+        scratch = vw_hosted.scratch(self.env)
+        scratch.mkdir()
+        self.addCleanup(shutil.rmtree, scratch)
+        marker = scratch / "previous"
+        marker.touch()
+        self.run_command(["./scripts/test-e2e.sh", "--interop"], self.env, 1)
+        self.assertEqual(list(scratch.iterdir()), [marker])
+        self.assertIsNone(self.server.container_id())
+
+    def check_interop_cleanup(self, body, deadline, expected):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(self.env, PATH=f"{tmp}:{self.env['PATH']}")
+            env["RC_INTEROP_E2E_DEADLINE_SECONDS"] = deadline
+            for name, script in (
+                ("npm", "exit 0"),
+                ("cargo", 'mkdir "$RC_INTEROP_SCRATCH/profile"\n' + body),
+            ):
+                stub = root / name
+                stub.write_text(f"#!/bin/sh\n{script}\n")
+                stub.chmod(0o700)
+            self.run_command(["./scripts/test-e2e.sh", "--interop"], env, expected)
+            self.assertIsNone(self.server.container_id())
+            self.assertFalse(vw_hosted.scratch(env).exists())
+            with socket.socket() as check:
+                check.settimeout(2)
+                address = ("127.0.0.1", int(env["RC_INTEROP_PROXY_PORT"]))
+                self.assertNotEqual(check.connect_ex(address), 0)
+
+    def test_interop_failure_preserves_exit_and_removes_proxy_profile_and_server(self):
+        self.check_interop_cleanup("exit 23", "30", 23)
+
+    def test_interop_timeout_preserves_exit_and_removes_proxy_profile_and_server(self):
+        self.check_interop_cleanup("exec sleep 30", "1", 124)
+
+
+class LiveEvidenceTests(unittest.TestCase):
+    def test_live_evidence_requires_each_case_and_excludes_raw_details(self):
+        lines = [f"test {case} ... ok" for case in vw_hosted.CORE]
+        lines.extend([
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+            f"ok 1 - {vw_hosted.WASM}",
+            "# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0",
+        ])
+        for case in vw_hosted.INTEROP:
+            lines.append(f"test {case} ... [interop pbkdf2] PASS synthetic-canary\nok")
+        lines.extend([
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+            "Verified three isolated CLI profiles",
+        ])
+        output = "\n".join(lines)
+        messages = []
+        self.assertTrue(vw_hosted.complete("e2e", output, messages.append))
+        self.assertNotIn("synthetic-canary", "\n".join(messages))
+        for field in (*vw_hosted.CORE, *vw_hosted.INTEROP, vw_hosted.WASM, lines[-1]):
+            self.assertFalse(vw_hosted.complete("e2e", output.replace(field, "")))
+        for before, after in (
+            ("# skipped 0", "# skipped 1"),
+            ("0 ignored", "1 ignored"),
+            ("PASS synthetic-canary", "SKIP synthetic-canary"),
+        ):
+            self.assertFalse(vw_hosted.complete("e2e", output.replace(before, after)))
+
+    def test_missing_skipped_and_failed_suites_are_incomplete(self):
+        for output in (
+            "",
+            "Ran 0 tests in 0.01s\n\nOK",
+            "Ran 1 test in 0.01s\n\nOK (skipped=1)",
+            "test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out;",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;",
+            "# tests 1\n# pass 0\n# skipped 1",
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(vw_hosted.complete("harness", output))
+                self.assertFalse(vw_hosted.complete("e2e", output))
 
 
 if __name__ == "__main__":
