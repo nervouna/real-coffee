@@ -16,13 +16,6 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         password.tap()
     }
 
-    private func attachScreenshot(_ name: String) {
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
-
     private func lengthSlider() -> XCUIElement {
         let slider = app.sliders["generatorLengthSlider"]
         XCTAssertTrue(slider.exists || slider.waitForExistence(timeout: 10))
@@ -82,10 +75,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let slider = lengthSlider()
         setLength(8, slider: slider)
         let short = offsetsBelowTheOutputHeader(slider: slider)
-        attachScreenshot("generator-length-8")
 
         setLength(128, slider: slider)
-        attachScreenshot("generator-length-max")
         let long = offsetsBelowTheOutputHeader(slider: slider)
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
         XCTAssertEqual(long.number, short.number, accuracy: 0.5)
@@ -111,7 +102,6 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertEqual(words.frame.minY - header, rest, accuracy: 0.5)
         setWordCount(20, slider: words)
         XCTAssertEqual(words.frame.minY - header, rest, accuracy: 0.5)
-        attachScreenshot("generator-passphrase-max")
         let regenerate = app.buttons["Regenerate"]
         for attempt in 1...20 {
             regenerate.tap()
