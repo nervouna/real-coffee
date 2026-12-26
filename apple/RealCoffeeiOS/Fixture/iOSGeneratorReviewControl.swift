@@ -127,6 +127,8 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             let data: Data
             do {
                 data = try captureRecord(request, endpoint: Int(endpoint))
+            } catch let location as GeneratorReviewPlane.GapLocation {
+                data = Data(location.rawValue.utf8)
             } catch let failure as GeneratorReviewPlane.Failure {
                 data = Data(failure.rawValue.utf8)
             } catch {
@@ -236,6 +238,24 @@ private enum GeneratorReviewPlane {
         case liveGap = "live-gap"
     }
 
+    enum GapLocation: String, Error {
+        case rowTop = "live-gap-row-top"
+        case rowBottom = "live-gap-row-bottom"
+        case hostInterior = "live-gap-host-interior"
+        case hostEdge = "live-gap-host-edge"
+        case outsideHost = "live-gap-outside-host"
+        case mixed = "live-gap-mixed"
+
+        static func at(_ pixel: CGPoint, host: CGRect, row: CGRect) -> Self {
+            let edge: CGFloat = 3
+            if pixel.y - row.minY < edge { return .rowTop }
+            if row.maxY - pixel.y < edge { return .rowBottom }
+            if host.insetBy(dx: edge, dy: edge).contains(pixel) { return .hostInterior }
+            if host.insetBy(dx: -edge, dy: -edge).contains(pixel) { return .hostEdge }
+            return .outsideHost
+        }
+    }
+
     static func rowFrame(on surface: UIView, in coordinateView: UIView, includeSideInsets: Bool) -> CGRect? {
         let bounds = surface.convert(surface.bounds, to: coordinateView)
         let safeInterior = safePixels(in: coordinateView).insetBy(dx: CGFloat(band), dy: CGFloat(band))
@@ -332,7 +352,8 @@ private enum GeneratorReviewPlane {
         try verifySource()
         guard let restored = pixels(window, in: padded) else { throw Failure.restored }
         try verifySource()
-        let (raster, ink) = try reference.validatedCapture(isolated, restored: restored, margin: band)
+        let host = position.applying(scale).offsetBy(dx: -padded.minX, dy: -padded.minY)
+        let (raster, ink) = try reference.validatedCapture(isolated, restored: restored, margin: band, host: host)
         guard let compressed = compress(raster) else { throw Failure.encode }
         let nativeInk = ink.offsetBy(dx: padded.minX, dy: padded.minY)
         return Capture(raster: compressed, frame: coordinates(frame), ink: coordinates(nativeInk), list: coordinates(list))
@@ -540,8 +561,52 @@ private enum GeneratorReviewPlane {
         }
     }
 
+    private static func syntheticGapLocationsPass() -> Bool {
+        let width = 24
+        let height = 18
+        let host = CGRect(x: 8, y: 5, width: 8, height: 8)
+        let marks = [CGPoint(x: 2, y: 1), CGPoint(x: 21, y: 16)]
+        func raster(_ marks: [CGPoint]) -> Raster {
+            var bytes = Data(repeating: 255, count: 4 * width * height)
+            for point in marks {
+                let start = 4 * (Int(point.y) * width + Int(point.x))
+                bytes.replaceSubrange(start..<start + 4, with: [0, 0, 0, 255])
+            }
+            return Raster(data: bytes, width: width, height: height)
+        }
+        let isolated = raster(marks)
+        let ink = CGRect(x: 2, y: 1, width: 20, height: 16)
+        let sample = isolated.cropped(margin: 1)
+        let verified = Result<(Data, CGRect), any Error>.success((sample, ink))
+        func failure(_ original: Raster, restored: Raster) -> (any Error)? {
+            do {
+                _ = try original.validatedCapture(verified, restored: restored, margin: 1, host: host)
+                return nil
+            } catch {
+                return error
+            }
+        }
+        let cases: [([CGPoint], GapLocation)] = [
+            ([CGPoint(x: 3, y: 2)], .rowTop),
+            ([CGPoint(x: 3, y: 15)], .rowBottom),
+            ([CGPoint(x: 11, y: 8)], .hostInterior),
+            ([CGPoint(x: 7, y: 8)], .hostEdge),
+            ([CGPoint(x: 8, y: 8)], .hostEdge),
+            ([CGPoint(x: 4, y: 8)], .outsideHost),
+            ([CGPoint(x: 3, y: 2), CGPoint(x: 11, y: 8)], .mixed),
+        ]
+        for (points, location) in cases {
+            let original = raster(marks + points)
+            guard (failure(original, restored: original) as? GapLocation) == location else { return false }
+        }
+        let gapAndMark = raster([marks[0], CGPoint(x: 3, y: 2)])
+        return failure(isolated, restored: isolated) == nil
+            && (failure(gapAndMark, restored: gapAndMark) as? Failure) == .liveMark
+            && (failure(gapAndMark, restored: isolated) as? Failure) == .restored
+    }
+
     private static let syntheticCasesPass: Bool = {
-        guard syntheticRowBackingPasses() else { return false }
+        guard syntheticRowBackingPasses(), syntheticGapLocationsPass() else { return false }
         let parent = UIView(frame: CGRect(x: 0, y: 0, width: 80, height: 40))
         let backdrop = GeneratorReviewBackdrop(frame: parent.bounds)
         let surface = UIView(frame: backdrop.bounds)
@@ -785,7 +850,7 @@ private enum GeneratorReviewPlane {
         }
 
         func validatedCapture(
-            _ isolated: Result<(Data, CGRect), any Error>, restored: Raster, margin: Int
+            _ isolated: Result<(Data, CGRect), any Error>, restored: Raster, margin: Int, host: CGRect? = nil
         ) throws -> (Data, CGRect) {
             guard restored.width == width, restored.height == height else { throw Failure.restored }
             let original = cropped(margin: margin)
@@ -799,6 +864,7 @@ private enum GeneratorReviewPlane {
             let span = 4 * Int(ink.width)
             let white = Data(repeating: 255, count: 4)
             var changedGap = false
+            var gapLocation: GapLocation?
             for row in Int(ink.minY)..<Int(ink.maxY) {
                 let start = 4 * ((row - margin) * rowWidth + left)
                 let range = start..<start + span
@@ -806,9 +872,20 @@ private enum GeneratorReviewPlane {
                 changedGap = true
                 for offset in stride(from: start, to: start + span, by: 4) {
                     let pixel = offset..<offset + 4
-                    if pixels[pixel] != original[pixel], pixels[pixel] != white { throw Failure.liveMark }
+                    if pixels[pixel] == original[pixel] { continue }
+                    guard pixels[pixel] == white else { throw Failure.liveMark }
+                    guard let host, gapLocation != .mixed else { continue }
+                    let column = (offset - start) / 4 + Int(ink.minX)
+                    let point = CGPoint(x: CGFloat(column) + 0.5, y: CGFloat(row) + 0.5)
+                    let location = GapLocation.at(point, host: host, row: interior)
+                    if let previous = gapLocation, previous != location {
+                        gapLocation = .mixed
+                    } else {
+                        gapLocation = location
+                    }
                 }
             }
+            if let gapLocation { throw gapLocation }
             guard !changedGap else { throw Failure.liveGap }
             return (pixels, ink)
         }

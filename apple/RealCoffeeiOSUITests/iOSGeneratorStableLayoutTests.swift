@@ -99,6 +99,15 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         case liveGap = "live-gap"
     }
 
+    private enum GapLocation: String, Error, CaseIterable {
+        case rowTop = "live-gap-row-top"
+        case rowBottom = "live-gap-row-bottom"
+        case hostInterior = "live-gap-host-interior"
+        case hostEdge = "live-gap-host-edge"
+        case outsideHost = "live-gap-outside-host"
+        case mixed = "live-gap-mixed"
+    }
+
     private enum ReviewControl: String {
         case stepper, slider
     }
@@ -199,8 +208,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         guard fstat(descriptor, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
               (1...65_536).contains(info.st_size), let bytes = try? file.read(upToCount: 65_537),
               bytes.count == Int(info.st_size) else { throw CaptureFailure.transport }
-        if bytes.count <= 9 {
-            let stage = CaptureFailure(rawValue: String(decoding: bytes, as: UTF8.self))
+        if bytes.count <= 22 {
+            let code = String(decoding: bytes, as: UTF8.self)
+            if let location = GapLocation(rawValue: code) { throw location }
+            let stage = bytes.count <= 9 ? CaptureFailure(rawValue: code) : nil
             throw stage ?? .transport
         }
         guard let record = try? JSONDecoder().decode(PlaneRecord.self, from: bytes) else { throw CaptureFailure.transport }
@@ -251,10 +262,17 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             ("empty", .empty), ("overflow", .overflow), ("ink", .ink), ("private", .transport),
             ("blanks", .blanks), ("omission", .omission), ("live-mark", .liveMark), ("live-gap", .liveGap),
             ("live", .transport), ("live-gap private", .transport),
+            ("live-gap-host-edge\n", .transport), ("live-gap-outside-host 128", .transport),
         ] {
             try Data(payload.utf8).write(to: path)
             XCTAssertThrowsError(try Self.readRecord(path)) { error in
                 XCTAssertEqual(error as? CaptureFailure, stage)
+            }
+        }
+        for gap in GapLocation.allCases {
+            try Data(gap.rawValue.utf8).write(to: path)
+            XCTAssertThrowsError(try Self.readRecord(path)) { error in
+                XCTAssertEqual(error as? GapLocation, gap)
             }
         }
     }
@@ -289,6 +307,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             let record = try Self.readRecord(source)
             return try ControlPixels(record, key: control.rawValue, binding: binding, request: request,
                                      length: length, geometry: geometry)
+        } catch let location as GapLocation {
+            let endpoint = length == 8 ? "minimum" : "maximum"
+            XCTContext.runActivity(named: "Generator review \(control.rawValue) \(endpoint) \(location.rawValue)") { _ in }
+            return nil
         } catch {
             let stage = (error as? CaptureFailure) ?? .transport
             XCTContext.runActivity(named: "Generator review \(control.rawValue) \(stage.rawValue)") { _ in }

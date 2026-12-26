@@ -130,6 +130,11 @@ def report_review_failures(activities):
             "original", "overflow", "preflight", "restored", "synthetic", "traits", "transport",
         ):
             stages.add(f"Generator review {control} {stage}")
+        stages.update(
+            f"Generator review {control} {endpoint} live-gap-{region}"
+            for endpoint in ("minimum", "maximum")
+            for region in ("row-top", "row-bottom", "host-interior", "host-edge", "outside-host", "mixed")
+        )
     titles = set()
 
     def collect(fields):

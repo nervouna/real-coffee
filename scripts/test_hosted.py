@@ -1302,6 +1302,7 @@ class GeneratorCaptureTests(unittest.TestCase):
     def test_no_diagnostics_payload_can_substitute_for_a_pair_or_reach_the_report(self):
         for diagnostic in (
             {"activities": [{"title": "Generator capture 8 surface-visual"}]},
+            {"activities": [{"title": "Generator review slider minimum live-gap-host-edge"}]},
             {"activities": [{"childActivities": [{"title": "private"}]}]},
             {"attachments": [{"label": "private"}]},
             {"binding": capture.binding(), "failures": {"8": ["surface-layers"], "128": ["private"]}},
@@ -1313,6 +1314,7 @@ class GeneratorCaptureTests(unittest.TestCase):
                 self.rejected()
         self.assertNotIn("Generator capture", self.log.getvalue())
         self.assertNotIn("ax-marker-frame", self.log.getvalue())
+        self.assertNotIn("live-gap-host-edge", self.log.getvalue())
 
     def test_export_failure_reports_only_the_fixed_exporter_checkpoint(self):
         self.error = subprocess.CalledProcessError(65, "private", output=b"private", stderr=b"private")
@@ -1380,6 +1382,31 @@ class GeneratorCaptureTests(unittest.TestCase):
             "Generator review stepper overflow failed\n"
             "Generator review stepper synthetic failed\n"
         ))
+
+    def test_live_gap_locations_report_only_fixed_controls_endpoints_and_regions(self):
+        allowed = (
+            "Generator review slider minimum live-gap-host-edge",
+            "Generator review slider maximum live-gap-host-interior",
+            "Generator review stepper minimum live-gap-row-top",
+            "Generator review stepper maximum live-gap-row-bottom",
+            "Generator review slider maximum live-gap-outside-host",
+            "Generator review stepper maximum live-gap-mixed",
+        )
+        rejected = (
+            "Generator review slider minimum live-gap-host-edge 4,5",
+            "Generator review slider maximum live-gap-host-edge private",
+            "Generator review slider 8 live-gap-host-edge",
+            "Generator review slider minimum live-gap-private",
+            "Generator review private minimum live-gap-host-edge",
+            "Generator review slider minimum live-mark",
+        )
+        activities = {"activities": [{"title": title} for title in allowed + rejected + allowed[:1]]}
+        activities["activities"].append({
+            "label": "Generator review stepper minimum live-gap-mixed",
+            "title": rejected[0],
+        })
+        widths.report_review_failures(json.dumps(activities).encode())
+        self.assertEqual(self.log.getvalue(), "".join(f"{title} failed\n" for title in sorted(allowed)))
 
     def test_a_stale_destination_blocks_the_pair_and_removes_the_first_write(self):
         target = self.review / "generator-length-128.png"
