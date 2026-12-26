@@ -18,6 +18,7 @@ SKIP_DIRS = {
     ".local-test",
     "generated",
 }
+VENDORED_SKILLS = pathlib.Path(".agents", "skills")
 
 EXTENSION_KIND = {
     ".py": "python",
@@ -874,7 +875,9 @@ def is_skipped_path(path: pathlib.Path, root: pathlib.Path | None) -> bool:
     if root is not None:
         try:
             rel = path.resolve().relative_to(root.resolve())
-            return any(part in SKIP_DIRS for part in rel.parts[:-1])
+            return VENDORED_SKILLS in rel.parents or any(
+                part in SKIP_DIRS for part in rel.parts[:-1]
+            )
         except ValueError:
             pass
     if not path.is_absolute():
@@ -886,6 +889,7 @@ def collect_targets(
     raw_args: list[str], repo_root: pathlib.Path
 ) -> list[tuple[pathlib.Path, str]]:
     targets: list[tuple[pathlib.Path, str]] = []
+    vendored_skills = repo_root.resolve() / VENDORED_SKILLS
     if not raw_args:
         roots = [(repo_root, True)]
     else:
@@ -893,11 +897,16 @@ def collect_targets(
 
     for entry, use_rel_display in roots:
         if entry.is_dir():
-            if entry.name in SKIP_DIRS:
+            resolved_entry = entry.resolve()
+            if entry.name in SKIP_DIRS or resolved_entry.is_relative_to(vendored_skills):
                 continue
             for dirpath, dirnames, filenames in os.walk(entry):
-                dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
                 base = pathlib.Path(dirpath)
+                resolved_base = resolved_entry / base.relative_to(entry)
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d not in SKIP_DIRS and resolved_base / d != vendored_skills
+                )
                 for fname in sorted(filenames):
                     fpath = base / fname
                     if classify_path(fpath) is None:

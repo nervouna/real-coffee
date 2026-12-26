@@ -369,6 +369,26 @@ class LintNoCommentsUnitTest(unittest.TestCase):
                 sorted([("tool", 2), ("generated_helper.rs", 1)]),
             )
 
+    def test_vendored_skills_exemption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            upstream = root / ".agents/skills/upstream/tool.py"
+            local = root / "scripts/skills/tool.py"
+            for path in (upstream, local):
+                path.parent.mkdir(parents=True)
+                path.write_text("# sample\n", encoding="utf-8")
+
+            self.assertEqual(
+                lint_no_comments.lint_paths([], repo_root=root),
+                [("scripts/skills/tool.py", 1)],
+            )
+            self.assertEqual(
+                lint_no_comments.lint_paths(
+                    [str(upstream.parent), str(upstream)], repo_root=root
+                ),
+                [],
+            )
+
     def test_cli_exit_codes_and_output_format(self) -> None:
         script = SCRIPTS_DIR / "lint_no_comments.py"
         with tempfile.TemporaryDirectory() as tmp:
