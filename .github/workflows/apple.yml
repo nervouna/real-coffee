@@ -6,6 +6,9 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: apple-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -13,12 +16,16 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
       run: ${{ steps.detect.outputs.run }}
+      generator: ${{ steps.detect.outputs.generator }}
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
+      - run: python3 scripts/hosted.py revision
       - name: Detect Apple-relevant changes
         id: detect
         shell: bash
@@ -43,19 +50,31 @@ jobs:
             exit 0
           fi
           files="$(git diff --name-only --no-renames "${from}" "${to}")"
+          if grep -Eq '^(apple/.*Generator|crates/.*generator|scripts/(check|generator_widths\.py)$|\.github/workflows/apple\.yml$)' <<< "${files}"; then
+            echo "generator=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "generator=false" >> "$GITHUB_OUTPUT"
+          fi
           if grep -Eq "${surface}" <<< "${files}"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
+            echo "Apple suites skipped by path detection" >> "$GITHUB_STEP_SUMMARY"
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
   macos:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true') }}
     runs-on: macos-26
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_26.6.app
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app
+          xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
@@ -64,19 +83,38 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install xcodegen
         run: brew install xcodegen
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require CryptoKit signatures with disposable keys
+        run: python3 scripts/hosted.py signatures python3 -m unittest -v scripts.test_publish_appcast.RealSignatureTest
       - run: ./scripts/build-apple-rust.sh --macos
-      - run: swift test --package-path apple/Packages/RealCoffeeKit
+      - run: python3 scripts/hosted.py kit swift test --package-path apple/Packages/RealCoffeeKit
       - run: xcodegen generate --spec apple/project.yml
-      - run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffee -destination 'platform=macOS' -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
+      - name: Test RealCoffee and AutoFill on macOS
+        run: python3 scripts/hosted_apple.py RealCoffee
+      - name: Confirm current revision
+        run: python3 scripts/hosted.py revision
   ios:
     needs: changes
+    env:
+      IOS_XCODE_APP: /Applications/Xcode_26.6.app
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true') }}
     runs-on: macos-26
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: echo "REVIEW_DIR=$RUNNER_TEMP/review" >> "$GITHUB_ENV"
+      - run: python3 scripts/hosted.py revision
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_26.6.app
+        run: |
+          sudo xcode-select -s "$IOS_XCODE_APP"
+          xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Prepare simulator runtime shared caches
+        timeout-minutes: 5
+        run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
@@ -85,41 +123,67 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install xcodegen
         run: brew install xcodegen
-      - run: ./scripts/build-apple-rust.sh --ios
-      - run: xcodegen generate --spec apple/project.yml
       - name: Select iPhone simulator
         id: sim
         shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          SECOND_WIDTH: ${{ needs.changes.outputs.generator != 'false' }}
         run: |
-          udid="$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-
-          data = json.load(sys.stdin)["devices"]
-          prefix = "com.apple.CoreSimulator.SimRuntime.iOS-"
-          runtimes = sorted(
-              (rt for rt in data if rt.startswith(prefix)),
-              key=lambda rt: tuple(int(p) if p.isdigit() else 0 for p in rt.removeprefix(prefix).split("-")),
-              reverse=True,
-          )
-          candidates = [
-              dev
-              for rt in runtimes
-              for dev in data[rt]
-              if dev.get("isAvailable") and "iPhone" in dev.get("name", "")
-          ]
-          if not candidates:
-              sys.stderr.write("error: no available iPhone iOS Simulator found\n")
-              sys.exit(1)
-          chosen = next((d for d in candidates if d["name"] == "iPhone 17"), candidates[0])
-          print(chosen["udid"])
-          ')"
-          if [[ -z "${udid}" ]]; then
-            echo "error: no iPhone simulator UDID selected" >&2
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tree="$(git rev-parse HEAD^{tree})"
+          echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT commit $GITHUB_SHA tree $tree"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            parents="$(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p')"
+            test "$parents" = "$(printf '%s\n%s' "$PR_BASE" "$PR_HEAD")"
+            echo "PR head $PR_HEAD base $PR_BASE"
+          fi
+          xcodebuild -version | grep -Fx 'Xcode 26.6'
+          python3 -Bu scripts/generator_widths.py prepare
+      - run: ./scripts/build-apple-rust.sh --ios
+      - run: xcodegen generate --spec apple/project.yml
+      - name: Test RealCoffeeKit on iOS Simulator
+        id: kit
+        working-directory: apple/Packages/RealCoffeeKit
+        env:
+          PRIMARY: ${{ steps.sim.outputs.udid }}
+        run: python3 -Bu "$GITHUB_WORKSPACE/scripts/generator_widths.py" kit --hosted
+      - name: Test RealCoffeeiOS, AutoFill, the full UI target and the selected second width
+        id: ios_tests
+        if: ${{ !cancelled() && steps.sim.outcome == 'success' && (steps.kit.outcome == 'success' || steps.kit.outputs.kit_command_passed == 'true') }}
+        env:
+          PRIMARY: ${{ steps.sim.outputs.udid }}
+          SECONDARY: ${{ steps.sim.outputs.secondary }}
+          SECOND_WIDTH: ${{ needs.changes.outputs.generator != 'false' }}
+        run: python3 -Bu scripts/generator_widths.py --hosted
+      - name: Confirm current revision
+        id: revision
+        if: ${{ !cancelled() && (steps.ios_tests.outcome == 'success' || steps.ios_tests.outcome == 'failure') }}
+        run: python3 scripts/hosted.py revision
+      - name: Require complete review files
+        id: review
+        if: ${{ !cancelled() && steps.kit.outcome == 'success' && steps.revision.outcome == 'success' }}
+        env:
+          ELIGIBLE: ${{ steps.ios_tests.outputs.review }}
+        run: |
+          if [[ "$ELIGIBLE" != true ]]; then
+            echo "::error::Missing or ineligible filter bar test evidence"
             exit 1
           fi
-          echo "udid=${udid}" >> "$GITHUB_OUTPUT"
-      - name: Test RealCoffeeKit on iOS Simulator
-        working-directory: apple/Packages/RealCoffeeKit
-        run: xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" -derivedDataPath "${{ github.workspace }}/build/DerivedData/RealCoffeeKit" CODE_SIGNING_ALLOWED=NO
-      - name: Test RealCoffeeiOS on iOS Simulator
-        run: xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" -derivedDataPath build/DerivedData/RealCoffee CODE_SIGNING_ALLOWED=NO
+          python3 scripts/hosted_apple.py review
+          test -s "$REVIEW_DIR/summary.txt"
+          test -s "$REVIEW_DIR/filter-bar-rest.png"
+          test -s "$REVIEW_DIR/filter-bar-scrolled.png"
+      - name: Upload reviewed fields and filter bar only
+        if: ${{ !cancelled() && steps.review.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ios-review-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/review/summary.txt
+            ${{ runner.temp }}/review/filter-bar-rest.png
+            ${{ runner.temp }}/review/filter-bar-scrolled.png

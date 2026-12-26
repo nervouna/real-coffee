@@ -38,7 +38,7 @@ private func makeLiveStore(
     return VaultStore(environment: environment, keychainStore: keychain)
 }
 
-@Suite(.enabled(if: LiveVaultConfiguration.fromEnvironment() != nil))
+@Suite(.enabled(if: LiveVaultConfiguration.fromEnvironment() != nil, "Live vault configuration unavailable"))
 @MainActor
 struct VaultStoreLiveTests {
     private let scratch = FileManager.default.temporaryDirectory
@@ -131,7 +131,7 @@ private func newLiveLogin() -> NewFfiVaultItem {
     )
 }
 
-@Suite(.enabled(if: LiveWriteConfiguration.fromEnvironment() != nil))
+@Suite(.enabled(if: LiveWriteConfiguration.fromEnvironment() != nil, "Live write configuration unavailable"))
 @MainActor
 struct VaultStoreLiveWriteTests {
     private let scratch = FileManager.default.temporaryDirectory

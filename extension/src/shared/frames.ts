@@ -1,6 +1,7 @@
 export interface TabFrame {
   frameId: number;
   parentFrameId: number;
+  documentId?: string;
   url: string;
 }
 
@@ -67,6 +68,7 @@ export async function getTabFrames(tabId: number): Promise<TabFrame[]> {
     return (frames ?? []).map((frame) => ({
       frameId: frame.frameId,
       parentFrameId: frame.parentFrameId,
+      documentId: frame.documentLifecycle === "active" && !frame.errorOccurred ? frame.documentId : undefined,
       url: frame.url,
     }));
   } catch {

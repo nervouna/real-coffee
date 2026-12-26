@@ -41,7 +41,9 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 
 ## Entrypoints
 
-- Full local gate (format, lint, zero-comment, tests): `"$HOME/.agents/skills/simq/bin/simq" run --device <iOS Simulator UDID> -- ./scripts/check` (the iOS tests use `$SIMQ_DEVICE`; parallel runs need distinct devices; Xcode builds go to `build/DerivedData/`)
+- For unattended implementation, rework and independent review, use GitHub-hosted CI (check) and Apple (changes, macos and ios when selected). Treat local acceptance commands as coverage requirements. Push first, open a draft PR, then inspect `gh pr checks <PR>` and `gh run view <run> --json event,headSha,attempt,jobs,conclusion`. Compare the current PR head, base and merge refs with each job's tested commit and tree again at acceptance. Record job links, counts, skips and required cases. For main, compare the push commit and tree.
+- Download the matching `ios-review-<run>-<attempt>` with `gh run download <run> -n <name> -D <empty-directory>`. Inspect only as data. Expect summary.txt and the two synthetic filter-bar PNGs. Missing, stale, failed or timed-out evidence stays pending without local fallback. Conditional skips, live services, manual interactions and physical devices are separate.
+- Intentional local reproduction (format, lint, zero-comment, tests): `"$HOME/.agents/skills/simq/bin/simq" run --device <iOS Simulator UDID> -- ./scripts/check` (the iOS tests use `$SIMQ_DEVICE`; parallel runs need distinct devices; Xcode builds go to `build/DerivedData/`)
 - Apple Rust FFI & XCFramework build (macOS + iOS): `./scripts/build-apple-rust.sh --all`
 - Local Vaultwarden E2E harness (Apple `container` CLI): `./scripts/vw-test.sh`
 - Live Vaultwarden E2E suite (`rc-core` + extension WASM): `./scripts/test-e2e.sh`

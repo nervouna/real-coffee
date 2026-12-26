@@ -1,137 +1,410 @@
 import XCTest
 
 final class iOSGeneratorStableLayoutTests: XCTestCase {
+    @MainActor private static var sessionPrepared = false
     private var app: XCUIApplication!
+    private var startedAt: TimeInterval = 0
+    private var tapSeconds: TimeInterval = 0
+    private var snapshotSeconds: TimeInterval = 0
 
-    override func setUp() {
+    override class func setUp() {
+        super.setUp()
+        let prepare = {
+            MainActor.assumeIsolated { Self.prepareSession() }
+        }
+        if Thread.isMainThread {
+            prepare()
+        } else {
+            DispatchQueue.main.sync(execute: prepare)
+        }
+    }
+
+    @MainActor
+    private static func prepareSession() {
+        sessionPrepared = false
+        let clock = ProcessInfo.processInfo
+
+        func completes(by deadline: TimeInterval, _ check: (TimeInterval) -> Bool) -> Bool {
+            let remaining = deadline - clock.systemUptime
+            guard remaining > 0 else { return false }
+            return check(remaining) && clock.systemUptime <= deadline
+        }
+
+        let readyBy = clock.systemUptime + 60
+        let fixture = XCUIApplication()
+        fixture.launchArguments = ["-rcUITestFixture"]
+        fixture.launch()
+        let foreground = completes(by: readyBy) { fixture.wait(for: .runningForeground, timeout: $0) }
+        let ready = foreground && completes(by: readyBy) { remaining in
+            let tab = fixture.tabBars.buttons.matching(identifier: "Generator").firstMatch
+            return tab.waitForExistence(timeout: remaining) && fixture.state == .runningForeground
+        }
+
+        let stoppedBy = clock.systemUptime + 30
+        fixture.terminate()
+        let stopped = completes(by: stoppedBy) { fixture.wait(for: .notRunning, timeout: $0) }
+        sessionPrepared = ready && stopped
+    }
+
+    @MainActor
+    private func boundButton(_ query: XCUIElementQuery, timeout: TimeInterval) throws -> XCUIElement {
+        let buttons = query.allElementsBoundByAccessibilityElement
+        if buttons.isEmpty {
+            let button = query.element
+            XCTAssertTrue(button.waitForExistence(timeout: timeout))
+            return button
+        }
+        XCTAssertEqual(buttons.count, 1)
+        return try XCTUnwrap(buttons.first)
+    }
+
+    @MainActor
+    private func launchGenerator(_ phase: String) throws {
+        startedAt = ProcessInfo.processInfo.systemUptime
         continueAfterFailure = false
+        XCTAssertTrue(Self.sessionPrepared, "Generator fixture preparation failed")
         app = XCUIApplication()
         app.launchArguments = ["-rcUITestFixture", "-generator.separator", "_"]
         app.launch()
-        let tab = app.tabBars.buttons["Generator"]
-        XCTAssertTrue(tab.exists || tab.waitForExistence(timeout: 20))
+        recordPhase(phase, checkpoint: "launched")
+        let tab = try boundButton(app.tabBars.buttons.matching(identifier: "Generator"), timeout: 20)
+        recordPhase(phase, checkpoint: "tab found")
         tab.tap()
-        let password = app.segmentedControls.buttons["Password"]
-        XCTAssertTrue(password.exists || password.waitForExistence(timeout: 10))
-        password.tap()
+        recordPhase(phase, checkpoint: "tab tapped")
     }
 
-    private func lengthSlider() -> XCUIElement {
-        let slider = app.sliders["generatorLengthSlider"]
-        XCTAssertTrue(slider.exists || slider.waitForExistence(timeout: 10))
-        return slider
-    }
+    private enum Setting: String {
+        case length = "Length"
+        case words = "Words"
 
-    private func dragToEndpoint(
-        _ slider: XCUIElement,
-        readout: XCUIElement,
-        in range: ClosedRange<Int>,
-        target: Int
-    ) {
-        guard let current = Int(readout.label), range.contains(current) else {
-            XCTFail("Expected a numeric readout in the slider range")
-            return
+        var range: ClosedRange<Int> {
+            switch self {
+            case .length: return 8...128
+            case .words: return 3...20
+            }
         }
-        let fraction = CGFloat(current - range.lowerBound) / CGFloat(range.upperBound - range.lowerBound)
-        let frame = slider.frame
-        let inset = frame.height / 2
-        let thumbX = inset + fraction * (frame.width - 2 * inset)
-        let endX = target == range.lowerBound ? -inset : frame.width + inset
-        let start = slider.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
-        let thumb = start.withOffset(CGVector(dx: thumbX, dy: 0))
-        let end = start.withOffset(CGVector(dx: endX, dy: 0))
-        thumb.press(forDuration: 0.25, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.5)
-        XCTAssertEqual(readout.label, String(target))
+
+        var slider: String { "generator\(rawValue)Slider" }
+        var number: String { "generator\(rawValue)Value" }
     }
 
-    private func setLength(_ target: Int, slider: XCUIElement) {
-        let readout = app.staticTexts["generatorLengthValue"]
-        dragToEndpoint(slider, readout: readout, in: 8...128, target: target)
-        XCTAssertEqual(singleOutput()?.count, target)
+    @MainActor
+    private func selectPasswordMode() throws -> GeneratorSnapshot {
+        let snapshot = try GeneratorSnapshot(app)
+        let width = Int(snapshot.frame.width)
+        XCTContext.runActivity(named: "Generator width \(width) pt") { _ in
+            XCTAssertGreaterThan(width, 0)
+        }
+        let password = app.segmentedControls.buttons["Password"]
+        if snapshot.passwordSegments.isEmpty {
+            XCTAssertTrue(password.exists || password.waitForExistence(timeout: 10))
+            if password.isSelected {
+                return try GeneratorSnapshot(app)
+            }
+        } else if try snapshot.single(snapshot.passwordSegments, "Password").isSelected {
+            return snapshot
+        }
+        password.tap()
+        return try GeneratorSnapshot(app)
     }
 
-    private func setWordCount(_ target: Int, slider: XCUIElement) {
-        let readout = app.staticTexts["generatorWordsValue"]
-        dragToEndpoint(slider, readout: readout, in: 3...20, target: target)
-        XCTAssertEqual(singleOutput()?.split(separator: "_").count, target)
+    @MainActor
+    private func controls(_ setting: Setting) throws -> SliderLayout {
+        var snapshot = try selectPasswordMode()
+        if setting == .words {
+            app.segmentedControls.buttons["Passphrase"].tap()
+            snapshot = try GeneratorSnapshot(app)
+        }
+        if snapshot.sliders.isEmpty || snapshot.numbers.isEmpty {
+            XCTAssertTrue(app.sliders[setting.slider].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.staticTexts[setting.number].waitForExistence(timeout: 10))
+            snapshot = try GeneratorSnapshot(app)
+        }
+        return try SliderLayout(snapshot, setting: setting)
     }
 
-    private func offsetsBelowTheOutputHeader(
-        slider: XCUIElement
-    ) -> (slider: CGFloat, number: CGFloat, height: CGFloat) {
-        let header = app.staticTexts["Generated Output"].frame.minY
-        let sliderFrame = slider.frame
-        let number = app.staticTexts["generatorLengthValue"].frame
-        return (sliderFrame.minY - header, number.minY - header, sliderFrame.height)
+    @MainActor
+    private struct GeneratorSnapshot {
+        let frame: CGRect
+        var passwordSegments = [any XCUIElementSnapshot]()
+        var sliders = [any XCUIElementSnapshot]()
+        var numbers = [any XCUIElementSnapshot]()
+        var headers = [any XCUIElementSnapshot]()
+        var outputs = [any XCUIElementSnapshot]()
+        var buttons = [any XCUIElementSnapshot]()
+
+        private static func matches(_ element: any XCUIElementSnapshot, _ name: String) -> Bool {
+            element.identifier == name || element.label == name
+        }
+
+        init(_ app: XCUIApplication) throws {
+            let root = try app.snapshot()
+            frame = root.frame
+            var pending = root.children
+            while let element = pending.popLast() {
+                let children = element.children
+                pending.append(contentsOf: children)
+                switch element.elementType {
+                case .segmentedControl:
+                    for child in children where child.elementType == .button && Self.matches(child, "Password") {
+                        passwordSegments.append(child)
+                    }
+                case .slider:
+                    sliders.append(element)
+                case .staticText where element.identifier == Setting.length.number || element.identifier == Setting.words.number:
+                    numbers.append(element)
+                case .staticText where Self.matches(element, "Generated Output"):
+                    headers.append(element)
+                case .textView where element.identifier == "generatorOutput":
+                    outputs.append(element)
+                case .button where Self.matches(element, "Regenerate"):
+                    buttons.append(element)
+                default:
+                    break
+                }
+            }
+        }
+
+        func single(_ matches: [any XCUIElementSnapshot], _ name: String) throws -> any XCUIElementSnapshot {
+            XCTAssertEqual(matches.count, 1, name)
+            return try XCTUnwrap(matches.first)
+        }
     }
 
-    private func singleOutput() -> String? {
-        let outputs = app.textViews.matching(identifier: "generatorOutput")
-        XCTAssertEqual(outputs.count, 1)
-        return outputs.firstMatch.value as? String
+    @MainActor
+    private struct GeneratedOutput {
+        let appFrame: CGRect
+        let header: CGFloat
+        let value: String
+        let regenerate: CGRect
+        let canRegenerate: Bool
+
+        init(_ snapshot: GeneratorSnapshot) throws {
+            appFrame = snapshot.frame
+            header = try snapshot.single(snapshot.headers, "Generated Output").frame.minY
+            let output = try snapshot.single(snapshot.outputs, "generatorOutput")
+            value = try XCTUnwrap(output.value as? String)
+            let button = try snapshot.single(snapshot.buttons, "Regenerate")
+            regenerate = button.frame
+            canRegenerate = button.isEnabled
+        }
+
+        func coordinateOffset(x: CGFloat, y: CGFloat) -> CGVector {
+            CGVector(
+                dx: (x - appFrame.minX) / appFrame.width,
+                dy: (y - appFrame.minY) / appFrame.height
+            )
+        }
     }
 
-    func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() {
-        let slider = lengthSlider()
-        setLength(8, slider: slider)
-        let short = offsetsBelowTheOutputHeader(slider: slider)
+    @MainActor
+    private func regenerate(_ output: GeneratedOutput) throws -> GeneratorSnapshot {
+        XCTAssertTrue(output.canRegenerate)
+        XCTAssertFalse(output.regenerate.isEmpty)
+        XCTAssertTrue(output.appFrame.contains(output.regenerate))
+        return try autoreleasepool {
+            let center = output.coordinateOffset(x: output.regenerate.midX, y: output.regenerate.midY)
+            let start = ProcessInfo.processInfo.systemUptime
+            app.coordinate(withNormalizedOffset: center).tap()
+            let tapped = ProcessInfo.processInfo.systemUptime
+            tapSeconds += tapped - start
+            let snapshot = try GeneratorSnapshot(app)
+            snapshotSeconds += ProcessInfo.processInfo.systemUptime - tapped
+            return snapshot
+        }
+    }
 
-        setLength(128, slider: slider)
-        let long = offsetsBelowTheOutputHeader(slider: slider)
+    @MainActor
+    private struct SliderLayout {
+        let setting: Setting
+        let slider: CGRect
+        let number: CGRect
+        let value: Int
+        let output: GeneratedOutput
+
+        init(_ snapshot: GeneratorSnapshot, setting: Setting) throws {
+            self.setting = setting
+            let control = try snapshot.single(snapshot.sliders, setting.slider)
+            let readout = try snapshot.single(snapshot.numbers, setting.number)
+            XCTAssertEqual(control.identifier, setting.slider)
+            XCTAssertEqual(readout.identifier, setting.number)
+            slider = control.frame
+            number = readout.frame
+            let measured = try XCTUnwrap(Int(readout.label))
+            XCTAssertTrue(setting.range.contains(measured))
+            XCTAssertEqual(readout.label, String(measured))
+            value = measured
+            output = try GeneratedOutput(snapshot)
+            switch setting {
+            case .length:
+                XCTAssertEqual(output.value.count, measured)
+            case .words:
+                XCTAssertEqual(output.value.split(separator: "_").count, measured)
+            }
+        }
+
+        var offsets: (slider: CGFloat, number: CGFloat, height: CGFloat) {
+            (slider.minY - output.header, number.minY - output.header, slider.height)
+        }
+
+        func dragSlider(in app: XCUIApplication, to target: Int, correcting: Bool = false) {
+            let range = setting.range
+            XCTAssertTrue(target == range.lowerBound || target == range.upperBound)
+            let fraction = CGFloat(value - range.lowerBound) / CGFloat(range.upperBound - range.lowerBound)
+            let track = slider.insetBy(dx: slider.height / 2, dy: 0)
+            XCTAssertFalse(track.isEmpty)
+            XCTAssertTrue(output.appFrame.contains(slider))
+            let thumbX = track.minX + fraction * track.width
+            let bounds = correcting ? output.appFrame.insetBy(dx: slider.height / 2, dy: 0) : slider
+            let edgeX = target == range.upperBound ? bounds.maxX : bounds.minX
+            let thumb = app.coordinate(withNormalizedOffset: output.coordinateOffset(x: thumbX, y: slider.midY))
+            let edge = thumb.withOffset(CGVector(dx: edgeX - thumbX, dy: 0))
+            thumb.press(forDuration: 0.1, thenDragTo: edge, withVelocity: .fast, thenHoldForDuration: 0.1)
+        }
+    }
+
+    @MainActor
+    private func recordPhase(_ phase: String, checkpoint: String? = nil) {
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+        var name = "Generator \(phase) \(elapsed)ms"
+        if let checkpoint {
+            name += " \(checkpoint)"
+        }
+        if tapSeconds > 0 {
+            name += " taps \(Int(tapSeconds * 1000))ms snapshots \(Int(snapshotSeconds * 1000))ms"
+        }
+        XCTContext.runActivity(named: name) { _ in }
+    }
+
+    @MainActor
+    private func setEndpoint(_ target: Int, from initial: SliderLayout, phase: String) throws -> SliderLayout {
+        initial.dragSlider(in: app, to: target)
+        recordPhase("\(phase) measure")
+        var layout = try SliderLayout(GeneratorSnapshot(app), setting: initial.setting)
+        if layout.value != target {
+            recordPhase("\(phase) correct")
+            layout.dragSlider(in: app, to: target, correcting: true)
+            recordPhase("\(phase) remeasure")
+            layout = try SliderLayout(GeneratorSnapshot(app), setting: initial.setting)
+        } else {
+            recordPhase("\(phase) no-correction")
+        }
+        XCTAssertEqual(layout.value, target)
+        return layout
+    }
+
+    @MainActor
+    func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {
+        try launchGenerator("length controls")
+        let initial = try controls(.length)
+        recordPhase("length minimum")
+        let minimum = try setEndpoint(8, from: initial, phase: "length")
+        let short = minimum.offsets
+
+        recordPhase("length maximum")
+        var layout = try setEndpoint(128, from: minimum, phase: "length")
+        let long = layout.offsets
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
         XCTAssertEqual(long.number, short.number, accuracy: 0.5)
         XCTAssertEqual(long.height, short.height, accuracy: 0.5)
 
-        let regenerate = app.buttons["Regenerate"]
+        XCTAssertEqual(app.buttons.matching(identifier: "Regenerate").count, 1)
         for attempt in 1...20 {
-            regenerate.tap()
-            let after = offsetsBelowTheOutputHeader(slider: slider)
+            recordPhase("length regenerate-\(attempt)")
+            let previous = layout.output.value
+            let snapshot = try regenerate(layout.output)
+            layout = try SliderLayout(snapshot, setting: .length)
+            XCTAssertEqual(layout.value, 128)
+            let changed = layout.output.value != previous
+            XCTAssertTrue(changed, "regeneration \(attempt)")
+            let after = layout.offsets
             XCTAssertEqual(after.slider, short.slider, accuracy: 0.5, "regeneration \(attempt)")
             XCTAssertEqual(after.number, short.number, accuracy: 0.5, "regeneration \(attempt)")
             XCTAssertEqual(after.height, short.height, accuracy: 0.5, "regeneration \(attempt)")
         }
+        recordPhase("length complete")
     }
 
-    func testPassphraseControlsStayPutAcrossRegenerations() {
-        app.segmentedControls.buttons["Passphrase"].tap()
-        let words = app.sliders["generatorWordsSlider"]
-        XCTAssertTrue(words.exists || words.waitForExistence(timeout: 10))
-        let header = app.staticTexts["Generated Output"].frame.minY
-        let rest = words.frame.minY - header
-        setWordCount(3, slider: words)
-        XCTAssertEqual(words.frame.minY - header, rest, accuracy: 0.5)
-        setWordCount(20, slider: words)
-        XCTAssertEqual(words.frame.minY - header, rest, accuracy: 0.5)
-        let regenerate = app.buttons["Regenerate"]
+    @MainActor
+    func testPassphraseControlsStayPutAcrossRegenerations() throws {
+        try launchGenerator("passphrase controls")
+        let initial = try controls(.words)
+        let header = initial.output.header
+        let rest = initial.slider.minY - header
+        let minimum = try setEndpoint(3, from: initial, phase: "passphrase")
+        XCTAssertEqual(minimum.slider.minY - header, rest, accuracy: 0.5)
+        var layout = try setEndpoint(20, from: minimum, phase: "passphrase")
+        XCTAssertEqual(layout.slider.minY - header, rest, accuracy: 0.5)
+        XCTAssertEqual(app.buttons.matching(identifier: "Regenerate").count, 1)
         for attempt in 1...20 {
-            regenerate.tap()
-            XCTAssertEqual(words.frame.minY - header, rest, accuracy: 0.5, "regeneration \(attempt)")
+            recordPhase("passphrase regenerate-\(attempt)")
+            let previous = layout.output.value
+            let snapshot = try regenerate(layout.output)
+            layout = try SliderLayout(snapshot, setting: .words)
+            XCTAssertEqual(layout.value, 20)
+            let changed = layout.output.value != previous
+            XCTAssertTrue(changed, "regeneration \(attempt)")
+            let after = layout.slider.minY - header
+            XCTAssertEqual(after, rest, accuracy: 0.5, "regeneration \(attempt)")
         }
+        recordPhase("passphrase complete")
     }
 
-    func testSliderPositionHoldsWhileTheSliderIsDragged() {
-        let slider = lengthSlider()
-        setLength(8, slider: slider)
-        let restY = slider.frame.minY
-        for position in stride(from: 0.0, through: 1.0, by: 0.125) {
+    @MainActor
+    func testSliderPositionHoldsWhileTheSliderIsDragged() throws {
+        try launchGenerator("slider controls")
+        recordPhase("slider discover")
+        let initial = try controls(.length)
+        recordPhase("slider initial-drag")
+        let restY = try setEndpoint(8, from: initial, phase: "slider").slider.minY
+        recordPhase("slider minimum-ready")
+        let slider = app.sliders[Setting.length.slider]
+        var intermediateLengths = Set<Int>()
+        let positions = stride(from: 0.0, through: 1.0, by: 0.125)
+        for (index, position) in positions.enumerated() {
+            if index.isMultiple(of: 4) {
+                recordPhase("slider drag-\(index)")
+            }
             slider.adjust(toNormalizedSliderPosition: CGFloat(position))
-            XCTAssertEqual(slider.frame.minY, restY, accuracy: 0.5)
+            let layout = try SliderLayout(GeneratorSnapshot(app), setting: .length)
+            if position > 0 && position < 1 {
+                intermediateLengths.insert(layout.value)
+            }
+            XCTAssertEqual(layout.slider.minY, restY, accuracy: 0.5)
         }
+        XCTAssertGreaterThan(intermediateLengths.count, 1)
+        recordPhase("slider complete")
     }
 
-    func testOutputAndActionsStayPinnedAboveOptions() {
-        let output = app.textViews["generatorOutput"]
-        let regenerate = app.buttons["Regenerate"]
-        let copy = app.buttons["Copy Password"]
+    @MainActor
+    func testOutputAndActionsStayPinnedAboveOptions() throws {
+        try launchGenerator("pinned controls")
+        _ = try controls(.length)
         XCTAssertEqual(app.steppers.count, 4)
         XCTAssertEqual(app.sliders.count, 1)
         XCTAssertTrue(app.switches["Exclude ambiguous (0, O, 1, l, I)"].isHittable)
+        assertPinned(copy: "Copy Password", option: app.steppers.firstMatch)
+        app.segmentedControls.buttons["Passphrase"].tap()
+        let capitalize = app.switches["Capitalize words"]
+        XCTAssertTrue(capitalize.waitForExistence(timeout: 10))
+        assertPinned(copy: "Copy Passphrase", option: capitalize)
+        recordPhase("pinned complete")
+    }
+
+    @MainActor
+    private func assertPinned(copy label: String, option: XCUIElement) {
+        let output = app.textViews["generatorOutput"]
+        let regenerate = app.buttons["Regenerate"]
+        let copy = app.buttons[label]
         let outputY = output.frame.minY
         let regenerateY = regenerate.frame.minY
         let copyY = copy.frame.minY
-        app.steppers.firstMatch.swipeUp()
+        XCTAssertTrue(option.isHittable)
+        option.swipeUp()
         XCTAssertEqual(output.frame.minY, outputY, accuracy: 0.5)
         XCTAssertEqual(regenerate.frame.minY, regenerateY, accuracy: 0.5)
         XCTAssertEqual(copy.frame.minY, copyY, accuracy: 0.5)
+        XCTAssertTrue(regenerate.isHittable)
+        XCTAssertTrue(copy.isHittable)
     }
 }

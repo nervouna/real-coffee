@@ -837,3 +837,39 @@ test("under auto, with the route on the standalone vault and a connected host, t
   assert.equal(hostLocks.count, 1);
   assert.equal(standaloneLocks.length, locksBefore + 1);
 });
+
+const cardStatus = { type: "vault:getStatus", cardFill: true } as const;
+
+async function cardSession(router: VaultRouter) {
+  const response = await router.handleRuntimeMessage(cardStatus, popupSender);
+  assert.ok(response.ok && response.result.cardSession);
+  return response.result.cardSession;
+}
+
+test("card consent cannot survive standalone lock, idle lock or sign-out even if status looks unchanged", async () => {
+  const { router } = await makeRouter();
+  const initial = await cardSession(router);
+  assert.equal(await cardSession(router), initial);
+  const fromContent = await router.handleRuntimeMessage(cardStatus, contentSender());
+  assert.ok(fromContent.ok);
+  assert.equal(fromContent.result.cardSession, undefined);
+  await router.lock();
+  const afterLock = await cardSession(router);
+  assert.notEqual(afterLock, initial);
+  await router.handleAlarm("rc.idle-lock");
+  const afterIdle = await cardSession(router);
+  assert.notEqual(afterIdle, afterLock);
+  await router.signOut();
+  assert.notEqual(await cardSession(router), afterIdle);
+});
+
+test("a desktop lock invalidates pending card consent across an immediate unlock", async () => {
+  const hosts = new FakeNativeHostFactory();
+  const { router } = await makeRouter({ transport: "native", connectNative: hosts.connect });
+  await router.unlockWithBiometrics();
+  const initial = await cardSession(router);
+  hosts.current.pushLocked();
+  await flushMicrotasks();
+  hosts.current.status = "unlocked";
+  assert.notEqual(await cardSession(router), initial);
+});

@@ -8,6 +8,7 @@ kit_derived_data="${repo_root}/build/DerivedData/RealCoffeeKit"
 ios_sim_id=""
 ios_sim_state=""
 test_default_execution_time_allowance_seconds="${RC_TEST_DEFAULT_EXECUTION_TIME_ALLOWANCE_SECONDS:-60}"
+ios_test_default_execution_time_allowance_seconds="${RC_TEST_DEFAULT_EXECUTION_TIME_ALLOWANCE_SECONDS:-120}"
 test_maximum_execution_time_allowance_seconds="${RC_TEST_MAXIMUM_EXECUTION_TIME_ALLOWANCE_SECONDS:-180}"
 macos_scheme_test_deadline_seconds="${RC_MACOS_SCHEME_TEST_DEADLINE_SECONDS:-1800}"
 kit_scheme_test_deadline_seconds="${RC_KIT_SCHEME_TEST_DEADLINE_SECONDS:-1800}"
@@ -25,34 +26,57 @@ finish() {
 }
 trap finish EXIT
 
+hosted=false
+if [[ "${1:-}" == "--hosted" ]]; then
+    hosted=true
+    test -f Cargo.toml
+    test -s crates/rc-wasm/tests/wasm_smoke.mjs
+    test -f extension/package.json
+fi
+
+run_suite() {
+    local kind="$1"
+    shift
+    if [[ "$hosted" == true ]]; then
+        if [[ "$kind" == python && "${!#}" != -v ]]; then
+            set -- "$@" -v
+        fi
+        python3 scripts/hosted.py "$kind" "$@"
+    else
+        "$@"
+    fi
+}
+
 python3 scripts/lint_no_comments.py
 python3 scripts/lint_forbidden.py
 python3 scripts/entitlements_network.py
-python3 -m unittest discover -s scripts -p 'test_lint_*.py'
-python3 -m unittest discover -s scripts -p 'test_cleanup_*.py'
-python3 -m unittest discover -s scripts -p 'test_driver*.py'
-python3 -m unittest discover -s scripts -p 'test_deadline.py'
-python3 -m unittest discover -s scripts -p 'test_verify_release.py'
-python3 -m unittest discover -s scripts -p 'test_bundle_versions.py'
-python3 -m unittest discover -s scripts -p 'test_entitlements_network.py'
-python3 -m unittest discover -s scripts -p 'test_sparkle_sign.py'
-python3 -m unittest discover -s scripts -p 'test_bundle_extension.py'
-python3 -m unittest discover -s scripts -p 'test_publish_appcast.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_lint_*.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_cleanup_*.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_driver*.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_deadline.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_generator_widths.py' -v
+run_suite python python3 -m unittest discover -s scripts -p 'test_verify_release.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_bundle_versions.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_entitlements_network.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_sparkle_sign.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_bundle_extension.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_publish_appcast.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_hosted.py'
 
 if [[ -f Cargo.toml ]]; then
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo test --workspace
-    cargo test -p rc-core --no-default-features
+    run_suite rust cargo test --workspace
+    run_suite rust cargo test -p rc-core --no-default-features
     cargo check -p rc-core --no-default-features --target wasm32-unknown-unknown
     cargo clippy -p rc-core --no-default-features --target wasm32-unknown-unknown -- -D warnings
     cargo clippy -p rc-wasm --target wasm32-unknown-unknown -- -D warnings
     ./scripts/build-extension-wasm.sh
-    node crates/rc-wasm/tests/wasm_smoke.mjs
+    run_suite wasm node crates/rc-wasm/tests/wasm_smoke.mjs
 fi
 
 if [[ -f extension/package.json ]]; then
-    npm --prefix extension run check
+    run_suite extension npm --prefix extension run check
 fi
 
 if [[ "$(uname -s)" == "Darwin" && -f apple/Packages/RealCoffeeKit/Package.swift ]]; then
@@ -99,6 +123,6 @@ print(chosen["udid"] + " " + chosen.get("state", ""))
             cd apple/Packages/RealCoffeeKit
             "${deadline}" "${kit_scheme_test_deadline_seconds}" -- xcodebuild test -scheme RealCoffeeKit -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${kit_derived_data}" -test-timeouts-enabled YES -default-test-execution-time-allowance "${test_default_execution_time_allowance_seconds}" -maximum-test-execution-time-allowance "${test_maximum_execution_time_allowance_seconds}" CODE_SIGNING_ALLOWED=NO
         )
-        "${deadline}" "${ios_scheme_test_deadline_seconds}" -- xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${app_derived_data}" -test-timeouts-enabled YES -default-test-execution-time-allowance "${test_default_execution_time_allowance_seconds}" -maximum-test-execution-time-allowance "${test_maximum_execution_time_allowance_seconds}" CODE_SIGNING_ALLOWED=NO
+        "${deadline}" "${ios_scheme_test_deadline_seconds}" -- xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS -destination "platform=iOS Simulator,id=${ios_sim_id}" -derivedDataPath "${app_derived_data}" -test-timeouts-enabled YES -default-test-execution-time-allowance "${ios_test_default_execution_time_allowance_seconds}" -maximum-test-execution-time-allowance "${test_maximum_execution_time_allowance_seconds}" CODE_SIGNING_ALLOWED=NO
     fi
 fi

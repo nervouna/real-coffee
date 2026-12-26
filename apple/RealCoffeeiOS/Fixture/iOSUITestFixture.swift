@@ -181,7 +181,7 @@ enum iOSUITestFixture {
                 folderId: nil,
                 cipherType: .secureNote,
                 name: noteName,
-                notes: "Door code 4821",
+                notes: CommandLine.arguments.contains("-rcUITestEmptyNote") ? nil : "Door code 4821",
                 favorite: false,
                 reprompt: nil,
                 fields: [],

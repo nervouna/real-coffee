@@ -11,8 +11,9 @@ final class iOSItemDetailTapTests: XCTestCase {
     }
 
     private func openItem(_ name: String) {
-        let row = app.staticTexts[name]
+        let row = app.cells.containing(.staticText, identifier: name).element
         XCTAssertTrue(row.waitForExistence(timeout: 20))
+        XCTAssertTrue(row.isHittable)
         row.tap()
         XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 10))
     }

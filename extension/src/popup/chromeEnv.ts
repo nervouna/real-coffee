@@ -36,6 +36,36 @@ export function createChromePopupEnvironment(): PopupEnvironment {
 
     getTabFrames,
 
+    watchCardPage(page, invalidate) {
+      const events = [
+        chrome.webNavigation.onBeforeNavigate,
+        chrome.webNavigation.onCommitted,
+        chrome.webNavigation.onHistoryStateUpdated,
+        chrome.webNavigation.onReferenceFragmentUpdated,
+      ];
+      const onNavigation = ({ tabId, frameId }: chrome.webNavigation.WebNavigationBaseCallbackDetails) => {
+        if (tabId === page.tabId && page.frames.some((frame) => frame.frameId === frameId)) {
+          invalidate();
+        }
+      };
+      for (const event of events) {
+        event.addListener(onNavigation);
+      }
+      chrome.tabs.onActivated?.addListener(invalidate);
+      globalThis.window?.addEventListener("pagehide", invalidate);
+      return () => {
+        for (const event of events) {
+          event.removeListener(onNavigation);
+        }
+        chrome.tabs.onActivated?.removeListener(invalidate);
+        globalThis.window?.removeEventListener("pagehide", invalidate);
+      };
+    },
+
+    async sendCardMessage(tabId, frameId, documentId, message) {
+      return chrome.tabs.sendMessage(tabId, message, { frameId, documentId });
+    },
+
     async sendTabMessage(
       tabId: number,
       message: ContentScriptPushMessage,

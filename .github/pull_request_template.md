@@ -4,7 +4,7 @@ Closes #
 
 ## Acceptance
 
-<!-- Every acceptance command from the issue and its result, including failures. -->
+<!-- Map each issue command to hosted results, including failures. Link CI and Apple jobs, record the attempt, PR head, base, tested merge commit and tree, runner, required cases, counts and skips. Identify the inspected review artifact and captures. Keep unavailable, stale and manual checks pending without unattended local fallback. -->
 
 ## Deviations and open issues
 

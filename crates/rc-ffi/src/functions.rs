@@ -1,13 +1,14 @@
 use crate::error::FfiError;
 use crate::types::{
     FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCreatePasskeyRequest,
-    FfiCreatePasskeyResult, FfiFrecencyEntry, FfiPassphraseOptions, FfiPasswordAssessment,
-    FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiSshKeyMaterial, FfiTotpCode,
-    FfiUriMatchMode, FfiVaultFido2Credential, FfiVaultField, FfiVaultItem, FfiVaultLogin,
-    FfiVaultPasskeyEntry, FfiWatchtowerReport, NewFfiVaultItem,
+    FfiCreatePasskeyResult, FfiDotenvAnalysis, FfiFrecencyEntry, FfiPassphraseOptions,
+    FfiPasswordAssessment, FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiSshKeyMaterial,
+    FfiTotpCode, FfiUriMatchMode, FfiVaultFido2Credential, FfiVaultField, FfiVaultItem,
+    FfiVaultLogin, FfiVaultPasskeyEntry, FfiWatchtowerReport, NewFfiVaultItem,
 };
 use rc_core::generator::{PassphraseOptions, PasswordOptions};
 use rc_core::model::{
+    API_CREDENTIAL_EXPIRES_NAME, API_CREDENTIAL_MARKER_NAME, API_CREDENTIAL_MARKER_VALUE,
     CredentialDate, NewVaultItem, VaultFido2Credential, VaultField, VaultFolder, VaultItem,
     VaultLogin,
 };
@@ -165,6 +166,24 @@ pub fn analyze_vault(items: Vec<FfiVaultItem>) -> FfiWatchtowerReport {
 }
 
 #[uniffi::export]
+#[must_use]
+pub fn api_credential_marker_name() -> String {
+    API_CREDENTIAL_MARKER_NAME.to_owned()
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn api_credential_marker_value() -> String {
+    API_CREDENTIAL_MARKER_VALUE.to_owned()
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn api_credential_expires_name() -> String {
+    API_CREDENTIAL_EXPIRES_NAME.to_owned()
+}
+
+#[uniffi::export]
 pub fn new_api_credential_item(
     name: String,
     login: FfiVaultLogin,
@@ -244,4 +263,11 @@ pub fn verify_passkey_signature(
         &signature,
     )
     .map_err(FfiError::from)
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn analyze_dotenv(source: String) -> FfiDotenvAnalysis {
+    let source = SecretString::from(source);
+    rc_core::dotenv::analyze(source.expose_secret()).into()
 }

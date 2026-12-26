@@ -29,12 +29,14 @@ interface ValueTrackerLike {
   setValue?: (value: string) => void;
 }
 
-function resolveNativeInputValueSetter(input: HTMLInputElement): ((v: string) => void) | undefined {
+type ValueControl = HTMLInputElement | HTMLSelectElement;
+
+function resolveNativeInputValueSetter(input: ValueControl): ((v: string) => void) | undefined {
   const docWin = (input.ownerDocument as (Document & { defaultView?: Window | null }) | null)
     ?.defaultView;
-  const proto =
-    docWin?.HTMLInputElement?.prototype ??
-    (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : undefined);
+  const proto = input.tagName === "SELECT"
+    ? (docWin?.HTMLSelectElement ?? globalThis.HTMLSelectElement)?.prototype
+    : (docWin?.HTMLInputElement ?? globalThis.HTMLInputElement)?.prototype;
   if (!proto) {
     return undefined;
   }
@@ -42,7 +44,7 @@ function resolveNativeInputValueSetter(input: HTMLInputElement): ((v: string) =>
   return descriptor?.set;
 }
 
-export function setNativeInputValue(input: HTMLInputElement, value: string): void {
+export function setNativeInputValue(input: ValueControl, value: string): void {
   const previous = input.value;
   const setter = resolveNativeInputValueSetter(input);
   if (setter) {
@@ -51,7 +53,7 @@ export function setNativeInputValue(input: HTMLInputElement, value: string): voi
     input.value = value;
   }
 
-  const tracker = (input as HTMLInputElement & { _valueTracker?: ValueTrackerLike })._valueTracker;
+  const tracker = (input as ValueControl & { _valueTracker?: ValueTrackerLike })._valueTracker;
   if (tracker && typeof tracker.setValue === "function") {
     tracker.setValue(previous);
   }

@@ -183,6 +183,73 @@ struct VaultItemSubtitleTests {
         #expect(VaultItemSubtitle.text(for: item(type: .login, login: bare, fields: [fields[0]])) == nil)
     }
 
+    private func apiCredential(expiry: String? = nil, extraFields: [FfiVaultField] = []) throws -> FfiVaultItem {
+        let built = try newApiCredentialItem(
+            name: "Deploy token",
+            login: login(username: nil),
+            expiry: expiry,
+            extraFields: extraFields
+        )
+        var credential = item(type: built.cipherType, login: built.login, fields: built.fields)
+        credential.isApiCredential = true
+        credential.apiCredentialExpiry = expiry
+        return credential
+    }
+
+    @Test func apiCredentialWithOnlyMarkerHasNoSubtitle() throws {
+        let credential = try apiCredential()
+        #expect(VaultItemSubtitle.text(for: credential) == nil)
+    }
+
+    @Test func apiCredentialShowsFirstOrdinaryTextFieldAfterMarker() throws {
+        let credential = try apiCredential(extraFields: [field("Environment", " Production ", .text)])
+        #expect(VaultItemSubtitle.text(for: credential) == "Production")
+    }
+
+    @Test func apiCredentialPrefersFirstNotesLineToFields() throws {
+        var credential = try apiCredential(extraFields: [field("Environment", "Production", .text)])
+        credential.notes = "\nDeployments\nsecond"
+        #expect(VaultItemSubtitle.text(for: credential) == "Deployments")
+    }
+
+    @Test func repromptApiCredentialNeverFallsBackToNotesOrFields() throws {
+        var credential = try apiCredential(extraFields: [field("Environment", "Production", .text)])
+        credential.notes = "Deployments"
+        credential.reprompt = 1
+        #expect(VaultItemSubtitle.text(for: credential) == nil)
+        credential.login = login(username: "Key ID")
+        #expect(VaultItemSubtitle.text(for: credential) == "Key ID")
+    }
+
+    @Test func apiCredentialSkipsOnlyFirstRecognizedExpiryTextField() throws {
+        let name = apiCredentialExpiresName()
+        var credential = try apiCredential(expiry: "2031-04-01")
+        #expect(VaultItemSubtitle.text(for: credential) == nil)
+        credential.fields[1].name = name.uppercased()
+        credential.fields.insert(field(name, "hidden", .hidden), at: 0)
+        credential.fields.append(field(name, "second", .text))
+        #expect(VaultItemSubtitle.text(for: credential) == "second")
+    }
+
+    @Test func expiryWithoutParsedMetadataRemainsOrdinaryText() throws {
+        let name = apiCredentialExpiresName()
+        let credential = try apiCredential(extraFields: [field(name, "Next summer", .text)])
+        #expect(VaultItemSubtitle.text(for: credential) == "Next summer")
+        let plain = item(type: .login, fields: [field(name, "2031-04-01", .text)])
+        #expect(VaultItemSubtitle.text(for: plain) == "2031-04-01")
+    }
+
+    @Test func markerRequiresExactNameAndValueOnLogin() throws {
+        let name = apiCredentialMarkerName()
+        let value = apiCredentialMarkerValue()
+        let otherValue = try apiCredential(extraFields: [field(name, "custom", .text)])
+        #expect(VaultItemSubtitle.text(for: otherValue) == "custom")
+        let otherName = try apiCredential(extraFields: [field(name.lowercased(), value, .text)])
+        #expect(VaultItemSubtitle.text(for: otherName) == value)
+        let note = item(type: .secureNote, fields: [field(name, value, .text)])
+        #expect(VaultItemSubtitle.text(for: note) == value)
+    }
+
     @Test func kindFieldsComeBeforeNotesAndFields() {
         let fields = [field("T", "field value", .text)]
         #expect(VaultItemSubtitle.text(for: item(type: .login, notes: "note", login: login(username: "alice"), fields: fields)) == "alice")
