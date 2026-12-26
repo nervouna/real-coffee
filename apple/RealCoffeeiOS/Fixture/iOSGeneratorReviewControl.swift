@@ -6,6 +6,8 @@ import UIKit
 import notify
 
 enum iOSGeneratorReviewFixture {
+    @MainActor static let backdropColor = UIColor.white
+
     static var binding: String? {
         guard iOSUITestFixture.isActive, !iOSUITestFixture.isLong,
               let binding = ProcessInfo.processInfo.environment["RC_GENERATOR_REVIEW"], binding.utf8.count == 64,
@@ -78,7 +80,7 @@ struct iOSGeneratorReviewControl<Content: View>: UIViewControllerRepresentable {
             host.safeAreaRegions = []
             guard let surface = host.view else { return }
             addChild(host)
-            wrapper.backgroundColor = .secondarySystemGroupedBackground
+            wrapper.backgroundColor = iOSGeneratorReviewFixture.backdropColor
             wrapper.isOpaque = true
             wrapper.clipsToBounds = false
             wrapper.frame = view.bounds
@@ -289,6 +291,7 @@ private enum GeneratorReviewPlane {
               let parent = wrapper.superview, parent.subviews.first === wrapper,
               let output = generatedOutput(in: window), ownsContent(wrapper, surface: surface),
               let background = wrapper.backgroundColor?.resolvedColor(with: wrapper.traitCollection),
+              background == iOSGeneratorReviewFixture.backdropColor,
               wrapper.isOpaque, background.cgColor.alpha == 1 else { throw Failure.preflight }
         guard let list = visibleList(surface, region: frame, in: window) else { throw Failure.original }
         let padded = frame.insetBy(dx: -CGFloat(band), dy: -CGFloat(band))
@@ -435,11 +438,12 @@ private enum GeneratorReviewPlane {
             try verify(color.cgColor, hidden: hidden)
             return raster
         }
-        let first = try render(.white, hidden: false)
-        let omitted = try render(.white, hidden: true)
+        let white = iOSGeneratorReviewFixture.backdropColor
+        let first = try render(white, hidden: false)
+        let omitted = try render(white, hidden: true)
         let dark = try render(.black, hidden: true)
-        let light = try render(.white, hidden: true)
-        let last = try render(.white, hidden: false)
+        let light = try render(white, hidden: true)
+        let last = try render(white, hidden: false)
         guard omitted.data == light.data else { throw Failure.blanks }
         return try last.verified(margin: margin, reference: first, withoutControl: omitted, light: light, dark: dark)
     }
@@ -492,7 +496,52 @@ private enum GeneratorReviewPlane {
         return count > 0 ? compressed.prefix(count) : nil
     }
 
+    private static func syntheticRowBackingPasses() -> Bool {
+        let row = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 9))
+        let backdrop = GeneratorReviewBackdrop(frame: CGRect(x: 4, y: 1, width: 4, height: 6))
+        let surface = UIView(frame: backdrop.bounds)
+        let unrelated = UIView(frame: CGRect(x: 10, y: 1, width: 1, height: 1))
+        row.backgroundColor = iOSGeneratorReviewFixture.backdropColor
+        backdrop.backgroundColor = iOSGeneratorReviewFixture.backdropColor
+        backdrop.isOpaque = true
+        surface.backgroundColor = .clear
+        surface.isOpaque = false
+        unrelated.backgroundColor = .magenta
+        row.addSubview(backdrop)
+        row.addSubview(unrelated)
+        backdrop.addSubview(surface)
+        for x in [-2, 1] {
+            let mark = UIView(frame: CGRect(x: x, y: 3, width: 1, height: 1))
+            mark.backgroundColor = .black
+            surface.addSubview(mark)
+        }
+        let probe = CGRect(x: 0, y: 0, width: 36, height: 27)
+        func draw() -> Raster? {
+            pixels(in: probe) { context in
+                row.layer.render(in: context)
+                return true
+            }
+        }
+        func capture() throws -> CGRect {
+            guard let original = draw() else { throw Failure.original }
+            let isolated = Result {
+                try isolatedPixels(backdrop, surface: surface, excluding: unrelated, in: row, margin: 1, draw: draw)
+            }
+            guard let restored = draw() else { throw Failure.restored }
+            return try original.validatedCapture(isolated, restored: restored, margin: 1).1
+        }
+        guard (try? capture()) == CGRect(x: 6, y: 12, width: 12, height: 3) else { return false }
+        row.backgroundColor = .red
+        do {
+            _ = try capture()
+            return false
+        } catch {
+            return (error as? Failure) == .liveGap
+        }
+    }
+
     private static let syntheticCasesPass: Bool = {
+        guard syntheticRowBackingPasses() else { return false }
         let parent = UIView(frame: CGRect(x: 0, y: 0, width: 80, height: 40))
         let backdrop = GeneratorReviewBackdrop(frame: parent.bounds)
         let surface = UIView(frame: backdrop.bounds)

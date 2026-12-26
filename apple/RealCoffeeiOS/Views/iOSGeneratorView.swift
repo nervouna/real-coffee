@@ -152,14 +152,17 @@ struct iOSGeneratorView: View {
         Section("Length") {
             #if DEBUG && targetEnvironment(simulator)
             if let binding = iOSGeneratorReviewFixture.binding {
+                let backdrop = Color(uiColor: iOSGeneratorReviewFixture.backdropColor)
                 iOSGeneratorReviewControl(
                     content: lengthStepper, kind: .stepper, binding: binding,
                     length: $viewModel.length, stepperRange: lengthStepperRange
                 )
+                .listRowBackground(backdrop)
                 iOSGeneratorReviewControl(
                     content: lengthSlider, kind: .slider, binding: binding,
                     length: $viewModel.length, stepperRange: lengthStepperRange
                 )
+                .listRowBackground(backdrop)
             } else {
                 lengthStepper
                 lengthSlider
