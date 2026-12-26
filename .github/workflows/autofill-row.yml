@@ -1,0 +1,96 @@
+name: AutoFill row evidence
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/autofill-row.yml
+      - apple/RealCoffeeiOS/Views/iOSSettingsView.swift
+      - apple/RealCoffeeiOSTests/iOSAutoFillRowTests.swift
+
+permissions:
+  contents: read
+
+jobs:
+  autofill-row:
+    if: github.repository == 'nervouna/real-coffee' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '520-autofill-status-row'
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      SECOND_WIDTH: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - run: sudo xcode-select -s /Applications/Xcode_26.6.app
+      - run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: 'false'
+      - run: brew install xcodegen
+      - id: sim
+        run: python3 -Bu scripts/generator_widths.py prepare
+      - run: nice -n 15 ./scripts/build-apple-rust.sh --ios
+      - run: xcodegen generate --spec apple/project.yml
+      - name: Measure the synthetic AutoFill section
+        id: measure
+        env:
+          PRIMARY: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          status=0
+          nice -n 15 xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS \
+            -destination "id=$PRIMARY" -jobs 2 -parallel-testing-enabled NO \
+            -only-testing:RealCoffeeiOSTests/iOSAutoFillRowTests/testAutoFillRows \
+            -resultBundlePath "$RUNNER_TEMP/rows.xcresult" CODE_SIGNING_ALLOWED=NO \
+            > "$RUNNER_TEMP/rows.log" 2>&1 || status=$?
+          grep -E '^AutoFill (checking|enabled|disabled|unavailable) heights=\[[0-9, ]+\] gaps=\[[-0-9, ]*\]$|iOSAutoFillRowTests.swift:[0-9]+(:[0-9]+)?: error:|^Test Case .*iOSAutoFillRowTests.*(passed|failed)' "$RUNNER_TEMP/rows.log" || true
+          exit "$status"
+      - name: Select only the two synthetic crops
+        if: ${{ !cancelled() && (steps.measure.outcome == 'success' || steps.measure.outcome == 'failure') }}
+        id: crops
+        run: |
+          set -euo pipefail
+          python3 scripts/hosted.py revision
+          cd "$RUNNER_TEMP"
+          xcrun xcresulttool export attachments --path rows.xcresult --output-path exported \
+            --test-id 'iOSAutoFillRowTests/testAutoFillRows()'
+          python3 - <<'PY'
+          import json
+          import re
+          import struct
+          from pathlib import Path
+
+          root = Path("exported")
+          entry, = json.loads((root / "manifest.json").read_text())
+          if entry["testIdentifier"] != "iOSAutoFillRowTests/testAutoFillRows()":
+              raise ValueError("Unexpected test")
+          suffix = r"(?:\.png|_[0-9]{1,9}_[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\.png)?"
+          for name in ("autofill-enabled", "autofill-disabled"):
+              item, = [a for a in entry["attachments"] if re.fullmatch(name + suffix, a["suggestedHumanReadableName"])]
+              file = item["exportedFileName"]
+              if item["isAssociatedWithFailure"] is not False or not re.fullmatch(r"[\w-]+\.png", file):
+                  raise ValueError("Unexpected attachment")
+              source = root / file
+              if source.is_symlink() or not source.is_file() or source.stat().st_size > 2_000_000:
+                  raise ValueError("Invalid file")
+              data = source.read_bytes()
+              width, height = struct.unpack(">II", data[16:24])
+              if data[:8] != b"\x89PNG\r\n\x1a\n" or not 600 <= width <= 1500 or not 200 <= height <= 1000:
+                  raise ValueError("Unexpected section crop")
+              Path(name + ".png").write_bytes(data)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && steps.crops.outcome == 'success' }}
+        with:
+          name: autofill-row-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/autofill-enabled.png
+            ${{ runner.temp }}/autofill-disabled.png
