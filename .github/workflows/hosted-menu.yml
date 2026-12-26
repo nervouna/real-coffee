@@ -66,6 +66,9 @@ jobs:
           region = r"(username|(?:masked|revealed)-(?:label|value|gap))"
           events = r"(checking-target|checking-menu|sending|right-click|control-click|(?:large-type|text|other) escape-sending)"
           outcomes = r"((?:large-type|text|other) escape-dismissed|none dispatch-complete)"
+          bucket = r"(?:unused|under100ms|100-249ms|250-499ms|500-749ms|750-999ms|1000-1499ms|1500-1999ms|2000ms-plus)"
+          stages = ("wait", "match", "snapshot", "menus", "scan", "identity", "live", "verify", "confirm")
+          timing = " ".join(f"{stage}={bucket}" for stage in stages)
           startup = {
               "RC_MENU host launching", "RC_MENU host environment-accepted", "RC_MENU host launched",
               "RC_MENU fixture signing-in", "RC_MENU fixture ready",
@@ -97,7 +100,14 @@ jobs:
                   expected.add(f"{state}-{part}")
           unsent = expected.copy()
           undelivered = expected.copy()
+          timings = set()
           for line in lines:
+              profile = re.fullmatch(rf"RC_MENU {region} (native|exposed) {timing}", line)
+              if profile:
+                  if profile.groups() in timings:
+                      sys.exit("RC_MENU host duplicate-timing")
+                  timings.add(profile.groups())
+                  print(line)
               if line in startup or line in observations or line in failures or line in (
                   "RC_MENU prerequisites refused-unsafe-input", "RC_MENU host terminated",
                   "RC_MENU username menu-node-present", "RC_MENU masked locating", "RC_MENU revealed locating",

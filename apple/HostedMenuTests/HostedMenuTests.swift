@@ -236,6 +236,48 @@ private struct MenuProbe {
         }
     }
 
+    private struct PopupTiming {
+        enum Phase: String, CaseIterable {
+            case native, exposed
+        }
+
+        enum Stage: String, CaseIterable {
+            case wait, match, snapshot, menus, scan, identity, live, verify, confirm
+        }
+
+        var phase = Phase.native
+        private var started = ContinuousClock.now
+        private var elapsed: [Phase: [Stage: Duration]] = [:]
+
+        mutating func finish(_ stage: Stage) {
+            let now = ContinuousClock.now
+            elapsed[phase, default: [:]][stage, default: .zero] += now - started
+            started = now
+        }
+
+        private func bucket(_ duration: Duration?) -> String {
+            guard let duration else { return "unused" }
+            if duration < .milliseconds(100) { return "under100ms" }
+            if duration < .milliseconds(250) { return "100-249ms" }
+            if duration < .milliseconds(500) { return "250-499ms" }
+            if duration < .milliseconds(750) { return "500-749ms" }
+            if duration < .seconds(1) { return "750-999ms" }
+            if duration < .milliseconds(1500) { return "1000-1499ms" }
+            if duration < .seconds(2) { return "1500-1999ms" }
+            return "2000ms-plus"
+        }
+
+        func report(to run: MenuRun, region: String) throws {
+            for phase in Phase.allCases {
+                guard let times = elapsed[phase] else { continue }
+                let stages = Stage.allCases.map { stage in
+                    "\(stage.rawValue)=\(bucket(times[stage]))"
+                }
+                try run.report("RC_MENU \(region) \(phase.rawValue) \(stages.joined(separator: " "))")
+            }
+        }
+    }
+
     private struct PopupHit {
         let menu: XCUIElement
         let item: XCUIElement
@@ -243,10 +285,14 @@ private struct MenuProbe {
         let itemCount: Int
     }
 
-    private func snapshotHit(observation: inout PopupObservation) throws -> PopupHit? {
+    private func snapshotHit(
+        observation: inout PopupObservation, timing: inout PopupTiming
+    ) throws -> PopupHit? {
         let snapshots = descendants(.menu, in: try app.snapshot())
+        timing.finish(.snapshot)
         observation.sawAnyMenu = observation.sawAnyMenu || !snapshots.isEmpty
         let menus = app.menus.allElementsBoundByAccessibilityElement
+        timing.finish(.menus)
         guard menus.count == snapshots.count else {
             try run.report("RC_MENU host interaction-changed")
             throw InputError.unexpectedMenu
@@ -273,16 +319,20 @@ private struct MenuProbe {
             }
             popup = PopupHit(menu: menu, item: items[hit], frame: nodes[hit].frame, itemCount: items.count)
         }
+        timing.finish(.scan)
         return popup
     }
 
-    private func visiblePopup(identifier: String, observation: inout PopupObservation) throws -> XCUIElement? {
+    private func visiblePopup(
+        identifier: String, observation: inout PopupObservation, timing: inout PopupTiming
+    ) throws -> XCUIElement? {
         let matches = app.menus.matching(.menu, identifier: identifier).allElementsBoundByAccessibilityElement
+        timing.finish(.match)
         guard matches.count <= 1 else {
             try run.report("RC_MENU host multiple-popups")
             throw InputError.unexpectedMenu
         }
-        let hit = try snapshotHit(observation: &observation)
+        let hit = try snapshotHit(observation: &observation, timing: &timing)
         if let hit, matches.isEmpty || hit.menu.identifier != identifier {
             try run.report("RC_MENU host popup-identity-mismatch")
             throw InputError.unexpectedMenu
@@ -292,6 +342,7 @@ private struct MenuProbe {
             try run.report("RC_MENU host popup-identity-mismatch")
             throw InputError.unexpectedMenu
         }
+        timing.finish(.identity)
         observation.sawMenu = true
         if let hit {
             guard hit.itemCount == menu.menuItems.count, try hit.item.snapshot().frame == hit.frame,
@@ -299,6 +350,7 @@ private struct MenuProbe {
                 try run.report("RC_MENU host interaction-changed")
                 throw InputError.unexpectedMenu
             }
+            timing.finish(.verify)
             return menu
         }
         let items = menu.menuItems.allElementsBoundByAccessibilityElement
@@ -306,6 +358,7 @@ private struct MenuProbe {
             try run.report("RC_MENU host interaction-changed")
             throw InputError.unexpectedMenu
         }
+        timing.finish(.live)
         guard !items.isEmpty else { return nil }
         observation.sawItems = true
         for item in items {
@@ -313,13 +366,16 @@ private struct MenuProbe {
             guard !frame.isEmpty else { continue }
             observation.sawFrame = true
             guard item.isHittable else { continue }
+            timing.finish(.live)
             let snapshot = try item.snapshot()
             guard snapshot.frame == frame, menu.identifier == identifier else {
                 try run.report("RC_MENU host interaction-changed")
                 throw InputError.unexpectedMenu
             }
+            timing.finish(.verify)
             return menu
         }
+        timing.finish(.live)
         return nil
     }
 
@@ -329,8 +385,12 @@ private struct MenuProbe {
             && state.menuSampledAt <= now && now - state.menuSampledAt < 2_000_000_000
     }
 
-    private func popup(after previous: MenuReceipt) throws -> XCUIElement? {
+    private func popup(for region: String, after previous: MenuReceipt) throws -> XCUIElement? {
         let deadline = ContinuousClock.now + .seconds(2)
+        var timing = PopupTiming()
+        defer {
+            XCTAssertNoThrow(try timing.report(to: run, region: region))
+        }
         let startedAt = DispatchTime.now().uptimeNanoseconds
         let identifier = run.menuIdentifier(for: previous.count + 1)
         var observation = PopupObservation()
@@ -339,13 +399,15 @@ private struct MenuProbe {
             let state = try focusedReceipt()
             if try isTracking(state, after: previous), state.menuSampledAt >= startedAt,
                hasCurrentMenu(state), state.menuInWindow == requestedExposure {
-                let menu = try visiblePopup(identifier: identifier, observation: &observation)
+                timing.finish(.wait)
+                let menu = try visiblePopup(identifier: identifier, observation: &observation, timing: &timing)
                 let confirmed = try focusedReceipt()
                 guard try isTracking(confirmed, after: previous), hasCurrentMenu(confirmed),
                       confirmed.menuSampledAt >= state.menuSampledAt, confirmed.menuInWindow == requestedExposure else {
                     try run.report("RC_MENU host interaction-changed")
                     throw InputError.unexpectedMenu
                 }
+                timing.finish(.confirm)
                 if let menu {
                     guard ContinuousClock.now < deadline else {
                         try run.report("RC_MENU host popup-late")
@@ -364,6 +426,7 @@ private struct MenuProbe {
                     } else {
                         try run.report("RC_MENU host xcui-native-no-menus")
                     }
+                    timing.phase = .exposed
                     try Data().write(to: run.exposureRequest(for: state.count), options: .withoutOverwriting)
                     requestedExposure = true
                     observation = PopupObservation()
@@ -373,6 +436,7 @@ private struct MenuProbe {
         } while ContinuousClock.now < deadline
         let state = try focusedReceipt()
         if try isTracking(state, after: previous) {
+            timing.finish(.wait)
             if state.menuSampledAt == 0 {
                 try run.report("RC_MENU host appkit-unsampled")
             } else if !state.menuPopulated {
@@ -432,7 +496,7 @@ private struct MenuProbe {
 
         let completed: MenuReceipt
         let outcome: String
-        if let menu = try popup(after: before) {
+        if let menu = try popup(for: region, after: before) {
             let items = menu.menuItems
             XCTAssertGreaterThan(items.count, 0)
             let large = items["Show in Large Type"]
