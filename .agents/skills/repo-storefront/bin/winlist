@@ -1,0 +1,12 @@
+#!/bin/bash
+# List macOS windows for `screencapture -x -o -l <id>`. Compiles winlist.swift on first use.
+# Usage: winlist [owner-name]
+set -euo pipefail
+here=$(dirname "$(readlink -f "$0")")
+src="$here/winlist.swift"
+bin="${XDG_STATE_HOME:-$HOME/.local/state}/repo-storefront/winlist"
+if [ ! -x "$bin" ] || [ "$src" -nt "$bin" ]; then
+  mkdir -p "$(dirname "$bin")"
+  swiftc -O -o "$bin" "$src" >&2
+fi
+exec "$bin" "$@"

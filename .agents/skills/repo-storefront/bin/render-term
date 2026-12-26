@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Render raw terminal output (from `ptycap`) to a PNG with xterm.js in headless Chrome.
+
+Usage: render-term <raw-bytes-file> <out.png> [--cols N] [--rows N] [--font-size PX]
+                   [--bg '#1e1f24'] [--fg '#d8dae0'] [--scale 2]
+
+cols/rows must match the capture. The page loads xterm.js from jsdelivr, so it
+needs the network. Chrome is found at $CHROME, else the standard macOS or Linux
+locations. The intermediate HTML is written next to the PNG.
+"""
+import argparse
+import base64
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+
+XTERM = "https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0"
+FONTS = '"JetBrainsMonoNL Nerd Font", "JetBrains Mono", "SF Mono", Menlo, "DejaVu Sans Mono", monospace'
+
+
+def find_chrome():
+    for c in [os.environ.get("CHROME"),
+              "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+              shutil.which("google-chrome"), shutil.which("google-chrome-stable"),
+              shutil.which("chromium"), shutil.which("chromium-browser")]:
+        if c and os.path.exists(c):
+            return c
+    sys.exit("render-term: Chrome not found; set $CHROME")
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("src")
+    ap.add_argument("out")
+    ap.add_argument("--cols", type=int, default=110)
+    ap.add_argument("--rows", type=int, default=34)
+    ap.add_argument("--font-size", type=int, default=14)
+    ap.add_argument("--bg", default="#1e1f24")
+    ap.add_argument("--fg", default="#d8dae0")
+    ap.add_argument("--scale", type=int, default=2)
+    a = ap.parse_args()
+
+    data = base64.b64encode(pathlib.Path(a.src).read_bytes()).decode()
+    opts = {"cols": a.cols, "rows": a.rows, "fontFamily": FONTS, "fontSize": a.font_size,
+            "lineHeight": 1.15, "theme": {"background": a.bg, "foreground": a.fg},
+            "allowProposedApi": True}
+    html = f"""<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="{XTERM}/css/xterm.min.css">
+<script src="{XTERM}/lib/xterm.min.js"></script>
+<style>html,body{{margin:0;background:{a.bg}}} #t{{padding:20px 22px}}</style></head>
+<body><div id="t"></div><script>
+const term = new Terminal({json.dumps(opts)});
+term.open(document.getElementById('t'));
+const bytes = Uint8Array.from(atob("{data}"), c => c.charCodeAt(0));
+term.write(bytes, () => {{ document.title = 'ready'; }});
+</script></body></html>"""
+    out = pathlib.Path(a.out).resolve()
+    page = out.with_suffix(".html")
+    page.write_text(html)
+    # Window size from the font metrics at 14px; scaled with --font-size.
+    k = a.font_size / 14
+    w = int(a.cols * 8.45 * k + 46)
+    h = int(a.rows * 20.5 * k + 44)
+    subprocess.run([find_chrome(), "--headless=new", "--disable-gpu", "--hide-scrollbars",
+                    f"--force-device-scale-factor={a.scale}", f"--window-size={w},{h}",
+                    "--virtual-time-budget=8000", f"--screenshot={out}", page.as_uri()],
+                   check=True, capture_output=True, timeout=90)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

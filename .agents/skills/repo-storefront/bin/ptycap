@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Run a command in a pseudo-terminal, drive it with keystrokes, and save the raw output bytes.
+
+Usage: ptycap <spec.json | inline JSON>
+
+Spec fields:
+  cmd    argv list (required)
+  cwd    working directory (default: current)
+  out    output file for the raw bytes (required)
+  cols   terminal width (default 110)
+  rows   terminal height (default 34)
+  env    extra environment variables
+  steps  list of steps, run in order; each may have:
+           send    text to type (use "\r" for Return, "\u001b" for Esc)
+           wait    max seconds to read output after sending (default 6)
+           marker  keep reading until this text has appeared in the output
+           quiet   seconds of silence that end the step once the marker is seen (default 1.0)
+           min     minimum seconds before the step may end (default 0)
+  timeout  overall limit in seconds (default 300)
+
+The output is rendered with `render-term` at the same cols/rows. The child is
+stopped by its own process group when the steps are done.
+"""
+import fcntl
+import json
+import os
+import pathlib
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    arg = sys.argv[1]
+    spec = json.loads(pathlib.Path(arg).read_text() if os.path.isfile(arg) else arg)
+    cols, rows = spec.get("cols", 110), spec.get("rows", 34)
+    deadline = time.monotonic() + spec.get("timeout", 300)
+
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, cols * 8, rows * 16))
+    env = {**os.environ, **spec.get("env", {}), "TERM": "xterm-256color", "COLORTERM": "truecolor",
+           "COLUMNS": str(cols), "LINES": str(rows)}
+    child = subprocess.Popen(spec["cmd"], cwd=spec.get("cwd"), env=env, stdin=slave, stdout=slave,
+                             stderr=slave, start_new_session=True)
+    os.close(slave)
+    buf = bytearray()
+
+    def drain(wait, marker=None, quiet=1.0, minimum=0):
+        start = time.monotonic()
+        end = min(start + wait, deadline)
+        last = start
+        while time.monotonic() < end:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:  # child closed the terminal
+                    return False
+                if not chunk:
+                    return False
+                buf.extend(chunk)
+                last = time.monotonic()
+                # Answer cursor position queries, or TUIs that ask for it hang.
+                if b"\x1b[6n" in chunk:
+                    os.write(master, b"\x1b[1;1R")
+            else:
+                now = time.monotonic()
+                if (now - last > quiet and now - start > minimum
+                        and (marker is None or marker.encode() in buf)):
+                    break
+        return True
+
+    alive = True
+    for step in spec.get("steps", [{}]):
+        if not alive:
+            print("ptycap: command exited before all steps ran", file=sys.stderr)
+            break
+        if "send" in step:
+            os.write(master, step["send"].encode())
+        alive = drain(step.get("wait", 6), step.get("marker"), step.get("quiet", 1.0), step.get("min", 0))
+        if step.get("marker") and step["marker"].encode() not in buf:
+            print(f"ptycap: marker not seen: {step['marker']!r}", file=sys.stderr)
+
+    pathlib.Path(spec["out"]).write_bytes(bytes(buf))
+    if child.poll() is None:
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    print(f"{spec['out']}: {len(buf)} bytes ({cols}x{rows})")
+
+
+if __name__ == "__main__":
+    main()

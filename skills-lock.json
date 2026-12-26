@@ -1,0 +1,33 @@
+{
+  "skills": {
+    "agent-guard": {
+      "commit": "c434342d1acd9c33dead1c36b1072d1459d9c2c8",
+      "computedHash": "91dc9c349b9271667349c4b87f0b42c29a40322253dd8421f9148a686d513d5f",
+      "skillPath": "skills/agent-guard/SKILL.md",
+      "source": "nervouna/agent-workflows",
+      "sourceType": "github"
+    },
+    "context-diet": {
+      "commit": "c434342d1acd9c33dead1c36b1072d1459d9c2c8",
+      "computedHash": "7e4357a524236b163335edadb41d701c834f33cd69d4e7712a62e4b3918e4dee",
+      "skillPath": "skills/context-diet/SKILL.md",
+      "source": "nervouna/agent-workflows",
+      "sourceType": "github"
+    },
+    "orchestrate": {
+      "commit": "c434342d1acd9c33dead1c36b1072d1459d9c2c8",
+      "computedHash": "a5dae44f3e1bf4c6b684067b88878249dfc1087f4b65f7173dced14789a7bdbb",
+      "skillPath": "skills/orchestrate/SKILL.md",
+      "source": "nervouna/agent-workflows",
+      "sourceType": "github"
+    },
+    "repo-storefront": {
+      "commit": "c434342d1acd9c33dead1c36b1072d1459d9c2c8",
+      "computedHash": "e214d5b938b60a079aef9267f51b6df12a0061d05c53ac579b76758625a91180",
+      "skillPath": "skills/repo-storefront/SKILL.md",
+      "source": "nervouna/agent-workflows",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

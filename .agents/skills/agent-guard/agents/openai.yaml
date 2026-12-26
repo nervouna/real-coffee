@@ -1,0 +1,6 @@
+interface:
+  display_name: "agent-guard"
+  short_description: "Refuse disk clutter in agents' shell commands before it is made"
+  default_prompt: "Use $agent-guard to show what the guard logged this week and which rules are in observe or enforce mode."
+policy:
+  allow_implicit_invocation: true

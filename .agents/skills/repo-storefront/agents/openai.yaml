@@ -1,0 +1,6 @@
+interface:
+  display_name: "Repo Storefront"
+  short_description: "Make public GitHub repositories presentable"
+  default_prompt: "Use $repo-storefront to audit my public GitHub repositories, propose what each one needs for a visitor, and deliver one pull request per repository once I approve."
+policy:
+  allow_implicit_invocation: true

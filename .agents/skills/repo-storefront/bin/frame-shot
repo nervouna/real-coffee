@@ -1,0 +1,143 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pillow", "numpy"]
+# ///
+"""Frame a window capture for a README: the window with a soft shadow on a background.
+
+Usage: frame-shot <capture.png> <out.png> [--bg SPEC] [--scale 2] [--pad SIDE,TOP,BOTTOM]
+       frame-shot --palette <image>
+
+The capture is the window alone (`screencapture -x -o -l <id>`: no system shadow, transparent
+corners); a plain rectangle works too. Padding (default 88,75,100) and the shadows are in points,
+times --scale, the capture's pixels per point. The output keeps the capture's scale and is
+converted to sRGB; the script prints its size and the README width (pixel width / scale).
+
+Background SPEC, colours as hex RGB:
+  radial:CENTRE,EDGE      CENTRE at 0.5 across and 0.4 down, EDGE from 0.75 x height out
+  linear:C1,C2[,C3...]    evenly spaced stops from the bottom-left corner to the top-right
+  blobs:BASE,C1[,C2...]   up to four soft colour blobs on a BASE fill
+  solid:C
+Default: radial:FCF5EC,EFDDC6 (warm cream).
+
+--palette prints an image's main colours (near-duplicates merged) with their share, and the
+average colour of its border, to derive background variants from a repo's banner or icon.
+"""
+import argparse
+import io
+import sys
+
+import numpy as np
+from PIL import Image, ImageCms, ImageFilter
+
+# (offset down, Gaussian sigma, opacity) in points: a wide soft shadow, then a tight contact one.
+# Matched to CoreGraphics shadows of blur 110 px and 6 px at 2x (sigma is about 0.45 x blur).
+SHADOWS = [(18, 25, 0.32), (1, 1.35, 0.18)]
+# Blob centres as fractions of width and height from the top-left, and radii as fractions of
+# the longer side.
+BLOBS = [(0.12, 0.18, 0.55), (0.90, 0.85, 0.60), (0.88, 0.10, 0.40), (0.10, 0.92, 0.45)]
+
+
+def rgb(hexstr):
+    h = hexstr.strip().lstrip("#")
+    if len(h) != 6:
+        sys.exit(f"frame-shot: bad colour {hexstr!r}")
+    return np.array([int(h[i:i + 2], 16) for i in (0, 2, 4)], np.float32) / 255
+
+
+def background(spec, w, h):
+    kind, _, args = spec.partition(":")
+    cols = [rgb(c) for c in args.split(",") if c]
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    if kind == "solid" and len(cols) == 1:
+        return np.broadcast_to(cols[0], (h, w, 3)).copy()
+    if kind == "radial" and len(cols) == 2:
+        t = np.clip(np.hypot(x - 0.5 * w, y - 0.4 * h) / (0.75 * h), 0, 1)[..., None]
+        return cols[0] * (1 - t) + cols[1] * t
+    if kind == "linear" and len(cols) >= 2:
+        # Project each pixel onto the diagonal from the bottom-left corner to the top-right.
+        dx, dy = w, -h
+        t = np.clip((x * dx + (y - h) * dy) / (dx * dx + dy * dy), 0, 1)
+        stops = np.linspace(0, 1, len(cols))
+        return np.stack([np.interp(t, stops, [c[i] for c in cols]) for i in range(3)], -1)
+    if kind == "blobs" and 2 <= len(cols) <= 1 + len(BLOBS):
+        out = np.broadcast_to(cols[0], (h, w, 3)).copy()
+        for c, (fx, fy, fr) in zip(cols[1:], BLOBS):
+            d = np.hypot(x - fx * w, y - fy * h) / (fr * max(w, h))
+            a = (0.85 * np.exp(-3 * d * d))[..., None]
+            out = out * (1 - a) + c * a
+        return out
+    sys.exit(f"frame-shot: bad --bg {spec!r}")
+
+
+def to_srgb(im):
+    icc = im.info.get("icc_profile")
+    im = im.convert("RGBA")
+    if icc:
+        src = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+        im = ImageCms.profileToProfile(im, src, ImageCms.createProfile("sRGB"), outputMode="RGBA")
+    return im
+
+
+def frame(a):
+    win = to_srgb(Image.open(a.capture))
+    side, top, bottom = (round(float(v) * a.scale) for v in a.pad.split(","))
+    ww, wh = win.size
+    w, h = ww + 2 * side, wh + top + bottom
+    out = background(a.bg, w, h)
+    wrgb = np.asarray(win, np.float32)[..., :3] / 255
+    walpha = np.asarray(win, np.float32)[..., 3:] / 255
+    for offset, sigma, opacity in SHADOWS:
+        mask = Image.new("L", (w, h))
+        mask.paste(win.getchannel("A"), (side, top + round(offset * a.scale)))
+        mask = mask.filter(ImageFilter.GaussianBlur(sigma * a.scale))
+        out *= 1 - opacity * np.asarray(mask, np.float32)[..., None] / 255
+        region = out[top:top + wh, side:side + ww]
+        region[:] = region * (1 - walpha) + wrgb * walpha
+    srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    Image.fromarray(np.round(out * 255).astype(np.uint8)).save(a.out, optimize=True, icc_profile=srgb)
+    print(f"{a.out}\t{w}x{h}\tREADME width=\"{round(w / a.scale)}\"")
+
+
+def palette(path):
+    im = to_srgb(Image.open(path))
+    im.thumbnail((320, 320))
+    px = np.asarray(im)
+    opaque = px[..., 3] > 128  # an icon's transparent surround is not part of its palette
+    b = max(2, round(0.06 * min(im.size)))
+    band = np.zeros_like(opaque)
+    band[:b], band[-b:], band[:, :b], band[:, -b:] = True, True, True, True
+    q = Image.fromarray(px[opaque][None, :, :3]).quantize(colors=16, method=Image.Quantize.FASTOCTREE)
+    pal = q.getpalette()
+    merged = []  # [count, colour]; a colour within 28 levels of a bigger one joins it
+    for count, i in sorted(q.getcolors(), reverse=True):
+        c = np.array(pal[3 * i:3 * i + 3])
+        for m in merged:
+            if np.abs(m[1] - c).max() < 28:
+                m[0] += count
+                break
+        else:
+            merged.append([count, c])
+    total = opaque.sum()
+    for count, c in merged:
+        if count / total >= 0.003:
+            print("%02X%02X%02X\t%4.1f%%" % (*c, 100 * count / total))
+    edge = px[band & opaque][:, :3]
+    if len(edge):
+        print("%02X%02X%02X\tborder" % tuple(np.round(edge.mean(0)).astype(int)))
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--palette":
+        return palette(sys.argv[2])
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("capture")
+    ap.add_argument("out")
+    ap.add_argument("--bg", default="radial:FCF5EC,EFDDC6")
+    ap.add_argument("--scale", type=float, default=2)
+    ap.add_argument("--pad", default="88,75,100")
+    frame(ap.parse_args())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Orchestrate"
+  short_description: "Plan, dispatch, review and merge through GitHub"
+  default_prompt: "Use $orchestrate to run this project as orchestrator: plan the milestone as issues, dispatch an implementer per issue, review each PR by re-running its acceptance, then merge."
+policy:
+  allow_implicit_invocation: true

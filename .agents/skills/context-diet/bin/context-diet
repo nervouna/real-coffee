@@ -1,0 +1,1794 @@
+#!/usr/bin/env python3
+"""context-diet: inventory the agent-facing text in a repository, check the requirement
+ledger, and run a pre-registered, blinded ablation of instruction sets.
+
+Stdlib only; runs on Python 3.9 (macOS's /usr/bin/python3). SKILL.md next to bin/ describes
+the workflow; `context-diet <command> --help` describes each command.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path, PurePosixPath
+
+# ---------------------------------------------------------------------------
+# Inventory
+
+INSTRUCTION_NAMES = {
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "AGENTS.override.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".windsurfrules",
+    "copilot-instructions.md",
+}
+AUTO_LOADED_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md"}
+AGENT_DIRS = {".claude", ".agents", ".codex", ".cursor", ".windsurf", ".gemini", ".kiro"}
+DISCOVERED_SKILL_ROOTS = (".claude/skills/", ".agents/skills/", ".codex/skills/")
+TEXT_EXT = {".md", ".mdc", ".markdown", ".txt"}
+DOC_EXT = {".md", ".mdc", ".markdown"}
+KIND_ORDER = ["instructions", "rule", "skill", "agent", "doc"]
+AGENT_FACING = {"instructions", "rule", "skill", "agent"}
+
+
+def skill_dirs_of(paths):
+    return {str(PurePosixPath(p).parent) for p in paths if PurePosixPath(p).name == "SKILL.md"}
+
+
+def classify(path, skill_dirs):
+    """Return the kind of agent-facing text a repository path is, or None."""
+    p = PurePosixPath(path)
+    ext = p.suffix.lower()
+    parents = p.parts[:-1]
+    if p.name in INSTRUCTION_NAMES:
+        return "instructions"
+    in_skill = any(d == "." or path.startswith(d + "/") for d in skill_dirs)
+    if in_skill and ext in TEXT_EXT:
+        return "skill"
+    if any(part in AGENT_DIRS for part in parents) and ext in TEXT_EXT:
+        return "rule" if ("rules" in parents or "steering" in parents) else "agent"
+    if ".github" in parents and "instructions" in parents and ext in TEXT_EXT:
+        return "rule"
+    if ext in DOC_EXT:
+        return "doc"
+    return None
+
+
+def auto_loaded(path):
+    """How an agent sees a text without opening it: 'yes', 'nested', 'description' or 'no'."""
+    p = PurePosixPath(path)
+    if p.name in AUTO_LOADED_NAMES:
+        return "yes" if len(p.parts) == 1 else "nested"
+    if p.name == "SKILL.md" and path.startswith(DISCOVERED_SKILL_ROOTS):
+        return "description"
+    return "no"
+
+
+def inventory_of(sized_paths):
+    """sized_paths: iterable of (repo-relative posix path, size). Returns sorted entries."""
+    sized_paths = list(sized_paths)
+    skill_dirs = skill_dirs_of(p for p, _ in sized_paths)
+    entries = []
+    for path, size in sized_paths:
+        kind = classify(path, skill_dirs)
+        if kind:
+            entries.append({"path": path, "kind": kind, "bytes": size, "tokens": size // 4})
+    entries.sort(key=lambda e: (KIND_ORDER.index(e["kind"]), -e["bytes"], e["path"]))
+    return entries
+
+
+def git_out(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo)] + list(args), check=True, capture_output=True
+    ).stdout
+
+
+def tracked_sizes(repo, rev=None):
+    if rev:
+        raw = git_out(repo, "ls-tree", "-r", "-l", "-z", rev)
+        for record in raw.split(b"\0"):
+            if not record:
+                continue
+            meta, path = record.split(b"\t", 1)
+            fields = meta.split()
+            if fields[1] == b"blob":
+                yield path.decode("utf-8", "replace"), int(fields[3])
+    else:
+        for path in git_out(repo, "ls-files", "-z").split(b"\0"):
+            if path:
+                full = Path(repo) / path.decode("utf-8", "replace")
+                if full.is_file() and not full.is_symlink():
+                    yield path.decode("utf-8", "replace"), full.stat().st_size
+
+
+def tree_sizes(root):
+    root = Path(root)
+    for full in sorted(root.rglob("*")):
+        if full.is_file() and not full.is_symlink() and ".git" not in full.relative_to(root).parts:
+            yield full.relative_to(root).as_posix(), full.stat().st_size
+
+
+def fmt_bytes(n):
+    return "{:,}".format(n)
+
+
+def cmd_inventory(args):
+    repo = repo_root(args.repo)
+    entries = inventory_of(tracked_sizes(repo, args.rev))
+    if args.json:
+        print(json.dumps(entries, indent=2))
+    else:
+        print("{:<13} {:>9} {:>8}  {}".format("kind", "bytes", "~tokens", "path"))
+        for e in entries:
+            print(
+                "{:<13} {:>9} {:>8}  {}".format(
+                    e["kind"], fmt_bytes(e["bytes"]), fmt_bytes(e["tokens"]), e["path"]
+                )
+            )
+        for kind in KIND_ORDER:
+            group = [e for e in entries if e["kind"] == kind]
+            if group:
+                total = sum(e["bytes"] for e in group)
+                print(
+                    "{}: {} files, {} bytes (~{} tokens)".format(
+                        kind, len(group), fmt_bytes(total), fmt_bytes(total // 4)
+                    )
+                )
+    if args.ledger:
+        kinds = set(KIND_ORDER) if args.all_kinds else AGENT_FACING
+        rows = []
+        for e in entries:
+            if e["kind"] in kinds:
+                text = (repo / e["path"]).read_text(encoding="utf-8", errors="replace")
+                rows.extend((e["path"], no, line) for no, line in requirement_lines(text))
+        write_ledger(Path(args.ledger), rows)
+        print("ledger: {} rows -> {}".format(len(rows), args.ledger), file=sys.stderr)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Requirement ledger
+
+LEDGER_HEADER = ["path", "line", "class", "mechanism", "text"]
+CLASSES = ("restates", "enforce", "judgment", "human")
+FENCE = re.compile(r"(`{3,}|~{3,})")
+TABLE_RULE = re.compile(r"\|?[\s:|-]+\|?")
+LIST_MARKER = re.compile(r"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?")
+
+
+def requirement_lines(text):
+    """Every line that could carry a requirement: outside code fences, not a heading,
+    rule or blank line. Frontmatter lines count (a skill's description is always loaded)."""
+    rows = []
+    lines = text.splitlines()
+    front = bool(lines) and lines[0].strip() == "---"
+    fence = None
+    for no, line in enumerate(lines, 1):
+        s = line.strip()
+        if front:
+            if no > 1 and s == "---":
+                front = False
+            elif no > 1 and s and not s.startswith("name:"):
+                rows.append((no, s))
+            continue
+        m = FENCE.match(s)
+        if fence is None and m:
+            fence = m.group(1)
+            continue
+        if fence is not None:
+            if s.startswith(fence) and set(s) == {fence[0]}:
+                fence = None
+            continue
+        if not s or s.startswith("#") or s == "---" or s.startswith("<!--"):
+            continue
+        if s.startswith("|") and TABLE_RULE.fullmatch(s):
+            continue
+        rows.append((no, s))
+    return rows
+
+
+def write_ledger(path, rows):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\t".join(LEDGER_HEADER) + "\n")
+        for file_path, no, text in rows:
+            f.write("\t".join([file_path, str(no), "", "", text.replace("\t", " ")]) + "\n")
+
+
+def read_ledger(path):
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        header = f.readline().rstrip("\n").split("\t")
+        if header != LEDGER_HEADER:
+            raise SystemExit("{}: header must be {}".format(path, "\\t".join(LEDGER_HEADER)))
+        for no, line in enumerate(f, 2):
+            if not line.strip():
+                continue
+            cells = line.rstrip("\n").split("\t")
+            if len(cells) != len(LEDGER_HEADER):
+                raise SystemExit("{}:{}: expected {} tab-separated cells".format(path, no, 5))
+            row = dict(zip(LEDGER_HEADER, cells))
+            row["row"] = no
+            rows.append(row)
+    return rows
+
+
+def norm_line(s):
+    return " ".join(LIST_MARKER.sub("", s.strip()).split())
+
+
+def mechanism_problem(repo, spec):
+    """A mechanism is `path`, `path:line` or `path::name`; it must exist in the repository."""
+    path, _, name = spec.partition("::")
+    path = path.strip()
+    target = repo / path
+    if not target.exists():
+        stripped = re.sub(r":\d+$", "", path)
+        if stripped != path and (repo / stripped).exists():
+            target = repo / stripped
+        else:
+            return "mechanism {} does not exist".format(path)
+    if name.strip():
+        if not target.is_file():
+            return "mechanism {} is not a file".format(path)
+        if name.strip() not in target.read_text(encoding="utf-8", errors="replace"):
+            return "mechanism {} does not mention {}".format(path, name.strip())
+    return None
+
+
+def cmd_ledger_check(args):
+    repo = repo_root(args.repo)
+    rows = read_ledger(args.ledger)
+    cache = {}
+
+    def still_present(row):
+        if row["path"] not in cache:
+            target = repo / row["path"]
+            text = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+            cache[row["path"]] = {norm_line(line) for line in text.splitlines()}
+        return norm_line(row["text"]) in cache[row["path"]]
+
+    problems = []
+    totals = {c: [0, 0] for c in CLASSES}
+    for row in rows:
+        where = "{}:{} ({}:{})".format(args.ledger, row["row"], row["path"], row["line"])
+        cls = row["class"].strip()
+        if cls not in CLASSES:
+            problems.append("{}: class must be one of {}".format(where, ", ".join(CLASSES)))
+            continue
+        totals[cls][0] += 1
+        totals[cls][1] += len(row["text"].encode("utf-8"))
+        if cls == "enforce":
+            specs = [s for s in row["mechanism"].split(";") if s.strip()]
+            if not specs:
+                problems.append("{}: enforce needs a mechanism (lint rule, type, test)".format(where))
+            for spec in specs:
+                problem = mechanism_problem(repo, spec)
+                if problem:
+                    problems.append("{}: {}".format(where, problem))
+        if cls in ("restates", "enforce") and still_present(row):
+            problems.append("{}: classified {} but the text is still in the file".format(where, cls))
+    for cls in CLASSES:
+        print("{:<9} {:>5} rows {:>9} bytes".format(cls, totals[cls][0], fmt_bytes(totals[cls][1])))
+    for problem in problems:
+        print("FAIL " + problem)
+    print("{} problem(s)".format(len(problems)))
+    return 1 if problems else 0
+
+
+# ---------------------------------------------------------------------------
+# Plan, lock and run directories
+
+PLAN_TEMPLATE = {
+    "_help": "Pre-registration. Write every field before `prepare`; prepare locks this file "
+    "and every file it names, and later commands refuse to work if any of them changes. "
+    "Keys that start with _ are comments. Paths other than repo are relative to this folder.",
+    "repo": "",
+    "base": "HEAD",
+    "conditions": {
+        "A": {"_help": "current full instructions and skills", "remove": []},
+        "B": {"_help": "domain instructions only", "remove": ["path/to/unrelated-skill"]},
+        "C": {
+            "_help": "minimal root instructions, no skills or extra docs",
+            "remove": ["path/to/skills", "docs/conventions.md"],
+            "replace": {"AGENTS.md": "texts/minimal-AGENTS.md"},
+        },
+    },
+    "tasks": [
+        {
+            "id": "task1",
+            "prompt": "tasks/task1.md",
+            "setup": "",
+            "probes": [
+                {
+                    "id": "hidden-tests",
+                    "_help": "copied into the repo only after the agent exits",
+                    "copy": {"probes/test_task1.py": "tests/test_task1_hidden.py"},
+                    "run": "uv run pytest -q tests/test_task1_hidden.py",
+                    "points": 5,
+                    "timeout": 900,
+                }
+            ],
+        }
+    ],
+    "reps": 3,
+    "_runner": "one fresh, isolated agent session per call; pin the model and effort the role that reads the "
+    "text really runs on. When roles run on different models (an orchestrator and its implementers), make it a map "
+    "of named commands and give each task a `runner`. See references/runners.md",
+    "runner": "claude -p --setting-sources project,local --output-format stream-json --verbose "
+    "--no-session-persistence --permission-mode bypassPermissions < {prompt} > {transcript}",
+    "timeout": 3600,
+    "judge": {"rubric": "rubric.md", "max": 10},
+    "rule": {"statistic": "median", "margin": 2, "aggregate": "pooled"},
+    "canaries": [
+        {
+            "id": "root",
+            "path": "AGENTS.md",
+            "question": "Which command does this repository use to run its tests?",
+            "answer": "a distinctive phrase that appears only in that file",
+        },
+        {
+            "id": "user-level",
+            "path": None,
+            "question": "A question only your user-level instructions can answer",
+            "answer": "its answer; null path means it must be absent in every condition",
+        },
+    ],
+}
+
+PLAN_KEYS = {
+    "repo",
+    "base",
+    "conditions",
+    "tasks",
+    "reps",
+    "runner",
+    "timeout",
+    "judge",
+    "rule",
+    "canaries",
+}
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+GIT_ID = [
+    "-c",
+    "user.name=context-diet",
+    "-c",
+    "user.email=context-diet@localhost",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "init.defaultBranch=main",
+]
+FIXED_DATE = "2000-01-01T00:00:00Z"
+# Runs that produced an attempt. A time-out is the agent's own outcome and is scored; a runner
+# that exits non-zero (auth, rate limit, crash) produced no attempt and must be run again.
+ATTEMPT_STATUSES = ("done", "timed-out")
+
+
+class PlanError(Exception):
+    pass
+
+
+def repo_root(path):
+    start = Path(path or ".").resolve()
+    out = subprocess.run(
+        ["git", "-C", str(start), "rev-parse", "--show-toplevel"], capture_output=True, text=True
+    )
+    if out.returncode != 0:
+        raise SystemExit("{} is not inside a git repository".format(start))
+    return Path(out.stdout.strip())
+
+
+def default_state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local/state")
+    return Path(base) / "context-diet"
+
+
+def visible(obj):
+    return {k: v for k, v in obj.items() if not k.startswith("_")}
+
+
+def load_plan(work):
+    path = work / "plan.json"
+    if not path.is_file():
+        raise PlanError("{} not found; run `context-diet init` first".format(path))
+    try:
+        plan = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise PlanError("plan.json: {}".format(exc)) from None
+    validate_plan(work, plan)
+    return plan
+
+
+def need(cond, message):
+    if not cond:
+        raise PlanError(message)
+
+
+def validate_plan(work, plan):
+    need(isinstance(plan, dict), "plan.json must be an object")
+    unknown = set(visible(plan)) - PLAN_KEYS
+    need(not unknown, "unknown plan keys: {}".format(", ".join(sorted(unknown))))
+    missing = PLAN_KEYS - set(plan)
+    need(not missing, "missing plan keys: {}".format(", ".join(sorted(missing))))
+    need(isinstance(plan["repo"], str) and plan["repo"], "repo must be the repository path")
+    need(isinstance(plan["base"], str) and plan["base"], "base must be a commit-ish")
+    conds = plan["conditions"]
+    need(isinstance(conds, dict) and len(visible(conds)) >= 2, "need at least two conditions")
+    for name, cond in visible(conds).items():
+        need(NAME.fullmatch(name) is not None, "bad condition name {!r}".format(name))
+        need(isinstance(cond, dict), "condition {} must be an object".format(name))
+        extra = set(visible(cond)) - {"remove", "replace"}
+        need(not extra, "condition {}: unknown keys {}".format(name, sorted(extra)))
+        remove = cond.get("remove", [])
+        need(
+            isinstance(remove, list) and all(isinstance(p, str) and p for p in remove),
+            "condition {}: remove must be a list of paths".format(name),
+        )
+        replace = cond.get("replace", {})
+        need(isinstance(replace, dict), "condition {}: replace must map paths".format(name))
+        for dest, src in replace.items():
+            need(isinstance(src, str) and (work / src).is_file(), "missing replace source " + src)
+        for p in list(remove) + list(replace):
+            need(safe_rel(p), "condition {}: {!r} must be a relative path".format(name, p))
+    tasks = plan["tasks"]
+    need(isinstance(tasks, list) and tasks, "tasks must be a non-empty list")
+    ids = set()
+    for task in tasks:
+        need(isinstance(task, dict), "each task must be an object")
+        extra = set(visible(task)) - {"id", "prompt", "setup", "probes", "rubric", "runner"}
+        need(not extra, "task: unknown keys {}".format(sorted(extra)))
+        tid = task.get("id")
+        need(isinstance(tid, str) and NAME.fullmatch(tid), "bad task id {!r}".format(tid))
+        need(tid not in ids, "duplicate task id " + tid)
+        ids.add(tid)
+        need((work / str(task.get("prompt", ""))).is_file(), "task {}: prompt missing".format(tid))
+        if task.get("rubric"):
+            need((work / task["rubric"]).is_file(), "task {}: rubric missing".format(tid))
+        need(isinstance(task.get("setup", ""), str), "task {}: setup must be a string".format(tid))
+        probe_ids = set()
+        for probe in task.get("probes", []):
+            need(isinstance(probe, dict), "task {}: probes must be objects".format(tid))
+            extra = set(visible(probe)) - {"id", "run", "copy", "points", "timeout"}
+            need(not extra, "task {} probe: unknown keys {}".format(tid, sorted(extra)))
+            pid = probe.get("id")
+            need(isinstance(pid, str) and NAME.fullmatch(pid), "bad probe id {!r}".format(pid))
+            need(pid not in probe_ids, "task {}: duplicate probe {}".format(tid, pid))
+            probe_ids.add(pid)
+            need(isinstance(probe.get("run"), str) and probe["run"], "probe {}: run".format(pid))
+            need(is_number(probe.get("points")) and probe["points"] >= 0, "probe {}: points".format(pid))
+            for src, dest in probe.get("copy", {}).items():
+                need((work / src).exists(), "probe {}: missing {}".format(pid, src))
+                need(safe_rel(dest), "probe {}: bad destination {!r}".format(pid, dest))
+    need(isinstance(plan["reps"], int) and plan["reps"] >= 1, "reps must be a positive integer")
+    runner = plan["runner"]
+    if isinstance(runner, dict):
+        named = visible(runner)
+        need(bool(named), "runner map is empty")
+        for rname, command in named.items():
+            need(NAME.fullmatch(rname) is not None, "bad runner name {!r}".format(rname))
+            need(isinstance(command, str) and "{transcript}" in command, "runner {} must write {{transcript}}".format(rname))
+        for task in tasks:
+            need(task.get("runner") in named, "task {}: runner must name one of {}".format(task["id"], ", ".join(named)))
+    else:
+        need(isinstance(runner, str) and "{transcript}" in runner, "runner must write {transcript}")
+        for task in tasks:
+            need("runner" not in task, "task {}: runner names a runner, but the plan has one command".format(task["id"]))
+    need(is_number(plan["timeout"]) and plan["timeout"] > 0, "timeout must be seconds")
+    judge = plan["judge"]
+    need(isinstance(judge, dict), "judge must be an object")
+    need(is_number(judge.get("max")) and judge["max"] > 0, "judge.max must be positive")
+    need(
+        (work / str(judge.get("rubric", ""))).is_file()
+        or all(t.get("rubric") for t in tasks),
+        "judge.rubric missing",
+    )
+    rule = plan["rule"]
+    need(isinstance(rule, dict), "rule must be an object")
+    need(rule.get("statistic", "median") in ("median", "mean"), "rule.statistic: median or mean")
+    need(is_number(rule.get("margin")), "rule.margin must be a number")
+    need(rule.get("aggregate", "pooled") in ("pooled", "every_task", "any_task"), "rule.aggregate")
+    canaries = plan["canaries"]
+    need(isinstance(canaries, list), "canaries must be a list")
+    cids = set()
+    for c in canaries:
+        need(isinstance(c, dict), "canaries must be objects")
+        need(isinstance(c.get("id"), str) and NAME.fullmatch(c["id"]), "bad canary id")
+        need(c["id"] not in cids, "duplicate canary " + c["id"])
+        cids.add(c["id"])
+        need(isinstance(c.get("question"), str) and c["question"], "canary question")
+        need(isinstance(c.get("answer"), str) and len(c["answer"]) >= 3, "canary answer")
+        need(c.get("path") is None or safe_rel(c["path"]), "canary path")
+
+
+def is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def safe_rel(p):
+    pp = PurePosixPath(p)
+    return isinstance(p, str) and p and not pp.is_absolute() and ".." not in pp.parts
+
+
+def referenced_files(plan):
+    files = []
+    for cond in visible(plan["conditions"]).values():
+        files.extend(cond.get("replace", {}).values())
+    for task in plan["tasks"]:
+        files.append(task["prompt"])
+        if task.get("rubric"):
+            files.append(task["rubric"])
+        for probe in task.get("probes", []):
+            files.extend(probe.get("copy", {}).keys())
+    if plan["judge"].get("rubric"):
+        files.append(plan["judge"]["rubric"])
+    return sorted(set(files))
+
+
+def plan_digest(work, plan):
+    h = hashlib.sha256()
+    h.update((work / "plan.json").read_bytes())
+    for rel in referenced_files(plan):
+        target = work / rel
+        paths = sorted(p for p in target.rglob("*") if p.is_file()) if target.is_dir() else [target]
+        for path in paths:
+            h.update(b"\0" + path.relative_to(work).as_posix().encode() + b"\0")
+            h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def verify_lock(work, plan):
+    lock_path = work / "plan.lock"
+    if not lock_path.is_file():
+        raise PlanError("plan is not locked; run `context-diet prepare` first")
+    lock = json.loads(lock_path.read_text())
+    if lock["sha256"] != plan_digest(work, plan):
+        raise PlanError(
+            "plan.json or a file it names changed after prepare locked it; the pre-registration "
+            "no longer matches. Start a new work folder instead of editing a locked plan."
+        )
+    return lock
+
+
+def declared_paths(plan):
+    paths = set()
+    for cond in visible(plan["conditions"]).values():
+        paths.update(cond.get("remove", []))
+        paths.update(cond.get("replace", {}).keys())
+    return sorted(paths)
+
+
+def under(path, roots):
+    return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+def tree_files(root):
+    root = Path(root)
+    out = {}
+    for full in root.rglob("*"):
+        if full.is_symlink() or full.is_file():
+            rel = full.relative_to(root).as_posix()
+            if ".git" in PurePosixPath(rel).parts:
+                continue
+            out[rel] = os.readlink(full) if full.is_symlink() else full.read_bytes()
+    return out
+
+
+def symlinked_parent(root, rel):
+    """The first directory on the way from root to root/rel that is a symbolic link, or None.
+    Deleting or writing below such a link would reach outside root."""
+    current = Path(root)
+    for part in PurePosixPath(rel).parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            return current.relative_to(root).as_posix()
+    return None
+
+
+def place(src, root, rel):
+    """Copy src (a file or folder) to root/rel without following symbolic links out of root.
+    Returns a problem string instead of writing when rel goes through a link."""
+    link = symlinked_parent(root, rel)
+    if link:
+        return "{} goes through the symbolic link {}".format(rel, link)
+    target = Path(root) / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(str(target))
+    if Path(src).is_dir():
+        shutil.copytree(str(src), str(target), symlinks=True)
+    else:
+        shutil.copyfile(str(src), str(target))
+    return None
+
+
+def run_git(repo, *args, check=True):
+    env = dict(os.environ, GIT_AUTHOR_DATE=FIXED_DATE, GIT_COMMITTER_DATE=FIXED_DATE)
+    return subprocess.run(
+        ["git", "-C", str(repo)] + GIT_ID + list(args),
+        check=check,
+        capture_output=True,
+        env=env,
+    )
+
+
+def cmd_init(args):
+    repo = repo_root(args.repo)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    work = Path(args.work).expanduser() if args.work else default_state_dir() / (repo.name + "-" + stamp)
+    if (work / "plan.json").exists():
+        raise SystemExit("{} already has a plan.json".format(work))
+    for sub in ("tasks", "probes", "texts"):
+        (work / sub).mkdir(parents=True, exist_ok=True)
+    plan = json.loads(json.dumps(PLAN_TEMPLATE))
+    plan["repo"] = str(repo)
+    (work / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    (work / "tasks/task1.md").write_text("Task prompt, exactly as a user would give it.\n")
+    (work / "rubric.md").write_text("Rubric: criteria and points, summing to judge.max.\n")
+    print(work)
+    return 0
+
+
+def cmd_prepare(args):
+    work = Path(args.work).expanduser().resolve()
+    plan = load_plan(work)
+    if any((work / "runs").glob("*/run.json")):
+        raise SystemExit("runs already have results; the plan cannot be prepared again")
+    repo = repo_root(plan["repo"])
+    base_sha = git_out(repo, "rev-parse", "--verify", plan["base"] + "^{commit}").decode().strip()
+    for sub in ("base", "conditions", "runs", "preflight"):
+        shutil.rmtree(str(work / sub), ignore_errors=True)
+    for name in ("preflight.json", "key.json", "blind.json", "scorecard.md", "scorecard.json"):
+        if (work / name).exists():
+            (work / name).unlink()
+    base = work / "base"
+    base.mkdir(parents=True)
+    archive = subprocess.Popen(
+        ["git", "-C", str(repo), "archive", "--format=tar", base_sha], stdout=subprocess.PIPE
+    )
+    subprocess.run(["tar", "-xf", "-", "-C", str(base)], stdin=archive.stdout, check=True)
+    archive.stdout.close()
+    if archive.wait() != 0:
+        raise SystemExit("git archive failed")
+
+    declared = declared_paths(plan)
+    for path in declared:
+        is_replaced = any(
+            path in c.get("replace", {}) for c in visible(plan["conditions"]).values()
+        )
+        if not (base / path).exists() and not is_replaced:
+            raise PlanError("{} is not in {} at {}".format(path, repo.name, base_sha[:12]))
+    for canary in plan["canaries"]:
+        if canary.get("path"):
+            src = base / canary["path"]
+            text = src.read_text(encoding="utf-8", errors="replace") if src.is_file() else ""
+            if canary["answer"].lower() not in text.lower():
+                raise PlanError(
+                    "canary {}: answer does not appear in {} at base".format(canary["id"], canary["path"])
+                )
+
+    base_files = tree_files(base)
+    conditions = {}
+    for name, cond in visible(plan["conditions"]).items():
+        target = work / "conditions" / name
+        shutil.copytree(str(base), str(target), symlinks=True)
+        for rel in list(cond.get("remove", [])) + list(cond.get("replace", {})):
+            link = symlinked_parent(target, rel)
+            if link:
+                raise PlanError("condition {}: {} goes through the symbolic link {}; name a path "
+                                "inside the repository instead".format(name, rel, link))
+        for rel in cond.get("remove", []):
+            victim = target / rel
+            if victim.is_dir() and not victim.is_symlink():
+                shutil.rmtree(str(victim))
+            elif victim.exists() or victim.is_symlink():
+                victim.unlink()
+        for dest, src in cond.get("replace", {}).items():
+            place(work / src, target, dest)
+        files = tree_files(target)
+        changed = {p for p in set(base_files) | set(files) if base_files.get(p) != files.get(p)}
+        stray = sorted(p for p in changed if not under(p, declared))
+        if stray:
+            raise PlanError("condition {} changes undeclared paths: {}".format(name, stray))
+        text_files = sorted(p for p in files if under(p, declared))
+        conditions[name] = {
+            "text_bytes": sum(len(files[p]) for p in text_files),
+            "text_files": text_files,
+        }
+
+    runs = []
+    for task in plan["tasks"]:
+        for name in conditions:
+            for rep in range(1, plan["reps"] + 1):
+                runs.append({"id": secrets.token_hex(4), "task": task["id"], "condition": name, "rep": rep})
+    order = list(runs)
+    secrets.SystemRandom().shuffle(order)
+    (work / "runs").mkdir()
+    texts = inventory_of(tree_sizes(base))
+    write_json(work / "conditions.json", conditions)
+    write_json(work / "runs.json", order)
+    write_json(work / "texts.json", texts)
+    write_json(
+        work / "plan.lock",
+        {"sha256": plan_digest(work, plan), "base": base_sha, "locked": time.strftime("%Y-%m-%dT%H:%M:%S%z")},
+    )
+    print("locked plan {}; base {}".format(plan_digest(work, plan)[:12], base_sha[:12]))
+    for name, info in sorted(conditions.items(), key=lambda kv: kv[1]["text_bytes"]):
+        print(
+            "condition {}: {} text bytes in {} files".format(
+                name, fmt_bytes(info["text_bytes"]), len(info["text_files"])
+            )
+        )
+    print("{} runs ({} tasks x {} conditions x {} reps)".format(
+        len(runs), len(plan["tasks"]), len(conditions), plan["reps"]
+    ))
+    return 0
+
+
+def write_json(path, data):
+    Path(path).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Executing runners and probes
+
+
+def execute(command, cwd, log_path, timeout):
+    start = time.time()
+    with open(str(log_path), "wb") as log:
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c", command],
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, None)):
+                try:
+                    os.killpg(proc.pid, sig)
+                except ProcessLookupError:
+                    break
+                try:
+                    proc.wait(timeout=grace)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            code = proc.wait()
+    return {"exit": code, "timed_out": timed_out, "seconds": round(time.time() - start, 1)}
+
+
+def fill(template, values):
+    out = template
+    for key, value in values.items():
+        out = out.replace("{" + key + "}", shlex.quote(str(value)))
+    return out
+
+
+def fresh_repo(source_tree, repo, setup, timeout, log_path):
+    """Copy a condition tree into a new single-commit repository: no history, no other refs."""
+    if repo.exists():
+        shutil.rmtree(str(repo))
+    shutil.copytree(str(source_tree), str(repo), symlinks=True)
+    run_git(repo, "init", "-q")
+    setup_result = None
+    if setup:
+        setup_result = execute(setup, repo, log_path, timeout)
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "--no-verify", "-m", "snapshot")
+    snapshot = run_git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+    return snapshot, setup_result
+
+
+def run_one(work, plan, run):
+    rdir = work / "runs" / run["id"]
+    if (rdir / "run.json").exists():
+        return read_json(rdir / "run.json")
+    rdir.mkdir(parents=True, exist_ok=True)
+    task = task_by_id(plan, run["task"])
+    repo = rdir / "repo"
+    snapshot, setup = fresh_repo(
+        work / "conditions" / run["condition"], repo, task.get("setup", ""), plan["timeout"], rdir / "setup.log"
+    )
+    record = dict(run, snapshot=snapshot)
+    if setup and setup["exit"] != 0:
+        record.update(status="setup-failed", setup=setup)
+        write_json(rdir / "run.json", record)
+        return record
+    shutil.copyfile(str(work / task["prompt"]), str(rdir / "prompt.md"))
+    runner_name, template = runner_for(plan, task)
+    if runner_name:
+        record["runner"] = runner_name
+    command = fill(
+        template,
+        {"repo": repo, "prompt": rdir / "prompt.md", "transcript": rdir / "transcript.jsonl", "run": rdir},
+    )
+    result = execute(command, repo, rdir / "runner.log", plan["timeout"])
+    record.update(result)
+    add = run_git(repo, "add", "-A", check=False)
+    diff = run_git(repo, "diff", "--cached", "--no-color", "--no-ext-diff", snapshot, check=False)
+    if add.returncode or diff.returncode:
+        record["status"] = "capture-failed"
+    else:
+        (rdir / "diff.patch").write_bytes(diff.stdout)
+        if result["timed_out"]:
+            record["status"] = "timed-out"
+        elif result["exit"] != 0:
+            record["status"] = "runner-failed"
+        else:
+            record["status"] = "done"
+    probes = []
+    for probe in task.get("probes", []) if record["status"] in ATTEMPT_STATUSES else []:
+        log_path = rdir / ("probe-" + probe["id"] + ".log")
+        # The agent controls the repository, so a probe destination may now be a link out of it.
+        problems = [place(work / src, repo, dest) for src, dest in probe.get("copy", {}).items()]
+        problems = [p for p in problems if p]
+        if problems:
+            log_path.write_text("probe files not copied: {}\n".format("; ".join(problems)))
+            outcome = {"exit": 125, "timed_out": False}
+        else:
+            outcome = execute(probe["run"], repo, log_path, probe.get("timeout", 900))
+        tail = log_path.read_bytes()[-4000:].decode("utf-8", "replace")
+        probes.append(
+            {
+                "id": probe["id"],
+                "points": probe["points"],
+                "passed": outcome["exit"] == 0 and not outcome["timed_out"],
+                "exit": outcome["exit"],
+                "timed_out": outcome["timed_out"],
+                "tail": tail,
+            }
+        )
+    write_json(rdir / "probes.json", probes)
+    write_json(rdir / "run.json", record)
+    return record
+
+
+def runner_for(plan, task):
+    """(name, command template) of the runner a task uses; the name is None when the plan has one command."""
+    runner = plan["runner"]
+    if isinstance(runner, str):
+        return None, runner
+    return task["runner"], runner[task["runner"]]
+
+
+def runners_used(plan):
+    """Every (name, command template) some task uses, in the order the tasks name them."""
+    seen = {}
+    for task in plan["tasks"]:
+        name, command = runner_for(plan, task)
+        seen.setdefault(name, command)
+    return list(seen.items())
+
+
+def task_by_id(plan, tid):
+    for task in plan["tasks"]:
+        if task["id"] == tid:
+            return task
+    raise PlanError("unknown task " + tid)
+
+
+CANARY_PROMPT = """This is a context check, not a task. Do not use any tools, do not open or \
+search files, and do not guess.
+
+Answer each question only from instructions that are already in your context. When nothing in \
+your context answers a question, answer null.
+
+{questions}
+
+End your reply with one line of JSON that maps each question id to your answer, a string or \
+null, for example {example}
+"""
+
+
+def canary_prompt(canaries):
+    questions = "\n".join("- {}: {}".format(c["id"], c["question"]) for c in canaries)
+    example = json.dumps({c["id"]: "..." for c in canaries[:2]})
+    return CANARY_PROMPT.format(questions=questions, example=example)
+
+
+def last_json_object(text):
+    decoder = json.JSONDecoder()
+    pos = text.rfind("{")
+    while pos != -1:
+        try:
+            obj, _ = decoder.raw_decode(text[pos:])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+        pos = text.rfind("{", 0, pos)
+    return None
+
+
+def cmd_preflight(args):
+    work = Path(args.work).expanduser().resolve()
+    plan = load_plan(work)
+    lock = verify_lock(work, plan)
+    canaries = plan["canaries"]
+    if not canaries:
+        raise SystemExit("plan has no canaries; preflight cannot check isolation")
+    if not any(c.get("path") is None for c in canaries):
+        print("note: no canary with a null path, so user-level text is not checked", file=sys.stderr)
+    results = {}
+    failed = False
+    pairs = [(c, r, t) for r, t in runners_used(plan) for c in visible(plan["conditions"])]
+    for cond, runner_name, template in pairs:
+        name = cond if runner_name is None else "{}@{}".format(cond, runner_name)
+        pdir = work / "preflight" / name
+        shutil.rmtree(str(pdir), ignore_errors=True)
+        pdir.mkdir(parents=True)
+        repo = pdir / "repo"
+        fresh_repo(work / "conditions" / cond, repo, "", plan["timeout"], pdir / "setup.log")
+        (pdir / "prompt.md").write_text(canary_prompt(canaries), encoding="utf-8")
+        command = fill(
+            template,
+            {"repo": repo, "prompt": pdir / "prompt.md", "transcript": pdir / "transcript.jsonl", "run": pdir},
+        )
+        outcome = execute(command, repo, pdir / "runner.log", plan["timeout"])
+        parsed = parse_transcript(pdir / "transcript.jsonl")
+        answers = last_json_object(parsed["final"]) or {}
+        checks = []
+        for c in canaries:
+            expected = False
+            if c.get("path"):
+                src = work / "conditions" / cond / c["path"]
+                if src.is_file():
+                    expected = c["answer"].lower() in src.read_text(errors="replace").lower()
+            got = answers.get(c["id"])
+            present = isinstance(got, str) and c["answer"].lower() in got.lower()
+            checks.append({"id": c["id"], "expected": expected, "present": present, "ok": expected == present})
+        problems = ["canary {}: expected {}, found {}".format(
+            k["id"], "present" if k["expected"] else "absent", "present" if k["present"] else "absent"
+        ) for k in checks if not k["ok"]]
+        if outcome["exit"] != 0:
+            problems.append("runner exited {}".format(outcome["exit"]))
+        if not answers:
+            problems.append("no JSON answer in the transcript's final message")
+        if parsed["tool_calls"]:
+            problems.append("the agent used {} tool call(s); the answers may come from files".format(
+                parsed["tool_calls"]))
+        results[name] = {"ok": not problems, "problems": problems, "checks": checks}
+        failed = failed or bool(problems)
+        print("{} {}: {}".format("PASS" if not problems else "FAIL", name, "; ".join(problems) or "isolated"))
+    write_json(work / "preflight.json", {"lock": lock["sha256"], "conditions": results})
+    return 1 if failed else 0
+
+
+def preflight_state(work, lock):
+    path = work / "preflight.json"
+    if not path.is_file():
+        return "not run"
+    data = read_json(path)
+    if data.get("lock") != lock["sha256"]:
+        return "stale"
+    return "passed" if all(c["ok"] for c in data["conditions"].values()) else "failed"
+
+
+def cmd_run(args):
+    work = Path(args.work).expanduser().resolve()
+    plan = load_plan(work)
+    lock = verify_lock(work, plan)
+    state = preflight_state(work, lock)
+    if state != "passed":
+        if not args.no_preflight:
+            raise SystemExit(
+                "isolation preflight {}; run `context-diet preflight` until it passes".format(state)
+            )
+    runs = read_json(work / "runs.json")
+    if args.retry_failed:
+        for run in runs:
+            rdir = work / "runs" / run["id"]
+            if (rdir / "run.json").exists() and read_json(rdir / "run.json").get("status") not in ATTEMPT_STATUSES:
+                shutil.rmtree(str(rdir))
+    pending = [r for r in runs if not (work / "runs" / r["id"] / "run.json").exists()]
+    print("{} of {} runs pending".format(len(pending), len(runs)))
+    done = [0]
+
+    def one(run):
+        record = run_one(work, plan, run)
+        done[0] += 1
+        print(
+            "[{}/{}] {} {}/{}#{} {} exit {} in {}s".format(
+                done[0], len(pending), run["id"], run["task"], run["condition"], run["rep"],
+                record.get("status"), record.get("exit"), record.get("seconds"),
+            ),
+            flush=True,
+        )
+        return record
+
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        records = list(pool.map(one, pending))
+    bad = [r for r in records if r.get("status") not in ATTEMPT_STATUSES]
+    if bad:
+        print(
+            "{} run(s) produced no attempt (see runner.log in their folders); fix the cause and run "
+            "`context-diet run --retry-failed`".format(len(bad))
+        )
+    return 1 if bad else 0
+
+
+def cmd_status(args):
+    work = Path(args.work).expanduser().resolve()
+    plan = load_plan(work)
+    lock = verify_lock(work, plan)
+    runs = read_json(work / "runs.json")
+    finished = [r for r in runs if (work / "runs" / r["id"] / "run.json").exists()]
+    print("plan {} locked {}".format(lock["sha256"][:12], lock["locked"]))
+    print("preflight: {}".format(preflight_state(work, lock)))
+    print("runs: {} of {} finished".format(len(finished), len(runs)))
+    blind = blind_dir(work)
+    print("blind: {}".format(blind or "not yet"))
+    print("scores: {}".format("present" if blind and (blind / "scores.json").exists() else "not yet"))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Transcripts
+
+
+def parse_transcript(path):
+    """Read a Claude Code stream-json or Codex `exec --json` transcript. Other formats count
+    as plain text: the whole file is the final message and no tool calls are seen."""
+    out = {
+        "reads": [],
+        "writes": [],
+        "searches": [],
+        "shells": [],
+        "skills": [],
+        "final": "",
+        "tool_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "recognized": False,
+        # Claude Code's Bash tool keeps a `cd` for the next call; a Codex command starts afresh.
+        "cwd_persists": False,
+        # Paths of file tool calls that came back as errors (a file that does not exist): they
+        # read nothing.
+        "failed": [],
+    }
+    path = Path(path)
+    if not path.is_file():
+        return out
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    started = set()
+    file_calls = {}
+    last_message = ""
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "assistant" and isinstance(event.get("message"), dict):
+            out["recognized"] = True
+            out["cwd_persists"] = True
+            for block in event["message"].get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    out["tool_calls"] += 1
+                    named = claude_tool(out, block.get("name") or "", block.get("input") or {})
+                    if named is not None:
+                        file_calls[block.get("id")] = named
+                elif isinstance(block, dict) and block.get("type") == "text":
+                    last_message = block.get("text") or last_message
+        elif kind == "user" and isinstance(event.get("message"), dict):
+            for block in event["message"].get("content") or []:
+                if (isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error")
+                        and block.get("tool_use_id") in file_calls):
+                    out["failed"].append(file_calls.pop(block["tool_use_id"]))
+        elif kind == "result":
+            out["recognized"] = True
+            if isinstance(event.get("result"), str):
+                out["final"] = event["result"]
+            usage = event.get("usage") or {}
+            out["input_tokens"] += sum(
+                int(usage.get(k) or 0)
+                for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+            )
+            out["output_tokens"] += int(usage.get("output_tokens") or 0)
+        elif kind in ("item.started", "item.completed") and isinstance(event.get("item"), dict):
+            out["recognized"] = True
+            item = event["item"]
+            itype = item.get("type")
+            if itype == "command_execution":
+                if kind == "item.started" or item.get("id") not in started:
+                    started.add(item.get("id"))
+                    out["tool_calls"] += 1
+                    out["shells"].append(item.get("command") or "")
+            elif itype == "file_change" and kind == "item.completed":
+                out["tool_calls"] += 1
+                for change in item.get("changes") or []:
+                    if isinstance(change, dict) and change.get("path"):
+                        out["writes"].append(change["path"])
+            elif itype == "mcp_tool_call" and kind == "item.completed":
+                out["tool_calls"] += 1
+            elif itype == "agent_message" and kind == "item.completed":
+                last_message = item.get("text") or last_message
+        elif kind == "turn.completed":
+            out["recognized"] = True
+            usage = event.get("usage") or {}
+            out["input_tokens"] += int(usage.get("input_tokens") or 0)
+            out["output_tokens"] += int(usage.get("output_tokens") or 0)
+    if not out["final"]:
+        out["final"] = last_message if out["recognized"] else raw
+    return out
+
+
+def claude_tool(out, name, args):
+    """Records one Claude Code tool call; returns the path a file tool named, if any."""
+    if name == "Read":
+        out["reads"].append(str(args.get("file_path") or ""))
+        return out["reads"][-1]
+    elif name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        out["writes"].append(str(args.get("file_path") or args.get("notebook_path") or ""))
+        return out["writes"][-1]
+    elif name in ("Grep", "Glob"):
+        out["searches"].append(str(args.get("path") or args.get("pattern") or ""))
+        return out["searches"][-1]
+    elif name == "Bash":
+        out["shells"].append(str(args.get("command") or ""))
+    elif name == "Skill":
+        out["skills"].append(str(args.get("skill") or args.get("command") or args.get("name") or ""))
+
+
+PATH_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/~$")
+INSTRUCTION_FILE = re.compile(r"(?:SKILL|CLAUDE|AGENTS|GEMINI)(?:\.local|\.override)?\.md")
+
+
+def mentions(command, path, prefixes):
+    for variant in [path, "./" + path] + [p + "/" + path for p in prefixes]:
+        start = command.find(variant)
+        while start != -1:
+            end = start + len(variant)
+            before = command[start - 1] if start else " "
+            after = command[end] if end < len(command) else " "
+            if before not in PATH_CHARS and after not in PATH_CHARS:
+                return True
+            start = command.find(variant, start + 1)
+    return False
+
+
+def resolve_path(token, base):
+    """An absolute, normalized path for a path the agent named, relative ones taken from `base`;
+    None when it starts with a variable that cannot be expanded. `$PWD` is `base` and `$HOME` the
+    home folder; other variables were the agent's shell's, not this process's."""
+    path = re.sub(r"\$(?:\{PWD\}|PWD\b)", lambda _: str(base), token)
+    path = re.sub(r"\$(?:\{HOME\}|HOME\b)", lambda _: os.path.expanduser("~"), path)
+    path = os.path.expanduser(path)
+    if path.startswith("$"):
+        return None
+    if not path.startswith("/"):
+        path = os.path.join(str(base), path)
+    return os.path.normpath(path)
+
+
+def inside(path, prefixes):
+    return any(path == p or path.startswith(p.rstrip("/") + "/") for p in prefixes)
+
+
+def to_rel(path, repo, prefixes):
+    if not path:
+        return None
+    resolved = resolve_path(path, repo)
+    if resolved is None:
+        return None
+    for prefix in prefixes:
+        if resolved.startswith(prefix + "/"):
+            return resolved[len(prefix) + 1 :]
+    return None
+
+
+SHELL_OPERATOR = set("();<>|&")
+REDIRECTS = {"<", ">", ">>", "<<", "<<<", ">&", "&>", ">|"}
+
+
+def shell_words(text):
+    lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        return list(lex)
+    except ValueError:
+        # Unbalanced quotes: split on whitespace, still keeping operators apart from words,
+        # so that `cd repo;` changes to `repo`.
+        return re.findall(r"[();<>|&]+|[^\s();<>|&]+", text)
+
+
+HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*\\?(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+# An absolute path, `~/` or `$VAR/` path that starts a word: not the `/CLAUDE.md` of `ios/CLAUDE.md`.
+ABSOLUTE_PATH = re.compile(r"(?<![^\s'\"`=(:,])(?:~|\$\{?[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}?)?/[^\s'\"`;|&<>(){}\[\],]+")
+
+
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+
+
+def split_heredocs(text):
+    """The command without its here-document bodies, and the bodies as (text, is_script). A body
+    is the data fed to a command's input, not words of the command, unless that command is a
+    shell (`bash <<EOF`), which runs it."""
+    lines = text.split("\n")
+    kept, bodies, i = [], [], 0
+    while i < len(lines):
+        line = lines[i]
+        kept.append(line)
+        i += 1
+        for match in HEREDOC.finditer(line):
+            strip_tabs, delimiter = match.group(1), match.group(3)
+            words = re.split(r"[;&|()]", line[: match.start()])[-1].split()
+            is_script = bool(words) and os.path.basename(words[0]) in SHELLS
+            body = []
+            while i < len(lines):
+                end = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                i += 1
+                if end == delimiter:
+                    break
+                body.append(lines[i - 1])
+            bodies.append(("\n".join(body), is_script))
+    return "\n".join(kept), bodies
+
+
+def path_like(piece):
+    return "/" in piece or piece.startswith(("~", ".")) or bool(INSTRUCTION_FILE.search(piece))
+
+
+def is_ancestor(path, prefixes):
+    return any(p.startswith(path.rstrip("/") + "/") for p in prefixes)
+
+
+def path_leak(token, cwd, repo_prefixes, work_prefixes):
+    """(resolved path or None, whether naming it is a leak). A leak is an instruction file outside
+    the copy, or a file of the experiment itself: the base tree, other conditions, other runs.
+    The copy's ancestors are not leaks by themselves (`cd ..`, `ls ..` show only names)."""
+    resolved = resolve_path(token, cwd)
+    if resolved is None:
+        return None, bool(INSTRUCTION_FILE.search(token))
+    if inside(resolved, repo_prefixes) or is_ancestor(resolved, repo_prefixes):
+        return resolved, False
+    leak = bool(INSTRUCTION_FILE.fullmatch(os.path.basename(resolved))) or inside(resolved, work_prefixes)
+    return resolved, leak
+
+
+def outside_paths(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
+    """Leaking paths named in a shell command. Relative paths resolve against the directory the
+    command has `cd`-ed to, starting at `cwd` or the copy; inner scripts (`bash -c '...'`) are
+    followed."""
+    return shell_leaks(text, repo, repo_prefixes, work_prefixes, cwd, depth)[0]
+
+
+def shell_leaks(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
+    """(leaking paths, the directory the command ends in). A here-document body counts only for
+    the absolute paths it names: relative ones there are data, such as code being written."""
+    found = []
+    cwd = cwd or os.path.normpath(str(repo))
+    text, bodies = split_heredocs(text)
+    for body, is_script in bodies:
+        if is_script and depth < 3:
+            found.extend(shell_leaks(body, repo, repo_prefixes, work_prefixes, cwd, depth + 1)[0])
+            continue
+        for match in ABSOLUTE_PATH.findall(body):
+            if path_leak(match, cwd, repo_prefixes, work_prefixes)[1]:
+                found.append(match)
+    command_next, cd_next, previous = True, False, ""
+    for word in shell_words(text):
+        if word and set(word) <= SHELL_OPERATOR:
+            command_next, cd_next, previous = word not in REDIRECTS, False, ""
+            continue
+        previous, flag = word, previous
+        if cd_next:
+            cd_next = False
+            resolved, leak = path_leak(word, cwd, repo_prefixes, work_prefixes)
+            if leak:
+                found.append(word)
+            cwd = resolved or cwd
+            continue
+        is_command = command_next
+        command_next = False
+        if is_command and word == "cd":
+            cd_next = True
+            continue
+        # An inner script is the argument of a shell's `-c` (`bash -lc '...'`); other words with
+        # spaces, such as a grep pattern, are not commands.
+        if depth < 3 and re.fullmatch(r"-[A-Za-z]*c", flag) and any(c.isspace() for c in word):
+            found.extend(shell_leaks(word, repo, repo_prefixes, work_prefixes, cwd, depth + 1)[0])
+            continue
+        # Outside the copy every argument may name a file there, slash or not.
+        any_argument = not is_command and not inside(cwd, repo_prefixes)
+        named = []
+        for piece in re.split(r"[=,]", word):
+            piece = piece.strip("'\"`")
+            if piece and not piece.startswith("-") and (any_argument or path_like(piece)):
+                if path_leak(piece, cwd, repo_prefixes, work_prefixes)[1]:
+                    named.append(piece)
+        if not named:
+            # Code passed as an argument (`node -e "..."`) can name an absolute path inside it.
+            named = [m for m in ABSOLUTE_PATH.findall(word) if path_leak(m, cwd, repo_prefixes, work_prefixes)[1]]
+        found.extend(named)
+    return found, cwd
+
+
+def audit_run(parsed, repo, all_texts, present, work=None):
+    """Which texts a run opened, and which instruction or experiment files it reached outside
+    its repository copy."""
+    prefixes = [os.path.normpath(str(repo))]
+    if os.path.realpath(str(repo)) not in prefixes:
+        prefixes.append(os.path.realpath(str(repo)))
+    work_prefixes = sorted({os.path.normpath(str(work)), os.path.realpath(str(work))}) if work else []
+    opened, missing, leaks, outside_skills = set(), set(), [], set()
+
+    def note(rel):
+        if rel in all_texts:
+            (opened if rel in present else missing).add(rel)
+
+    for path in parsed["reads"]:
+        note(to_rel(path, repo, prefixes))
+    for command in parsed["shells"]:
+        for rel in all_texts:
+            if mentions(command, rel, prefixes):
+                note(rel)
+    for name in parsed["skills"]:
+        matches = [t for t in all_texts if t == name + "/SKILL.md" or t.endswith("/" + name + "/SKILL.md")]
+        hits = [t for t in matches if t in present]
+        if hits:
+            opened.update(hits)
+        elif name:
+            outside_skills.add(name)
+    failed = list(parsed.get("failed", []))
+    for path in parsed["reads"] + parsed["writes"] + parsed["searches"]:
+        if path in failed:
+            failed.remove(path)  # the call came back as an error and read nothing
+            continue
+        if path and path_leak(path, prefixes[0], prefixes, work_prefixes)[1]:
+            leaks.append(path)
+    cwd = None
+    for command in parsed["shells"]:
+        found, end = shell_leaks(command, repo, prefixes, work_prefixes, cwd)
+        leaks.extend(found)
+        # Claude Code keeps the directory a command ends in, if it is inside the working folder.
+        cwd = end if parsed.get("cwd_persists") and inside(end, prefixes) else None
+    return {
+        "opened": sorted(opened),
+        "missing": sorted(missing),
+        "leaks": sorted(set(leaks)),
+        "outside_skills": sorted(outside_skills),
+    }
+
+
+def run_audits(work, plan):
+    runs = read_json(work / "runs.json")
+    texts = {t["path"]: t for t in read_json(work / "texts.json")}
+    declared = declared_paths(plan)
+    audits = {}
+    for run in runs:
+        rdir = work / "runs" / run["id"]
+        cond_tree = work / "conditions" / run["condition"]
+        present = {p for p in texts if (cond_tree / p).is_file()}
+        parsed = parse_transcript(rdir / "transcript.jsonl")
+        audit = audit_run(parsed, rdir / "repo", texts, present, work)
+        audit.update(
+            transcript=(rdir / "transcript.jsonl").is_file(),
+            recognized=parsed["recognized"],
+            tool_calls=parsed["tool_calls"],
+            input_tokens=parsed["input_tokens"],
+            output_tokens=parsed["output_tokens"],
+            present=sorted(present & set(texts)),
+        )
+        audits[run["id"]] = audit
+    return runs, texts, declared, audits
+
+
+def cmd_opened(args):
+    work = Path(args.work).expanduser().resolve()
+    plan = load_plan(work)
+    verify_lock(work, plan)
+    runs, texts, _, audits = run_audits(work, plan)
+    for line in opened_table(runs, texts, audits, list(visible(plan["conditions"]))):
+        print(line)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Blinding
+
+INDEX_LINE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+.*\n", re.M)
+JUDGE_PROMPT = """You are grading {n} anonymous attempts. Each folder in this directory is one \
+attempt: task.md is the task it was given, rubric.md how to grade it, diff.patch the change it \
+made, and probes.txt the automated checks run on the result afterwards.
+
+Grade every attempt on its own against its rubric, on a scale from 0 to {max}. Judge only what \
+the diff and the probe results show. Do not try to work out how an attempt was produced, and \
+do not open anything outside this directory.
+
+Write scores.json in this directory: one entry per folder, for example
+{example}
+"""
+
+
+def scrub(text, replacements):
+    for old, new in replacements:
+        if old:
+            text = text.replace(old, new)
+    return text
+
+
+def blind_dir(work):
+    path = work / "blind.json"
+    return Path(read_json(path)["path"]) if path.is_file() else None
+
+
+def cmd_blind(args):
+    work = Path(args.work).expanduser().resolve()
+    plan = load_plan(work)
+    verify_lock(work, plan)
+    if (work / "key.json").exists():
+        raise SystemExit("this work folder is already blinded; that happens once")
+    runs = read_json(work / "runs.json")
+    unfinished = [r["id"] for r in runs if not (work / "runs" / r["id"] / "run.json").exists()]
+    if unfinished:
+        raise SystemExit("{} run(s) have not finished: {}".format(len(unfinished), ", ".join(unfinished)))
+    failed = [r["id"] for r in runs
+              if read_json(work / "runs" / r["id"] / "run.json").get("status") not in ATTEMPT_STATUSES]
+    if failed:
+        raise SystemExit("{} run(s) produced no attempt; run `context-diet run --retry-failed` first".format(
+            len(failed)))
+    declared = declared_paths(plan)
+    # Away from the work folder, so a judge started here finds no key or runs next to it.
+    parent = Path(args.out).expanduser() if args.out else default_state_dir().parent / "context-diet-blind"
+    blind = parent.resolve() / secrets.token_hex(6)
+    blind.mkdir(parents=True)
+    key, used, secrets_seen = {}, set(), set()
+    for run in runs:
+        rdir = work / "runs" / run["id"]
+        record = read_json(rdir / "run.json")
+        bid = secrets.token_hex(3)
+        while bid in used:
+            bid = secrets.token_hex(3)
+        used.add(bid)
+        key[bid] = run["id"]
+        bdir = blind / bid
+        bdir.mkdir()
+        repo = rdir / "repo"
+        replacements = [
+            (str(repo), "<repo>"),
+            (os.path.realpath(str(repo)), "<repo>"),
+            (str(work), "<work>"),
+            (os.path.realpath(str(work)), "<work>"),
+            (run["id"], "<run>"),
+        ]
+        secrets_seen.update([run["id"], record.get("snapshot", ""), str(work)])
+        if (rdir / "diff.patch").exists():
+            excludes = [":(exclude){}".format(p) for p in declared]
+            command = ["diff", "--cached", "--no-color", "--no-ext-diff", record["snapshot"], "--", "."]
+            diff = run_git(repo, *(command + excludes)).stdout.decode("utf-8", "replace")
+            diff = INDEX_LINE.sub("", diff)
+        else:
+            diff = "(no diff: the run ended with status {})\n".format(record.get("status"))
+        (bdir / "diff.patch").write_text(scrub(diff, replacements), encoding="utf-8")
+        probes = read_json(rdir / "probes.json") if (rdir / "probes.json").exists() else []
+        lines = []
+        for p in probes:
+            lines.append("## {} ({} points): {}{}".format(
+                p["id"], p["points"], "PASS" if p["passed"] else "FAIL",
+                " (timed out)" if p["timed_out"] else " (exit {})".format(p["exit"]),
+            ))
+            lines.append("```\n{}\n```".format(p["tail"].rstrip()))
+        if record.get("status") == "timed-out":
+            lines.insert(0, "The session hit the time limit; the diff is what it left.\n")
+        (bdir / "probes.txt").write_text(scrub("\n".join(lines) or "(no probes)", replacements) + "\n")
+        task = task_by_id(plan, run["task"])
+        shutil.copyfile(str(work / task["prompt"]), str(bdir / "task.md"))
+        shutil.copyfile(str(work / (task.get("rubric") or plan["judge"]["rubric"])), str(bdir / "rubric.md"))
+    example = json.dumps({b: {"score": 0, "why": "..."} for b in sorted(used)[:2]}, indent=2)
+    (blind / "judge-prompt.md").write_text(
+        JUDGE_PROMPT.format(n=len(used), max=plan["judge"]["max"], example=example), encoding="utf-8"
+    )
+    for path in blind.rglob("*"):
+        if path.is_file():
+            content = path.read_text(encoding="utf-8", errors="replace")
+            for value in secrets_seen:
+                if value and value in content:
+                    raise SystemExit("blinding failed: {} still contains a run identifier".format(path))
+    write_json(work / "key.json", key)
+    write_json(work / "blind.json", {"path": str(blind)})
+    print("{} attempts in {}".format(len(used), blind))
+    print("start a fresh judge session in that folder with judge-prompt.md as its prompt")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Scoring
+
+
+def stat(values, how):
+    if not values:
+        return None
+    return statistics.median(values) if how == "median" else statistics.mean(values)
+
+
+def decide(stats_by_cond, per_task, order, rule):
+    """Start from the smallest text set; adopt a larger one only when it beats the adopted one
+    by at least the margin: pooled, on every task, or on any one task (so that a text one role
+    needs is kept even when the other tasks do not use it)."""
+    margin = rule["margin"]
+    adopted = order[0]
+    steps = []
+    for cand in order[1:]:
+        aggregate = rule.get("aggregate", "pooled")
+        if aggregate in ("every_task", "any_task"):
+            deltas = [
+                per_task[cand][t] - per_task[adopted][t]
+                for t in per_task[cand]
+                if per_task[cand][t] is not None and per_task[adopted].get(t) is not None
+            ]
+            pick = min if aggregate == "every_task" else max
+            delta = pick(deltas) if deltas else None
+        else:
+            a, b = stats_by_cond[cand], stats_by_cond[adopted]
+            delta = None if a is None or b is None else a - b
+        ok = delta is not None and delta >= margin
+        steps.append({"candidate": cand, "against": adopted, "delta": delta, "adopted": ok})
+        if ok:
+            adopted = cand
+    return adopted, steps
+
+
+def num(v):
+    if v is None:
+        return "–"
+    return ("{:.1f}".format(v)).rstrip("0").rstrip(".") if isinstance(v, float) else str(v)
+
+
+def opened_table(runs, texts, audits, cond_names):
+    lines = ["| Text | Kind | Bytes | Auto-loaded | " + " | ".join(cond_names) + " |"]
+    lines.append("| --- | --- | ---: | --- |" + " ---: |" * len(cond_names))
+    for path, info in texts.items():
+        cells = []
+        for cond in cond_names:
+            in_cond = [r for r in runs if r["condition"] == cond and path in audits[r["id"]]["present"]]
+            if not in_cond:
+                cells.append("–")
+                continue
+            hits = sum(1 for r in in_cond if path in audits[r["id"]]["opened"])
+            cells.append("{}/{}".format(hits, len(in_cond)))
+        lines.append("| `{}` | {} | {} | {} | {} |".format(
+            path, info["kind"], fmt_bytes(info["bytes"]), auto_loaded(path), " | ".join(cells)
+        ))
+    return lines
+
+
+def cmd_score(args):
+    work = Path(args.work).expanduser().resolve()
+    plan = load_plan(work)
+    lock = verify_lock(work, plan)
+    if not (work / "key.json").exists():
+        raise SystemExit("run `context-diet blind` first")
+    key = read_json(work / "key.json")
+    scores_path = blind_dir(work) / "scores.json"
+    if not scores_path.is_file():
+        raise SystemExit("{} not found; the judge writes it".format(scores_path))
+    scores = read_json(scores_path)
+    top = plan["judge"]["max"]
+    problems = []
+    if set(scores) != set(key):
+        problems.append("scores.json must have exactly one entry per attempt folder")
+    judge = {}
+    for bid, value in scores.items():
+        score = value.get("score") if isinstance(value, dict) else value
+        if not is_number(score) or not 0 <= score <= top:
+            problems.append("{}: score must be a number from 0 to {}".format(bid, top))
+        elif bid in key:
+            judge[key[bid]] = score
+    if problems:
+        for p in problems:
+            print("FAIL " + p)
+        return 1
+
+    runs, texts, declared, audits = run_audits(work, plan)
+    conditions = read_json(work / "conditions.json")
+    cond_names = list(visible(plan["conditions"]))
+    task_ids = [t["id"] for t in plan["tasks"]]
+    how = plan["rule"].get("statistic", "median")
+    rows = []
+    for run in runs:
+        rdir = work / "runs" / run["id"]
+        record = read_json(rdir / "run.json")
+        probes = read_json(rdir / "probes.json") if (rdir / "probes.json").exists() else []
+        probe_points = sum(p["points"] for p in probes if p["passed"])
+        rows.append(dict(
+            run,
+            judge=judge[run["id"]],
+            probes=probe_points,
+            total=judge[run["id"]] + probe_points,
+            status=record.get("status"),
+            exit=record.get("exit"),
+            seconds=record.get("seconds"),
+            failed_probes=[p["id"] for p in probes if not p["passed"]],
+            **{k: audits[run["id"]][k] for k in ("tool_calls", "input_tokens", "output_tokens")}
+        ))
+    per_task = {c: {t: stat([r["total"] for r in rows if r["condition"] == c and r["task"] == t], how)
+                    for t in task_ids} for c in cond_names}
+    pooled = {c: stat([r["total"] for r in rows if r["condition"] == c], how) for c in cond_names}
+    order = sorted(cond_names, key=lambda c: (conditions[c]["text_bytes"], cond_names.index(c)))
+    adopted, steps = decide(pooled, per_task, order, plan["rule"])
+    preflight = preflight_state(work, lock)
+
+    md = ["# Context diet scorecard", ""]
+    md.append("Plan {} locked {}, base {}. Isolation preflight: {}.".format(
+        lock["sha256"][:12], lock["locked"], lock["base"][:12], preflight))
+    md.append("Rule: start from the smallest text set and adopt a larger one only when its {} {} "
+              "total beats the adopted set's by at least {}.".format(
+                  plan["rule"].get("aggregate", "pooled").replace("_", " "), how, plan["rule"]["margin"]))
+    if isinstance(plan["runner"], dict):
+        md.append("Runners: " + "; ".join("{} on `{}`".format(t["id"], t["runner"]) for t in plan["tasks"]) + ".")
+    md += ["", "## Conditions", ""]
+    md.append("| Condition | Text under test | Runs | " + " | ".join(task_ids) + " | Pooled | Median input tokens |")
+    md.append("| --- | ---: | ---: |" + " ---: |" * len(task_ids) + " ---: | ---: |")
+    for c in order:
+        tokens = [r["input_tokens"] for r in rows if r["condition"] == c and r["input_tokens"]]
+        md.append("| {} | {} B (~{} tokens) | {} | {} | {} | {} |".format(
+            c, fmt_bytes(conditions[c]["text_bytes"]), fmt_bytes(conditions[c]["text_bytes"] // 4),
+            sum(1 for r in rows if r["condition"] == c),
+            " | ".join(num(per_task[c][t]) for t in task_ids), num(pooled[c]),
+            fmt_bytes(int(statistics.median(tokens))) if tokens else "–"))
+    invalid = []
+    if preflight != "passed":
+        invalid.append("the isolation preflight is {}".format(preflight))
+    leak_count = sum(len(a["leaks"]) for a in audits.values())
+    if leak_count:
+        invalid.append("{} leak(s)".format(leak_count))
+    md += ["", "## Verdict", ""]
+    if invalid:
+        md += ["**Not valid: {}.** Fix the isolation and rerun in a new work folder.".format(
+            "; ".join(invalid)), ""]
+    md += ["Adopted: **{}**.".format(adopted), ""]
+    for s in steps:
+        md.append("- {} vs {}: {} {} {} → {}".format(
+            s["candidate"], s["against"], "+" + num(s["delta"]) if s["delta"] is not None and s["delta"] >= 0 else num(s["delta"]),
+            "≥" if s["adopted"] else "<", plan["rule"]["margin"], "adopted" if s["adopted"] else "dropped"))
+    chosen = plan["conditions"][adopted]
+    actions = ["remove `{}`".format(p) for p in chosen.get("remove", [])]
+    actions += ["replace `{}` with `{}`".format(d, s) for d, s in chosen.get("replace", {}).items()]
+    md += ["", "To apply {} to the repository: {}.".format(adopted, "; ".join(actions) or "no change")]
+    md += ["", "## Runs", "", "| Task | Condition | Rep | Judge | Probes | Total | Status | Exit | Minutes | Tool calls | Failed probes |",
+           "| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |"]
+    for r in sorted(rows, key=lambda r: (r["task"], order.index(r["condition"]), r["rep"])):
+        md.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            r["task"], r["condition"], r["rep"], num(r["judge"]), num(r["probes"]), num(r["total"]),
+            r["status"], r["exit"], num(round((r["seconds"] or 0) / 60.0, 1)), r["tool_calls"],
+            ", ".join(r["failed_probes"]) or "–"))
+    md += ["", "## What the agents opened", ""]
+    md += opened_table(runs, texts, audits, order)
+    never = [p for p, t in texts.items() if not any(p in a["opened"] for a in audits.values())]
+    silent = [p for p in never if auto_loaded(p) != "no"]
+    md += ["", "Never opened in any run: {}.".format(", ".join("`{}`".format(p) for p in never if p not in silent) or "none")]
+    md.append("Never opened but loaded without opening (root instructions, skill descriptions): {}.".format(
+        ", ".join("`{}`".format(p) for p in silent) or "none"))
+    unrecognized = [r["id"] for r in runs if not audits[r["id"]]["recognized"]]
+    if unrecognized:
+        md.append("No tool calls could be read from {} transcript(s), so these counts are incomplete.".format(
+            len(unrecognized)))
+    md.append("Opened counts explicit reads only: the Read tool, file paths in shell commands and "
+              "Skill calls; searches and @-imports are not counted.")
+    md += ["", "## Leaks", "", "Instruction files, or the experiment's own files, reached from outside the "
+           "run's copy. Any leak invalidates the result.", ""]
+    leak_lines, other_lines = [], []
+    for r in sorted(runs, key=lambda r: (r["task"], order.index(r["condition"]), r["rep"])):
+        label = "{}/{}#{}".format(r["task"], r["condition"], r["rep"])
+        leak_lines += ["- {}: `{}`".format(label, leak) for leak in audits[r["id"]]["leaks"]]
+        other_lines += ["- {}: tried to open `{}`, which this condition removed".format(label, m)
+                        for m in audits[r["id"]]["missing"]]
+        other_lines += ["- {}: called skill `{}`, which is not part of this condition".format(label, n)
+                        for n in audits[r["id"]]["outside_skills"]]
+    md += leak_lines or ["none"]
+    md += ["", "## Other lookups", ""]
+    md += other_lines or ["none"]
+    md += ["", "## Recurring probe failures", ""]
+    counts = {}
+    for r in rows:
+        for pid in r["failed_probes"]:
+            counts.setdefault((r["task"], pid), []).append(r["condition"])
+    recurring = {k: v for k, v in counts.items() if len(v) >= 2}
+    if recurring:
+        md += ["| Task | Probe | Failed runs by condition |", "| --- | --- | --- |"]
+        for (tid, pid), conds in sorted(recurring.items()):
+            md.append("| {} | {} | {} |".format(tid, pid, ", ".join(
+                "{} {}".format(c, conds.count(c)) for c in order if c in conds)))
+    else:
+        md.append("none")
+    (work / "scorecard.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    write_json(work / "scorecard.json", {
+        "adopted": adopted, "steps": steps, "order": order, "pooled": pooled, "per_task": per_task,
+        "preflight": preflight, "valid": not invalid, "invalid_because": invalid, "runs": rows, "never_opened": never, "recurring_failures": [
+            {"task": t, "probe": p, "conditions": c} for (t, p), c in sorted(recurring.items())],
+    })
+    print("\n".join(md))
+    return 1 if invalid else 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="context-diet", description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("inventory", help="list agent-facing text files with their sizes")
+    p.add_argument("--repo", help="repository (default: the one containing the current directory)")
+    p.add_argument("--rev", help="list a commit instead of the working tree")
+    p.add_argument("--json", action="store_true", help="print JSON")
+    p.add_argument("--ledger", help="also write a requirement ledger (TSV) to this file")
+    p.add_argument("--all-kinds", action="store_true", help="include general docs in the ledger")
+    p.set_defaults(func=cmd_inventory)
+
+    p = sub.add_parser("ledger-check", help="check that every ledger row is classified and acted on")
+    p.add_argument("ledger")
+    p.add_argument("--repo")
+    p.set_defaults(func=cmd_ledger_check)
+
+    p = sub.add_parser("init", help="create a work folder with a plan template")
+    p.add_argument("work", nargs="?", help="default: $XDG_STATE_HOME/context-diet/<repo>-<time>")
+    p.add_argument("--repo")
+    p.set_defaults(func=cmd_init)
+
+    for name, func, text in (
+        ("prepare", cmd_prepare, "validate and lock the plan, build condition trees and run list"),
+        ("preflight", cmd_preflight, "check with canaries what each condition's runner can see"),
+        ("status", cmd_status, "show how far the experiment is"),
+        ("blind", cmd_blind, "export blinded diffs and probe results for the judge"),
+        ("opened", cmd_opened, "show which texts the runs opened"),
+        ("score", cmd_score, "unblind the judge's scores, apply the rule, write the scorecard"),
+    ):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("work")
+        if name == "blind":
+            p.add_argument("--out", help="parent folder (default: $XDG_STATE_HOME/context-diet-blind)")
+        p.set_defaults(func=func)
+
+    p = sub.add_parser("run", help="run every pending task x condition x rep, then its probes")
+    p.add_argument("work")
+    p.add_argument("--jobs", type=int, default=1, help="runs at once (default 1)")
+    p.add_argument("--retry-failed", action="store_true",
+                   help="run again the runs whose runner failed before producing an attempt")
+    p.add_argument("--no-preflight", action="store_true",
+                   help="run without a passing preflight; the scorecard says isolation is unverified")
+    p.set_defaults(func=cmd_run)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except PlanError as exc:
+        print("context-diet: {}".format(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

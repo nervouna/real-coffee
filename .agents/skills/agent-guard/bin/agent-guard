@@ -1,0 +1,1034 @@
+#!/usr/bin/env python3
+"""agent-guard: one pre-command check that Claude Code, Codex and Antigravity call from their
+PreToolUse hooks (and Pi from the extension in pi-extension/), so agents cannot leave disk clutter
+behind whatever rules they were given.
+
+  agent-guard hook --agent claude|codex|agy|pi
+      PreToolUse hook body: the agent's hook JSON on stdin (Pi's extension sends Claude Code's shape).
+  agent-guard check [--cwd DIR] COMMAND
+      Print what the guard finds in COMMAND and what each rule's mode would do with it.
+  agent-guard mode [observe|enforce|off] [--rule RULE]
+      Show the mode of each rule, or set it (for one rule, or the default for all).
+  agent-guard log [-n N]
+      Show the last N findings (default 50).
+  agent-guard install [--agent claude,codex,agy,pi] [--apply]
+      Show what registering the hook in each agent's global config would write; --apply writes it.
+
+Rules:
+  derived-data   xcodebuild in a git worktree without -derivedDataPath
+  simctl-create  `simctl create` or `simctl clone`; agents use the simulators on the list
+  config-backup  cp/mv/rsync/ditto that makes a .bak/.orig/.backup/before-*/pre-* copy of a config file
+  simq           simulator boots and test runs outside `simq run` (the simq skill's own check)
+
+Modes: observe logs a finding and lets the command run; enforce refuses it and tells the agent
+what to run instead; off skips the rule. A rule without a mode of its own uses `mode`, and
+observe when nothing is set.
+
+Files:
+  ${XDG_CONFIG_HOME:-~/.config}/agent-guard/config      mode=..., mode.<rule>=...
+  ${XDG_CONFIG_HOME:-~/.config}/agent-guard/simulators  allowed simulators: `<UDID> <name>` per line
+  ${XDG_STATE_HOME:-~/.local/state}/agent-guard/log.jsonl  findings, one JSON object per line
+AGENT_GUARD_CONFIG_DIR and AGENT_GUARD_STATE_DIR move the two folders; AGENT_GUARD_SIMQ names the
+simq script when it is not installed next to this skill.
+
+A bug in the guard never blocks a command: any error lets the command through.
+Compatible with Python 3.9 (macOS /usr/bin/python3).
+"""
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from importlib.machinery import SourceFileLoader
+
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.environ.get("AGENT_GUARD_CONFIG_DIR") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "agent-guard")
+STATE_DIR = os.environ.get("AGENT_GUARD_STATE_DIR") or os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "agent-guard")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config")
+SIMULATORS_FILE = os.path.join(CONFIG_DIR, "simulators")
+LOG_FILE = os.path.join(STATE_DIR, "log.jsonl")
+
+RULES = ["derived-data", "simctl-create", "config-backup", "simq"]
+MODES = ["observe", "enforce", "off"]
+DEFAULT_MODE = "observe"
+MAX_DEPTH = 4
+GIT_TIMEOUT = 3
+
+
+# --- shell lexing (derived from simq's guard) ----------------------------------------
+
+class Lexer:
+    """A rough shell lexer: words with quotes removed, control operators as tokens, comments
+    and heredoc bodies dropped. Command substitutions are lexed on their own into self.subs."""
+
+    OPS = sorted(["&&", "||", ";;", "|&", ";", "&", "|", "(", ")", "\n"], key=len, reverse=True)
+    REDIRS = sorted(["&>>", "&>", ">>", ">&", "<&", ">|", "<>", ">", "<"], key=len, reverse=True)
+
+    def __init__(self, text):
+        self.s = text
+        self.i = 0
+        self.subs = []
+
+    def tokens(self, until_paren=False):
+        s, out, word, depth, heredocs = self.s, [], None, 0, []
+        while self.i < len(s):
+            c = s[self.i]
+            if c == "\\":
+                nxt = s[self.i + 1:self.i + 2]
+                self.i += 2
+                if nxt != "\n":
+                    word = (word or "") + nxt
+                continue
+            if c == "'":
+                j = s.find("'", self.i + 1)
+                j = len(s) if j < 0 else j
+                word = (word or "") + s[self.i + 1:j]
+                self.i = j + 1
+                continue
+            if c == '"':
+                self.i += 1
+                word = (word or "") + self.dquote()
+                continue
+            if c == "`":
+                word = (word or "") + self.backtick()
+                continue
+            if s.startswith("$(", self.i):
+                self.i += 2
+                self.subs.append(self.tokens(until_paren=True))
+                word = (word or "") + "$(...)"
+                continue
+            if c == "#" and word is None:
+                j = s.find("\n", self.i)
+                self.i = len(s) if j < 0 else j
+                continue
+            if c in " \t\r":
+                if word is not None:
+                    out.append(word)
+                    word = None
+                self.i += 1
+                continue
+            if s.startswith("<<", self.i) and not s.startswith("<<<", self.i):
+                if word is not None:
+                    out.append(word)
+                    word = None
+                self.i += 2
+                strip = s.startswith("-", self.i)
+                self.i += 1 if strip else 0
+                heredocs.append((self.delimiter(), strip))
+                continue
+            op = next((o for o in self.REDIRS + self.OPS if s.startswith(o, self.i)), None)
+            if op is None:
+                word = (word or "") + c
+                self.i += 1
+                continue
+            if word is not None:
+                out.append(word)
+                word = None
+            self.i += len(op)
+            if op == "(":
+                depth += 1
+            elif op == ")":
+                if until_paren and depth == 0:
+                    return out
+                depth -= 1
+            out.append(op)
+            if op == "\n" and heredocs:
+                self.skip_heredocs(heredocs)
+                heredocs = []
+        if word is not None:
+            out.append(word)
+        return out
+
+    def dquote(self):
+        s, buf = self.s, ""
+        while self.i < len(s) and s[self.i] != '"':
+            c = s[self.i]
+            if c == "\\" and self.i + 1 < len(s):
+                buf += s[self.i + 1] if s[self.i + 1] != "\n" else ""
+                self.i += 2
+            elif s.startswith("$(", self.i):
+                self.i += 2
+                self.subs.append(self.tokens(until_paren=True))
+                buf += "$(...)"
+            elif c == "`":
+                buf += self.backtick()
+            else:
+                buf += c
+                self.i += 1
+        self.i += 1
+        return buf
+
+    def backtick(self):
+        j = self.s.find("`", self.i + 1)
+        j = len(self.s) if j < 0 else j
+        sub = Lexer(self.s[self.i + 1:j])
+        self.subs.append(sub.tokens())
+        self.subs.extend(sub.subs)
+        self.i = j + 1
+        return "`...`"
+
+    def delimiter(self):
+        s = self.s
+        while self.i < len(s) and s[self.i] in " \t":
+            self.i += 1
+        word = ""
+        while self.i < len(s) and s[self.i] not in " \t\n;&|()<>":
+            c = s[self.i]
+            if c in "'\"":
+                j = s.find(c, self.i + 1)
+                j = len(s) if j < 0 else j
+                word += s[self.i + 1:j]
+                self.i = j + 1
+            elif c == "\\":
+                word += s[self.i + 1:self.i + 2]
+                self.i += 2
+            else:
+                word += c
+                self.i += 1
+        return word
+
+    def skip_heredocs(self, heredocs):
+        s = self.s
+        for delim, strip in heredocs:
+            while self.i < len(s):
+                j = s.find("\n", self.i)
+                j = len(s) if j < 0 else j
+                line = s[self.i:j]
+                self.i = j + 1
+                if (line.lstrip("\t") if strip else line) == delim:
+                    break
+
+
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+RESERVED = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "{", "}", "!", "in"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+# Options that take a value, per wrapper; any other option is a flag.
+WRAPPERS = {
+    "env": {"-u", "-P", "-S", "-C"}, "command": set(), "exec": {"-a"}, "builtin": set(), "nohup": set(),
+    "time": set(), "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-U"}, "nice": {"-n"},
+    "caffeinate": {"-t", "-w"}, "arch": set(), "stdbuf": {"-i", "-o", "-e"},
+    "xcrun": {"-sdk", "--sdk", "-toolchain", "--toolchain"},
+    "xargs": {"-I", "-J", "-L", "-n", "-P", "-s", "-E", "-d", "-R", "-S"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k", "--signal", "--kill-after"},
+}
+
+
+def strip_prefix(words):
+    """Drop what runs before the real command: reserved words, VAR=value, and wrappers like env or xcrun."""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        base = os.path.basename(w)
+        if w in RESERVED or ASSIGNMENT.match(w):
+            i += 1
+        elif base in WRAPPERS:
+            value_opts = WRAPPERS[base]
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or (base == "env" and ASSIGNMENT.match(words[i]))):
+                if base == "xcrun" and words[i] in ("-f", "--find"):
+                    return []  # only prints a tool's path
+                i += 2 if words[i] in value_opts else 1
+            if base in ("timeout", "gtimeout"):
+                i += 1  # the duration
+        else:
+            break
+    return words[i:]
+
+
+def expand_braces(word):
+    """Expand the comma form of brace expansion, as in `cp settings.json{,.bak}`."""
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", word)
+    if not m:
+        return [word]
+    out = []
+    for part in m.group(1).split(","):
+        out.extend(expand_braces(word[:m.start()] + part + word[m.end():]))
+    return out
+
+
+# --- paths and git -----------------------------------------------------------------------
+
+def resolve(path, cwd):
+    """An absolute path for a word as the shell would see it: ~ and $HOME expanded."""
+    if path == "~" or path.startswith("~/"):
+        path = HOME + path[1:]
+    for var in ("$HOME", "${HOME}"):
+        if path == var or path.startswith(var + "/"):
+            path = HOME + path[len(var):]
+    if not os.path.isabs(path):
+        path = os.path.join(cwd or os.getcwd(), path)
+    return os.path.normpath(path)
+
+
+def existing_dir(path):
+    """The nearest existing directory at or above path."""
+    while path and not os.path.isdir(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+    return path
+
+
+def git(cwd, *args):
+    try:
+        p = subprocess.run(["git", "-C", cwd] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def worktree_info(path):
+    """(top level, common git dir, prefix) when path is inside a linked git worktree, else None."""
+    d = existing_dir(path)
+    if not d:
+        return None
+    out = git(d, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
+    if not out:
+        return None
+    lines = out.splitlines()
+    if len(lines) < 3 or os.path.realpath(lines[0]) == os.path.realpath(lines[1]):
+        return None
+    prefix = git(d, "rev-parse", "--show-prefix") or ""
+    return lines[2], lines[1], prefix
+
+
+# --- rules ---------------------------------------------------------------------------------
+
+class Finding:
+    def __init__(self, rule, summary, message):
+        self.rule = rule
+        self.summary = summary
+        self.message = message
+
+
+XCODEBUILD_INFO_FLAGS = {
+    "-version", "-list", "-showsdks", "-showdestinations", "-showBuildSettings", "-showBuildSettingsForIndex",
+    "-showTestPlans", "-showComponent", "-help", "-h", "-usage", "-license", "-checkFirstLaunchStatus",
+    "-runFirstLaunch", "-downloadPlatform", "-downloadAllPlatforms", "-importPlatform", "-exportArchive",
+    "-exportNotarizedApp", "-create-xcframework", "-find", "-find-executable", "-find-library",
+}
+
+
+def check_xcodebuild(args, cwd, raw):
+    if any(a == "-derivedDataPath" or a.startswith("-derivedDataPath=") for a in args):
+        return None
+    if any(a in XCODEBUILD_INFO_FLAGS for a in args):
+        return None
+    where = cwd
+    for opt in ("-workspace", "-project"):
+        if opt in args[:-1]:
+            where = os.path.dirname(resolve(args[args.index(opt) + 1], cwd))
+            break
+    info = worktree_info(where) if where else None
+    if not info:
+        return None
+    top, common, prefix = info
+    fixed = add_derived_data_path(raw)
+    lines = [
+        "agent-guard: refused `xcodebuild` without -derivedDataPath in the git worktree %s. Its build output "
+        "would go to ~/Library/Developer/Xcode/DerivedData and stay there after the worktree is removed. "
+        "Keep it inside the worktree instead:" % top,
+        "",
+        "  " + fixed,
+        "",
+        "- Pass the same -derivedDataPath to every xcodebuild call in this worktree (build, test, "
+        "build-for-testing, test-without-building), or each one builds from scratch.",
+    ]
+    if git(existing_dir(where) or top, "check-ignore", "-q", "--no-index", "build/DerivedData") is None:
+        pattern = "/" + prefix + "build/"
+        lines.append("- build/ is not git-ignored here. Keep it out of commits without changing tracked files:")
+        lines.append("    echo %s >> %s" % (shlex.quote(pattern), shlex.quote(os.path.join(common, "info", "exclude"))))
+    return Finding("derived-data", "xcodebuild without -derivedDataPath in worktree %s" % top, "\n".join(lines))
+
+
+XCODEBUILD_WORD = re.compile(r"(?<![^\s;&|(`'\"])((?:[^\s;&|()`'\"]*/)?xcodebuild)(?=[\s'\"]|$)")
+
+
+def add_derived_data_path(raw):
+    """raw with `-derivedDataPath build/DerivedData` after each xcodebuild that lacks one."""
+    out, last = [], 0
+    for m in XCODEBUILD_WORD.finditer(raw):
+        rest = re.split(r"&&|\|\||[;|\n]", raw[m.end():], maxsplit=1)[0]
+        if "-derivedDataPath" in rest:
+            continue
+        out.append(raw[last:m.end()] + " -derivedDataPath build/DerivedData")
+        last = m.end()
+    out.append(raw[last:])
+    return "".join(out)
+
+
+def read_simulators():
+    sims = []
+    try:
+        with open(SIMULATORS_FILE) as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    parts = line.split(None, 1)
+                    sims.append((parts[0], parts[1] if len(parts) > 1 else ""))
+    except OSError:
+        pass
+    return sims
+
+
+def check_simctl(args):
+    while args and args[0].startswith("--"):
+        args = args[2:] if args[0] == "--set" else args[1:]
+    if args[:1] not in (["create"], ["clone"]):
+        return None
+    sub = args[0]
+    sims = read_simulators()
+    lines = ["agent-guard: refused `simctl %s`. Agents on this machine use a fixed set of simulators: "
+             "new ones are never cleaned up, and each one takes gigabytes and loads the machine with its "
+             "first-boot setup." % sub, ""]
+    if sims:
+        width = max(len(name) for _, name in sims)
+        lines.append("Use one of these instead:")
+        lines.append("")
+        for udid, name in sims:
+            lines.append("  %s  %s" % (name.ljust(width), udid))
+        lines.append("")
+        lines.append("Pass its UDID to xcodebuild as -destination 'id=%s', and to simq as "
+                     "`simq run --device %s -- <command>` for test runs. Use the same one for the whole "
+                     "session." % (sims[0][0], sims[0][0]))
+        lines.append("(The list is %s.)" % SIMULATORS_FILE)
+    else:
+        lines.append("There is no simulator list at %s. Ask the user which existing simulator to use; "
+                     "`xcrun simctl list devices available` shows them." % SIMULATORS_FILE)
+    return Finding("simctl-create", "simctl %s" % sub, "\n".join(lines))
+
+
+BACKUP_MARK = re.compile(r"(^|[._-])(bak|orig|backup)([._~-]|\d|$)", re.I)
+PHASE_MARK = re.compile(r"(^|\.)(before|pre)[-_.]", re.I)
+GIT_HOOKS = {"pre-commit", "pre-push", "pre-rebase", "pre-receive", "pre-applypatch", "pre-merge-commit",
+             "pre-auto-gc"}
+CONFIG_EXTENSIONS = {
+    "json", "jsonc", "json5", "toml", "yaml", "yml", "plist", "ini", "conf", "cfg", "config", "env",
+    "properties", "xcconfig", "entitlements", "pbxproj", "xcscheme", "xcworkspacedata", "gradle", "rc",
+}
+CONFIG_NAMES = {
+    "Podfile", "Gemfile", "Brewfile", "Cartfile", "Dockerfile", "Makefile", "Justfile", "Package.swift",
+    "Package.resolved", "Caddyfile", "Procfile",
+}
+TEMP_ROOTS = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"]
+CONFIG_ROOTS = [os.path.join(HOME, "Library", "Application Support"), os.path.join(HOME, "Library", "Preferences"),
+                os.path.join(HOME, "Library", "LaunchAgents")]
+RSYNC_VALUE_OPTS = {
+    "-e", "--rsh", "-f", "--filter", "--exclude", "--include", "--exclude-from", "--include-from", "--files-from",
+    "--suffix", "--backup-dir", "--log-file", "--partial-dir", "-T", "--temp-dir", "--chmod", "--chown", "--port",
+    "--password-file", "--timeout", "--bwlimit", "--max-size", "--min-size", "--modify-window", "--compare-dest",
+    "--copy-dest", "--link-dest", "-B", "--block-size", "--iconv", "--rsync-path", "--out-format", "--usermap",
+    "--groupmap", "-M", "--remote-option", "--max-delete", "--info", "--debug",
+}
+DITTO_VALUE_OPTS = {"--arch", "--bom"}
+
+
+def under(path, roots):
+    return any(path == root or path.startswith(root.rstrip(os.sep) + os.sep) for root in roots)
+
+
+def is_config(path):
+    name = os.path.basename(path.rstrip("/"))
+    if name.startswith(".") or name in CONFIG_NAMES:
+        return True
+    if "." in name and name.rsplit(".", 1)[1].lower() in CONFIG_EXTENSIONS:
+        return True
+    if under(path, CONFIG_ROOTS):
+        return True
+    if path.startswith(HOME + os.sep):
+        return any(part.startswith(".") for part in os.path.relpath(path, HOME).split(os.sep)[:-1])
+    return False
+
+
+def backup_name(dest, src):
+    """Whether dest names a backup copy of src."""
+    name = os.path.basename(dest.rstrip("/"))
+    if name in GIT_HOOKS:
+        return False
+    if BACKUP_MARK.search(name):
+        return True
+    if PHASE_MARK.search(name):
+        stem = os.path.basename(src.rstrip("/")).lstrip(".").split(".")[0]
+        same_dir = os.path.dirname(dest.rstrip("/")) == os.path.dirname(src.rstrip("/"))
+        return same_dir or (len(stem) > 2 and stem.lower() in name.lower())
+    return False
+
+
+def operands(cmd, args):
+    """(sources, destination) of a cp/mv/rsync/ditto command, or None."""
+    words, i, after_dashdash = [], 0, False
+    value_opts = RSYNC_VALUE_OPTS if cmd == "rsync" else DITTO_VALUE_OPTS if cmd == "ditto" else set()
+    while i < len(args):
+        a = args[i]
+        if not after_dashdash and a == "--":
+            after_dashdash = True
+        elif not after_dashdash and a.startswith("-") and a != "-":
+            if a in value_opts:
+                i += 1
+        else:
+            words.extend(expand_braces(a))
+        i += 1
+    if len(words) < 2:
+        return None
+    return words[:-1], words[-1]
+
+
+def trash_command():
+    if os.path.exists("/usr/bin/trash") or shutil.which("trash"):
+        return "trash"
+    if shutil.which("gio"):
+        return "gio trash"
+    if shutil.which("trash-put"):
+        return "trash-put"
+    return None
+
+
+def check_copy(cmd, args, cwd):
+    ops = operands(cmd, args)
+    if not ops:
+        return None
+    sources, dest_word = ops
+    if ":" in dest_word.split("/")[0]:
+        return None  # remote rsync target
+    dest = resolve(dest_word, cwd)
+    for src_word in sources:
+        if ":" in src_word.split("/")[0]:
+            continue
+        src = resolve(src_word, cwd)
+        if (under(src, TEMP_ROOTS) and not under(src, [HOME])) or not is_config(src):
+            continue
+        # Into an existing directory, the copy keeps the source's name (rsync's `src/` copies the contents).
+        target = dest
+        if os.path.isdir(dest) and not (cmd == "rsync" and src_word.endswith("/")):
+            target = os.path.join(dest, os.path.basename(src.rstrip("/")))
+        if backup_name(dest, src) or backup_name(target, src):
+            return Finding("config-backup", "%s %s -> %s" % (cmd, src_word, dest_word),
+                           backup_message(cmd, src_word, dest_word, src, cwd))
+    return None
+
+
+def backup_message(cmd, src_word, dest_word, src, cwd):
+    lines = ["agent-guard: refused `%s %s %s`: a backup copy of a config file. Copies like this stay next to "
+             "the original long after the change is done, and nobody removes them." % (cmd, src_word, dest_word), ""]
+    d = existing_dir(os.path.dirname(src)) or cwd
+    top = git(d, "rev-parse", "--show-toplevel") if d else None
+    tracked = top and git(d, "ls-files", "--error-unmatch", "--", src) is not None
+    real = os.path.join(os.path.realpath(os.path.dirname(src)), os.path.basename(src))
+    rel = os.path.relpath(real, os.path.realpath(top)) if top else src
+    if tracked:
+        lines.append("%s is tracked by git in %s, which already keeps its old version. %s it in place; "
+                     "afterwards these show and undo your change:" % (
+                         src_word, top, "Overwrite" if cmd == "mv" else "Edit"))
+        lines.append("")
+        lines.append("  git -C %s diff -- %s" % (shlex.quote(top), shlex.quote(rel)))
+        lines.append("  git -C %s restore -- %s" % (shlex.quote(top), shlex.quote(rel)))
+        return "\n".join(lines)
+    trash = trash_command()
+    name = os.path.basename(src.rstrip("/"))
+    if trash and cmd == "mv":
+        lines.append("%s is not tracked by git. To set it aside, move it to the Trash, where the user can still "
+                     "recover it:" % src_word)
+        lines.append("")
+        lines.append("  %s %s" % (trash, shlex.quote(src)))
+    elif trash:
+        lines.append("%s is not tracked by git. If you need its old version, put the copy in the Trash, where the "
+                     "user can still recover it, instead of next to the original:" % src_word)
+        lines.append("")
+        lines.append('  d=$(mktemp -d) && cp -Rp %s "$d/" && %s "$d/"%s && rmdir "$d"' % (
+            shlex.quote(src), trash, shlex.quote(name)))
+    else:
+        lines.append("%s is not tracked by git. Commit it to a git repository before you change it, and let git "
+                     "keep the old version." % src_word)
+    return "\n".join(lines)
+
+
+def load_simq():
+    """simq's guard module, from $AGENT_GUARD_SIMQ or the simq skill installed next to this one."""
+    here = os.path.dirname(os.path.abspath(sys.argv[0]))
+    real = os.path.dirname(os.path.realpath(__file__))
+    candidates = [os.environ.get("AGENT_GUARD_SIMQ"), os.path.join(here, "..", "..", "simq", "bin", "simq"),
+                  os.path.join(real, "..", "..", "simq", "bin", "simq")]
+    path = next((os.path.normpath(c) for c in candidates if c and os.path.isfile(c)), None)
+    if not path:
+        return None
+    os.environ.setdefault("SIMQ_COMMAND", '"%s"' % path)
+    loader = SourceFileLoader("simq_guard", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("simq_guard", loader))
+    loader.exec_module(module)
+    return module
+
+
+def check_simq(command):
+    simq = load_simq()
+    if simq is None:
+        return None
+    hit = simq.check_text(command)
+    if not hit:
+        return None
+    return Finding("simq", hit + " outside simq run", simq.GUARD_MESSAGE.format(hit=hit, simq=simq.SIMQ_DISPLAY))
+
+
+# --- scanning --------------------------------------------------------------------------------
+
+def scan_tokens(tokens, cwd, raw, depth, findings):
+    """Check each simple command in a token list, dropping redirection targets. A `cd` inside
+    `( ... )` runs in a subshell, so the directory goes back when the parenthesis closes."""
+    stack, words, skip = [], [], False
+    for t in tokens + ["\n"]:
+        if t in Lexer.OPS:
+            if words:
+                cwd = scan_words(words, cwd, raw, depth, findings)
+            words = []
+            if t == "(":
+                stack.append(cwd)
+            elif t == ")" and stack:
+                cwd = stack.pop()
+        elif skip:
+            skip = False
+        elif t in Lexer.REDIRS:
+            skip = True
+        else:
+            words.append(t)
+    return cwd
+
+
+def scan_words(words, cwd, raw, depth, findings):
+    """Check one simple command; returns the working directory after it (`cd` changes it)."""
+    words = strip_prefix(words)
+    while len(words) > 2 and os.path.basename(words[0]) == "simq" and words[1] == "run" and "--" in words:
+        words = strip_prefix(words[words.index("--") + 1:])  # what simq runs is checked like any command
+    if words:
+        cmd, args = os.path.basename(words[0]), words[1:]
+        if cmd in ("cd", "pushd"):
+            dirs = [a for a in args if not a.startswith("-")]
+            if dirs and "$" not in dirs[0] and "`" not in dirs[0]:
+                cwd = resolve(dirs[0], cwd)
+            return cwd
+        f = None
+        if cmd == "xcodebuild":
+            f = check_xcodebuild(args, cwd, raw)
+        elif cmd == "simctl":
+            f = check_simctl(args)
+        elif cmd in ("cp", "mv", "rsync", "ditto"):
+            f = check_copy(cmd, args, cwd)
+        elif cmd in SHELLS and depth < MAX_DEPTH:
+            for j, a in enumerate(args):
+                if not a.startswith("-"):
+                    break
+                if a != "--" and "c" in a[1:] and not a.startswith("--"):
+                    scripts = [b for b in args[j + 1:] if not b.startswith("-")]
+                    if scripts:
+                        scan_text(scripts[0], cwd, depth + 1, findings)
+                    break
+        elif cmd == "eval" and depth < MAX_DEPTH:
+            scan_text(" ".join(args), cwd, depth + 1, findings)
+        if f and all(x.rule != f.rule for x in findings):
+            findings.append(f)
+    return cwd
+
+
+def scan_text(text, cwd, depth, findings):
+    lexer = Lexer(text)
+    tokens = lexer.tokens()
+    scan_tokens(tokens, cwd, text, depth, findings)
+    for sub in lexer.subs:
+        scan_tokens(sub, cwd, text, depth, findings)
+
+
+def scan(command, cwd):
+    """The findings for one shell command line, in rule order."""
+    findings = []
+    f = check_simq(command)
+    if f:
+        findings.append(f)
+    scan_text(command, cwd, 0, findings)
+    rules = [f.rule for f in findings]
+    if "simq" in rules and "derived-data" in rules:
+        f = findings[rules.index("derived-data")]
+        f.message += ("\n- The command also has to run inside `simq run` (see the simq refusal): put "
+                      "-derivedDataPath on the xcodebuild after `simq run --device <udid> --`.")
+    return sorted(findings, key=lambda x: RULES.index(x.rule))
+
+
+# --- modes, log, agents --------------------------------------------------------------------
+
+def read_config():
+    conf = {}
+    try:
+        with open(CONFIG_FILE) as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    conf[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return conf
+
+
+def rule_mode(rule, conf):
+    for key in ("mode." + rule, "mode"):
+        if conf.get(key) in MODES:
+            return conf[key]
+    return DEFAULT_MODE
+
+
+SECRET_ASSIGNMENT = re.compile(r"\b([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Za-z0-9_]*=)\S+", re.I)
+
+
+def log(entry):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        fd = os.open(LOG_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps(entry, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def read_payload(agent, payload):
+    """(command, cwd) of a shell tool call in the agent's hook payload, or (None, None)."""
+    if agent == "agy":
+        call = payload.get("toolCall") or {}
+        if call.get("name") != "run_command":
+            return None, None
+        args = call.get("args") or {}
+        workspaces = payload.get("workspacePaths") or [None]
+        return args.get("CommandLine"), args.get("Cwd") or payload.get("cwd") or workspaces[0]
+    if payload.get("tool_name", "Bash") != "Bash":
+        return None, None
+    command = (payload.get("tool_input") or {}).get("command")
+    if isinstance(command, list):
+        command = " ".join(shlex.quote(str(w)) for w in command)
+    return command, payload.get("cwd")
+
+
+def cmd_hook(args):
+    agent = args[args.index("--agent") + 1] if "--agent" in args[:-1] else "claude"
+    try:
+        payload = json.load(sys.stdin)
+        command, cwd = read_payload(agent, payload)
+        if not command or not isinstance(command, str):
+            return 0
+        findings = scan(command, cwd)
+        if not findings:
+            return 0
+        conf = read_config()
+        refused = []
+        for f in findings:
+            mode = rule_mode(f.rule, conf)
+            if mode == "off":
+                continue
+            log({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "agent": agent, "rule": f.rule, "mode": mode,
+                 "decision": "refused" if mode == "enforce" else "observed", "summary": f.summary,
+                 "cwd": cwd, "command": SECRET_ASSIGNMENT.sub(r"\1***", command)[:2000]})
+            if mode == "enforce":
+                refused.append(f)
+        if not refused:
+            return 0
+        reason = "\n\n".join(f.message for f in refused)
+    except Exception as e:  # never get in the way because of a guard bug
+        log({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "agent": agent, "error": repr(e)[:500]})
+        return 0
+    if agent == "agy":
+        print(json.dumps({"decision": "deny", "reason": reason}))
+        return 0
+    print(reason, file=sys.stderr)
+    return 2
+
+
+def cmd_check(args):
+    cwd = os.getcwd()
+    if "--cwd" in args[:-1]:
+        i = args.index("--cwd")
+        cwd = os.path.abspath(args[i + 1])
+        args = args[:i] + args[i + 2:]
+    if not args:
+        print(USAGE, file=sys.stderr)
+        return 64
+    conf = read_config()
+    findings = scan(" ".join(args), cwd)
+    for f in findings:
+        print("[%s, %s] %s\n%s\n" % (f.rule, rule_mode(f.rule, conf), f.summary, f.message))
+    if not findings:
+        print("nothing to refuse")
+    return 2 if any(rule_mode(f.rule, conf) == "enforce" for f in findings) else 0
+
+
+def cmd_mode(args):
+    rule = None
+    if "--rule" in args[:-1]:
+        i = args.index("--rule")
+        rule = args[i + 1]
+        args = args[:i] + args[i + 2:]
+        if rule not in RULES:
+            print("unknown rule %s (rules: %s)" % (rule, ", ".join(RULES)), file=sys.stderr)
+            return 64
+    if args:
+        if args[0] not in MODES:
+            print("unknown mode %s (modes: %s)" % (args[0], ", ".join(MODES)), file=sys.stderr)
+            return 64
+        key = "mode." + rule if rule else "mode"
+        lines, found = [], False
+        try:
+            with open(CONFIG_FILE) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            pass
+        for n, line in enumerate(lines):
+            if line.split("#", 1)[0].split("=", 1)[0].strip() == key:
+                lines[n], found = "%s=%s" % (key, args[0]), True
+        if not found:
+            lines.append("%s=%s" % (key, args[0]))
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(CONFIG_FILE, "w") as f:
+            f.write("\n".join(lines) + "\n")
+    conf = read_config()
+    for r in RULES:
+        print("%-14s %s" % (r, rule_mode(r, conf)))
+    return 0
+
+
+def cmd_log(args):
+    n = int(args[args.index("-n") + 1]) if "-n" in args[:-1] else 50
+    try:
+        with open(LOG_FILE) as f:
+            lines = f.readlines()[-n:]
+    except OSError:
+        print("no findings yet (%s)" % LOG_FILE)
+        return 0
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if "error" in e:
+            print("%s  %-6s error %s" % (e.get("time", "?"), e.get("agent", "?"), e["error"]))
+        else:
+            print("%s  %-6s %-8s %-13s %s" % (e.get("time", "?"), e.get("agent", "?"), e.get("decision", "?"),
+                                               e.get("rule", "?"), e.get("summary", "")))
+    return 0
+
+
+# --- install -------------------------------------------------------------------------------
+
+AGENTS = ["claude", "codex", "agy", "pi"]
+HOOK_TIMEOUT = 10
+
+
+def guard_path(prefer):
+    """The guard's path for a hook command: the installed copy at prefer if there is one, else this file."""
+    if prefer and os.path.isfile(os.path.expanduser(prefer)):
+        return os.path.expanduser(prefer)
+    return os.path.abspath(sys.argv[0])
+
+
+def has_guard(groups):
+    return any("agent-guard" in (h.get("command") or "") for g in groups or [] for h in g.get("hooks") or [])
+
+
+def plan_claude():
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+    path = os.path.join(base, "settings.json")
+    if os.path.isfile(os.path.join(base, "skills", "agent-guard", "bin", "agent-guard")):
+        command = '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/agent-guard/bin/agent-guard" hook --agent claude'
+        if os.path.isfile(os.path.join(base, "skills", "simq", "bin", "simq")):
+            # simq's refusal then writes simq as simq's own Claude Code hook does, to match permission rules.
+            command = "SIMQ_COMMAND='\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/simq/bin/simq\"' " + command
+    else:
+        command = "%s hook --agent claude" % shlex.quote(guard_path(None))
+    data = load_json(path, {})
+    pre = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    if has_guard(pre):
+        return path, None
+    entry = {"type": "command", "command": command, "timeout": HOOK_TIMEOUT}
+    group = next((g for g in pre if g.get("matcher") == "Bash"), None)
+    if group is None:
+        pre.append({"matcher": "Bash", "hooks": [entry]})
+    else:
+        group.setdefault("hooks", []).append(entry)
+    return path, data
+
+
+def plan_codex():
+    path = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"), "hooks.json")
+    command = "%s hook --agent codex" % shlex.quote(guard_path("~/.agents/skills/agent-guard/bin/agent-guard"))
+    data = load_json(path, {})
+    pre = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    if has_guard(pre):
+        return path, None
+    pre.append({"matcher": "^Bash$", "hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]})
+    return path, data
+
+
+def plan_agy():
+    root = os.path.join(HOME, ".gemini", "config", "plugins", "agent-guard")
+    command = "%s hook --agent agy" % shlex.quote(guard_path("~/.agents/skills/agent-guard/bin/agent-guard"))
+    hooks = {"agent-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [
+        {"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]}]}}
+    return [(os.path.join(root, "plugin.json"), {"name": "agent-guard"}), (os.path.join(root, "hooks.json"), hooks)]
+
+
+def plan_pi():
+    """Pi loads extensions from packages listed in its settings.json; relative paths resolve from that file."""
+    base = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(HOME, ".pi", "agent")
+    path = os.path.join(base, "settings.json")
+    installed = os.path.join(HOME, ".agents", "skills", "agent-guard", "pi-extension")
+    ext = installed if os.path.isdir(installed) else os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
+                                                                   "..", "pi-extension")
+    data = load_json(path, {})
+    packages = data.setdefault("packages", [])
+    if any("agent-guard" in (p if isinstance(p, str) else json.dumps(p)) for p in packages):
+        return path, None
+    ext = os.path.normpath(ext)
+    packages.append(os.path.relpath(ext, os.path.realpath(base)) if ext.startswith(HOME + os.sep) else ext)
+    return path, data
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def dump_json(data):
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+SECRET_KEY = re.compile(r"key|token|secret|passw|auth|credential|cookie|session", re.I)
+
+
+def masked(data, under_env=False):
+    """A copy of JSON data for display: values under `env` and values of secret-looking keys masked."""
+    if isinstance(data, dict):
+        return {k: ("***" if (under_env or SECRET_KEY.search(k)) and not isinstance(v, (dict, list))
+                    else masked(v, under_env or k == "env")) for k, v in data.items()}
+    if isinstance(data, list):
+        return [masked(v, under_env) for v in data]
+    return "***" if under_env else data
+
+
+def preview(text):
+    """text (a JSON document) with secrets masked, for printing; None when it is not JSON."""
+    try:
+        return dump_json(masked(json.loads(text)))
+    except ValueError:
+        return None
+
+
+def cmd_install(args):
+    import difflib
+    apply = "--apply" in args
+    agents = AGENTS
+    if "--agent" in args[:-1]:
+        agents = [a.strip() for a in args[args.index("--agent") + 1].split(",") if a.strip()]
+        unknown = [a for a in agents if a not in AGENTS]
+        if unknown:
+            print("unknown agent %s (agents: %s)" % (", ".join(unknown), ", ".join(AGENTS)), file=sys.stderr)
+            return 64
+    here = os.path.dirname(os.path.realpath(__file__))
+    if git(here, "rev-parse", "--git-dir") is not None:
+        print("note: this copy is inside a git checkout (%s); hooks should run an installed copy, which "
+              "does not change when the checkout switches branches.\n" % here)
+    writes, notes = [], []
+    if "claude" in agents:
+        path, data = plan_claude()
+        if data is None:
+            notes.append("Claude Code: %s already runs agent-guard." % path)
+        else:
+            writes.append((path, dump_json(data)))
+    if "codex" in agents:
+        path, data = plan_codex()
+        if data is None:
+            notes.append("Codex: %s already runs agent-guard." % path)
+        else:
+            writes.append((path, dump_json(data)))
+            notes.append("Codex runs a new or changed hook only after you trust it: /hooks in the CLI, or "
+                         "Review hooks in the app.")
+    if "agy" in agents:
+        writes.extend((path, dump_json(data)) for path, data in plan_agy())
+    if "pi" in agents:
+        path, data = plan_pi()
+        if data is None:
+            notes.append("Pi: %s already loads agent-guard." % path)
+        else:
+            writes.append((path, dump_json(data)))
+    if not os.path.exists(CONFIG_FILE):
+        writes.append((CONFIG_FILE, "# agent-guard modes: observe, enforce or off; mode.<rule>=... for one rule\n"
+                                    "mode=observe\n"))
+    if not os.path.exists(SIMULATORS_FILE):
+        writes.append((SIMULATORS_FILE, "# Simulators agents may use, one per line: <UDID> <name>\n"))
+    for path, new in writes:
+        try:
+            with open(path) as f:
+                old = f.read()
+        except FileNotFoundError:
+            old = None
+        if old == new:
+            continue
+        # Show the change with secrets masked: an agent's settings can hold tokens under `env`.
+        shown_new = preview(new) or new
+        if old is None:
+            print("new file %s:\n%s" % (path, shown_new))
+        else:
+            target = os.path.realpath(path)
+            label = path if target == path else "%s (-> %s)" % (path, target)
+            shown_old = preview(old)
+            if shown_old is None:
+                print("change %s (its current content is not JSON and is not shown)" % label)
+            else:
+                print("change %s:" % label)
+                sys.stdout.writelines(difflib.unified_diff(shown_old.splitlines(True), shown_new.splitlines(True),
+                                                           "before", "after"))
+                if dump_json(json.loads(old)) != old:
+                    print("(the file is also rewritten as JSON indented by 2 spaces)")
+            print()
+        if apply:
+            target = os.path.realpath(path)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w") as f:
+                f.write(new)
+    for note in notes:
+        print(note)
+    if not apply:
+        print("Nothing written. Run again with --apply to write the files above.")
+    return 0
+
+
+USAGE = """usage:
+  agent-guard hook --agent claude|codex|agy|pi   PreToolUse hook body: hook JSON on stdin
+  agent-guard check [--cwd DIR] COMMAND       what the guard finds in COMMAND
+  agent-guard mode [observe|enforce|off] [--rule RULE]
+  agent-guard log [-n N]
+  agent-guard install [--agent claude,codex,agy,pi] [--apply]
+rules: %s
+config: %s
+simulators: %s
+log: %s""" % (", ".join(RULES), CONFIG_FILE, SIMULATORS_FILE, LOG_FILE)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0 if argv else 64
+    sub, args = argv[0], argv[1:]
+    handler = {"hook": cmd_hook, "check": cmd_check, "mode": cmd_mode, "log": cmd_log,
+               "install": cmd_install}.get(sub)
+    if not handler:
+        print("unknown command %s\n%s" % (sub, USAGE), file=sys.stderr)
+        return 64
+    return handler(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
