@@ -262,17 +262,64 @@ struct iOSAuthAndBiometricTests {
 
     @Test
     @MainActor
-    func twoFactorCodeKeyboardHasTheReturnKeyThatSubmitsTheCode() {
-        let padsWithoutReturnKey: Set<UIKeyboardType> = [.numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad]
-        #expect(!padsWithoutReturnKey.contains(iOSTwoFactorChallengeSheet.codeKeyboardType))
+    func twoFactorCodeUsesTheNumberPadOnlyForSixDigitProviders() {
+        let input = " 01-a2 34!5678"
+        for provider in [FfiTwoFactorProvider.authenticator, .email] {
+            #expect(iOSTwoFactorChallengeSheet.codeKeyboardType(for: provider) == .numberPad)
+            #expect(iOSTwoFactorChallengeSheet.filteredCode(input, for: provider) == "012345")
+        }
+        let otherProviders: [FfiTwoFactorProvider] = [
+            .duo, .yubiKey, .u2f, .remember, .organizationDuo, .webAuthn, .recoveryCode, .other(code: 42)
+        ]
+        for provider in otherProviders {
+            #expect(iOSTwoFactorChallengeSheet.codeKeyboardType(for: provider) == .numbersAndPunctuation)
+            #expect(iOSTwoFactorChallengeSheet.filteredCode(input, for: provider) == input)
+        }
     }
 
     @Test
     @MainActor
-    func twoFactorSubmitRespectsLoadingGuardAndSavesRememberedAccountWhenUnlocked() async {
-        #expect(iOSTwoFactorChallengeSheet.shouldSubmitTwoFactorOnSubmit(isLoading: false))
-        #expect(!iOSTwoFactorChallengeSheet.shouldSubmitTwoFactorOnSubmit(isLoading: true))
+    func queuedTwoFactorSubmissionCannotFollowProviderChangeCancellationOrNewChallenge() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.requireTwoFactorOnFirstSignIn = true
+        let auth = AuthViewModel()
+        auth.email = "alice@example.com"
+        auth.masterPassword = harness.engine.expectedMasterPassword
+        await auth.signIn(store: harness.store)
+        let sheet = iOSTwoFactorChallengeSheet(
+            store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults
+        )
+        auth.twoFactorCode = "12345"
+        #expect(iOSTwoFactorSubmission(auth) == nil)
+        auth.twoFactorCode = "123456"
+        let queued = try #require(iOSTwoFactorSubmission(auth))
+        auth.errorMessage = "Previous attempt"
+        sheet.selectProvider(.email)
+        #expect(auth.twoFactorCode.isEmpty)
+        #expect(auth.errorMessage == nil)
+        auth.twoFactorCode = "123456"
+        await queued.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
+        #expect(harness.engine.lastTwoFactorCode == nil)
 
+        auth.selectedTwoFactorProvider = .authenticator
+        auth.twoFactorChallenge = FfiTwoFactorChallenge(
+            providers: [.authenticator], providerDataJson: "{}", error: nil, errorDescription: nil
+        )
+        await queued.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
+        #expect(harness.engine.lastTwoFactorCode == nil)
+
+        let cancelled = try #require(iOSTwoFactorSubmission(auth))
+        auth.cancelTwoFactor()
+        await cancelled.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
+        #expect(harness.engine.lastTwoFactorCode == nil)
+        #expect(auth.errorMessage == nil)
+        #expect(harness.store.status == .signedOut)
+    }
+
+    @Test
+    @MainActor
+    func twoFactorSubmitRespectsLoadingGuardAndSavesRememberedAccountWhenUnlocked() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }
         harness.engine.requireTwoFactorOnFirstSignIn = true
@@ -285,21 +332,27 @@ struct iOSAuthAndBiometricTests {
         #expect(auth.isTwoFactorSheetPresented)
 
         auth.twoFactorCode = "123456"
+        let attempt = try #require(iOSTwoFactorSubmission(auth))
         auth.isLoading = true
-        await iOSTwoFactorChallengeSheet.performTwoFactorSubmit(
-            store: harness.store,
-            authViewModel: auth,
-            userDefaults: harness.userDefaults
-        )
+        #expect(iOSTwoFactorSubmission(auth) == nil)
+        await attempt.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
         #expect(harness.store.status == .signedOut)
+        #expect(harness.engine.lastTwoFactorCode == nil)
 
         auth.isLoading = false
-        await iOSTwoFactorChallengeSheet.performTwoFactorSubmit(
-            store: harness.store,
-            authViewModel: auth,
-            userDefaults: harness.userDefaults
-        )
+        auth.rememberDevice = false
+        let verify = Task {
+            await attempt.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
+        }
+        let sixthDigit = Task {
+            await attempt.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
+        }
+        await verify.value
+        await sixthDigit.value
         #expect(harness.store.status == .unlocked)
+        #expect(harness.engine.syncCallCount == 1)
+        #expect(harness.engine.lastRememberFlag == false)
+        #expect(auth.errorMessage == nil)
 
         let remembered = AuthViewModel()
         remembered.loadRememberedAccount(from: harness.userDefaults)

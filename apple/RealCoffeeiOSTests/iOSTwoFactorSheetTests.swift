@@ -1,0 +1,111 @@
+import RealCoffeeKit
+import SwiftUI
+import XCTest
+@testable import RealCoffeeiOS
+
+final class iOSTwoFactorSheetTests: XCTestCase {
+    @MainActor
+    func testTwoFactorSheet() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.requireTwoFactorOnFirstSignIn = true
+        let auth = AuthViewModel()
+        auth.email = "alice@example.com"
+        auth.masterPassword = harness.engine.expectedMasterPassword
+        await auth.signIn(store: harness.store)
+        XCTAssertTrue(auth.isTwoFactorSheetPresented)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+        }
+        let sheet = iOSTwoFactorChallengeSheet(
+            store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults
+        )
+        window.rootViewController = UIHostingController(rootView: sheet)
+        window.makeKeyAndVisible()
+        try await waitUntil { self.field(in: window)?.isFirstResponder == true }
+        let entry = try XCTUnwrap(field(in: window))
+        XCTAssertEqual(entry.keyboardType, .numberPad)
+        XCTAssertEqual(entry.textContentType, .oneTimeCode)
+        XCTAssertTrue(auth.twoFactorCode.isEmpty)
+        try await capture(window, state: "empty")
+
+        entry.insertText("9a9 9-99")
+        try await waitUntil { auth.twoFactorCode == "99999" }
+        XCTAssertNil(harness.engine.lastTwoFactorCode)
+        entry.insertText("9")
+        try await waitUntil { auth.errorMessage != nil && self.field(in: window)?.isFirstResponder == true }
+        XCTAssertEqual(auth.errorMessage, "invalid 2FA code")
+        XCTAssertEqual(harness.engine.lastTwoFactorCode, "999999")
+        XCTAssertTrue(auth.twoFactorCode.isEmpty)
+        XCTAssertEqual(field(in: window)?.text, "")
+        XCTAssertEqual(harness.store.status, .signedOut)
+        try await capture(window, state: "rejected")
+
+        sheet.selectProvider(.email)
+        window.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
+        try await settle(window)
+        let retry = try XCTUnwrap(field(in: window))
+        XCTAssertTrue(retry.isFirstResponder)
+        XCTAssertEqual(retry.keyboardType, .numberPad)
+        retry.insertText("12 34-56 78")
+        try await waitUntil { !auth.isTwoFactorSheetPresented }
+        XCTAssertEqual(harness.store.status, .unlocked)
+        XCTAssertNil(auth.errorMessage)
+        XCTAssertEqual(harness.engine.lastTwoFactorCode, "123456")
+        XCTAssertEqual(harness.engine.syncCallCount, 1)
+    }
+
+    @MainActor
+    private func field(in view: UIView) -> UITextField? {
+        if let field = view as? UITextField { return field }
+        for child in view.subviews {
+            if let field = field(in: child) { return field }
+        }
+        return nil
+    }
+
+    @MainActor
+    private func waitUntil(
+        file: StaticString = #filePath, line: UInt = #line, _ predicate: () -> Bool
+    ) async throws {
+        for _ in 0..<100 {
+            if predicate() { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTFail("Timed out waiting for the verification sheet", file: file, line: line)
+        throw CancellationError()
+    }
+
+    @MainActor
+    private func settle(_ window: UIWindow) async throws {
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(500))
+        window.layoutIfNeeded()
+    }
+
+    @MainActor
+    private func capture(_ window: UIWindow, state: String) async throws {
+        for style in [UIUserInterfaceStyle.light, .dark] {
+            window.overrideUserInterfaceStyle = style
+            try await settle(window)
+            XCTAssertEqual(window.traitCollection.userInterfaceStyle, style)
+            let entry = try XCTUnwrap(field(in: window))
+            XCTAssertEqual(entry.text, "")
+            XCTAssertTrue(entry.isFirstResponder)
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                XCTAssertTrue(window.drawHierarchy(in: window.bounds, afterScreenUpdates: true))
+            }
+            let attachment = XCTAttachment(data: try XCTUnwrap(image.pngData()), uniformTypeIdentifier: "public.png")
+            let appearance = style == .light ? "light" : "dark"
+            attachment.name = "two-factor-\(state)-\(appearance)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+}

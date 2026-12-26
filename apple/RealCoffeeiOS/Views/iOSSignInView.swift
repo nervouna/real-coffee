@@ -214,30 +214,57 @@ struct iOSSignInView: View {
     }
 }
 
+struct iOSTwoFactorSubmission: Equatable {
+    private let challenge: FfiTwoFactorChallenge
+    private let provider: FfiTwoFactorProvider
+    private let code: String
+
+    @MainActor
+    init?(_ auth: AuthViewModel) {
+        guard auth.isTwoFactorSheetPresented, !auth.isLoading, let challenge = auth.twoFactorChallenge else {
+            return nil
+        }
+        self.challenge = challenge
+        provider = auth.selectedTwoFactorProvider
+        code = auth.twoFactorCode
+        if iOSTwoFactorChallengeSheet.codeKeyboardType(for: provider) == .numberPad, code.count != 6 {
+            return nil
+        }
+    }
+
+    @MainActor
+    func perform(store: VaultStore, authViewModel: AuthViewModel, userDefaults: UserDefaults) async {
+        guard self == Self(authViewModel) else { return }
+        await authViewModel.submitTwoFactor(store: store)
+        if store.status == .unlocked {
+            authViewModel.saveRememberedAccount(to: userDefaults)
+        } else if authViewModel.isTwoFactorSheetPresented, authViewModel.errorMessage != nil {
+            authViewModel.twoFactorCode = ""
+        }
+    }
+}
+
 struct iOSTwoFactorChallengeSheet: View {
     @Bindable var store: VaultStore
     @Bindable var authViewModel: AuthViewModel
     let userDefaults: UserDefaults
+    @State private var submission: iOSTwoFactorSubmission?
+    @FocusState private var codeFocused: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    static let codeKeyboardType: UIKeyboardType = .numbersAndPunctuation
-
-    static func shouldSubmitTwoFactorOnSubmit(isLoading: Bool) -> Bool {
-        !isLoading
+    static func codeKeyboardType(for provider: FfiTwoFactorProvider) -> UIKeyboardType {
+        switch provider {
+        case .authenticator, .email:
+            return .numberPad
+        default:
+            return .numbersAndPunctuation
+        }
     }
 
-    @MainActor
-    static func performTwoFactorSubmit(
-        store: VaultStore,
-        authViewModel: AuthViewModel,
-        userDefaults: UserDefaults
-    ) async {
-        guard shouldSubmitTwoFactorOnSubmit(isLoading: authViewModel.isLoading) else {
-            return
-        }
-        await authViewModel.submitTwoFactor(store: store)
-        if store.status == .unlocked {
-            authViewModel.saveRememberedAccount(to: userDefaults)
-        }
+    static func filteredCode(_ input: String, for provider: FfiTwoFactorProvider) -> String {
+        guard codeKeyboardType(for: provider) == .numberPad else { return input }
+        let digits = input.lazy.filter { $0.isASCII && $0.isNumber }
+        return String(digits.prefix(6))
     }
 
     private var availableProviders: [FfiTwoFactorProvider] {
@@ -245,76 +272,170 @@ struct iOSTwoFactorChallengeSheet: View {
         return providers.isEmpty ? [.authenticator] : providers
     }
 
+    private var keyboard: UIKeyboardType {
+        Self.codeKeyboardType(for: authViewModel.selectedTwoFactorProvider)
+    }
+
+    private var isSubmitting: Bool {
+        submission != nil || authViewModel.isLoading
+    }
+
+    private var code: Binding<String> {
+        let provider = authViewModel.selectedTwoFactorProvider
+        return Binding {
+            authViewModel.twoFactorCode
+        } set: { input in
+            guard !isSubmitting, provider == authViewModel.selectedTwoFactorProvider else { return }
+            let filtered = Self.filteredCode(input, for: provider)
+            guard authViewModel.twoFactorCode != filtered else { return }
+            authViewModel.twoFactorCode = filtered
+            authViewModel.errorMessage = nil
+            if Self.codeKeyboardType(for: provider) == .numberPad, filtered.count == 6 {
+                submitTwoFactor()
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Text("Enter the verification code for \(authViewModel.email).")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    VStack(spacing: 16) {
+                        VStack(spacing: 4) {
+                            Text("Verification code")
+                                .font(.title2.weight(.semibold))
+                            Text(authViewModel.email)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        codeEntry
+                            .disabled(isSubmitting)
+                        if let errorMessage = authViewModel.errorMessage {
+                            Text(errorMessage)
+                                .font(.callout)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                }
 
+                Section {
                     if availableProviders.count > 1 {
-                        Picker("Method", selection: $authViewModel.selectedTwoFactorProvider) {
+                        Picker("Method", selection: Binding(
+                            get: { authViewModel.selectedTwoFactorProvider },
+                            set: selectProvider
+                        )) {
                             ForEach(availableProviders, id: \.self) { provider in
                                 Text(AuthViewModel.providerDisplayName(provider)).tag(provider)
                             }
                         }
                     }
-
-                    TextField("Verification Code", text: $authViewModel.twoFactorCode)
-                        .keyboardType(Self.codeKeyboardType)
-                        .textContentType(.oneTimeCode)
-                        .font(.system(.title3, design: .monospaced))
-                        .submitLabel(.go)
-                        .onSubmit {
-                            submitTwoFactor()
-                        }
-
                     Toggle("Remember this device", isOn: $authViewModel.rememberDevice)
                 }
-
-                if let errorMessage = authViewModel.errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                    }
-                }
+                .disabled(isSubmitting)
             }
-            .navigationTitle("Two-Factor Verification")
+            .navigationTitle("Two-Step")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel", role: .cancel) {
                         authViewModel.cancelTwoFactor()
                     }
+                    .disabled(authViewModel.isLoading)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        submitTwoFactor()
-                    } label: {
-                        if authViewModel.isLoading {
+                    Button(action: submitTwoFactor) {
+                        if isSubmitting {
                             ProgressView()
                         } else {
                             Text("Verify")
                         }
                     }
-                    .disabled(authViewModel.isLoading)
+                    .disabled(isSubmitting || iOSTwoFactorSubmission(authViewModel) == nil)
                 }
+            }
+            .onAppear { codeFocused = true }
+            .onChange(of: authViewModel.selectedTwoFactorProvider) { codeFocused = true }
+        }
+        .interactiveDismissDisabled(isSubmitting)
+    }
+
+    @ViewBuilder
+    private var codeEntry: some View {
+        let field = TextField("", text: code)
+            .keyboardType(keyboard)
+            .textContentType(.oneTimeCode)
+            .accessibilityLabel("Verification Code")
+            .focused($codeFocused)
+            .submitLabel(.go)
+            .onSubmit(submitTwoFactor)
+
+        if keyboard == .numberPad {
+            VStack(spacing: 8) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    digitRow(0..<3)
+                    digitRow(3..<6)
+                } else {
+                    digitRow(0..<6)
+                }
+            }
+            .accessibilityHidden(true)
+            .overlay {
+                field
+                    .font(.system(.largeTitle, design: .monospaced))
+                    .foregroundStyle(.clear)
+                    .tint(.clear)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .environment(\.layoutDirection, .leftToRight)
+        } else {
+            field
+                .font(.system(.title3, design: .monospaced))
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+
+    private func digitRow(_ positions: Range<Int>) -> some View {
+        let digits = Array(authViewModel.twoFactorCode)
+        return HStack(spacing: 8) {
+            ForEach(positions, id: \.self) { index in
+                let active = codeFocused && index == digits.count
+                Text(index < digits.count ? String(digits[index]) : " ")
+                    .font(.system(.largeTitle, design: .monospaced, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .frame(maxWidth: 72, minHeight: 44)
+                    .padding(.vertical, 8)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 12))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(active ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: active ? 2 : 1)
+                    }
             }
         }
     }
 
+    func selectProvider(_ provider: FfiTwoFactorProvider) {
+        guard !isSubmitting, provider != authViewModel.selectedTwoFactorProvider else { return }
+        authViewModel.twoFactorCode = ""
+        authViewModel.errorMessage = nil
+        authViewModel.selectedTwoFactorProvider = provider
+    }
+
     private func submitTwoFactor() {
-        guard Self.shouldSubmitTwoFactorOnSubmit(isLoading: authViewModel.isLoading) else {
-            return
-        }
+        guard submission == nil, let attempt = iOSTwoFactorSubmission(authViewModel) else { return }
+        submission = attempt
         Task {
-            await Self.performTwoFactorSubmit(
-                store: store,
-                authViewModel: authViewModel,
-                userDefaults: userDefaults
-            )
+            await attempt.perform(store: store, authViewModel: authViewModel, userDefaults: userDefaults)
+            submission = nil
+            if authViewModel.isTwoFactorSheetPresented, authViewModel.errorMessage != nil {
+                codeFocused = true
+            }
         }
     }
 }
