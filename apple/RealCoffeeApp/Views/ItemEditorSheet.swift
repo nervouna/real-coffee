@@ -274,9 +274,18 @@ struct ItemEditorSheet: View {
     private var cardSection: some View {
         Section("Card Details") {
             TextField("Cardholder Name", text: $viewModel.cardholderName)
-            TextField("Brand", text: $viewModel.cardBrand)
-            SecureField("Card Number", text: $viewModel.cardNumber)
-                .romanOnlyInput()
+            HStack {
+                SecureField("Card Number", text: $viewModel.cardNumber)
+                    .romanOnlyInput()
+                if let brand = viewModel.detectedCardBrand {
+                    Text(brand)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(.quaternary, in: Capsule())
+                }
+            }
             TextField("Expiration Month (MM)", text: $viewModel.cardExpMonth)
             TextField("Expiration Year (YYYY)", text: $viewModel.cardExpYear)
             SecureField("Security Code", text: $viewModel.cardCode)
