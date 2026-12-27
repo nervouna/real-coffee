@@ -80,6 +80,8 @@ final class VaultSplitViewModel {
     private var repromptVerification: RepromptVerification?
     private var revealedSshKey: RevealedSshKey?
     private var largeType: PresentedLargeType?
+    @ObservationIgnored private weak var largeTypeRepromptStore: VaultStore?
+    @ObservationIgnored private weak var observedLargeTypeStore: VaultStore?
     private let userDefaults: UserDefaults
     static let itemListSortKey = "itemListSort"
     var itemListSort: VaultItemSort {
@@ -122,7 +124,9 @@ final class VaultSplitViewModel {
 
     private struct PresentedLargeType {
         let context: RepromptVerification
-        let value: LargeTypeValue
+        weak var store: VaultStore?
+        let selection: LargeTypePresentation
+        let timestampSecs: UInt64?
     }
 
     private struct RevealedSshKey {
@@ -153,63 +157,131 @@ final class VaultSplitViewModel {
         LargeTypePresentation.fields(of: item).first { $0.id == id }
     }
 
-    func canShowSelectedPasswordInLargeType(store: VaultStore) -> Bool {
+    private func authorizedLargeTypeItem(in store: VaultStore) -> FfiVaultItem? {
         guard store.status == .unlocked,
-              let item = selectedItem(in: store)
-        else {
-            return false
-        }
-        return largeTypeField(id: "password", of: item) != nil && isRevealed(item, store: store)
+              let item = selectedItem(in: store),
+              isRevealed(item, store: store),
+              !Self.requiresReprompt(item) || largeTypeRepromptStore === store
+        else { return nil }
+        return item
+    }
+
+    func canShowSelectedPasswordInLargeType(store: VaultStore) -> Bool {
+        guard let item = authorizedLargeTypeItem(in: store) else { return false }
+        return largeTypeField(id: "password", of: item) != nil
     }
 
     func showSelectedPasswordInLargeType(store: VaultStore) {
-        guard canShowSelectedPasswordInLargeType(store: store),
-              let item = selectedItem(in: store),
+        guard let item = authorizedLargeTypeItem(in: store),
               let field = largeTypeField(id: "password", of: item)
-        else {
-            return
-        }
+        else { return }
         showInLargeType(field, of: item, store: store)
     }
 
-    func presentedLargeType(store: VaultStore) -> LargeTypeValue? {
-        guard let largeType,
-              store.status == .unlocked,
-              largeType.context == currentVerification(for: largeType.context.itemId, store: store),
-              selectedItemId == largeType.context.itemId
-        else {
-            return nil
-        }
-        return largeType.value
+    func canShowSelectedItemInLargeType(store: VaultStore) -> Bool {
+        guard let item = authorizedLargeTypeItem(in: store) else { return false }
+        return LargeTypePresentation(item: item, startingAt: nil, store: store) != nil
+    }
+
+    func showSelectedItemInLargeType(store: VaultStore) {
+        guard let item = authorizedLargeTypeItem(in: store) else { return }
+        presentLargeType(item, startingAt: nil, store: store, timestampSecs: nil)
     }
 
     func showInLargeType(
         _ field: LargeTypeField,
         of item: FfiVaultItem,
         store: VaultStore,
-        timestampSecs: UInt64 = UInt64(Date().timeIntervalSince1970)
+        timestampSecs: UInt64? = nil
     ) {
         if selectedItemId != item.id {
-            selectedItemId = item.id
-        }
-        largeType = nil
-        guard store.status == .unlocked, isRevealed(item, store: store) else {
+            if store.status == .unlocked, Self.requiresReprompt(item),
+               store.items.contains(item) || store.deletedItems.contains(item) {
+                selectedItemId = item.id
+            }
             return
         }
-        let value: String
-        switch field.source {
-        case .value(let text):
-            value = text
-        case .totp:
-            guard let code = try? store.totpCode(for: item, timestampSecs: timestampSecs) else {
-                return
-            }
-            value = code.code
+        guard authorizedLargeTypeItem(in: store) == item else { return }
+        presentLargeType(item, startingAt: field, store: store, timestampSecs: timestampSecs)
+    }
+
+    private func presentLargeType(
+        _ item: FfiVaultItem,
+        startingAt field: LargeTypeField?,
+        store: VaultStore,
+        timestampSecs: UInt64?
+    ) {
+        guard let selection = LargeTypePresentation(item: item, startingAt: field, store: store) else {
+            return
         }
         largeType = PresentedLargeType(
             context: currentVerification(for: item.id, store: store),
-            value: LargeTypeValue(label: field.label, value: value)
+            store: store,
+            selection: selection,
+            timestampSecs: timestampSecs
         )
+        guard observedLargeTypeStore !== store else { return }
+        observedLargeTypeStore = store
+        withObservationTracking {
+            _ = store.items
+            _ = store.deletedItems
+        } onChange: { [weak self, weak store] in
+            MainActor.assumeIsolated {
+                guard let self, let store, self.observedLargeTypeStore === store else { return }
+                self.observedLargeTypeStore = nil
+                self.dismissLargeType()
+            }
+        }
+    }
+
+    private func currentLargeType(in store: VaultStore) -> (presentation: PresentedLargeType, item: FfiVaultItem)? {
+        guard let largeType, largeType.store === store,
+              let item = authorizedLargeTypeItem(in: store),
+              largeType.context == currentVerification(for: item.id, store: store)
+        else { return nil }
+        return (largeType, item)
+    }
+
+    func activeLargeTypeSelection(store: VaultStore) -> LargeTypePresentation? {
+        currentLargeType(in: store)?.presentation.selection
+    }
+
+    func presentedLargeType(store: VaultStore, timestampSecs: UInt64? = nil) -> LargeTypeValue? {
+        guard let (presentation, item) = currentLargeType(in: store) else { return nil }
+        let field = presentation.selection.current
+        let value: String?
+        switch field {
+        case .username, .keyID:
+            value = item.login?.username
+        case .password, .credential:
+            value = item.login?.password
+        case .totp:
+            let time = timestampSecs ?? presentation.timestampSecs
+            value = try? store.totpCode(for: item, timestampSecs: time)?.code
+        case .cardholder:
+            value = item.card?.cardholderName
+        case .cardNumber:
+            value = item.card?.number
+        case .expiration:
+            value = [item.card?.expMonth, item.card?.expYear]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: " / ")
+        case .securityCode:
+            value = item.card?.code
+        case .ssn:
+            value = item.identity?.ssn
+        case .passport:
+            value = item.identity?.passportNumber
+        case .license:
+            value = item.identity?.licenseNumber
+        case .hidden(let index, _):
+            let fields = ApiCredentialPresentation.detailFields(of: item)
+            guard fields.indices.contains(index), fields[index].fieldType == .hidden else { return nil }
+            value = fields[index].value
+        }
+        guard let value, !value.isEmpty else { return nil }
+        return LargeTypeValue(label: field.label, value: value)
     }
 
     func dismissLargeType() {
@@ -382,6 +454,7 @@ final class VaultSplitViewModel {
         else {
             return false
         }
+        largeTypeRepromptStore = store
         repromptVerification = pending
         return true
     }
@@ -413,6 +486,7 @@ final class VaultSplitViewModel {
         else {
             return false
         }
+        largeTypeRepromptStore = store
         repromptVerification = pending
         return true
     }
@@ -432,6 +506,7 @@ final class VaultSplitViewModel {
 
     private func clearReprompt() {
         repromptVerification = nil
+        largeTypeRepromptStore = nil
         revealedSshKey = nil
         largeType = nil
         repromptPassword = ""

@@ -1,15 +1,57 @@
 import Foundation
 import RealCoffeeKit
 
-struct LargeTypeField: Equatable, Identifiable {
-    enum Source: Equatable {
-        case value(String)
-        case totp
+enum LargeTypeField: Equatable, Identifiable {
+    case username, keyID, password, credential, totp
+    case cardholder, cardNumber, expiration, securityCode
+    case ssn, passport, license
+    case hidden(index: Int, label: String)
+
+    var id: String {
+        switch self {
+        case .username: "username"
+        case .keyID: "key-id"
+        case .password, .credential: "password"
+        case .totp: "totp"
+        case .cardholder: "cardholder"
+        case .cardNumber: "card-number"
+        case .expiration: "expiration"
+        case .securityCode: "card-code"
+        case .ssn: "ssn"
+        case .passport: "passport"
+        case .license: "license"
+        case .hidden(let index, _): "field-\(index)"
+        }
     }
 
-    let id: String
-    let label: String
-    let source: Source
+    var label: String {
+        switch self {
+        case .username: "Username"
+        case .keyID: "Key ID"
+        case .password: "Password"
+        case .credential: "Credential"
+        case .totp: "TOTP Code"
+        case .cardholder: "Cardholder"
+        case .cardNumber: "Number"
+        case .expiration: "Expiration"
+        case .securityCode: "Security Code"
+        case .ssn: "SSN"
+        case .passport: "Passport Number"
+        case .license: "License Number"
+        case .hidden(_, let name): name
+        }
+    }
+
+    fileprivate var offersRowAction: Bool {
+        switch self {
+        case .password, .credential, .totp, .cardNumber, .securityCode, .hidden: true
+        default: false
+        }
+    }
+
+    fileprivate var isPrimary: Bool {
+        self == .password || self == .credential || self == .cardNumber
+    }
 }
 
 struct LargeTypeValue: Equatable {
@@ -17,46 +59,71 @@ struct LargeTypeValue: Equatable {
     let value: String
 }
 
-enum LargeTypePresentation {
+struct LargeTypePresentation: Equatable {
+    let orderedFields: [LargeTypeField]
+    let selectedIndex: Int
+
+    var current: LargeTypeField {
+        orderedFields[selectedIndex]
+    }
+
+    @MainActor
+    init?(item: FfiVaultItem, startingAt field: LargeTypeField?, store: VaultStore) {
+        var candidates = Self.candidates(of: item)
+        if let index = candidates.firstIndex(of: .totp), (try? store.totpCode(for: item)) == nil {
+            candidates.remove(at: index)
+        }
+        guard !candidates.isEmpty else { return nil }
+        orderedFields = candidates
+        if let field {
+            guard let requested = candidates.firstIndex(of: field) else { return nil }
+            selectedIndex = requested
+        } else {
+            selectedIndex = candidates.firstIndex(where: \.isPrimary) ?? 0
+        }
+    }
+
     static func fields(of item: FfiVaultItem) -> [LargeTypeField] {
+        candidates(of: item).filter(\.offersRowAction)
+    }
+
+    private static func candidates(of item: FfiVaultItem) -> [LargeTypeField] {
         var fields: [LargeTypeField] = []
         switch item.cipherType {
         case .login:
-            if let password = nonEmpty(item.login?.password) {
-                fields.append(LargeTypeField(
-                    id: "password",
-                    label: item.isApiCredential ? "Credential" : "Password",
-                    source: .value(password)
-                ))
+            if nonEmpty(item.login?.username) {
+                fields.append(item.isApiCredential ? .keyID : .username)
             }
-            if !item.isApiCredential,
-               nonEmpty(item.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
-                fields.append(LargeTypeField(id: "totp", label: "TOTP Code", source: .totp))
+            if nonEmpty(item.login?.password) {
+                fields.append(item.isApiCredential ? .credential : .password)
+            }
+            if !item.isApiCredential, nonEmpty(item.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                fields.append(.totp)
             }
         case .card:
-            if let number = nonEmpty(item.card?.number) {
-                fields.append(LargeTypeField(id: "card-number", label: "Number", source: .value(number)))
-            }
-            if let code = nonEmpty(item.card?.code) {
-                fields.append(LargeTypeField(id: "card-code", label: "Security Code", source: .value(code)))
-            }
-        default:
+            if nonEmpty(item.card?.cardholderName) { fields.append(.cardholder) }
+            if nonEmpty(item.card?.number) { fields.append(.cardNumber) }
+            if nonEmpty(item.card?.expMonth) || nonEmpty(item.card?.expYear) { fields.append(.expiration) }
+            if nonEmpty(item.card?.code) { fields.append(.securityCode) }
+        case .identity:
+            if nonEmpty(item.identity?.ssn) { fields.append(.ssn) }
+            if nonEmpty(item.identity?.passportNumber) { fields.append(.passport) }
+            if nonEmpty(item.identity?.licenseNumber) { fields.append(.license) }
+        case .secureNote:
             break
+        case .sshKey, .other:
+            return []
         }
-        for (index, field) in ApiCredentialPresentation.detailFields(of: item).enumerated()
-        where field.fieldType == .hidden {
-            guard let value = nonEmpty(field.value) else { continue }
-            fields.append(LargeTypeField(
-                id: "field-\(index)",
-                label: nonEmpty(field.name) ?? "Field",
-                source: .value(value)
-            ))
+
+        for (index, field) in ApiCredentialPresentation.detailFields(of: item).enumerated() {
+            guard field.fieldType == .hidden, nonEmpty(field.value) else { continue }
+            let label = field.name.flatMap { $0.isEmpty ? nil : $0 } ?? "Field"
+            fields.append(.hidden(index: index, label: label))
         }
         return fields
     }
 
-    private static func nonEmpty(_ value: String?) -> String? {
-        guard let value, !value.isEmpty else { return nil }
-        return value
+    private static func nonEmpty(_ value: String?) -> Bool {
+        value?.isEmpty == false
     }
 }
