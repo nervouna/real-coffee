@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import RealCoffeeKit
 import Testing
@@ -126,12 +127,55 @@ struct LargeTypeActionTests {
         ]
         for (id, field, label) in cases {
             model.selectedItemId = id
-            let item = try Self.item(id, in: store)
-            let command = try #require(LargeTypeRowMenu(field, item: item, store: store, model: model))
+            let access = try #require(VaultDetailAccess(store: store, model: model, id: id))
+            let command = try #require(LargeTypeRowMenu(field, access: access))
             command.perform()
             #expect(model.presentedLargeType(store: store)?.label == label)
             model.dismissLargeType()
         }
+    }
+
+    @Test
+    @MainActor
+    func anOpenRowMenuKeepsItsOwnFieldUntilTheUnprotectedItemChanges() async throws {
+        let harness = try await Self.signedInHarness(items: [Self.richLogin()])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel()
+        model.selectedItemId = "login"
+        let access = try #require(VaultDetailAccess(store: store, model: model, id: "login"))
+        let target = LargeTypeRowMenu.Target()
+        defer { target.menu = nil }
+        target.install(try #require(LargeTypeRowMenu("password", access: access)))
+        let passwordMenu = try #require(target.menu)
+        target.install(try #require(LargeTypeRowMenu("field-1", access: access)))
+        let hiddenMenu = try #require(target.menu)
+        passwordMenu.performActionForItem(at: 0)
+        #expect(model.presentedLargeType(store: store)?.label == "Password")
+        hiddenMenu.performActionForItem(at: 0)
+        #expect(model.presentedLargeType(store: store)?.label == "PIN")
+        model.dismissLargeType()
+
+        harness.engine.storedItems[0].login?.password = UUID().uuidString
+        _ = try await store.sync()
+        #expect(LargeTypeRowMenu("password", access: access) == nil)
+        passwordMenu.performActionForItem(at: 0)
+        hiddenMenu.performActionForItem(at: 0)
+        #expect(model.largeTypePresentationId == nil)
+        let updated = try #require(VaultDetailAccess(store: store, model: model, id: "login"))
+        let fresh = try #require(LargeTypeRowMenu("password", access: updated))
+        fresh.perform()
+        #expect(model.presentedLargeType(store: store)?.label == "Password")
+        model.dismissLargeType()
+
+        harness.engine.storedItems.removeAll()
+        try store.reloadItemsFromSharedStorage()
+        harness.engine.storedItems = [Self.richLogin()]
+        try store.reloadItemsFromSharedStorage()
+        passwordMenu.performActionForItem(at: 0)
+        fresh.perform()
+        #expect(model.largeTypePresentationId == nil)
+        #expect(model.canShowSelectedPasswordInLargeType(store: store))
     }
 
     @Test

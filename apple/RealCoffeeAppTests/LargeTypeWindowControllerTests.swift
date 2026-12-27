@@ -59,8 +59,35 @@ struct LargeTypeWindowControllerTests {
         #expect(target.accepts(.leftMouseDown, modifiers: .control))
         #expect(!target.accepts(.leftMouseDown, modifiers: []))
         #expect(!target.accepts(.leftMouseDown, modifiers: .shift))
+        #expect(!target.accepts(.leftMouseDown, modifiers: .command))
         #expect(!target.accepts(.leftMouseDragged, modifiers: []))
+        #expect(!target.accepts(.keyDown, modifiers: .command))
         #expect(!target.accepts(.scrollWheel, modifiers: []))
+    }
+
+    @MainActor
+    private static func passwordMenu(
+        _ target: LargeTypeRowMenu.Target, model: VaultSplitViewModel, store: VaultStore
+    ) throws -> NSMenu {
+        let access = try #require(VaultDetailAccess(store: store, model: model, id: "login"))
+        let command = try #require(LargeTypeRowMenu("password", access: access))
+        target.install(command)
+        return try #require(target.menu)
+    }
+
+    @MainActor
+    private static func authorize(_ model: VaultSplitViewModel, store: VaultStore, biometric: Bool) async throws {
+        let item = try #require(model.selectedItem(in: store))
+        let verified: Bool
+        if biometric {
+            await settle { store.canVerifyWithBiometrics }
+            try #require(store.canVerifyWithBiometrics)
+            verified = await model.submitRepromptBiometrics(for: item, store: store)
+        } else {
+            model.repromptPassword = masterPassword
+            verified = await model.submitRepromptPassword(for: item, store: store)
+        }
+        try #require(verified)
     }
 
     @Test
@@ -71,60 +98,134 @@ struct LargeTypeWindowControllerTests {
         let store = fixture.harness.store
         let model = fixture.viewModel
         let item = try #require(model.selectedItem(in: store))
-        #expect(LargeTypeRowMenu("username", item: item, store: store, model: model) == nil)
-        let command = try #require(LargeTypeRowMenu("password", item: item, store: store, model: model))
+        let access = try #require(VaultDetailAccess(store: store, model: model, id: item.id))
+        #expect(LargeTypeRowMenu("username", access: access) == nil)
         let target = LargeTypeRowMenu.Target()
         defer { target.menu = nil }
-        target.install(command)
-        let menu = try #require(target.menu)
+        let menu = try Self.passwordMenu(target, model: model, store: store)
         #expect(menu.items.map(\.title) == ["Show in Large Type"])
+        #expect(menu.items.allSatisfy { $0.keyEquivalent.isEmpty })
         menu.performActionForItem(at: 0)
         await Self.settle { fixture.controller.panel != nil }
         let panel = try #require(fixture.controller.panel)
         let presented = model.presentedLargeType(store: store)
         #expect(presented?.label == "Password")
-        #expect(presented?.value == item.login?.password)
+        let matches = presented?.value == item.login?.password
+        #expect(matches)
         panel.cancelOperation(nil)
         await Self.settle { fixture.controller.panel == nil }
         #expect(fixture.controller.panel == nil)
         #expect(model.presentedLargeType(store: store) == nil)
     }
 
-    @Test
+    @Test(arguments: [false, true])
     @MainActor
-    func anOpenDetailMenuCannotFollowSelectionOrSurviveReauthorization() async throws {
+    func anOpenDetailMenuCannotFollowSelectionOrSurviveReauthorization(_ biometric: Bool) async throws {
         var guarded = TestFixtures.login(id: "login", name: "Bank", password: "synthetic")
         guarded.reprompt = 1
-        let fixture = try await Self.fixture(items: [guarded, TestFixtures.login(id: "other", name: "Other")])
-        defer { fixture.harness.cleanup() }
-        let store = fixture.harness.store
-        let model = fixture.viewModel
-        let item = try #require(model.selectedItem(in: store))
-        #expect(LargeTypeRowMenu("password", item: item, store: store, model: model) == nil)
-        model.repromptPassword = Self.masterPassword
-        _ = await model.submitRepromptPassword(for: item, store: store)
+        let harness = try await Self.signedInHarness(items: [guarded, TestFixtures.login(id: "other", name: "Other")])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel()
+        model.selectedItemId = guarded.id
+        let locked = try #require(VaultDetailAccess(store: store, model: model, id: guarded.id))
+        #expect(LargeTypeRowMenu("password", access: locked) == nil)
+        try await Self.authorize(model, store: store, biometric: biometric)
         let target = LargeTypeRowMenu.Target()
         defer { target.menu = nil }
-        target.install(try #require(LargeTypeRowMenu("password", item: item, store: store, model: model)))
-        let menu = try #require(target.menu)
+        let menu = try Self.passwordMenu(target, model: model, store: store)
         model.selectedItemId = "other"
         menu.performActionForItem(at: 0)
         #expect(model.selectedItemId == "other")
         #expect(model.presentedLargeType(store: store) == nil)
-        model.selectedItemId = item.id
-        model.repromptPassword = Self.masterPassword
-        _ = await model.submitRepromptPassword(for: item, store: store)
-        target.install(try #require(LargeTypeRowMenu("password", item: item, store: store, model: model)))
+        model.selectedItemId = guarded.id
+        try await Self.authorize(model, store: store, biometric: biometric)
+        let beforeLock = try Self.passwordMenu(target, model: model, store: store)
         menu.performActionForItem(at: 0)
         #expect(model.presentedLargeType(store: store) == nil)
-        let beforeLock = try #require(target.menu)
         try await store.lock()
+        beforeLock.performActionForItem(at: 0)
+        #expect(model.largeTypePresentationId == nil)
         try await store.unlockWithPassword(Self.masterPassword)
-        model.repromptPassword = Self.masterPassword
-        _ = await model.submitRepromptPassword(for: item, store: store)
-        #expect(model.isRevealed(item, store: store))
+        try await Self.authorize(model, store: store, biometric: biometric)
+        let current = try Self.passwordMenu(target, model: model, store: store)
         beforeLock.performActionForItem(at: 0)
         #expect(model.presentedLargeType(store: store) == nil)
+        current.performActionForItem(at: 0)
+        #expect(model.presentedLargeType(store: store)?.label == "Password")
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    @MainActor
+    func detailMenuActionsRequireTheOriginalItemVersion(_ biometric: Bool, hasRevision: Bool) async throws {
+        var guarded = TestFixtures.login(id: "login", name: "Bank")
+        guarded.reprompt = 1
+        if hasRevision {
+            guarded.revisionDate = "2026-12-27T00:00:00Z"
+        }
+        let harness = try await Self.signedInHarness(items: [guarded, TestFixtures.login(id: "other", name: "Other")])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel()
+        model.selectedItemId = guarded.id
+        try await Self.authorize(model, store: store, biometric: biometric)
+        let target = LargeTypeRowMenu.Target()
+        defer { target.menu = nil }
+        let original = try Self.passwordMenu(target, model: model, store: store)
+        harness.engine.storedItems[1].name = "Unrelated"
+        _ = try await store.sync()
+        original.performActionForItem(at: 0)
+        #expect(model.presentedLargeType(store: store)?.label == "Password")
+        model.dismissLargeType()
+
+        harness.engine.storedItems[0].favorite.toggle()
+        _ = try await store.sync()
+        let favorite = try Self.passwordMenu(target, model: model, store: store)
+        original.performActionForItem(at: 0)
+        #expect(model.largeTypePresentationId == nil)
+
+        harness.engine.storedItems[0].folderId = "folder"
+        try store.reloadItemsFromSharedStorage()
+        let moved = try Self.passwordMenu(target, model: model, store: store)
+        favorite.performActionForItem(at: 0)
+        #expect(model.largeTypePresentationId == nil)
+
+        harness.engine.storedItems[0].login?.password = UUID().uuidString
+        _ = try await store.sync()
+        #expect(!model.canShowSelectedPasswordInLargeType(store: store))
+        try await Self.authorize(model, store: store, biometric: biometric)
+        let current = try Self.passwordMenu(target, model: model, store: store)
+        moved.performActionForItem(at: 0)
+        #expect(model.largeTypePresentationId == nil)
+        current.performActionForItem(at: 0)
+        let shown = model.presentedLargeType(store: store)?.value
+        let matches = shown != nil && shown == harness.engine.storedItems[0].login?.password
+        #expect(matches)
+    }
+
+    @Test
+    @MainActor
+    func detailMenuActionsCannotSwitchStoresAtTheSameSessionEpoch() async throws {
+        let login = TestFixtures.login(id: "login", name: "Bank")
+        let first = try await Self.signedInHarness(items: [login])
+        defer { first.cleanup() }
+        let second = try await Self.signedInHarness(items: [login])
+        defer { second.cleanup() }
+        #expect(first.store.sessionEpoch == second.store.sessionEpoch)
+        let model = VaultSplitViewModel()
+        model.selectedItemId = login.id
+        let target = LargeTypeRowMenu.Target()
+        defer { target.menu = nil }
+        let original = try Self.passwordMenu(target, model: model, store: first.store)
+        let alternate = try Self.passwordMenu(target, model: model, store: second.store)
+        original.performActionForItem(at: 0)
+        #expect(model.largeTypePresentationId == nil)
+        let returned = try Self.passwordMenu(target, model: model, store: first.store)
+        alternate.performActionForItem(at: 0)
+        original.performActionForItem(at: 0)
+        #expect(model.largeTypePresentationId == nil)
+        returned.performActionForItem(at: 0)
+        #expect(model.presentedLargeType(store: first.store)?.label == "Password")
     }
 
     @Test
@@ -237,6 +338,34 @@ struct LargeTypeWindowControllerTests {
         viewModel.repromptPassword = Self.masterPassword
         _ = await viewModel.submitRepromptPassword(for: try #require(store.items.first), store: store)
         #expect(viewModel.canShowSelectedPasswordInLargeType(store: store))
+    }
+
+    @Test
+    @MainActor
+    func anUpdatedTargetClosesThePanelAndExpiresItsMenuWithoutLosingMetadataApproval() async throws {
+        var item = TestFixtures.login(id: "login", name: "Item")
+        item.reprompt = 1
+        let fixture = try await Self.fixture(items: [item])
+        defer { fixture.harness.cleanup() }
+        let model = fixture.viewModel
+        let store = fixture.harness.store
+        model.repromptPassword = Self.masterPassword
+        let verified = await model.submitRepromptPassword(for: item, store: store)
+        #expect(verified)
+        let access = try #require(VaultDetailAccess(store: store, model: model, id: item.id))
+        let show = try #require(access.largeTypeAction("password"))
+        show()
+        await Self.settle { fixture.controller.panel != nil }
+        let previous = try #require(fixture.controller.panel)
+        fixture.harness.engine.storedItems[0].favorite.toggle()
+        try store.reloadItemsFromSharedStorage()
+        await Self.settle { fixture.controller.panel == nil }
+        #expect(!previous.isVisible)
+        #expect(previous.contentView == nil)
+        #expect(model.canShowSelectedPasswordInLargeType(store: store))
+        show()
+        let absent = model.presentedLargeType(store: store) == nil
+        #expect(absent)
     }
 
     @Test
