@@ -17,11 +17,13 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var requireTwoFactorOnFirstSignIn = false
     var nextItemNumber = 100
     var nextFolderNumber = 100
+    var beforeSoftDelete: (@Sendable () throws -> Void)?
 
     private(set) var lastRememberFlag: Bool?
     private(set) var lastTwoFactorCode: String?
     private(set) var lockCallCount = 0
     private(set) var syncCallCount = 0
+    private(set) var deleteItemCallCount = 0
     private(set) var unlockWithUserKeyCallCount = 0
     private(set) var verifyMasterPasswordCallCount = 0
 
@@ -327,6 +329,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func softDeleteItem(id: String, expectedEpoch: UInt64?) throws {
+        try beforeSoftDelete?()
         try withLock {
             try requireUnlocked()
             guard let index = storedItems.firstIndex(where: { $0.id == id }) else {
@@ -350,6 +353,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func deleteItem(id: String, expectedEpoch: UInt64?) throws {
         try withLock {
             try requireUnlocked()
+            deleteItemCallCount += 1
             storedItems.removeAll { $0.id == id }
         }
     }

@@ -10,6 +10,7 @@ private struct iOSDetailRowMenuModifier: ViewModifier {
     let menu: iOSDetailRowMenu
     let handlers: iOSDetailRowMenuHandlers
     @Environment(\.openURL) private var openURL
+    @Environment(\.detailAccess) private var access
 
     func body(content: Content) -> some View {
         content
@@ -27,6 +28,7 @@ private struct iOSDetailRowMenuModifier: ViewModifier {
     }
 
     private func perform(_ action: iOSDetailRowMenu.Action) {
+        guard access?.canReadFields == true else { return }
         switch action {
         case .open:
             if let url = menu.openURL {
@@ -69,6 +71,7 @@ struct iOSDetailRowTap<Content: View>: View {
     let handlers: iOSDetailRowMenuHandlers
     @ViewBuilder let content: Content
     @Environment(\.openURL) private var openURL
+    @Environment(\.detailAccess) private var access
 
     var body: some View {
         if let action = menu.tapAction {
@@ -91,6 +94,7 @@ struct iOSDetailRowTap<Content: View>: View {
     }
 
     private func perform(_ action: iOSDetailRowMenu.Action) {
+        guard access?.canReadFields == true else { return }
         if action == .open, let url = menu.openURL {
             openURL(url)
         } else {

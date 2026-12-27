@@ -19,6 +19,7 @@ struct iOSVaultListView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var filterBarSectionMargin: CGFloat?
     @State private var listAppearances = 0
+    @State private var deletion = iOSListDeletion()
 
     var body: some View {
         if horizontalSizeClass == .regular {
@@ -121,6 +122,7 @@ struct iOSVaultListView: View {
         .coordinateSpace(.named(Self.listSpace))
         .resettingSectionMargin($filterBarSectionMargin)
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .list)
+        .modifier(iOSListDeletionDialog(deletion: deletion, store: store, splitViewModel: splitViewModel))
         .navigationTitle("Vault")
         .searchable(text: $splitViewModel.searchQuery, prompt: "Search vault")
         .refreshable {
@@ -246,6 +248,14 @@ struct iOSVaultListView: View {
             }
             .contentShape(.interaction, Rectangle())
             .padding(.horizontal, 16)
+            #if DEBUG
+            .background {
+                if let pan = iOSFilterMotion.fixture?.pan,
+                   let anchor = iOSFilterPanAnchor(observation: pan, sectionMargin: filterBarSectionMargin) {
+                    anchor.allowsHitTesting(false)
+                }
+            }
+            #endif
         }
         .contentMargins(.horizontal, filterBarSectionMargin ?? 0, for: .scrollContent)
         .accessibilityIdentifier("categoryFilterBar")
@@ -363,11 +373,13 @@ struct iOSVaultListView: View {
     @ViewBuilder
     private func trailingSwipeActions(for item: FfiVaultItem) -> some View {
         if item.deletedDate != nil {
-            Button("Delete", role: .destructive) {
-                Task {
-                    await splitViewModel.deletePermanently(id: item.id, store: store)
-                }
+            let generation = store.confirmedTrashGeneration(for: item)
+            Button("Delete") {
+                guard let generation, store.itemGeneration(for: item.id) == generation else { return }
+                deletion.stage(item, in: store)
             }
+            .disabled(generation == nil)
+            .tint(.red)
             Button("Restore") {
                 Task {
                     await splitViewModel.restore(id: item.id, store: store)
@@ -427,6 +439,48 @@ struct iOSVaultListView: View {
                 .tint(.indigo)
             }
         }
+    }
+}
+
+private struct iOSListDeletionDialog: ViewModifier {
+    let deletion: iOSListDeletion
+    let store: VaultStore
+    let splitViewModel: VaultSplitViewModel
+
+    private var cancelRole: ButtonRole? {
+        if #available(iOS 26, *) { return nil }
+        return .cancel
+    }
+
+    func body(content: Content) -> some View {
+        let request = deletion.pending
+        let name = request?.name(in: store)
+        content
+            .confirmationDialog(
+                "Permanently delete \"\(name ?? "")\"?",
+                isPresented: deletion.presentation(for: request, in: store),
+                titleVisibility: .visible,
+                presenting: request
+            ) { target in
+                Button("Delete Permanently", role: .destructive) {
+                    deletion.confirm(target, in: store, using: splitViewModel)
+                }
+                Button("Cancel", role: cancelRole) {
+                    deletion.cancel(target)
+                }
+            } message: { _ in
+                Text("This item will be permanently removed and cannot be recovered.")
+            }
+            .onChange(of: name) { _, current in
+                if current == nil, let request {
+                    deletion.cancel(request)
+                }
+            }
+            .onDisappear {
+                if let request {
+                    deletion.cancel(request)
+                }
+            }
     }
 }
 
