@@ -16,7 +16,7 @@ WORK = ROOT / ".local-test"
 HARNESS = {
     "WorktreeDerivationTests": 6,
     "VaultwardenHarnessTests": 1,
-    "DockerIsolationTests": 6,
+    "DockerIsolationTests": 7,
     "LiveEvidenceTests": 2,
 }
 CORE = (

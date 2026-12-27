@@ -1,3 +1,6 @@
+import base64
+import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -195,6 +198,47 @@ class DockerIsolationTests(unittest.TestCase):
             command, env=env, capture_output=True, text=True, timeout=180, cwd=REPO_ROOT
         )
         self.assertEqual(result.returncode, expected)
+
+    def test_internal_icon_hit_and_fallback_with_downloads_disabled(self):
+        self.run_command([SCRIPT_PATH, "up"], self.env, 0)
+        cid = self.server.container_id()
+        self.assertTrue(self.server.running(cid))
+        icon = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "hit.invalid.png"
+            source.write_bytes(icon)
+            vw_docker.docker("exec", cid, "mkdir", "-p", "/data/icon_cache")
+            vw_docker.docker("cp", str(source), f"{cid}:/data/icon_cache/hit.invalid.png")
+
+        def get(path):
+            self.assertTrue(self.server.running(cid))
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=5)
+            try:
+                connection.request("GET", path)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                body = response.read(65537)
+                self.assertLessEqual(len(body), 65536)
+                self.assertTrue(self.server.running(cid))
+                return response.headers, body
+            finally:
+                connection.close()
+
+        _, config = get("/api/config")
+        self.assertFalse("icons" in json.loads(config)["environment"])
+        hit_headers, hit = get("/icons/hit.invalid/icon.png")
+        miss_headers, miss = get("/icons/miss.invalid/icon.png")
+        self.assertEqual(hit_headers.get_content_type(), "image/png")
+        self.assertEqual(miss_headers.get_content_type(), "image/png")
+        self.assertEqual(hit_headers["Cache-Control"], "public, immutable, max-age=2592000")
+        self.assertEqual(miss_headers["Cache-Control"], "public, immutable, max-age=259200")
+        self.assertTrue(hit == icon)
+        self.assertEqual(
+            hashlib.sha256(miss).hexdigest(),
+            "01d7ddb3c3c46ca24f7d911abd32849aa19627c8be515273bdfb98100460aacb",
+        )
 
     def test_failed_reset_cannot_adopt_or_remove_another_server(self):
         self.server.up()
