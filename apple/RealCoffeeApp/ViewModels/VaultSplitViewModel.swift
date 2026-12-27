@@ -74,6 +74,7 @@ final class VaultSplitViewModel {
     var presentedEditorMode: ItemEditorMode?
     var errorMessage: String?
     private(set) var pendingTrash: PendingTrash?
+    private(set) var trashRequestEpoch = 0
     var repromptPassword: String = ""
     private(set) var repromptErrorMessage: String?
     private(set) var isVerifyingReprompt: Bool = false
@@ -606,6 +607,7 @@ final class VaultSplitViewModel {
     }
 
     func requestTrash(_ item: FfiVaultItem, from origin: TrashRequestOrigin) {
+        trashRequestEpoch &+= 1
         pendingTrash = PendingTrash(id: item.id, name: item.name, origin: origin)
     }
 
