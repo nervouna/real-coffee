@@ -51,6 +51,7 @@ enum VaultItemCommand: Equatable {
 
 struct VaultMenuTarget: Equatable {
     let storeID: ObjectIdentifier
+    let snapshot: UUID
     let id: String
     let session: UInt64
     let section: VaultSidebarSection
@@ -107,6 +108,35 @@ final class VaultMenuState {
     fileprivate(set) var pending: VaultMenuPrompt?
     fileprivate var approved: UUID?
     fileprivate var writing = false
+    @ObservationIgnored private weak var observedStore: VaultStore?
+    private(set) var snapshot = UUID()
+
+    fileprivate func observe(_ store: VaultStore, model: VaultSplitViewModel) {
+        guard observedStore !== store else { return }
+        observedStore = store
+        let session = store.sessionEpoch
+        withObservationTracking {
+            _ = store.items
+            _ = store.deletedItems
+        } onChange: { [weak self, weak store, weak model] in
+            MainActor.assumeIsolated {
+                guard let self, let store, self.observedStore === store else { return }
+                self.observedStore = nil
+                self.snapshot = UUID()
+                if let pending = self.pending, pending.action != .signOut {
+                    self.pending = nil
+                    self.approved = nil
+                }
+                guard let model, store.sessionEpoch == session else { return }
+                if let item = model.selectedItem(in: store), VaultSplitViewModel.requiresReprompt(item),
+                   model.isVerifyingReprompt || model.isRevealed(item, store: store) {
+                    model.endDetailReveal()
+                } else {
+                    model.dismissLargeType()
+                }
+            }
+        }
+    }
 
     var mainWindowFocused: Bool {
         guard let window = marker.window else { return false }
@@ -134,6 +164,7 @@ struct VaultMenuContext {
         self.state = state
         self.session = store.sessionEpoch
         self.hasFocus = hasFocus
+        state.observe(store, model: model)
     }
 
     private var current: Bool {
@@ -231,6 +262,7 @@ struct VaultMenuContext {
 
     func target(id: String?) -> VaultMenuTarget? {
         guard let id, let item = visibleItem(id: id) else { return nil }
+        state.observe(store, model: model)
         return makeTarget(item)
     }
 
@@ -238,6 +270,7 @@ struct VaultMenuContext {
         let authorized = model.isRevealed(item, store: store)
         return VaultMenuTarget(
             storeID: ObjectIdentifier(store),
+            snapshot: state.snapshot,
             id: item.id,
             session: session,
             section: model.selectedSection,
@@ -253,7 +286,8 @@ struct VaultMenuContext {
     }
 
     private func resolve(_ target: VaultMenuTarget) -> FfiVaultItem? {
-        guard let item = visibleItem(id: target.id), makeTarget(item) == target else { return nil }
+        guard target.snapshot == state.snapshot, let item = visibleItem(id: target.id),
+              makeTarget(item) == target else { return nil }
         return item
     }
 
