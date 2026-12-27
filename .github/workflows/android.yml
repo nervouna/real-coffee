@@ -52,7 +52,9 @@ jobs:
       - name: Prepare Android NDK and cargo-ndk
         run: |
           java -version
-          sdkmanager --install "ndk;27.2.12479018"
+          if [[ ! -f "$ANDROID_HOME/ndk/27.2.12479018/source.properties" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
+          fi
           cargo install cargo-ndk --version 4.1.2 --locked
       - name: Build both libraries and compare their Kotlin bindings
         run: ./android/build-ffi.sh
