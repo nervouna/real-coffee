@@ -173,10 +173,15 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var currentStatus: FfiVaultStatus = .signedOut
     var storedProfile: FfiVaultProfile?
     var storedLastSyncAtMs: Int64?
-    var storedItems: [FfiVaultItem] = []
+    private var localChanges: UInt64 = 0
+    var storedItems: [FfiVaultItem] = [] {
+        didSet { localChanges &+= 1 }
+    }
     private(set) var createdNewItems: [NewFfiVaultItem] = []
     var storedSshPrivateKeys: [String: String] = [:]
-    var storedFolders: [FfiVaultFolder] = []
+    var storedFolders: [FfiVaultFolder] = [] {
+        didSet { localChanges &+= 1 }
+    }
     var storedUserKey = Data(repeating: 0x3b, count: 64)
     var storedSessionTokens: FfiSessionTokens?
     var expectedMasterPassword = "MasterPassword!2026"
@@ -358,6 +363,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 throw FfiError.SignedOut
             }
             syncCallCount += 1
+            localChanges &+= 1
             let nowMs: Int64 = 1_765_000_000_000
             storedLastSyncAtMs = nowMs
             return FfiSyncSummary(
@@ -373,6 +379,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func syncIfChanged() throws -> FfiSyncIfChangedOutcome {
         if reportsUnchanged {
+            withLock { localChanges &+= 1 }
             return .unchanged(checkedAtMs: 1_765_000_000_000)
         }
         return .synced(summary: try sync())
@@ -421,6 +428,10 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func peerDataVersion() -> Int64? {
         withLock { peerVersion }
+    }
+
+    func localChangeCount() -> UInt64? {
+        withLock { localChanges }
     }
 
     func listAllItems() throws -> [FfiVaultItem] {

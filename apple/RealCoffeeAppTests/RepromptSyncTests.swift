@@ -560,8 +560,8 @@ struct RepromptSyncTests {
         #expect(empty)
     }
 
-    @Test
-    func footerActionsNeverFollowANewImplicitFirstResult() async throws {
+    @Test(arguments: [false, true])
+    func footerActionsNeverFollowANewImplicitFirstResult(_ primary: Bool) async throws {
         let harness = try await signedIn()
         defer { harness.cleanup() }
         let store = harness.store
@@ -596,7 +596,22 @@ struct RepromptSyncTests {
         #expect(empty)
         #expect(vm.isPresented)
         let current = try #require(vm.rowTarget(for: effective.id, store: store))
-        #expect(vm.copyPrimarySecret(store: store, target: current))
+        if primary {
+            store.autoCopyTotp = true
+            vm.totpAutoCopyDelaySeconds = 0.01
+            let before = try store.totpCode(for: effective)?.code
+            #expect(vm.performPrimaryAction(store: store, target: current))
+            #expect(vm.selectedItemId == effective.id)
+            let writes = harness.pasteboard.changeCount
+            await vm.settleAutoCopyTotp()
+            let after = try store.totpCode(for: effective)?.code
+            let clipboard = harness.pasteboard.string(forType: .string)
+            let matches = clipboard != nil && (clipboard == before || clipboard == after)
+            #expect(matches)
+            #expect(harness.pasteboard.changeCount > writes)
+        } else {
+            #expect(vm.copyPrimarySecret(store: store, target: current))
+        }
     }
 
     @Test

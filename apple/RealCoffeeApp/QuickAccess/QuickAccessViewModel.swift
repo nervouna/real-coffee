@@ -441,6 +441,9 @@ final class QuickAccessViewModel {
             toastMessage = "No copyable credential for \(item.name)"
             return false
         }
+        if selectedItemId == nil {
+            selectedItemId = item.id
+        }
         if requestRepromptIfNeeded(for: item, action: .primary, store: store) {
             return false
         }
@@ -652,6 +655,10 @@ final class QuickAccessViewModel {
     func cancelPendingAutoCopyTotp() {
         totpAutoCopyTask?.cancel()
         totpAutoCopyTask = nil
+    }
+
+    func settleAutoCopyTotp() async {
+        await totpAutoCopyTask?.value
     }
 
     private func scheduleAutoCopyTotp(

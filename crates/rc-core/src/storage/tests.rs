@@ -151,13 +151,29 @@ fn connection_data_version_changes_only_for_commits_from_a_peer() {
     let peer = VaultStorage::open(db.path()).unwrap();
     let key = UserKey::generate().unwrap();
     let first_version = first.data_version().unwrap();
+    let initial_count = first.local_change_count().unwrap();
+    let sync = sample_sync(&key, "one", "folder");
+    first.apply_sync(&sync, 1_000, Some(123)).unwrap();
+    let sync_count = first.local_change_count().unwrap();
+    assert!(sync_count > initial_count);
+    assert!(first.confirm_remote_revision(123, 1_001).unwrap());
+    assert_eq!(first.local_change_count().unwrap(), sync_count + 1);
+    first.upsert_cipher(&sync.ciphers[0]).unwrap();
+    assert_eq!(first.local_change_count().unwrap(), sync_count + 2);
+    first.upsert_folder(&sync.folders[0]).unwrap();
+    assert_eq!(first.local_change_count().unwrap(), sync_count + 3);
     first
-        .apply_sync(&sample_sync(&key, "one", "folder"), 1_000, None)
+        .mark_cipher_deleted("one", "2026-12-27T00:00:00Z")
         .unwrap();
+    first.clear_cipher_deleted("one").unwrap();
+    assert_eq!(first.local_change_count().unwrap(), sync_count + 5);
+    first.delete_cipher("one").unwrap();
+    assert_eq!(first.local_change_count().unwrap(), sync_count + 6);
     assert_eq!(first.data_version().unwrap(), first_version);
     peer.apply_sync(&sample_sync(&key, "two", "folder"), 1_001, None)
         .unwrap();
     assert_ne!(first.data_version().unwrap(), first_version);
+    assert_eq!(first.local_change_count().unwrap(), sync_count + 6);
 }
 
 #[test]

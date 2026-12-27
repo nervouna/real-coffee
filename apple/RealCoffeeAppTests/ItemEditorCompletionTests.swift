@@ -8,7 +8,7 @@ import Testing
 struct ItemEditorCompletionTests {
     enum Interruption: CaseIterable, Sendable {
         case cancel, lock, signOut, storeSwitch, selection, selectionRoundTrip, navigationRoundTrip
-        case replacementSheet, replacementItem
+        case replacementSheet, replacementItem, identicalRecreation
     }
 
     private func signedIn() async throws -> TestStoreHarness {
@@ -110,6 +110,14 @@ struct ItemEditorCompletionTests {
             let index = try #require(harness.engine.storedItems.firstIndex { $0.name == "Draft" })
             harness.engine.storedItems[index].name = "Newer"
             try store.reloadItemsFromSharedStorage()
+        case .identicalRecreation:
+            let index = try #require(harness.engine.storedItems.firstIndex { $0.name == "Draft" })
+            let saved = harness.engine.storedItems.remove(at: index)
+            try store.reloadItemsFromSharedStorage()
+            harness.engine.storedItems.insert(saved, at: index)
+            try store.reloadItemsFromSharedStorage()
+            let sameContents = store.itemVersion(matching: saved) != nil
+            #expect(sameContents)
         }
         let selection = model.selectedItemId
         let current = model.presentedEditorMode?.draft
@@ -120,6 +128,52 @@ struct ItemEditorCompletionTests {
         #expect(dismissals == 0)
         #expect(model.selectedItemId == selection)
         #expect(model.presentedEditorMode?.draft === current)
+    }
+
+    @Test(arguments: [false, true])
+    func aSaveCannotUseAnIdenticalRecreationDuringCredentialPublication(_ recreate: Bool) async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel()
+        let mode = try await open(harness, model: model, creating: false)
+        let identities = harness.credentialIdentityStore
+        await identities.holdReplacements()
+        var savedCount = 0
+        var dismissals = 0
+        let write = mode.draft.submitSave(
+            access: mode.access,
+            store: store,
+            onSaved: { _ in savedCount += 1 },
+            dismiss: { dismissals += 1 }
+        )
+        do {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !(await identities.isHoldingReplacement) {
+                guard ContinuousClock.now < deadline else { throw POSIXError(.ETIMEDOUT) }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let published = try #require(store.itemVersion(for: "one"))
+            if recreate {
+                let saved = harness.engine.storedItems.removeFirst()
+                try store.reloadItemsFromSharedStorage()
+                harness.engine.storedItems.insert(saved, at: 0)
+            } else {
+                harness.engine.storedItems[1].favorite.toggle()
+            }
+            try store.reloadItemsFromSharedStorage()
+            let current = try #require(store.itemVersion(for: "one"))
+            #expect((current != published) == recreate)
+        } catch {
+            await identities.releaseReplacements()
+            await write.value
+            throw error
+        }
+        await identities.releaseReplacements()
+        await write.value
+        let expected = recreate ? 0 : 1
+        #expect(savedCount == expected)
+        #expect(dismissals == expected)
     }
 
     @Test(arguments: [false, true])

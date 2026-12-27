@@ -489,10 +489,11 @@ final class ItemEditorViewModel {
         }
         saveGeneration &+= 1
         let generation = saveGeneration
-        guard let saved = await save(store: store), !Task.isCancelled, isActive(in: store),
-              generation == saveGeneration, saved.deletedDate == nil,
-              store.itemVersion(matching: saved) != nil
+        guard let write = await saveWrite(store: store), let version = write.version,
+              !Task.isCancelled, isActive(in: store), generation == saveGeneration,
+              write.item.deletedDate == nil, store.itemVersion(for: write.item.id) == version
         else { return nil }
+        let saved = write.item
         if let access, !access.canCompleteSave(of: saved.id, in: store) { return nil }
         onSaved?(saved)
         if isActive(in: store) {
@@ -503,6 +504,10 @@ final class ItemEditorViewModel {
 
     @discardableResult
     func save(store: VaultStore) async -> FfiVaultItem? {
+        await saveWrite(store: store)?.item
+    }
+
+    private func saveWrite(store: VaultStore) async -> VaultStore.ItemWrite? {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             errorMessage = "Item name cannot be empty."
@@ -528,16 +533,16 @@ final class ItemEditorViewModel {
                     errorMessage = Self.duplicateExpiresMessage
                     return nil
                 }
-                return try await store.updateItem(updated)
+                return try await store.updateItemWithVersion(updated)
             }
             let created = try buildNewItem(trimmedName: trimmedName)
             guard !addsSecondExpiresField(created.fields) else {
                 errorMessage = Self.duplicateExpiresMessage
                 return nil
             }
-            let item = try await store.createItem(created)
+            let write = try await store.createItemWithVersion(created)
             clearSshKey()
-            return item
+            return write
         } catch {
             errorMessage = AuthViewModel.describeError(error)
             return nil
