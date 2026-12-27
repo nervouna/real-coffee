@@ -45,21 +45,6 @@ fn clearing_a_session_rejects_outstanding_results() {
 
 type Check = Result<(), &'static str>;
 
-fn record(stage: &str) -> Check {
-    writeln!(std::io::stderr().lock(), "GTK check {stage}").map_err(|_| "Diagnostic failed")
-}
-
-fn record_focus(window: &gtk::ApplicationWindow, field: &str) -> Check {
-    let focused = GtkWindowExt::focus(window).is_some_and(|widget| widget.has_focus());
-    let state = match (window.is_active(), focused) {
-        (true, true) => "active focused",
-        (true, false) => "active unfocused",
-        (false, true) => "inactive focused",
-        (false, false) => "inactive unfocused",
-    };
-    record(&format!("{field} {state}"))
-}
-
 fn wait_until(ready: impl Fn() -> bool) -> Check {
     let deadline = Instant::now() + Duration::from_secs(5);
     let context = glib::MainContext::default();
@@ -75,6 +60,12 @@ fn wait_until(ready: impl Fn() -> bool) -> Check {
 fn focus_in(window: &gtk::ApplicationWindow, target: &impl IsA<gtk::Widget>) -> bool {
     let target: &gtk::Widget = target.as_ref();
     GtkWindowExt::focus(window).is_some_and(|focus| focus == *target || focus.is_ancestor(target))
+}
+
+fn has_keyboard_focus(window: &gtk::ApplicationWindow, target: &impl IsA<gtk::Widget>) -> bool {
+    window.is_active()
+        && focus_in(window, target)
+        && GtkWindowExt::focus(window).is_some_and(|widget| widget.has_focus())
 }
 
 fn excludes_marker(widget: &gtk::Widget, marker: &str) -> bool {
@@ -106,7 +97,7 @@ fn check_cleared(view: &VaultView) {
     assert!(!view.content.is_visible());
 }
 
-fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
+fn check_test_session(app: &gtk::Application, lock_first: bool, keyboard: bool) -> Check {
     let marker = "private-field-canary";
     let mut vault = Vault::new(Mode::Test);
     let items = vault.items.as_mut().ok_or("No fixture session")?;
@@ -114,14 +105,15 @@ fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
         let login = item.login.as_mut().ok_or("Missing login")?;
         login.password = Some(SecretString::new(marker));
     }
-    record("opening")?;
     let (window, view) = present(app, vault);
     wait_until(|| {
         window.is_mapped() && window.surface().is_some_and(|surface| surface.is_mapped())
     })?;
-    record("mapped")?;
     assert!(focus_in(&window, &view.search));
-    record_focus(&window, "search")?;
+    if keyboard {
+        wait_until(|| has_keyboard_focus(&window, &view.search))
+            .map_err(|_| "Search focus unavailable")?;
+    }
     assert!(view.list.row_at_index(2).is_some());
     assert!(excludes_marker(window.upcast_ref(), marker));
     view.search.set_text("no-such-login");
@@ -138,7 +130,9 @@ fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
     assert!(view.list.row_at_index(1).is_none());
     view.search.emit_activate();
     assert!(focus_in(&window, &row));
-    record_focus(&window, "row")?;
+    if keyboard {
+        wait_until(|| has_keyboard_focus(&window, &row)).map_err(|_| "Row focus unavailable")?;
+    }
     assert!(view.list.selected_row().is_some());
     assert_eq!(view.name.text(), "Atlas");
     assert_eq!(view.username.text(), "riley");
@@ -157,7 +151,6 @@ fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
     assert_eq!(view.name.text(), "Studio Notes");
     assert_eq!(view.username.text(), "designer");
     assert_eq!(view.site.text(), "https://studio.example");
-    record("replacement retained")?;
     let pending = view.vault.borrow().search("");
     if lock_first {
         view.lock.emit_clicked();
@@ -167,12 +160,10 @@ fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
         window.close();
         wait_until(|| !window.is_mapped())?;
     }
-    record("cleared")?;
     view.show_results(pending);
     view.show_selection(Some(&row));
     view.show_selection(Some(&current));
     check_cleared(&view);
-    record("stale results rejected")?;
     if lock_first {
         window.close();
         wait_until(|| !window.is_mapped())?;
@@ -182,24 +173,32 @@ fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
 
 #[test]
 fn wayland_search_selection_lock_close_and_fresh_launch() -> Check {
-    record("starting")?;
     initialize()?;
     let display = gtk::gdk::Display::default().ok_or("Missing display")?;
-    match display.default_seat() {
-        None => record("seat absent")?,
-        Some(seat) if seat.keyboard().is_some() => record("seat keyboard")?,
-        Some(_) => record("seat without keyboard")?,
+    let has_keyboard = || {
+        display
+            .default_seat()
+            .is_some_and(|seat| seat.keyboard().is_some())
+    };
+    let keyboard = std::env::var_os("RC_REQUIRE_KEYBOARD").is_some() || has_keyboard();
+    if keyboard {
+        wait_until(has_keyboard).map_err(|_| "Keyboard seat unavailable")?;
     }
     let app = application();
     app.register(None::<&gio::Cancellable>)
         .map_err(|_| "Registration failed")?;
-    check_test_session(&app, true)?;
-    check_test_session(&app, false)?;
+    check_test_session(&app, true, keyboard)?;
+    check_test_session(&app, false, keyboard)?;
     let (window, view) = present(&app, Vault::new(Mode::SignedOut));
     wait_until(|| window.is_mapped())?;
     assert_eq!(view.status.text(), "Signed out");
     check_cleared(&view);
-    record("fresh signed out")?;
     window.close();
-    wait_until(|| !window.is_mapped())
+    wait_until(|| !window.is_mapped())?;
+    let evidence = if keyboard {
+        "Active keyboard focus verified"
+    } else {
+        "Logical focus verified without a keyboard"
+    };
+    writeln!(std::io::stderr().lock(), "{evidence}").map_err(|_| "Diagnostic failed")
 }

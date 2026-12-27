@@ -20,6 +20,7 @@ case "$1" in
             --socket=wayland-1 --idle-time=0 >"$XDG_RUNTIME_DIR/weston.log" 2>&1 &
         ;;
     sway)
+        export RC_REQUIRE_KEYBOARD=1
         echo "xwayland disable" >"$XDG_CONFIG_HOME/sway.conf"
         WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
             sway -c "$XDG_CONFIG_HOME/sway.conf" >"$XDG_RUNTIME_DIR/sway.log" 2>&1 &
@@ -62,19 +63,23 @@ log="$XDG_RUNTIME_DIR/tests.log"
 errors="$XDG_RUNTIME_DIR/tests.err"
 status=0
 ./scripts/deadline 180 -- cargo test --manifest-path linux/Cargo.toml --locked -- --test-threads=1 >"$log" 2>"$errors" || status=$?
-grep -E '^GTK check (starting|seat (absent|keyboard|without keyboard)|opening|mapped|(search|row) (active|inactive) (focused|unfocused)|replacement retained|cleared|stale results rejected|fresh signed out)$' "$errors" || true
 if [[ "$status" != 0 ]]; then
     for test in "${tests[@]}"; do
         if grep -Fq "test tests::$test ..." "$log" && ! grep -Fxq "test tests::$test ... ok" "$log"; then
             echo "No pass recorded for tests::$test"
         fi
     done
-    grep -hEo 'src/(tests|main)\.rs:[0-9]+:[0-9]+|signal: [0-9]+|^Error: "(Wayland startup failed|Registration failed|Window did not reach the expected state|No fixture session|Missing login|Filter returned no row|Missing display|Diagnostic failed|Missing empty state|Missing empty label|No replacement selection)"$' "$log" "$errors" | sort -u || true
+    grep -hEo 'src/(tests|main)\.rs:[0-9]+:[0-9]+|signal: [0-9]+|^Error: "(Wayland startup failed|Registration failed|Window did not reach the expected state|No fixture session|Missing login|Filter returned no row|Missing display|Diagnostic failed|Missing empty state|Missing empty label|No replacement selection|Search focus unavailable|Row focus unavailable|Keyboard seat unavailable)"$' "$log" "$errors" | sort -u || true
     if grep -Eq '^error: (could not compile|linking )' "$errors"; then
         echo "Test build failed"
     fi
     echo "Wayland test run failed with exit $status"
     exit "$status"
+fi
+if [[ "$1" == sway ]]; then
+    grep -Fx "Active keyboard focus verified" "$errors"
+else
+    grep -Ex 'Active keyboard focus verified|Logical focus verified without a keyboard' "$errors"
 fi
 for test in "${tests[@]}"; do
     grep -Fx "test tests::$test ... ok" "$log"
