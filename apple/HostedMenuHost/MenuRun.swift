@@ -14,6 +14,7 @@ struct MenuRun {
 
     let root: URL
     var title: String { root.lastPathComponent }
+    var pasteboardName: String { "io.damao.realcoffee.dev.menu.\(title)" }
     private var receiptURL: URL { root.appending(path: "delivery.json") }
 
     init?(environment: [String: String], executable: URL) {

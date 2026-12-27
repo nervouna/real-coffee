@@ -53,6 +53,82 @@ struct LargeTypeWindowControllerTests {
 
     @Test
     @MainActor
+    func detailMenuLeavesPrimaryClicksAndSelectionDragsAlone() {
+        let target = LargeTypeRowMenu.Target.self
+        #expect(target.accepts(.rightMouseDown, modifiers: []))
+        #expect(target.accepts(.leftMouseDown, modifiers: .control))
+        #expect(!target.accepts(.leftMouseDown, modifiers: []))
+        #expect(!target.accepts(.leftMouseDown, modifiers: .shift))
+        #expect(!target.accepts(.leftMouseDragged, modifiers: []))
+        #expect(!target.accepts(.scrollWheel, modifiers: []))
+    }
+
+    @Test
+    @MainActor
+    func choosingTheDetailMenuCommandOpensThePasswordPanelAndEscapeDismissesIt() async throws {
+        let fixture = try await Self.fixture()
+        defer { fixture.harness.cleanup() }
+        let store = fixture.harness.store
+        let model = fixture.viewModel
+        let item = try #require(model.selectedItem(in: store))
+        #expect(LargeTypeRowMenu("username", item: item, store: store, model: model) == nil)
+        let command = try #require(LargeTypeRowMenu("password", item: item, store: store, model: model))
+        let target = LargeTypeRowMenu.Target()
+        defer { target.menu = nil }
+        target.install(command)
+        let menu = try #require(target.menu)
+        #expect(menu.items.map(\.title) == ["Show in Large Type"])
+        menu.performActionForItem(at: 0)
+        await Self.settle { fixture.controller.panel != nil }
+        let panel = try #require(fixture.controller.panel)
+        let presented = model.presentedLargeType(store: store)
+        #expect(presented?.label == "Password")
+        #expect(presented?.value == item.login?.password)
+        panel.cancelOperation(nil)
+        await Self.settle { fixture.controller.panel == nil }
+        #expect(fixture.controller.panel == nil)
+        #expect(model.presentedLargeType(store: store) == nil)
+    }
+
+    @Test
+    @MainActor
+    func anOpenDetailMenuCannotFollowSelectionOrSurviveReauthorization() async throws {
+        var guarded = TestFixtures.login(id: "login", name: "Bank", password: "synthetic")
+        guarded.reprompt = 1
+        let fixture = try await Self.fixture(items: [guarded, TestFixtures.login(id: "other", name: "Other")])
+        defer { fixture.harness.cleanup() }
+        let store = fixture.harness.store
+        let model = fixture.viewModel
+        let item = try #require(model.selectedItem(in: store))
+        #expect(LargeTypeRowMenu("password", item: item, store: store, model: model) == nil)
+        model.repromptPassword = Self.masterPassword
+        _ = await model.submitRepromptPassword(for: item, store: store)
+        let target = LargeTypeRowMenu.Target()
+        defer { target.menu = nil }
+        target.install(try #require(LargeTypeRowMenu("password", item: item, store: store, model: model)))
+        let menu = try #require(target.menu)
+        model.selectedItemId = "other"
+        menu.performActionForItem(at: 0)
+        #expect(model.selectedItemId == "other")
+        #expect(model.presentedLargeType(store: store) == nil)
+        model.selectedItemId = item.id
+        model.repromptPassword = Self.masterPassword
+        _ = await model.submitRepromptPassword(for: item, store: store)
+        target.install(try #require(LargeTypeRowMenu("password", item: item, store: store, model: model)))
+        menu.performActionForItem(at: 0)
+        #expect(model.presentedLargeType(store: store) == nil)
+        let beforeLock = try #require(target.menu)
+        try await store.lock()
+        try await store.unlockWithPassword(Self.masterPassword)
+        model.repromptPassword = Self.masterPassword
+        _ = await model.submitRepromptPassword(for: item, store: store)
+        #expect(model.isRevealed(item, store: store))
+        beforeLock.performActionForItem(at: 0)
+        #expect(model.presentedLargeType(store: store) == nil)
+    }
+
+    @Test
+    @MainActor
     func presentingAValueOpensABorderlessPanelHiddenFromScreenCapture() async throws {
         let fixture = try await Self.fixture()
         defer { fixture.harness.cleanup() }

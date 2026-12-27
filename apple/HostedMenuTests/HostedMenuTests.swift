@@ -25,6 +25,8 @@ final class HostedMenuTests: XCTestCase {
         }
         let forwarded = try XCTUnwrap(MenuRun(environment: app.launchEnvironment, executable: executable))
         XCTAssertEqual(forwarded.root, run.root)
+        let pasteboard = NSPasteboard(name: .init(rawValue: run.pasteboardName))
+        defer { pasteboard.releaseGlobally() }
         addTeardownBlock {
             let terminated = await MainActor.run {
                 app.terminate()
@@ -42,7 +44,7 @@ final class HostedMenuTests: XCTestCase {
         XCTAssertTrue(window.waitForExistence(timeout: 10))
         try run.report("RC_MENU window located")
         let probe = MenuProbe(run: run, app: app, window: window)
-        try probe.measure()
+        try probe.measure(pasteboard)
     }
 }
 
@@ -60,7 +62,8 @@ private struct MenuProbe {
     let app: XCUIApplication
     let window: XCUIElement
 
-    func measure() throws {
+    func measure(_ pasteboard: NSPasteboard) throws {
+        let initialChangeCount = pasteboard.changeCount
         try run.report("RC_MENU receipt checking")
         let initial = try requireFocus()
         try run.report("RC_MENU receipt received")
@@ -89,11 +92,12 @@ private struct MenuProbe {
             XCTAssertLessThan(eye.frame.maxX, copy.frame.minX)
             XCTAssertTrue(eye.isHittable)
             let eyeFrame = eye.frame
+            let copyFrame = copy.frame
             XCTAssertGreaterThan(eye.frame.minX - row.maxX, 40)
             let gap = CGPoint(x: (row.maxX + eye.frame.minX) / 2, y: row.midY)
             previous = try click("\(state)-label", at: label.center, after: previous, expectedLargeType: true)
-            previous = try click("\(state)-value", at: value.center, after: previous)
-            previous = try click("\(state)-gap", at: gap, after: previous)
+            previous = try click("\(state)-value", at: value.center, after: previous, expectedLargeType: true)
+            previous = try click("\(state)-gap", at: gap, after: previous, expectedLargeType: true)
             if state == "masked" {
                 _ = try requireFocus()
                 guard eye.isHittable, eye.frame == eyeFrame, window.frame.contains(eyeFrame) else {
@@ -102,6 +106,19 @@ private struct MenuProbe {
                 }
                 previous = try requireIdle(after: previous)
                 eye.click()
+            } else {
+                XCTAssertEqual(pasteboard.changeCount, initialChangeCount)
+                _ = try requireFocus()
+                guard copy.isHittable, copy.frame == copyFrame, window.frame.contains(copyFrame) else {
+                    try run.report("RC_MENU host unsafe-target")
+                    throw InputError.unsafeTarget
+                }
+                _ = try requireIdle(after: previous)
+                copy.click()
+                _ = try requireFocus()
+                XCTAssertGreaterThan(pasteboard.changeCount, initialChangeCount)
+                XCTAssertTrue(pasteboard.string(forType: .string) == MenuRun.password)
+                XCTAssertTrue(pasteboard.types?.contains(.init("org.nspasteboard.ConcealedType")) == true)
             }
         }
     }
@@ -458,7 +475,7 @@ private struct MenuProbe {
     }
 
     private func click(
-        _ region: String, at point: CGPoint, after previous: MenuReceipt, expectedLargeType: Bool? = nil
+        _ region: String, at point: CGPoint, after previous: MenuReceipt, expectedLargeType: Bool
     ) throws -> MenuReceipt {
         try run.report("RC_MENU \(region) checking-target")
         _ = try requireFocus()
@@ -541,9 +558,7 @@ private struct MenuProbe {
             outcome = "none"
             try run.report("RC_MENU \(region) none dispatch-complete")
         }
-        if let expectedLargeType {
-            XCTAssertEqual(outcome == "large-type", expectedLargeType)
-        }
+        XCTAssertEqual(outcome == "large-type", expectedLargeType)
         return completed
     }
 }

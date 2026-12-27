@@ -108,6 +108,34 @@ struct LargeTypeActionTests {
 
     @Test
     @MainActor
+    func detailMenusUseTheSameEligibleFieldsAcrossItems() async throws {
+        let harness = try await Self.signedInHarness(items: [
+            Self.richLogin(),
+            TestFixtures.card(id: "card", name: "Visa"),
+            TestFixtures.login(id: "api", name: "API", isApiCredential: true),
+        ])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel()
+        let cases = [
+            ("login", "totp", "TOTP Code"),
+            ("login", "field-1", "PIN"),
+            ("card", "card-number", "Number"),
+            ("card", "card-code", "Security Code"),
+            ("api", "password", "Credential"),
+        ]
+        for (id, field, label) in cases {
+            model.selectedItemId = id
+            let item = try Self.item(id, in: store)
+            let command = try #require(LargeTypeRowMenu(field, item: item, store: store, model: model))
+            command.perform()
+            #expect(model.presentedLargeType(store: store)?.label == label)
+            model.dismissLargeType()
+        }
+    }
+
+    @Test
+    @MainActor
     func aNonRepromptItemPresentsTheValueAtOnce() async throws {
         let harness = try await Self.signedInHarness(items: [Self.richLogin()])
         defer { harness.cleanup() }

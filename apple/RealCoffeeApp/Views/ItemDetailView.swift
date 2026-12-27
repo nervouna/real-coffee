@@ -1,3 +1,4 @@
+import AppKit
 import RealCoffeeKit
 import SwiftUI
 
@@ -825,12 +826,84 @@ private extension View {
         store: VaultStore,
         splitViewModel: VaultSplitViewModel
     ) -> some View {
-        contextMenu {
-            if let field = splitViewModel.largeTypeField(id: fieldId, of: item) {
-                Button("Show in Large Type") {
-                    splitViewModel.showInLargeType(field, of: item, store: store)
+        let command = LargeTypeRowMenu(fieldId, item: item, store: store, model: splitViewModel)
+        return contentShape(Rectangle())
+            .contextMenu {
+                if let command {
+                    Button(LargeTypeRowMenu.title, action: command.perform)
                 }
             }
+            .overlay {
+                if let command {
+                    command.accessibilityHidden(true)
+                }
+            }
+    }
+}
+
+@MainActor
+struct LargeTypeRowMenu: NSViewRepresentable {
+    static let title = "Show in Large Type"
+    let perform: @MainActor () -> Void
+
+    init?(_ fieldId: String, item: FfiVaultItem, store: VaultStore, model: VaultSplitViewModel) {
+        guard store.status == .unlocked, model.selectedItemId == item.id,
+              model.isRevealed(item, store: store), model.largeTypeField(id: fieldId, of: item) != nil else {
+            return nil
+        }
+        let itemId = item.id
+        let revision = item.revisionDate
+        let session = store.sessionEpoch
+        let detail = model.detailRevealEpoch
+        perform = {
+            guard store.status == .unlocked, store.sessionEpoch == session, model.detailRevealEpoch == detail,
+                  let current = model.selectedItem(in: store), current.id == itemId, current.revisionDate == revision,
+                  let field = model.largeTypeField(id: fieldId, of: current) else {
+                return
+            }
+            model.showInLargeType(field, of: current, store: store)
+        }
+    }
+
+    func makeNSView(context: Context) -> Target {
+        Target()
+    }
+
+    func updateNSView(_ nsView: Target, context: Context) {
+        nsView.install(self)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Target, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite,
+              let height = proposal.height, height.isFinite else {
+            return nil
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    final class Target: NSView {
+        static func accepts(_ type: NSEvent.EventType, modifiers: NSEvent.ModifierFlags) -> Bool {
+            type == .rightMouseDown || (type == .leftMouseDown && modifiers.contains(.control))
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let window, let event = window.currentEvent, event.window === window,
+                  Self.accepts(event.type, modifiers: event.modifierFlags) else {
+                return nil
+            }
+            return super.hitTest(point)
+        }
+
+        func install(_ command: LargeTypeRowMenu) {
+            let menu = NSMenu()
+            let item = menu.addItem(withTitle: LargeTypeRowMenu.title, action: #selector(show(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = command
+            self.menu = menu
+        }
+
+        @objc private func show(_ sender: NSMenuItem) {
+            (sender.representedObject as? LargeTypeRowMenu)?.perform()
         }
     }
 }

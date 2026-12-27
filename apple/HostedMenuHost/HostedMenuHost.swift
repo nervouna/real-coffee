@@ -44,6 +44,7 @@ final class HostedMenuHost: NSObject, NSApplicationDelegate {
             environment: environment,
             keychainStore: KeychainStore(environment: environment, backend: TestKeychainBackend()),
             biometricAuthenticator: TestBiometricAuthenticator(available: false),
+            clipboardService: ClipboardService(pasteboard: NSPasteboard(name: .init(rawValue: run.pasteboardName))),
             engine: engine,
             engineFactory: { _, _, _, _ in engine },
             credentialIdentitySyncService: CredentialIdentitySyncService(store: RecordingCredentialIdentityStore())
