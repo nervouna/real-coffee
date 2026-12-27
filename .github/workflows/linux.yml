@@ -96,3 +96,17 @@ jobs:
       - name: Confirm current revision
         if: always()
         run: python3 scripts/hosted.py revision
+
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - name: Build and verify the unsigned Arch prototype in disposable roots
+        run: ./scripts/deadline 2520 -- python3 -Bu linux/arch/verify.py
+      - name: Confirm current revision
+        if: always()
+        run: python3 scripts/hosted.py revision

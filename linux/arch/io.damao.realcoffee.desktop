@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Real Coffee Prototype
+Comment=Signed-out preview for Wayland
+Exec=/usr/bin/real-coffee-prototype
+Icon=system-lock-screen-symbolic
+Terminal=false
+Categories=System;Security;
