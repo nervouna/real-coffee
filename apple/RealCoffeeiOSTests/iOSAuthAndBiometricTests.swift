@@ -326,6 +326,57 @@ struct iOSAuthAndBiometricTests {
 
     @Test
     @MainActor
+    func queuedTwoFactorSubmissionCannotCrossAccountsOrSurviveDismissal() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.requireTwoFactorOnFirstSignIn = true
+        let auth = AuthViewModel()
+        auth.email = "alice@example.com"
+        auth.masterPassword = harness.engine.expectedMasterPassword
+        await auth.signIn(store: harness.store)
+        let signIn = iOSSignInView(
+            store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults
+        )
+        auth.twoFactorCode = "123456"
+        let originalServer = auth.serverUrl
+        let originalEmail = auth.email
+        let firstAttempt = iOSTwoFactorSubmission(auth)
+        let differentAccount = try #require(firstAttempt)
+        auth.email = "bob@example.com"
+        await differentAccount.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
+        #expect(harness.engine.lastTwoFactorCode == nil)
+        #expect(auth.twoFactorCode.isEmpty)
+        #expect(harness.store.status == .signedOut)
+
+        auth.email = originalEmail
+        auth.twoFactorCode = "123456"
+        let secondAttempt = iOSTwoFactorSubmission(auth)
+        let differentServer = try #require(secondAttempt)
+        auth.serverUrl = "https://other.example"
+        await differentServer.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
+        #expect(harness.engine.lastTwoFactorCode == nil)
+        #expect(auth.twoFactorCode.isEmpty)
+        #expect(harness.store.status == .signedOut)
+
+        auth.serverUrl = originalServer
+        auth.twoFactorCode = "123456"
+        let thirdAttempt = iOSTwoFactorSubmission(auth)
+        let dismissed = try #require(thirdAttempt)
+        signIn.twoFactorPresentation.wrappedValue = false
+        let shouldRefocus = await dismissed.perform(
+            store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults
+        )
+        #expect(!shouldRefocus)
+        #expect(harness.engine.lastTwoFactorCode == nil)
+        #expect(!auth.isTwoFactorSheetPresented)
+        #expect(auth.twoFactorChallenge == nil)
+        #expect(auth.twoFactorCode.isEmpty)
+        #expect(auth.errorMessage == nil)
+        #expect(harness.store.status == .signedOut)
+    }
+
+    @Test
+    @MainActor
     func twoFactorSubmitRespectsLoadingGuardAndSavesRememberedAccountWhenUnlocked() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }
@@ -356,8 +407,10 @@ struct iOSAuthAndBiometricTests {
         let sixthDigit = Task {
             await attempt.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
         }
-        await verify.value
-        await sixthDigit.value
+        let verifyShouldRefocus = await verify.value
+        let sixthDigitShouldRefocus = await sixthDigit.value
+        #expect(!verifyShouldRefocus)
+        #expect(!sixthDigitShouldRefocus)
         #expect(harness.store.status == .unlocked)
         #expect(harness.engine.syncCallCount == 1)
         #expect(harness.engine.lastRememberFlag == false)

@@ -57,6 +57,17 @@ struct iOSSignInView: View {
         }
     }
 
+    var twoFactorPresentation: Binding<Bool> {
+        Binding(
+            get: { authViewModel.isTwoFactorSheetPresented },
+            set: { presented in
+                if !presented {
+                    authViewModel.cancelTwoFactor()
+                }
+            }
+        )
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -157,7 +168,7 @@ struct iOSSignInView: View {
             }
             .navigationTitle("Sign In")
             .navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $authViewModel.isTwoFactorSheetPresented) {
+            .sheet(isPresented: twoFactorPresentation) {
                 iOSTwoFactorChallengeSheet(
                     store: store,
                     authViewModel: authViewModel,
@@ -214,7 +225,9 @@ struct iOSSignInView: View {
     }
 }
 
-struct iOSTwoFactorSubmission: Equatable {
+struct iOSTwoFactorSubmission {
+    private let serverUrl: String
+    private let email: String
     private let challenge: FfiTwoFactorChallenge
     private let provider: FfiTwoFactorProvider
     private let code: String
@@ -224,6 +237,8 @@ struct iOSTwoFactorSubmission: Equatable {
         guard auth.isTwoFactorSheetPresented, !auth.isLoading, let challenge = auth.twoFactorChallenge else {
             return nil
         }
+        serverUrl = auth.serverUrl
+        email = auth.email
         self.challenge = challenge
         provider = auth.selectedTwoFactorProvider
         code = auth.twoFactorCode
@@ -233,14 +248,31 @@ struct iOSTwoFactorSubmission: Equatable {
     }
 
     @MainActor
-    func perform(store: VaultStore, authViewModel: AuthViewModel, userDefaults: UserDefaults) async {
-        guard self == Self(authViewModel) else { return }
+    @discardableResult
+    func perform(store: VaultStore, authViewModel: AuthViewModel, userDefaults: UserDefaults) async -> Bool {
+        guard let current = Self(authViewModel) else { return false }
+        guard current.challenge == challenge, current.provider == provider, current.code == code else {
+            return false
+        }
+        guard current.serverUrl == serverUrl, current.email == email else {
+            authViewModel.twoFactorCode = ""
+            return false
+        }
         await authViewModel.submitTwoFactor(store: store)
+        guard authViewModel.serverUrl == serverUrl, authViewModel.email == email,
+              authViewModel.selectedTwoFactorProvider == provider else {
+            return false
+        }
         if store.status == .unlocked {
             authViewModel.saveRememberedAccount(to: userDefaults)
-        } else if authViewModel.isTwoFactorSheetPresented, authViewModel.errorMessage != nil {
-            authViewModel.twoFactorCode = ""
+            return false
         }
+        guard authViewModel.isTwoFactorSheetPresented, authViewModel.twoFactorCode == code,
+              authViewModel.errorMessage != nil else {
+            return false
+        }
+        authViewModel.twoFactorCode = ""
+        return true
     }
 }
 
@@ -248,7 +280,7 @@ struct iOSTwoFactorChallengeSheet: View {
     @Bindable var store: VaultStore
     @Bindable var authViewModel: AuthViewModel
     let userDefaults: UserDefaults
-    @State private var submission: iOSTwoFactorSubmission?
+    @State private var submissionQueued = false
     @FocusState private var codeFocused: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -277,7 +309,7 @@ struct iOSTwoFactorChallengeSheet: View {
     }
 
     private var isSubmitting: Bool {
-        submission != nil || authViewModel.isLoading
+        submissionQueued || authViewModel.isLoading
     }
 
     private var code: Binding<String> {
@@ -285,7 +317,8 @@ struct iOSTwoFactorChallengeSheet: View {
         return Binding {
             authViewModel.twoFactorCode
         } set: { input in
-            guard !isSubmitting, provider == authViewModel.selectedTwoFactorProvider else { return }
+            guard authViewModel.isTwoFactorSheetPresented, !isSubmitting,
+                  provider == authViewModel.selectedTwoFactorProvider else { return }
             let filtered = Self.filteredCode(input, for: provider)
             guard authViewModel.twoFactorCode != filtered else { return }
             authViewModel.twoFactorCode = filtered
@@ -327,7 +360,7 @@ struct iOSTwoFactorChallengeSheet: View {
                     if availableProviders.count > 1 {
                         Picker("Method", selection: Binding(
                             get: { authViewModel.selectedTwoFactorProvider },
-                            set: selectProvider
+                            set: { selectProvider($0) }
                         )) {
                             ForEach(availableProviders, id: \.self) { provider in
                                 Text(AuthViewModel.providerDisplayName(provider)).tag(provider)
@@ -428,12 +461,14 @@ struct iOSTwoFactorChallengeSheet: View {
     }
 
     private func submitTwoFactor() {
-        guard submission == nil, let attempt = iOSTwoFactorSubmission(authViewModel) else { return }
-        submission = attempt
+        guard !submissionQueued, let attempt = iOSTwoFactorSubmission(authViewModel) else { return }
+        submissionQueued = true
         Task {
-            await attempt.perform(store: store, authViewModel: authViewModel, userDefaults: userDefaults)
-            submission = nil
-            if authViewModel.isTwoFactorSheetPresented, authViewModel.errorMessage != nil {
+            let shouldRefocus = await attempt.perform(
+                store: store, authViewModel: authViewModel, userDefaults: userDefaults
+            )
+            submissionQueued = false
+            if shouldRefocus {
                 codeFocused = true
             }
         }

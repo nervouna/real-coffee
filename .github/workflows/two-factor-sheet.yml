@@ -107,6 +107,8 @@ jobs:
               "unable to resolve", "linker command failed", "Undefined symbols", "failed to launch",
               "failed to install", "failed to build", "building for", "timed out", "crashed",
               "SwiftCompile", "SwiftEmitModule", "SwiftDriver", "signal", "segmentation fault",
+              "Stack dump", "SmallVector", "swift-frontend", "failed to produce diagnostic",
+              "submit a bug report", "SILGen", "constraint solver", "nonzero exit code",
               "crash", "unable to boot", "early exit", "unexpected exit", "abort", "terminated",
               "cannot be opened", "could not cast", "main actor", "swift runtime", "bad access",
               "unable to run", "never began", "not executable", "failed to initialize", "not launched",
@@ -138,6 +140,8 @@ jobs:
               record("test", str(failure))
           if errors or failures or outcome(tests) != "passed":
               for line in log.splitlines():
+                  if re.search(r"Stack dump|SmallVector|submit a bug report|While (?:evaluating|running|type-checking|emitting)", line, re.I):
+                      record("compiler", line)
                   if re.search(r"error:|failed|crashed|signal [0-9]|unexpected|in expansion of macro|timed out|dyld\[", line, re.I):
                       record("console", line)
               for line in log.partition("Testing failed:")[2].split("** TEST FAILED **")[0].splitlines():
