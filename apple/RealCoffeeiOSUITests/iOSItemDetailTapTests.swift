@@ -7,10 +7,17 @@ final class iOSItemDetailTapTests: XCTestCase {
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments = ["-rcUITestFixture"]
-        app.launch()
     }
 
-    private func openItem(_ name: String) {
+    private func openItem(_ name: String, fixture: String? = nil) {
+        if let fixture {
+            app.launchArguments.append("-rcDetail-\(fixture)")
+        }
+        app.launch()
+        selectItem(name)
+    }
+
+    private func selectItem(_ name: String) {
         let row = app.cells.containing(.staticText, identifier: name).element
         XCTAssertTrue(row.waitForExistence(timeout: 20))
         XCTAssertTrue(row.isHittable)
@@ -188,5 +195,212 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertTrue(app.staticTexts[type].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1)
         XCTAssertEqual(app.staticTexts.matching(identifier: type).count, 1)
+    }
+}
+
+extension iOSItemDetailTapTests {
+    private func date(_ prefix: String) -> XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", prefix)).firstMatch
+    }
+
+    private func assertNoExtraRows() {
+        XCTAssertFalse(app.cells.containing(.staticText, identifier: "Login").firstMatch.exists)
+        for heading in ["Credentials", "Details", "Websites"] {
+            XCTAssertFalse(app.staticTexts[heading].exists)
+            XCTAssertFalse(app.otherElements[heading].exists)
+        }
+        XCTAssertFalse(app.buttons["Move to Trash"].exists)
+        XCTAssertFalse(app.buttons["Copy"].exists)
+        XCTAssertFalse(app.buttons["Open"].exists)
+    }
+
+    private func assertSignInFields() -> CGRect {
+        let bar = app.navigationBars["Northwind"]
+        let username = app.buttons["Username"]
+        let password = app.buttons["Password"]
+        let reveal = app.buttons["Reveal"]
+        XCTAssertTrue(username.waitForExistence(timeout: 10))
+        assertNameAndTypeOnce(name: "Northwind", type: "Login")
+        XCTAssertFalse(bar.staticTexts["Northwind"].exists)
+        XCTAssertTrue(app.staticTexts["Personal"].exists)
+        XCTAssertLessThan(bar.buttons["Add to Favorites"].frame.midX, bar.buttons["Edit"].frame.midX)
+        XCTAssertLessThan(bar.buttons["Edit"].frame.midX, bar.buttons["More"].frame.midX)
+        XCTAssertEqual(username.value as? String, "avery.chen")
+        XCTAssertEqual(password.value as? String, "hidden")
+        XCTAssertFalse(app.staticTexts["vK9#mQ2$xL7!pR4&wZ8^nB3*"].exists)
+        XCTAssertTrue(reveal.isHittable)
+        XCTAssertGreaterThanOrEqual(reveal.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(reveal.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(reveal.frame.minX, password.frame.maxX)
+        XCTAssertLessThanOrEqual(reveal.frame.maxX, app.frame.maxX - 16)
+        XCTAssertEqual(username.frame.minX, 35, accuracy: 2)
+        XCTAssertEqual(password.frame.minX, username.frame.minX, accuracy: 1)
+        XCTAssertEqual(password.frame.midY - username.frame.midY, 66, accuracy: 3)
+        assertNoExtraRows()
+        return username.frame
+    }
+
+    func testPopulatedAndMinimalLoginsKeepTheSameHeadingAndInitialFields() {
+        openItem("Northwind", fixture: "populated")
+        let first = assertSignInFields()
+        let code = app.buttons["Verification Code"]
+        XCTAssertTrue(code.isHittable)
+        let spoken = code.value as? String
+        XCTAssertNotNil(spoken?.range(of: #"^\d{3} \d{3}, ([1-9]|[12]\d|30) seconds? remaining$"#, options: .regularExpression))
+        let website = app.buttons["Website"]
+        XCTAssertEqual(website.value as? String, "https://northwind.example")
+        XCTAssertEqual(code.frame.midY - app.buttons["Password"].frame.midY, 66, accuracy: 4)
+        XCTAssertEqual(website.frame.midY - code.frame.midY, 82, accuracy: 4)
+        let updated = date("Updated ")
+        let created = date("Created ")
+        XCTAssertEqual(website.frame.minX, first.minX, accuracy: 1)
+        XCTAssertEqual(updated.frame.minX, first.minX, accuracy: 1)
+        XCTAssertEqual(created.frame.minX, first.minX, accuracy: 1)
+        XCTAssertEqual(updated.frame.minY - website.frame.maxY, 21, accuracy: 3)
+        XCTAssertGreaterThan(created.frame.minY, updated.frame.minY)
+        XCTAssertFalse(date("Created and updated ").exists)
+
+        app.terminate()
+        app.launchArguments = ["-rcUITestFixture"]
+        openItem("Northwind", fixture: "minimal")
+        let second = assertSignInFields()
+        XCTAssertEqual(first.minY, second.minY, accuracy: 1)
+        XCTAssertEqual(first.minX, second.minX, accuracy: 1)
+        XCTAssertFalse(app.buttons["Verification Code"].exists)
+        XCTAssertFalse(app.buttons["Website"].exists)
+        XCTAssertFalse(app.buttons["Notes"].exists)
+        XCTAssertFalse(date("Updated ").exists)
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Created '")).count, 1)
+        let combined = date("Created and updated ")
+        XCTAssertTrue(combined.exists)
+        XCTAssertEqual(combined.frame.minX, second.minX, accuracy: 1)
+        XCTAssertEqual(combined.frame.minY - app.buttons["Password"].frame.maxY, 21, accuracy: 3)
+    }
+
+    func testLongHeadingAndNotesScrollWithoutEmptySignInOrWebsiteRows() {
+        let name = "Northwind design and engineering shared services in Singapore"
+        openItem(name, fixture: "long")
+        let heading = app.staticTexts[name]
+        XCTAssertGreaterThan(heading.frame.height, 40)
+        XCTAssertFalse(app.staticTexts["Personal"].exists)
+        XCTAssertFalse(app.buttons["Username"].exists)
+        XCTAssertFalse(app.buttons["Password"].exists)
+        XCTAssertFalse(app.buttons["Verification Code"].exists)
+        assertNoExtraRows()
+        let websites = app.buttons.matching(identifier: "Website")
+        XCTAssertEqual(websites.count, 2)
+        let first = websites.element(boundBy: 0)
+        let second = websites.element(boundBy: 1)
+        XCTAssertEqual(first.value as? String, "https://northwind.example")
+        XCTAssertEqual(second.value as? String, "ssh://build.example.com")
+        XCTAssertEqual(first.frame.minY - app.staticTexts["Login"].frame.maxY, 27, accuracy: 5)
+        XCTAssertEqual(second.frame.midY - first.frame.midY, 66, accuracy: 3)
+        XCTAssertTrue(second.isHittable)
+        second.tap()
+        XCTAssertTrue(app.staticTexts["URL copied"].waitForExistence(timeout: 5))
+        let notes = app.buttons["Notes"]
+        XCTAssertEqual(notes.frame.minX, first.frame.minX, accuracy: 1)
+        XCTAssertGreaterThan(notes.frame.minY, second.frame.maxY)
+        XCTAssertFalse(app.navigationBars[name].staticTexts[name].exists)
+        app.swipeUp()
+        XCTAssertTrue(app.navigationBars[name].staticTexts[name].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1)
+        let footer = date("Created and updated ")
+        for _ in 0..<6 where !footer.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(footer.isHittable)
+        XCTAssertEqual(footer.frame.minX, notes.frame.minX, accuracy: 1)
+        XCTAssertEqual(footer.frame.minY - notes.frame.maxY, 21, accuracy: 3)
+    }
+
+    func testPasswordTapAndLongPressKeepTheValueMaskedOutsideLargeType() {
+        openItem("Fixture Login")
+        let password = app.buttons["Password"]
+        XCTAssertTrue(password.waitForExistence(timeout: 10))
+        password.tap()
+        XCTAssertTrue(app.staticTexts["Password copied"].waitForExistence(timeout: 5))
+        XCTAssertEqual(password.value as? String, "hidden")
+        password.press(forDuration: 1)
+        let show = app.buttons["Show in Large Type"]
+        XCTAssertTrue(show.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Copy"].exists)
+        show.tap()
+        let largeType = app.navigationBars["Password"]
+        XCTAssertTrue(largeType.waitForExistence(timeout: 5))
+        largeType.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["Reveal"].waitForExistence(timeout: 5))
+        XCTAssertEqual(password.value as? String, "hidden")
+    }
+
+    private func assertProtectedFieldsAreAbsent() {
+        XCTAssertTrue(app.secureTextFields["Master Password"].waitForExistence(timeout: 10))
+        for name in ["Username", "Password", "Verification Code", "Website", "Reveal", "Hide", "Edit"] {
+            XCTAssertFalse(app.buttons[name].exists)
+        }
+        for value in ["avery.chen", "vK9#mQ2$xL7!pR4&wZ8^nB3*", "https://northwind.example"] {
+            let exposes = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", value, value)
+            XCTAssertFalse(app.descendants(matching: .any).matching(exposes).firstMatch.exists)
+        }
+        XCTAssertFalse(date("Updated ").exists)
+        XCTAssertFalse(date("Created ").exists)
+    }
+
+    private func requestTrash() {
+        app.navigationBars["Northwind"].buttons["More"].tap()
+        let trash = app.buttons["Move to Trash"].firstMatch
+        XCTAssertTrue(trash.waitForExistence(timeout: 5))
+        trash.tap()
+        XCTAssertTrue(app.staticTexts["You can restore it from Trash."].waitForExistence(timeout: 5))
+    }
+
+    func testGatedDetailAllowsTrashCancellationWithoutEditAndClearsRevealsOnLeaving() {
+        openItem("Northwind", fixture: "gated")
+        assertProtectedFieldsAreAbsent()
+        requestTrash()
+        app.buttons["Cancel"].tap()
+        assertProtectedFieldsAreAbsent()
+        let field = app.secureTextFields["Master Password"]
+        field.tap()
+        field.typeText("MasterPassword!2026")
+        app.buttons["Unlock"].tap()
+        let reveal = app.buttons["Reveal"]
+        XCTAssertTrue(reveal.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Verification Code"].exists)
+        XCTAssertTrue(date("Created ").exists)
+        XCTAssertTrue(app.buttons["Edit"].exists)
+        reveal.tap()
+        XCTAssertTrue(app.staticTexts["vK9#mQ2$xL7!pR4&wZ8^nB3*"].waitForExistence(timeout: 5))
+        app.navigationBars["Northwind"].buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Vault"].waitForExistence(timeout: 10))
+        selectItem("Northwind")
+        assertProtectedFieldsAreAbsent()
+    }
+
+    func testMoreConfirmsTrashAndSeparatesRestoreFromPermanentDeletion() {
+        openItem("Northwind", fixture: "minimal")
+        XCTAssertFalse(app.buttons["Move to Trash"].exists)
+        requestTrash()
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.navigationBars["Northwind"].buttons["Edit"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["In Trash"].exists)
+        requestTrash()
+        app.buttons["Move to Trash"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["In Trash"].waitForExistence(timeout: 10))
+        XCTAssertTrue(date("Deleted ").exists)
+        XCTAssertFalse(app.buttons["Edit"].exists)
+        let more = app.navigationBars["Northwind"].buttons["More"]
+        more.tap()
+        XCTAssertFalse(app.buttons["Move to Trash"].exists)
+        app.buttons["Delete Permanently"].tap()
+        let warning = app.staticTexts["This item will be permanently removed and cannot be recovered."]
+        XCTAssertTrue(warning.waitForExistence(timeout: 5))
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.staticTexts["In Trash"].exists)
+        more.tap()
+        app.buttons["Restore Item"].tap()
+        XCTAssertTrue(app.navigationBars["Northwind"].buttons["Edit"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["In Trash"].exists)
+        XCTAssertFalse(date("Deleted ").exists)
     }
 }
