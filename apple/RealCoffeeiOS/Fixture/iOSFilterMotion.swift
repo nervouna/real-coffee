@@ -24,6 +24,7 @@ final class iOSFilterMotion {
         case unseen, edge, awaitingTransition, unavailable
     }
 
+    let pan = iOSFilterPan()
     private var timing = Timing.before
     private var reveals = Set<Timing>()
     private var baseline = Baseline.unseen
@@ -114,7 +115,7 @@ struct iOSFilterMotionObservation: ViewModifier {
                         atEdge: Self.atEdge(context.geometry)
                     )
                 }
-                .accessibilityLabel(Text(verbatim: observation.label))
+                .accessibilityLabel(Text(verbatim: "\(observation.label) pan \(observation.pan.label)"))
         } else {
             content
         }
