@@ -39,16 +39,30 @@ for _ in {1..100}; do
 done
 [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
 
+tests=(
+    samples_require_an_explicit_test_session
+    core_search_filters_by_login_and_website
+    clearing_a_session_rejects_outstanding_results
+    wayland_search_selection_lock_close_and_fresh_launch
+)
 log="$XDG_RUNTIME_DIR/tests.log"
+errors="$XDG_RUNTIME_DIR/tests.err"
 status=0
-./scripts/deadline 180 -- cargo test --manifest-path linux/Cargo.toml --locked -- --test-threads=1 >"$log" 2>&1 || status=$?
+./scripts/deadline 180 -- cargo test --manifest-path linux/Cargo.toml --locked -- --test-threads=1 >"$log" 2>"$errors" || status=$?
 if [[ "$status" != 0 ]]; then
-    grep -Eo 'src/(tests|main)\.rs:[0-9]+:[0-9]+' "$log" | sort -u || true
+    for test in "${tests[@]}"; do
+        if grep -Fq "test tests::$test ..." "$log" && ! grep -Fxq "test tests::$test ... ok" "$log"; then
+            echo "No pass recorded for tests::$test"
+        fi
+    done
+    grep -hEo 'src/(tests|main)\.rs:[0-9]+:[0-9]+|signal: [0-9]+|^Error: "(Wayland startup failed|Registration failed|Window did not reach the expected state|No fixture session|Missing login|Filter returned no row)"$' "$log" "$errors" | sort -u || true
+    if grep -Eq '^error: (could not compile|linking )' "$errors"; then
+        echo "Test build failed"
+    fi
     echo "Wayland test run failed with exit $status"
     exit "$status"
 fi
-for test in samples_require_an_explicit_test_session core_search_filters_by_login_and_website \
-    clearing_a_session_rejects_outstanding_results wayland_search_selection_lock_close_and_fresh_launch; do
+for test in "${tests[@]}"; do
     grep -Fx "test tests::$test ... ok" "$log"
 done
 grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s$' "$log"
