@@ -25,7 +25,7 @@ fn core_search_filters_by_login_and_website() {
     assert_eq!(vault.search("").len(), 3);
     let matches = vault.search("riley atlas.example");
     assert_eq!(matches.len(), 1);
-    assert!(matches[0].name == "Atlas");
+    assert_eq!(matches[0].name, "Atlas");
     assert!(vault.search("no-such-login").is_empty());
 }
 
@@ -113,14 +113,14 @@ fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
     view.search.emit_activate();
     assert!(focus_in(&window, &row));
     assert!(view.list.selected_row().is_some());
-    assert!(view.name.text() == "Atlas");
-    assert!(view.username.text() == "riley");
-    assert!(view.site.text() == "https://atlas.example");
+    assert_eq!(view.name.text(), "Atlas");
+    assert_eq!(view.username.text(), "riley");
+    assert_eq!(view.site.text(), "https://atlas.example");
     assert!(excludes_marker(window.upcast_ref(), marker));
     let pending = view.vault.borrow().search("");
     if lock_first {
         view.lock.emit_clicked();
-        assert!(view.status.text() == "Vault locked");
+        assert_eq!(view.status.text(), "Vault locked");
         check_cleared(&view);
     } else {
         window.close();
@@ -146,7 +146,7 @@ fn wayland_search_selection_lock_close_and_fresh_launch() -> Check {
     check_test_session(&app, false)?;
     let (window, view) = present(&app, Vault::new(Mode::SignedOut));
     wait_until(|| window.is_mapped())?;
-    assert!(view.status.text() == "Signed out");
+    assert_eq!(view.status.text(), "Signed out");
     check_cleared(&view);
     window.close();
     wait_until(|| !window.is_mapped())
