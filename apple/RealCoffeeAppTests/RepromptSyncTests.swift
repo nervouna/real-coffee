@@ -459,11 +459,19 @@ struct RepromptSyncTests {
         #expect(vm.pendingReprompt == nil)
         let empty = harness.pasteboard.string(forType: .string) == nil
         #expect(empty)
+        if case .storeSwitch = interruption {
+            #expect(vm.isPresented)
+            #expect(!vm.hasInvalidatedReprompt)
+        } else {
+            expectRetiredPrompt(vm, store: store)
+        }
         if case .signOut = interruption {
             #expect(store.status == .signedOut)
             return
         }
         #expect(store.status == .unlocked)
+        await vm.prepareForPresentation(store: store)
+        vm.selectedItemId = "one"
         #expect(!vm.copyPrimarySecret(store: store))
         vm.repromptPassword = harness.engine.expectedMasterPassword
         #expect(await vm.submitRepromptPassword(store: store))
@@ -472,6 +480,123 @@ struct RepromptSyncTests {
         vm.selectedItemId = "other"
         vm.selectedItemId = "one"
         #expect(vm.pendingReprompt == nil)
+    }
+
+    private func expectRetiredPrompt(
+        _ vm: QuickAccessViewModel,
+        store: VaultStore,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        #expect(!vm.isPresented, sourceLocation: sourceLocation)
+        #expect(vm.hasInvalidatedReprompt, sourceLocation: sourceLocation)
+        #expect(vm.repromptPassword.isEmpty, sourceLocation: sourceLocation)
+        #expect(vm.inputTarget(.search, in: store) == nil, sourceLocation: sourceLocation)
+        #expect(vm.inputTarget(.password, in: store) == nil, sourceLocation: sourceLocation)
+        vm.updateSearchQuery(UUID().uuidString, in: store)
+        #expect(vm.searchQuery.isEmpty, sourceLocation: sourceLocation)
+    }
+
+    @Test(arguments: [false, true])
+    func staleSubmissionCannotTurnAQueuedCredentialIntoSearchText(_ biometric: Bool) async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let vm = QuickAccessViewModel()
+        var dismissals = 0
+        vm.onDismiss = {
+            dismissals += 1
+            vm.handleDidDismiss()
+        }
+        defer { vm.onDismiss = nil }
+        await vm.prepareForPresentation(store: store)
+        vm.selectedItemId = "one"
+        let search = try #require(vm.inputTarget(.search, in: store))
+        #expect(!vm.copyPrimarySecret(store: store))
+        vm.repromptPassword = harness.engine.expectedMasterPassword
+        let password = try #require(vm.inputTarget(.password, in: store))
+        let generation = vm.repromptGeneration
+        harness.engine.storedItems[0].favorite.toggle()
+        try store.reloadItemsFromSharedStorage()
+        #expect(!vm.isCurrent(search, store: store))
+        #expect(!vm.isCurrent(password, store: store))
+        #expect(vm.inputTarget(.search, in: store) == nil)
+        let copied: Bool
+        if biometric {
+            copied = await vm.submitRepromptBiometrics(store: store)
+        } else {
+            copied = await vm.submitRepromptPassword(store: store)
+        }
+        #expect(!copied)
+        #expect(dismissals == 1)
+        expectRetiredPrompt(vm, store: store)
+        #expect(harness.engine.verifyMasterPasswordCallCount == 0)
+        #expect(harness.keychainBackend.biometryOnlyReadReasons.isEmpty)
+        await vm.prepareForPresentation(store: store)
+        vm.selectedItemId = "one"
+        vm.updateSearchQuery(UUID().uuidString, in: store, from: search)
+        #expect(vm.searchQuery.isEmpty)
+        #expect(vm.inputTarget(.search, in: store) != nil)
+        #expect(!vm.copyPrimarySecret(store: store))
+        let fresh = try #require(vm.inputTarget(.password, in: store))
+        vm.dismissInvalidatedReprompt(generation: generation)
+        #expect(vm.isCurrent(fresh, store: store))
+        #expect(dismissals == 1)
+    }
+
+    @Test
+    func aRowSwitchDuringAPromptDismissesWithoutActingOrRefocusing() async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let vm = QuickAccessViewModel()
+        await vm.prepareForPresentation(store: store)
+        vm.selectedItemId = "one"
+        #expect(!vm.performPrimaryAction(store: store))
+        vm.repromptPassword = UUID().uuidString
+        let row = try #require(vm.rowTarget(for: "other", store: store))
+        vm.selectRow(row, store: store, performPrimary: true)
+        expectRetiredPrompt(vm, store: store)
+        let empty = harness.pasteboard.string(forType: .string) == nil
+        #expect(empty)
+    }
+
+    @Test
+    func footerActionsNeverFollowANewImplicitFirstResult() async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let vm = QuickAccessViewModel()
+        var opens = 0
+        vm.onOpenInMainWindow = { _ in opens += 1 }
+        vm.onOpenMainWindow = { opens += 1 }
+        harness.engine.storedItems = []
+        try store.reloadItemsFromSharedStorage()
+        await vm.prepareForPresentation(store: store)
+        #expect(vm.selectedItemId == nil)
+        let first = TestFixtures.login(id: "first", name: "Zulu", totp: String(repeating: "A", count: 16))
+        harness.engine.storedItems = [first]
+        try store.reloadItemsFromSharedStorage()
+        let initial = try #require(vm.selectedItem(in: store))
+        let target = try #require(vm.rowTarget(for: initial.id, store: store))
+        let other = TestFixtures.login(id: "other", name: "Alpha", totp: String(repeating: "B", count: 16))
+        harness.engine.storedItems.insert(other, at: 0)
+        try store.reloadItemsFromSharedStorage()
+        store.recordUsage(for: other.id)
+        let effective = try #require(vm.selectedItem(in: store))
+        #expect(effective.id == "other")
+        #expect(vm.selectedItemId == nil)
+        #expect(vm.isCurrent(target, store: store))
+        #expect(!vm.copyUsernameOrLabel(store: store, target: target))
+        #expect(!vm.copyPrimarySecret(store: store, target: target))
+        #expect(!vm.copyTotp(store: store, target: target))
+        #expect(!vm.performPrimaryAction(store: store, target: target))
+        #expect(!vm.openSelectedInMainWindow(store: store, target: target))
+        #expect(opens == 0)
+        let empty = harness.pasteboard.string(forType: .string) == nil
+        #expect(empty)
+        #expect(vm.isPresented)
+        let current = try #require(vm.rowTarget(for: effective.id, store: store))
+        #expect(vm.copyPrimarySecret(store: store, target: current))
     }
 
     @Test

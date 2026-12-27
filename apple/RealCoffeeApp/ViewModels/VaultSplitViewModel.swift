@@ -18,25 +18,24 @@ enum VaultSidebarSection: Hashable, Sendable, Identifiable {
     var id: Self { self }
 }
 
-enum ItemEditorMode: Identifiable {
-    case create(FfiCipherType)
-    case createApiCredential
-    case edit(FfiVaultItem, access: VaultDetailAccess? = nil)
+struct ItemEditorMode: Identifiable {
+    let id: String
+    let draft: ItemEditorViewModel
+    let access: VaultDetailAccess?
 
-    var access: VaultDetailAccess? {
-        guard case .edit(_, let access) = self else { return nil }
-        return access
+    @MainActor
+    static func create(_ type: FfiCipherType) -> Self {
+        Self(id: "create-\(type)", draft: ItemEditorViewModel(creating: type), access: nil)
     }
 
-    var id: String {
-        switch self {
-        case .create(let cipherType):
-            return "create-\(String(describing: cipherType))"
-        case .createApiCredential:
-            return "create-api-credential"
-        case .edit(let item, _):
-            return "edit-\(item.id)"
-        }
+    @MainActor
+    static var createApiCredential: Self {
+        Self(id: "create-api-credential", draft: ItemEditorViewModel(creatingApiCredential: nil), access: nil)
+    }
+
+    @MainActor
+    static func edit(_ item: FfiVaultItem, access: VaultDetailAccess? = nil) -> Self {
+        Self(id: "edit-\(item.id)", draft: ItemEditorViewModel(editing: item), access: access)
     }
 }
 
@@ -56,6 +55,7 @@ struct VaultDetailAccess {
     private weak var store: VaultStore?
     private weak var model: VaultSplitViewModel?
     private let wasProtected: Bool
+    private let editorNavigationEpoch: UInt64
     let target: VaultSplitViewModel.DetailTarget
 
     init?(store: VaultStore, model: VaultSplitViewModel, item: FfiVaultItem) {
@@ -69,6 +69,7 @@ struct VaultDetailAccess {
         else { return nil }
         self.store = store
         self.model = model
+        editorNavigationEpoch = model.editorNavigationEpoch
         wasProtected = VaultSplitViewModel.requiresReprompt(item)
         self.target = target
     }
@@ -93,12 +94,23 @@ struct VaultDetailAccess {
               store.isCurrentSession(of: target.version)
         else { return .expired }
         guard model.detailRevealEpoch == target.detailRevealEpoch,
+              model.editorNavigationEpoch == editorNavigationEpoch,
               let current = model.detailTarget(for: target.version.itemId, store: store),
               let item = model.selectedItem(in: store)
         else { return .unavailable }
         guard !wasProtected || VaultSplitViewModel.requiresReprompt(item) else { return .unavailable }
         guard model.isRevealed(current, store: store) else { return .requiresVerification }
         return current == target ? .current : .changed
+    }
+
+    func canCompleteSave(of id: String, in store: VaultStore) -> Bool {
+        guard self.store === store, let model, model.detailStore === store,
+              store.isCurrentSession(of: target.version), let selection = model.selectedItemId
+        else { return false }
+        return model.detailRevealEpoch == target.detailRevealEpoch
+            && model.editorNavigationEpoch == editorNavigationEpoch
+            && selection.utf8.elementsEqual(target.version.itemId.utf8)
+            && selection.utf8.elementsEqual(id.utf8)
     }
 
     var draftVerification: (model: VaultSplitViewModel, access: VaultDetailAccess)? {
@@ -127,14 +139,28 @@ final class VaultSplitViewModel {
             }
         }
     }
-    var openVaultItemId: String?
+    var openVaultItemId: String? {
+        didSet {
+            if oldValue != openVaultItemId || !(oldValue ?? "").utf8.elementsEqual((openVaultItemId ?? "").utf8) {
+                editorNavigationEpoch &+= 1
+                presentedEditorMode?.draft.invalidatePendingSave()
+            }
+        }
+    }
+    private(set) var editorNavigationEpoch: UInt64 = 0
     private(set) var detailRevealEpoch: Int = 0
     var searchQuery: String = ""
     var searchFocusRequestToken: Int = 0
     var isNewFolderSheetPresented: Bool = false
     var newFolderName: String = ""
     var isGeneratorPresented: Bool = false
-    var presentedEditorMode: ItemEditorMode?
+    var presentedEditorMode: ItemEditorMode? {
+        didSet {
+            if oldValue?.draft !== presentedEditorMode?.draft {
+                oldValue?.draft.cancel()
+            }
+        }
+    }
     var errorMessage: String?
     private(set) var trashTarget: TrashTarget?
     @ObservationIgnored private var trashSequence: UInt64 = 0
@@ -208,6 +234,7 @@ final class VaultSplitViewModel {
 
     private func bindDetailStore(_ store: VaultStore) {
         guard detailStore !== store else { return }
+        presentedEditorMode?.draft.bind(to: store)
         if detailStore != nil {
             endDetailReveal()
             cancelTrash()
@@ -537,6 +564,7 @@ final class VaultSplitViewModel {
 
     func endDetailReveal() {
         detailRevealEpoch &+= 1
+        presentedEditorMode?.draft.invalidatePendingSave()
         clearReprompt()
     }
 

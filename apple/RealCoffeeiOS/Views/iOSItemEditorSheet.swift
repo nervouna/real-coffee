@@ -3,8 +3,8 @@ import SwiftUI
 
 struct iOSItemEditorSheet: View {
     @Bindable var store: VaultStore
-    @State private var viewModel: ItemEditorViewModel
-    @State private var access: VaultDetailAccess?
+    @Bindable private var viewModel: ItemEditorViewModel
+    private let access: VaultDetailAccess?
     @State private var isGeneratorPresented = false
     var onSaved: ((FfiVaultItem) -> Void)?
     @Environment(\.dismiss) private var dismiss
@@ -16,28 +16,29 @@ struct iOSItemEditorSheet: View {
         onSaved: ((FfiVaultItem) -> Void)? = nil
     ) {
         self.store = store
-        _access = State(initialValue: mode.access)
-        self._viewModel = State(initialValue: Self.makeViewModel(mode: mode, initialFolderId: initialFolderId))
+        access = mode.access
+        mode.draft.bind(to: store)
+        self.viewModel = Self.makeViewModel(mode: mode, initialFolderId: initialFolderId)
         self.onSaved = onSaved
     }
 
     static func makeViewModel(mode: ItemEditorMode, initialFolderId: String?) -> ItemEditorViewModel {
-        switch mode {
-        case .create(let cipherType):
-            ItemEditorViewModel(creating: cipherType, folderId: initialFolderId)
-        case .createApiCredential:
-            ItemEditorViewModel(creatingApiCredential: initialFolderId)
-        case .edit(let item, _):
-            ItemEditorViewModel(editing: item)
-        }
+        mode.draft.setInitialFolder(initialFolderId)
+        return mode.draft
     }
 
     private var draftState: DraftState {
         viewModel.state(for: access, in: store)
     }
 
+    private func cancel() {
+        guard !viewModel.isClosed else { return }
+        viewModel.cancel()
+        dismiss()
+    }
+
     var body: some View {
-        Group {
+        ZStack {
             if draftState.showsDraft {
                 editor
             } else {
@@ -54,7 +55,7 @@ struct iOSItemEditorSheet: View {
                     }
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel", role: .cancel) { dismiss() }
+                            Button("Cancel", role: .cancel, action: cancel)
                         }
                     }
                 }
@@ -62,7 +63,10 @@ struct iOSItemEditorSheet: View {
         }
         .onChange(of: draftState, initial: true) { _, state in
             if !state.showsDraft { isGeneratorPresented = false }
-            if state == .expired { dismiss() }
+            if state == .expired { cancel() }
+        }
+        .onDisappear {
+            if !isGeneratorPresented { viewModel.cancel() }
         }
     }
 
@@ -126,6 +130,7 @@ struct iOSItemEditorSheet: View {
                     }
                 }
             }
+            .disabled(viewModel.isSaving)
             .onChange(of: viewModel.editFingerprint) { _, _ in
                 store.recordUserActivity()
             }
@@ -133,18 +138,11 @@ struct iOSItemEditorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", role: .cancel) {
-                        dismiss()
-                    }
+                    Button("Cancel", role: .cancel, action: cancel)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        Task {
-                            if let saved = await viewModel.saveIfCurrent(access: access, store: store) {
-                                onSaved?(saved)
-                                dismiss()
-                            }
-                        }
+                        viewModel.submitSave(access: access, store: store, onSaved: onSaved) { dismiss() }
                     }
                     .disabled(draftState != .current || viewModel.isSaving)
                 }

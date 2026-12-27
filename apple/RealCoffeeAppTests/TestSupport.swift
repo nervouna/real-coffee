@@ -186,6 +186,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var trashMoveGate: TrashMoveGate?
     var repromptGate: TrashMoveGate?
     var sessionTransitionGate: TrashMoveGate?
+    private var editorSnapshotGate: TrashMoveGate?
     var trashMoveFailure: FfiError?
 
     private(set) var lastRememberFlag: Bool?
@@ -377,13 +378,20 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         return .synced(summary: try sync())
     }
 
+    func holdNextEditorSnapshot(at gate: TrashMoveGate) {
+        withLock { editorSnapshotGate = gate }
+    }
+
     func lastSyncAtMs() throws -> Int64? {
-        try withLock {
+        let (date, gate) = try withLock {
             guard currentStatus != .signedOut else {
                 throw FfiError.SignedOut
             }
-            return storedLastSyncAtMs
+            defer { editorSnapshotGate = nil }
+            return (storedLastSyncAtMs, editorSnapshotGate)
         }
+        gate?.pass()
+        return date
     }
 
     func profile() throws -> FfiVaultProfile? {

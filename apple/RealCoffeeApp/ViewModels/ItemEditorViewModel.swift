@@ -123,6 +123,29 @@ final class ItemEditorViewModel {
 
     var isSaving: Bool = false
     var errorMessage: String?
+    @ObservationIgnored private weak var draftStore: VaultStore?
+    @ObservationIgnored private var draftSession: UInt64?
+    @ObservationIgnored private var sessionReplaced = false
+    @ObservationIgnored private var didSetInitialFolder = false
+    @ObservationIgnored private var saveGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var isClosed = false
+
+    func bind(to store: VaultStore) {
+        if let draftSession {
+            if draftStore !== store || draftSession != store.sessionEpoch {
+                sessionReplaced = true
+            }
+            return
+        }
+        draftStore = store
+        draftSession = store.sessionEpoch
+    }
+
+    func setInitialFolder(_ id: String?) {
+        guard !isEditing, !didSetInitialFolder else { return }
+        didSetInitialFolder = true
+        folderId = id
+    }
 
     init(creating cipherType: FfiCipherType, folderId: String? = nil) {
         self.existingItem = nil
@@ -348,7 +371,14 @@ final class ItemEditorViewModel {
     }
 
     func cancel() {
+        guard !isClosed else { return }
+        isClosed = true
+        invalidatePendingSave()
         clearSshKey()
+    }
+
+    func invalidatePendingSave() {
+        saveGeneration &+= 1
     }
 
     var editFingerprint: Int {
@@ -418,21 +448,60 @@ final class ItemEditorViewModel {
         customFields.removeAll { $0.id == id }
     }
 
-    @discardableResult
+    private func isActive(in store: VaultStore) -> Bool {
+        guard !isClosed, !sessionReplaced, store.status == .unlocked else { return false }
+        guard let draftSession else { return true }
+        return draftStore === store && draftSession == store.sessionEpoch
+    }
+
     func state(for access: VaultDetailAccess?, in store: VaultStore) -> DraftState {
+        guard isActive(in: store) else { return .expired }
         guard let existingItem else { return .current }
         guard let access, access.target.version.itemId == existingItem.id else { return .expired }
         return access.draftState(in: store)
     }
 
-    func saveIfCurrent(access: VaultDetailAccess?, store: VaultStore) async -> FfiVaultItem? {
-        guard !Task.isCancelled, state(for: access, in: store) == .current else { return nil }
+    @discardableResult
+    func submitSave(
+        access: VaultDetailAccess?,
+        store: VaultStore,
+        onSaved: ((FfiVaultItem) -> Void)?,
+        dismiss: @escaping () -> Void
+    ) -> Task<Void, Never> {
+        bind(to: store)
+        let generation = saveGeneration
+        return Task {
+            guard generation == saveGeneration else { return }
+            _ = await saveIfCurrent(access: access, store: store, onSaved: onSaved, dismiss: dismiss)
+        }
+    }
+
+    func saveIfCurrent(
+        access: VaultDetailAccess?,
+        store: VaultStore,
+        onSaved: ((FfiVaultItem) -> Void)? = nil,
+        dismiss: (() -> Void)? = nil
+    ) async -> FfiVaultItem? {
+        bind(to: store)
+        guard !isSaving, !Task.isCancelled, state(for: access, in: store) == .current else { return nil }
         if let existingItem {
             guard let access, store.itemVersion(matching: existingItem) == access.target.version else { return nil }
         }
-        return await save(store: store)
+        saveGeneration &+= 1
+        let generation = saveGeneration
+        guard let saved = await save(store: store), !Task.isCancelled, isActive(in: store),
+              generation == saveGeneration, saved.deletedDate == nil,
+              store.itemVersion(matching: saved) != nil
+        else { return nil }
+        if let access, !access.canCompleteSave(of: saved.id, in: store) { return nil }
+        onSaved?(saved)
+        if isActive(in: store) {
+            dismiss?()
+        }
+        return saved
     }
 
+    @discardableResult
     func save(store: VaultStore) async -> FfiVaultItem? {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {

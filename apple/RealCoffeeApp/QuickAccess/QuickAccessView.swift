@@ -4,23 +4,30 @@ import SwiftUI
 struct QuickAccessView: View {
     @Bindable var store: VaultStore
     @Bindable var viewModel: QuickAccessViewModel
-    @FocusState private var focusedField: FocusTarget?
-    @State private var pendingFocus: FocusTarget?
-
-    private enum FocusTarget: Hashable {
-        case search
-        case password
-    }
+    @FocusState private var focusedField: QuickAccessViewModel.InputField?
+    @State private var pendingFocus: QuickAccessViewModel.InputTarget?
 
     var body: some View {
         VStack(spacing: 0) {
-            switch store.status {
-            case .unlocked:
-                unlockedContent
-            case .locked:
-                lockedContent
-            case .signedOut:
-                signedOutContent
+            if viewModel.hasInvalidatedReprompt {
+                let generation = viewModel.repromptGeneration
+                Color.clear
+                    .id(generation)
+                    .onAppear {
+                        guard generation == viewModel.repromptGeneration, viewModel.hasInvalidatedReprompt else { return }
+                        pendingFocus = nil
+                        focusedField = nil
+                        viewModel.dismissInvalidatedReprompt(generation: generation)
+                    }
+            } else {
+                switch store.status {
+                case .unlocked:
+                    unlockedContent
+                case .locked:
+                    lockedContent
+                case .signedOut:
+                    signedOutContent
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -52,58 +59,48 @@ struct QuickAccessView: View {
         }
     }
 
-    private func requestFocus(_ target: FocusTarget) {
-        if focusedField != target {
+    private func requestFocus(_ field: QuickAccessViewModel.InputField) {
+        guard let target = viewModel.inputTarget(field, in: store) else { return }
+        if focusedField != field {
             pendingFocus = target
         }
         applyFocus(target)
     }
 
-    private func applyFocus(_ target: FocusTarget) {
+    private func applyFocus(_ target: QuickAccessViewModel.InputTarget) {
         Task { @MainActor in
-            guard canFocus(target) else {
+            guard viewModel.isCurrent(target, store: store) else {
                 if pendingFocus == target {
                     pendingFocus = nil
                 }
                 return
             }
-            focusedField = target
+            focusedField = target.field
         }
     }
 
-    private func canFocus(_ target: FocusTarget) -> Bool {
-        switch target {
-        case .search:
-            return store.status == .unlocked && viewModel.pendingReprompt == nil
-        case .password:
-            return store.status == .locked || viewModel.pendingReprompt != nil
-        }
-    }
-
-    private var searchTextBinding: Binding<String> {
-        Binding(
-            get: { viewModel.searchQuery },
-            set: { viewModel.updateSearchQuery($0, in: store) }
+    private func searchBar(_ input: QuickAccessViewModel.InputTarget) -> some View {
+        let text = Binding(
+            get: { viewModel.isCurrent(input, store: store) ? viewModel.searchQuery : "" },
+            set: { viewModel.updateSearchQuery($0, in: store, from: input) }
         )
-    }
-
-    private var searchBar: some View {
-        HStack(spacing: 10) {
+        return HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .font(.title3)
                 .foregroundStyle(.secondary)
 
-            TextField("Search vault items...", text: searchTextBinding)
+            TextField("Search vault items...", text: text)
                 .textFieldStyle(.plain)
                 .font(.title3)
                 .focused($focusedField, equals: .search)
                 .onAppear {
+                    guard viewModel.isCurrent(input, store: store) else { return }
                     requestFocus(.search)
                 }
 
             if !viewModel.searchQuery.isEmpty {
                 Button {
-                    viewModel.updateSearchQuery("", in: store)
+                    viewModel.updateSearchQuery("", in: store, from: input)
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -121,14 +118,8 @@ struct QuickAccessView: View {
             if let reprompt = viewModel.pendingReprompt {
                 repromptBar(reprompt)
                     .id(viewModel.repromptGeneration)
-            } else if viewModel.hasInvalidatedReprompt {
-                Color.clear.onAppear {
-                    if viewModel.hasInvalidatedReprompt {
-                        viewModel.dismiss()
-                    }
-                }
-            } else {
-                searchBar
+            } else if let input = viewModel.inputTarget(.search, in: store) {
+                searchBar(input)
             }
 
             Divider()
@@ -205,7 +196,10 @@ struct QuickAccessView: View {
     private func repromptBar(_ reprompt: QuickAccessRepromptRequest) -> some View {
         let generation = viewModel.repromptGeneration
         let password = Binding(
-            get: { viewModel.repromptGeneration == generation ? viewModel.repromptPassword : "" },
+            get: {
+                guard viewModel.repromptGeneration == generation, viewModel.pendingReprompt != nil else { return "" }
+                return viewModel.repromptPassword
+            },
             set: { value in
                 guard viewModel.repromptGeneration == generation, viewModel.pendingReprompt != nil else { return }
                 viewModel.repromptPassword = value
@@ -223,6 +217,7 @@ struct QuickAccessView: View {
                     .romanOnlyInput()
                     .focused($focusedField, equals: .password)
                     .onAppear {
+                        guard generation == viewModel.repromptGeneration else { return }
                         requestFocus(.password)
                     }
                     .onSubmit {
@@ -272,50 +267,53 @@ struct QuickAccessView: View {
 
     private func shortcutFooter(selectedItem: FfiVaultItem?) -> some View {
         let selection = viewModel.selectionGeneration
+        let request = viewModel.repromptGeneration
         let target = selectedItem.flatMap { viewModel.rowTarget(for: $0.id, store: store) }
-        let isCurrent = {
-            guard let target else { return false }
-            return viewModel.isCurrent(target, store: store)
-        }
+        let available = target != nil && viewModel.pendingReprompt == nil
+        let hasTotp = selectedItem.map { viewModel.hasTotp($0) } ?? false
         return HStack(spacing: 12) {
             ShortcutHintButton(keys: "↩", label: "Copy") {
-                guard isCurrent() else { return }
-                _ = viewModel.performPrimaryAction(store: store)
+                guard let target else { return }
+                _ = viewModel.performPrimaryAction(store: store, target: target)
             }
-            .disabled(selectedItem == nil)
+            .disabled(!available)
 
             ShortcutHintButton(keys: "⌘1", label: "User") {
-                guard isCurrent() else { return }
-                _ = viewModel.copyUsernameOrLabel(store: store)
+                guard let target else { return }
+                _ = viewModel.copyUsernameOrLabel(store: store, target: target)
             }
-            .disabled(selectedItem == nil)
+            .disabled(!available)
 
             ShortcutHintButton(keys: "⌘2", label: "Secret") {
-                guard isCurrent() else { return }
-                _ = viewModel.copyPrimarySecret(store: store)
+                guard let target else { return }
+                _ = viewModel.copyPrimarySecret(store: store, target: target)
             }
-            .disabled(selectedItem == nil)
+            .disabled(!available)
 
             ShortcutHintButton(keys: "⌘3", label: "TOTP") {
-                guard isCurrent() else { return }
-                _ = viewModel.copyTotp(store: store)
+                guard let target else { return }
+                _ = viewModel.copyTotp(store: store, target: target)
             }
-            .disabled(selectedItem == nil || !viewModel.hasTotp(selectedItem!))
+            .disabled(!available || !hasTotp)
 
             Spacer()
 
             ShortcutHintButton(keys: "⌘O", label: "Open") {
-                guard viewModel.isPresented(in: store), selection == viewModel.selectionGeneration else { return }
-                guard target != nil else {
+                guard viewModel.isPresented(in: store), selection == viewModel.selectionGeneration,
+                      request == viewModel.repromptGeneration, !viewModel.hasInvalidatedReprompt
+                else { return }
+                guard let target else {
                     viewModel.openMainWindowOnly()
                     return
                 }
-                guard isCurrent() else { return }
-                _ = viewModel.openSelectedInMainWindow(store: store)
+                _ = viewModel.openSelectedInMainWindow(store: store, target: target)
             }
+            .disabled(viewModel.pendingReprompt != nil)
 
             ShortcutHintButton(keys: "⎋", label: "Close") {
-                guard viewModel.isPresented(in: store), selection == viewModel.selectionGeneration else { return }
+                guard viewModel.isPresented(in: store), selection == viewModel.selectionGeneration,
+                      request == viewModel.repromptGeneration
+                else { return }
                 viewModel.dismiss()
             }
         }

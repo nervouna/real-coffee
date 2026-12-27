@@ -12,6 +12,18 @@ struct iOSItemDetailContainerView: View {
     @State private var isVisible = false
     @State private var editorMode: ItemEditorMode?
 
+    private var editorBinding: Binding<ItemEditorMode?> {
+        Binding(
+            get: { editorMode },
+            set: { replacement in
+                if editorMode?.draft !== replacement?.draft {
+                    editorMode?.draft.cancel()
+                }
+                editorMode = replacement
+            }
+        )
+    }
+
     private var currentItem: FfiVaultItem? {
         store.publishedItem(for: itemId)
     }
@@ -26,7 +38,7 @@ struct iOSItemDetailContainerView: View {
                     clipboardBanner: clipboardBanner,
                     item: item,
                     access: access,
-                    editorMode: $editorMode
+                    editorMode: editorBinding
                 )
                 .environment(\.vaultDetailAccess, access)
                 .id(access.target)
@@ -38,7 +50,7 @@ struct iOSItemDetailContainerView: View {
                 )
             }
         }
-        .sheet(item: $editorMode, onDismiss: closeIfMissing) { mode in
+        .sheet(item: editorBinding, onDismiss: closeIfMissing) { mode in
             iOSItemEditorSheet(store: store, mode: mode)
         }
         .onAppear {

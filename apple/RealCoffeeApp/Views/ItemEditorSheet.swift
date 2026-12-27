@@ -3,8 +3,8 @@ import SwiftUI
 
 struct ItemEditorSheet: View {
     @Bindable var store: VaultStore
-    @State private var viewModel: ItemEditorViewModel
-    @State private var access: VaultDetailAccess?
+    @Bindable private var viewModel: ItemEditorViewModel
+    private let access: VaultDetailAccess?
     @State private var isGeneratorPresented = false
     var onSaved: ((FfiVaultItem) -> Void)?
     @Environment(\.dismiss) private var dismiss
@@ -16,19 +16,10 @@ struct ItemEditorSheet: View {
         onSaved: ((FfiVaultItem) -> Void)? = nil
     ) {
         self.store = store
-        _access = State(initialValue: mode.access)
-        switch mode {
-        case .create(let cipherType):
-            self._viewModel = State(
-                initialValue: ItemEditorViewModel(creating: cipherType, folderId: initialFolderId)
-            )
-        case .createApiCredential:
-            self._viewModel = State(
-                initialValue: ItemEditorViewModel(creatingApiCredential: initialFolderId)
-            )
-        case .edit(let item, _):
-            self._viewModel = State(initialValue: ItemEditorViewModel(editing: item))
-        }
+        access = mode.access
+        mode.draft.bind(to: store)
+        mode.draft.setInitialFolder(initialFolderId)
+        self.viewModel = mode.draft
         self.onSaved = onSaved
     }
 
@@ -36,8 +27,14 @@ struct ItemEditorSheet: View {
         viewModel.state(for: access, in: store)
     }
 
+    private func cancel() {
+        guard !viewModel.isClosed else { return }
+        viewModel.cancel()
+        dismiss()
+    }
+
     var body: some View {
-        Group {
+        ZStack {
             if draftState.showsDraft {
                 editor
             } else {
@@ -50,7 +47,7 @@ struct ItemEditorSheet: View {
                             .environment(\.vaultDetailAccess, gate.access)
                             .id(gate.access.target)
                     }
-                    Button("Cancel", role: .cancel) { dismiss() }
+                    Button("Cancel", role: .cancel, action: cancel)
                 }
                 .padding(24)
             }
@@ -58,9 +55,11 @@ struct ItemEditorSheet: View {
         .frame(width: 560, height: 600)
         .onChange(of: draftState, initial: true) { _, state in
             if !state.showsDraft { isGeneratorPresented = false }
-            if state == .expired { dismiss() }
+            if state == .expired { cancel() }
         }
-        .onDisappear { viewModel.cancel() }
+        .onDisappear {
+            if !isGeneratorPresented { viewModel.cancel() }
+        }
     }
 
     private var editor: some View {
@@ -127,6 +126,7 @@ struct ItemEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .disabled(viewModel.isSaving)
 
             if let errorMessage = viewModel.errorMessage {
                 Text(errorMessage)
@@ -139,18 +139,10 @@ struct ItemEditorSheet: View {
             Divider()
 
             HStack {
-                Button("Cancel", role: .cancel) {
-                    viewModel.cancel()
-                    dismiss()
-                }
+                Button("Cancel", role: .cancel, action: cancel)
                 Spacer()
                 Button("Save") {
-                    Task {
-                        if let saved = await viewModel.saveIfCurrent(access: access, store: store) {
-                            onSaved?(saved)
-                            dismiss()
-                        }
-                    }
+                    viewModel.submitSave(access: access, store: store, onSaved: onSaved) { dismiss() }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(draftState != .current || viewModel.isSaving || !viewModel.canSave)
