@@ -4,7 +4,9 @@ umask 077
 ulimit -c 0
 
 : "${XDG_RUNTIME_DIR:?}" "${CARGO_TARGET_DIR:?}" "${DBUS_SESSION_BUS_ADDRESS:?}"
-[[ "${GDK_BACKEND:-}" == wayland && -z "${DISPLAY:-}" && -z "${WAYLAND_SOCKET:-}" ]]
+[[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+[[ "$XDG_RUNTIME_DIR" == "$RUNNER_TEMP"/rc-linux.????????/"$1"/runtime ]]
+[[ "${GDK_BACKEND:-}" == wayland && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" && -z "${WAYLAND_SOCKET:-}" ]]
 
 status=0
 WAYLAND_DISPLAY=missing ./scripts/deadline 10 -- "$CARGO_TARGET_DIR/debug/real-coffee-linux" --test-session >/dev/null 2>&1 || status=$?
@@ -28,16 +30,30 @@ case "$1" in
     *) exit 2 ;;
 esac
 compositor=$!
+keyboard=""
+
+stop_child() {
+    local stopped=0
+    kill "$1" || return 1
+    wait "$1" || stopped=$?
+    [[ "$stopped" == 0 || "$stopped" == 143 ]]
+}
 
 finish() {
     local result=$?
-    local stopped=0
+    local cleanup=0
     trap - EXIT
-    kill "$compositor"
-    wait "$compositor" || stopped=$?
-    [[ "$stopped" == 0 || "$stopped" == 143 ]]
-    echo "Headless compositor stopped"
-    exit "$result"
+    if [[ -n "$keyboard" ]]; then
+        stop_child "$keyboard" || cleanup=1
+    fi
+    stop_child "$compositor" || cleanup=1
+    if [[ "$cleanup" == 0 ]]; then
+        echo "Headless session stopped"
+    fi
+    if [[ "$result" != 0 ]]; then
+        exit "$result"
+    fi
+    exit "$cleanup"
 }
 trap finish EXIT
 
@@ -52,6 +68,12 @@ for _ in {1..100}; do
     sleep 0.1
 done
 [[ -n "${WAYLAND_DISPLAY:-}" && -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
+
+if [[ "$1" == sway ]]; then
+    wtype -s 200000 </dev/null >/dev/null 2>&1 &
+    keyboard=$!
+    kill -0 "$keyboard"
+fi
 
 tests=(
     samples_require_an_explicit_test_session
@@ -77,6 +99,7 @@ if [[ "$status" != 0 ]]; then
     exit "$status"
 fi
 if [[ "$1" == sway ]]; then
+    kill -0 "$keyboard"
     grep -Fx "Active keyboard focus verified" "$errors"
 else
     grep -Ex 'Active keyboard focus verified|Logical focus verified without a keyboard' "$errors"
