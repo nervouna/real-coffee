@@ -41,6 +41,13 @@ FILTER_MOTION = re.compile(
     r"(unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after)"
 )
 FILTER_PAN = re.compile(r"Filter pan .*", re.DOTALL)
+FILTER_NATIVE = re.compile(r"Filter native.*", re.DOTALL)
+NATIVE_READING = re.compile(
+    r"Filter native contact unknown drag unknown unplaced (?P<initial>edge|returned) to "
+    r"(?P<final>contact (?:unknown drag (?:seen|unknown) unplaced (?P<unplaced>edge|departed|returned|redeparted)"
+    r"|seen drag (?:seen|unknown) before (?P<before>edge|departed|returned|redeparted) "
+    r"after (?:unknown|edge|departed|returned|redeparted)))"
+)
 PAN_RESULTS = {
     "Filter pan armed to armed": "armed",
     "Filter pan armed to recognized": "recognized",
@@ -145,6 +152,21 @@ def activity_titles(activities, case, pattern):
     return observations
 
 
+def native_filter_reading(activities, pan):
+    if pan not in ("armed", "recognized"):
+        return "unknown"
+    samples = activity_titles(activities, FILTER_EDGE_CASE, FILTER_NATIVE)
+    if len(samples) != 1:
+        return "unknown"
+    match = NATIVE_READING.fullmatch(samples[0])
+    if not match:
+        return "unknown"
+    prior = match["unplaced"] or match["before"]
+    if match["initial"] == "returned" and prior not in ("returned", "redeparted"):
+        return "unknown"
+    return match["final"]
+
+
 def report_filter_motion(result):
     try:
         activities = test_activities(result, FILTER_EDGE_CASE)
@@ -160,6 +182,7 @@ def report_filter_motion(result):
     if len(pans) == 1:
         pan = PAN_RESULTS.get(pans[0], "unavailable")
     print(f"Filter pan {pan}")
+    print(f"Filter native {native_filter_reading(activities, pan)}")
 
 
 def report_filter_locations(case, output):

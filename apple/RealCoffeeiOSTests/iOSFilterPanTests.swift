@@ -133,5 +133,164 @@ struct iOSFilterPanTests {
         pan.observe(marker)
         #expect(pan.reading == .unavailable)
     }
+
+    @Test
+    func noSampleOrNoObservedContactCannotEstablishAMissedTouch() {
+        var samples = iOSFilterSamples()
+        #expect(samples.label == "unknown")
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: true)
+        #expect(samples.label == "contact unknown drag unknown unplaced edge")
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: false)
+        #expect(samples.label == "contact unknown drag unknown unplaced departed")
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: true)
+        #expect(samples.label == "contact unknown drag unknown unplaced returned")
+    }
+
+    @Test
+    func trackingCanObserveContactWithoutRecognitionOrTravel() {
+        var samples = iOSFilterSamples()
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: true)
+        samples.record(tracking: true, touches: 0, dragging: false, atEdge: true)
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: true)
+        #expect(samples.label == "contact seen drag unknown before edge after edge")
+    }
+
+    @Test
+    func nativeTravelAndReturnDoNotRequireSwiftUIPhases() {
+        var samples = iOSFilterSamples()
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: true)
+        samples.record(tracking: false, touches: 1, dragging: false, atEdge: true)
+        samples.record(tracking: false, touches: 1, dragging: true, atEdge: false)
+        #expect(samples.label == "contact seen drag seen before edge after departed")
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: true)
+        #expect(samples.label == "contact seen drag seen before edge after returned")
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: false)
+        #expect(samples.label == "contact seen drag seen before edge after redeparted")
+    }
+
+    @Test
+    func anExcursionBeforeContactCannotCountAsLaterTravel() {
+        var samples = iOSFilterSamples()
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: true)
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: false)
+        samples.record(tracking: false, touches: 0, dragging: false, atEdge: true)
+        samples.record(tracking: true, touches: 1, dragging: false, atEdge: true)
+        #expect(samples.label == "contact seen drag unknown before returned after edge")
+
+        var late = iOSFilterSamples()
+        late.record(tracking: false, touches: 0, dragging: false, atEdge: true)
+        late.record(tracking: false, touches: 0, dragging: false, atEdge: false)
+        late.record(tracking: false, touches: 1, dragging: true, atEdge: false)
+        #expect(late.label == "contact seen drag seen before departed after unknown")
+    }
+
+    @Test
+    func incompleteBaselineAndDragWithoutTouchRemainIndependent() {
+        var late = iOSFilterSamples()
+        late.record(tracking: true, touches: 1, dragging: false, atEdge: true)
+        late.record(tracking: true, touches: 1, dragging: true, atEdge: false)
+        #expect(late.label == "unknown")
+
+        var drag = iOSFilterSamples()
+        drag.record(tracking: false, touches: 0, dragging: false, atEdge: true)
+        drag.record(tracking: false, touches: 0, dragging: true, atEdge: false)
+        #expect(drag.label == "contact unknown drag seen unplaced departed")
+    }
+
+    @Test
+    func samplesRequireTheBoundVisibleScrollerAndNormalizeTheInset() throws {
+        let (window, scroll, marker, pan) = try fixture()
+        defer { window.isHidden = true }
+        window.isHidden = false
+        scroll.contentInsetAdjustmentBehavior = .never
+        scroll.contentInset.left = 12
+        scroll.contentOffset.x = -12
+        pan.sample(horizontalScroller().panGestureRecognizer)
+        #expect(pan.samples.label == "unknown")
+        pan.sample(scroll.panGestureRecognizer)
+        #expect(pan.samples.label == "contact unknown drag unknown unplaced edge")
+        scroll.contentOffset.x = -6
+        pan.sample(scroll.panGestureRecognizer)
+        #expect(pan.samples.label == "contact unknown drag unknown unplaced departed")
+        marker.isHidden = true
+        pan.sample(scroll.panGestureRecognizer)
+        marker.isHidden = false
+        pan.sample(scroll.panGestureRecognizer)
+        #expect(pan.samples.label == "unknown")
+        #expect(pan.label == "armed")
+    }
+
+    @Test
+    func detachingOrRebindingCannotRestoreSamplesFromTheOldWindow() throws {
+        let (window, scroll, marker, pan) = try fixture()
+        let other = try makeWindow()
+        defer {
+            window.isHidden = true
+            other.isHidden = true
+        }
+        window.isHidden = false
+        other.isHidden = false
+        pan.sample(scroll.panGestureRecognizer)
+        #expect(pan.samples.label == "contact unknown drag unknown unplaced edge")
+        other.addSubview(scroll)
+        pan.sample(scroll.panGestureRecognizer)
+        #expect(pan.samples.label == "unknown")
+        marker.removeFromSuperview()
+        scroll.addSubview(marker)
+        pan.sample(scroll.panGestureRecognizer)
+        #expect(pan.samples.label == "unknown")
+    }
+
+    @Test
+    func expiredSamplingCannotResumeOrInvalidateThePanObserver() throws {
+        let (window, scroll, _, pan) = try fixture()
+        defer { window.isHidden = true }
+        window.isHidden = false
+        pan.sample(scroll.panGestureRecognizer)
+        #expect(pan.samples.label == "contact unknown drag unknown unplaced edge")
+        pan.sample(scroll.panGestureRecognizer, at: .now.advanced(by: .seconds(181)))
+        pan.sample(scroll.panGestureRecognizer)
+        #expect(pan.samples.label == "unknown")
+        pan.record(scroll.panGestureRecognizer, state: .began)
+        #expect(pan.label == "recognized")
+    }
+
+    @Test
+    func losingTheMarkerOwnerInvalidatesOnlyTheNativeSamples() throws {
+        let (window, scroll, marker, pan) = try fixture()
+        defer { window.isHidden = true }
+        window.isHidden = false
+        pan.sample(scroll.panGestureRecognizer)
+        #expect(pan.samples.label == "contact unknown drag unknown unplaced edge")
+        marker.observation = nil
+        pan.sample(scroll.panGestureRecognizer)
+        marker.observation = pan
+        pan.sample(scroll.panGestureRecognizer)
+        #expect(pan.samples.label == "unknown")
+        #expect(pan.label == "armed")
+    }
+
+    @Test
+    func aNewHorizontalAncestorInvalidatesTheAlreadySampledScroller() throws {
+        let window = try makeWindow()
+        defer { window.isHidden = true }
+        let outer = UIScrollView(frame: viewport)
+        let inner = horizontalScroller()
+        inner.contentInsetAdjustmentBehavior = .never
+        let pan = iOSFilterPan()
+        let marker = iOSFilterPanAnchor.Marker(frame: content)
+        marker.observation = pan
+        window.addSubview(outer)
+        outer.addSubview(inner)
+        inner.addSubview(marker)
+        window.isHidden = false
+        pan.sample(inner.panGestureRecognizer)
+        #expect(pan.samples.label == "contact unknown drag unknown unplaced edge")
+        outer.contentSize = content.size
+        pan.sample(inner.panGestureRecognizer)
+        outer.contentSize = viewport.size
+        pan.sample(inner.panGestureRecognizer)
+        #expect(pan.samples.label == "unknown")
+    }
 }
 #endif
