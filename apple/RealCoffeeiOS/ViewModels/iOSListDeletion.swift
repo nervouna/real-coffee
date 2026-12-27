@@ -8,6 +8,7 @@ final class iOSListDeletion {
         let sequence: UInt64
         let storeID: ObjectIdentifier
         let session: UInt64
+        let itemCollectionGeneration: UInt64
         let itemID: String
         let revision: String?
         let deletedDate: String
@@ -16,6 +17,7 @@ final class iOSListDeletion {
         func name(in store: VaultStore) -> String? {
             guard ObjectIdentifier(store) == storeID, store.status == .unlocked,
                   store.sessionEpoch == session,
+                  store.itemCollectionGeneration == itemCollectionGeneration,
                   let item = store.deletedItems.first(where: { $0.id == itemID }),
                   item.revisionDate == revision, item.deletedDate == deletedDate else {
                 return nil
@@ -36,6 +38,7 @@ final class iOSListDeletion {
             sequence: sequence,
             storeID: ObjectIdentifier(store),
             session: store.sessionEpoch,
+            itemCollectionGeneration: store.itemCollectionGeneration,
             itemID: item.id,
             revision: item.revisionDate,
             deletedDate: deletedDate

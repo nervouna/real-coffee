@@ -102,6 +102,7 @@ public final class VaultStore {
     public private(set) var status: VaultStatus = .signedOut
     public private(set) var items: [FfiVaultItem] = []
     public private(set) var deletedItems: [FfiVaultItem] = []
+    public private(set) var itemCollectionGeneration: UInt64 = 0
     public private(set) var folders: [FfiVaultFolder] = []
     public private(set) var profile: FfiVaultProfile?
     public private(set) var lastSyncAt: Date?
@@ -1756,6 +1757,13 @@ public final class VaultStore {
                 continue
             }
         }
+        setItemCollections(active: active, trashed: trashed)
+    }
+
+    private func setItemCollections(active: [FfiVaultItem], trashed: [FfiVaultItem]) {
+        if items != active || deletedItems != trashed {
+            itemCollectionGeneration &+= 1
+        }
         items = active
         deletedItems = trashed
     }
@@ -1765,8 +1773,7 @@ public final class VaultStore {
         trashMoveTails = [:]
         confirmedItems = []
         confirmedDeletedItems = []
-        items = []
-        deletedItems = []
+        setItemCollections(active: [], trashed: [])
         folders = []
         watchtowerReport = nil
     }

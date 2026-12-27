@@ -153,6 +153,66 @@ struct iOSListDeletionTests {
         #expect(harness.engine.deleteItemCallCount == 0)
     }
 
+    @Test(arguments: [nil, "2026-12-01T00:00:00Z"] as [String?], [false, true])
+    func replacingContentWithoutARevisionChangeInvalidatesDeletion(revision: String?, queued: Bool) async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = iOSListDeletion()
+        let split = VaultSplitViewModel()
+        harness.engine.storedItems[0].revisionDate = revision
+        try store.reloadItemsFromSharedStorage()
+        let item = try #require(store.deletedItems.first)
+        let request = try #require(model.stage(item, in: store))
+        let presentation = model.presentation(for: request, in: store)
+        try store.reloadItemsFromSharedStorage()
+        #expect(presentation.wrappedValue)
+
+        let task = queued ? model.confirm(request, in: store, using: split) : nil
+        #expect((task != nil) == queued)
+        harness.engine.storedItems[0].notes = "Different content"
+        try store.reloadItemsFromSharedStorage()
+        #expect(request.name(in: store) == nil)
+        #expect(!presentation.wrappedValue)
+        #expect(model.confirm(request, in: store, using: split) == nil)
+        await task?.value
+        #expect(harness.engine.deleteItemCallCount == 0)
+        #expect(store.deletedItems.count == 2)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func restoringTheOriginalSnapshotCannotReviveARequest(removed: Bool, queued: Bool) async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = iOSListDeletion()
+        let split = VaultSplitViewModel()
+        let items = harness.engine.storedItems
+        let item = try #require(items.first)
+        let request = try #require(model.stage(item, in: store))
+        let presentation = model.presentation(for: request, in: store)
+        let task = queued ? model.confirm(request, in: store, using: split) : nil
+        #expect((task != nil) == queued)
+
+        if removed {
+            harness.engine.storedItems.removeFirst()
+        } else {
+            harness.engine.storedItems[0].name = "Replacement"
+        }
+        try store.reloadItemsFromSharedStorage()
+        harness.engine.storedItems = items
+        try store.reloadItemsFromSharedStorage()
+
+        #expect(!presentation.wrappedValue)
+        #expect(request.name(in: store) == nil)
+        #expect(model.confirm(request, in: store, using: split) == nil)
+        await task?.value
+        #expect(harness.engine.deleteItemCallCount == 0)
+        #expect(store.deletedItems.count == 2)
+        let fresh = try #require(model.stage(item, in: store))
+        #expect(model.presentation(for: fresh, in: store).wrappedValue)
+    }
+
     @Test(arguments: [false, true])
     func revisionChangesInvalidatePresentedAndQueuedActions(queued: Bool) async throws {
         let harness = try await signedIn()

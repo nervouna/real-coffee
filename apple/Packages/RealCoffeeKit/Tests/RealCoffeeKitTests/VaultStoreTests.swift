@@ -1539,6 +1539,45 @@ struct VaultStoreTests {
 
     @Test
     @MainActor
+    func itemCollectionGenerationTracksOnlyChangesToPublishedItems() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let engine = MockVaultEngine()
+        engine.storedItems = [makeLoginItem(id: "item", name: "Login", username: nil, password: nil)]
+        let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir)
+        let initial = store.itemCollectionGeneration
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: engine.expectedMasterPassword
+        )
+        let active = store.itemCollectionGeneration
+        #expect(active == initial + 1)
+        _ = try await store.sync()
+        #expect(store.itemCollectionGeneration == active)
+        engine.storedItems[0].favorite = true
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.itemCollectionGeneration == active + 1)
+
+        engine.storedItems[0].deletedDate = "2026-12-01T00:00:00Z"
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.itemCollectionGeneration == active + 2)
+        engine.storedItems[0].notes = "Changed"
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.itemCollectionGeneration == active + 3)
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.itemCollectionGeneration == active + 3)
+
+        try await store.lock()
+        #expect(store.itemCollectionGeneration == active + 4)
+        try await store.signOut()
+        #expect(store.itemCollectionGeneration == active + 4)
+    }
+
+    @Test
+    @MainActor
     func secureNoteCrudLifecycle() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-store-\(UUID().uuidString)", isDirectory: true)
