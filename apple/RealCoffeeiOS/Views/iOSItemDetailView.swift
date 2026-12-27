@@ -125,12 +125,8 @@ struct iOSItemDetailView: View {
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
+        .detailBarTitle(visible: showsBarTitle)
         .toolbar {
-            if !showsBarTitle {
-                ToolbarItem(placement: .principal) {
-                    Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
-                }
-            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if !isInTrash {
                     favoriteButton
@@ -178,7 +174,7 @@ struct iOSItemDetailView: View {
                     await splitViewModel.deletePermanently(id: target.item.id, store: store)
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: ButtonRole.detailConfirmationCancel) {}
         } message: { _ in
             Text("This item will be permanently removed and cannot be recovered.")
         }
@@ -443,6 +439,21 @@ private struct iOSDetailGroup<Content: View>: View {
 }
 
 private extension View {
+    @ViewBuilder
+    func detailBarTitle(visible: Bool) -> some View {
+        if #available(iOS 18, *) {
+            toolbar(removing: visible ? nil : .title)
+        } else {
+            toolbar {
+                if !visible {
+                    ToolbarItem(placement: .principal) {
+                        Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
+                    }
+                }
+            }
+        }
+    }
+
     func detailRow() -> some View {
         frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .padding(.vertical, 11)

@@ -44,6 +44,17 @@ final class DetailTrashConfirmation {
     }
 }
 
+extension ButtonRole {
+    static var detailConfirmationCancel: ButtonRole? {
+        #if os(iOS)
+        if #available(iOS 26, *) {
+            return nil
+        }
+        #endif
+        return .cancel
+    }
+}
+
 extension View {
     func moveToTrashConfirmation(
         _ splitViewModel: VaultSplitViewModel,
@@ -112,7 +123,7 @@ private struct MoveToTrashConfirmation: ViewModifier {
                         }
                     }
                 }
-                Button("Cancel", role: .cancel) {
+                Button("Cancel", role: confirmation == nil ? .cancel : ButtonRole.detailConfirmationCancel) {
                     confirmation?.cancel()
                 }
             } message: {

@@ -193,7 +193,10 @@ final class iOSItemDetailTapTests: XCTestCase {
 
     private func assertNameAndTypeOnce(name: String, type: String) {
         XCTAssertTrue(app.staticTexts[type].waitForExistence(timeout: 10))
+        XCTAssertGreaterThan(app.staticTexts.matching(identifier: name).count, 0)
+        XCTAssertEqual(app.navigationBars[name].staticTexts.matching(identifier: name).count, 0)
         XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1)
+        XCTAssertTrue(app.staticTexts[name].isHittable)
         XCTAssertEqual(app.staticTexts.matching(identifier: type).count, 1)
     }
 }
@@ -280,6 +283,7 @@ extension iOSItemDetailTapTests {
     func testLongHeadingAndNotesScrollWithoutEmptySignInOrWebsiteRows() {
         let name = "Northwind design and engineering shared services in Singapore"
         openItem(name, fixture: "long")
+        assertNameAndTypeOnce(name: name, type: "Login")
         let heading = app.staticTexts[name]
         XCTAssertGreaterThan(heading.frame.height, 40)
         XCTAssertFalse(app.staticTexts["Personal"].exists)
@@ -335,6 +339,7 @@ extension iOSItemDetailTapTests {
 
     private func assertProtectedFieldsAreAbsent() {
         XCTAssertTrue(app.secureTextFields["Master Password"].waitForExistence(timeout: 10))
+        assertNameAndTypeOnce(name: "Northwind", type: "Login")
         for name in ["Username", "Password", "Verification Code", "Website", "Reveal", "Hide", "Edit"] {
             XCTAssertFalse(app.buttons[name].exists)
         }
@@ -350,12 +355,25 @@ extension iOSItemDetailTapTests {
         XCTAssertFalse(date("Created ").exists)
     }
 
+    private func assertConfirmationButtons(destructive title: String) {
+        let cancelCount = app.buttons.matching(identifier: "Cancel").count
+        XCTAssertGreaterThan(cancelCount, 0)
+        XCTAssertEqual(cancelCount, 1)
+        let cancel = app.buttons["Cancel"]
+        let destructive = app.buttons[title]
+        XCTAssertTrue(cancel.isHittable)
+        XCTAssertTrue(destructive.isHittable)
+        let overlap = cancel.frame.intersection(destructive.frame)
+        XCTAssertTrue(overlap.isEmpty)
+    }
+
     private func requestTrash() {
         app.navigationBars["Northwind"].buttons["More"].tap()
         let trash = app.buttons["Move to Trash"].firstMatch
         XCTAssertTrue(trash.waitForExistence(timeout: 5))
         trash.tap()
         XCTAssertTrue(app.staticTexts["You can restore it from Trash."].waitForExistence(timeout: 5))
+        assertConfirmationButtons(destructive: "Move to Trash")
     }
 
     func testGatedDetailAllowsTrashCancellationWithoutEditAndClearsRevealsOnLeaving() {
@@ -399,6 +417,7 @@ extension iOSItemDetailTapTests {
         app.buttons["Delete Permanently"].tap()
         let warning = app.staticTexts["This item will be permanently removed and cannot be recovered."]
         XCTAssertTrue(warning.waitForExistence(timeout: 5))
+        assertConfirmationButtons(destructive: "Delete Permanently")
         app.buttons["Cancel"].tap()
         XCTAssertTrue(app.staticTexts["In Trash"].exists)
         more.tap()
