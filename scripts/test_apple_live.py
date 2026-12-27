@@ -241,17 +241,80 @@ class AppleLiveTests(unittest.TestCase):
 
     def test_accepted_port_without_owned_connection_fails_closed(self):
         with live.instance(self.binary, self.root) as server:
-            with mock.patch("apple_live.sockets", return_value=[]):
-                with self.assertRaises(live.IsolationError):
-                    live.verify_connection(server, (live.HOST, 12345), timeout=0)
+            prefix = f"{live.HOST}:{server.endpoint[1]}->{live.HOST}:"
+            expected = prefix + "12345"
+            other = prefix + "12346"
+            for names in ([], [expected, expected], [other]):
+                with (
+                    mock.patch("apple_live.sockets", side_effect=[names]) as lookup,
+                    mock.patch("apple_live.time", wraps=time) as clock,
+                ):
+                    with self.assertRaises(live.IsolationError):
+                        live.verify_connection(server, (live.HOST, 12345))
+                    lookup.assert_called_once_with(server.child, "ESTABLISHED")
+                    clock.sleep.assert_not_called()
+            with mock.patch("apple_live.sockets", return_value=[other, expected]):
+                live.verify_connection(server, (live.HOST, 12345))
             live.health(server)
 
+    def test_missing_proof_closes_the_stream_before_releasing_admission(self):
+        streams = []
+        connect = live.connect_backend
+        sockets = live.sockets
+
+        @contextlib.contextmanager
+        def observe(port):
+            try:
+                with connect(port) as stream:
+                    streams.append(stream)
+                    yield stream
+            finally:
+                self.assertTrue(probe.lock.locked())
+                self.assertEqual([stream.fileno() for stream in streams], [-1])
+
+        def lookup(child, state):
+            if state == "LISTEN":
+                return sockets(child, state)
+            self.assertIsNone(child.poll())
+            return []
+
+        with self.assertRaises(live.IsolationError):
+            with live.instance(self.binary, self.root) as server:
+                probe = AdmissionProbe(server)
+                with (
+                    mock.patch.object(server, "admission", probe),
+                    mock.patch("apple_live.connect_backend", observe),
+                    mock.patch("apple_live.sockets", side_effect=lookup) as inspect,
+                    mock.patch("apple_live.time", wraps=time) as clock,
+                ):
+                    clock.sleep.side_effect = AssertionError("Unexpected polling during admission")
+                    with self.assertRaises(live.IsolationError), server.admit():
+                        self.fail("Admitted an unverified stream")
+                    self.assertEqual(inspect.call_args_list, [
+                        mock.call(server.child, "LISTEN"), mock.call(server.child, "ESTABLISHED"),
+                    ])
+                    clock.sleep.assert_not_called()
+                    self.assertIsNone(server.child.poll())
+        self.assertEqual(len(streams), 1)
+        self.assertEqual(probe.releases, [True])
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    @contextlib.contextmanager
+    def unused_url(self):
+        with socket.socket() as sentinel:
+            sentinel.bind((live.HOST, 0))
+            sentinel.listen()
+            sentinel.setblocking(False)
+            yield f"http://{live.HOST}:{sentinel.getsockname()[1]}"
+            with self.assertRaises(BlockingIOError):
+                sentinel.accept()
+
     def test_client_uses_the_inherited_listening_socket_only(self):
-        with socket.socket() as listener:
+        with socket.socket() as listener, self.unused_url() as url:
             listener.bind((live.HOST, 0))
             fd = listener.fileno()
             env = live.client_environment(self.root)
-            env.update(RC_APPLE_LIVE_FD=str(fd), RC_VW_URL="http://127.0.0.1:1")
+            env.update(RC_APPLE_LIVE_FD=str(fd), RC_VW_URL=url)
 
             def check():
                 return subprocess.run(
@@ -267,11 +330,12 @@ class AppleLiveTests(unittest.TestCase):
 
     def test_missing_live_configuration_fails_without_a_server(self):
         env = live.client_environment(self.root)
-        env["RC_VW_URL"] = "http://127.0.0.1:1"
-        result = subprocess.run(
-            ["./scripts/test-e2e.sh", "--apple"],
-            env=env, capture_output=True, timeout=10,
-        )
+        with self.unused_url() as url:
+            env["RC_VW_URL"] = url
+            result = subprocess.run(
+                ["./scripts/test-e2e.sh", "--apple"],
+                env=env, capture_output=True, timeout=10,
+            )
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(b"127.0.0.1" in result.stdout + result.stderr)
         self.assertEqual(list(self.root.iterdir()), [])
@@ -291,6 +355,12 @@ class AppleLiveTests(unittest.TestCase):
         self.assertEqual(server["DISABLE_ICON_DOWNLOAD"], "true")
 
     def test_early_shell_exit_does_not_leave_a_writer_after_cancellation(self):
+        self.check_writer_cleanup(cancel=True)
+
+    def test_stage_timeout_drains_the_supervised_group_including_grandchildren(self):
+        self.check_writer_cleanup(cancel=False)
+
+    def check_writer_cleanup(self, *, cancel):
         writer = self.root / "writer.py"
         writer.write_text(
             "import fcntl, os, signal\n"
@@ -308,9 +378,14 @@ class AppleLiveTests(unittest.TestCase):
         for name in ("test-e2e.sh", "apple_live.py", "hosted.py", "deadline"):
             shutil.copy2(Path(live.__file__).with_name(name), scripts / name)
         build = scripts / "build-apple-rust.sh"
-        build.write_text("#!/bin/bash\nexec python3 writer.py\n")
+        if cancel:
+            build.write_text("#!/bin/bash\nexec python3 writer.py\n")
+            shell = "trap 'exit 23' TERM; ./scripts/test-e2e.sh --apple & wait"
+            command = ["/bin/bash", "-c", shell]
+        else:
+            build.write_text("#!/bin/bash\npython3 writer.py &\nwait \"$!\"\n")
+            command = ["./scripts/test-e2e.sh", "--apple"]
         build.chmod(0o700)
-        shell = "trap 'exit 23' TERM; ./scripts/test-e2e.sh --apple & wait"
         ready = self.root / "ready"
         with (self.root / "release").open("w") as gate, socket.socket() as listener:
             fcntl.flock(gate, fcntl.LOCK_EX)
@@ -318,8 +393,10 @@ class AppleLiveTests(unittest.TestCase):
             listener.listen()
             env = live.client_environment(self.root)
             env["RC_APPLE_LIVE_FD"] = str(listener.fileno())
+            if not cancel:
+                env["RC_APPLE_BUILD_DEADLINE_SECONDS"] = "3"
             process = subprocess.Popen(
-                ["/bin/bash", "-c", shell], cwd=self.root, env=env, pass_fds=(listener.fileno(),),
+                command, cwd=self.root, env=env, pass_fds=(listener.fileno(),),
                 start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
@@ -330,16 +407,23 @@ class AppleLiveTests(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertEqual(int(ready.read_text()), process.pid)
                 with mock.patch.object(live, "cancel_signal", None):
-                    live.interrupted(signal.SIGTERM, None)
-                    live.interrupted(signal.SIGINT, None)
-                    start = time.monotonic()
-                    status = live.wait_client(process)
-                    self.assertLess(time.monotonic() - start, 9)
+                    if cancel:
+                        live.interrupted(signal.SIGTERM, None)
+                        live.interrupted(signal.SIGINT, None)
+                    expired = threading.Event()
+                    timer = threading.Timer(9, expired.set)
+                    timer.start()
+                    try:
+                        start = time.monotonic()
+                        status = live.wait_client(process, expired)
+                        self.assertLess(time.monotonic() - start, 9)
+                    finally:
+                        timer.cancel()
             finally:
                 if process.returncode is None:
                     live.drain_client(process)
-        self.assertEqual(status, 128 + signal.SIGTERM)
-        self.assertEqual(process.returncode, 23)
+        self.assertEqual(status, 128 + signal.SIGTERM if cancel else 124)
+        self.assertEqual(process.returncode, 23 if cancel else 124)
         with ready.open() as done:
             fcntl.flock(done, fcntl.LOCK_SH)
         self.assertFalse((self.root / "late").exists())
@@ -466,12 +550,14 @@ def passing_output():
     lines = [
         "test seeds_apple_e2e_account_with_one_login ... ok",
         "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s",
+        "◇ Test run started.",
     ]
     for group in live.SUITES:
         lines.append(f"◇ Suite {group} started.")
         for case in sorted(live.KIT_LIVE_CASES):
             suite, name = case.split("/")
             if suite == group:
+                lines.append(f"◇ Test {name} started.")
                 lines.append(f"✔ Test {name} passed after 1 second.")
         lines.append(f"✔ Suite {group} passed after 2 seconds.")
     lines.append("✔ Test run with 5 tests in 2 suites passed after 3 seconds.")
@@ -505,6 +591,40 @@ class LiveResultsTests(unittest.TestCase):
             self.assertIn(f"{case} passed", messages)
         self.assertNotIn("private", "\n".join(messages))
 
+    def test_serial_swift_results_accept_fractional_durations_and_color(self):
+        output = passing_output().replace("1 second.", "0.001 seconds.")
+        output = output.replace("✔", "\x1b[32m✔\x1b[0m")
+        self.assertTrue(live.complete(output, lambda _: None))
+
+    def test_duplicate_pass_does_not_report_the_required_case_as_passed(self):
+        case = "VaultStoreLiveWriteTests/createdItemReachesTheServer()"
+        output = passing_output() + "\n✔ Test createdItemReachesTheServer() passed after 0.001 seconds."
+        messages = []
+        self.assertFalse(live.complete(output, messages.append))
+        self.assertIn(f"{case} missing or failed", messages)
+
+    def test_live_cases_must_start_and_finish_once_in_their_own_suite(self):
+        output = passing_output()
+        write = "createdItemReachesTheServer()"
+        read = "signsInSyncsAndListsTheSeededLogin()"
+        started = f"◇ Test {write} started."
+        passed = f"✔ Test {write} passed after 1 second."
+        swapped = output.replace(write, "swap()").replace(read, write).replace("swap()", read)
+        for invalid in (
+            swapped,
+            output.replace(write, read),
+            output.replace(started, ""),
+            output.replace(started, f"{started}\n{started}"),
+            output.replace(started, "◇ Test other() started."),
+            output.replace(passed, f"{passed}\n{passed}"),
+            output.replace(passed, f"private diagnostic: {passed}"),
+            output.replace(passed, "") + "\n" + passed,
+            output.replace("◇ Suite VaultStoreLiveWriteTests started.", "◇ Suite OtherTests started."),
+        ):
+            messages = []
+            self.assertFalse(live.complete(invalid, messages.append))
+            self.assertNotIn("private", "\n".join(messages))
+
     def test_incomplete_or_contradictory_live_results_never_pass(self):
         output = passing_output()
         for invalid in (
@@ -513,6 +633,7 @@ class LiveResultsTests(unittest.TestCase):
             output.replace("0 ignored", "1 ignored"),
             output.replace("5 tests", "4 tests"),
             output.replace("2 suites", "1 suites"),
+            output + "\nTest run with 5 tests in 2 suites passed",
             output.replace("✔ Suite VaultStoreLiveTests", "✔ Suite UnrelatedTests"),
             output.replace("✔ Test createdItemReachesTheServer()", "✔ Test other()"),
             output + "\n✘ Test createdItemReachesTheServer() recorded an issue",

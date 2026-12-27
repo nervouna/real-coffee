@@ -99,17 +99,11 @@ def listener(child, timeout):
         time.sleep(0.1)
 
 
-def verify_connection(server, client, timeout=3):
+def verify_connection(server, client):
+    server.require_open()
     expected = f"{HOST}:{server.endpoint[1]}->{HOST}:{client[1]}"
-    deadline = time.monotonic() + timeout
-    while client[0] == HOST:
-        server.require_open()
-        if sockets(server.child, "ESTABLISHED").count(expected) == 1:
-            return
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.05)
-    raise IsolationError
+    if client[0] != HOST or sockets(server.child, "ESTABLISHED").count(expected) != 1:
+        raise IsolationError
 
 
 @contextlib.contextmanager
@@ -420,26 +414,68 @@ def run_client(server, root):
         return client_result(wait_client(process, server.failed), output)
 
 
+def swift_results(output):
+    started = re.compile(r"(?:[◇􀟈] +)?(Test|Suite) (.+) started\.")
+    passed = re.compile(r"(?:[✔􁁛] +)?(Test|Suite) (.+) passed after <?[0-9]+(?:\.[0-9]+)? seconds?\.")
+    total = f"run with {len(KIT_LIVE_CASES)} tests in {len(SUITES)} suites"
+    suite = test = None
+    suites = []
+    cases = []
+    running = finished = False
+    valid = True
+    for line in output.splitlines():
+        start = started.fullmatch(line)
+        event = start or passed.fullmatch(line)
+        if not event:
+            if re.search(r"\b(?:Test|Suite) .+ (?:started\.|passed after )", line):
+                valid = False
+            continue
+        kind, name = event.groups()
+        if start and (kind, name) == ("Test", "run") and not running and not finished:
+            running = True
+        elif not running:
+            valid = False
+        elif kind == "Suite":
+            if start and suite is None:
+                suite = name
+            elif not start and name == suite and test is None:
+                suites.append(suite)
+                suite = None
+            else:
+                valid = False
+        elif start and suite is not None and test is None:
+            test = name
+        elif not start and name == test:
+            cases.append(f"{suite}/{test}")
+            test = None
+        elif not start and name == total and suite is None:
+            running = False
+            finished = True
+        else:
+            valid = False
+    return cases, valid and finished and sorted(suites) == sorted(SUITES) and sorted(cases) == sorted(KIT_LIVE_CASES)
+
+
 def complete(output, emit):
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
     seed = re.findall(rf"^test {SEED} \.\.\. (\w+)$", output, re.M)
     rust = re.findall(r"^test result: (.+?); finished in ", output, re.M)
     valid = seed == ["ok"] and rust == ["ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"]
     emit(f"apple_seed_e2e/{SEED} passed" if valid else "apple_seed_e2e missing or failed")
-    cases = re.findall(r"\bTest (?!run with )(.+?) passed after ", output)
+    cases, swift_valid = swift_results(output)
+    names = re.findall(r"\bTest (?!run with )(.+?) passed after ", output)
     for case in sorted(KIT_LIVE_CASES):
         _, name = case.split("/")
-        if cases.count(name) == 1:
+        if cases.count(case) == 1 and names.count(name) == 1:
             emit(f"{case} passed")
         else:
             emit(f"{case} missing or failed")
             valid = False
-    suites = re.findall(r"\bSuite (\w+) passed after ", output)
     counts = re.findall(r"\bTest run with (\d+) tests in (\d+) suites passed\b", output)
-    if (len(cases) != len(KIT_LIVE_CASES) or sorted(suites) != sorted(SUITES)
-            or counts != [(str(len(KIT_LIVE_CASES)), str(len(SUITES)))]
+    if (len(names) != len(KIT_LIVE_CASES) or counts != [(str(len(KIT_LIVE_CASES)), str(len(SUITES)))]
             or re.search(r"✘|\b(?:Test|Suite) .+ (?:skipped|failed|recorded an issue)\b", output)):
         return False
-    return valid
+    return valid and swift_valid
 
 
 def exercise(binary, root, emit=report):
