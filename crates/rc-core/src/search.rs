@@ -607,7 +607,7 @@ mod tests {
             "engine_host tail",
             "not-searchable",
         ] {
-            assert!(search_by_query(&items, query).is_empty());
+            assert_eq!(search_by_query(&items, query).len(), 0);
         }
     }
 
@@ -642,7 +642,7 @@ mod tests {
             "open",
             "project hidden",
         ] {
-            assert!(search_by_query(&items, query).is_empty());
+            assert_eq!(search_by_query(&items, query).len(), 0);
         }
         assert_eq!(search_by_query(&items, "project").len(), items.len());
     }
