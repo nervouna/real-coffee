@@ -18,6 +18,7 @@ from hosted import KIT_LIVE_CASES, report
 HOST = "127.0.0.1"
 SUITES = ("VaultStoreLiveTests", "VaultStoreLiveWriteTests")
 SEED = "seeds_apple_e2e_account_with_one_login"
+cancel_signal = None
 RUNNER = {
     "GITHUB_ACTIONS": "true",
     "GITHUB_JOB": "apple-live",
@@ -226,26 +227,88 @@ def client_environment(root):
     }
 
 
+def run_stage(args):
+    require_hosted()
+    seconds, separator, *command = args
+    if separator != "--" or not command or int(seconds) <= 0:
+        raise IsolationError
+    try:
+        status = subprocess.run(command, timeout=int(seconds)).returncode
+    except subprocess.TimeoutExpired:
+        return 124
+    return 128 - status if status < 0 else status
+
+
+def drain_client(process):
+    if process.returncode is not None:
+        raise IsolationError
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        time.sleep(1)
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    process.wait(timeout=2)
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        if time.monotonic() >= deadline:
+            raise IsolationError
+        time.sleep(0.05)
+
+
+def wait_client(process):
+    deadline = time.monotonic() + 5550
+    timed_out = False
+    try:
+        with select.kqueue() as queue:
+            event = select.kevent(
+                process.pid, filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT,
+            )
+            try:
+                queue.control([event], 0, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                while cancel_signal is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    if queue.control(None, 1, min(0.1, remaining)):
+                        break
+    finally:
+        drain_client(process)
+    if cancel_signal is not None:
+        return 128 + cancel_signal
+    if timed_out:
+        return 124
+    return process.returncode
+
+
 def run_client(server, root):
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise IsolationError
+    if cancel_signal is not None:
+        return 128 + cancel_signal, ""
     fd = server.fileno()
     env = client_environment(root)
     env["RC_APPLE_LIVE_FD"] = str(fd)
-    with subprocess.Popen(
-        ["./scripts/test-e2e.sh", "--apple"], env=env, pass_fds=(fd,),
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        start_new_session=True, text=True, errors="replace",
-    ) as process:
-        try:
-            output, _ = process.communicate(timeout=5550)
-        finally:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=5)
-    return process.returncode, output
+    with tempfile.TemporaryFile(dir=root) as output:
+        process = subprocess.Popen(
+            ["./scripts/test-e2e.sh", "--apple"], env=env, pass_fds=(fd,),
+            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        status = wait_client(process)
+        output.seek(0)
+        return status, output.read().decode(errors="replace")
 
 
 def complete(output, emit):
@@ -278,7 +341,8 @@ def exercise(binary, root, emit=report):
                 emit("Native Vaultwarden listening on verified loopback")
                 status, output = run_client(server, Path(temp))
                 valid = complete(output, emit)
-                health(server)
+                if cancel_signal is None:
+                    health(server)
         if Path(temp).exists():
             raise IsolationError
     except subprocess.TimeoutExpired:
@@ -299,7 +363,9 @@ def exercise(binary, root, emit=report):
 
 
 def interrupted(signum, frame):
-    raise InterruptedError
+    global cancel_signal
+    if cancel_signal is None:
+        cancel_signal = signum
 
 
 def main():
@@ -307,12 +373,17 @@ def main():
         if sys.argv[1:] == ["endpoint"]:
             print(endpoint())
             return 0
+        if sys.argv[1:2] == ["stage"]:
+            return run_stage(sys.argv[2:])
         if sys.argv[1:] != ["run"]:
             return 2
         binary = hosted_binary()
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, interrupted)
-        return exercise(binary, binary.parent)
+        status = exercise(binary, binary.parent)
+        if cancel_signal is not None and not status:
+            return 128 + cancel_signal
+        return status
     except (IsolationError, OSError, KeyError, ValueError, subprocess.SubprocessError, http.client.HTTPException):
         print("Apple live configuration or execution failed", file=sys.stderr)
         return 1

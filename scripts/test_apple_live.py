@@ -1,9 +1,13 @@
+import fcntl
 import http.client
 import os
+import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -138,6 +142,73 @@ class AppleLiveTests(unittest.TestCase):
         self.assertEqual(server["ROCKET_PORT"], "0")
         self.assertEqual(server["DATA_FOLDER"], str(self.root))
         self.assertEqual(server["DISABLE_ICON_DOWNLOAD"], "true")
+
+    def test_early_shell_exit_does_not_leave_a_writer_after_cancellation(self):
+        writer = self.root / "writer.py"
+        writer.write_text(
+            "import fcntl, os, signal\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "with open('ready', 'w') as ready:\n"
+            "    fcntl.flock(ready, fcntl.LOCK_EX)\n"
+            "    print(os.getpgrp(), file=ready, flush=True)\n"
+            "    with open('release') as gate:\n"
+            "        fcntl.flock(gate, fcntl.LOCK_SH)\n"
+            "    Path('late').touch()\n"
+        )
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        for name in ("test-e2e.sh", "apple_live.py", "hosted.py", "deadline"):
+            shutil.copy2(Path(live.__file__).with_name(name), scripts / name)
+        build = scripts / "build-apple-rust.sh"
+        build.write_text("#!/bin/bash\nexec python3 writer.py\n")
+        build.chmod(0o700)
+        shell = "trap 'exit 23' TERM; ./scripts/test-e2e.sh --apple & wait"
+        ready = self.root / "ready"
+        with (self.root / "release").open("w") as gate, socket.socket() as listener:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            listener.bind((live.HOST, 0))
+            listener.listen()
+            env = live.client_environment(self.root)
+            env["RC_APPLE_LIVE_FD"] = str(listener.fileno())
+            process = subprocess.Popen(
+                ["/bin/bash", "-c", shell], cwd=self.root, env=env, pass_fds=(listener.fileno(),),
+                start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() or not ready.stat().st_size:
+                    if time.monotonic() >= deadline:
+                        self.fail("Writer never became ready")
+                    time.sleep(0.01)
+                self.assertEqual(int(ready.read_text()), process.pid)
+                with mock.patch.object(live, "cancel_signal", None):
+                    live.interrupted(signal.SIGTERM, None)
+                    live.interrupted(signal.SIGINT, None)
+                    start = time.monotonic()
+                    status = live.wait_client(process)
+                    self.assertLess(time.monotonic() - start, 9)
+            finally:
+                if process.returncode is None:
+                    live.drain_client(process)
+        self.assertEqual(status, 128 + signal.SIGTERM)
+        self.assertEqual(process.returncode, 23)
+        with ready.open() as done:
+            fcntl.flock(done, fcntl.LOCK_SH)
+        self.assertFalse((self.root / "late").exists())
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(process.pid, 0)
+
+    def test_ignored_child_exit_signals_prevent_client_launch(self):
+        with mock.patch("apple_live.signal.getsignal", return_value=signal.SIG_IGN):
+            with mock.patch("apple_live.subprocess.Popen") as launch:
+                with self.assertRaises(live.IsolationError):
+                    live.run_client(None, self.root)
+                launch.assert_not_called()
+
+    def test_native_stages_keep_timeouts_and_failure_codes(self):
+        self.assertEqual(live.run_stage(["1", "--", sys.executable, "-c", "import time; time.sleep(30)"]), 124)
+        self.assertEqual(live.run_stage(["10", "--", sys.executable, "-c", "raise SystemExit(37)"]), 37)
 
     def test_cleanup_failure_cannot_turn_a_failed_child_into_success(self):
         messages = []

@@ -137,6 +137,10 @@ if [[ "${RC_VW_BACKEND:-}" == apple-live ]]; then
   umask 077
   vw_url="$(python3 scripts/apple_live.py endpoint)"
   export RC_VW_URL="${vw_url}"
+  apple_live_deadline() {
+    python3 scripts/apple_live.py stage "$@"
+  }
+  DEADLINE=apple_live_deadline
 else
   trap cleanup EXIT
   trap 'exit 130' INT TERM HUP
