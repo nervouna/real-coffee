@@ -1,0 +1,374 @@
+import AppKit
+import Combine
+import RealCoffeeKit
+import SwiftUI
+
+private struct VaultMenuKey: FocusedValueKey {
+    typealias Value = VaultMenuContext
+}
+
+extension FocusedValues {
+    var vaultMenu: VaultMenuContext? {
+        get { self[VaultMenuKey.self] }
+        set { self[VaultMenuKey.self] = newValue }
+    }
+}
+
+struct VaultWindowMarker: NSViewRepresentable {
+    let marker: NSView
+
+    func makeNSView(context: Context) -> NSView { marker }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+@MainActor
+final class VaultMenuTitle: NSObject {
+    static let shared = VaultMenuTitle()
+
+    private var scheduled = false
+
+    private override init() {
+        super.init()
+        let center = NotificationCenter.default
+        for name in [NSApplication.didFinishLaunchingNotification, NSWindow.didBecomeKeyNotification,
+                     NSMenu.didAddItemNotification, NSMenu.didChangeItemNotification] {
+            center.addObserver(self, selector: #selector(schedule(_:)), name: name, object: nil)
+        }
+    }
+
+    @objc private func schedule(_ notification: Notification) {
+        guard !scheduled, let application = NSApp else { return }
+        if let menu = notification.object as? NSMenu, menu !== application.mainMenu,
+           menu.supermenu !== application.mainMenu {
+            return
+        }
+        scheduled = true
+        DispatchQueue.main.async {
+            Self.apply(to: NSApp.mainMenu)
+            self.scheduled = false
+        }
+    }
+
+    static func apply(to bar: NSMenu?) {
+        guard let bar else { return }
+        for entry in bar.items {
+            guard let menu = entry.submenu else { continue }
+            if entry === bar.items.first,
+               menu.items.contains(where: { $0.keyEquivalent == "q" && $0.keyEquivalentModifierMask == .command }) {
+                if menu.title != "Real Coffee" { menu.title = "Real Coffee" }
+                if entry.title != "Real Coffee" { entry.title = "Real Coffee" }
+                continue
+            }
+            let commands = menu.items.filter { $0.keyEquivalent.lowercased() == "n" }
+            if commands.contains(where: { $0.keyEquivalent == "n" && $0.keyEquivalentModifierMask == .command }),
+               commands.contains(where: { $0.keyEquivalentModifierMask == [.command, .shift]
+                   || $0.keyEquivalent == "N" && $0.keyEquivalentModifierMask == .command }) {
+                if menu.title != "Vault" { menu.title = "Vault" }
+                if entry.title != "Vault" { entry.title = "Vault" }
+            }
+        }
+    }
+}
+
+struct VaultCommands: Commands {
+    @FocusedValue(\.vaultMenu) private var menu
+    let quickAccessShortcut: String
+    let showQuickAccess: (@MainActor () -> Void)?
+
+    private var available: Bool { menu?.isAvailable == true }
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Item") { menu?.create() }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(!available)
+            Menu("New") {
+                NewVaultItems(menu: menu)
+            }
+            .disabled(!available)
+            Button("New Folder…") { menu?.newFolder() }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!available)
+            Divider()
+            Button("Sync Now") {
+                guard let menu else { return }
+                Task { await menu.sync() }
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(!available || menu?.store.syncInProgress == true)
+            Button("Lock Vault") {
+                guard let menu else { return }
+                Task { await menu.lock() }
+            }
+            .keyboardShortcut("l", modifiers: .command)
+            .disabled(menu?.canLock != true)
+            Button("Sign Out…") { menu?.requestSignOut() }
+                .disabled(!available)
+        }
+
+        CommandGroup(after: .textEditing) {
+            Button("Find in Vault") { menu?.find() }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(!available)
+            Button("Clear Clipboard") { menu?.clearClipboard() }
+                .disabled(!available)
+        }
+
+        SidebarCommands()
+        ToolbarCommands()
+        CommandGroup(after: .sidebar) {
+            Menu("Sort") {
+                VaultSortOptions(menu: menu)
+            }
+            .disabled(!available)
+            Toggle("Hide Empty Categories", isOn: Binding(
+                get: { menu?.model.hidesEmptyCategories ?? true },
+                set: { menu?.hideEmpty($0) }
+            ))
+            .disabled(!available)
+            Menu("Go To") {
+                VaultDestinations(menu: menu)
+            }
+            .disabled(!available)
+        }
+
+        CommandMenu("Item") {
+            VaultItemActions(menu: menu, target: menu?.target(id: menu?.model.selectedItemId), shortcuts: true)
+        }
+
+        CommandGroup(before: .windowArrangement) {
+            Button("Quick Access (\(quickAccessShortcut))") {
+                guard available else { return }
+                showQuickAccess?()
+            }
+            .disabled(!available || showQuickAccess == nil)
+            Button("Password Generator") { menu?.openGenerator() }
+                .keyboardShortcut("g", modifiers: .command)
+                .disabled(!available)
+            Button("Watchtower") { menu?.go(to: .watchtower) }
+                .disabled(!available)
+        }
+
+        CommandGroup(replacing: .help) {
+            if let repository = URL(string: "https://github.com/nervouna/real-coffee") {
+                Link("Real Coffee on GitHub", destination: repository)
+                Link("Release Notes", destination: repository.appending(path: "releases"))
+                Divider()
+                Link("Report an Issue", destination: repository.appending(path: "issues/new")
+                    .appending(queryItems: [URLQueryItem(name: "labels", value: "bug")]))
+                Link("Request a Feature", destination: repository.appending(path: "issues/new")
+                    .appending(queryItems: [URLQueryItem(name: "labels", value: "enhancement")]))
+            }
+        }
+    }
+}
+
+struct NewVaultItems: View {
+    let menu: VaultMenuContext?
+
+    var body: some View {
+        ForEach(VaultItemKind.allCases, id: \.self) { kind in
+            Button {
+                menu?.create(kind)
+            } label: {
+                Label(kind.rawValue, systemImage: kind.symbol)
+                    .labelStyle(.titleAndIcon)
+            }
+        }
+    }
+}
+
+struct VaultSortOptions: View {
+    let menu: VaultMenuContext?
+
+    var body: some View {
+        Picker("Sort By", selection: Binding(
+            get: { menu?.model.sortKeySelection ?? .mostUsed },
+            set: { menu?.sort(by: $0) }
+        )) {
+            Text("Most Used").tag(VaultItemSort.Key.mostUsed)
+            Text("Name").tag(VaultItemSort.Key.name)
+            Text("Date Modified").tag(VaultItemSort.Key.modified)
+            Text("Date Created").tag(VaultItemSort.Key.created)
+        }
+        .pickerStyle(.inline)
+        Divider()
+        Picker("Order", selection: Binding(
+            get: { menu?.model.itemListSort.ascending ?? false },
+            set: { menu?.sort(ascending: $0) }
+        )) {
+            Text("Ascending").tag(true)
+            Text("Descending").tag(false)
+        }
+        .pickerStyle(.inline)
+    }
+}
+
+struct VaultDestination: Identifiable {
+    let id: VaultSidebarSection
+    let title: String
+    let symbol: String
+
+    static let categories = [
+        VaultDestination(id: .allItems, title: "All Items", symbol: "tray.full"),
+        VaultDestination(id: .favorites, title: "Favorites", symbol: "star"),
+        VaultDestination(id: .logins, title: "Logins", symbol: "person.badge.key"),
+        VaultDestination(id: .apiCredentials, title: "API Credentials", symbol: "key.horizontal"),
+        VaultDestination(id: .cards, title: "Cards", symbol: "creditcard"),
+        VaultDestination(id: .identities, title: "Identities", symbol: "person.text.rectangle"),
+        VaultDestination(id: .secureNotes, title: "Secure Notes", symbol: "note.text"),
+        VaultDestination(id: .sshKeys, title: "SSH Keys", symbol: "terminal.fill"),
+    ]
+}
+
+private struct VaultDestinations: View {
+    let menu: VaultMenuContext?
+
+    var body: some View {
+        ForEach(VaultDestination.categories) { destination in
+            if let menu, menu.model.isSidebarSectionVisible(destination.id, in: menu.store) {
+                Button(destination.title) { menu.go(to: destination.id) }
+            }
+        }
+        Button("Watchtower") { menu?.go(to: .watchtower) }
+        if let menu, menu.isAvailable, !menu.store.folders.isEmpty {
+            Divider()
+            ForEach(menu.store.folders, id: \.id) { folder in
+                Button(folder.name) { menu.go(to: .folder(id: folder.id)) }
+            }
+        }
+        Divider()
+        Button("Trash") { menu?.go(to: .trash) }
+    }
+}
+
+struct VaultItemActions: View {
+    let menu: VaultMenuContext?
+    let target: VaultMenuTarget?
+    let shortcuts: Bool
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        button("Edit Item…", .edit, key: KeyboardShortcut("e", modifiers: .command))
+        button("Show in Large Type", .largeType, key: KeyboardShortcut("l", modifiers: [.command, .option]))
+        button("Open Website", .website, key: KeyboardShortcut("o", modifiers: .command))
+        Divider()
+        button(target?.favorite == true ? "Remove from Favorites" : "Add to Favorites", .favorite)
+        Menu("Move to Folder") {
+            button("No Folder", .move(nil))
+            if let menu, menu.isAvailable {
+                ForEach(menu.store.folders, id: \.id) { folder in
+                    button(folder.name, .move(folder.id))
+                }
+            }
+        }
+        .disabled(menu?.isAvailable != true || target?.authorized != true || target?.deletedDate != nil
+            || (menu?.store.folders.isEmpty == true && target?.folderID == nil))
+        Divider()
+        if target?.deletedDate == nil {
+            button("Move to Trash…", .trash, key: KeyboardShortcut(.delete, modifiers: .command))
+        } else {
+            button("Restore", .restore)
+            button("Delete Permanently…", .delete)
+        }
+    }
+
+    private func button(_ title: String, _ action: VaultItemCommand, key: KeyboardShortcut? = nil) -> some View {
+        Button(title) {
+            guard let menu, let target else { return }
+            if shortcuts, menu.editingText, NSApp.currentEvent?.type == .keyDown { return }
+            menu.perform(action, on: target) { url in openURL(url) }
+        }
+        .keyboardShortcut(shortcuts && menu?.editingText != true ? key : nil)
+        .disabled(menu?.isAvailable != true || target?.permits(action) != true)
+    }
+}
+
+struct VaultMenuConfirmation: ViewModifier {
+    let menu: VaultMenuContext
+    @State private var displayed: NSAlert?
+
+    func body(content: Content) -> some View {
+        let pending = menu.state.pending
+        let title = pending.flatMap { menu.title(for: $0) }
+        let invalidated = title == nil ? pending : nil
+        return content
+            .onChange(of: pending) { _, next in
+                dismissSheet()
+                if let next { present(next) }
+            }
+            .onChange(of: invalidated, initial: true) { _, stale in
+                if let stale { menu.cancel(stale) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { _ in
+                menu.resumeConfirmation()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+                guard menu.state.pending != nil, let key = note.object as? NSWindow else { return }
+                if key === menu.state.marker.window {
+                    menu.resumeConfirmation()
+                } else if key !== displayed?.window {
+                    cancel()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                cancel()
+            }
+            .onDisappear { cancel() }
+    }
+
+    private func present(_ prompt: VaultMenuPrompt) {
+        guard let window = menu.state.marker.window, menu.state.mainWindowFocused,
+              let title = menu.title(for: prompt) else {
+            menu.cancel(prompt)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = prompt.message
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: prompt.command).hasDestructiveAction = true
+        displayed = alert
+        alert.beginSheetModal(for: window) { [weak alert, weak window] response in
+            guard let alert, displayed === alert else { return }
+            displayed = nil
+            guard let window, window === menu.state.marker.window, response == .alertSecondButtonReturn else {
+                menu.cancel(prompt)
+                return
+            }
+            menu.confirm(prompt)
+        }
+    }
+
+    private func dismissSheet() {
+        guard let alert = displayed else { return }
+        displayed = nil
+        let sheet = alert.window
+        sheet.sheetParent?.endSheet(sheet, returnCode: .cancel)
+    }
+
+    private func cancel() {
+        if let pending = menu.state.pending {
+            menu.cancel(pending)
+        }
+        dismissSheet()
+    }
+}
+
+private extension VaultMenuPrompt {
+    var command: String {
+        switch action {
+        case .trash: "Move to Trash"
+        case .delete: "Delete Permanently"
+        case .signOut: "Sign Out"
+        }
+    }
+
+    var message: String {
+        switch action {
+        case .trash: "You can restore it from Trash."
+        case .delete: "This item will be permanently removed and cannot be recovered."
+        case .signOut: "Local encrypted vault data and saved biometric keys on this Mac will be cleared."
+        }
+    }
+}

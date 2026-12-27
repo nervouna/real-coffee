@@ -20,6 +20,7 @@ struct RealCoffeeApp: App {
     private let isRunningUnitTests: Bool
 
     init() {
+        _ = VaultMenuTitle.shared
         let runningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         self.isRunningUnitTests = runningTests
 
@@ -54,6 +55,11 @@ struct RealCoffeeApp: App {
         _splitViewModel = State(initialValue: VaultSplitViewModel(userDefaults: resolvedDefaults))
         _hotkeyManager = State(initialValue: GlobalHotkeyManager(userDefaults: resolvedDefaults))
         _appUpdater = State(initialValue: AppUpdater(shouldStart: UpdaterStartPolicy.shouldStartForCurrentProcess()))
+    }
+
+    private var quickAccessAction: (@MainActor () -> Void)? {
+        guard let quickAccessController else { return nil }
+        return { quickAccessController.show() }
     }
 
     var body: some Scene {
@@ -125,53 +131,10 @@ struct RealCoffeeApp: App {
                 .disabled(!appUpdater.canCheckForUpdates)
             }
 
-            CommandGroup(replacing: .newItem) {
-                Button("New Login") {
-                    splitViewModel.presentedEditorMode = .create(.login)
-                }
-                .keyboardShortcut("n", modifiers: .command)
-                .disabled(store.status != .unlocked)
-            }
-
-            CommandGroup(after: .textEditing) {
-                Button("Find in Vault") {
-                    splitViewModel.requestSearchFocus()
-                }
-                .keyboardShortcut("f", modifiers: .command)
-                .disabled(store.status != .unlocked)
-            }
-
-            CommandMenu("Vault") {
-                Button("Sync Vault") {
-                    Task {
-                        await splitViewModel.sync(store: store)
-                    }
-                }
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(store.status != .unlocked || store.syncInProgress)
-
-                Button("Password Generator") {
-                    splitViewModel.isGeneratorPresented = true
-                }
-                .keyboardShortcut("g", modifiers: .command)
-                .disabled(store.status != .unlocked)
-
-                Button("Show in Large Type") {
-                    splitViewModel.showSelectedPasswordInLargeType(store: store)
-                }
-                .keyboardShortcut("l", modifiers: [.command, .option])
-                .disabled(!splitViewModel.canShowSelectedPasswordInLargeType(store: store))
-
-                Divider()
-
-                Button("Lock Vault") {
-                    Task {
-                        try? await store.lock()
-                    }
-                }
-                .keyboardShortcut("l", modifiers: .command)
-                .disabled(store.status != .unlocked)
-            }
+            VaultCommands(
+                quickAccessShortcut: hotkeyManager.configuration.displayString,
+                showQuickAccess: quickAccessAction
+            )
         }
 
         Settings {
