@@ -28,7 +28,9 @@ def interrupted(signum, frame):
 
 
 class CancelledCreate(Exception):
-    pass
+    def __init__(self, resource):
+        super().__init__("Interrupted disposable creation")
+        self.resource = resource
 
 
 class Resource:
@@ -53,8 +55,8 @@ class Resource:
 
     def claim(self, identifier):
         require(re.fullmatch(self.pattern, identifier))
-        require(self.inventory(None) == {identifier})
         self.identifier = identifier
+        require(self.inventory(None) == {identifier})
         return identifier
 
     def cleanup(self):
@@ -127,8 +129,8 @@ def create(stack, flags, image, command, *, cancel=False):
         "--entrypoint", "/usr/bin/env", image, "-i", "PATH=/usr/bin:/bin", *command,
     )
     if cancel:
-        require(len(resource.inventory(None)) == 1)
-        raise CancelledCreate
+        require(resource.inventory(None) == {identifier})
+        raise CancelledCreate(resource)
     return resource.claim(identifier)
 
 
@@ -244,8 +246,8 @@ def main():
             print(f"Checking disposable {mode}", flush=True)
             try:
                 exercise(image, fixture, mode)
-            except CancelledCreate:
-                require(mode == "cancel")
+            except CancelledCreate as failure:
+                require(mode == "cancel" and not failure.resource.inventory(None))
                 print("Recovered unacknowledged container creation")
             else:
                 require(mode != "cancel")
