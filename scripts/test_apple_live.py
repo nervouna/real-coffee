@@ -1,0 +1,205 @@
+import http.client
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import apple_live as live
+
+
+class AppleLiveTests(unittest.TestCase):
+    def setUp(self):
+        self.binary = live.hosted_binary()
+        temp = tempfile.TemporaryDirectory(dir=self.binary.parent)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_collision_never_contacts_the_listener(self):
+        with socket.socket() as other:
+            other.bind((live.HOST, 0))
+            other.listen()
+            other.setblocking(False)
+            with self.assertRaises(OSError), mock.patch("apple_live.subprocess.Popen") as launch:
+                with live.instance(self.binary, self.root, other.getsockname()[1]):
+                    self.fail("Accepted occupied endpoint")
+            launch.assert_not_called()
+            with self.assertRaises(BlockingIOError):
+                other.accept()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_startup_failure_removes_private_state(self):
+        with self.assertRaises(live.IsolationError):
+            with live.instance(Path(sys.executable), self.root):
+                self.fail("Accepted an exited server")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_interference_preserves_the_other_instance(self):
+        with live.instance(self.binary, self.root) as first:
+            marker = first.data / "marker"
+            marker.touch()
+            with self.assertRaises(live.IsolationError):
+                with live.instance(self.binary, self.root) as second:
+                    self.assertNotEqual(first.endpoint, second.endpoint)
+                    self.assertNotEqual(first.data, second.data)
+                    second.endpoint = first.endpoint
+                    with self.assertRaises((OSError, http.client.HTTPException)):
+                        live.health(second)
+                    self.assertTrue(second.failed.is_set())
+            self.assertFalse(second.data.exists())
+            self.assertIsNotNone(second.child.returncode)
+            self.assertTrue(marker.is_file())
+            live.health(first)
+        self.assertFalse(first.data.exists())
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_replaced_process_is_not_contacted_or_stopped(self):
+        with socket.socket() as other:
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with self.assertRaises(live.IsolationError):
+                with live.instance(self.binary, self.root) as server:
+                    server.child.terminate()
+                    server.child.wait(timeout=20)
+                    other.bind(server.endpoint)
+                    other.listen()
+                    other.setblocking(False)
+                    with self.assertRaises((OSError, http.client.HTTPException)):
+                        live.health(server)
+            with self.assertRaises(BlockingIOError):
+                other.accept()
+            self.assertEqual(other.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_peer_mismatch_transmits_no_bytes(self):
+        with live.instance(self.binary, self.root) as server, socket.socket() as other:
+            other.bind((live.HOST, 0))
+            other.listen()
+            with socket.create_connection(other.getsockname(), timeout=3) as stream:
+                peer, _ = other.accept()
+                with peer:
+                    peer.settimeout(3)
+                    with mock.patch("apple_live.socket.create_connection", return_value=stream):
+                        with self.assertRaises(live.IsolationError):
+                            with live.verified_stream(server) as upstream:
+                                upstream.sendall(b"must not pass")
+                    self.assertEqual(peer.recv(1), b"")
+            live.health(server)
+
+    def test_accepted_port_without_owned_connection_fails_closed(self):
+        with live.instance(self.binary, self.root) as server:
+            with mock.patch("apple_live.sockets", return_value=[]):
+                with self.assertRaises(live.IsolationError):
+                    live.verify_connection(server, (live.HOST, 12345), timeout=0)
+            live.health(server)
+
+    def test_client_uses_the_inherited_listening_socket_only(self):
+        with socket.socket() as listener:
+            listener.bind((live.HOST, 0))
+            fd = listener.fileno()
+            env = live.client_environment(self.root)
+            env.update(RC_APPLE_LIVE_FD=str(fd), RC_VW_URL="http://127.0.0.1:1")
+
+            def check():
+                return subprocess.run(
+                    [sys.executable, "scripts/apple_live.py", "endpoint"],
+                    env=env, pass_fds=(fd,), capture_output=True, text=True, timeout=10,
+                )
+
+            self.assertNotEqual(check().returncode, 0)
+            listener.listen()
+            valid = check()
+            self.assertEqual(valid.returncode, 0)
+            self.assertEqual(valid.stdout.strip(), f"http://{live.HOST}:{listener.getsockname()[1]}")
+
+    def test_missing_live_configuration_fails_without_a_server(self):
+        env = live.client_environment(self.root)
+        env["RC_VW_URL"] = "http://127.0.0.1:1"
+        result = subprocess.run(
+            ["./scripts/test-e2e.sh", "--apple"],
+            env=env, capture_output=True, timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(b"127.0.0.1" in result.stdout + result.stderr)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_client_environment_ignores_inherited_credentials_and_proxies(self):
+        names = ["HTTP_PROXY", "https_proxy", "ALL_PROXY", "GITHUB_TOKEN", "RC_VW_URL",
+                 "RC_APPLE_E2E_PASSWORD", "RC_APPLE_E2E_EMAIL", "RC_APPLE_E2E_WRITE_EMAIL"]
+        with mock.patch.dict(os.environ, dict.fromkeys(names, "unused")):
+            client = live.client_environment(self.root)
+            server = live.server_environment(self.root, 12345)
+        for name in names:
+            self.assertNotIn(name, client)
+            self.assertNotIn(name, server)
+        self.assertEqual(server["ROCKET_ADDRESS"], live.HOST)
+        self.assertEqual(server["ROCKET_PORT"], "0")
+        self.assertEqual(server["DATA_FOLDER"], str(self.root))
+        self.assertEqual(server["DISABLE_ICON_DOWNLOAD"], "true")
+
+    def test_cleanup_failure_cannot_turn_a_failed_child_into_success(self):
+        messages = []
+        with mock.patch("apple_live.stop", side_effect=self.stop_then_fail):
+            with mock.patch("apple_live.run_client", return_value=(37, "untrusted output")):
+                self.assertEqual(live.exercise(self.binary, self.root, messages.append), 37)
+            with mock.patch("apple_live.run_client", return_value=(0, passing_output())):
+                self.assertNotEqual(live.exercise(self.binary, self.root, messages.append), 0)
+        self.assertNotIn("untrusted output", "\n".join(messages))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    @staticmethod
+    def stop_then_fail(child):
+        child.terminate()
+        child.wait(timeout=20)
+        raise live.IsolationError
+
+
+def passing_output():
+    lines = [
+        "test seeds_apple_e2e_account_with_one_login ... ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s",
+    ]
+    for group in live.SUITES:
+        lines.append(f"◇ Suite {group} started.")
+        for case in sorted(live.KIT_LIVE_CASES):
+            suite, name = case.split("/")
+            if suite == group:
+                lines.append(f"✔ Test {name} passed after 1 second.")
+        lines.append(f"✔ Suite {group} passed after 2 seconds.")
+    lines.append("✔ Test run with 5 tests in 2 suites passed after 3 seconds.")
+    return "\n".join(lines)
+
+
+class LiveResultsTests(unittest.TestCase):
+    def test_only_fixed_names_and_totals_reach_the_report(self):
+        messages = []
+        self.assertTrue(live.complete("private prefix\n" + passing_output() + "\nprivate suffix", messages.append))
+        self.assertEqual(len(messages), 6)
+        for case in live.KIT_LIVE_CASES:
+            self.assertIn(f"{case} passed", messages)
+        self.assertNotIn("private", "\n".join(messages))
+
+    def test_incomplete_or_contradictory_live_results_never_pass(self):
+        output = passing_output()
+        for invalid in (
+            "",
+            output.replace("... ok", "... ignored"),
+            output.replace("0 ignored", "1 ignored"),
+            output.replace("5 tests", "4 tests"),
+            output.replace("2 suites", "1 suites"),
+            output.replace("✔ Suite VaultStoreLiveTests", "✔ Suite UnrelatedTests"),
+            output.replace("✔ Test createdItemReachesTheServer()", "✔ Test other()"),
+            output + "\n✘ Test createdItemReachesTheServer() recorded an issue",
+            output + "\n✘ Suite VaultStoreLiveTests failed after 2 seconds.",
+            output + "\n➜ Test other() skipped.",
+            output + "\n✔ Test other() passed after 1 second.",
+            output + "\n✔ Test other(with:) passed after 1 second.",
+            output + "\n" + output,
+        ):
+            self.assertFalse(live.complete(invalid, lambda _: None))
+        for case in live.KIT_LIVE_CASES:
+            name = case.split("/")[1]
+            skipped = output.replace(f"{name} passed after 1 second.", f"{name} skipped.")
+            self.assertFalse(live.complete(skipped, lambda _: None))

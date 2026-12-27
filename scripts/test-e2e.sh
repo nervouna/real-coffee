@@ -125,9 +125,6 @@ cleanup() {
   exit "${status}"
 }
 
-trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
-
 reset_harness() {
   local reset_json
   reset_json="$(./scripts/vw-test.sh reset)"
@@ -135,7 +132,16 @@ reset_harness() {
   export RC_VW_URL="${vw_url}"
 }
 
-reset_harness
+if [[ "${RC_VW_BACKEND:-}" == apple-live ]]; then
+  [[ "${run_apple}" == true && "${run_core}" == false && "${run_extension}" == false && "${run_interop}" == false ]] || exit 2
+  umask 077
+  vw_url="$(python3 scripts/apple_live.py endpoint)"
+  export RC_VW_URL="${vw_url}"
+else
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM HUP
+  reset_harness
+fi
 
 if [[ "${run_core}" == true ]]; then
   "${DEADLINE}" "${CORE_E2E_DEADLINE_SECONDS}" -- cargo test -p rc-core --test vaultwarden_e2e -- --ignored --nocapture
@@ -186,5 +192,9 @@ if [[ "${run_apple}" == true ]]; then
   RC_APPLE_E2E_PASSWORD="$(openssl rand -base64 24)"
   export RC_APPLE_E2E_EMAIL RC_APPLE_E2E_WRITE_EMAIL RC_APPLE_E2E_PASSWORD
   "${DEADLINE}" "${APPLE_E2E_DEADLINE_SECONDS}" -- cargo test -p rc-core --test apple_seed_e2e -- --ignored --nocapture
-  "${DEADLINE}" "${APPLE_E2E_DEADLINE_SECONDS}" -- swift test --package-path apple/Packages/RealCoffeeKit --filter VaultStoreLive
+  apple_tests=(--package-path apple/Packages/RealCoffeeKit --filter VaultStoreLive)
+  if [[ "${RC_VW_BACKEND:-}" == apple-live ]]; then
+    apple_tests+=(--no-parallel --jobs 2 --scratch-path "${TMPDIR}/swift")
+  fi
+  "${DEADLINE}" "${APPLE_E2E_DEADLINE_SECONDS}" -- swift test "${apple_tests[@]}"
 fi
