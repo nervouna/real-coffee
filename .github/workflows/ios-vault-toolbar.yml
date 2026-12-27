@@ -1,0 +1,152 @@
+name: Vault toolbar evidence
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ios-vault-toolbar.yml
+      - apple/RealCoffeeiOS/Views/iOSVaultListView.swift
+      - apple/RealCoffeeiOSUITests/iOSVaultToolbarTests.swift
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vault-toolbar-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  vault-toolbar:
+    if: github.repository == 'nervouna/real-coffee' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '527-vault-list-toolbar'
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      CARGO_BUILD_JOBS: 2
+      IOS_XCODE_APP: /Applications/Xcode_26.6.app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - run: sudo xcode-select -s "$IOS_XCODE_APP"
+      - run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: 'false'
+      - run: brew install xcodegen
+      - run: nice -n 15 ./scripts/build-apple-rust.sh --ios
+      - run: xcodegen generate --spec apple/project.yml
+      - name: Check the synthetic vault toolbar on iPhone and iPad
+        run: |
+          set -euo pipefail
+          umask 077
+          PYTHONPATH=scripts nice -n 15 python3 -Bu - <<'PY'
+          import json
+          import os
+          import re
+          import struct
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          import generator_widths as ios
+          import hosted_apple
+
+          case = "iOSVaultToolbarTests/testVaultToolbarKeepsLockAwayFromNewItem()"
+          tablet_model = "iPad Pro 13-inch (M5)"
+          output = Path(os.environ["RUNNER_TEMP"]) / "toolbar"
+          output.mkdir()
+
+          def export(result, destination):
+              directory = result.parent / "attachments"
+              subprocess.run([
+                  "xcrun", "xcresulttool", "export", "attachments", "--path", result,
+                  "--test-id", case, "--output-path", directory,
+              ], check=True, capture_output=True, timeout=60)
+              entry, = json.loads((directory / "manifest.json").read_text(), object_pairs_hook=ios.unique_fields)
+              if entry["testIdentifier"] != case:
+                  raise ValueError("Unexpected toolbar case")
+              attachments = entry["attachments"]
+              item, = [a for a in attachments if a["suggestedHumanReadableName"].startswith("vault-toolbar")]
+              suffix = item["suggestedHumanReadableName"].removeprefix("vault-toolbar")
+              if suffix not in ("", ".png") and not hosted_apple.XCODE_PNG_SUFFIX.fullmatch(suffix):
+                  raise ValueError("Unexpected attachment name")
+              filename = item["exportedFileName"]
+              if item["isAssociatedWithFailure"] is not False or not re.fullmatch(r"[\w-]+\.png", filename):
+                  raise ValueError("Rejected attachment")
+              if sum(a["exportedFileName"].casefold() == filename.casefold() for a in attachments) != 1:
+                  raise ValueError("Ambiguous attachment")
+              source = directory / filename
+              if source.is_symlink() or not source.is_file() or source.stat().st_size > 2_000_000:
+                  raise ValueError("Rejected file")
+              with source.open("rb") as stream:
+                  header = stream.read(24)
+              if header[:8] != b"\x89PNG\r\n\x1a\n" or len(header) != 24:
+                  raise ValueError("Expected PNG")
+              width, height = struct.unpack(">II", header[16:24])
+              if not 480 <= width <= 2400 or not 64 <= height <= 244 or width < 4 * height:
+                  raise ValueError("Unexpected toolbar bounds")
+              subprocess.run(["swift", "scripts/filter_capture.swift", source, destination],
+                             check=True, capture_output=True, timeout=90)
+              print(f"Verified {destination.name} {width}x{height}")
+
+          def exercise(device, model, filename):
+              identifier = device["udid"]
+              ios.validate_phone(identifier)
+              ios.mask_phone(identifier)
+              if device["state"] != "Shutdown":
+                  raise ValueError("Expected an idle simulator")
+              print(f"Testing {model} on iOS {ios.IOS_VERSION}")
+              try:
+                  ios.simctl("bootstatus", identifier, "-b", timeout=ios.BOOT_TIMEOUT)
+                  with tempfile.TemporaryDirectory() as workspace:
+                      result = Path(workspace) / "toolbar.xcresult"
+                      command = ios.app_command("test", identifier, ios.DERIVED_DATA)
+                      command.extend([
+                          "-configuration", "Debug", "-only-testing:" + ios.UI + "/" + case.removesuffix("()"),
+                          "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) VAULT_TOOLBAR_REVIEW",
+                          "-resultBundlePath", result,
+                      ])
+                      process = ios.xcodebuild(command, hosted=True)
+                      if process.returncode:
+                          for line in set(re.findall(rb"iOSVaultToolbarTests\.swift:(\d{1,5}):", process.stdout)):
+                              print(f"Toolbar diagnostic at iOSVaultToolbarTests.swift:{int(line)}")
+                          raise SystemExit(process.returncode)
+                      nodes = ios.verified_tests(result, identifier, model)
+                      for node in nodes:
+                          hosted_apple.require_consistent_pass(node, ios.UI)
+                      bundle, = [node for node in ios.walk(nodes) if node["nodeType"] == "UI test bundle"]
+                      test, = [node for node in ios.walk(nodes) if node["nodeType"] == "Test Case"]
+                      if bundle["name"] != ios.UI or test not in ios.walk([bundle]):
+                          raise ValueError("Unexpected toolbar test bundle")
+                      if test.get("result") != "Passed" or test.get("nodeIdentifier") != case:
+                          raise ValueError("Missing toolbar pass")
+                      print(f"{case} passed 1/1")
+                      export(result, output / filename)
+              finally:
+                  ios.simctl("shutdown", identifier, timeout=60)
+
+          inventory = json.loads(ios.simctl("list", "-j", timeout=30), object_pairs_hook=ios.unique_fields)
+          phone, _ = ios.selected_phones(inventory, False)
+          runtime, = [r for r in inventory["runtimes"] if r["identifier"] == ios.RUNTIME]
+          kind, = [t for t in runtime["supportedDeviceTypes"] if t["name"] == tablet_model]
+          tablet, = [d for d in inventory["devices"][ios.RUNTIME] if d["name"] == tablet_model and d["isAvailable"]]
+          if tablet["deviceTypeIdentifier"] != kind["identifier"] or tablet["udid"] == phone["udid"]:
+              raise ValueError("Incorrect iPad identity")
+          exercise(phone, ios.PRIMARY_MODEL, "iphone.png")
+          exercise(tablet, tablet_model, "ipad.png")
+          PY
+      - name: Confirm current revision
+        if: always()
+        run: python3 scripts/hosted.py revision
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: vault-toolbar-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/toolbar/iphone.png
+            ${{ runner.temp }}/toolbar/ipad.png

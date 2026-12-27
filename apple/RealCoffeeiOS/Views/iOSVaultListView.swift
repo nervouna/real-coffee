@@ -127,19 +127,20 @@ struct iOSVaultListView: View {
             await splitViewModel.sync(store: store)
         }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItemGroup(placement: .topBarLeading) {
                 folderFilterMenu
-            }
-            ToolbarItemGroup(placement: .topBarTrailing) {
+
                 Button {
                     Task {
                         try? await store.lock()
                     }
                 } label: {
-                    Image(systemName: "lock.fill")
+                    Image(systemName: "lock")
+                        .environment(\.symbolVariants, .none)
                 }
                 .accessibilityLabel("Lock Vault")
-
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 sortMenu
                 addMenu
             }
@@ -270,7 +271,8 @@ struct iOSVaultListView: View {
             }
             .pickerStyle(.inline)
         } label: {
-            Label("Sort", systemImage: "arrow.up.arrow.down")
+            Label("Sort", systemImage: "line.3.horizontal.decrease")
+                .labelStyle(.iconOnly)
         }
     }
 
@@ -312,6 +314,8 @@ struct iOSVaultListView: View {
             }
         } label: {
             Label(activeFolderName, systemImage: "folder")
+                .labelStyle(.iconOnly)
+                .environment(\.symbolVariants, .none)
         }
     }
 
