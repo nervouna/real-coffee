@@ -58,6 +58,7 @@ FILTER_ERROR = re.compile(
 )
 GENERATOR = "iOSGeneratorStableLayoutTests"
 WIDTH = re.compile(r"Generator width ([1-9][0-9]{2,3}) pt")
+MAX_ENDPOINT_ACTIVITY_JSON = 4 * 1024 * 1024
 ENDPOINT_ACTIVITY = re.compile(
     r"Synthetic endpoint correction routing|"
     r"Generator (length|passphrase|slider) (minimum|maximum) (drag|correction) (moved|unchanged) (exact|missed)"
@@ -130,27 +131,60 @@ def report_phases(activities, output, case):
         print(line)
 
 
+def endpoint_activity_titles(activities, case):
+    if not isinstance(activities, (str, bytes, bytearray)) or len(activities) > MAX_ENDPOINT_ACTIVITY_JSON:
+        return []
+    try:
+        record = json.loads(activities, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(record, dict) or record.get("testIdentifier") != case:
+        return []
+    run = record.get("testRuns")
+    if isinstance(run, list) and len(run) == 1:
+        run = run[0]
+    nodes = run.get("activities") if isinstance(run, dict) else None
+    if not isinstance(nodes, list):
+        return []
+    pending = list(reversed(nodes))
+    titles = []
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict):
+            return []
+        title = node.get("title")
+        children = node.get("childActivities", [])
+        if not isinstance(title, str) or not isinstance(children, list):
+            return []
+        if ENDPOINT_ACTIVITY.fullmatch(title):
+            titles.append(title)
+        pending.extend(reversed(children))
+    return titles
+
+
 def report_endpoints(activities, case):
     if case == PINNED_CASE:
         return
-    titles = activity_titles(activities, case, ENDPOINT_ACTIVITY)
+    titles = endpoint_activity_titles(activities, case)
     if case == LENGTH_CASE and titles.count("Synthetic endpoint correction routing") == 1:
         print("Synthetic endpoint correction routing observed")
     phase, _ = PHASES[case]
     endpoints = ("minimum",) if case == SLIDER_CASE else ("minimum", "maximum")
     for endpoint in endpoints:
         prefix = f"Generator {phase} {endpoint} "
-        drags = [title for title in titles if title.startswith(prefix + "drag ")]
-        corrections = [title for title in titles if title.startswith(prefix + "correction ")]
-        if len(drags) != 1 or len(corrections) > 1:
+        records = [title for title in titles if title.startswith(prefix)]
+        if not 1 <= len(records) <= 2 or not records[0].startswith(prefix + "drag "):
             continue
-        if endpoint == "maximum" and drags[0].endswith(" unchanged exact"):
+        if endpoint == "maximum" and records[0].endswith(" unchanged exact"):
             continue
-        if corrections and (drags[0].endswith(" exact") or corrections[0].endswith(" unchanged exact")):
+        if len(records) == 2 and (
+            not records[1].startswith(prefix + "correction ")
+            or records[0].endswith(" exact")
+            or records[1].endswith(" unchanged exact")
+        ):
             continue
-        print(drags[0])
-        if corrections:
-            print(corrections[0])
+        for title in records:
+            print(title)
 
 
 def activity_titles(activities, case, pattern):
