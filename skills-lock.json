@@ -8,8 +8,8 @@
       "sourceType": "github"
     },
     "context-diet": {
-      "commit": "c03f5f8632e294927f9504cb19252ee847a5cfb2",
-      "computedHash": "9fc3272c7bacee04fc860c1ab08f03a6858097b7bbcdb8e33ffbdb0081af184e",
+      "commit": "28f5606ed1be7ba4528f383755e98192e488cfbc",
+      "computedHash": "9fbd45c66a5b2ad7008901e7d27da2a65cd4d56c4c16eb3d94cb14e516ad07d0",
       "skillPath": "skills/context-diet/SKILL.md",
       "source": "nervouna/agent-workflows",
       "sourceType": "github"

@@ -753,8 +753,50 @@ def read_json(path):
 # Executing runners and probes
 
 
+def linux_group_members(proc, pgid):
+    members = set()
+    for name in os.listdir(proc):
+        if not name.isdecimal():
+            continue
+        pid = int(name)
+        try:
+            if os.getpgid(pid) == pgid:
+                members.add(pid)
+        except ProcessLookupError:
+            continue
+    return members
+
+
+def linux_zombies_only(pgid):
+    proc = Path("/proc")
+    try:
+        if os.readlink(proc / "self") != str(os.getpid()):
+            return False
+        mounts = (proc / "self/mountinfo").read_bytes().splitlines()
+        mount, = [line for line in mounts if line.split()[4] == b"/proc"]
+        if b" - proc " not in mount or b"hidepid=" in mount:
+            return False
+        members = linux_group_members(proc, pgid)
+        if not members:
+            return False
+        for pid in members:
+            stat = (proc / str(pid) / "stat").read_bytes()
+            prefix, separator, data = stat.rpartition(b") ")
+            if not separator or not prefix.startswith(f"{pid} (".encode()):
+                return False
+            fields = data.split()
+            if fields[0] != b"Z" or int(fields[17]) != 1:
+                return False
+            if int(fields[2]) != pgid or int(fields[3]) != pgid:
+                return False
+        return members == linux_group_members(proc, pgid)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def wait_for_group_exit(pgid, *, leader_reaped):
-    deadline = time.monotonic() + 10
+    start = time.monotonic()
+    inspect_at = start + 0.1
     while True:
         try:
             os.killpg(pgid, 0)
@@ -763,7 +805,12 @@ def wait_for_group_exit(pgid, *, leader_reaped):
         except PermissionError:
             if sys.platform != "darwin" or not leader_reaped:
                 raise
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if leader_reaped and sys.platform == "linux" and now >= inspect_at:
+            if linux_zombies_only(pgid):
+                return True
+            inspect_at = now + 1
+        if now - start >= 10:
             return False
         time.sleep(0.05)
 
