@@ -59,12 +59,20 @@ private struct IconFixture {
             directory: directory, now: clock.vaultStoreClock.now, fallbackDigest: fallback, fetch: server.fetch
         )
     }
+
+    func signIn() async throws {
+        try await shared.signIn(store)
+        engine.websiteIconAccount = try #require(store.keychainStore.loadAccountMetadata())
+    }
 }
 
 @Suite
 struct WebsiteIconTests {
     @Test
     func onlyTheFirstEligibleDNSHostIsSentToTheVaultOrigin() throws {
+        func address(_ item: FfiVaultItem, _ account: KeychainAccountMetadata) -> WebsiteIconRequest? {
+            WebsiteIconRequest(item: item, account: account, userID: "user-1", generation: "initial")
+        }
         let account = KeychainAccountMetadata(
             baseUrl: "https://vault.example:8443/prefix/", email: "alice@example.com", deviceId: "one"
         )
@@ -79,36 +87,38 @@ struct WebsiteIconTests {
         ]
         for uri in rejected {
             let item = login("one", uri)
-            #expect(WebsiteIconRequest(item: item, account: account) == nil)
+            #expect(address(item, account) == nil)
         }
         let item = login(
             "two", "https://[::1]", "http://user:ignored@Example.COM:8080/some/path?query#fragment",
             "https://other.example"
         )
-        let request = try #require(WebsiteIconRequest(item: item, account: account))
+        let request = try #require(address(item, account))
         #expect(request.url.absoluteString == "https://vault.example:8443/prefix/icons/example.com/icon.png")
         let international = login("three", "https://xn--bcher-kva.example.")
-        let normalized = try #require(WebsiteIconRequest(item: international, account: account))
+        let normalized = try #require(address(international, account))
         #expect(normalized.url.path == "/prefix/icons/xn--bcher-kva.example/icon.png")
         var other = item
         other.cipherType = .card
-        #expect(WebsiteIconRequest(item: other, account: account) == nil)
+        #expect(address(other, account) == nil)
         for base in ["https://user@vault.example", "https://vault.example/?query", "http://vault.example"] {
             let invalid = KeychainAccountMetadata(baseUrl: base, email: account.email, deviceId: "one")
-            #expect(WebsiteIconRequest(item: item, account: invalid) == nil)
+            #expect(address(item, invalid) == nil)
         }
     }
 
     @Test
     func keysArePrivateAndScopedToBothAccountAndServer() throws {
         let item = login("one", "https://login.example")
-        func key(_ server: String, _ email: String) throws -> String {
+        func key(_ server: String, _ email: String, userID: String = "user-1") throws -> String {
             let account = KeychainAccountMetadata(baseUrl: server, email: email, deviceId: "one")
-            return try #require(WebsiteIconRequest(item: item, account: account)).key
+            let request = WebsiteIconRequest(item: item, account: account, userID: userID, generation: "initial")
+            return try #require(request).key
         }
         let first = try key("https://vault.example", "alice")
         #expect(first.count == 64 && first.allSatisfy(\.isHexDigit))
         #expect(try key("https://vault.example", "bob") != first)
+        #expect(try key("https://vault.example", "alice", userID: "user-2") != first)
         #expect(try key("https://vault.example/other", "alice") != first)
         #expect(try key("https://other.example", "alice") != first)
     }
@@ -167,7 +177,7 @@ struct WebsiteIconTests {
         let fixture = IconFixture([item])
         defer { fixture.shared.tearDown() }
         let store = fixture.store
-        try await fixture.shared.signIn(store)
+        try await fixture.signIn()
         let replacement = login("one", "https://replacement.example")
         #expect(await store.websiteIcon(for: replacement) == nil)
         #expect(fixture.server.requests.isEmpty)
@@ -187,6 +197,114 @@ struct WebsiteIconTests {
 
     @Test
     @MainActor
+    func reusingAnEngineCannotSendItsLoginHostsToReplacementMetadata() async throws {
+        let item = login("one", "https://site.example")
+        let fixture = IconFixture([item])
+        defer { fixture.shared.tearDown() }
+        let store = fixture.store
+        try await fixture.signIn()
+        let original = try #require(fixture.engine.websiteIconAccount)
+        try await store.bootstrap()
+        #expect(await store.websiteIcon(for: item) != nil)
+        let replacement = KeychainAccountMetadata(
+            baseUrl: "https://other.example", email: original.email, deviceId: original.deviceId
+        )
+        try store.keychainStore.saveAccountMetadata(replacement)
+        #expect(await store.websiteIcon(for: item) == nil)
+        for _ in 0..<2 {
+            try await store.bootstrap()
+            #expect(store.status == .unlocked)
+            #expect(await store.websiteIcon(for: item) == nil)
+        }
+        #expect(fixture.server.requests.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
+        try store.keychainStore.saveAccountMetadata(original)
+        try await store.bootstrap()
+        #expect(await store.websiteIcon(for: item) != nil)
+        #expect(fixture.server.requests.count == 2)
+    }
+
+    @Test
+    @MainActor
+    func anUnboundEngineOrReplacedKeychainIdentityCannotAuthorizeQueuedLoads() async throws {
+        let items = (0..<6).map { login("\($0)", "https://site\($0).example") }
+        let fixture = IconFixture(items)
+        defer { fixture.shared.tearDown() }
+        let store = fixture.store
+        try await fixture.shared.signIn(store)
+        #expect(await store.websiteIcon(for: items[0]) == nil)
+        #expect(fixture.server.requests.isEmpty)
+        let original = try #require(store.keychainStore.loadAccountMetadata())
+        fixture.engine.websiteIconAccount = original
+        let gate = AsyncGate()
+        fixture.server.gate = gate
+        defer { gate.open() }
+        let work = items.map { item in Task { await store.websiteIcon(for: item) } }
+        _ = try await eventually { gate.waitingCount == 4 ? true : nil }
+        let changed = KeychainAccountMetadata(
+            baseUrl: original.baseUrl, email: original.email, deviceId: "replacement"
+        )
+        try store.keychainStore.saveAccountMetadata(changed)
+        gate.open()
+        for task in work {
+            #expect(await task.value == nil)
+        }
+        #expect(fixture.server.requests.count == 4)
+        #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
+        try await store.bootstrap()
+        #expect(await store.websiteIcon(for: items[0]) == nil)
+        #expect(fixture.server.requests.count == 4)
+    }
+
+    @Test
+    @MainActor
+    func anUndeliveredOffAndOnCycleStillRevokesOutstandingLookups() async throws {
+        let item = login("one", "https://site.example")
+        let notifier = InProcessCrossProcessNotifier()
+        let fixture = IconFixture([item], notifier: notifier)
+        defer { fixture.shared.tearDown() }
+        let peer = fixture.shared.makeStore(notifier: notifier)
+        try await fixture.signIn()
+        let gate = AsyncGate()
+        fixture.server.gate = gate
+        defer { gate.open() }
+        let work = Task { await fixture.store.websiteIcon(for: item) }
+        _ = try await eventually { gate.waitingCount == 1 ? true : nil }
+        notifier.holdDeliveries()
+        peer.showWebsiteIcons = false
+        peer.showWebsiteIcons = true
+        gate.open()
+        #expect(await work.value == nil)
+        #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
+        #expect(await fixture.store.websiteIcon(for: item) == nil)
+        notifier.releaseHeldDeliveries()
+        #expect(await fixture.store.websiteIcon(for: item) != nil)
+        #expect(fixture.server.requests.count == 2)
+    }
+
+    @Test
+    @MainActor
+    func aSurvivingCacheFileCannotBeReadAfterAReenabledPreference() async throws {
+        let item = login("one", "https://login.example")
+        let fixture = IconFixture([item])
+        defer { fixture.shared.tearDown() }
+        try await fixture.signIn()
+        #expect(await fixture.store.websiteIcon(for: item) != nil)
+        let files = try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path)
+        let old = fixture.directory.appendingPathComponent(try #require(files.first))
+        let previous = try Data(contentsOf: old)
+        fixture.store.showWebsiteIcons = false
+        fixture.store.showWebsiteIcons = true
+        try FileManager.default.createDirectory(at: fixture.directory, withIntermediateDirectories: true)
+        try previous.write(to: old)
+        fixture.server.data = nil
+        fixture.restartLoader()
+        #expect(await fixture.store.websiteIcon(for: item) == nil)
+        #expect(fixture.server.requests.count == 2)
+    }
+
+    @Test
+    @MainActor
     func cachedImagesAreClearedByDisablingAndSigningOut() async throws {
         let item = login("one", "https://login.example")
         let fixture = IconFixture([item])
@@ -194,7 +312,7 @@ struct WebsiteIconTests {
         let store = fixture.store
         #expect(store.showWebsiteIcons)
         #expect(await store.websiteIcon(for: item) == nil)
-        try await fixture.shared.signIn(store)
+        try await fixture.signIn()
         #expect(await store.websiteIcon(for: item) != nil)
         #expect(await store.websiteIcon(for: item) != nil)
         let files = try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path)
@@ -223,7 +341,7 @@ struct WebsiteIconTests {
         let item = login("one", "https://site.example")
         let fixture = IconFixture([item])
         defer { fixture.shared.tearDown() }
-        try await fixture.shared.signIn(fixture.store)
+        try await fixture.signIn()
         let syntheticFallback = SHA256.hash(data: iconPNG).map { String(format: "%02x", $0) }.joined()
         for response in [nil, Data("invalid".utf8), iconPNG] {
             fixture.restartLoader(fallback: syntheticFallback)
@@ -249,7 +367,7 @@ struct WebsiteIconTests {
         let items = (0..<9).map { login("\($0)", "https://site\($0).example") }
         let fixture = IconFixture(items)
         defer { fixture.shared.tearDown() }
-        try await fixture.shared.signIn(fixture.store)
+        try await fixture.signIn()
         let gate = AsyncGate()
         fixture.server.gate = gate
         defer { gate.open() }
@@ -277,7 +395,7 @@ struct WebsiteIconTests {
             let fixture = IconFixture(items, notifier: notifier)
             defer { fixture.shared.tearDown() }
             let store = fixture.store
-            try await fixture.shared.signIn(store)
+            try await fixture.signIn()
             let gate = AsyncGate()
             fixture.server.gate = gate
             defer { gate.open() }
@@ -290,7 +408,7 @@ struct WebsiteIconTests {
             case .signOut:
                 try await store.signOut()
                 fixture.engine.storedItems = items
-                try await fixture.shared.signIn(store)
+                try await fixture.signIn()
             case .lock:
                 try await store.lock()
                 try await store.unlockWithPassword(fixture.engine.expectedMasterPassword)
@@ -300,6 +418,7 @@ struct WebsiteIconTests {
                     email: "bob@example.com",
                     masterPassword: fixture.engine.expectedMasterPassword
                 )
+                fixture.engine.websiteIconAccount = try #require(store.keychainStore.loadAccountMetadata())
             case .sharedPreference:
                 let peer = fixture.shared.makeStore(notifier: notifier)
                 peer.showWebsiteIcons = false

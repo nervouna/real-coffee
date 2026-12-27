@@ -40,6 +40,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private let lockState = NSLock()
 
     var currentStatus: FfiVaultStatus = .signedOut
+    var websiteIconAccount: KeychainAccountMetadata?
     var storedProfile: FfiVaultProfile?
     var storedLastSyncAtMs: Int64?
     var storedItems: [FfiVaultItem] = []
@@ -119,6 +120,13 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func status() -> FfiVaultStatus {
         withLock { currentStatus }
+    }
+
+    func matchesWebsiteIconAccount(baseUrl: String, email: String, userId: String, deviceId: String) -> Bool {
+        let expected = KeychainAccountMetadata(baseUrl: baseUrl, email: email, deviceId: deviceId)
+        return withLock {
+            currentStatus == .unlocked && websiteIconAccount == expected && storedProfile?.id == userId
+        }
     }
 
     func signIn(

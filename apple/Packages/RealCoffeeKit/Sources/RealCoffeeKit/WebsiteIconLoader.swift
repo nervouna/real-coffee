@@ -134,13 +134,11 @@ final class WebsiteIconLoader {
 
     func image(
         for request: WebsiteIconRequest,
+        verifyIdentity: @escaping @Sendable () -> Bool,
         allowed: @escaping @MainActor () -> Bool
     ) async -> CGImage? {
         guard !Task.isCancelled, allowed() else { return nil }
         let key = request.key
-        if let entry = memory.object(forKey: key as NSString), entry.isFresh(at: now()) {
-            return entry.image
-        }
         let epoch = generation
         let work: Task<CGImage?, Never>
         if let existing = pending[key] {
@@ -153,7 +151,7 @@ final class WebsiteIconLoader {
                 guard !Task.isCancelled, await acquire() else { return nil }
                 defer { release() }
                 guard !Task.isCancelled, allowed() else { return nil }
-                return await load(request, allowed: allowed)
+                return await load(request, verifyIdentity: verifyIdentity, allowed: allowed)
             }
             pending[key] = work
         }
@@ -178,14 +176,20 @@ final class WebsiteIconLoader {
         }
     }
 
-    private func load(_ request: WebsiteIconRequest, allowed: @MainActor () -> Bool) async -> CGImage? {
+    private func load(
+        _ request: WebsiteIconRequest,
+        verifyIdentity: @escaping @Sendable () -> Bool,
+        allowed: @MainActor () -> Bool
+    ) async -> CGImage? {
         let url = directory.appendingPathComponent(request.key)
         let fallback = fallbackDigest
-        let saved = try? await BlockingWork.run {
-            WebsiteIconFile.read(url).map { WebsiteIconEntry($0, fallback: fallback) }
+        let cached = memory.object(forKey: request.key as NSString)
+        let lookup = try? await BlockingWork.run {
+            let entry = cached ?? WebsiteIconFile.read(url).map { WebsiteIconEntry($0, fallback: fallback) }
+            return (entry: entry, verified: verifyIdentity())
         }
-        guard !Task.isCancelled, allowed() else { return nil }
-        if let saved, saved.isFresh(at: now()) {
+        guard let lookup, lookup.verified, !Task.isCancelled, allowed() else { return nil }
+        if let saved = lookup.entry, saved.isFresh(at: now()) {
             memory.setObject(saved, forKey: request.key as NSString)
             return saved.image
         }
@@ -194,7 +198,10 @@ final class WebsiteIconLoader {
         guard !Task.isCancelled, allowed() else { return nil }
         let date = now()
         let record = WebsiteIconFile(date: date, data: data)
-        let entry = try? await BlockingWork.run { WebsiteIconEntry(record, fallback: fallback) }
+        let entry = try? await BlockingWork.run { () -> WebsiteIconEntry? in
+            let decoded = WebsiteIconEntry(record, fallback: fallback)
+            return verifyIdentity() ? decoded : nil
+        }
         guard let entry, !Task.isCancelled, allowed() else { return nil }
 
         let file = WebsiteIconFile(date: date, data: entry.image == nil ? nil : data)

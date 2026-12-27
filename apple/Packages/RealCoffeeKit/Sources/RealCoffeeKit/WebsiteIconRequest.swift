@@ -1,12 +1,18 @@
 import CryptoKit
 import Foundation
 
+public extension FfiVaultEngineProtocol {
+    func matchesWebsiteIconAccount(baseUrl: String, email: String, userId: String, deviceId: String) -> Bool {
+        false
+    }
+}
+
 struct WebsiteIconRequest: Sendable {
     let url: URL
     let key: String
 
-    init?(item: FfiVaultItem, account: KeychainAccountMetadata) {
-        guard item.cipherType == .login, !item.isApiCredential,
+    init?(item: FfiVaultItem, account: KeychainAccountMetadata, userID: String, generation: String) {
+        guard !userID.isEmpty, !generation.isEmpty, item.cipherType == .login, !item.isApiCredential,
               let login = item.login,
               let host = login.uris.lazy.compactMap({ Self.host($0.uri) }).first,
               let base = URL(string: account.baseUrl, encodingInvalidCharacters: false),
@@ -19,7 +25,9 @@ struct WebsiteIconRequest: Sendable {
         guard scheme == "https" || (scheme == "http" && loopback) else { return nil }
 
         url = base.appending(path: "icons/\(host)/icon.png", directoryHint: .notDirectory)
-        key = Self.digest(Data("\(url.absoluteString)\n\(account.deviceId)\n\(account.email)".utf8))
+        let scope = [url.absoluteString, account.deviceId, account.email, userID, generation]
+        guard let encoded = try? JSONEncoder().encode(scope) else { return nil }
+        key = Self.digest(encoded)
     }
 
     static func digest(_ data: Data) -> String {
