@@ -6,6 +6,7 @@ import UIKit
 typealias TestPasteboard = UIPasteboard
 #endif
 import Foundation
+import Observation
 import Testing
 @testable import RealCoffeeKit
 
@@ -1609,6 +1610,48 @@ struct VaultStoreTests {
         restoreGate.open()
         _ = try await restore.value
         #expect(store.itemGeneration(for: "first") == first)
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func trashEligibilityNotifiesOnSettlementWithoutRevivingOldRequests(fails: Bool) async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        let index = try #require(engine.storedItems.firstIndex { $0.id == "trashed" })
+        engine.storedItems[index].deletedDate = "2026-12-05T01:00:00Z"
+        try store.reloadItemsFromSharedStorage()
+        let target = try #require(store.deletedItems.first)
+        let original = try #require(store.confirmedTrashGeneration(for: target))
+        let failure = FfiError.Network(message: "synthetic failure")
+        let gate = OneShotGate()
+        defer { gate.open() }
+        engine.softDeleteGate = gate
+        engine.softDeleteFailure = fails ? failure : nil
+        let retry = Task { try await store.softDeleteItem(id: target.id) }
+        try await gate.waitUntilEntered()
+        let (signal, changed) = AsyncStream<Bool>.makeStream()
+        let held = withObservationTracking {
+            store.confirmedTrashGeneration(for: target)
+        } onChange: {
+            changed.yield(true)
+        }
+        #expect(held == nil)
+        gate.open()
+        if fails {
+            await #expect(throws: failure) { try await retry.value }
+        } else {
+            try await retry.value
+        }
+        changed.finish()
+        var iterator = signal.makeAsyncIterator()
+        let notified = await iterator.next()
+        #expect(notified == true)
+        let restored = try #require(store.confirmedTrashGeneration(for: target))
+        #expect(restored != original)
+        #expect(engine.trashMoveCalls == ["softDelete:trashed"])
     }
 
     @Test

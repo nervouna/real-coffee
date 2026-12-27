@@ -57,6 +57,23 @@ private struct PendingTrashMove {
     let kind: Kind
 }
 
+@MainActor
+@Observable
+private final class TrashMoveTail {
+    let done: Task<Void, Never>
+    var isPending = true
+
+    init(done: Task<Void, Never>) {
+        self.done = done
+    }
+}
+
+private struct PublishedItemIdentity: Equatable {
+    let generation: UInt64
+    let index: Int
+    let inTrash: Bool
+}
+
 private final class ItemReadClock: @unchecked Sendable {
     private let lock = NSLock()
     private var stamp: UInt64 = 0
@@ -184,11 +201,24 @@ public final class VaultStore {
         sessionGeneration.current
     }
 
-    public func itemGeneration(for id: String) -> UInt64? {
-        guard let index = itemGenerations.index(forKey: id) else { return nil }
-        let entry = itemGenerations[index]
+    private func itemIdentity(for id: String) -> PublishedItemIdentity? {
+        guard let index = itemIdentities.index(forKey: id) else { return nil }
+        let entry = itemIdentities[index]
         guard entry.key.utf8.elementsEqual(id.utf8) else { return nil }
         return entry.value
+    }
+
+    public func itemGeneration(for id: String) -> UInt64? {
+        itemIdentity(for: id)?.generation
+    }
+
+    public func confirmedTrashGeneration(for item: FfiVaultItem) -> UInt64? {
+        guard status == .unlocked, item.deletedDate != nil,
+              let identity = itemIdentity(for: item.id), identity.inTrash,
+              deletedItems.indices.contains(identity.index),
+              Self.samePublishedItem(deletedItems[identity.index], item),
+              trashMoveTails[item.id]?.isPending != true else { return nil }
+        return identity.generation
     }
 
     public var canUnlockWithBiometrics: Bool {
@@ -234,7 +264,7 @@ public final class VaultStore {
     @ObservationIgnored private var accountSession: UInt64 = 0
     private let sessionGeneration = SessionGeneration()
     private nonisolated static let itemReads = ItemReadClock()
-    private var itemGenerations: [String: UInt64] = [:]
+    private var itemIdentities: [String: PublishedItemIdentity] = [:]
     @ObservationIgnored private var lastItemGeneration: UInt64 = 0
     @ObservationIgnored private var confirmedItemsStamp: UInt64 = 0
     @ObservationIgnored private var confirmedSnapshotStamp: UInt64 = 0
@@ -242,7 +272,7 @@ public final class VaultStore {
     @ObservationIgnored private var confirmedDeletedItems: [FfiVaultItem] = []
     @ObservationIgnored private var pendingTrashMoves: [PendingTrashMove] = []
     @ObservationIgnored private var pendingTrashMoveCounter: UInt64 = 0
-    @ObservationIgnored private var trashMoveTails: [String: (token: UInt64, done: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var trashMoveTails: [String: TrashMoveTail] = [:]
     private var biometricKeyGeneration: UInt64 = 0
     private let biometricKeyExecutor = BiometricKeyExecutor()
     @ObservationIgnored private var crossProcessObservations: [any CrossProcessObservation] = []
@@ -1271,15 +1301,17 @@ public final class VaultStore {
         let epoch = sessionEpoch
         let previous = trashMoveTails[id]?.done
         let (finished, finish) = AsyncStream<Void>.makeStream()
-        trashMoveTails[id] = (token, Task { for await _ in finished {} })
+        let tail = TrashMoveTail(done: Task { for await _ in finished {} })
+        trashMoveTails[id] = tail
         defer {
             finish.finish()
-            if trashMoveTails[id]?.token == token {
+            if trashMoveTails[id] === tail {
                 trashMoveTails[id] = nil
             }
+            tail.isPending = false
         }
         pendingTrashMoves.append(PendingTrashMove(token: token, epoch: epoch, id: id, kind: kind))
-        publishItemCollections()
+        publishItemCollections(invalidating: id)
         do {
             await previous?.value
             guard epoch == sessionEpoch else {
@@ -1743,7 +1775,7 @@ public final class VaultStore {
         watchtowerReport = snapshot.watchtowerReport
     }
 
-    private func publishItemCollections() {
+    private func publishItemCollections(invalidating movingID: String? = nil) {
         var active = confirmedItems
         var trashed = confirmedDeletedItems
         let epoch = sessionEpoch
@@ -1765,7 +1797,7 @@ public final class VaultStore {
                 continue
             }
         }
-        setItemCollections(active: active, trashed: trashed)
+        setItemCollections(active: active, trashed: trashed, invalidating: movingID)
     }
 
     private static func samePublishedItem(_ lhs: FfiVaultItem, _ rhs: FfiVaultItem) -> Bool {
@@ -1775,31 +1807,33 @@ public final class VaultStore {
             && (lhs.login?.password ?? "").utf8.elementsEqual((rhs.login?.password ?? "").utf8)
     }
 
-    private func setItemCollections(active: [FfiVaultItem], trashed: [FfiVaultItem]) {
-        var next: [String: UInt64] = [:]
+    private func setItemCollections(
+        active: [FfiVaultItem],
+        trashed: [FfiVaultItem],
+        invalidating movingID: String? = nil
+    ) {
+        var next: [String: PublishedItemIdentity] = [:]
         var seen = Set<String>()
 
-        for (previous, incoming) in [(items, active), (deletedItems, trashed)] where !incoming.isEmpty {
-            var positions: [String: Int] = [:]
-            for (index, item) in previous.enumerated() {
-                positions[item.id] = index
-            }
-            for item in incoming where !item.id.isEmpty {
+        for (previous, incoming, inTrash) in [(items, active, false), (deletedItems, trashed, true)] {
+            for (index, item) in incoming.enumerated() where !item.id.isEmpty {
                 guard seen.insert(item.id).inserted else {
                     next.removeValue(forKey: item.id)
                     continue
                 }
-                if let index = positions[item.id], let generation = itemGeneration(for: item.id),
-                   Self.samePublishedItem(previous[index], item) {
-                    next[item.id] = generation
+                let generation: UInt64
+                if item.id != movingID, let old = itemIdentity(for: item.id), old.inTrash == inTrash,
+                   previous.indices.contains(old.index), Self.samePublishedItem(previous[old.index], item) {
+                    generation = old.generation
                 } else {
                     lastItemGeneration &+= 1
-                    next[item.id] = lastItemGeneration
+                    generation = lastItemGeneration
                 }
+                next[item.id] = PublishedItemIdentity(generation: generation, index: index, inTrash: inTrash)
             }
         }
 
-        itemGenerations = next
+        itemIdentities = next
         items = active
         deletedItems = trashed
     }

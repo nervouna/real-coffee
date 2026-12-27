@@ -1,3 +1,5 @@
+import Dispatch
+import Foundation
 import RealCoffeeKit
 import SwiftUI
 import Testing
@@ -240,6 +242,104 @@ struct iOSListDeletionTests {
         #expect(harness.engine.deleteItemCallCount == 1)
         #expect(store.deletedItems.map(\.id) == ["second"])
         #expect(store.deletedItems.first?.name == "Edited neighbor")
+    }
+
+    @Test(arguments: [false, true])
+    func anUnsettledTrashMoveRequiresAFreshConfirmationAfterSuccess(fails: Bool) async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = iOSListDeletion()
+        let split = VaultSplitViewModel()
+        let item = try #require(store.deletedItems.first)
+        let neighbor = try #require(store.deletedItems.last)
+        let prior = try #require(model.stage(item, in: store))
+        let other = iOSListDeletion()
+        let unchanged = try #require(other.stage(neighbor, in: store))
+        _ = try await store.restoreItem(id: item.id)
+
+        let (signal, entered) = AsyncStream<Bool>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let failure = FfiError.Network(message: "synthetic failure")
+        harness.engine.beforeSoftDelete = {
+            entered.yield(true)
+            guard release.wait(timeout: .now() + 30) == .success else { throw POSIXError(.ETIMEDOUT) }
+            if fails { throw failure }
+        }
+        let move = Task {
+            defer { entered.finish() }
+            try await store.softDeleteItem(id: item.id)
+        }
+        var iterator = signal.makeAsyncIterator()
+        let held = await iterator.next()
+        try #require(held == true)
+        let optimistic = try #require(store.deletedItems.first { $0.id == item.id })
+        #expect(model.stage(optimistic, in: store) == nil)
+        #expect(prior.name(in: store) == nil)
+        #expect(other.presentation(for: unchanged, in: store).wrappedValue)
+        #expect(harness.engine.deleteItemCallCount == 0)
+        release.signal()
+        if fails {
+            await #expect(throws: failure) { try await move.value }
+            #expect(store.items.map(\.id) == [item.id])
+            #expect(model.stage(optimistic, in: store) == nil)
+        } else {
+            try await move.value
+        }
+        #expect(model.confirm(prior, in: store, using: split) == nil)
+        #expect(other.presentation(for: unchanged, in: store).wrappedValue)
+        #expect(harness.engine.deleteItemCallCount == 0)
+        if !fails {
+            let current = try #require(store.deletedItems.first { $0.id == item.id })
+            let fresh = try #require(model.stage(current, in: store))
+            let task = try #require(model.confirm(fresh, in: store, using: split))
+            await task.value
+            #expect(harness.engine.deleteItemCallCount == 1)
+            #expect(store.deletedItems.map(\.id) == [neighbor.id])
+        }
+    }
+
+    @Test
+    func anIdenticalLookingMoveInvalidatesAQueuedConfirmationEvenOnRollback() async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = iOSListDeletion()
+        let item = try #require(store.deletedItems.first)
+        let request = try #require(model.stage(item, in: store))
+        let failure = FfiError.Network(message: "synthetic failure")
+        harness.engine.beforeSoftDelete = { throw failure }
+        let task = try #require(model.confirm(request, in: store, using: VaultSplitViewModel()))
+        do {
+            try await store.softDeleteItem(id: item.id)
+            Issue.record("Expected soft-delete failure")
+        } catch let error as FfiError {
+            #expect(error == failure)
+        }
+        await task.value
+        #expect(harness.engine.deleteItemCallCount == 0)
+        #expect(request.name(in: store) == nil)
+        #expect(store.deletedItems.count == 2)
+        #expect(model.stage(item, in: store) != nil)
+    }
+
+    @Test
+    func aStaleRowWithACanonicallyEquivalentNameCannotStageDeletion() async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = iOSListDeletion()
+        harness.engine.storedItems[0].name = "\u{e9}"
+        try store.reloadItemsFromSharedStorage()
+        let stale = try #require(store.deletedItems.first)
+        harness.engine.storedItems[0].name = "e\u{301}"
+        try store.reloadItemsFromSharedStorage()
+        let current = try #require(store.deletedItems.first)
+        #expect(stale.name == current.name)
+        #expect(!stale.name.utf8.elementsEqual(current.name.utf8))
+        #expect(model.stage(stale, in: store) == nil)
+        #expect(model.stage(current, in: store) != nil)
     }
 
     @Test(arguments: [false, true])

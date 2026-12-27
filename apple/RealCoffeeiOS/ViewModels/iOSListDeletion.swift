@@ -17,8 +17,8 @@ final class iOSListDeletion {
         func name(in store: VaultStore) -> String? {
             guard ObjectIdentifier(store) == storeID, store.status == .unlocked,
                   store.sessionEpoch == session,
-                  store.itemGeneration(for: itemID) == itemGeneration,
                   let item = store.deletedItems.first(where: { $0.id == itemID }),
+                  store.confirmedTrashGeneration(for: item) == itemGeneration,
                   item.revisionDate == revision, item.deletedDate == deletedDate else {
                 return nil
             }
@@ -31,9 +31,8 @@ final class iOSListDeletion {
 
     @discardableResult
     func stage(_ item: FfiVaultItem, in store: VaultStore) -> Request? {
-        guard store.status == .unlocked, let deletedDate = item.deletedDate,
-              let generation = store.itemGeneration(for: item.id),
-              store.deletedItems.contains(item) else { return nil }
+        guard let deletedDate = item.deletedDate,
+              let generation = store.confirmedTrashGeneration(for: item) else { return nil }
         sequence &+= 1
         pending = Request(
             sequence: sequence,

@@ -365,9 +365,12 @@ struct iOSVaultListView: View {
     @ViewBuilder
     private func trailingSwipeActions(for item: FfiVaultItem) -> some View {
         if item.deletedDate != nil {
+            let generation = store.confirmedTrashGeneration(for: item)
             Button("Delete") {
+                guard let generation, store.itemGeneration(for: item.id) == generation else { return }
                 deletion.stage(item, in: store)
             }
+            .disabled(generation == nil)
             .tint(.red)
             Button("Restore") {
                 Task {
