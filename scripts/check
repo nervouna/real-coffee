@@ -61,7 +61,7 @@ run_suite python python3 -m unittest discover -s scripts -p 'test_entitlements_n
 run_suite python python3 -m unittest discover -s scripts -p 'test_sparkle_sign.py'
 run_suite python python3 -m unittest discover -s scripts -p 'test_bundle_extension.py'
 run_suite python python3 -m unittest discover -s scripts -p 'test_publish_appcast.py'
-run_suite python python3 -m unittest discover -s scripts -p 'test_hosted.py'
+run_suite python python3 -m unittest discover -s scripts -p 'test_hosted*.py'
 
 if [[ -f Cargo.toml ]]; then
     cargo fmt --all -- --check
