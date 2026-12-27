@@ -246,6 +246,14 @@ struct iOSVaultListView: View {
             }
             .contentShape(.interaction, Rectangle())
             .padding(.horizontal, 16)
+            #if DEBUG
+            .background {
+                if let observation = iOSFilterMotion.fixture {
+                    iOSFilterPanAnchor(observation: observation.pan)
+                        .allowsHitTesting(false)
+                }
+            }
+            #endif
         }
         .contentMargins(.horizontal, filterBarSectionMargin ?? 0, for: .scrollContent)
         .accessibilityIdentifier("categoryFilterBar")

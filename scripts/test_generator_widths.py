@@ -2007,6 +2007,7 @@ class TwoPhoneReportTests(unittest.TestCase):
         self.assertIn("Generator width 402 pt", lines)
         self.assertIn("Generator width 440 pt", lines)
         self.motion = [line for line in lines if line.startswith("Filter motion")]
+        self.pan = [line for line in lines if line.startswith("Filter pan")]
         return [line for line in lines if line.startswith("Filter diagnostic")]
 
     def test_returned_motion_cannot_override_final_displacement_failure(self):
@@ -2039,6 +2040,47 @@ class TwoPhoneReportTests(unittest.TestCase):
             with self.subTest(data=data):
                 self.two_phones(marker.encode(), 65, 0, motion=data)
                 self.assertEqual(self.motion, ["Filter motion unknown reveal unknown"])
+
+    def test_bound_pan_reports_independently_on_pass_and_displacement_failure(self):
+        motion = "Filter motion unknown reveal unplaced"
+        for status in (0, 65):
+            for final in ("armed", "recognized"):
+                with self.subTest(status=status, final=final):
+                    activities = [
+                        {"title": motion},
+                        {"title": f"Filter pan armed to {final}"},
+                    ]
+                    data = json.dumps({"testIdentifier": self.case, "activities": activities}).encode()
+                    self.two_phones(b"private output", status, 0, failed=status != 0, motion=data)
+                    self.assertEqual(self.motion, [motion])
+                    self.assertEqual(self.pan, [f"Filter pan {final}"])
+
+    def test_late_detached_or_previously_recognized_pan_stays_unavailable(self):
+        for pair in ("unavailable to armed", "unavailable to recognized", "armed to unavailable",
+                     "recognized to recognized", "recognized to armed"):
+            with self.subTest(pair=pair):
+                data = json.dumps([{"title": f"Filter pan {pair}"}]).encode()
+                self.two_phones(b"", 65, 0, motion=data)
+                self.assertEqual(self.pan, ["Filter pan unavailable"])
+
+    def test_missing_ambiguous_unrelated_or_malformed_pan_stays_unavailable(self):
+        marker = "Filter pan armed to recognized"
+        record = {"title": marker}
+        for data in (
+            b"", b"[]", OSError("private output"), b'{"title":"Filter pan armed to recognized"',
+            b'{"title":"private output","title":"Filter pan armed to recognized"}',
+            json.dumps({"message": marker}).encode(),
+            json.dumps({"testIdentifier": "Other/testOther()", "activities": [record]}).encode(),
+            json.dumps([record, record]).encode(),
+            json.dumps([record, {"title": "Filter pan armed to armed"}]).encode(),
+            json.dumps([record, {"title": "Filter pan private output"}]).encode(),
+            json.dumps([{"title": "private output " + marker}]).encode(),
+            json.dumps([{"title": marker + " private output"}]).encode(),
+            json.dumps([{"title": "Filter pan armed to inferred"}]).encode(),
+        ):
+            with self.subTest(data=data):
+                self.two_phones(marker.encode(), 65, 0, motion=data)
+                self.assertEqual(self.pan, ["Filter pan unavailable"])
 
     def test_filter_failure_reports_only_matching_line_numbers_and_keeps_both_failures(self):
         target = f"-[RealCoffeeiOSUITests.iOSFilterBarEdgeTests {self.method}]"

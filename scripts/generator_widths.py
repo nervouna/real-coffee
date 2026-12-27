@@ -40,6 +40,11 @@ FILTER_MOTION = re.compile(
     r"Filter motion (unknown|stationary|departed|returned|redeparted) reveal "
     r"(unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after)"
 )
+FILTER_PAN = re.compile(r"Filter pan .*", re.DOTALL)
+PAN_RESULTS = {
+    "Filter pan armed to armed": "armed",
+    "Filter pan armed to recognized": "recognized",
+}
 FILTER_ERROR = re.compile(
     rb"^(?:[^:\r\n]*/)?iOSFilterBarEdgeTests\.swift:([1-9][0-9]{0,4}):(?:[0-9]+:)? error: "
     rb"(?:-\[(?:RealCoffeeiOSUITests\.)?iOSFilterBarEdgeTests (\w+)\]"
@@ -138,13 +143,18 @@ def activity_titles(activities, case, pattern):
 def report_filter_motion(result):
     try:
         activities = test_activities(result, FILTER_EDGE_CASE)
-        observations = activity_titles(activities, FILTER_EDGE_CASE, FILTER_MOTION)
     except (OSError, subprocess.SubprocessError):
-        observations = []
+        activities = b""
+    observations = activity_titles(activities, FILTER_EDGE_CASE, FILTER_MOTION)
     if len(observations) == 1:
         print(observations[0])
     else:
         print("Filter motion unknown reveal unknown")
+    pans = activity_titles(activities, FILTER_EDGE_CASE, FILTER_PAN)
+    pan = "unavailable"
+    if len(pans) == 1:
+        pan = PAN_RESULTS.get(pans[0], "unavailable")
+    print(f"Filter pan {pan}")
 
 
 def report_filter_locations(case, output):

@@ -84,12 +84,12 @@ final class iOSFilterBarEdgeTests: XCTestCase {
 
     #if DEBUG
     @MainActor
-    private func motionLabel(in bar: XCUIElement) -> String {
-        let unknown = "Filter motion unknown reveal unknown"
+    private func observation(in bar: XCUIElement) -> (motion: String, pan: String) {
+        let unknown = ("Filter motion unknown reveal unknown", "unavailable")
         guard #available(iOS 18.0, *), let label = try? bar.snapshot().label else { return unknown }
-        let allowed = /Filter motion (unknown|stationary|departed|returned|redeparted) reveal (unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after)/
-        guard label.wholeMatch(of: allowed) != nil else { return unknown }
-        return label
+        let allowed = /(Filter motion (unknown|stationary|departed|returned|redeparted) reveal (unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after))(?: pan (unavailable|armed|recognized))?/
+        guard let match = label.wholeMatch(of: allowed) else { return unknown }
+        return (String(match.1), String(match.4 ?? "unavailable"))
     }
     #endif
 
@@ -124,6 +124,9 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTAssertEqual(restFrame, leadingButton.frame)
         let restX = restFrame.minX
         XCTAssertEqual(restX, firstItemRow().frame.minX + 16, accuracy: 1)
+        #if DEBUG
+        let initialPan = observation(in: bar).pan
+        #endif
         try dragFromChipGap(in: bar)
         XCTAssertEqual(allChips.count, 1)
         XCTAssertTrue(first.exists)
@@ -131,7 +134,9 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTAssertFalse(scrolledFrame.isEmpty)
         XCTAssertEqual(scrolledFrame, allChips.element.frame)
         #if DEBUG
-        XCTContext.runActivity(named: motionLabel(in: bar)) { _ in }
+        let final = observation(in: bar)
+        XCTContext.runActivity(named: final.motion) { _ in }
+        XCTContext.runActivity(named: "Filter pan \(initialPan) to \(final.pan)") { _ in }
         #endif
         XCTAssertLessThan(scrolledFrame.minX, restX)
         attachScreenshot("filter-bar-scrolled")
