@@ -179,20 +179,193 @@ struct WebsiteIconTests {
         let store = fixture.store
         try await fixture.signIn()
         let replacement = login("one", "https://replacement.example")
-        #expect(await store.websiteIcon(for: replacement) == nil)
+        #expect(await store.websiteIcon(for: store.itemVersion(matching: replacement)) == nil)
         #expect(fixture.server.requests.isEmpty)
         let gate = AsyncGate()
         fixture.server.gate = gate
         defer { gate.open() }
-        let task = Task { await store.websiteIcon(for: item) }
+        let version = try #require(store.itemVersion(matching: item))
+        let task = Task { await store.websiteIcon(for: version) }
         _ = try await eventually { gate.waitingCount == 1 ? true : nil }
         fixture.engine.storedItems = [replacement]
         try store.reloadItemsFromSharedStorage()
         gate.open()
         #expect(await task.value == nil)
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
-        #expect(await store.websiteIcon(for: item) == nil)
+        #expect(await store.websiteIcon(for: store.itemVersion(matching: item)) == nil)
         #expect(fixture.server.requests.count == 1)
+    }
+
+    @Test
+    @MainActor
+    func twoRefreshesCannotReviveAnIconLookupForThePreviousItemVersion() async throws {
+        let item = login("one", "https://site.example")
+        let fixture = IconFixture([item])
+        defer { fixture.shared.tearDown() }
+        let store = fixture.store
+        try await fixture.signIn()
+        let first = try #require(store.itemVersion(matching: item))
+        let gate = AsyncGate()
+        fixture.server.gate = gate
+        defer { gate.open() }
+        let original = Task { await store.websiteIcon(for: first) }
+        _ = try await eventually { gate.waitingCount == 1 ? true : nil }
+        var replacement = item
+        replacement.login?.username = "updated"
+        fixture.engine.serverItems = [replacement]
+        #expect(try await store.refreshIfChanged())
+        fixture.engine.serverItems = [item]
+        #expect(try await store.refreshIfChanged())
+        let restored = try #require(store.itemVersion(matching: item))
+        #expect(first != restored)
+        #expect(await store.websiteIcon(for: first) == nil)
+        let fresh = Task { await store.websiteIcon(for: restored) }
+        _ = try await eventually { gate.waitingCount == 2 ? true : nil }
+        gate.open()
+        #expect(await original.value == nil)
+        #expect(await fresh.value != nil)
+        #expect(fixture.server.requests.count == 2)
+    }
+
+    @Test
+    @MainActor
+    func aVersionFromAnotherStoreOrAnEarlierSessionCannotStartAnIconRequest() async throws {
+        let item = login("one", "https://site.example")
+        let fixture = IconFixture([item])
+        let other = IconFixture([item])
+        defer {
+            fixture.shared.tearDown()
+            other.shared.tearDown()
+        }
+        try await fixture.signIn()
+        try await other.signIn()
+        let store = fixture.store
+        let version = try #require(store.itemVersion(matching: item))
+        #expect(store.sessionEpoch == other.store.sessionEpoch)
+        #expect(await other.store.websiteIcon(for: version) == nil)
+        #expect(other.server.requests.isEmpty)
+        try await store.bootstrap()
+        #expect(store.itemVersion(matching: item) != version)
+        #expect(await store.websiteIcon(for: version) == nil)
+        fixture.engine.storedItems = [item, item]
+        try store.reloadItemsFromSharedStorage()
+        #expect(await store.websiteIcon(for: store.itemVersion(matching: item)) == nil)
+        #expect(fixture.server.requests.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func unpublishedChangesBlockRequestsAndUnrelatedRefreshesPreserveThem() async throws {
+        let item = login("one", "https://site.example")
+        let other = login("two", "https://other.example")
+        let fixture = IconFixture([item, other])
+        defer { fixture.shared.tearDown() }
+        let store = fixture.store
+        try await fixture.signIn()
+        let version = try #require(store.itemVersion(matching: item))
+        fixture.engine.peerVersion = 2
+        #expect(await store.websiteIcon(for: version) == nil)
+        fixture.engine.peerVersion = nil
+        try store.reloadItemsFromSharedStorage()
+        #expect(await store.websiteIcon(for: version) == nil)
+        #expect(fixture.server.requests.isEmpty)
+        fixture.engine.peerVersion = 3
+        try store.reloadItemsFromSharedStorage()
+        let gate = AsyncGate()
+        fixture.server.gate = gate
+        defer { gate.open() }
+        let active = Task { await store.websiteIcon(for: version) }
+        _ = try await eventually { gate.waitingCount == 1 ? true : nil }
+        var changed = other
+        changed.name = "Other"
+        fixture.engine.serverItems = [changed, item]
+        #expect(try await store.refreshIfChanged())
+        #expect(store.itemVersion(matching: item) == version)
+        gate.open()
+        #expect(await active.value != nil)
+        fixture.engine.storedItems = [other]
+        #expect(await store.websiteIcon(for: version) == nil)
+        #expect(fixture.server.requests.count == 1)
+    }
+
+    @Test
+    @MainActor
+    func aQueuedItemReplacementCannotStartARequestForTheSameHost() async throws {
+        let items = (0..<6).map { login("\($0)", "https://site\($0).example") }
+        let fixture = IconFixture(items)
+        defer { fixture.shared.tearDown() }
+        let store = fixture.store
+        try await fixture.signIn()
+        let gate = AsyncGate()
+        fixture.server.gate = gate
+        defer { gate.open() }
+        let versions = items.map { store.itemVersion(matching: $0) }
+        let work = versions.map { version in Task { await store.websiteIcon(for: version) } }
+        _ = try await eventually { gate.waitingCount == 4 ? true : nil }
+        var replacements = items
+        for index in replacements.indices {
+            replacements[index].name = "Replacement"
+        }
+        fixture.engine.serverItems = replacements
+        #expect(try await store.refreshIfChanged())
+        fixture.engine.serverItems = items
+        #expect(try await store.refreshIfChanged())
+        gate.open()
+        for task in work {
+            #expect(await task.value == nil)
+        }
+        #expect(fixture.server.requests.count == 4)
+        #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
+    }
+
+    @Test
+    @MainActor
+    func revocationWinsAfterTheDiskWriteButBeforePublication() async throws {
+        enum Change: CaseIterable {
+            case disable, signOut, replace
+        }
+        for change in Change.allCases {
+            var item = login("one", "https://site.example")
+            item.reprompt = 1
+            let fixture = IconFixture([item])
+            defer { fixture.shared.tearDown() }
+            let store = fixture.store
+            try await fixture.signIn()
+            let version = try #require(store.itemVersion(matching: item))
+            let directory = fixture.directory
+            let gate = OneShotGate()
+            defer { gate.open() }
+            fixture.engine.beforeWebsiteIconCheck = {
+                if FileManager.default.fileExists(atPath: directory.path) {
+                    gate.pass()
+                }
+            }
+            let work = Task { await store.websiteIcon(for: version) }
+            try await gate.waitUntilEntered()
+            let staged = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            #expect(staged.count == 1)
+            #expect(staged.allSatisfy { $0.hasPrefix(".") })
+            switch change {
+            case .disable:
+                store.showWebsiteIcons = false
+                store.showWebsiteIcons = true
+            case .signOut:
+                try await store.signOut()
+            case .replace:
+                let approval = try #require(store.repromptVersion(for: item.id))
+                fixture.engine.storedItems[0].favorite.toggle()
+                try store.reloadItemsFromSharedStorage()
+                #expect(store.repromptVersion(for: item.id) == approval)
+                #expect(store.itemVersion(for: item.id) != version)
+            }
+            gate.open()
+            #expect(await work.value == nil)
+            if FileManager.default.fileExists(atPath: directory.path) {
+                let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+                #expect(remaining.isEmpty)
+            }
+            #expect(fixture.server.requests.count == 1)
+        }
     }
 
     @Test
@@ -205,22 +378,22 @@ struct WebsiteIconTests {
         try await fixture.signIn()
         let original = try #require(fixture.engine.websiteIconAccount)
         try await store.bootstrap()
-        #expect(await store.websiteIcon(for: item) != nil)
+        #expect(await store.websiteIcon(for: store.itemVersion(matching: item)) != nil)
         let replacement = KeychainAccountMetadata(
             baseUrl: "https://other.example", email: original.email, deviceId: original.deviceId
         )
         try store.keychainStore.saveAccountMetadata(replacement)
-        #expect(await store.websiteIcon(for: item) == nil)
+        #expect(await store.websiteIcon(for: store.itemVersion(matching: item)) == nil)
         for _ in 0..<2 {
             try await store.bootstrap()
             #expect(store.status == .unlocked)
-            #expect(await store.websiteIcon(for: item) == nil)
+            #expect(await store.websiteIcon(for: store.itemVersion(matching: item)) == nil)
         }
         #expect(fixture.server.requests.count == 1)
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
         try store.keychainStore.saveAccountMetadata(original)
         try await store.bootstrap()
-        #expect(await store.websiteIcon(for: item) != nil)
+        #expect(await store.websiteIcon(for: store.itemVersion(matching: item)) != nil)
         #expect(fixture.server.requests.count == 2)
     }
 
@@ -232,14 +405,15 @@ struct WebsiteIconTests {
         defer { fixture.shared.tearDown() }
         let store = fixture.store
         try await fixture.shared.signIn(store)
-        #expect(await store.websiteIcon(for: items[0]) == nil)
+        #expect(await store.websiteIcon(for: store.itemVersion(matching: items[0])) == nil)
         #expect(fixture.server.requests.isEmpty)
         let original = try #require(store.keychainStore.loadAccountMetadata())
         fixture.engine.websiteIconAccount = original
         let gate = AsyncGate()
         fixture.server.gate = gate
         defer { gate.open() }
-        let work = items.map { item in Task { await store.websiteIcon(for: item) } }
+        let versions = items.map { store.itemVersion(matching: $0) }
+        let work = versions.map { version in Task { await store.websiteIcon(for: version) } }
         _ = try await eventually { gate.waitingCount == 4 ? true : nil }
         let changed = KeychainAccountMetadata(
             baseUrl: original.baseUrl, email: original.email, deviceId: "replacement"
@@ -252,7 +426,7 @@ struct WebsiteIconTests {
         #expect(fixture.server.requests.count == 4)
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
         try await store.bootstrap()
-        #expect(await store.websiteIcon(for: items[0]) == nil)
+        #expect(await store.websiteIcon(for: store.itemVersion(matching: items[0])) == nil)
         #expect(fixture.server.requests.count == 4)
     }
 
@@ -268,7 +442,8 @@ struct WebsiteIconTests {
         let gate = AsyncGate()
         fixture.server.gate = gate
         defer { gate.open() }
-        let work = Task { await fixture.store.websiteIcon(for: item) }
+        let version = try #require(fixture.store.itemVersion(matching: item))
+        let work = Task { await fixture.store.websiteIcon(for: version) }
         _ = try await eventually { gate.waitingCount == 1 ? true : nil }
         notifier.holdDeliveries()
         peer.showWebsiteIcons = false
@@ -276,9 +451,9 @@ struct WebsiteIconTests {
         gate.open()
         #expect(await work.value == nil)
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
-        #expect(await fixture.store.websiteIcon(for: item) == nil)
+        #expect(await fixture.store.websiteIcon(for: fixture.store.itemVersion(matching: item)) == nil)
         notifier.releaseHeldDeliveries()
-        #expect(await fixture.store.websiteIcon(for: item) != nil)
+        #expect(await fixture.store.websiteIcon(for: fixture.store.itemVersion(matching: item)) != nil)
         #expect(fixture.server.requests.count == 2)
     }
 
@@ -289,7 +464,7 @@ struct WebsiteIconTests {
         let fixture = IconFixture([item])
         defer { fixture.shared.tearDown() }
         try await fixture.signIn()
-        #expect(await fixture.store.websiteIcon(for: item) != nil)
+        #expect(await fixture.store.websiteIcon(for: fixture.store.itemVersion(matching: item)) != nil)
         let files = try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path)
         let old = fixture.directory.appendingPathComponent(try #require(files.first))
         let previous = try Data(contentsOf: old)
@@ -299,7 +474,7 @@ struct WebsiteIconTests {
         try previous.write(to: old)
         fixture.server.data = nil
         fixture.restartLoader()
-        #expect(await fixture.store.websiteIcon(for: item) == nil)
+        #expect(await fixture.store.websiteIcon(for: fixture.store.itemVersion(matching: item)) == nil)
         #expect(fixture.server.requests.count == 2)
     }
 
@@ -311,28 +486,29 @@ struct WebsiteIconTests {
         defer { fixture.shared.tearDown() }
         let store = fixture.store
         #expect(store.showWebsiteIcons)
-        #expect(await store.websiteIcon(for: item) == nil)
+        #expect(await store.websiteIcon(for: store.itemVersion(matching: item)) == nil)
         try await fixture.signIn()
-        #expect(await store.websiteIcon(for: item) != nil)
-        #expect(await store.websiteIcon(for: item) != nil)
+        let version = try #require(store.itemVersion(matching: item))
+        #expect(await store.websiteIcon(for: version) != nil)
+        #expect(await store.websiteIcon(for: version) != nil)
         let files = try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path)
         #expect(files.count == 1)
         #expect(files.allSatisfy { $0.count == 64 && $0.allSatisfy(\.isHexDigit) })
         fixture.restartLoader()
-        #expect(await store.websiteIcon(for: item) != nil)
+        #expect(await store.websiteIcon(for: version) != nil)
         #expect(fixture.server.requests.count == 1)
 
         store.showWebsiteIcons = false
         #expect(!fixture.shared.makeStore().showWebsiteIcons)
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
-        #expect(await store.websiteIcon(for: item) == nil)
+        #expect(await store.websiteIcon(for: version) == nil)
         #expect(fixture.server.requests.count == 1)
         store.showWebsiteIcons = true
-        #expect(await store.websiteIcon(for: item) != nil)
+        #expect(await store.websiteIcon(for: version) != nil)
         #expect(fixture.server.requests.count == 2)
         try await store.signOut()
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
-        #expect(await store.websiteIcon(for: item) == nil)
+        #expect(await store.websiteIcon(for: version) == nil)
     }
 
     @Test
@@ -342,22 +518,23 @@ struct WebsiteIconTests {
         let fixture = IconFixture([item])
         defer { fixture.shared.tearDown() }
         try await fixture.signIn()
+        let version = try #require(fixture.store.itemVersion(matching: item))
         let syntheticFallback = SHA256.hash(data: iconPNG).map { String(format: "%02x", $0) }.joined()
         for response in [nil, Data("invalid".utf8), iconPNG] {
             fixture.restartLoader(fallback: syntheticFallback)
             fixture.server.data = response
             let initial = fixture.server.requests.count
-            #expect(await fixture.store.websiteIcon(for: item) == nil)
-            #expect(await fixture.store.websiteIcon(for: item) == nil)
+            #expect(await fixture.store.websiteIcon(for: version) == nil)
+            #expect(await fixture.store.websiteIcon(for: version) == nil)
             fixture.clock.advance(by: .seconds(86_399))
             fixture.restartLoader(fallback: syntheticFallback)
-            #expect(await fixture.store.websiteIcon(for: item) == nil)
+            #expect(await fixture.store.websiteIcon(for: version) == nil)
             #expect(fixture.server.requests.count == initial + 1)
             fixture.clock.advance(by: .seconds(1))
         }
         fixture.server.data = iconPNG
         fixture.restartLoader()
-        #expect(await fixture.store.websiteIcon(for: item) != nil)
+        #expect(await fixture.store.websiteIcon(for: version) != nil)
         #expect(fixture.server.requests.count == 4)
     }
 
@@ -365,14 +542,17 @@ struct WebsiteIconTests {
     @MainActor
     func concurrentLoadsShareARequestAndRespectTheActiveLimit() async throws {
         let items = (0..<9).map { login("\($0)", "https://site\($0).example") }
-        let fixture = IconFixture(items)
+        let alias = login("alias", "https://site0.example/other")
+        let fixture = IconFixture(items + [alias])
         defer { fixture.shared.tearDown() }
         try await fixture.signIn()
         let gate = AsyncGate()
         fixture.server.gate = gate
         defer { gate.open() }
-        let work = (items + items).map { item in
-            Task { await fixture.store.websiteIcon(for: item) }
+        let versions = items.map { fixture.store.itemVersion(matching: $0) }
+        let aliasVersion = try #require(fixture.store.itemVersion(matching: alias))
+        let work = (versions + versions + [aliasVersion]).map { version in
+            Task { await fixture.store.websiteIcon(for: version) }
         }
         _ = try await eventually { gate.waitingCount >= 4 ? true : nil }
         #expect(gate.waitingCount == 4)
@@ -387,7 +567,7 @@ struct WebsiteIconTests {
     @MainActor
     func invalidationDiscardsLateResponsesAndPreventsQueuedRequests() async throws {
         enum Change: CaseIterable {
-            case disable, signOut, lock, switchAccount, sharedPreference
+            case disable, signOut, lock, switchAccount, bootstrap, sharedPreference
         }
         for change in Change.allCases {
             let items = (0..<6).map { login("\($0)", "https://site\($0).example") }
@@ -399,7 +579,8 @@ struct WebsiteIconTests {
             let gate = AsyncGate()
             fixture.server.gate = gate
             defer { gate.open() }
-            let work = items.map { item in Task { await store.websiteIcon(for: item) } }
+            let versions = items.map { store.itemVersion(matching: $0) }
+            let work = versions.map { version in Task { await store.websiteIcon(for: version) } }
             _ = try await eventually { gate.waitingCount >= 4 ? true : nil }
             switch change {
             case .disable:
@@ -412,6 +593,9 @@ struct WebsiteIconTests {
             case .lock:
                 try await store.lock()
                 try await store.unlockWithPassword(fixture.engine.expectedMasterPassword)
+            case .bootstrap:
+                try await store.bootstrap()
+                try await store.bootstrap()
             case .switchAccount:
                 _ = try await store.signIn(
                     baseUrl: "https://other-vault.example",
@@ -431,7 +615,10 @@ struct WebsiteIconTests {
             }
             #expect(fixture.server.requests.count == 4)
             #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
-            #expect(await store.websiteIcon(for: items[0]) != nil)
+            if change != .disable && change != .sharedPreference {
+                #expect(await store.websiteIcon(for: versions[0]) == nil)
+            }
+            #expect(await store.websiteIcon(for: store.itemVersion(matching: items[0])) != nil)
             #expect(fixture.server.requests.count == 5)
         }
     }

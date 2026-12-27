@@ -267,9 +267,11 @@ public final class VaultStore {
         }
     }
 
-    public func websiteIcon(for item: FfiVaultItem) async -> CGImage? {
+    public func websiteIcon(for version: ItemVersion?) async -> CGImage? {
         let preference = websiteIconPreference
-        guard status == .unlocked, preference.enabled, let engine, let account = sessionAccount,
+        guard let version, itemVersion(for: version.itemId) == version,
+              let item = publishedItem(for: version.itemId),
+              preference.enabled, let engine, let account = sessionAccount,
               let profile, profile.email.lowercased() == account.email.lowercased(),
               let request = WebsiteIconRequest(
                 item: item, account: account, userID: profile.id, generation: preference.generation
@@ -277,25 +279,27 @@ public final class VaultStore {
         else { return nil }
         let userID = profile.id
         let keychain = keychainStore
-        let verifyIdentity: @Sendable () -> Bool = {
-            guard engine.matchesWebsiteIconAccount(
-                baseUrl: account.baseUrl, email: account.email, userId: userID, deviceId: account.deviceId
-            ) else { return false }
-            return (try? keychain.loadAccountMetadata()) == account
+        let verifyIdentity: @MainActor () async -> Bool = { [weak self] in
+            guard let witness = self?.confirmedWitness else { return false }
+            let verified = try? await BlockingWork.run {
+                guard ItemReadWitness(engine: engine) == witness,
+                      engine.matchesWebsiteIconAccount(
+                        baseUrl: account.baseUrl, email: account.email, userId: userID, deviceId: account.deviceId
+                      ),
+                      try keychain.loadAccountMetadata() == account
+                else { return false }
+                return ItemReadWitness(engine: engine) == witness
+            }
+            return verified == true && self?.confirmedWitness == witness
         }
-        let epoch = sessionEpoch
-        let id = item.id
-        let addresses = item.login?.uris
-        return await websiteIcons.image(for: request, verifyIdentity: verifyIdentity) { [weak self] in
-            guard let self, self.sessionEpoch == epoch, self.status == .unlocked,
-                  self.engine === engine, self.profile?.id == userID,
-                  self.sessionAccount == account, self.activeEngineBaseUrl == account.baseUrl,
-                  self.websiteIconPreference == preference,
-                  self.userDefaults == nil || WebsiteIconPreference.read(self.userDefaults) == preference
-            else { return false }
-            let current = self.items.first { $0.id == id } ?? self.deletedItems.first { $0.id == id }
-            guard let current else { return false }
-            return current.cipherType == .login && !current.isApiCredential && current.login?.uris == addresses
+        return await websiteIcons.image(for: request, version: version, verifyIdentity: verifyIdentity) { [weak self] in
+            guard let self else { return false }
+            return self.itemVersion(for: version.itemId) == version
+                && self.confirmedWitness != nil && !self.syncInProgress && self.mutationsInFlight == 0
+                && self.engine === engine && self.profile?.id == userID
+                && self.sessionAccount == account && self.activeEngineBaseUrl == account.baseUrl
+                && self.websiteIconPreference == preference
+                && (self.userDefaults == nil || WebsiteIconPreference.read(self.userDefaults) == preference)
         }
     }
 

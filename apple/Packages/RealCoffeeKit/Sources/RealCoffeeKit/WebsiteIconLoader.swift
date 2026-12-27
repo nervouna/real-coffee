@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 
@@ -17,10 +18,10 @@ private struct WebsiteIconFile: Codable, Sendable {
         return try? PropertyListDecoder().decode(Self.self, from: bytes)
     }
 
-    func write(_ url: URL) {
-        guard let bytes = try? PropertyListEncoder().encode(self) else { return }
+    func stage(in directory: URL) -> URL? {
+        guard let bytes = try? PropertyListEncoder().encode(self) else { return nil }
+        let url = directory.appendingPathComponent(".\(UUID().uuidString)")
         do {
-            let directory = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
             )
@@ -29,8 +30,9 @@ private struct WebsiteIconFile: Codable, Sendable {
             #else
             try bytes.write(to: url, options: .atomic)
             #endif
+            return url
         } catch {
-            return
+            return nil
         }
     }
 }
@@ -77,6 +79,12 @@ private final class WebsiteIconEntry: Sendable {
 
 @MainActor
 final class WebsiteIconLoader {
+    private struct Lookup {
+        let version: VaultStore.ItemVersion
+        let allowed: @MainActor () -> Bool
+        let task: Task<CGImage?, Never>
+    }
+
     static let vaultwardenFallbackDigest = "01d7ddb3c3c46ca24f7d911abd32849aa19627c8be515273bdfb98100460aacb"
     private static let writes = DispatchQueue(label: "io.damao.realcoffee.website-icons", qos: .utility)
 
@@ -85,7 +93,7 @@ final class WebsiteIconLoader {
     private let fallbackDigest: String
     private let fetch: @MainActor (URL) async -> Data?
     private let memory = NSCache<NSString, WebsiteIconEntry>()
-    private var pending: [String: Task<CGImage?, Never>] = [:]
+    private var pending: [String: Lookup] = [:]
     private var generation: UInt64 = 0
     private var active = 0
     private var waiting: [CheckedContinuation<Bool, Never>] = []
@@ -117,8 +125,8 @@ final class WebsiteIconLoader {
     func invalidate(removeFiles: Bool) {
         generation &+= 1
         memory.removeAllObjects()
-        for task in pending.values {
-            task.cancel()
+        for lookup in pending.values {
+            lookup.task.cancel()
         }
         pending.removeAll()
         for waiter in waiting {
@@ -134,26 +142,30 @@ final class WebsiteIconLoader {
 
     func image(
         for request: WebsiteIconRequest,
-        verifyIdentity: @escaping @Sendable () -> Bool,
+        version: VaultStore.ItemVersion,
+        verifyIdentity: @escaping @MainActor () async -> Bool,
         allowed: @escaping @MainActor () -> Bool
     ) async -> CGImage? {
         guard !Task.isCancelled, allowed() else { return nil }
         let key = request.key
         let epoch = generation
         let work: Task<CGImage?, Never>
-        if let existing = pending[key] {
-            work = existing
+        if let existing = pending[key], existing.allowed() {
+            work = existing.task
         } else {
+            pending[key]?.task.cancel()
             work = Task { [self] in
                 defer {
-                    if generation == epoch { pending[key] = nil }
+                    if generation == epoch, pending[key]?.version == version {
+                        pending[key] = nil
+                    }
                 }
                 guard !Task.isCancelled, await acquire() else { return nil }
                 defer { release() }
                 guard !Task.isCancelled, allowed() else { return nil }
                 return await load(request, verifyIdentity: verifyIdentity, allowed: allowed)
             }
-            pending[key] = work
+            pending[key] = Lookup(version: version, allowed: allowed, task: work)
         }
         let image = await work.value
         guard !Task.isCancelled, epoch == generation, allowed() else { return nil }
@@ -178,18 +190,25 @@ final class WebsiteIconLoader {
 
     private func load(
         _ request: WebsiteIconRequest,
-        verifyIdentity: @escaping @Sendable () -> Bool,
+        verifyIdentity: @MainActor () async -> Bool,
         allowed: @MainActor () -> Bool
     ) async -> CGImage? {
+        @MainActor
+        func authorized() async -> Bool {
+            guard !Task.isCancelled, allowed(), await verifyIdentity() else { return false }
+            return !Task.isCancelled && allowed()
+        }
+
         let url = directory.appendingPathComponent(request.key)
         let fallback = fallbackDigest
-        let cached = memory.object(forKey: request.key as NSString)
-        let lookup = try? await BlockingWork.run {
-            let entry = cached ?? WebsiteIconFile.read(url).map { WebsiteIconEntry($0, fallback: fallback) }
-            return (entry: entry, verified: verifyIdentity())
+        var saved = memory.object(forKey: request.key as NSString)
+        if saved == nil {
+            saved = try? await BlockingWork.run {
+                WebsiteIconFile.read(url).map { WebsiteIconEntry($0, fallback: fallback) }
+            }
         }
-        guard let lookup, lookup.verified, !Task.isCancelled, allowed() else { return nil }
-        if let saved = lookup.entry, saved.isFresh(at: now()) {
+        guard await authorized() else { return nil }
+        if let saved, saved.isFresh(at: now()) {
             memory.setObject(saved, forKey: request.key as NSString)
             return saved.image
         }
@@ -198,20 +217,25 @@ final class WebsiteIconLoader {
         guard !Task.isCancelled, allowed() else { return nil }
         let date = now()
         let record = WebsiteIconFile(date: date, data: data)
-        let entry = try? await BlockingWork.run { () -> WebsiteIconEntry? in
-            let decoded = WebsiteIconEntry(record, fallback: fallback)
-            return verifyIdentity() ? decoded : nil
-        }
-        guard let entry, !Task.isCancelled, allowed() else { return nil }
+        let entry = try? await BlockingWork.run { WebsiteIconEntry(record, fallback: fallback) }
+        guard let entry, await authorized() else { return nil }
 
         let file = WebsiteIconFile(date: date, data: entry.image == nil ? nil : data)
-        await withCheckedContinuation { (finished: CheckedContinuation<Void, Never>) in
+        let folder = directory
+        let staged: URL? = await withCheckedContinuation { finished in
             Self.writes.async {
-                file.write(url)
-                finished.resume()
+                finished.resume(returning: file.stage(in: folder))
             }
         }
-        guard !Task.isCancelled, allowed() else { return nil }
+        guard await authorized() else {
+            if let staged {
+                try? FileManager.default.removeItem(at: staged)
+            }
+            return nil
+        }
+        if let staged, rename(staged.path, url.path) != 0 {
+            try? FileManager.default.removeItem(at: staged)
+        }
         memory.setObject(entry, forKey: request.key as NSString)
         return entry.image
     }
