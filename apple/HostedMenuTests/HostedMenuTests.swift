@@ -86,19 +86,40 @@ private struct MenuProbe {
                 let frame = $0.frame
                 return frame.minX > row.maxX && abs(frame.midY - row.midY) < 8
             }.sorted { $0.frame.minX < $1.frame.minX }
-            XCTAssertEqual(buttons.count, 2)
-            let eye = try XCTUnwrap(buttons.first)
+            XCTAssertEqual(buttons.count, 3)
+            let largeType = try XCTUnwrap(buttons.first)
+            let eye = try XCTUnwrap(buttons.dropFirst().first)
             let copy = try XCTUnwrap(buttons.last)
+            XCTAssertEqual(largeType.label, "Show in Large Type")
+            let largeTypeLabel = NSPredicate(format: "label == %@", "Show in Large Type")
+            XCTAssertEqual(window.buttons.matching(largeTypeLabel).count, 1)
+            XCTAssertTrue(largeType.isEnabled)
+            XCTAssertTrue(largeType.isHittable)
+            XCTAssertTrue(window.frame.contains(largeType.frame))
+            XCTAssertLessThan(largeType.frame.maxX, eye.frame.minX)
             XCTAssertLessThan(eye.frame.maxX, copy.frame.minX)
             XCTAssertTrue(eye.isHittable)
+            XCTAssertTrue(copy.isHittable)
+            let largeTypeFrame = largeType.frame
             let eyeFrame = eye.frame
             let copyFrame = copy.frame
             XCTAssertGreaterThan(eye.frame.minX - row.maxX, 40)
-            let gap = CGPoint(x: (row.maxX + eye.frame.minX) / 2, y: row.midY)
+            XCTAssertGreaterThan(largeType.frame.minX - row.maxX, 40)
+            let gap = CGPoint(x: (row.maxX + largeType.frame.minX) / 2, y: row.midY)
             previous = try click("\(state)-label", at: label.center, after: previous, expectedLargeType: true)
             previous = try click("\(state)-value", at: value.center, after: previous, expectedLargeType: true)
             previous = try click("\(state)-gap", at: gap, after: previous, expectedLargeType: true)
             if state == "masked" {
+                _ = try requireFocus()
+                guard largeType.isHittable, largeType.frame == largeTypeFrame, window.frame.contains(largeTypeFrame) else {
+                    try run.report("RC_MENU host unsafe-target")
+                    throw InputError.unsafeTarget
+                }
+                previous = try requireIdle(after: previous)
+                largeType.click()
+                previous = try requireIdle(after: previous)
+                XCTAssertEqual(try textFrame("••••••••••••"), value)
+                XCTAssertEqual(pasteboard.changeCount, initialChangeCount)
                 _ = try requireFocus()
                 guard eye.isHittable, eye.frame == eyeFrame, window.frame.contains(eyeFrame) else {
                     try run.report("RC_MENU host unsafe-target")
