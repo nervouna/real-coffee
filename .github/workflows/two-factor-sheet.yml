@@ -1,0 +1,208 @@
+name: Two-factor sheet evidence
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/two-factor-sheet.yml
+      - apple/RealCoffeeiOS/Views/iOSSignInView.swift
+      - apple/RealCoffeeiOSTests/iOSTwoFactorSheetTests.swift
+
+permissions:
+  contents: read
+
+jobs:
+  two-factor-sheet:
+    if: github.repository == 'nervouna/real-coffee' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '519-two-factor-code'
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      IOS_XCODE_APP: /Applications/Xcode_26.6.app
+      SECOND_WIDTH: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - run: sudo xcode-select -s "$IOS_XCODE_APP"
+      - run: xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: 'false'
+      - run: brew install xcodegen
+      - id: sim
+        run: python3 -Bu scripts/generator_widths.py prepare
+      - run: nice -n 15 ./scripts/build-apple-rust.sh --ios
+      - run: xcodegen generate --spec apple/project.yml
+      - name: Exercise the synthetic iPhone challenge
+        env:
+          PRIMARY: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          status=0
+          nice -n 15 xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS \
+            -destination "id=$PRIMARY" -jobs 2 -parallel-testing-enabled NO \
+            -only-testing:RealCoffeeiOSTests/iOSTwoFactorSheetTests/testTwoFactorSheet \
+            -resultBundlePath "$RUNNER_TEMP/challenge.xcresult" CODE_SIGNING_ALLOWED=NO \
+            > "$RUNNER_TEMP/challenge.log" 2>&1 || status=$?
+          python3 - "$RUNNER_TEMP/challenge.log" <<'PYTHON'
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          def summary(*command):
+              result = subprocess.run(
+                  ["xcrun", "xcresulttool", "get", *command, "--path", path.with_suffix(".xcresult")],
+                  capture_output=True,
+              )
+              if result.returncode:
+                  return {}
+              try:
+                  data = json.loads(result.stdout)
+              except ValueError:
+                  return {}
+              return data if isinstance(data, dict) else {}
+
+          def outcome(data):
+              value = str(data.get("result", data.get("status", ""))).lower()
+              if value in ("succeeded", "success", "passed", "failed", "cancelled", "unknown"):
+                  return value
+              return "unavailable"
+
+          path = Path(sys.argv[1])
+          log = re.sub(r"\x1b\[[0-9;]*m", "", path.read_text(errors="replace"))
+          build = summary("build-results")
+          tests = summary("test-results", "summary")
+          errors = build.get("errors") or []
+          failures = tests.get("testFailures") or []
+          started = re.search(r"Test (?:Suite '.+'|Case '.*iOSTwoFactorSheetTests.*') started", log)
+          launch = "unconfirmed"
+          if started or "Restarting after unexpected exit" in log:
+              launch = "observed"
+          elif errors or outcome(build) == "failed" or "Testing cancelled because the build failed" in log:
+              launch = "blocked-by-build"
+          elif tests.get("totalTestCount", 0):
+              launch = "case-recorded"
+          print(f"challenge build={outcome(build)} tests={outcome(tests)} launch={launch}")
+          flags = ("submitted", "rejected", "cleared", "emptyField", "focused", "enabled", "sameField")
+          pattern = "challenge " + " ".join(f"{flag}=(?:true|false)" for flag in flags)
+          for observation in re.findall(pattern + r"$", log, re.M):
+              print(observation)
+          for result in ("passed", "failed"):
+              if re.search(rf"^Test Case '.*iOSTwoFactorSheetTests.*testTwoFactorSheet.*' {result}", log, re.M):
+                  print(f"iOSTwoFactorSheetTests/testTwoFactorSheet {result}")
+
+          targets = ("RealCoffeeiOSAutoFillTests", "RealCoffeeiOSAutoFill", "RealCoffeeiOSUITests",
+                     "RealCoffeeiOSTests", "RealCoffeeiOS", "RealCoffeeKit", "RealCoffeeFFI")
+          sources = ("iOSSignInView.swift", "iOSTwoFactorSheetTests.swift", "iOSAuthAndBiometricTests.swift")
+          categories = (
+              "cannot convert", "ambiguous", "cannot infer", "cannot find", "cannot be used",
+              "has no member", "is inaccessible", "unavailable", "could not be inferred",
+              "no exact matches", "does not conform", "missing argument", "extra argument",
+              "initialization", "cannot be referenced", "cannot be mutated", "type-check",
+              "main actor-isolated", "nonisolated", "Sendable", "escaping closure",
+              "must be initialized", "requires explicit", "macro expansion", "in expansion of macro",
+              "unable to resolve", "linker command failed", "Undefined symbols", "failed to launch",
+              "failed to install", "failed to build", "building for", "timed out", "crashed",
+              "SwiftCompile", "SwiftEmitModule", "SwiftDriver", "signal", "segmentation fault",
+              "Stack dump", "SmallVector", "swift-frontend", "failed to produce diagnostic",
+              "submit a bug report", "SILGen", "constraint solver", "nonzero exit code",
+              "crash", "unable to boot", "early exit", "unexpected exit", "abort", "terminated",
+              "cannot be opened", "could not cast", "main actor", "swift runtime", "bad access",
+              "unable to run", "never began", "not executable", "failed to initialize", "not launched",
+              "fatal error", "compiler error", "unable to load", "could not load", "failed to load",
+              "early unexpected exit", "unexpectedly exited", "disconnected", "test runner",
+              "failed to start", "lost connection", "test bundle", "duplicate symbol", "code signature",
+              "library not loaded", "symbol not found", "not a valid", "disk space", "assertion",
+              "XCTAssert", "XCTUnwrap", "test host", "simulator", "install", "launch", "dyld",
+              "test execution", "watchdog", "killed", "aborted", "denied", "destination", "permission",
+              "invalid", "cannot load", "not found", "not supported", "could not be opened", "incompatible",
+          )
+          messages = set()
+
+          def record(stage, text):
+              target = next((name for name in targets if name in text), "unknown")
+              source = next((name for name in sources if name in text), "unknown")
+              if source != "unknown":
+                  if target == "unknown":
+                      target = "RealCoffeeiOS" if source == sources[0] else "RealCoffeeiOSTests"
+                  match = re.search(re.escape(source) + r"(?::|#(?:[^ ]*?&)?StartingLineNumber=)([0-9]{1,6})", text)
+                  if match:
+                      source += ":" + match[1]
+              hits = [word for word in categories if word.lower() in text.lower()]
+              messages.add(f"stage={stage} target={target} source={source} category={','.join(hits) or 'unknown'}")
+
+          for error in errors:
+              record("build", str(error))
+          for failure in failures:
+              record("test", str(failure))
+          if errors or failures or outcome(tests) != "passed":
+              for line in log.splitlines():
+                  if re.search(r"Stack dump|SmallVector|submit a bug report|While (?:evaluating|running|type-checking|emitting)", line, re.I):
+                      record("compiler", line)
+                  if re.search(r"error:|failed|crashed|signal [0-9]|unexpected|in expansion of macro|timed out|dyld\[", line, re.I):
+                      record("console", line)
+              for line in log.partition("Testing failed:")[2].split("** TEST FAILED **")[0].splitlines():
+                  if line.strip():
+                      record("action", line)
+              for line in log.partition("The following build commands failed:")[2].splitlines():
+                  if line.strip():
+                      record("command", line)
+              nodes = list(summary("test-results", "tests").get("testNodes", []))
+              while nodes:
+                  node = nodes.pop()
+                  nodes.extend(node.get("children", []))
+                  if node.get("nodeType") == "Failure Message":
+                      record("failure", str(node))
+          for message in sorted(messages)[:40]:
+              print("challenge " + message)
+          PYTHON
+          exit "$status"
+      - name: Select only the four synthetic sheet screenshots
+        run: |
+          set -euo pipefail
+          python3 scripts/hosted.py revision
+          cd "$RUNNER_TEMP"
+          xcrun xcresulttool export attachments --path challenge.xcresult --output-path exported \
+            --test-id 'iOSTwoFactorSheetTests/testTwoFactorSheet()'
+          python3 - <<'PY'
+          import json
+          import re
+          import struct
+          from pathlib import Path
+
+          root = Path("exported")
+          entry, = json.loads((root / "manifest.json").read_text())
+          if entry["testIdentifier"] != "iOSTwoFactorSheetTests/testTwoFactorSheet()":
+              raise ValueError("Unexpected test")
+          suffix = r"(?:\.png|_[0-9]{1,9}_[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\.png)?"
+          for name in ("two-factor-empty-light", "two-factor-empty-dark", "two-factor-rejected-light", "two-factor-rejected-dark"):
+              item, = [a for a in entry["attachments"] if re.fullmatch(name + suffix, a["suggestedHumanReadableName"])]
+              file = item["exportedFileName"]
+              if item["isAssociatedWithFailure"] is not False or not re.fullmatch(r"[\w-]+\.png", file):
+                  raise ValueError("Unexpected attachment")
+              source = root / file
+              if source.is_symlink() or not source.is_file() or source.stat().st_size > 2_000_000:
+                  raise ValueError("Invalid file")
+              data = source.read_bytes()
+              width, height = struct.unpack(">II", data[16:24])
+              if data[:8] != b"\x89PNG\r\n\x1a\n" or not 600 <= width <= 1500 or not 1200 <= height <= 3300:
+                  raise ValueError("Unexpected phone screenshot")
+              Path(name + ".png").write_bytes(data)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: two-factor-sheet-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/two-factor-empty-light.png
+            ${{ runner.temp }}/two-factor-empty-dark.png
+            ${{ runner.temp }}/two-factor-rejected-light.png
+            ${{ runner.temp }}/two-factor-rejected-dark.png
