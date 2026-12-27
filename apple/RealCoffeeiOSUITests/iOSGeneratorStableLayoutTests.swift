@@ -73,6 +73,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         recordPhase(phase, checkpoint: "tab tapped")
     }
 
+    private enum Correction {
+        case wideDrag
+        case adjustMaximum
+    }
+
     private enum Setting: String {
         case length = "Length"
         case words = "Words"
@@ -82,6 +87,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             case .length: return 8...128
             case .words: return 3...20
             }
+        }
+
+        func correction(from measured: Int, to target: Int) -> Correction? {
+            guard measured != target else { return nil }
+            return target == range.upperBound ? .adjustMaximum : .wideDrag
         }
 
         var slider: String { "generator\(rawValue)Slider" }
@@ -247,15 +257,19 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             (slider.minY - output.header, number.minY - output.header, slider.height)
         }
 
-        func dragSlider(in app: XCUIApplication, to target: Int, correcting: Bool = false) {
+        func moveSlider(in app: XCUIApplication, to target: Int, correction: Correction? = nil) {
             let range = setting.range
             XCTAssertTrue(target == range.lowerBound || target == range.upperBound)
-            let fraction = CGFloat(value - range.lowerBound) / CGFloat(range.upperBound - range.lowerBound)
             let track = slider.insetBy(dx: slider.height / 2, dy: 0)
             XCTAssertFalse(track.isEmpty)
             XCTAssertTrue(output.appFrame.contains(slider))
+            if correction == .adjustMaximum {
+                app.sliders.matching(identifier: setting.slider).element.adjust(toNormalizedSliderPosition: 1)
+                return
+            }
+            let fraction = CGFloat(value - range.lowerBound) / CGFloat(range.upperBound - range.lowerBound)
             let thumbX = track.minX + fraction * track.width
-            let bounds = correcting ? output.appFrame.insetBy(dx: slider.height / 2, dy: 0) : slider
+            let bounds = correction == .wideDrag ? output.appFrame.insetBy(dx: slider.height / 2, dy: 0) : slider
             let edgeX = target == range.upperBound ? bounds.maxX : bounds.minX
             let thumb = app.coordinate(withNormalizedOffset: output.coordinateOffset(x: thumbX, y: slider.midY))
             let edge = thumb.withOffset(CGVector(dx: edgeX - thumbX, dy: 0))
@@ -278,14 +292,24 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     private func setEndpoint(_ target: Int, from initial: SliderLayout, phase: String) throws -> SliderLayout {
-        initial.dragSlider(in: app, to: target)
+        func recordMovement(_ action: String, from before: Int, to after: Int) {
+            let endpoint = target == initial.setting.range.upperBound ? "maximum" : "minimum"
+            let movement = before == after ? "unchanged" : "moved"
+            let result = after == target ? "exact" : "missed"
+            XCTContext.runActivity(named: "Generator \(phase) \(endpoint) \(action) \(movement) \(result)") { _ in }
+        }
+
+        initial.moveSlider(in: app, to: target)
         recordPhase("\(phase) measure")
         var layout = try SliderLayout(GeneratorSnapshot(app), setting: initial.setting)
-        if layout.value != target {
+        recordMovement("drag", from: initial.value, to: layout.value)
+        if let correction = initial.setting.correction(from: layout.value, to: target) {
             recordPhase("\(phase) correct")
-            layout.dragSlider(in: app, to: target, correcting: true)
+            let before = layout.value
+            layout.moveSlider(in: app, to: target, correction: correction)
             recordPhase("\(phase) remeasure")
             layout = try SliderLayout(GeneratorSnapshot(app), setting: initial.setting)
+            recordMovement("correction", from: before, to: layout.value)
         } else {
             recordPhase("\(phase) no-correction")
         }
@@ -295,6 +319,17 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {
+        XCTContext.runActivity(named: "Synthetic endpoint correction routing") { _ in
+            for setting in [Setting.length, .words] {
+                let minimum = setting.range.lowerBound
+                let maximum = setting.range.upperBound
+                XCTAssertNil(setting.correction(from: minimum, to: minimum))
+                XCTAssertNil(setting.correction(from: maximum, to: maximum))
+                XCTAssertEqual(setting.correction(from: minimum + 1, to: minimum), .wideDrag)
+                XCTAssertEqual(setting.correction(from: minimum, to: maximum), .adjustMaximum)
+                XCTAssertEqual(setting.correction(from: maximum - 1, to: maximum), .adjustMaximum)
+            }
+        }
         try launchGenerator("length controls")
         let initial = try controls(.length)
         recordPhase("length minimum")

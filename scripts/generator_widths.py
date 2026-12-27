@@ -58,6 +58,10 @@ FILTER_ERROR = re.compile(
 )
 GENERATOR = "iOSGeneratorStableLayoutTests"
 WIDTH = re.compile(r"Generator width ([1-9][0-9]{2,3}) pt")
+ENDPOINT_ACTIVITY = re.compile(
+    r"Synthetic endpoint correction routing|"
+    r"Generator (length|passphrase|slider) (minimum|maximum) (drag|correction) (moved|unchanged) (exact|missed)"
+)
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 PASSPHRASE_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
 SLIDER_CASE = f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()"
@@ -124,6 +128,29 @@ def report_phases(activities, output, case):
         if taps:
             line += f", cumulative taps {int(taps)}ms and snapshots {int(snapshots)}ms"
         print(line)
+
+
+def report_endpoints(activities, case):
+    if case == PINNED_CASE:
+        return
+    titles = activity_titles(activities, case, ENDPOINT_ACTIVITY)
+    if case == LENGTH_CASE and titles.count("Synthetic endpoint correction routing") == 1:
+        print("Synthetic endpoint correction routing observed")
+    phase, _ = PHASES[case]
+    endpoints = ("minimum",) if case == SLIDER_CASE else ("minimum", "maximum")
+    for endpoint in endpoints:
+        prefix = f"Generator {phase} {endpoint} "
+        drags = [title for title in titles if title.startswith(prefix + "drag ")]
+        corrections = [title for title in titles if title.startswith(prefix + "correction ")]
+        if len(drags) != 1 or len(corrections) > 1:
+            continue
+        if endpoint == "maximum" and drags[0].endswith(" unchanged exact"):
+            continue
+        if corrections and (drags[0].endswith(" exact") or corrections[0].endswith(" unchanged exact")):
+            continue
+        print(drags[0])
+        if corrections:
+            print(corrections[0])
 
 
 def activity_titles(activities, case, pattern):
@@ -288,6 +315,8 @@ def report(result, nodes, expected, primary, output):
             except (OSError, subprocess.SubprocessError):
                 print(f"{name} activities unavailable")
                 activities = b""
+            if status in ("Passed", "Failed"):
+                report_endpoints(activities, name)
             if status == "Failed":
                 report_phases(activities, output, name)
             measured = activity_titles(activities, name, WIDTH)

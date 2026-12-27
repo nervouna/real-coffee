@@ -1627,6 +1627,59 @@ class DestinationTests(unittest.TestCase):
         target = PRIMARY if primary else SECONDARY
         return widths.run(target, widths.REQUIRED, primary, widths.DERIVED_DATA)
 
+    def test_endpoint_movements_distinguish_initial_hits_and_corrections_by_case(self):
+        titles = [
+            "Generator length minimum drag moved exact",
+            "Generator length maximum drag unchanged missed",
+            "Generator length maximum correction moved exact",
+            "Generator passphrase minimum drag moved missed",
+            "Generator passphrase minimum correction moved exact",
+            "Generator passphrase maximum drag moved exact",
+            "Generator slider minimum drag unchanged exact",
+        ]
+        records = ["Generator width 402 pt", "Synthetic endpoint correction routing", *titles]
+        self.activities.return_value = json.dumps([{"title": title} for title in records]).encode()
+        self.assertEqual(self.app(app_report(widths.REQUIRED, PRIMARY, "iPhone 17")), (0, 402))
+        lines = self.log.getvalue().splitlines()
+        self.assertEqual(lines.count("Synthetic endpoint correction routing observed"), 1)
+        prefixes = ("Generator length ", "Generator passphrase ", "Generator slider ")
+        self.assertCountEqual([line for line in lines if line.startswith(prefixes)], titles)
+
+    def test_missed_maximum_correction_reports_movement_without_masking_failure(self):
+        titles = [
+            "Generator length maximum drag moved missed",
+            "Generator length maximum correction unchanged missed",
+        ]
+        records = ["Generator width 402 pt", *titles]
+        self.activities.return_value = json.dumps([{"title": title} for title in records]).encode()
+        data = app_report(widths.REQUIRED, PRIMARY, "iPhone 17", failed=widths.LENGTH_CASE)
+        self.assertEqual(self.app(data), (1, 402))
+        lines = self.log.getvalue().splitlines()
+        self.assertIn(f"{widths.LENGTH_CASE} Failed", lines)
+        self.assertEqual([line for line in lines if line.startswith("Generator length maximum ")], titles)
+
+    def test_endpoint_diagnostics_reject_unscoped_malformed_and_ambiguous_evidence(self):
+        drag = {"title": "Generator length maximum drag unchanged missed"}
+        correction = {"title": "Generator length maximum correction moved exact"}
+        synthetic = {"title": "Synthetic endpoint correction routing"}
+        for records in (
+            [{"message": drag["title"]}],
+            [{"title": drag["title"] + " private output"}],
+            [{"title": "Generator length maximum drag moved 127"}],
+            [{"title": "Generator length maximum drag unchanged exact"}],
+            [{"title": "Generator passphrase minimum drag moved exact"}],
+            {"testIdentifier": widths.SLIDER_CASE, "activities": [drag, correction, synthetic]},
+            [drag, drag], [correction], [drag, correction, correction],
+            [{"title": "Generator length maximum drag moved exact"}, correction],
+            [drag, {"title": "Generator length maximum correction unchanged exact"}],
+            [synthetic, synthetic], [{"title": synthetic["title"] + " private output"}],
+        ):
+            widths.report_endpoints(json.dumps(records).encode(), widths.LENGTH_CASE)
+        widths.report_endpoints(drag["title"].encode(), widths.LENGTH_CASE)
+        records = [synthetic, {"title": "Generator slider maximum drag moved exact"}]
+        widths.report_endpoints(json.dumps(records).encode(), widths.SLIDER_CASE)
+        self.assertEqual(self.log.getvalue(), "")
+
     def test_slider_failure_reports_correction_phases_without_claiming_success(self):
         records = (
             b"Generator width 402 pt\nGenerator slider controls 10ms tab tapped\n"
