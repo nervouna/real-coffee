@@ -94,6 +94,129 @@ fn make_login_ffi_item(id: &str, name: &str, uri: &str, pw: &str) -> FfiVaultIte
     }
 }
 
+#[test]
+fn reprompt_allows_only_proven_organization_changes() {
+    let mut original = make_login_ffi_item("one", "Login", "https://example.invalid", "sample");
+    original.reprompt = Some(1);
+    let classify = |updated| classify_item_change(original.clone(), updated, true);
+    assert_eq!(classify(original.clone()), FfiItemChange::Unchanged);
+    let mut metadata = original.clone();
+    metadata.revision_date = Some("2026-12-27T00:00:01Z".to_owned());
+    assert_eq!(classify(metadata.clone()), FfiItemChange::Content);
+    metadata.favorite = true;
+    assert_eq!(classify(metadata.clone()), FfiItemChange::MetadataOnly);
+    metadata.folder_id = Some("work".to_owned());
+    assert_eq!(classify(metadata.clone()), FfiItemChange::MetadataOnly);
+    metadata.favorite = false;
+    assert_eq!(classify(metadata.clone()), FfiItemChange::MetadataOnly);
+    let mut changed = metadata.clone();
+    changed.name.push('x');
+    assert_eq!(classify(changed), FfiItemChange::Content);
+    let mut changed = metadata.clone();
+    changed.login.as_mut().unwrap().totp = None;
+    assert_eq!(classify(changed), FfiItemChange::Content);
+    let mut changed = metadata.clone();
+    changed.collection_ids.push("one".to_owned());
+    assert_eq!(classify(changed), FfiItemChange::Content);
+    let mut changed = metadata.clone();
+    changed.reprompt = None;
+    assert_eq!(classify(changed), FfiItemChange::Content);
+    metadata.deleted_date = metadata.revision_date.clone();
+    assert_eq!(classify(metadata), FfiItemChange::Content);
+}
+
+#[test]
+fn reprompt_compares_exact_bytes_in_nested_fields() {
+    let mut item = make_login_ffi_item("one", "Login", "https://example.invalid", "é");
+    item.reprompt = Some(1);
+    item.fields.push(FfiVaultField {
+        name: Some("custom".to_owned()),
+        field_type: FfiFieldType::Hidden,
+        value: Some("é".to_owned()),
+        linked_id: None,
+    });
+    let mut changed = item.clone();
+    changed.fields[0].value = Some("e\u{301}".to_owned());
+    assert_eq!(
+        classify_item_change(item.clone(), changed, true),
+        FfiItemChange::Content
+    );
+    let mut changed = item.clone();
+    changed.favorite = true;
+    changed.login.as_mut().unwrap().password = Some("e\u{301}".to_owned());
+    assert_eq!(
+        classify_item_change(item, changed, true),
+        FfiItemChange::Content
+    );
+}
+
+#[test]
+fn unsupported_field_or_policy_cannot_prove_an_unchanged_record() {
+    let mut item = make_login_ffi_item("one", "Login", "https://example.invalid", "sample");
+    item.reprompt = Some(1);
+    item.fields.push(FfiVaultField {
+        name: None,
+        field_type: FfiFieldType::Other { code: 42 },
+        value: None,
+        linked_id: None,
+    });
+    assert_eq!(
+        classify_item_change(item.clone(), item.clone(), true),
+        FfiItemChange::Content
+    );
+    let mut updated = item.clone();
+    updated.favorite = true;
+    assert_eq!(
+        classify_item_change(item.clone(), updated, true),
+        FfiItemChange::Content
+    );
+    item.fields.clear();
+    let mut incomplete = item.clone();
+    incomplete.login = None;
+    assert_eq!(
+        classify_item_change(incomplete.clone(), incomplete, true),
+        FfiItemChange::Content
+    );
+    item.reprompt = Some(42);
+    assert_eq!(
+        classify_item_change(item.clone(), item, true),
+        FfiItemChange::Content
+    );
+}
+
+#[test]
+fn reprompt_cannot_assume_opaque_rows_did_not_change() {
+    for kind in [FfiCipherType::SshKey, FfiCipherType::Other { code: 71 }] {
+        let mut item = make_login_ffi_item("one", "Item", "https://example.invalid", "sample");
+        item.login = None;
+        item.cipher_type = kind;
+        item.reprompt = Some(1);
+        assert_eq!(
+            classify_item_change(item.clone(), item.clone(), false),
+            FfiItemChange::Unchanged
+        );
+        assert_eq!(
+            classify_item_change(item.clone(), item.clone(), true),
+            FfiItemChange::Content
+        );
+        item.revision_date = Some("2026-12-27T00:00:01Z".to_owned());
+        assert_eq!(
+            classify_item_change(item.clone(), item.clone(), true),
+            FfiItemChange::Content
+        );
+        assert_eq!(
+            classify_item_change(item.clone(), item.clone(), false),
+            FfiItemChange::Unchanged
+        );
+        let mut updated = item.clone();
+        updated.favorite = true;
+        assert_eq!(
+            classify_item_change(item, updated, true),
+            FfiItemChange::Content
+        );
+    }
+}
+
 fn sample_full_core_item() -> VaultItem {
     VaultItem {
         id: "item-1".to_owned(),

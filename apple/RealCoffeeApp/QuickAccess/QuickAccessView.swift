@@ -120,6 +120,13 @@ struct QuickAccessView: View {
         return VStack(spacing: 0) {
             if let reprompt = viewModel.pendingReprompt {
                 repromptBar(reprompt)
+                    .id(viewModel.repromptGeneration)
+            } else if viewModel.hasInvalidatedReprompt {
+                Color.clear.onAppear {
+                    if viewModel.hasInvalidatedReprompt {
+                        viewModel.dismiss()
+                    }
+                }
             } else {
                 searchBar
             }
@@ -142,6 +149,7 @@ struct QuickAccessView: View {
                     ScrollView {
                         LazyVStack(spacing: 2) {
                             ForEach(items, id: \.id) { item in
+                                let target = viewModel.rowTarget(for: item.id, store: store)
                                 QuickAccessResultRow(
                                     item: item,
                                     isSelected: item.id == viewModel.selectedItemId,
@@ -150,11 +158,14 @@ struct QuickAccessView: View {
                                 .id(item.id)
                                 .contentShape(Rectangle())
                                 .onTapGesture(count: 2) {
-                                    viewModel.selectedItemId = item.id
-                                    _ = viewModel.performPrimaryAction(store: store)
+                                    if let target {
+                                        viewModel.selectRow(target, store: store, performPrimary: true)
+                                    }
                                 }
                                 .onTapGesture {
-                                    viewModel.selectedItemId = item.id
+                                    if let target {
+                                        viewModel.selectRow(target, store: store, performPrimary: false)
+                                    }
                                 }
                             }
                         }
@@ -187,19 +198,27 @@ struct QuickAccessView: View {
 
             Divider()
 
-            shortcutFooter(selectedItem: viewModel.selectedItem(in: store))
+            shortcutFooter(selectedItem: viewModel.selectedItem(in: store, matching: items))
         }
     }
 
     private func repromptBar(_ reprompt: QuickAccessRepromptRequest) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let generation = viewModel.repromptGeneration
+        let password = Binding(
+            get: { viewModel.repromptGeneration == generation ? viewModel.repromptPassword : "" },
+            set: { value in
+                guard viewModel.repromptGeneration == generation, viewModel.pendingReprompt != nil else { return }
+                viewModel.repromptPassword = value
+            }
+        )
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Image(systemName: "lock.fill")
                     .foregroundStyle(.tint)
                 Text(reprompt.itemName)
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
-                SecureField("Master password", text: $viewModel.repromptPassword)
+                SecureField("Master password", text: password)
                     .textFieldStyle(.roundedBorder)
                     .romanOnlyInput()
                     .focused($focusedField, equals: .password)
@@ -208,11 +227,13 @@ struct QuickAccessView: View {
                     }
                     .onSubmit {
                         Task {
+                            guard generation == viewModel.repromptGeneration else { return }
                             _ = await viewModel.submitRepromptPassword(store: store)
                         }
                     }
                 Button {
                     Task {
+                        guard generation == viewModel.repromptGeneration else { return }
                         _ = await viewModel.submitRepromptPassword(store: store)
                     }
                 } label: {
@@ -228,6 +249,7 @@ struct QuickAccessView: View {
                 if store.canVerifyWithBiometrics {
                     Button {
                         Task {
+                            guard generation == viewModel.repromptGeneration else { return }
                             _ = await viewModel.submitRepromptBiometrics(store: store)
                         }
                     } label: {
@@ -249,23 +271,33 @@ struct QuickAccessView: View {
     }
 
     private func shortcutFooter(selectedItem: FfiVaultItem?) -> some View {
-        HStack(spacing: 12) {
+        let selection = viewModel.selectionGeneration
+        let target = selectedItem.flatMap { viewModel.rowTarget(for: $0.id, store: store) }
+        let isCurrent = {
+            guard let target else { return false }
+            return viewModel.isCurrent(target, store: store)
+        }
+        return HStack(spacing: 12) {
             ShortcutHintButton(keys: "↩", label: "Copy") {
+                guard isCurrent() else { return }
                 _ = viewModel.performPrimaryAction(store: store)
             }
             .disabled(selectedItem == nil)
 
             ShortcutHintButton(keys: "⌘1", label: "User") {
+                guard isCurrent() else { return }
                 _ = viewModel.copyUsernameOrLabel(store: store)
             }
             .disabled(selectedItem == nil)
 
             ShortcutHintButton(keys: "⌘2", label: "Secret") {
+                guard isCurrent() else { return }
                 _ = viewModel.copyPrimarySecret(store: store)
             }
             .disabled(selectedItem == nil)
 
             ShortcutHintButton(keys: "⌘3", label: "TOTP") {
+                guard isCurrent() else { return }
                 _ = viewModel.copyTotp(store: store)
             }
             .disabled(selectedItem == nil || !viewModel.hasTotp(selectedItem!))
@@ -273,10 +305,17 @@ struct QuickAccessView: View {
             Spacer()
 
             ShortcutHintButton(keys: "⌘O", label: "Open") {
+                guard viewModel.isPresented(in: store), selection == viewModel.selectionGeneration else { return }
+                guard target != nil else {
+                    viewModel.openMainWindowOnly()
+                    return
+                }
+                guard isCurrent() else { return }
                 _ = viewModel.openSelectedInMainWindow(store: store)
             }
 
             ShortcutHintButton(keys: "⎋", label: "Close") {
+                guard viewModel.isPresented(in: store), selection == viewModel.selectionGeneration else { return }
                 viewModel.dismiss()
             }
         }

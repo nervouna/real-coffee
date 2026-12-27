@@ -184,6 +184,8 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var nextItemNumber = 100
     var nextFolderNumber = 100
     var trashMoveGate: TrashMoveGate?
+    var repromptGate: TrashMoveGate?
+    var sessionTransitionGate: TrashMoveGate?
     var trashMoveFailure: FfiError?
 
     private(set) var lastRememberFlag: Bool?
@@ -203,7 +205,8 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func sessionEpoch() throws -> UInt64 { 0 }
 
     func status() -> FfiVaultStatus {
-        withLock { currentStatus }
+        sessionTransitionGate?.pass()
+        return withLock { currentStatus }
     }
 
     func signIn(
@@ -213,7 +216,8 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         twoFactorProviderOpt: FfiTwoFactorProvider?,
         remember: Bool
     ) throws -> FfiSignInOutcome {
-        try withLock {
+        sessionTransitionGate?.pass()
+        return try withLock {
             if email.isEmpty || masterPassword.isEmpty {
                 throw FfiError.InvalidInput(message: "missing credentials")
             }
@@ -269,6 +273,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func verifyMasterPassword(masterPassword: String) throws {
+        repromptGate?.pass()
         try withLock {
             verifyMasterPasswordCallCount += 1
             switch currentStatus {
@@ -397,6 +402,12 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
             try requireUnlocked()
             return storedItems.filter { $0.deletedDate != nil }
         }
+    }
+
+    var peerVersion: Int64? = 1
+
+    func peerDataVersion() -> Int64? {
+        withLock { peerVersion }
     }
 
     func listAllItems() throws -> [FfiVaultItem] {

@@ -63,33 +63,11 @@ struct iOSLargeTypeView: View {
 }
 
 extension View {
-    func iOSLargeTypeContextMenu(
-        _ fieldId: String,
-        item: FfiVaultItem,
-        store: VaultStore,
-        splitViewModel: VaultSplitViewModel
-    ) -> some View {
+    func iOSLargeTypeContextMenu(_ action: (() -> Void)?) -> some View {
         contextMenu {
-            if let field = splitViewModel.largeTypeField(id: fieldId, of: item) {
-                Button("Show in Large Type", systemImage: "textformat.size") {
-                    splitViewModel.showInLargeType(field, of: item, store: store)
-                }
+            if let action {
+                Button("Show in Large Type", systemImage: "textformat.size", action: action)
             }
-        }
-    }
-}
-
-extension VaultSplitViewModel {
-    func iOSLargeTypeAction(
-        _ fieldId: String,
-        item: FfiVaultItem,
-        store: VaultStore
-    ) -> (() -> Void)? {
-        guard let field = largeTypeField(id: fieldId, of: item) else {
-            return nil
-        }
-        return { [self] in
-            showInLargeType(field, of: item, store: store)
         }
     }
 }

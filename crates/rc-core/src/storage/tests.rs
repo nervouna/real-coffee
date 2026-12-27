@@ -145,6 +145,22 @@ fn sample_sync(key: &UserKey, cipher_id: &str, folder_id: &str) -> SyncResponse 
 }
 
 #[test]
+fn connection_data_version_changes_only_for_commits_from_a_peer() {
+    let db = TempDb::new("peer-write");
+    let first = VaultStorage::open(db.path()).unwrap();
+    let peer = VaultStorage::open(db.path()).unwrap();
+    let key = UserKey::generate().unwrap();
+    let first_version = first.data_version().unwrap();
+    first
+        .apply_sync(&sample_sync(&key, "one", "folder"), 1_000, None)
+        .unwrap();
+    assert_eq!(first.data_version().unwrap(), first_version);
+    peer.apply_sync(&sample_sync(&key, "two", "folder"), 1_001, None)
+        .unwrap();
+    assert_ne!(first.data_version().unwrap(), first_version);
+}
+
+#[test]
 fn sqlite_persists_losslessly_and_never_stores_plaintext_secrets_on_disk() {
     let temp = TempDb::new("no-plaintext");
     let user_key = UserKey::generate().unwrap();

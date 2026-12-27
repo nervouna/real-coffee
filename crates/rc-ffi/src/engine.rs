@@ -246,6 +246,11 @@ impl FfiVaultEngine {
         Ok(items.iter().map(FfiVaultItem::from).collect())
     }
 
+    #[must_use]
+    pub fn peer_data_version(&self) -> Option<i64> {
+        self.engine.storage().data_version().ok()
+    }
+
     pub fn list_all_items(&self) -> Result<Vec<FfiVaultItem>, FfiError> {
         let items = self.engine.list_all_items()?;
         Ok(items.iter().map(FfiVaultItem::from).collect())

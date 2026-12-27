@@ -4,6 +4,7 @@ import SwiftUI
 struct iOSItemEditorSheet: View {
     @Bindable var store: VaultStore
     @State private var viewModel: ItemEditorViewModel
+    @State private var access: VaultDetailAccess?
     @State private var isGeneratorPresented = false
     var onSaved: ((FfiVaultItem) -> Void)?
     @Environment(\.dismiss) private var dismiss
@@ -15,6 +16,7 @@ struct iOSItemEditorSheet: View {
         onSaved: ((FfiVaultItem) -> Void)? = nil
     ) {
         self.store = store
+        _access = State(initialValue: mode.access)
         self._viewModel = State(initialValue: Self.makeViewModel(mode: mode, initialFolderId: initialFolderId))
         self.onSaved = onSaved
     }
@@ -25,14 +27,52 @@ struct iOSItemEditorSheet: View {
             ItemEditorViewModel(creating: cipherType, folderId: initialFolderId)
         case .createApiCredential:
             ItemEditorViewModel(creatingApiCredential: initialFolderId)
-        case .edit(let item):
+        case .edit(let item, _):
             ItemEditorViewModel(editing: item)
         }
     }
 
+    private var draftState: DraftState {
+        viewModel.state(for: access, in: store)
+    }
+
     var body: some View {
+        Group {
+            if draftState.showsDraft {
+                editor
+            } else {
+                NavigationStack {
+                    List {
+                        if let warning = draftState.warning {
+                            Text(warning)
+                        }
+                        if draftState == .requiresVerification, let gate = access?.draftVerification {
+                            iOSRepromptGateSection(store: store, splitViewModel: gate.model)
+                                .environment(\.vaultDetailAccess, gate.access)
+                                .id(gate.access.target)
+                        }
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel", role: .cancel) { dismiss() }
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: draftState, initial: true) { _, state in
+            if !state.showsDraft { isGeneratorPresented = false }
+            if state == .expired { dismiss() }
+        }
+    }
+
+    private var editor: some View {
         NavigationStack {
             Form {
+                if let warning = draftState.warning {
+                    Text(warning)
+                        .foregroundStyle(.orange)
+                }
                 Section("General") {
                     if !viewModel.isEditing && !viewModel.isApiCredential {
                         Picker("Type", selection: $viewModel.cipherType) {
@@ -100,13 +140,13 @@ struct iOSItemEditorSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         Task {
-                            if let saved = await viewModel.save(store: store) {
+                            if let saved = await viewModel.saveIfCurrent(access: access, store: store) {
                                 onSaved?(saved)
                                 dismiss()
                             }
                         }
                     }
-                    .disabled(viewModel.isSaving)
+                    .disabled(draftState != .current || viewModel.isSaving)
                 }
             }
             .sheet(isPresented: $isGeneratorPresented) {

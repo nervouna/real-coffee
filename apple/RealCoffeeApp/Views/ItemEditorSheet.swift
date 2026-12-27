@@ -4,6 +4,7 @@ import SwiftUI
 struct ItemEditorSheet: View {
     @Bindable var store: VaultStore
     @State private var viewModel: ItemEditorViewModel
+    @State private var access: VaultDetailAccess?
     @State private var isGeneratorPresented = false
     var onSaved: ((FfiVaultItem) -> Void)?
     @Environment(\.dismiss) private var dismiss
@@ -15,6 +16,7 @@ struct ItemEditorSheet: View {
         onSaved: ((FfiVaultItem) -> Void)? = nil
     ) {
         self.store = store
+        _access = State(initialValue: mode.access)
         switch mode {
         case .create(let cipherType):
             self._viewModel = State(
@@ -24,13 +26,44 @@ struct ItemEditorSheet: View {
             self._viewModel = State(
                 initialValue: ItemEditorViewModel(creatingApiCredential: initialFolderId)
             )
-        case .edit(let item):
+        case .edit(let item, _):
             self._viewModel = State(initialValue: ItemEditorViewModel(editing: item))
         }
         self.onSaved = onSaved
     }
 
+    private var draftState: DraftState {
+        viewModel.state(for: access, in: store)
+    }
+
     var body: some View {
+        Group {
+            if draftState.showsDraft {
+                editor
+            } else {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let warning = draftState.warning {
+                        Text(warning)
+                    }
+                    if draftState == .requiresVerification, let gate = access?.draftVerification {
+                        RepromptForm(store: store, splitViewModel: gate.model)
+                            .environment(\.vaultDetailAccess, gate.access)
+                            .id(gate.access.target)
+                    }
+                    Button("Cancel", role: .cancel) { dismiss() }
+                }
+                .padding(24)
+            }
+        }
+        .frame(width: 560, height: 600)
+        .onChange(of: draftState, initial: true) { _, state in
+            if !state.showsDraft { isGeneratorPresented = false }
+            if state == .expired { dismiss() }
+        }
+        .onDisappear { viewModel.cancel() }
+    }
+
+    private var editor: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(viewModel.isEditing ? "Edit Item" : "New Item")
@@ -40,6 +73,12 @@ struct ItemEditorSheet: View {
             .padding(20)
 
             Divider()
+
+            if let warning = draftState.warning {
+                Text(warning)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 20)
+            }
 
             Form {
                 Section("General") {
@@ -107,21 +146,17 @@ struct ItemEditorSheet: View {
                 Spacer()
                 Button("Save") {
                     Task {
-                        if let saved = await viewModel.save(store: store) {
+                        if let saved = await viewModel.saveIfCurrent(access: access, store: store) {
                             onSaved?(saved)
                             dismiss()
                         }
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(viewModel.isSaving || !viewModel.canSave)
+                .disabled(draftState != .current || viewModel.isSaving || !viewModel.canSave)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(16)
-        }
-        .frame(width: 560, height: 600)
-        .onDisappear {
-            viewModel.cancel()
         }
         .sheet(isPresented: $isGeneratorPresented) {
             GeneratorView(store: store) { generated in

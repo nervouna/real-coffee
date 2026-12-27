@@ -6,20 +6,13 @@ import SwiftUI
 final class iOSListDeletion {
     struct Request: Equatable {
         let sequence: UInt64
-        let storeID: ObjectIdentifier
-        let session: UInt64
-        let itemGeneration: UInt64
-        let itemID: String
-        let revision: String?
-        let deletedDate: String
+        let version: VaultStore.ItemVersion
 
         @MainActor
         func name(in store: VaultStore) -> String? {
-            guard ObjectIdentifier(store) == storeID, store.status == .unlocked,
-                  store.sessionEpoch == session,
-                  store.itemGeneration(for: itemID) == itemGeneration,
-                  let item = store.deletedItems.first(where: { $0.id == itemID }),
-                  item.revisionDate == revision, item.deletedDate == deletedDate else {
+            guard store.itemVersion(for: version.itemId) == version,
+                  let item = store.publishedItem(for: version.itemId),
+                  item.deletedDate != nil else {
                 return nil
             }
             return item.name
@@ -31,19 +24,9 @@ final class iOSListDeletion {
 
     @discardableResult
     func stage(_ item: FfiVaultItem, in store: VaultStore) -> Request? {
-        guard store.status == .unlocked, let deletedDate = item.deletedDate,
-              let generation = store.itemGeneration(for: item.id),
-              store.deletedItems.contains(item) else { return nil }
+        guard item.deletedDate != nil, let version = store.itemVersion(matching: item) else { return nil }
         sequence &+= 1
-        pending = Request(
-            sequence: sequence,
-            storeID: ObjectIdentifier(store),
-            session: store.sessionEpoch,
-            itemGeneration: generation,
-            itemID: item.id,
-            revision: item.revisionDate,
-            deletedDate: deletedDate
-        )
+        pending = Request(sequence: sequence, version: version)
         return pending
     }
 
@@ -75,7 +58,7 @@ final class iOSListDeletion {
         guard request.name(in: store) != nil else { return nil }
         return Task {
             guard !Task.isCancelled, sequence == request.sequence, request.name(in: store) != nil else { return }
-            await splitViewModel.deletePermanently(id: request.itemID, store: store)
+            await splitViewModel.deletePermanently(id: request.version.itemId, store: store)
         }
     }
 }

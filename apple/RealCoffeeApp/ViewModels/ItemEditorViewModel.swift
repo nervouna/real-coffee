@@ -41,6 +41,27 @@ struct HiddenField: Equatable {
     let field: FfiVaultField
 }
 
+enum DraftState: Equatable {
+    case current, changed, requiresVerification, unavailable, expired
+
+    var showsDraft: Bool {
+        self == .current || self == .changed
+    }
+
+    var warning: String? {
+        switch self {
+        case .changed:
+            "This item changed. Closing will discard your unsaved edits. Reopen the item to make changes."
+        case .requiresVerification:
+            "This item changed. Verify again to view your draft."
+        case .unavailable:
+            "The original item is unavailable. Your draft is hidden. Cancel to discard it."
+        case .current, .expired:
+            nil
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class ItemEditorViewModel {
@@ -398,6 +419,20 @@ final class ItemEditorViewModel {
     }
 
     @discardableResult
+    func state(for access: VaultDetailAccess?, in store: VaultStore) -> DraftState {
+        guard let existingItem else { return .current }
+        guard let access, access.target.version.itemId == existingItem.id else { return .expired }
+        return access.draftState(in: store)
+    }
+
+    func saveIfCurrent(access: VaultDetailAccess?, store: VaultStore) async -> FfiVaultItem? {
+        guard !Task.isCancelled, state(for: access, in: store) == .current else { return nil }
+        if let existingItem {
+            guard let access, store.itemVersion(matching: existingItem) == access.target.version else { return nil }
+        }
+        return await save(store: store)
+    }
+
     func save(store: VaultStore) async -> FfiVaultItem? {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {

@@ -373,9 +373,19 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    var peerVersion: Int64? = 1
+    var peerWriteDuringRead = false
+
+    func peerDataVersion() -> Int64? {
+        withLock { peerVersion }
+    }
+
     func listAllItems() throws -> [FfiVaultItem] {
         try withLock {
             try requireUnlocked()
+            if peerWriteDuringRead {
+                peerVersion = (peerVersion ?? 0) + 1
+            }
             return storedItems
         }
     }
@@ -1669,6 +1679,146 @@ struct VaultStoreTests {
         #expect(store.itemGeneration(for: composed) == nil)
         let replaced = try #require(store.itemGeneration(for: decomposed))
         #expect(replaced != changed)
+    }
+
+    @Test
+    @MainActor
+    func protectedContentAndUIVersionsAdvanceIndependently() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        var item = makeLoginItem(id: "target", name: "Login", username: nil, password: "sample")
+        item.reprompt = 1
+        item.fields = [FfiVaultField(name: "Key", fieldType: .hidden, value: "é", linkedId: nil)]
+        engine.storedItems.append(item)
+        try store.reloadItemsFromSharedStorage()
+        let action = try #require(store.itemVersion(for: item.id))
+        let approval = try #require(store.repromptVersion(for: item.id))
+        engine.storedItems.reverse()
+        engine.storedItems[1].favorite.toggle()
+        try store.reloadItemsFromSharedStorage()
+        _ = try await store.sync()
+        #expect(store.itemVersion(for: item.id) == action)
+        #expect(store.repromptVersion(for: item.id) == approval)
+
+        engine.storedItems[0].favorite.toggle()
+        engine.storedItems[0].revisionDate = "2026-12-27T00:00:01Z"
+        try store.reloadItemsFromSharedStorage()
+        let favorited = try #require(store.itemVersion(for: item.id))
+        #expect(favorited != action)
+        #expect(store.repromptVersion(for: item.id) == approval)
+        engine.storedItems[0].folderId = "work"
+        try store.reloadItemsFromSharedStorage()
+        let moved = try #require(store.itemVersion(for: item.id))
+        #expect(moved != favorited)
+        #expect(store.repromptVersion(for: item.id) == approval)
+        engine.storedItems[0].fields[0].value = "e\u{301}"
+        try store.reloadItemsFromSharedStorage()
+        let replaced = try #require(store.itemVersion(for: item.id))
+        let changed = try #require(store.repromptVersion(for: item.id))
+        #expect(replaced != moved)
+        #expect(changed != approval)
+        engine.storedItems[0] = item
+        try store.reloadItemsFromSharedStorage()
+        let restored = try #require(store.repromptVersion(for: item.id))
+        #expect(restored != approval)
+        #expect(restored != changed)
+
+        engine.storedItems.append(item)
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.itemVersion(for: item.id) == nil)
+        #expect(store.repromptVersion(for: item.id) == nil)
+        engine.storedItems.removeLast()
+        try store.reloadItemsFromSharedStorage()
+        let unique = try #require(store.repromptVersion(for: item.id))
+        #expect(unique != restored)
+        engine.storedItems.removeFirst()
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.repromptVersion(for: item.id) == nil)
+        engine.storedItems.append(item)
+        try store.reloadItemsFromSharedStorage()
+        let recreated = try #require(store.repromptVersion(for: item.id))
+        #expect(recreated != unique)
+    }
+
+    @Test
+    @MainActor
+    func aReorderKeepsVersionsAndNestedByteChangesExpireOnlyTheirRow() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        let field = FfiVaultField(name: "Custom", fieldType: .hidden, value: "é", linkedId: nil)
+        engine.storedItems[0].fields = [field]
+        try store.reloadItemsFromSharedStorage()
+        let row = try #require(store.publishedItem(for: "first"))
+        let target = try #require(store.itemVersion(for: row.id))
+        let active = try #require(store.itemVersion(for: "active"))
+        let trash = try #require(store.itemVersion(for: "trashed"))
+        engine.storedItems.reverse()
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.itemVersion(for: row.id) == target)
+        #expect(store.publishedItem(for: row.id)?.id == row.id)
+        #expect(store.publishedItem(for: "trashed")?.id == "trashed")
+        let index = try #require(engine.storedItems.firstIndex { $0.id == row.id })
+        engine.storedItems[index].fields[0].value = "e\u{301}"
+        try store.reloadItemsFromSharedStorage()
+        let updated = try #require(store.itemVersion(for: row.id))
+        #expect(updated != target)
+        let rejected = store.itemVersion(matching: row) == nil
+        #expect(rejected)
+        #expect(store.itemVersion(for: "active") == active)
+        #expect(store.itemVersion(for: "trashed") == trash)
+    }
+
+    @Test
+    @MainActor
+    func anOpaqueRefreshDoesNotReuseApprovalEvenAtAnEqualRevision() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        var ssh = makeLoginItem(id: "opaque", name: "Key", username: nil, password: nil)
+        ssh.login = nil
+        ssh.cipherType = .sshKey
+        ssh.reprompt = 1
+        engine.storedItems.append(ssh)
+        try store.reloadItemsFromSharedStorage()
+        let first = try #require(store.repromptVersion(for: ssh.id))
+        let gate = OneShotGate()
+        defer { gate.open() }
+        engine.softDeleteGate = gate
+        let move = Task { try await store.softDeleteItem(id: "active") }
+        try await gate.waitUntilEntered()
+        #expect(store.repromptVersion(for: ssh.id) == first)
+        gate.open()
+        try await move.value
+        #expect(store.repromptVersion(for: ssh.id) == first)
+        _ = try await store.createFolder(name: "New")
+        #expect(store.repromptVersion(for: ssh.id) == first)
+        _ = try await store.updateItem(ssh)
+        let written = try #require(store.repromptVersion(for: ssh.id))
+        #expect(written != first)
+        engine.peerWriteDuringRead = true
+        _ = try await store.createFolder(name: "Another")
+        let concurrent = try #require(store.repromptVersion(for: ssh.id))
+        #expect(concurrent != written)
+        engine.peerWriteDuringRead = false
+        engine.peerVersion = nil
+        _ = try await store.createFolder(name: "Last")
+        let missing = try #require(store.repromptVersion(for: ssh.id))
+        #expect(missing != concurrent)
+        let index = try #require(engine.storedItems.firstIndex { $0.id == ssh.id })
+        engine.storedItems[index].revisionDate = "2026-12-27T00:00:01Z"
+        try store.reloadItemsFromSharedStorage()
+        let revision = try #require(store.repromptVersion(for: ssh.id))
+        try store.reloadItemsFromSharedStorage()
+        let reloaded = try #require(store.repromptVersion(for: ssh.id))
+        #expect(reloaded != revision)
     }
 
     @Test
