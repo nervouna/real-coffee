@@ -1,4 +1,5 @@
-use crate::model::{VaultFolder, VaultItem};
+use crate::dotenv::{self, DocumentKind};
+use crate::model::{CipherType, VaultFolder, VaultItem};
 use crate::uri::{self, UriMatchMode, UriMatchStrength};
 use std::collections::BTreeMap;
 
@@ -165,11 +166,35 @@ fn resolve_folder_name<'a>(
     folder_names.get(folder_id).copied()
 }
 
+fn searchable_note_parts(item: &VaultItem) -> Vec<&str> {
+    if item.reprompt.unwrap_or(0) != 0 {
+        return Vec::new();
+    }
+    let Some(notes) = &item.notes else {
+        return Vec::new();
+    };
+    let source = notes.expose_secret();
+    if item.cipher_type != CipherType::SECURE_NOTE {
+        return vec![source];
+    }
+    let analysis = dotenv::analyze(source);
+    match analysis.kind {
+        DocumentKind::Ordinary => vec![source],
+        DocumentKind::Invalid => Vec::new(),
+        DocumentKind::Complete => analysis
+            .occurrences
+            .into_iter()
+            .filter_map(|row| source.get(row.name))
+            .collect(),
+    }
+}
+
 fn best_token_match(
     token: &str,
     item: &VaultItem,
     folder_name: Option<&str>,
     uri_hosts: &[String],
+    note_parts: &[&str],
 ) -> Option<(i64, MatchedField)> {
     let mut best: Option<(i64, MatchedField)> = None;
 
@@ -212,14 +237,8 @@ fn best_token_match(
         }
     }
 
-    if item.reprompt.unwrap_or(0) == 0
-        && let Some(notes) = item.notes.as_ref()
-    {
-        consider(
-            MatchedField::Notes,
-            1,
-            substring_score(token, notes.expose_secret()),
-        );
+    for part in note_parts {
+        consider(MatchedField::Notes, 1, substring_score(token, part));
     }
 
     best
@@ -270,10 +289,11 @@ pub fn search_items<'a>(items: &'a [VaultItem], request: &SearchQuery<'a>) -> Ve
                     .collect()
             });
 
+            let note_parts = searchable_note_parts(item);
             let mut all_tokens_matched = true;
             for token in &tokens {
                 if let Some((token_score, field)) =
-                    best_token_match(token, item, folder_name, &uri_hosts)
+                    best_token_match(token, item, folder_name, &uri_hosts, &note_parts)
                 {
                     total_score += token_score;
                     if !matched_fields.contains(&field) {
@@ -322,7 +342,7 @@ pub fn search_items<'a>(items: &'a [VaultItem], request: &SearchQuery<'a>) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CipherType, VaultField, VaultLogin, VaultLoginUri};
+    use crate::model::{VaultField, VaultLogin, VaultLoginUri, VaultSecureNote};
     use crate::secret::SecretString;
 
     fn make_item(id: &str, name: &str) -> VaultItem {
@@ -532,6 +552,113 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    fn secure_note(source: &str) -> VaultItem {
+        let mut item = noted_item("note", "Project", None, Some(source));
+        item.cipher_type = CipherType::SECURE_NOTE;
+        item.login = None;
+        item.secure_note = Some(VaultSecureNote::default());
+        item
+    }
+
+    #[test]
+    fn dotenv_search_matches_only_names_across_assignments_and_metadata() {
+        let source = "\u{feff}# header\r\nexport ENGINE_HOST='a\nTOKEN=hidden' # tail\nSTAGE_ID=other\nENGINE_HOST=";
+        let mut note = secure_note(source);
+        note.folder_id = Some("f".to_owned());
+        note.fields
+            .push(VaultField::text("Label", "not-searchable"));
+        let items = [note];
+        let folders = [VaultFolder {
+            id: "f".to_owned(),
+            name: "Backend".to_owned(),
+            creation_date: None,
+            revision_date: None,
+        }];
+        let hits = search_items(
+            &items,
+            &SearchQuery {
+                query: "project backend label host stage_id",
+                folders: &folders,
+                ..Default::default()
+            },
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].matched_fields,
+            [
+                MatchedField::Name,
+                MatchedField::Folder,
+                MatchedField::CustomField,
+                MatchedField::Notes,
+            ]
+        );
+        assert_eq!(search_by_query(&items, "engine_host").len(), 1);
+        for query in [
+            "header",
+            "tail",
+            "other",
+            "token",
+            "hidden",
+            "export",
+            "ENGINE_HOST=",
+            "project other",
+            "engine_host tail",
+            "not-searchable",
+        ] {
+            assert!(search_by_query(&items, query).is_empty());
+        }
+    }
+
+    #[test]
+    fn dotenv_scores_do_not_depend_on_values_comments_or_name_offsets_in_source() {
+        let items = [
+            secure_note("FIRST=x\nSECOND=y"),
+            secure_note("# SECOND\nFIRST='longer SECOND'\nSECOND=SECOND"),
+        ];
+        let hits = search_by_query(&items, "second");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].score, hits[1].score);
+        assert_eq!(hits[0].matched_fields, [MatchedField::Notes]);
+        assert_eq!(hits[1].matched_fields, [MatchedField::Notes]);
+    }
+
+    #[test]
+    fn malformed_and_reprompt_dotenv_bodies_contribute_no_matches() {
+        let mut guarded = secure_note("ENGINE_HOST=hidden # comment");
+        guarded.reprompt = Some(1);
+        let items = [
+            guarded,
+            secure_note("# comment\nBAD-NAME=hidden"),
+            secure_note("ENGINE_HOST=hidden\nBROKEN='open"),
+            secure_note("preface\nENGINE_HOST=hidden"),
+        ];
+        for query in [
+            "engine_host",
+            "hidden",
+            "comment",
+            "preface",
+            "open",
+            "project hidden",
+        ] {
+            assert!(search_by_query(&items, query).is_empty());
+        }
+        assert_eq!(search_by_query(&items, "project").len(), items.len());
+    }
+
+    #[test]
+    fn prose_and_login_notes_keep_their_substring_search() {
+        let items = [
+            secure_note("An ordinary message\nwritten in prose"),
+            noted_item("login", "Login", None, Some("ENGINE_HOST=example # remark")),
+        ];
+        for (query, id) in [("ordinary prose", "note"), ("example remark", "login")] {
+            let hits = search_by_query(&items, query);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].item.id, id);
+            assert_eq!(hits[0].matched_fields, [MatchedField::Notes]);
+        }
     }
 
     #[test]
