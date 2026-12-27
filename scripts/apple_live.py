@@ -113,13 +113,22 @@ def verify_connection(server, client, timeout=3):
 
 
 @contextlib.contextmanager
+def connect_backend(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as stream:
+        stream.settimeout(5)
+        stream.connect((HOST, port))
+        yield stream
+
+
+@contextlib.contextmanager
 def verified_stream(server):
     server.require_open()
-    if server.failed.is_set() or listener(server.child, 0) != server.endpoint:
+    endpoint = listener(server.child, 0)
+    if endpoint != server.endpoint:
         raise IsolationError
     server.require_open()
-    with socket.create_connection(server.endpoint, timeout=5) as stream:
-        if stream.getpeername() != server.endpoint:
+    with connect_backend(endpoint[1]) as stream:
+        if stream.getpeername() != endpoint or server.endpoint != endpoint:
             raise IsolationError
         verify_connection(server, stream.getsockname())
         yield stream
@@ -132,7 +141,7 @@ class RelayClosed(Exception):
 class Relay(socketserver.BaseRequestHandler):
     def handle(self):
         try:
-            with self.server.track(self.request), verified_stream(self.server) as upstream:
+            with self.server.track(self.request), self.server.admit() as upstream:
                 with self.server.track(upstream):
                     self.forward(upstream)
         except RelayClosed:
@@ -141,13 +150,13 @@ class Relay(socketserver.BaseRequestHandler):
     def forward(self, upstream):
         self.request.settimeout(15)
         peers = {self.request: upstream, upstream: self.request}
-        while not self.server.failed.is_set() and not self.server.closing.is_set():
+        while not self.server.stopping():
             ready, _, _ = select.select(list(peers), [], [], 15)
-            if not ready or self.server.closing.is_set():
+            if not ready or self.server.stopping():
                 return
             for source in ready:
                 data = source.recv(65536)
-                if not data or self.server.closing.is_set():
+                if not data or self.server.stopping():
                     return
                 peers[source].sendall(data)
 
@@ -158,12 +167,30 @@ class Gateway(socketserver.ThreadingTCPServer):
         self.closing = threading.Event()
         self.streams = set()
         self.guard = threading.Lock()
+        self.admission = threading.Lock()
         self.child = None
         super().__init__(address, Relay)
 
+    def stopping(self):
+        return self.closing.is_set() or self.failed.is_set()
+
     def require_open(self):
-        if self.closing.is_set():
+        if self.stopping():
             raise RelayClosed
+
+    @contextlib.contextmanager
+    def admit(self):
+        with contextlib.ExitStack() as lifetime:
+            with self.admission:
+                self.require_open()
+                try:
+                    stream = lifetime.enter_context(verified_stream(self))
+                except RelayClosed:
+                    raise
+                except Exception:
+                    self.failed.set()
+                    raise
+            yield stream
 
     @contextlib.contextmanager
     def track(self, stream):
@@ -188,7 +215,8 @@ class Gateway(socketserver.ThreadingTCPServer):
         super().server_close()
 
     def handle_error(self, request, client_address):
-        self.failed.set()
+        with self.admission:
+            self.failed.set()
 
 
 def health(server):
@@ -327,7 +355,7 @@ def drain_client(process):
         time.sleep(0.05)
 
 
-def wait_client(process):
+def wait_client(process, failed=None):
     deadline = time.monotonic() + 5550
     timed_out = False
     try:
@@ -342,6 +370,8 @@ def wait_client(process):
                 pass
             else:
                 while cancel_signal is None:
+                    if failed is not None and failed.is_set():
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True
@@ -354,6 +384,8 @@ def wait_client(process):
         return 128 + cancel_signal
     if timed_out:
         return 124
+    if failed is not None and failed.is_set():
+        return process.returncode if process.returncode > 0 else 1
     return process.returncode
 
 
@@ -374,6 +406,8 @@ def run_client(server, root):
         raise IsolationError
     if cancel_signal is not None:
         return 128 + cancel_signal, None
+    if server.failed.is_set():
+        raise IsolationError
     fd = server.fileno()
     env = client_environment(root)
     env["RC_APPLE_LIVE_FD"] = str(fd)
@@ -383,7 +417,7 @@ def run_client(server, root):
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        return client_result(wait_client(process), output)
+        return client_result(wait_client(process, server.failed), output)
 
 
 def complete(output, emit):
@@ -415,6 +449,8 @@ def exercise(binary, root, emit=report):
             with instance(binary, Path(temp)) as server:
                 emit("Native Vaultwarden listening on verified loopback")
                 status, output = run_client(server, Path(temp))
+                if server.failed.is_set():
+                    raise IsolationError
                 valid = False
                 if not status and output is None:
                     emit("Apple live output exceeds the evidence limit")
