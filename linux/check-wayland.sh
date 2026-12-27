@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+: "${XDG_RUNTIME_DIR:?}" "${CARGO_TARGET_DIR:?}" "${DBUS_SESSION_BUS_ADDRESS:?}"
+[[ "${GDK_BACKEND:-}" == wayland && -z "${DISPLAY:-}" && -z "${WAYLAND_SOCKET:-}" ]]
+
+status=0
+WAYLAND_DISPLAY=missing ./scripts/deadline 10 -- "$CARGO_TARGET_DIR/debug/real-coffee-linux" --test-session >/dev/null 2>&1 || status=$?
+if [[ "$status" != 69 ]]; then
+    echo "Missing Wayland display did not fail as expected"
+    exit 1
+fi
+echo "Missing Wayland display rejected"
+
+export WAYLAND_DISPLAY=rc-private
+weston --backend=headless --renderer=pixman --shell=kiosk-shell.so --no-config \
+    --socket="$WAYLAND_DISPLAY" --idle-time=0 >"$XDG_RUNTIME_DIR/weston.log" 2>&1 &
+compositor=$!
+
+finish() {
+    local result=$?
+    local stopped=0
+    trap - EXIT
+    kill "$compositor"
+    wait "$compositor" || stopped=$?
+    [[ "$stopped" == 0 || "$stopped" == 143 ]]
+    echo "Headless compositor stopped"
+    exit "$result"
+}
+trap finish EXIT
+
+for _ in {1..100}; do
+    kill -0 "$compositor"
+    if [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then
+        break
+    fi
+    sleep 0.1
+done
+[[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
+
+log="$XDG_RUNTIME_DIR/tests.log"
+status=0
+./scripts/deadline 180 -- cargo test --manifest-path linux/Cargo.toml --locked -- --test-threads=1 >"$log" 2>&1 || status=$?
+if [[ "$status" != 0 ]]; then
+    grep -Eo 'src/(tests|main)\.rs:[0-9]+:[0-9]+' "$log" | sort -u || true
+    echo "Wayland test run failed with exit $status"
+    exit "$status"
+fi
+for test in samples_require_an_explicit_test_session core_search_filters_by_login_and_website \
+    clearing_a_session_rejects_outstanding_results wayland_search_selection_lock_close_and_fresh_launch; do
+    grep -Fx "test tests::$test ... ok" "$log"
+done
+grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s$' "$log"

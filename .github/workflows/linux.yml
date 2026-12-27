@@ -1,0 +1,77 @@
+name: Linux desktop
+
+on:
+  pull_request:
+    paths:
+      - "linux/**"
+      - "crates/rc-core/**"
+      - ".cargo/**"
+      - "Cargo.*"
+      - "rustfmt.toml"
+      - "scripts/deadline"
+      - "scripts/hosted.py"
+      - ".github/workflows/linux.yml"
+  push:
+    branches: [main]
+    paths:
+      - "linux/**"
+      - "crates/rc-core/**"
+      - ".cargo/**"
+      - "Cargo.*"
+      - "rustfmt.toml"
+      - "scripts/deadline"
+      - "scripts/hosted.py"
+      - ".github/workflows/linux.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  wayland:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install GTK and headless Weston
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev adwaita-icon-theme dbus-daemon weston
+          pkg-config --modversion gtk4
+          weston --version
+      - name: Check the standalone crate and exercise the Wayland window
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$(mktemp -d "$RUNNER_TEMP/rc-linux.XXXXXXXX")"
+          trap 'rm -rf -- "$root"' EXIT
+          export CARGO_HOME="$root/cargo" CARGO_TARGET_DIR="$root/target"
+          cargo fmt --manifest-path linux/Cargo.toml --check > "$root/format"
+          cargo clippy --manifest-path linux/Cargo.toml --locked --all-targets --message-format short -- -D warnings
+          cargo build --manifest-path linux/Cargo.toml --locked --message-format short
+          export XDG_RUNTIME_DIR="$root/runtime" XDG_CONFIG_HOME="$root/config"
+          export XDG_CACHE_HOME="$root/cache" XDG_DATA_HOME="$root/data"
+          mkdir "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+          export GDK_BACKEND=wayland GSK_RENDERER=cairo GSETTINGS_BACKEND=memory
+          dbus-run-session -- bash linux/check-wayland.sh
+          rm -rf -- "$root"
+          test ! -e "$root"
+          echo "Private Wayland session and build directory removed"
+      - name: Confirm current revision
+        if: always()
+        run: python3 scripts/hosted.py revision

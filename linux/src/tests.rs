@@ -1,0 +1,153 @@
+use super::*;
+use rc_core::secret::SecretString;
+use std::time::{Duration, Instant};
+
+#[test]
+fn samples_require_an_explicit_test_session() {
+    assert!(matches!(
+        launch_mode(std::iter::empty()),
+        Some(Mode::SignedOut)
+    ));
+    assert!(matches!(
+        launch_mode(["--test-session".into()].into_iter()),
+        Some(Mode::Test)
+    ));
+    assert!(launch_mode(["--demo".into()].into_iter()).is_none());
+    assert!(launch_mode(["--test-session".into(), "extra".into()].into_iter()).is_none());
+    let vault = Vault::new(Mode::SignedOut);
+    assert!(vault.items.is_none());
+    assert!(vault.search("").is_empty());
+}
+
+#[test]
+fn core_search_filters_by_login_and_website() {
+    let vault = Vault::new(Mode::Test);
+    assert_eq!(vault.search("").len(), 3);
+    let matches = vault.search("riley atlas.example");
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0].name == "Atlas");
+    assert!(vault.search("no-such-login").is_empty());
+}
+
+#[test]
+fn clearing_a_session_rejects_outstanding_results() {
+    let mut vault = Vault::new(Mode::Test);
+    let old = vault.search("atlas");
+    assert!(!old.is_empty());
+    assert!(vault.apply(vault.search("")));
+    vault.clear();
+    assert!(!vault.apply(old));
+    assert!(vault.items.is_none());
+    assert!(vault.rows.is_empty());
+    assert!(vault.search("").is_empty());
+}
+
+type Check = Result<(), &'static str>;
+
+fn wait_until(ready: impl Fn() -> bool) -> Check {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let context = glib::MainContext::default();
+    while !ready() {
+        if Instant::now() >= deadline {
+            return Err("Window did not reach the expected state");
+        }
+        context.iteration(false);
+    }
+    Ok(())
+}
+
+fn focus_in(window: &gtk::ApplicationWindow, target: &impl IsA<gtk::Widget>) -> bool {
+    let target: &gtk::Widget = target.as_ref();
+    GtkWindowExt::focus(window).is_some_and(|focus| focus == *target || focus.is_ancestor(target))
+}
+
+fn excludes_marker(widget: &gtk::Widget, marker: &str) -> bool {
+    if let Some(label) = widget.downcast_ref::<gtk::Label>()
+        && label.text().contains(marker)
+    {
+        return false;
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if !excludes_marker(&current, marker) {
+            return false;
+        }
+        child = current.next_sibling();
+    }
+    true
+}
+
+fn check_cleared(view: &VaultView) {
+    assert!(view.vault.borrow().items.is_none());
+    assert!(view.vault.borrow().rows.is_empty());
+    assert!(view.search.text().is_empty());
+    assert!(view.list.row_at_index(0).is_none());
+    assert!(view.list.selected_row().is_none());
+    assert!(view.name.text().is_empty());
+    assert!(view.username.text().is_empty());
+    assert!(view.site.text().is_empty());
+    assert!(!view.lock.is_visible());
+    assert!(!view.content.is_visible());
+}
+
+fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
+    let marker = "private-field-canary";
+    let mut vault = Vault::new(Mode::Test);
+    let items = vault.items.as_mut().ok_or("No fixture session")?;
+    for item in items {
+        let login = item.login.as_mut().ok_or("Missing login")?;
+        login.password = Some(SecretString::new(marker));
+    }
+    let (window, view) = present(app, vault);
+    wait_until(|| {
+        window.is_mapped() && window.surface().is_some_and(|surface| surface.is_mapped())
+    })?;
+    assert!(focus_in(&window, &view.search));
+    assert!(view.list.row_at_index(2).is_some());
+    assert!(excludes_marker(window.upcast_ref(), marker));
+    view.search.set_text("no-such-login");
+    assert!(view.list.row_at_index(0).is_none());
+    view.search.set_text("atlas");
+    let row = view.list.row_at_index(0).ok_or("Filter returned no row")?;
+    assert!(view.list.row_at_index(1).is_none());
+    view.search.emit_activate();
+    assert!(focus_in(&window, &row));
+    assert!(view.list.selected_row().is_some());
+    assert!(view.name.text() == "Atlas");
+    assert!(view.username.text() == "riley");
+    assert!(view.site.text() == "https://atlas.example");
+    assert!(excludes_marker(window.upcast_ref(), marker));
+    let pending = view.vault.borrow().search("");
+    if lock_first {
+        view.lock.emit_clicked();
+        assert!(view.status.text() == "Vault locked");
+        check_cleared(&view);
+    } else {
+        window.close();
+        wait_until(|| !window.is_mapped())?;
+    }
+    view.show_results(pending);
+    view.show_selection(Some(&row));
+    check_cleared(&view);
+    if lock_first {
+        window.close();
+        wait_until(|| !window.is_mapped())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wayland_search_selection_lock_close_and_fresh_launch() -> Check {
+    initialize()?;
+    let app = application();
+    app.register(None::<&gio::Cancellable>)
+        .map_err(|_| "Registration failed")?;
+    check_test_session(&app, true)?;
+    check_test_session(&app, false)?;
+    let (window, view) = present(&app, Vault::new(Mode::SignedOut));
+    wait_until(|| window.is_mapped())?;
+    assert!(view.status.text() == "Signed out");
+    check_cleared(&view);
+    window.close();
+    wait_until(|| !window.is_mapped())
+}
