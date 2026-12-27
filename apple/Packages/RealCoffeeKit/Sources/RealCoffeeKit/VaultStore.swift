@@ -4,6 +4,11 @@ import Observation
 
 public typealias VaultStatus = FfiVaultStatus
 
+public extension FfiVaultEngineProtocol {
+    func peerDataVersion() -> Int64? { nil }
+    func localChangeCount() -> UInt64? { nil }
+}
+
 @MainActor
 public struct LiveVaultStore {
     public let store: VaultStore
@@ -58,21 +63,70 @@ private struct PendingTrashMove {
     let kind: Kind
 }
 
+@MainActor
+@Observable
+private final class TrashMoveTail {
+    let done: Task<Void, Never>
+    var isPending = true
+
+    init(done: Task<Void, Never>) {
+        self.done = done
+    }
+}
+
+private struct PublishedItemIdentity: Equatable {
+    let generation: UInt64
+    let approval: UInt64
+    var index: Int
+    let inTrash: Bool
+}
+
+struct ItemReadWitness: Equatable, Sendable {
+    let engine: ObjectIdentifier
+    let engineEpoch: UInt64
+    let peerVersion: Int64
+    let localChanges: UInt64
+
+    init?(engine: any FfiVaultEngineProtocol) {
+        guard let epoch = try? engine.sessionEpoch(), let version = engine.peerDataVersion(),
+              let changes = engine.localChangeCount() else { return nil }
+        self.engine = ObjectIdentifier(engine)
+        engineEpoch = epoch
+        peerVersion = version
+        localChanges = changes
+    }
+
+    func hasOneLocalChange(since previous: Self) -> Bool {
+        guard engine == previous.engine, engineEpoch == previous.engineEpoch,
+              peerVersion == previous.peerVersion, localChanges > previous.localChanges
+        else { return false }
+        return localChanges - previous.localChanges == 1
+    }
+}
+
+private struct ChangedPrivateKeySource: Error {}
+
 private final class ItemReadClock: @unchecked Sendable {
     private let lock = NSLock()
     private var stamp: UInt64 = 0
 
-    func read(from engine: any FfiVaultEngineProtocol) throws -> (stamp: UInt64, items: [FfiVaultItem]) {
+    func read(
+        from engine: any FfiVaultEngineProtocol
+    ) throws -> (stamp: UInt64, items: [FfiVaultItem], witness: ItemReadWitness?) {
         try lock.withLock {
+            let before = ItemReadWitness(engine: engine)
             let items = try engine.listAllItems()
+            let after = ItemReadWitness(engine: engine)
+            let witness = before == after ? before : nil
             stamp &+= 1
-            return (stamp, items)
+            return (stamp, items, witness)
         }
     }
 }
 
 struct UnlockedSnapshot: Sendable {
     let itemsStamp: UInt64
+    let witness: ItemReadWitness?
     let items: [FfiVaultItem]
     let deletedItems: [FfiVaultItem]
     let folders: [FfiVaultFolder]
@@ -249,6 +303,105 @@ public final class VaultStore {
         sessionGeneration.current
     }
 
+    public struct ItemVersion: Hashable, Sendable {
+        public let itemId: String
+        fileprivate let storeId: UUID
+        fileprivate let session: UInt64
+        fileprivate let generation: UInt64
+    }
+
+    public struct ItemWrite: Sendable {
+        public let item: FfiVaultItem
+        public let version: ItemVersion?
+    }
+
+    private enum ItemPublication {
+        case optimistic
+        case refresh
+        case unchangedCheck
+        case readOnly
+        case localWrite(itemId: String?)
+
+        static func returnedItem(expected: String?, actual: String, written: Bool = true) -> Self {
+            guard !actual.isEmpty else { return .refresh }
+            if let expected, !expected.utf8.elementsEqual(actual.utf8) { return .refresh }
+            return written ? .localWrite(itemId: actual) : .readOnly
+        }
+
+        func verified(previous: ItemReadWitness?, current: ItemReadWitness?) -> Self {
+            guard let previous, let current else { return .refresh }
+            switch self {
+            case .unchangedCheck, .localWrite:
+                return current.hasOneLocalChange(since: previous) ? self : .refresh
+            case .readOnly:
+                return previous == current ? self : .refresh
+            case .optimistic, .refresh:
+                return .refresh
+            }
+        }
+    }
+
+    private func itemIdentity(for id: String) -> PublishedItemIdentity? {
+        guard let index = itemIdentities.index(forKey: id) else { return nil }
+        let entry = itemIdentities[index]
+        guard entry.key.utf8.elementsEqual(id.utf8) else { return nil }
+        return entry.value
+    }
+
+    public func itemGeneration(for id: String) -> UInt64? {
+        itemVersion(for: id)?.generation
+    }
+
+    public func itemVersion(for id: String) -> ItemVersion? {
+        version(for: id, generation: itemIdentity(for: id)?.generation)
+    }
+
+    public func repromptVersion(for id: String) -> ItemVersion? {
+        version(for: id, generation: itemIdentity(for: id)?.approval)
+    }
+
+    public func isCurrentSession(of version: ItemVersion) -> Bool {
+        status == .unlocked && replacingSession != sessionEpoch
+            && version.storeId == storeId && version.session == sessionEpoch
+    }
+
+    private func version(for id: String, generation: UInt64?) -> ItemVersion? {
+        guard status == .unlocked, replacingSession != sessionEpoch, let generation else { return nil }
+        return ItemVersion(itemId: id, storeId: storeId, session: sessionEpoch, generation: generation)
+    }
+
+    public func publishedItem(for id: String) -> FfiVaultItem? {
+        guard status == .unlocked, replacingSession != sessionEpoch,
+              let entry = itemIdentity(for: id)
+        else { return nil }
+        let source = entry.inTrash ? deletedItems : items
+        guard source.indices.contains(entry.index),
+              source[entry.index].id.utf8.elementsEqual(id.utf8)
+        else { return nil }
+        return source[entry.index]
+    }
+
+    public func itemVersion(matching item: FfiVaultItem) -> ItemVersion? {
+        guard let version = itemVersion(for: item.id),
+              let current = publishedItem(for: item.id),
+              classifyItemChange(previous: item, current: current, authoritative: false) == .unchanged
+        else { return nil }
+        return version
+    }
+
+    public func confirmedTrashGeneration(for item: FfiVaultItem) -> UInt64? {
+        guard item.deletedDate != nil, let version = itemVersion(matching: item) else { return nil }
+        return confirmedTrashGeneration(for: version)
+    }
+
+    public func confirmedTrashGeneration(for version: ItemVersion) -> UInt64? {
+        let id = version.itemId
+        guard itemVersion(for: id) == version, let identity = itemIdentity(for: id), identity.inTrash,
+              deletedItems.indices.contains(identity.index), deletedItems[identity.index].deletedDate != nil,
+              trashMoveTails[id]?.isPending != true else { return nil }
+        return identity.generation
+    }
+
     public var canUnlockWithBiometrics: Bool {
         status == .locked
             && isBiometricUnlockEnabled
@@ -299,13 +452,20 @@ public final class VaultStore {
     @ObservationIgnored private var accountSession: UInt64 = 0
     private let sessionGeneration = SessionGeneration()
     private nonisolated static let itemReads = ItemReadClock()
+    private let storeId = UUID()
+    private var replacingSession: UInt64?
+    private var itemIdentities: [String: PublishedItemIdentity] = [:]
+    @ObservationIgnored private var lastItemGeneration: UInt64 = 0
     @ObservationIgnored private var confirmedItemsStamp: UInt64 = 0
+    @ObservationIgnored private var confirmedWitness: ItemReadWitness?
+    @ObservationIgnored private var mutationsInFlight = 0
+    @ObservationIgnored private var mutationSequence: UInt64 = 0
     @ObservationIgnored private var confirmedSnapshotStamp: UInt64 = 0
     @ObservationIgnored private var confirmedItems: [FfiVaultItem] = []
     @ObservationIgnored private var confirmedDeletedItems: [FfiVaultItem] = []
     @ObservationIgnored private var pendingTrashMoves: [PendingTrashMove] = []
     @ObservationIgnored private var pendingTrashMoveCounter: UInt64 = 0
-    @ObservationIgnored private var trashMoveTails: [String: (token: UInt64, done: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var trashMoveTails: [String: TrashMoveTail] = [:]
     private var biometricKeyGeneration: UInt64 = 0
     private let biometricKeyExecutor = BiometricKeyExecutor()
     @ObservationIgnored private var crossProcessObservations: [any CrossProcessObservation] = []
@@ -453,6 +613,8 @@ public final class VaultStore {
         websiteIcons.invalidate(removeFiles: false)
         sessionGeneration.advance()
         let epoch = sessionEpoch
+        replacingSession = epoch
+        defer { finishSessionReplacement(epoch) }
         let keychain = keychainStore
         let factory = engineFactory
         let dbPath = environment.storagePaths.databaseURL.path
@@ -580,6 +742,8 @@ public final class VaultStore {
         websiteIcons.invalidate(removeFiles: false)
         sessionGeneration.advance()
         let epoch = sessionEpoch
+        replacingSession = epoch
+        defer { finishSessionReplacement(epoch) }
 
         let result = try await runBlocking { () -> (
             engine: any FfiVaultEngineProtocol,
@@ -657,6 +821,12 @@ public final class VaultStore {
             }
         }
         return result.outcome
+    }
+
+    private func finishSessionReplacement(_ epoch: UInt64) {
+        if replacingSession == epoch {
+            replacingSession = nil
+        }
     }
 
     private func relockUnlessUnlocked(_ attemptEngine: (any FfiVaultEngineProtocol)?) {
@@ -1225,7 +1395,11 @@ public final class VaultStore {
                 refreshRun = nil
             }
         }
-        return try await performSync(recordsUserActivity: false, adoptsStoredSession: true) { engine in
+        return try await performSync(
+            recordsUserActivity: false,
+            adoptsStoredSession: true,
+            unchanged: { !$0 }
+        ) { engine in
             if case .synced = try engine.syncIfChanged() {
                 return true
             }
@@ -1234,12 +1408,17 @@ public final class VaultStore {
     }
 
     private func performSync(recordsUserActivity: Bool) async throws -> FfiSyncSummary {
-        try await performSync(recordsUserActivity: recordsUserActivity, adoptsStoredSession: false) { try $0.sync() }
+        try await performSync(
+            recordsUserActivity: recordsUserActivity,
+            adoptsStoredSession: false,
+            unchanged: { _ in false }
+        ) { try $0.sync() }
     }
 
     private func performSync<Outcome: Sendable>(
         recordsUserActivity: Bool,
         adoptsStoredSession: Bool,
+        unchanged: (Outcome) -> Bool,
         _ operation: @escaping @Sendable (any FfiVaultEngineProtocol) throws -> Outcome
     ) async throws -> Outcome {
         guard !syncInProgress else {
@@ -1247,7 +1426,12 @@ public final class VaultStore {
         }
         let epoch = sessionEpoch
         let session = accountSession
+        let previousWitness = confirmedWitness
+        let stamp = confirmedItemsStamp
+        let mutation = mutationSequence
+        let startedAlone = mutationsInFlight == 0
         syncInProgress = true
+        confirmedWitness = nil
         let activeEngine: any FfiVaultEngineProtocol
         do {
             activeEngine = try await resolveEngineForSession()
@@ -1306,7 +1490,11 @@ public final class VaultStore {
         profile = result.profile
         lastSyncAt = result.lastSyncAt
         if let snapshot = result.snapshot, status == .unlocked {
-            applyUnlockedSnapshot(snapshot)
+            let isolatedCheck = unchanged(result.summary) && startedAlone
+                && mutation == mutationSequence && stamp == confirmedItemsStamp
+            let source: ItemPublication = isolatedCheck ? .unchangedCheck : .refresh
+            let verified = source.verified(previous: previousWitness, current: snapshot.witness)
+            applyUnlockedSnapshot(snapshot, source: verified)
             await syncCredentialIdentitiesIfUnlocked()
             if recordsUserActivity {
                 recordUserActivity()
@@ -1318,30 +1506,65 @@ public final class VaultStore {
 
     @discardableResult
     public func createItem(_ item: NewFfiVaultItem) async throws -> FfiVaultItem {
-        try await mutateVault { try $0.engine.createItem(item: item, expectedEpoch: $0.engineSessionEpoch) }
+        try await createItemWithVersion(item).item
+    }
+
+    public func createItemWithVersion(_ item: NewFfiVaultItem) async throws -> ItemWrite {
+        try await writeItem(expectedId: nil) {
+            try $0.engine.createItem(item: item, expectedEpoch: $0.engineSessionEpoch)
+        }
     }
 
     @discardableResult
     public func updateItem(_ item: FfiVaultItem) async throws -> FfiVaultItem {
-        try await mutateVault { try $0.engine.updateItem(item: item, expectedEpoch: $0.engineSessionEpoch) }
+        try await updateItemWithVersion(item).item
+    }
+
+    public func updateItemWithVersion(_ item: FfiVaultItem) async throws -> ItemWrite {
+        try await writeItem(expectedId: item.id) {
+            try $0.engine.updateItem(item: item, expectedEpoch: $0.engineSessionEpoch)
+        }
+    }
+
+    private func writeItem(
+        expectedId: String?,
+        _ operation: @escaping @Sendable (CapturedEngine) throws -> FfiVaultItem
+    ) async throws -> ItemWrite {
+        var published: ItemVersion?
+        let saved = try await mutateVault(
+            didPublish: { item in
+                if let expectedId, !expectedId.utf8.elementsEqual(item.id.utf8) { return }
+                published = self.itemVersion(matching: item)
+            },
+            publication: { .returnedItem(expected: expectedId, actual: $0.id) },
+            operation
+        )
+        guard let published, itemVersion(for: saved.id) == published else {
+            return ItemWrite(item: saved, version: nil)
+        }
+        return ItemWrite(item: saved, version: published)
     }
 
     public func softDeleteItem(id: String) async throws {
         let deletedDate = clock.now().formatted(.iso8601)
-        try await moveInTrash(id: id, kind: .moveToTrash(deletedDate: deletedDate)) {
+        try await moveInTrash(
+            id: id, kind: .moveToTrash(deletedDate: deletedDate), publication: { _ in .localWrite(itemId: id) }
+        ) {
             try $0.engine.softDeleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
         }
     }
 
     @discardableResult
     public func restoreItem(id: String) async throws -> FfiVaultItem {
-        try await moveInTrash(id: id, kind: .restore) {
+        try await moveInTrash(
+            id: id, kind: .restore, publication: { .returnedItem(expected: id, actual: $0.id) }
+        ) {
             try $0.engine.restoreItem(id: id, expectedEpoch: $0.engineSessionEpoch)
         }
     }
 
     public func deleteItem(id: String) async throws {
-        try await moveInTrash(id: id, kind: .purge) {
+        try await moveInTrash(id: id, kind: .purge, publication: { _ in .localWrite(itemId: id) }) {
             try $0.engine.deleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
         }
     }
@@ -1349,6 +1572,7 @@ public final class VaultStore {
     private func moveInTrash<T: Sendable>(
         id: String,
         kind: PendingTrashMove.Kind,
+        publication: (T) -> ItemPublication,
         _ operation: @escaping @Sendable (CapturedEngine) throws -> T
     ) async throws -> T {
         _ = try requireUnlockedEngine()
@@ -1357,21 +1581,27 @@ public final class VaultStore {
         let epoch = sessionEpoch
         let previous = trashMoveTails[id]?.done
         let (finished, finish) = AsyncStream<Void>.makeStream()
-        trashMoveTails[id] = (token, Task { for await _ in finished {} })
+        let tail = TrashMoveTail(done: Task { for await _ in finished {} })
+        trashMoveTails[id] = tail
         defer {
             finish.finish()
-            if trashMoveTails[id]?.token == token {
+            if trashMoveTails[id] === tail {
                 trashMoveTails[id] = nil
             }
+            tail.isPending = false
         }
         pendingTrashMoves.append(PendingTrashMove(token: token, epoch: epoch, id: id, kind: kind))
-        publishItemCollections()
+        publishItemCollections(invalidating: id)
         do {
             await previous?.value
             guard epoch == sessionEpoch else {
                 throw FfiError.VaultLocked
             }
-            return try await mutateVault(settlingTrashMove: token, operation)
+            return try await mutateVault(
+                settlingTrashMove: token,
+                publication: publication,
+                operation
+            )
         } catch {
             pendingTrashMoves.removeAll { $0.token == token }
             if status == .unlocked {
@@ -1383,7 +1613,9 @@ public final class VaultStore {
 
     @discardableResult
     public func createFolder(name: String) async throws -> FfiVaultFolder {
-        try await mutateVault { try $0.engine.createFolder(name: name, expectedEpoch: $0.engineSessionEpoch) }
+        try await mutateVault(publication: { _ in .localWrite(itemId: nil) }) {
+            try $0.engine.createFolder(name: name, expectedEpoch: $0.engineSessionEpoch)
+        }
     }
 
     public func listPasskeys(
@@ -1401,28 +1633,58 @@ public final class VaultStore {
 
     public func sshPrivateKey(forItemId id: String) async throws -> String? {
         let activeEngine = try requireUnlockedEngine()
-        let engineEpoch = try activeEngine.sessionEpoch()
+        guard let version = itemVersion(for: id), publishedItem(for: id)?.cipherType == .sshKey else { return nil }
+        guard !syncInProgress, mutationsInFlight == 0 else {
+            throw FfiError.Conflict(message: "The vault is updating. Try again.")
+        }
+        let mutation = mutationSequence
+        let syncCount = completedSyncCount
         let epoch = sessionEpoch
         let generation = sessionGeneration
-        let key = try await runSessionBound {
-            try generation.require(epoch)
-            return try activeEngine.sshPrivateKey(id: id, expectedEpoch: engineEpoch)
+        do {
+            guard let witness = confirmedWitness else { throw ChangedPrivateKeySource() }
+            let key = try await runSessionBound { () -> String? in
+                try generation.require(epoch)
+                guard ItemReadWitness(engine: activeEngine) == witness else { throw ChangedPrivateKeySource() }
+                let result = Result { try activeEngine.sshPrivateKey(id: id, expectedEpoch: witness.engineEpoch) }
+                guard ItemReadWitness(engine: activeEngine) == witness else { throw ChangedPrivateKeySource() }
+                return try result.get()
+            }
+            guard epoch == sessionEpoch, status == .unlocked else {
+                throw status == .signedOut ? FfiError.SignedOut : FfiError.VaultLocked
+            }
+            guard !Task.isCancelled, engine === activeEngine, itemVersion(for: id) == version else { return nil }
+            guard !syncInProgress, completedSyncCount == syncCount,
+                  mutationsInFlight == 0, mutationSequence == mutation
+            else { throw FfiError.Conflict(message: "The vault changed during the request. Try again.") }
+            guard confirmedWitness == witness, ItemReadWitness(engine: activeEngine) == witness else {
+                throw ChangedPrivateKeySource()
+            }
+            recordUserActivity()
+            return key
+        } catch is ChangedPrivateKeySource {
+            if engine === activeEngine, itemVersion(for: id) == version, !syncInProgress, mutationsInFlight == 0 {
+                confirmedWitness = nil
+                try reloadItemsFromSharedStorage()
+            }
+            return nil
         }
-        guard epoch == sessionEpoch, status == .unlocked else {
-            throw status == .signedOut ? FfiError.SignedOut : FfiError.VaultLocked
-        }
-        recordUserActivity()
-        return key
     }
 
     @discardableResult
     public func createPasskey(_ request: FfiCreatePasskeyRequest) async throws -> FfiCreatePasskeyOutcome {
-        try await mutateVault { try $0.engine.createPasskey(request: request, expectedEpoch: $0.engineSessionEpoch) }
+        try await mutateVault(publication: { .returnedItem(expected: request.targetItemId, actual: $0.item.id) }) {
+            try $0.engine.createPasskey(request: request, expectedEpoch: $0.engineSessionEpoch)
+        }
     }
 
     @discardableResult
     public func assertPasskey(_ request: FfiAssertPasskeyRequest) async throws -> FfiAssertPasskeyOutcome {
-        try await mutateVault { try $0.engine.assertPasskey(request: request, expectedEpoch: $0.engineSessionEpoch) }
+        try await mutateVault(publication: {
+            .returnedItem(expected: request.itemId, actual: $0.item.id, written: $0.response.counterUpdated)
+        }) {
+            try $0.engine.assertPasskey(request: request, expectedEpoch: $0.engineSessionEpoch)
+        }
     }
 
     public func beginPasskeyRegistration(
@@ -1501,12 +1763,20 @@ public final class VaultStore {
                     var stripped = owner
                     stripped.login?.fido2Credentials.removeAll { PasskeyRegistrationLedger.matches($0, in: fingerprints) }
                     let updated = stripped
-                    _ = try await mutateVault(recordsUserActivity: recordsUserActivity) {
+                    _ = try await mutateVault(
+                        recordsUserActivity: recordsUserActivity,
+                        publication: { (returned: FfiVaultItem) in
+                            .returnedItem(expected: owner.id, actual: returned.id)
+                        }
+                    ) {
                         try $0.engine.updateItem(item: updated, expectedEpoch: $0.engineSessionEpoch)
                     }
                 } else {
                     let id = owner.id
-                    try await mutateVault(recordsUserActivity: recordsUserActivity) {
+                    try await mutateVault(
+                        recordsUserActivity: recordsUserActivity,
+                        publication: { _ in .localWrite(itemId: id) }
+                    ) {
                         try $0.engine.deleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
                     }
                 }
@@ -1536,10 +1806,21 @@ public final class VaultStore {
     private func mutateVault<T: Sendable>(
         recordsUserActivity: Bool = true,
         settlingTrashMove trashMoveToken: UInt64? = nil,
+        didPublish: (T) -> Void = { _ in },
+        publication: (T) -> ItemPublication,
         _ operation: @escaping @Sendable (CapturedEngine) throws -> T
     ) async throws -> T {
         let activeEngine = try requireUnlockedEngine()
         let captured = CapturedEngine(engine: activeEngine, engineSessionEpoch: try activeEngine.sessionEpoch())
+        let startedAlone = mutationsInFlight == 0 && !syncInProgress
+        mutationsInFlight += 1
+        defer { mutationsInFlight -= 1 }
+        mutationSequence &+= 1
+        let mutation = mutationSequence
+        let syncCount = completedSyncCount
+        let stamp = confirmedItemsStamp
+        let previousWitness = confirmedWitness
+        confirmedWitness = nil
         let epoch = sessionEpoch
         let generation = sessionGeneration
         let account = sessionAccount
@@ -1560,7 +1841,14 @@ public final class VaultStore {
             pendingTrashMoves.removeAll { $0.token == trashMoveToken }
         }
         if epoch == sessionEpoch && status == .unlocked {
-            applyUnlockedSnapshot(result.snapshot)
+            let isolated = startedAlone && mutation == mutationSequence
+                && !syncInProgress && syncCount == completedSyncCount
+                && stamp == confirmedItemsStamp && lastSyncAt == result.snapshot.lastSyncAt
+            let source = isolated ? publication(result.value) : .refresh
+            let verified = source.verified(previous: previousWitness, current: result.snapshot.witness)
+            if applyUnlockedSnapshot(result.snapshot, source: verified) {
+                didPublish(result.value)
+            }
             await syncCredentialIdentitiesIfUnlocked()
             if recordsUserActivity {
                 recordUserActivity()
@@ -1742,12 +2030,13 @@ public final class VaultStore {
     public func reloadItemsFromSharedStorage() throws {
         let activeEngine = try requireUnlockedEngine()
         let read = try Self.itemReads.read(from: activeEngine)
-        confirmItems(
+        let authoritative = confirmItems(
             stamp: read.stamp,
+            witness: read.witness,
             active: read.items.filter { $0.deletedDate == nil },
             trashed: read.items.filter { $0.deletedDate != nil }
         )
-        publishItemCollections()
+        publishItemCollections(source: authoritative ? .refresh : .optimistic)
     }
 
     private func reloadUnlockedSnapshot(epoch: UInt64) async {
@@ -1761,13 +2050,20 @@ public final class VaultStore {
         applyUnlockedSnapshot(snapshot)
     }
 
-    private func confirmItems(stamp: UInt64, active: [FfiVaultItem], trashed: [FfiVaultItem]) {
+    private func confirmItems(
+        stamp: UInt64,
+        witness: ItemReadWitness?,
+        active: [FfiVaultItem],
+        trashed: [FfiVaultItem]
+    ) -> Bool {
         guard stamp > confirmedItemsStamp else {
-            return
+            return false
         }
         confirmedItemsStamp = stamp
+        confirmedWitness = witness
         confirmedItems = active
         confirmedDeletedItems = trashed
+        return true
     }
 
     private func syncCredentialIdentitiesIfUnlocked() async {
@@ -1816,20 +2112,29 @@ public final class VaultStore {
         idleLockTask = nil
     }
 
-    private func applyUnlockedSnapshot(_ snapshot: UnlockedSnapshot) {
-        confirmItems(stamp: snapshot.itemsStamp, active: snapshot.items, trashed: snapshot.deletedItems)
-        publishItemCollections()
-        guard snapshot.itemsStamp > confirmedSnapshotStamp else {
-            return
+    @discardableResult
+    private func applyUnlockedSnapshot(_ snapshot: UnlockedSnapshot, source: ItemPublication = .refresh) -> Bool {
+        let authoritative = confirmItems(
+            stamp: snapshot.itemsStamp,
+            witness: snapshot.witness,
+            active: snapshot.items,
+            trashed: snapshot.deletedItems
+        )
+        publishItemCollections(source: authoritative ? source : .optimistic)
+        if snapshot.itemsStamp > confirmedSnapshotStamp {
+            confirmedSnapshotStamp = snapshot.itemsStamp
+            folders = snapshot.folders
+            profile = snapshot.profile
+            lastSyncAt = snapshot.lastSyncAt
+            watchtowerReport = snapshot.watchtowerReport
         }
-        confirmedSnapshotStamp = snapshot.itemsStamp
-        folders = snapshot.folders
-        profile = snapshot.profile
-        lastSyncAt = snapshot.lastSyncAt
-        watchtowerReport = snapshot.watchtowerReport
+        return authoritative
     }
 
-    private func publishItemCollections() {
+    private func publishItemCollections(
+        source: ItemPublication = .optimistic,
+        invalidating movingID: String? = nil
+    ) {
         var active = confirmedItems
         var trashed = confirmedDeletedItems
         let epoch = sessionEpoch
@@ -1851,6 +2156,69 @@ public final class VaultStore {
                 continue
             }
         }
+        setItemCollections(active: active, trashed: trashed, source: source, invalidating: movingID)
+    }
+
+    private static func publishedChange(
+        from previous: FfiVaultItem,
+        to current: FfiVaultItem,
+        source: ItemPublication
+    ) -> FfiItemChange {
+        switch source {
+        case .optimistic:
+            return previous.deletedDate == current.deletedDate ? .unchanged : .content
+        case .unchangedCheck, .readOnly:
+            return .unchanged
+        case .localWrite(let itemId):
+            guard let itemId, current.id.utf8.elementsEqual(itemId.utf8) else { return .unchanged }
+        case .refresh:
+            break
+        }
+        return classifyItemChange(previous: previous, current: current, authoritative: true)
+    }
+
+    private func setItemCollections(
+        active: [FfiVaultItem],
+        trashed: [FfiVaultItem],
+        source: ItemPublication = .optimistic,
+        invalidating movingID: String? = nil
+    ) {
+        var next: [String: PublishedItemIdentity] = [:]
+        var seen = Set<String>()
+
+        for (incoming, isTrashed) in [(active, false), (trashed, true)] {
+            let previous = isTrashed ? deletedItems : items
+            for (index, item) in incoming.enumerated() where !item.id.isEmpty {
+                guard seen.insert(item.id).inserted else {
+                    next.removeValue(forKey: item.id)
+                    continue
+                }
+                var approval: UInt64?
+                if item.id != movingID, var old = itemIdentity(for: item.id), old.inTrash == isTrashed,
+                   previous.indices.contains(old.index) {
+                    let prior = previous[old.index]
+                    switch Self.publishedChange(from: prior, to: item, source: source) {
+                    case .unchanged:
+                        old.index = index
+                        next[item.id] = old
+                        continue
+                    case .metadataOnly:
+                        approval = old.approval
+                    case .content:
+                        break
+                    }
+                }
+                lastItemGeneration &+= 1
+                next[item.id] = PublishedItemIdentity(
+                    generation: lastItemGeneration,
+                    approval: approval ?? lastItemGeneration,
+                    index: index,
+                    inTrash: isTrashed
+                )
+            }
+        }
+
+        itemIdentities = next
         items = active
         deletedItems = trashed
     }
@@ -1860,8 +2228,8 @@ public final class VaultStore {
         trashMoveTails = [:]
         confirmedItems = []
         confirmedDeletedItems = []
-        items = []
-        deletedItems = []
+        confirmedWitness = nil
+        setItemCollections(active: [], trashed: [])
         folders = []
         watchtowerReport = nil
     }
@@ -2032,6 +2400,7 @@ public final class VaultStore {
         let report = RealCoffeeCore.analyzeVault(activeItems)
         return UnlockedSnapshot(
             itemsStamp: read.stamp,
+            witness: read.witness,
             items: activeItems,
             deletedItems: trashedItems,
             folders: folders,
