@@ -58,6 +58,11 @@ FILTER_ERROR = re.compile(
 )
 GENERATOR = "iOSGeneratorStableLayoutTests"
 WIDTH = re.compile(r"Generator width ([1-9][0-9]{2,3}) pt")
+MAX_ENDPOINT_ACTIVITY_JSON = 4 * 1024 * 1024
+ENDPOINT_ACTIVITY = re.compile(
+    r"Synthetic endpoint correction routing|"
+    r"Generator (length|passphrase|slider) (minimum|maximum) (drag|correction) (moved|unchanged) (exact|missed)"
+)
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 PASSPHRASE_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
 SLIDER_CASE = f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()"
@@ -124,6 +129,62 @@ def report_phases(activities, output, case):
         if taps:
             line += f", cumulative taps {int(taps)}ms and snapshots {int(snapshots)}ms"
         print(line)
+
+
+def endpoint_activity_titles(activities, case):
+    if not isinstance(activities, (str, bytes, bytearray)) or len(activities) > MAX_ENDPOINT_ACTIVITY_JSON:
+        return []
+    try:
+        record = json.loads(activities, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(record, dict) or record.get("testIdentifier") != case:
+        return []
+    run = record.get("testRuns")
+    if isinstance(run, list) and len(run) == 1:
+        run = run[0]
+    nodes = run.get("activities") if isinstance(run, dict) else None
+    if not isinstance(nodes, list):
+        return []
+    pending = list(reversed(nodes))
+    titles = []
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict):
+            return []
+        title = node.get("title")
+        children = node.get("childActivities", [])
+        if not isinstance(title, str) or not isinstance(children, list):
+            return []
+        if ENDPOINT_ACTIVITY.fullmatch(title):
+            titles.append(title)
+        pending.extend(reversed(children))
+    return titles
+
+
+def report_endpoints(activities, case):
+    if case == PINNED_CASE:
+        return
+    titles = endpoint_activity_titles(activities, case)
+    if case == LENGTH_CASE and titles.count("Synthetic endpoint correction routing") == 1:
+        print("Synthetic endpoint correction routing observed")
+    phase, _ = PHASES[case]
+    endpoints = ("minimum",) if case == SLIDER_CASE else ("minimum", "maximum")
+    for endpoint in endpoints:
+        prefix = f"Generator {phase} {endpoint} "
+        records = [title for title in titles if title.startswith(prefix)]
+        if not 1 <= len(records) <= 2 or not records[0].startswith(prefix + "drag "):
+            continue
+        if endpoint == "maximum" and records[0].endswith(" unchanged exact"):
+            continue
+        if len(records) == 2 and (
+            not records[1].startswith(prefix + "correction ")
+            or records[0].endswith(" exact")
+            or records[1].endswith(" unchanged exact")
+        ):
+            continue
+        for title in records:
+            print(title)
 
 
 def activity_titles(activities, case, pattern):
@@ -288,6 +349,8 @@ def report(result, nodes, expected, primary, output):
             except (OSError, subprocess.SubprocessError):
                 print(f"{name} activities unavailable")
                 activities = b""
+            if status in ("Passed", "Failed"):
+                report_endpoints(activities, name)
             if status == "Failed":
                 report_phases(activities, output, name)
             measured = activity_titles(activities, name, WIDTH)

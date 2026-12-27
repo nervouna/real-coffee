@@ -1312,6 +1312,15 @@ def width_activity(points):
     return json.dumps([{"title": f"Generator width {points} pt"}]).encode()
 
 
+def endpoint_activity_report(case, nodes, *, array=False):
+    run = {"activities": nodes}
+    return {
+        "testIdentifier": case,
+        "testName": case.split("/", 1)[1],
+        "testRuns": [run] if array else run,
+    }
+
+
 def destination(udid, model):
     return {
         "deviceId": udid,
@@ -1626,6 +1635,144 @@ class DestinationTests(unittest.TestCase):
         self.data = data
         target = PRIMARY if primary else SECONDARY
         return widths.run(target, widths.REQUIRED, primary, widths.DERIVED_DATA)
+
+    def test_endpoint_movements_distinguish_initial_hits_and_corrections_by_case(self):
+        evidence = {
+            widths.LENGTH_CASE: [
+                "Generator length minimum drag moved exact",
+                "Generator length maximum drag unchanged missed",
+                "Generator length maximum correction moved exact",
+            ],
+            widths.PASSPHRASE_CASE: [
+                "Generator passphrase minimum drag moved missed",
+                "Generator passphrase minimum correction moved exact",
+                "Generator passphrase maximum drag moved exact",
+            ],
+            widths.SLIDER_CASE: ["Generator slider minimum drag unchanged exact"],
+            widths.PINNED_CASE: [],
+        }
+
+        def activities(_, case):
+            nodes = [{"title": "Generator width 402 pt"}]
+            if case == widths.LENGTH_CASE:
+                nodes.append({"title": "Synthetic endpoint correction routing"})
+            nodes.append({"title": "Test steps", "childActivities": [{"title": title} for title in evidence[case]]})
+            return json.dumps(endpoint_activity_report(case, nodes, array=case == widths.LENGTH_CASE)).encode()
+
+        self.activities.side_effect = activities
+        self.assertEqual(self.app(app_report(widths.REQUIRED, PRIMARY, "iPhone 17")), (0, 402))
+        lines = self.log.getvalue().splitlines()
+        self.assertEqual(lines.count("Synthetic endpoint correction routing observed"), 1)
+        prefixes = ("Generator length ", "Generator passphrase ", "Generator slider ")
+        self.assertCountEqual(
+            [line for line in lines if line.startswith(prefixes)],
+            [title for titles in evidence.values() for title in titles],
+        )
+
+    def test_missed_maximum_correction_reports_movement_without_masking_failure(self):
+        titles = [
+            "Generator length maximum drag moved missed",
+            "Generator length maximum correction unchanged missed",
+        ]
+        nodes = [{"title": title} for title in ["Generator width 402 pt", *titles]]
+        report = json.dumps(endpoint_activity_report(widths.LENGTH_CASE, nodes)).encode()
+        self.activities.side_effect = lambda _, case: report if case == widths.LENGTH_CASE else width_activity(402)
+        data = app_report(widths.REQUIRED, PRIMARY, "iPhone 17", failed=widths.LENGTH_CASE)
+        self.assertEqual(self.app(data), (1, 402))
+        lines = self.log.getvalue().splitlines()
+        self.assertIn(f"{widths.LENGTH_CASE} Failed", lines)
+        self.assertEqual([line for line in lines if line.startswith("Generator length maximum ")], titles)
+
+    def test_endpoint_diagnostics_reject_unscoped_malformed_and_ambiguous_evidence(self):
+        drag = {"title": "Generator length maximum drag unchanged missed"}
+        correction = {"title": "Generator length maximum correction moved exact"}
+        synthetic = {"title": "Synthetic endpoint correction routing"}
+        for label, nodes in (
+            ("missing title", [{"message": drag["title"]}]),
+            ("extra text", [{"title": drag["title"] + " private output"}]),
+            ("numeric result", [{"title": "Generator length maximum drag moved 127"}]),
+            ("unchanged maximum hit", [{"title": "Generator length maximum drag unchanged exact"}]),
+            ("foreign phase", [{"title": "Generator passphrase minimum drag moved exact"}]),
+            ("multiple drags", [drag, drag]),
+            ("correction alone", [correction]),
+            ("multiple corrections", [drag, correction, correction]),
+            ("correction after hit", [{"title": "Generator length maximum drag moved exact"}, correction]),
+            ("unchanged correction hit", [drag, {"title": "Generator length maximum correction unchanged exact"}]),
+            ("multiple synthetic markers", [synthetic, synthetic]),
+            ("synthetic extra text", [{"title": synthetic["title"] + " private output"}]),
+        ):
+            with self.subTest(label=label):
+                report = endpoint_activity_report(widths.LENGTH_CASE, nodes)
+                widths.report_endpoints(json.dumps(report).encode(), widths.LENGTH_CASE)
+                self.assertEqual(self.log.getvalue(), "")
+        widths.report_endpoints(drag["title"].encode(), widths.LENGTH_CASE)
+        nodes = [synthetic, {"title": "Generator slider maximum drag moved exact"}]
+        report = endpoint_activity_report(widths.SLIDER_CASE, nodes)
+        widths.report_endpoints(json.dumps(report).encode(), widths.SLIDER_CASE)
+        self.assertEqual(self.log.getvalue(), "")
+
+    def test_endpoint_diagnostics_require_one_matching_run_and_drag_before_correction(self):
+        case = widths.LENGTH_CASE
+        drag = {"title": "Generator length maximum drag unchanged missed"}
+        correction = {"title": "Generator length maximum correction moved exact"}
+        synthetic = {"title": "Synthetic endpoint correction routing"}
+        nodes = [drag, correction, synthetic]
+        report = endpoint_activity_report(case, nodes)
+        for label, invalid in (
+            ("legacy array", nodes),
+            ("missing case", {"testRuns": report["testRuns"]}),
+            ("wrong case", endpoint_activity_report(widths.SLIDER_CASE, nodes)),
+            ("no runs", dict(report, testRuns=[])),
+            ("split runs", dict(report, testRuns=[{"activities": [drag]}, {"activities": [correction, synthetic]}])),
+            ("repeated run", dict(report, testRuns=[report["testRuns"], report["testRuns"]])),
+            ("malformed run", dict(report, testRuns=[nodes])),
+            ("malformed activity list", endpoint_activity_report(case, drag)),
+            ("malformed node", endpoint_activity_report(case, [*nodes, None])),
+            ("malformed children", endpoint_activity_report(case, [*nodes, dict(drag, childActivities=correction)])),
+            ("reversed siblings", endpoint_activity_report(case, [correction, drag])),
+            ("reversed across levels", endpoint_activity_report(case, [
+                {"title": "Test steps", "childActivities": [correction]}, drag,
+            ], array=True)),
+        ):
+            with self.subTest(label=label):
+                widths.report_endpoints(json.dumps(invalid).encode(), case)
+                self.assertEqual(self.log.getvalue(), "")
+
+    def test_endpoint_diagnostics_ignore_attachment_and_other_metadata_titles(self):
+        case = widths.LENGTH_CASE
+        drag = {"title": "Generator length maximum drag unchanged missed"}
+        correction = {"title": "Generator length maximum correction moved exact"}
+        nodes = [{
+            "title": "Test steps",
+            "attachments": [correction],
+            "metadata": {"title": "Synthetic endpoint correction routing"},
+        }]
+        report = endpoint_activity_report(case, nodes)
+        report["title"] = drag["title"]
+        report["testRuns"]["title"] = drag["title"]
+        report["activities"] = [drag, correction]
+        widths.report_endpoints(json.dumps(report).encode(), case)
+        self.assertEqual(self.log.getvalue(), "")
+        nodes.append(drag)
+        widths.report_endpoints(json.dumps(report).encode(), case)
+        self.assertEqual(self.log.getvalue().splitlines(), [drag["title"]])
+
+    def test_endpoint_diagnostics_reject_duplicate_keys_truncation_and_oversized_reports(self):
+        case = widths.LENGTH_CASE
+        nodes = [{"title": "Generator length maximum drag moved exact"}]
+        report = json.dumps(endpoint_activity_report(case, nodes)).encode()
+        for label, invalid in (
+            ("duplicate case key", b'{"testIdentifier": null, ' + report[1:]),
+            ("duplicate node key", report.replace(b'"title": ', b'"title": "Test steps", ', 1)),
+            ("truncated report", report[:-1]),
+            ("missing report", b""),
+        ):
+            with self.subTest(label=label):
+                widths.report_endpoints(invalid, case)
+                self.assertEqual(self.log.getvalue(), "")
+        with patch.object(widths, "MAX_ENDPOINT_ACTIVITY_JSON", len(report) - 1):
+            widths.report_endpoints(report, case)
+        self.assertEqual(self.log.getvalue(), "")
 
     def test_slider_failure_reports_correction_phases_without_claiming_success(self):
         records = (
