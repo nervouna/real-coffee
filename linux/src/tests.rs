@@ -1,5 +1,6 @@
 use super::*;
 use rc_core::secret::SecretString;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -43,6 +44,21 @@ fn clearing_a_session_rejects_outstanding_results() {
 }
 
 type Check = Result<(), &'static str>;
+
+fn record(stage: &str) -> Check {
+    writeln!(std::io::stderr().lock(), "GTK check {stage}").map_err(|_| "Diagnostic failed")
+}
+
+fn record_focus(window: &gtk::ApplicationWindow, field: &str) -> Check {
+    let focused = GtkWindowExt::focus(window).is_some_and(|widget| widget.has_focus());
+    let state = match (window.is_active(), focused) {
+        (true, true) => "active focused",
+        (true, false) => "active unfocused",
+        (false, true) => "inactive focused",
+        (false, false) => "inactive unfocused",
+    };
+    record(&format!("{field} {state}"))
+}
 
 fn wait_until(ready: impl Fn() -> bool) -> Check {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -98,25 +114,50 @@ fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
         let login = item.login.as_mut().ok_or("Missing login")?;
         login.password = Some(SecretString::new(marker));
     }
+    record("opening")?;
     let (window, view) = present(app, vault);
     wait_until(|| {
         window.is_mapped() && window.surface().is_some_and(|surface| surface.is_mapped())
     })?;
+    record("mapped")?;
     assert!(focus_in(&window, &view.search));
+    record_focus(&window, "search")?;
     assert!(view.list.row_at_index(2).is_some());
     assert!(excludes_marker(window.upcast_ref(), marker));
     view.search.set_text("no-such-login");
     assert!(view.list.row_at_index(0).is_none());
+    let empty = view.list.first_child().ok_or("Missing empty state")?;
+    let message = empty
+        .downcast_ref::<gtk::Label>()
+        .ok_or("Missing empty label")?;
+    assert_eq!(message.text(), "No matching logins");
+    assert!(message.is_mapped());
     view.search.set_text("atlas");
+    assert!(!message.is_mapped());
     let row = view.list.row_at_index(0).ok_or("Filter returned no row")?;
     assert!(view.list.row_at_index(1).is_none());
     view.search.emit_activate();
     assert!(focus_in(&window, &row));
+    record_focus(&window, "row")?;
     assert!(view.list.selected_row().is_some());
     assert_eq!(view.name.text(), "Atlas");
     assert_eq!(view.username.text(), "riley");
     assert_eq!(view.site.text(), "https://atlas.example");
     assert!(excludes_marker(window.upcast_ref(), marker));
+    view.search.set_text("studio");
+    assert!(view.list.selected_row().is_none());
+    assert!(row.parent().is_none());
+    view.show_selection(Some(&row));
+    assert!(view.name.text().is_empty());
+    view.search.emit_activate();
+    let current = view.list.selected_row().ok_or("No replacement selection")?;
+    view.show_selection(Some(&row));
+    view.show_selection(None);
+    assert_eq!(view.list.selected_row().as_ref(), Some(&current));
+    assert_eq!(view.name.text(), "Studio Notes");
+    assert_eq!(view.username.text(), "designer");
+    assert_eq!(view.site.text(), "https://studio.example");
+    record("replacement retained")?;
     let pending = view.vault.borrow().search("");
     if lock_first {
         view.lock.emit_clicked();
@@ -126,9 +167,12 @@ fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
         window.close();
         wait_until(|| !window.is_mapped())?;
     }
+    record("cleared")?;
     view.show_results(pending);
     view.show_selection(Some(&row));
+    view.show_selection(Some(&current));
     check_cleared(&view);
+    record("stale results rejected")?;
     if lock_first {
         window.close();
         wait_until(|| !window.is_mapped())?;
@@ -138,7 +182,14 @@ fn check_test_session(app: &gtk::Application, lock_first: bool) -> Check {
 
 #[test]
 fn wayland_search_selection_lock_close_and_fresh_launch() -> Check {
+    record("starting")?;
     initialize()?;
+    let display = gtk::gdk::Display::default().ok_or("Missing display")?;
+    match display.default_seat() {
+        None => record("seat absent")?,
+        Some(seat) if seat.keyboard().is_some() => record("seat keyboard")?,
+        Some(_) => record("seat without keyboard")?,
+    }
     let app = application();
     app.register(None::<&gio::Cancellable>)
         .map_err(|_| "Registration failed")?;
@@ -148,6 +199,7 @@ fn wayland_search_selection_lock_close_and_fresh_launch() -> Check {
     wait_until(|| window.is_mapped())?;
     assert_eq!(view.status.text(), "Signed out");
     check_cleared(&view);
+    record("fresh signed out")?;
     window.close();
     wait_until(|| !window.is_mapped())
 }

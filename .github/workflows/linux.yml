@@ -49,9 +49,10 @@ jobs:
       - name: Install GTK and headless Weston
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev adwaita-icon-theme dbus-daemon weston
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev adwaita-icon-theme dbus-daemon weston sway
           pkg-config --modversion gtk4
           weston --version
+          sway --version
       - name: Check the standalone crate and exercise the Wayland window
         shell: bash
         run: |
@@ -63,15 +64,26 @@ jobs:
           cargo fmt --manifest-path linux/Cargo.toml --check > "$root/format"
           cargo clippy --manifest-path linux/Cargo.toml --locked --all-targets --message-format short -- -D warnings
           cargo build --manifest-path linux/Cargo.toml --locked --message-format short
-          export XDG_RUNTIME_DIR="$root/runtime" XDG_CONFIG_HOME="$root/config"
-          export XDG_CACHE_HOME="$root/cache" XDG_DATA_HOME="$root/data"
-          mkdir "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
-          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
           export GDK_BACKEND=wayland GSK_RENDERER=cairo GSETTINGS_BACKEND=memory
-          dbus-run-session -- bash linux/check-wayland.sh
+          result=0
+          for backend in weston sway; do
+            echo "Checking $backend"
+            export XDG_RUNTIME_DIR="$root/$backend/runtime" XDG_CONFIG_HOME="$root/$backend/config"
+            export XDG_CACHE_HOME="$root/$backend/cache" XDG_DATA_HOME="$root/$backend/data"
+            export XDG_STATE_HOME="$root/$backend/state"
+            mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+            status=0
+            ./scripts/deadline 240 -- dbus-run-session -- bash linux/check-wayland.sh "$backend" || status=$?
+            echo "$backend exit $status"
+            if [[ "$status" != 0 && "$result" == 0 ]]; then
+              result=$status
+            fi
+          done
           rm -rf -- "$root"
           test ! -e "$root"
-          echo "Private Wayland session and build directory removed"
+          echo "Private Wayland sessions and build directory removed"
+          exit "$result"
       - name: Confirm current revision
         if: always()
         run: python3 scripts/hosted.py revision

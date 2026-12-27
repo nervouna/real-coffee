@@ -295,8 +295,7 @@ impl VaultView {
         if !self.vault.borrow_mut().apply(rows) {
             return;
         }
-        self.list.remove_all();
-        self.show_selection(None);
+        self.clear_rows();
         for login in &self.vault.borrow().rows {
             let row = column(3, 10);
             row.append(&label(&login.name, "heading"));
@@ -305,11 +304,30 @@ impl VaultView {
         }
     }
 
+    fn clear_rows(&self) {
+        self.list.unselect_all();
+        while let Some(row) = self.list.row_at_index(0) {
+            self.list.remove(&row);
+        }
+        self.show_selection(None);
+    }
+
     fn show_selection(&self, selection: Option<&gtk::ListBoxRow>) {
+        if self.list.selected_row().as_ref() != selection {
+            return;
+        }
         let vault = self.vault.borrow();
-        let selected = selection
-            .and_then(|row| usize::try_from(row.index()).ok())
-            .and_then(|index| vault.rows.get(index));
+        let selected = if let Some(row) = selection {
+            if row.parent().as_ref() != Some(self.list.upcast_ref::<gtk::Widget>()) {
+                return;
+            }
+            let Ok(index) = usize::try_from(row.index()) else {
+                return;
+            };
+            vault.rows.get(index)
+        } else {
+            None
+        };
         self.name.set_text(selected.map_or("", |login| &login.name));
         self.username
             .set_text(selected.map_or("", |login| &login.username));
@@ -325,9 +343,7 @@ impl VaultView {
         self.vault.borrow_mut().clear();
         self.set_open(false);
         self.search.set_text("");
-        self.list.unselect_all();
-        self.list.remove_all();
-        self.show_selection(None);
+        self.clear_rows();
         self.status.set_text("Vault locked");
     }
 }
