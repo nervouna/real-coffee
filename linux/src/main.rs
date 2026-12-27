@@ -6,6 +6,11 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::rc::Rc;
 
+#[cfg(feature = "disposable")]
+mod disposable;
+#[cfg(all(test, feature = "disposable"))]
+#[path = "../../crates/rc-core/tests/support/mod.rs"]
+mod support;
 #[cfg(test)]
 mod tests;
 
@@ -13,12 +18,16 @@ mod tests;
 enum Mode {
     SignedOut,
     Test,
+    #[cfg(feature = "disposable")]
+    Disposable,
 }
 
 fn launch_mode(mut arguments: impl Iterator<Item = OsString>) -> Option<Mode> {
     match (arguments.next(), arguments.next()) {
         (None, None) => Some(Mode::SignedOut),
         (Some(flag), None) if flag == "--test-session" => Some(Mode::Test),
+        #[cfg(feature = "disposable")]
+        (Some(flag), None) if flag == "--disposable-login" => Some(Mode::Disposable),
         _ => None,
     }
 }
@@ -55,6 +64,10 @@ fn sample_login(name: &str, username: &str, site: &str) -> VaultItem {
 }
 
 struct LoginSummary {
+    #[cfg(feature = "disposable")]
+    id: String,
+    #[cfg(feature = "disposable")]
+    revision: Option<String>,
     name: String,
     username: String,
     site: String,
@@ -67,9 +80,8 @@ struct Vault {
 
 impl Vault {
     fn new(mode: Mode) -> Self {
-        let items = match mode {
-            Mode::SignedOut => None,
-            Mode::Test => Some(vec![
+        let items = if matches!(mode, Mode::Test) {
+            Some(vec![
                 sample_login("Atlas", "riley", "https://atlas.example"),
                 sample_login(
                     "Northwind Mail",
@@ -77,7 +89,9 @@ impl Vault {
                     "https://mail.northwind.example",
                 ),
                 sample_login("Studio Notes", "designer", "https://studio.example"),
-            ]),
+            ])
+        } else {
+            None
         };
         Self {
             items,
@@ -98,6 +112,10 @@ impl Vault {
             .filter_map(|hit| {
                 let login = hit.item.login.as_ref()?;
                 Some(LoginSummary {
+                    #[cfg(feature = "disposable")]
+                    id: hit.item.id.clone(),
+                    #[cfg(feature = "disposable")]
+                    revision: hit.item.revision_date.clone(),
                     name: hit.item.name.clone(),
                     username: login.username.clone().unwrap_or_default(),
                     site: login.uris.first()?.uri.clone()?,
@@ -136,11 +154,22 @@ fn main() -> glib::ExitCode {
     let Some(mode) = launch_mode(std::env::args_os().skip(1)) else {
         return glib::ExitCode::from(64);
     };
+    #[cfg(feature = "disposable")]
+    if matches!(mode, Mode::Disposable) && disposable::server().is_err() {
+        return glib::ExitCode::from(77);
+    }
     if initialize().is_err() {
         return glib::ExitCode::from(69);
     }
     let app = application();
     app.connect_activate(move |app| {
+        #[cfg(feature = "disposable")]
+        if matches!(mode, Mode::Disposable) {
+            if disposable::login_window(app).is_err() {
+                app.quit();
+            }
+            return;
+        }
         present(app, Vault::new(mode));
     });
     app.run_with_args(&["real-coffee-linux"])
@@ -178,6 +207,10 @@ fn field(parent: &gtk::Box, caption: &str) -> gtk::Label {
 }
 
 struct VaultView {
+    #[cfg(feature = "disposable")]
+    header: gtk::HeaderBar,
+    #[cfg(feature = "disposable")]
+    root: gtk::Box,
     vault: RefCell<Vault>,
     badge: gtk::Label,
     lock: gtk::Button,
@@ -263,6 +296,10 @@ impl VaultView {
         content.append(&fields);
 
         Self {
+            #[cfg(feature = "disposable")]
+            header,
+            #[cfg(feature = "disposable")]
+            root,
             vault: RefCell::new(vault),
             badge,
             lock,
