@@ -1,5 +1,6 @@
 import fcntl
 import http.client
+import io
 import os
 import shutil
 import signal
@@ -244,6 +245,24 @@ def passing_output():
 
 
 class LiveResultsTests(unittest.TestCase):
+    def test_oversized_success_never_accepts_a_complete_prefix(self):
+        data = passing_output().encode()
+        with mock.patch.object(live, "OUTPUT_LIMIT", len(data)):
+            self.assertEqual(live.client_result(0, io.BytesIO(data)), (0, passing_output()))
+            output = io.BytesIO(data + b"unexpected trailer")
+            self.assertEqual(live.client_result(0, output), (0, None))
+            self.assertEqual(output.tell(), len(data) + 1)
+
+    def test_failed_or_cancelled_client_never_reads_output(self):
+        output = mock.Mock()
+        for status in (37, 124, 143):
+            self.assertEqual(live.client_result(status, output), (status, None))
+        with mock.patch.object(live, "cancel_signal", signal.SIGTERM):
+            self.assertEqual(live.client_result(0, output), (143, None))
+            self.assertEqual(live.client_result(37, output), (37, None))
+        output.read.assert_not_called()
+        output.seek.assert_not_called()
+
     def test_only_fixed_names_and_totals_reach_the_report(self):
         messages = []
         self.assertTrue(live.complete("private prefix\n" + passing_output() + "\nprivate suffix", messages.append))

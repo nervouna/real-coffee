@@ -18,6 +18,7 @@ from hosted import KIT_LIVE_CASES, report
 HOST = "127.0.0.1"
 SUITES = ("VaultStoreLiveTests", "VaultStoreLiveWriteTests")
 SEED = "seeds_apple_e2e_account_with_one_login"
+OUTPUT_LIMIT = 8 * 1024 * 1024
 cancel_signal = None
 RUNNER = {
     "GITHUB_ACTIONS": "true",
@@ -292,11 +293,23 @@ def wait_client(process):
     return process.returncode
 
 
+def client_result(status, output):
+    if status:
+        return status, None
+    if cancel_signal is not None:
+        return 128 + cancel_signal, None
+    output.seek(0)
+    data = output.read(OUTPUT_LIMIT + 1)
+    if len(data) > OUTPUT_LIMIT:
+        return 0, None
+    return 0, data.decode(errors="replace")
+
+
 def run_client(server, root):
     if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
         raise IsolationError
     if cancel_signal is not None:
-        return 128 + cancel_signal, ""
+        return 128 + cancel_signal, None
     fd = server.fileno()
     env = client_environment(root)
     env["RC_APPLE_LIVE_FD"] = str(fd)
@@ -306,9 +319,7 @@ def run_client(server, root):
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        status = wait_client(process)
-        output.seek(0)
-        return status, output.read().decode(errors="replace")
+        return client_result(wait_client(process), output)
 
 
 def complete(output, emit):
@@ -340,8 +351,11 @@ def exercise(binary, root, emit=report):
             with instance(binary, Path(temp)) as server:
                 emit("Native Vaultwarden listening on verified loopback")
                 status, output = run_client(server, Path(temp))
-                valid = complete(output, emit)
-                if cancel_signal is None:
+                valid = False
+                if not status and output is None:
+                    emit("Apple live output exceeds the evidence limit")
+                elif not status and cancel_signal is None:
+                    valid = complete(output, emit)
                     health(server)
         if Path(temp).exists():
             raise IsolationError
