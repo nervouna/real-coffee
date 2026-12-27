@@ -753,7 +753,43 @@ def read_json(path):
 # Executing runners and probes
 
 
+def wait_for_group_exit(pgid, *, leader_reaped):
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            if sys.platform != "darwin" or not leader_reaped:
+                raise
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def stop_timed_out_runner(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        if not wait_for_group_exit(proc.pid, leader_reaped=False):
+            os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+    try:
+        code = proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("Runner did not exit after timeout cleanup") from None
+    if not wait_for_group_exit(proc.pid, leader_reaped=True):
+        raise TimeoutError("Runner process group did not exit") from None
+    return code
+
+
 def execute(command, cwd, log_path, timeout):
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        raise SystemExit("cannot safely start a runner while SIGCHLD is ignored")
     start = time.time()
     with open(str(log_path), "wb") as log:
         proc = subprocess.Popen(
@@ -769,17 +805,7 @@ def execute(command, cwd, log_path, timeout):
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, None)):
-                try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    break
-                try:
-                    proc.wait(timeout=grace)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-            code = proc.wait()
+            code = stop_timed_out_runner(proc)
     return {"exit": code, "timed_out": timed_out, "seconds": round(time.time() - start, 1)}
 
 
