@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import http.client
 import os
 import re
@@ -102,6 +103,7 @@ def verify_connection(server, client, timeout=3):
     expected = f"{HOST}:{server.endpoint[1]}->{HOST}:{client[1]}"
     deadline = time.monotonic() + timeout
     while client[0] == HOST:
+        server.require_open()
         if sockets(server.child, "ESTABLISHED").count(expected) == 1:
             return
         if time.monotonic() >= deadline:
@@ -112,8 +114,10 @@ def verify_connection(server, client, timeout=3):
 
 @contextlib.contextmanager
 def verified_stream(server):
+    server.require_open()
     if server.failed.is_set() or listener(server.child, 0) != server.endpoint:
         raise IsolationError
+    server.require_open()
     with socket.create_connection(server.endpoint, timeout=5) as stream:
         if stream.getpeername() != server.endpoint:
             raise IsolationError
@@ -121,23 +125,68 @@ def verified_stream(server):
         yield stream
 
 
+class RelayClosed(Exception):
+    pass
+
+
 class Relay(socketserver.BaseRequestHandler):
     def handle(self):
-        with verified_stream(self.server) as upstream:
-            self.request.settimeout(15)
-            peers = {self.request: upstream, upstream: self.request}
-            while not self.server.failed.is_set():
-                ready, _, _ = select.select(list(peers), [], [], 15)
-                if not ready:
+        try:
+            with self.server.track(self.request), verified_stream(self.server) as upstream:
+                with self.server.track(upstream):
+                    self.forward(upstream)
+        except RelayClosed:
+            return
+
+    def forward(self, upstream):
+        self.request.settimeout(15)
+        peers = {self.request: upstream, upstream: self.request}
+        while not self.server.failed.is_set() and not self.server.closing.is_set():
+            ready, _, _ = select.select(list(peers), [], [], 15)
+            if not ready or self.server.closing.is_set():
+                return
+            for source in ready:
+                data = source.recv(65536)
+                if not data or self.server.closing.is_set():
                     return
-                for source in ready:
-                    data = source.recv(65536)
-                    if not data:
-                        return
-                    peers[source].sendall(data)
+                peers[source].sendall(data)
 
 
 class Gateway(socketserver.ThreadingTCPServer):
+    def __init__(self, address):
+        self.failed = threading.Event()
+        self.closing = threading.Event()
+        self.streams = set()
+        self.guard = threading.Lock()
+        self.child = None
+        super().__init__(address, Relay)
+
+    def require_open(self):
+        if self.closing.is_set():
+            raise RelayClosed
+
+    @contextlib.contextmanager
+    def track(self, stream):
+        with self.guard:
+            self.require_open()
+            self.streams.add(stream)
+        try:
+            yield
+        finally:
+            with self.guard:
+                self.streams.remove(stream)
+
+    def server_close(self):
+        self.closing.set()
+        with self.guard:
+            for stream in self.streams:
+                try:
+                    stream.shutdown(socket.SHUT_RDWR)
+                except OSError as error:
+                    if error.errno != errno.ENOTCONN:
+                        self.failed.set()
+        super().server_close()
+
     def handle_error(self, request, client_address):
         self.failed.set()
 
@@ -169,27 +218,42 @@ def stop(child):
 
 
 @contextlib.contextmanager
+def accepting(server):
+    server.socket.setblocking(False)
+    thread = threading.Thread(target=server.serve_forever, args=(0.1,))
+    thread.start()
+    try:
+        health(server)
+        yield
+    finally:
+        server.shutdown()
+        thread.join()
+
+
+@contextlib.contextmanager
 def instance(binary, root, port=0):
     require_hosted()
-    with tempfile.TemporaryDirectory(dir=root) as temp, Gateway((HOST, port), Relay) as server:
-        server.data = Path(temp)
-        server.failed = threading.Event()
-        server.child = subprocess.Popen(
-            [binary], cwd=temp, env=server_environment(server.data, server.server_address[1]),
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        server = Gateway((HOST, port))
+        completed = False
         try:
-            server.endpoint = listener(server.child, 60)
-            thread = threading.Thread(target=server.serve_forever, args=(0.1,))
-            thread.start()
-            try:
-                health(server)
-                yield server
-            finally:
-                server.shutdown()
-                thread.join()
+            with server:
+                server.data = Path(temp)
+                server.child = subprocess.Popen(
+                    [binary], cwd=temp, env=server_environment(server.data, server.server_address[1]),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                server.endpoint = listener(server.child, 60)
+                with accepting(server):
+                    yield server
+            completed = True
         finally:
-            stop(server.child)
+            if server.child is not None:
+                try:
+                    stop(server.child)
+                except (IsolationError, OSError, subprocess.SubprocessError):
+                    if completed:
+                        raise
     if server.failed.is_set() or server.data.exists():
         raise IsolationError
 

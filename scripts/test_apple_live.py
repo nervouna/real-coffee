@@ -1,3 +1,4 @@
+import contextlib
 import fcntl
 import http.client
 import io
@@ -8,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -210,6 +212,93 @@ class AppleLiveTests(unittest.TestCase):
     def test_native_stages_keep_timeouts_and_failure_codes(self):
         self.assertEqual(live.run_stage(["1", "--", sys.executable, "-c", "import time; time.sleep(30)"]), 124)
         self.assertEqual(live.run_stage(["10", "--", sys.executable, "-c", "raise SystemExit(37)"]), 37)
+
+    def test_startup_timeout_precedes_child_shutdown_failure(self):
+        child = mock.Mock()
+        child.poll.return_value = None
+        child.wait.return_value = 1
+        timeout = subprocess.TimeoutExpired("listener", 5)
+        with (
+            mock.patch("apple_live.subprocess.Popen", return_value=child),
+            mock.patch("apple_live.listener", side_effect=timeout),
+        ):
+            status = live.exercise(self.binary, self.root, lambda _: None)
+        self.assertEqual(status, 124)
+        child.terminate.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=15)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_idle_streams_close_before_the_owned_server_stops(self):
+        self.check_held_relay(0, 0)
+
+    def test_inflight_verification_finishes_before_child_reap(self):
+        self.check_held_relay(0, 0, verifying=True)
+
+    def test_late_handler_failure_rejects_success_and_preserves_client_failure(self):
+        self.check_held_relay(0, 1, fail=True)
+        self.check_held_relay(37, 37, fail=True)
+
+    def check_held_relay(self, status, expected, *, verifying=False, fail=False):
+        accepted, client = socket.socketpair()
+        upstream, backend = socket.socketpair()
+        for stream in (accepted, client, upstream, backend):
+            self.addCleanup(stream.close)
+            stream.settimeout(3)
+        entered = threading.Event()
+        owner = mock.Mock()
+        owner.poll.return_value = None
+        owner.wait.return_value = 0
+
+        @contextlib.contextmanager
+        def held(server):
+            handler = threading.current_thread()
+
+            def before_stop():
+                self.assertFalse(handler.is_alive())
+                self.assertEqual(server.fileno(), -1)
+                self.assertEqual(accepted.fileno(), -1)
+                self.assertEqual(upstream.fileno(), -1)
+                self.assertTrue(server.data.is_dir())
+                self.assertEqual(server.failed.is_set(), fail)
+
+            owner.terminate.side_effect = before_stop
+            with upstream:
+                entered.set()
+                if verifying:
+                    if not server.closing.wait(3) or server.child.poll() is not None:
+                        raise live.IsolationError
+                yield upstream
+                if fail:
+                    raise OSError("private relay error")
+
+        def run_client(server, root):
+            server.process_request(accepted, None)
+            self.assertTrue(entered.wait(3))
+            if not verifying:
+                client.sendall(b"x")
+                self.assertEqual(backend.recv(1), b"x")
+            return status, passing_output()
+
+        messages = []
+        with (
+            mock.patch("apple_live.subprocess.Popen", return_value=owner),
+            mock.patch("apple_live.listener", return_value=(live.HOST, 12345)),
+            mock.patch("apple_live.health"),
+            mock.patch("apple_live.verified_stream", held),
+            mock.patch("apple_live.run_client", run_client),
+        ):
+            start = time.monotonic()
+            result = live.exercise(self.binary, self.root, messages.append)
+            self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(result, expected)
+        if verifying:
+            self.assertEqual(owner.poll.call_count, 2)
+        owner.terminate.assert_called_once_with()
+        owner.wait.assert_called_once_with(timeout=15)
+        self.assertEqual(client.recv(1), b"")
+        self.assertEqual(backend.recv(1), b"")
+        self.assertNotIn("private relay error", "\n".join(messages))
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_cleanup_failure_cannot_turn_a_failed_child_into_success(self):
         messages = []
