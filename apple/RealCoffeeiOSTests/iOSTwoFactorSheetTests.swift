@@ -39,7 +39,23 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         try await waitUntil { auth.twoFactorCode == "99999" }
         XCTAssertNil(harness.engine.lastTwoFactorCode)
         entry.insertText("9")
-        try await waitUntil { auth.errorMessage != nil && self.field(in: window)?.isFirstResponder == true }
+        do {
+            defer {
+                let current = field(in: window)
+                let submitted = harness.engine.lastTwoFactorCode == "999999"
+                let rejected = auth.errorMessage == "invalid 2FA code"
+                let cleared = auth.twoFactorCode.isEmpty
+                let emptyField = current?.text == ""
+                let focused = current?.isFirstResponder == true
+                let enabled = current?.isEnabled == true
+                let sameField = current === entry
+                print("challenge submitted=\(submitted) rejected=\(rejected) cleared=\(cleared) " +
+                    "emptyField=\(emptyField) focused=\(focused) enabled=\(enabled) sameField=\(sameField)")
+            }
+            try await waitUntil {
+                auth.errorMessage != nil && self.field(in: window)?.isFirstResponder == true
+            }
+        }
         XCTAssertEqual(auth.errorMessage, "invalid 2FA code")
         XCTAssertEqual(harness.engine.lastTwoFactorCode, "999999")
         XCTAssertTrue(auth.twoFactorCode.isEmpty)

@@ -90,6 +90,10 @@ jobs:
           elif tests.get("totalTestCount", 0):
               launch = "case-recorded"
           print(f"challenge build={outcome(build)} tests={outcome(tests)} launch={launch}")
+          flags = ("submitted", "rejected", "cleared", "emptyField", "focused", "enabled", "sameField")
+          pattern = "challenge " + " ".join(f"{flag}=(?:true|false)" for flag in flags)
+          for observation in re.findall(pattern + r"$", log, re.M):
+              print(observation)
           for result in ("passed", "failed"):
               if re.search(rf"^Test Case '.*iOSTwoFactorSheetTests.*testTwoFactorSheet.*' {result}", log, re.M):
                   print(f"iOSTwoFactorSheetTests/testTwoFactorSheet {result}")
