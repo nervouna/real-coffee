@@ -665,7 +665,32 @@ async fn mount_mock_vault_endpoints(
     mount_mock_mutation_endpoints(server, user_key).await;
 }
 
+async fn mount_folder_mutation_endpoints(server: &MockServer) {
+    Mock::given(method("PUT"))
+        .and(path("/api/folders/folder-2"))
+        .and(header("authorization", "Bearer jwt-access-1"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "folder-2",
+                "name": body["name"],
+                "revisionDate": "2026-03-01T12:00:00Z"
+            }))
+        })
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/folders/folder-2"))
+        .and(header("authorization", "Bearer jwt-access-1"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
 async fn mount_mock_mutation_endpoints(server: &MockServer, user_key: &UserKey) {
+    mount_folder_mutation_endpoints(server).await;
     Mock::given(method("POST"))
         .and(path("/api/folders"))
         .and(header("authorization", "Bearer jwt-access-1"))
@@ -768,6 +793,32 @@ fn verify_crud_lifecycle(engine: &Arc<FfiVaultEngine>) {
 
     let created_folder = engine.create_folder("Personal".to_owned(), None).unwrap();
     assert_eq!(created_folder.id, "folder-2");
+    let epoch = engine.session_epoch().unwrap();
+    let stale = Some(epoch.wrapping_add(1));
+    assert!(matches!(
+        engine.rename_folder(created_folder.clone(), "Stale".to_owned(), stale),
+        Err(FfiError::VaultLocked)
+    ));
+    assert!(matches!(
+        engine.delete_folder(created_folder.clone(), stale),
+        Err(FfiError::VaultLocked)
+    ));
+    let renamed = engine
+        .rename_folder(created_folder.clone(), "Work".to_owned(), Some(epoch))
+        .unwrap();
+    assert_eq!(renamed.name, "Work");
+    assert_eq!(renamed.id, created_folder.id);
+    assert!(matches!(
+        engine.delete_folder(created_folder, Some(epoch)),
+        Err(FfiError::Conflict { .. })
+    ));
+    engine.delete_folder(renamed, Some(epoch)).unwrap();
+    assert_eq!(engine.list_folders().unwrap().len(), 1);
+    assert_eq!(engine.list_folders().unwrap()[0].id, "folder-1");
+    assert_eq!(
+        engine.list_items().unwrap()[0].folder_id.as_deref(),
+        Some("folder-1")
+    );
 
     let created = engine
         .create_item(

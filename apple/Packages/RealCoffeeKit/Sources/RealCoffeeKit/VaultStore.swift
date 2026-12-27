@@ -1291,6 +1291,19 @@ public final class VaultStore {
         try await mutateVault { try $0.engine.createFolder(name: name, expectedEpoch: $0.engineSessionEpoch) }
     }
 
+    @discardableResult
+    public func renameFolder(_ folder: FfiVaultFolder, name: String) async throws -> FfiVaultFolder {
+        try await mutateVault(forFolder: folder) {
+            try $0.engine.renameFolder(folder: folder, name: name, expectedEpoch: $0.engineSessionEpoch)
+        }
+    }
+
+    public func deleteFolder(_ folder: FfiVaultFolder) async throws {
+        try await mutateVault(forFolder: folder) {
+            try $0.engine.deleteFolder(folder: folder, expectedEpoch: $0.engineSessionEpoch)
+        }
+    }
+
     public func listPasskeys(
         rpId: String,
         allowCredentialIds: [Data] = []
@@ -1441,6 +1454,7 @@ public final class VaultStore {
     private func mutateVault<T: Sendable>(
         recordsUserActivity: Bool = true,
         settlingTrashMove trashMoveToken: UInt64? = nil,
+        forFolder folder: FfiVaultFolder? = nil,
         _ operation: @escaping @Sendable (CapturedEngine) throws -> T
     ) async throws -> T {
         let activeEngine = try requireUnlockedEngine()
@@ -1451,13 +1465,33 @@ public final class VaultStore {
         let keychain = keychainStore
         let lock = userKeyLock
 
+        if let folder {
+            guard let account, activeEngineBaseUrl == account.baseUrl else {
+                throw FfiError.SignedOut
+            }
+            guard folders.contains(folder) else {
+                throw FfiError.Conflict(message: "folder changed; sync again")
+            }
+        }
         let result = try await runSessionBound { () -> (value: T, snapshot: UnlockedSnapshot) in
-            try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
+            if folder != nil {
+                try lock.withLock {
+                    guard let account, try keychain.loadAccountMetadata() == account else {
+                        throw FfiError.SignedOut
+                    }
+                    try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
+                }
+            } else {
+                try Self.ensureSessionAttached(on: activeEngine, keychain: keychain)
+            }
             try generation.require(epoch)
             let value = try Self.savingRefreshedSession(from: activeEngine, for: account, keychain: keychain, lock: lock) {
                 try operation(captured)
             }
             let snapshot = try Self.loadUnlockedSnapshot(from: activeEngine)
+            if folder != nil, try keychain.loadAccountMetadata() != account {
+                throw FfiError.SignedOut
+            }
             return (value, snapshot)
         }
 
@@ -1470,6 +1504,9 @@ public final class VaultStore {
             if recordsUserActivity {
                 recordUserActivity()
             }
+        }
+        if folder != nil, epoch != sessionEpoch || status != .unlocked {
+            throw status == .signedOut ? FfiError.SignedOut : FfiError.VaultLocked
         }
         return result.value
     }

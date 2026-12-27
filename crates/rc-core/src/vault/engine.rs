@@ -8,8 +8,8 @@ use crate::crypto::{
 };
 use crate::error::CoreError;
 use crate::model::{
-    CipherRequest, FolderRequest, NewVaultItem, Profile, SyncResponse, VaultFolder, VaultItem,
-    VaultProfile,
+    Cipher, CipherRequest, Folder, FolderRequest, NewVaultItem, Profile, SyncResponse, VaultFolder,
+    VaultItem, VaultProfile,
 };
 use crate::passkey::{
     VaultAssertPasskeyOutcome, VaultAssertPasskeySpec, VaultCreatePasskeyOutcome,
@@ -19,7 +19,7 @@ use crate::passkey::{
     select_passkey_in_items,
 };
 use crate::secret::{SecretBytes, SecretString};
-use crate::storage::{AccountRecord, VaultStorage};
+use crate::storage::{AccountRecord, CipherWrite, VaultStorage};
 use crate::vault::codec::{
     build_user_key_verifier, decrypt_cipher, decrypt_folder, encrypt_folder_request,
     encrypt_new_item, encrypt_update_item, profile_to_domain, verify_user_key_against_verifier,
@@ -161,6 +161,53 @@ struct InnerState {
     epoch: u64,
     session_epoch: u64,
     session: SessionState,
+}
+
+#[derive(Clone, Copy)]
+struct SyncGeneration {
+    local_writes: u64,
+    data_version: i64,
+}
+
+struct ItemWrite {
+    epoch: u64,
+    session: SessionEpoch,
+    access: SecretString,
+    refresh: Option<SecretString>,
+    pending: CipherWrite,
+}
+
+struct FolderWrite {
+    epoch: u64,
+    session: SessionEpoch,
+    account: AccountRecord,
+    original: Folder,
+    rename: Option<FolderRequest>,
+}
+
+impl FolderWrite {
+    fn key<'a>(&self, state: &'a InnerState) -> Result<&'a UserKey, CoreError> {
+        if state.epoch != self.epoch {
+            return Err(CoreError::SignedOut);
+        }
+        unlocked_key_expecting(state, Some(self.session))
+    }
+
+    async fn submit(
+        &self,
+        client: &VaultwardenClient,
+        token: &SecretString,
+    ) -> Result<Option<Folder>, CoreError> {
+        if let Some(request) = &self.rename {
+            client
+                .update_folder(token, &self.original.id, request)
+                .await
+                .map(Some)
+        } else {
+            client.delete_folder(token, &self.original.id).await?;
+            Ok(None)
+        }
+    }
 }
 
 pub struct VaultEngine {
@@ -547,9 +594,16 @@ impl VaultEngine {
         Ok(())
     }
 
+    fn sync_generation(&self) -> Result<SyncGeneration, CoreError> {
+        Ok(SyncGeneration {
+            local_writes: self.write_generation.load(Ordering::SeqCst),
+            data_version: self.storage.data_version()?,
+        })
+    }
+
     pub async fn sync(&self) -> Result<SyncSummary, CoreError> {
         let (epoch, mut access_token, mut refresh_token) = self.signed_in_tokens()?;
-        let generation = self.write_generation.load(Ordering::SeqCst);
+        let generation = self.sync_generation()?;
         let revision = self
             .read_remote_revision(epoch, &mut access_token, &mut refresh_token)
             .await?;
@@ -559,7 +613,7 @@ impl VaultEngine {
 
     pub async fn sync_if_changed(&self) -> Result<SyncIfChangedOutcome, CoreError> {
         let (epoch, mut access_token, mut refresh_token) = self.signed_in_tokens()?;
-        let generation = self.write_generation.load(Ordering::SeqCst);
+        let generation = self.sync_generation()?;
         let revision = self
             .read_remote_revision(epoch, &mut access_token, &mut refresh_token)
             .await?;
@@ -604,7 +658,7 @@ impl VaultEngine {
     async fn sync_with_revision(
         &self,
         epoch: u64,
-        generation: u64,
+        generation: SyncGeneration,
         access_token: SecretString,
         refresh_token: Option<SecretString>,
         revision: Option<i64>,
@@ -623,13 +677,17 @@ impl VaultEngine {
         if guard.epoch != epoch || matches!(guard.session, SessionState::SignedOut) {
             return Err(CoreError::SignedOut);
         }
-        if self.write_generation.load(Ordering::SeqCst) != generation {
+        if self.write_generation.load(Ordering::SeqCst) != generation.local_writes {
             return Err(CoreError::Conflict(
                 "a local change completed while syncing; sync again".to_owned(),
             ));
         }
-        self.storage
-            .apply_sync(&sync_response, synced_at_ms, revision)?;
+        self.storage.apply_sync_at_version(
+            &sync_response,
+            synced_at_ms,
+            revision,
+            generation.data_version,
+        )?;
         if let Some(profile) = &sync_response.profile {
             match &mut guard.session {
                 SessionState::Locked { account, .. } | SessionState::Unlocked { account, .. } => {
@@ -756,39 +814,80 @@ impl VaultEngine {
         decrypt_folder(&folder, user_key)
     }
 
+    fn prepare_item_write(
+        &self,
+        state: &InnerState,
+        id: Option<&str>,
+        destination: Option<&str>,
+    ) -> Result<ItemWrite, CoreError> {
+        let (access, refresh) = unlocked_tokens(state)?;
+        let pending =
+            self.storage
+                .prepare_cipher_write(signed_in_account(state)?, id, destination)?;
+        Ok(ItemWrite {
+            epoch: state.epoch,
+            session: SessionEpoch(state.session_epoch),
+            access,
+            refresh,
+            pending,
+        })
+    }
+
+    async fn refresh_for_item_write(&self, write: &ItemWrite) -> Result<SecretString, CoreError> {
+        let validate = || {
+            let guard = self.read_state()?;
+            unlocked_key_expecting(&guard, Some(write.session))?;
+            self.storage.require_cipher_write(&write.pending)
+        };
+        validate()?;
+        let token = self
+            .refresh_access_token(write.epoch, write.refresh.clone())
+            .await?;
+        validate()?;
+        Ok(token)
+    }
+
+    fn commit_item_write(
+        &self,
+        write: ItemWrite,
+        response: Cipher,
+    ) -> Result<VaultItem, CoreError> {
+        let guard = self.read_state()?;
+        if guard.epoch != write.epoch {
+            return Err(CoreError::SignedOut);
+        }
+        self.record_local_write();
+        let saved = self.storage.save_cipher_response(write.pending, response)?;
+        let key = unlocked_key_expecting(&guard, Some(write.session))?;
+        decrypt_cipher(&saved, key)
+    }
+
     pub async fn create_item(
         &self,
         item: &NewVaultItem,
         expected_epoch: Option<SessionEpoch>,
     ) -> Result<VaultItem, CoreError> {
-        let (epoch, access_token, refresh_token, request) = {
+        let (write, request) = {
             let guard = self.read_state()?;
             let user_key = unlocked_key_expecting(&guard, expected_epoch)?;
-            let (access_token, refresh_token) = unlocked_tokens(&guard)?;
+            let write = self.prepare_item_write(&guard, None, item.folder_id.as_deref())?;
             let mut req = encrypt_new_item(item, user_key)?;
             if req.encrypted_for.is_none() {
                 req.encrypted_for = unlocked_user_id(&guard);
             }
-            (guard.epoch, access_token, refresh_token, req)
+            (write, req)
         };
 
-        let created = match self.client.create_cipher(&access_token, &request).await {
+        let created = match self.client.create_cipher(&write.access, &request).await {
             Ok(cipher) => cipher,
-            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
-                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
+            Err(CoreError::Auth(_)) if write.refresh.is_some() => {
+                let refreshed = self.refresh_for_item_write(&write).await?;
                 self.client.create_cipher(&refreshed, &request).await?
             }
             Err(err) => return Err(err),
         };
 
-        let guard = self.read_state()?;
-        if guard.epoch != epoch {
-            return Err(CoreError::SignedOut);
-        }
-        self.storage.upsert_cipher(&created)?;
-        self.record_local_write();
-        let user_key = unlocked_key(&guard)?;
-        decrypt_cipher(&created, user_key)
+        self.commit_item_write(write, created)
     }
 
     pub async fn update_item(
@@ -796,14 +895,12 @@ impl VaultEngine {
         item: &VaultItem,
         expected_epoch: Option<SessionEpoch>,
     ) -> Result<VaultItem, CoreError> {
-        let (epoch, access_token, refresh_token, request) = {
+        let (write, request) = {
             let guard = self.read_state()?;
             let user_key = unlocked_key_expecting(&guard, expected_epoch)?;
-            let (access_token, refresh_token) = unlocked_tokens(&guard)?;
-            let existing = self
-                .storage
-                .get_cipher(&item.id)?
-                .ok_or_else(|| CoreError::NotFound(format!("cipher {} not found", item.id)))?;
+            let write =
+                self.prepare_item_write(&guard, Some(&item.id), item.folder_id.as_deref())?;
+            let existing = write.pending.original()?;
 
             if existing.revision_date != item.revision_date {
                 return Err(CoreError::Conflict(
@@ -811,21 +908,21 @@ impl VaultEngine {
                 ));
             }
 
-            let mut req: CipherRequest = encrypt_update_item(&existing, item, user_key)?;
+            let mut req: CipherRequest = encrypt_update_item(existing, item, user_key)?;
             if req.encrypted_for.is_none() {
                 req.encrypted_for = unlocked_user_id(&guard);
             }
-            (guard.epoch, access_token, refresh_token, req)
+            (write, req)
         };
 
         let updated = match self
             .client
-            .update_cipher(&access_token, &item.id, &request)
+            .update_cipher(&write.access, &item.id, &request)
             .await
         {
             Ok(cipher) => cipher,
-            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
-                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
+            Err(CoreError::Auth(_)) if write.refresh.is_some() => {
+                let refreshed = self.refresh_for_item_write(&write).await?;
                 self.client
                     .update_cipher(&refreshed, &item.id, &request)
                     .await
@@ -834,14 +931,7 @@ impl VaultEngine {
             Err(err) => return Err(map_conflict_error(err)),
         };
 
-        let guard = self.read_state()?;
-        if guard.epoch != epoch {
-            return Err(CoreError::SignedOut);
-        }
-        self.storage.upsert_cipher(&updated)?;
-        self.record_local_write();
-        let user_key = unlocked_key(&guard)?;
-        decrypt_cipher(&updated, user_key)
+        self.commit_item_write(write, updated)
     }
 
     pub async fn soft_delete_item(
@@ -883,43 +973,29 @@ impl VaultEngine {
         item_id: &str,
         expected_epoch: Option<SessionEpoch>,
     ) -> Result<VaultItem, CoreError> {
-        let (epoch, access_token, refresh_token) = {
+        let write = {
             let guard = self.read_state()?;
             let _ = unlocked_key_expecting(&guard, expected_epoch)?;
-            let (access_token, refresh_token) = unlocked_tokens(&guard)?;
-            if self.storage.get_cipher(item_id)?.is_none() {
-                return Err(CoreError::NotFound(format!("cipher {item_id} not found")));
-            }
-            (guard.epoch, access_token, refresh_token)
+            self.prepare_item_write(&guard, Some(item_id), None)?
         };
 
-        let restored = match self.client.restore_cipher(&access_token, item_id).await {
+        let restored = match self.client.restore_cipher(&write.access, item_id).await {
             Ok(cipher) => cipher,
-            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
-                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
+            Err(CoreError::Auth(_)) if write.refresh.is_some() => {
+                let refreshed = self.refresh_for_item_write(&write).await?;
                 self.client.restore_cipher(&refreshed, item_id).await?
             }
             Err(err) => return Err(err),
         };
 
-        let guard = self.read_state()?;
-        if guard.epoch != epoch {
-            return Err(CoreError::SignedOut);
-        }
-
         let cipher = if let Some(cipher) = restored {
-            self.storage.upsert_cipher(&cipher)?;
             cipher
         } else {
-            self.storage.clear_cipher_deleted(item_id)?;
-            self.storage
-                .get_cipher(item_id)?
-                .ok_or_else(|| CoreError::NotFound(format!("cipher {item_id} not found")))?
+            let mut cipher = write.pending.original()?.clone();
+            cipher.deleted_date = None;
+            cipher
         };
-        self.record_local_write();
-
-        let user_key = unlocked_key(&guard)?;
-        decrypt_cipher(&cipher, user_key)
+        self.commit_item_write(write, cipher)
     }
 
     pub async fn delete_item(
@@ -985,6 +1061,160 @@ impl VaultEngine {
         self.record_local_write();
         let user_key = unlocked_key(&guard)?;
         decrypt_folder(&created, user_key)
+    }
+
+    pub async fn rename_folder(
+        &self,
+        folder: &VaultFolder,
+        name: &str,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<VaultFolder, CoreError> {
+        self.change_folder(folder, Some(name), expected_epoch)
+            .await?
+            .ok_or_else(|| {
+                CoreError::Serialization("missing renamed folder; sync again".to_owned())
+            })
+    }
+
+    pub async fn delete_folder(
+        &self,
+        folder: &VaultFolder,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<(), CoreError> {
+        self.change_folder(folder, None, expected_epoch)
+            .await
+            .map(drop)
+    }
+
+    fn prepare_folder_write(
+        &self,
+        folder: &VaultFolder,
+        name: Option<&str>,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<(FolderWrite, SecretString, Option<SecretString>), CoreError> {
+        let guard = self.read_state()?;
+        let key = unlocked_key_expecting(&guard, expected_epoch)?;
+        let (access, refresh) = unlocked_tokens(&guard)?;
+        let account = signed_in_account(&guard)?;
+        if account.server_url.as_deref() != Some(server_identity(self.client.base_url()).as_str()) {
+            return Err(CoreError::SignedOut);
+        }
+        let id = folder.id.as_str();
+        if matches!(id, "" | "." | "..")
+            || id.trim() != id
+            || id.contains(['/', '\\'])
+            || id.chars().any(char::is_control)
+        {
+            return Err(CoreError::InvalidInput("invalid folder ID".to_owned()));
+        }
+        let original = self.storage.folder_for_write(account, id)?;
+        if decrypt_folder(&original, key)? != *folder {
+            return Err(CoreError::Conflict("folder changed; sync again".to_owned()));
+        }
+        let rename = if let Some(name) = name {
+            let mut request = encrypt_folder_request(name, key)?;
+            request.extra.clone_from(&original.extra);
+            Some(request)
+        } else {
+            None
+        };
+        let write = FolderWrite {
+            epoch: guard.epoch,
+            session: SessionEpoch(guard.session_epoch),
+            account: account.clone(),
+            original,
+            rename,
+        };
+        Ok((write, access, refresh))
+    }
+
+    fn require_current_folder(&self, write: &FolderWrite) -> Result<(), CoreError> {
+        let guard = self.read_state()?;
+        write.key(&guard)?;
+        if self
+            .storage
+            .folder_for_write(&write.account, &write.original.id)?
+            != write.original
+        {
+            return Err(CoreError::Conflict("folder changed; sync again".to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn change_folder(
+        &self,
+        folder: &VaultFolder,
+        name: Option<&str>,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<Option<VaultFolder>, CoreError> {
+        let (write, access, refresh) = self.prepare_folder_write(folder, name, expected_epoch)?;
+        let response = match write.submit(&self.client, &access).await {
+            Err(CoreError::Auth(_)) if refresh.is_some() => {
+                self.require_current_folder(&write)?;
+                let token = self.refresh_access_token(write.epoch, refresh).await?;
+                self.require_current_folder(&write)?;
+                write.submit(&self.client, &token).await
+            }
+            result => result,
+        };
+        let guard = self.read_state()?;
+        if guard.epoch != write.epoch {
+            return Err(CoreError::SignedOut);
+        }
+        let mut updated = match response {
+            Ok(value) => value,
+            Err(CoreError::Serialization(_)) => {
+                self.record_local_write();
+                return Err(CoreError::Serialization(
+                    "invalid folder response; sync again".to_owned(),
+                ));
+            }
+            Err(error) => return Err(map_conflict_error(error)),
+        };
+        self.record_local_write();
+        let key = write.key(&guard)?;
+        let result = if let Some(saved) = &mut updated {
+            if saved.id != folder.id {
+                return Err(CoreError::Conflict(
+                    "unexpected folder ID; sync again".to_owned(),
+                ));
+            }
+            if saved.object.is_none() {
+                saved.object.clone_from(&write.original.object);
+            }
+            if saved.creation_date.is_none() {
+                saved
+                    .creation_date
+                    .clone_from(&write.original.creation_date);
+            }
+            for (field, value) in &write.original.extra {
+                saved
+                    .extra
+                    .entry(field.clone())
+                    .or_insert_with(|| value.clone());
+            }
+            let renamed = decrypt_folder(saved, key).map_err(|_| {
+                CoreError::Serialization("unreadable folder response; sync again".to_owned())
+            })?;
+            if Some(renamed.name.as_str()) != name.map(str::trim) {
+                return Err(CoreError::Conflict(
+                    "unexpected folder name; sync again".to_owned(),
+                ));
+            }
+            Some(renamed)
+        } else {
+            None
+        };
+        self.storage
+            .commit_folder_change(&write.account, &write.original, updated.as_ref())
+            .map_err(|error| match error {
+                CoreError::SignedOut => CoreError::SignedOut,
+                CoreError::Storage(_) => {
+                    CoreError::Storage("folder changed on server; sync again".to_owned())
+                }
+                _ => CoreError::Conflict("folder changed on server; sync again".to_owned()),
+            })?;
+        Ok(result)
     }
 
     pub fn list_passkeys_for_rp(
@@ -1153,6 +1383,15 @@ fn decrypt_readable_cipher(
             | CoreError::NotFound(_)
             | CoreError::InvalidMasterPassword),
         ) => Err(err),
+    }
+}
+
+fn signed_in_account(guard: &InnerState) -> Result<&AccountRecord, CoreError> {
+    match &guard.session {
+        SessionState::SignedOut => Err(CoreError::SignedOut),
+        SessionState::Locked { account, .. } | SessionState::Unlocked { account, .. } => {
+            Ok(account)
+        }
     }
 }
 

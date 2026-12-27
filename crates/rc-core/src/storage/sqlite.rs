@@ -90,6 +90,34 @@ pub struct AccountRecord {
     pub server_url: Option<String>,
 }
 
+pub(crate) struct CipherWrite {
+    account: AccountRecord,
+    original: Option<Box<Cipher>>,
+    known_folders: Vec<String>,
+}
+
+impl CipherWrite {
+    pub(crate) fn original(&self) -> Result<&Cipher, CoreError> {
+        self.original
+            .as_deref()
+            .ok_or_else(|| CoreError::NotFound("item not found".to_owned()))
+    }
+
+    fn require_original(&self, conn: &Connection, id: &str) -> Result<(), CoreError> {
+        if self
+            .original
+            .as_ref()
+            .is_some_and(|original| original.id != id)
+            || VaultStorage::read_cipher(conn, id)?.as_ref() != self.original.as_deref()
+        {
+            return Err(CoreError::Conflict(
+                "item changed locally; sync again".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct VaultStorage {
     conn: Mutex<Connection>,
 }
@@ -247,11 +275,31 @@ impl VaultStorage {
         synced_at_ms: i64,
         remote_revision_ms: Option<i64>,
     ) -> Result<(), CoreError> {
+        self.apply_sync_at_version(sync, synced_at_ms, remote_revision_ms, self.data_version()?)
+    }
+
+    pub(crate) fn data_version(&self) -> Result<i64, CoreError> {
+        let conn = self.lock_conn()?;
+        data_version(&conn)
+    }
+
+    pub(crate) fn apply_sync_at_version(
+        &self,
+        sync: &SyncResponse,
+        synced_at_ms: i64,
+        remote_revision_ms: Option<i64>,
+        expected_version: i64,
+    ) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_sqlite()?;
 
+        if data_version(&tx)? != expected_version {
+            return Err(CoreError::Conflict(
+                "another connection modified the vault while syncing; sync again".to_owned(),
+            ));
+        }
         save_sync_meta(&tx, sync, synced_at_ms, remote_revision_ms)?;
         if let Some(profile) = &sync.profile {
             update_account_from_profile(&tx, profile)?;
@@ -388,6 +436,10 @@ impl VaultStorage {
 
     pub fn get_cipher(&self, id: &str) -> Result<Option<Cipher>, CoreError> {
         let conn = self.lock_conn()?;
+        Self::read_cipher(&conn, id)
+    }
+
+    fn read_cipher(conn: &Connection, id: &str) -> Result<Option<Cipher>, CoreError> {
         let raw = conn
             .query_row(
                 "SELECT payload_json FROM ciphers WHERE id = ?1",
@@ -402,6 +454,88 @@ impl VaultStorage {
 
     pub fn upsert_cipher(&self, cipher: &Cipher) -> Result<(), CoreError> {
         let conn = self.lock_conn()?;
+        Self::write_cipher(&conn, cipher)
+    }
+
+    pub(crate) fn prepare_cipher_write(
+        &self,
+        account: &AccountRecord,
+        id: Option<&str>,
+        destination: Option<&str>,
+    ) -> Result<CipherWrite, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_sqlite()?;
+        require_account(&tx, account)?;
+        let original = if let Some(id) = id {
+            let item = Self::read_cipher(&tx, id)?
+                .ok_or_else(|| CoreError::NotFound("item not found".to_owned()))?;
+            Some(Box::new(item))
+        } else {
+            None
+        };
+        let source = original.as_ref().and_then(|item| item.folder_id.as_deref());
+        let known_folders = tx
+            .prepare("SELECT id FROM folders WHERE id IN (?1, ?2)")
+            .map_sqlite()?
+            .query_map(params![source, destination], |row| row.get(0))
+            .map_sqlite()?
+            .collect::<Result<Vec<String>, _>>()
+            .map_sqlite()?;
+        tx.commit().map_sqlite()?;
+        Ok(CipherWrite {
+            account: account.clone(),
+            original,
+            known_folders,
+        })
+    }
+
+    pub(crate) fn require_cipher_write(&self, write: &CipherWrite) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_sqlite()?;
+        require_account(&tx, &write.account)?;
+        if let Some(original) = &write.original {
+            write.require_original(&tx, &original.id)?;
+        }
+        for folder in &write.known_folders {
+            if !folder_exists(&tx, folder)? {
+                return Err(CoreError::Conflict(
+                    "item folder was removed; sync again".to_owned(),
+                ));
+            }
+        }
+        tx.commit().map_sqlite()
+    }
+
+    pub(crate) fn save_cipher_response(
+        &self,
+        mut write: CipherWrite,
+        mut cipher: Cipher,
+    ) -> Result<Cipher, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_sqlite()?;
+        require_account(&tx, &write.account)?;
+        for folder in &write.known_folders {
+            if folder_exists(&tx, folder)? {
+                continue;
+            }
+            if let Some(original) = &mut write.original
+                && original.folder_id.as_ref() == Some(folder)
+            {
+                original.folder_id = None;
+            }
+            if cipher.folder_id.as_ref() == Some(folder) {
+                cipher.folder_id = None;
+            }
+        }
+        write.require_original(&tx, &cipher.id)?;
+        Self::write_cipher(&tx, &cipher)?;
+        tx.commit().map_sqlite()?;
+        Ok(cipher)
+    }
+
+    fn write_cipher(conn: &Connection, cipher: &Cipher) -> Result<(), CoreError> {
         let payload_json = serde_json::to_string(cipher).map_json()?;
         conn.execute(
             "INSERT INTO ciphers (
@@ -487,6 +621,10 @@ impl VaultStorage {
 
     pub fn get_folder(&self, id: &str) -> Result<Option<Folder>, CoreError> {
         let conn = self.lock_conn()?;
+        Self::read_folder(&conn, id)
+    }
+
+    fn read_folder(conn: &Connection, id: &str) -> Result<Option<Folder>, CoreError> {
         let raw = conn
             .query_row(
                 "SELECT payload_json FROM folders WHERE id = ?1",
@@ -514,6 +652,68 @@ impl VaultStorage {
         Ok(())
     }
 
+    pub(crate) fn folder_for_write(
+        &self,
+        account: &AccountRecord,
+        id: &str,
+    ) -> Result<Folder, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_sqlite()?;
+        require_account(&tx, account)?;
+        let folder = Self::read_folder(&tx, id)?;
+        tx.commit().map_sqlite()?;
+        folder.ok_or_else(|| CoreError::NotFound("folder not found".to_owned()))
+    }
+
+    pub(crate) fn commit_folder_change(
+        &self,
+        account: &AccountRecord,
+        original: &Folder,
+        renamed: Option<&Folder>,
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_sqlite()?;
+        require_account(&tx, account)?;
+        if Self::read_folder(&tx, &original.id)?.as_ref() != Some(original) {
+            return Err(CoreError::Conflict(
+                "folder changed locally; sync again".to_owned(),
+            ));
+        }
+
+        let changed = if let Some(folder) = renamed {
+            let payload = serde_json::to_string(folder).map_json()?;
+            tx.execute(
+                "UPDATE folders SET revision_date = ?1, payload_json = ?2 WHERE id = ?3",
+                params![folder.revision_date, payload, original.id],
+            )
+            .map_sqlite()?
+        } else {
+            let deleted = tx
+                .execute("DELETE FROM folders WHERE id = ?1", params![original.id])
+                .map_sqlite()?;
+            tx.execute(
+                "UPDATE ciphers SET folder_id = NULL,
+                 payload_json = json_set(payload_json, '$.folderId', NULL) WHERE folder_id = ?1",
+                params![original.id],
+            )
+            .map_sqlite()?;
+            deleted
+        };
+        if changed != 1 {
+            return Err(CoreError::Conflict(
+                "folder not updated; sync again".to_owned(),
+            ));
+        }
+        tx.execute(
+            "UPDATE sync_meta SET remote_revision_ms = NULL, remote_revision_sync_at_ms = NULL",
+            [],
+        )
+        .map_sqlite()?;
+        tx.commit().map_sqlite()
+    }
+
     pub fn clear_all(&self) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -523,6 +723,41 @@ impl VaultStorage {
         tx.commit().map_sqlite()?;
         Ok(())
     }
+}
+
+fn data_version(conn: &Connection) -> Result<i64, CoreError> {
+    conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+        .map_sqlite()
+}
+
+fn folder_exists(conn: &Connection, id: &str) -> Result<bool, CoreError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1)",
+        params![id],
+        |row| row.get(0),
+    )
+    .map_sqlite()
+}
+
+fn require_account(conn: &Connection, account: &AccountRecord) -> Result<(), CoreError> {
+    let valid = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM account_state
+             WHERE id = 1 AND user_id IS ?1 AND email = ?2
+             AND server_url IS ?3 AND encrypted_user_key = ?4)",
+            params![
+                account.user_id,
+                account.email,
+                account.server_url,
+                account.encrypted_user_key
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_sqlite()?;
+    if !valid {
+        return Err(CoreError::SignedOut);
+    }
+    Ok(())
 }
 
 fn clear_all_tables(conn: &Connection) -> Result<(), CoreError> {

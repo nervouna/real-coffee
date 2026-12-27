@@ -471,6 +471,8 @@ final class iOSAutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Senda
     func restoreItem(id: String, expectedEpoch: UInt64?) throws -> FfiVaultItem { throw FfiError.VaultLocked }
     func deleteItem(id: String, expectedEpoch: UInt64?) throws { throw FfiError.VaultLocked }
     func createFolder(name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
+    func renameFolder(folder: FfiVaultFolder, name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
+    func deleteFolder(folder: FfiVaultFolder, expectedEpoch: UInt64?) throws { throw FfiError.VaultLocked }
 
     func createPasskey(request: FfiCreatePasskeyRequest, expectedEpoch: UInt64?) throws -> FfiCreatePasskeyOutcome {
         try withLock {

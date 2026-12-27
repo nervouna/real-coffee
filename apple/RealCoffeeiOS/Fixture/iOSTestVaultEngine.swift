@@ -354,6 +354,30 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    func renameFolder(folder: FfiVaultFolder, name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder {
+        try withLock {
+            try requireUnlocked()
+            guard let index = storedFolders.firstIndex(of: folder) else {
+                throw FfiError.Conflict(message: "stale folder")
+            }
+            storedFolders[index].name = name
+            return storedFolders[index]
+        }
+    }
+
+    func deleteFolder(folder: FfiVaultFolder, expectedEpoch: UInt64?) throws {
+        try withLock {
+            try requireUnlocked()
+            guard let index = storedFolders.firstIndex(of: folder) else {
+                throw FfiError.Conflict(message: "stale folder")
+            }
+            storedFolders.remove(at: index)
+            for index in storedItems.indices where storedItems[index].folderId == folder.id {
+                storedItems[index].folderId = nil
+            }
+        }
+    }
+
     func createFolder(name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder {
         try withLock {
             try requireUnlocked()
