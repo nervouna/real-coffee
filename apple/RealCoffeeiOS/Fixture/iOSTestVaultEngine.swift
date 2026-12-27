@@ -231,6 +231,8 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    func peerDataVersion() -> Int64? { 1 }
+
     func listAllItems() throws -> [FfiVaultItem] {
         try withLock {
             try requireUnlocked()

@@ -39,6 +39,17 @@ private func readPasteboardString(_ pasteboard: TestPasteboard) -> String? {
 final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     private let lockState = NSLock()
 
+    static func sshItem(_ id: String) -> FfiVaultItem {
+        FfiVaultItem(
+            id: id, organizationId: nil, folderId: nil, cipherType: .sshKey, name: id,
+            notes: nil, favorite: false, reprompt: nil, fields: [], login: nil,
+            secureNote: nil, card: nil, identity: nil,
+            sshKey: FfiVaultSshKey(publicKey: nil, keyFingerprint: nil),
+            passwordHistory: [], collectionIds: [], revisionDate: nil, creationDate: nil, deletedDate: nil
+        )
+    }
+
+    var sshPrivateKeyGate: OneShotGate?
     var currentStatus: FfiVaultStatus = .signedOut
     var storedProfile: FfiVaultProfile?
     var storedLastSyncAtMs: Int64?
@@ -401,7 +412,8 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func sshPrivateKey(id: String, expectedEpoch: UInt64?) throws -> String? {
-        try withLock {
+        sshPrivateKeyGate?.pass()
+        return try withLock {
             sshPrivateKeyExpectedEpochs.append(expectedEpoch)
             try requireUnlocked()
             try requireSessionEpoch(expectedEpoch)
@@ -1000,6 +1012,7 @@ struct VaultStoreTests {
             try? FileManager.default.removeItem(at: tempDir)
         }
         let engine = MockVaultEngine()
+        engine.storedItems = [MockVaultEngine.sshItem("ssh"), MockVaultEngine.sshItem("other")]
         engine.storedSshPrivateKeys = ["ssh": "ssh-private-key-material"]
         let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir)
         _ = try await store.signIn(
@@ -1020,6 +1033,101 @@ struct VaultStoreTests {
             try await store.sshPrivateKey(forItemId: "ssh")
         }
         #expect(engine.sshPrivateKeyExpectedEpochs.count == 2)
+    }
+
+    @Test
+    @MainActor
+    func aPeerWriteBeforeThePrivateReadRequiresANewPublishedTarget() async throws {
+        let directory = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = makeTestPasteboard()
+        defer { releaseTestPasteboard(board) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: board, tempDir: directory)
+        engine.storedItems.append(MockVaultEngine.sshItem("ssh"))
+        try store.reloadItemsFromSharedStorage()
+        let before = try #require(store.itemVersion(for: "ssh"))
+        engine.storedSshPrivateKeys["ssh"] = UUID().uuidString
+        engine.peerVersion = 2
+        let rejected = (try? await store.sshPrivateKey(forItemId: "ssh")) == nil
+        #expect(rejected)
+        #expect(engine.sshPrivateKeyExpectedEpochs.isEmpty)
+        let after = try #require(store.itemVersion(for: "ssh"))
+        #expect(before != after)
+        let recovered = try await store.sshPrivateKey(forItemId: "ssh") != nil
+        #expect(recovered)
+        engine.peerVersion = nil
+        let unknown = (try? await store.sshPrivateKey(forItemId: "ssh")) == nil
+        #expect(unknown)
+        #expect(engine.sshPrivateKeyExpectedEpochs.count == 1)
+    }
+
+    @Test(arguments: ["peer", "sync", "mutation", "reload"])
+    @MainActor
+    func aDelayedPrivateReadCannotOutliveItsEvidence(_ change: String) async throws {
+        let directory = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = makeTestPasteboard()
+        defer { releaseTestPasteboard(board) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: board, tempDir: directory)
+        engine.storedItems.append(MockVaultEngine.sshItem("ssh"))
+        engine.storedSshPrivateKeys["ssh"] = UUID().uuidString
+        try store.reloadItemsFromSharedStorage()
+        let gate = OneShotGate()
+        defer { gate.open() }
+        engine.sshPrivateKeyGate = gate
+        let read = Task { (try? await store.sshPrivateKey(forItemId: "ssh")) != nil }
+        try await gate.waitUntilEntered()
+        switch change {
+        case "peer":
+            engine.peerVersion = 2
+            engine.storedSshPrivateKeys["ssh"] = UUID().uuidString
+        case "sync":
+            _ = try await store.refreshIfChanged()
+        case "mutation":
+            _ = try await store.createFolder(name: "Other")
+        default:
+            try store.reloadItemsFromSharedStorage()
+        }
+        gate.open()
+        let escaped = await read.value
+        #expect(!escaped)
+        let recovered = try await store.sshPrivateKey(forItemId: "ssh") != nil
+        #expect(recovered)
+    }
+
+    @Test
+    @MainActor
+    func noPrivateReadDuringTheGapBetweenEngineSyncAndPublication() async throws {
+        let directory = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = makeTestPasteboard()
+        defer { releaseTestPasteboard(board) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: board, tempDir: directory)
+        engine.storedItems.append(MockVaultEngine.sshItem("ssh"))
+        try store.reloadItemsFromSharedStorage()
+        let before = try #require(store.itemVersion(for: "ssh"))
+        engine.serverItems = engine.storedItems
+        engine.storedSshPrivateKeys["ssh"] = UUID().uuidString
+        let gate = OneShotGate()
+        defer { gate.open() }
+        engine.holdNextListFolders(at: gate)
+        let refresh = Task { try await store.refreshIfChanged() }
+        try await gate.waitUntilEntered()
+        #expect(store.itemVersion(for: "ssh") == before)
+        let rejected = (try? await store.sshPrivateKey(forItemId: "ssh")) == nil
+        #expect(rejected)
+        #expect(engine.sshPrivateKeyExpectedEpochs.isEmpty)
+        gate.open()
+        #expect(try await refresh.value)
+        let after = try #require(store.itemVersion(for: "ssh"))
+        #expect(after != before)
+        let recovered = try await store.sshPrivateKey(forItemId: "ssh") != nil
+        #expect(recovered)
+        engine.peerVersion = 2
+        let changed = try await store.refreshIfChanged()
+        #expect(!changed)
+        let peer = try #require(store.itemVersion(for: "ssh"))
+        #expect(peer != after)
     }
 
     @Test

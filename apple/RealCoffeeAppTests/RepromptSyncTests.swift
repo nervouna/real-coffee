@@ -245,6 +245,36 @@ struct RepromptSyncTests {
     }
 
     @Test
+    func aPeerReplacementBeforeSshCopyExpiresApprovalAndLeavesTheClipboardEmpty() async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        var item = TestFixtures.sshKey(id: "ssh", name: "Key")
+        item.reprompt = 1
+        harness.engine.storedItems = [item]
+        let store = harness.store
+        try store.reloadItemsFromSharedStorage()
+        let model = VaultSplitViewModel()
+        model.selectedItemId = item.id
+        model.repromptPassword = harness.engine.expectedMasterPassword
+        let first = await model.submitRepromptPassword(for: item, store: store)
+        #expect(first)
+        harness.engine.storedSshPrivateKeys[item.id] = UUID().uuidString
+        harness.engine.peerVersion = 2
+        let copied = await model.copySshPrivateKey(of: item, store: store)
+        let empty = harness.pasteboard.string(forType: .string) == nil
+        let invalidated = !model.isRevealed(item, store: store)
+        #expect(!copied)
+        #expect(empty)
+        #expect(invalidated)
+        #expect(harness.engine.sshPrivateKeyCallCount == 0)
+        model.repromptPassword = harness.engine.expectedMasterPassword
+        let fresh = await model.submitRepromptPassword(for: item, store: store)
+        #expect(fresh)
+        let visible = await model.revealSshPrivateKey(of: item, store: store)
+        #expect(visible)
+    }
+
+    @Test
     func anIsolatedEditOfAnotherItemLeavesAnOpenSshDraftUsable() async throws {
         for requiresApproval in [false, true] {
             let harness = try await signedIn()
@@ -269,6 +299,11 @@ struct RepromptSyncTests {
             var other = harness.engine.storedItems[1]
             other.favorite.toggle()
             _ = try await store.updateItem(other)
+            #expect(access.canReadFields)
+            #expect(draft.state(for: access, in: store) == .current)
+            harness.engine.reportsUnchanged = true
+            let refreshed = try await store.refreshIfChanged()
+            #expect(!refreshed)
             #expect(access.canReadFields)
             #expect(draft.state(for: access, in: store) == .current)
             harness.engine.peerVersion = 2

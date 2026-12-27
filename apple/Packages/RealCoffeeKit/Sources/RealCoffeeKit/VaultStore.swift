@@ -63,8 +63,18 @@ private struct PendingTrashMove {
 
 struct ItemReadWitness: Equatable, Sendable {
     let engine: ObjectIdentifier
+    let engineEpoch: UInt64
     let peerVersion: Int64
+
+    init?(engine: any FfiVaultEngineProtocol) {
+        guard let epoch = try? engine.sessionEpoch(), let version = engine.peerDataVersion() else { return nil }
+        self.engine = ObjectIdentifier(engine)
+        engineEpoch = epoch
+        peerVersion = version
+    }
 }
+
+private struct ChangedPrivateKeySource: Error {}
 
 private final class ItemReadClock: @unchecked Sendable {
     private let lock = NSLock()
@@ -74,13 +84,10 @@ private final class ItemReadClock: @unchecked Sendable {
         from engine: any FfiVaultEngineProtocol
     ) throws -> (stamp: UInt64, items: [FfiVaultItem], witness: ItemReadWitness?) {
         try lock.withLock {
-            let before = engine.peerDataVersion()
+            let before = ItemReadWitness(engine: engine)
             let items = try engine.listAllItems()
-            let after = engine.peerDataVersion()
-            var witness: ItemReadWitness?
-            if let before, before == after {
-                witness = ItemReadWitness(engine: ObjectIdentifier(engine), peerVersion: before)
-            }
+            let after = ItemReadWitness(engine: engine)
+            let witness = before == after ? before : nil
             stamp &+= 1
             return (stamp, items, witness)
         }
@@ -219,6 +226,7 @@ public final class VaultStore {
     private enum ItemPublication {
         case optimistic
         case refresh
+        case unchangedCheck
         case localWrite(itemId: String?)
     }
 
@@ -1233,7 +1241,11 @@ public final class VaultStore {
                 refreshRun = nil
             }
         }
-        return try await performSync(recordsUserActivity: false, adoptsStoredSession: true) { engine in
+        return try await performSync(
+            recordsUserActivity: false,
+            adoptsStoredSession: true,
+            unchanged: { !$0 }
+        ) { engine in
             if case .synced = try engine.syncIfChanged() {
                 return true
             }
@@ -1242,12 +1254,17 @@ public final class VaultStore {
     }
 
     private func performSync(recordsUserActivity: Bool) async throws -> FfiSyncSummary {
-        try await performSync(recordsUserActivity: recordsUserActivity, adoptsStoredSession: false) { try $0.sync() }
+        try await performSync(
+            recordsUserActivity: recordsUserActivity,
+            adoptsStoredSession: false,
+            unchanged: { _ in false }
+        ) { try $0.sync() }
     }
 
     private func performSync<Outcome: Sendable>(
         recordsUserActivity: Bool,
         adoptsStoredSession: Bool,
+        unchanged: (Outcome) -> Bool,
         _ operation: @escaping @Sendable (any FfiVaultEngineProtocol) throws -> Outcome
     ) async throws -> Outcome {
         guard !syncInProgress else {
@@ -1255,6 +1272,10 @@ public final class VaultStore {
         }
         let epoch = sessionEpoch
         let session = accountSession
+        let previousWitness = confirmedWitness
+        let stamp = confirmedItemsStamp
+        let mutation = mutationSequence
+        let startedAlone = mutationsInFlight == 0
         syncInProgress = true
         confirmedWitness = nil
         let activeEngine: any FfiVaultEngineProtocol
@@ -1315,7 +1336,10 @@ public final class VaultStore {
         profile = result.profile
         lastSyncAt = result.lastSyncAt
         if let snapshot = result.snapshot, status == .unlocked {
-            applyUnlockedSnapshot(snapshot)
+            let isolatedCheck = unchanged(result.summary) && startedAlone
+                && mutation == mutationSequence && stamp == confirmedItemsStamp
+                && previousWitness != nil && previousWitness == snapshot.witness
+            applyUnlockedSnapshot(snapshot, source: isolatedCheck ? .unchangedCheck : .refresh)
             await syncCredentialIdentitiesIfUnlocked()
             if recordsUserActivity {
                 recordUserActivity()
@@ -1423,18 +1447,42 @@ public final class VaultStore {
 
     public func sshPrivateKey(forItemId id: String) async throws -> String? {
         let activeEngine = try requireUnlockedEngine()
-        let engineEpoch = try activeEngine.sessionEpoch()
+        guard let version = itemVersion(for: id), publishedItem(for: id)?.cipherType == .sshKey else { return nil }
+        guard !syncInProgress, mutationsInFlight == 0 else {
+            throw FfiError.Conflict(message: "The vault is updating. Try again.")
+        }
+        let mutation = mutationSequence
+        let syncCount = completedSyncCount
         let epoch = sessionEpoch
         let generation = sessionGeneration
-        let key = try await runSessionBound {
-            try generation.require(epoch)
-            return try activeEngine.sshPrivateKey(id: id, expectedEpoch: engineEpoch)
+        do {
+            guard let witness = confirmedWitness else { throw ChangedPrivateKeySource() }
+            let key = try await runSessionBound { () -> String? in
+                try generation.require(epoch)
+                guard ItemReadWitness(engine: activeEngine) == witness else { throw ChangedPrivateKeySource() }
+                let result = Result { try activeEngine.sshPrivateKey(id: id, expectedEpoch: witness.engineEpoch) }
+                guard ItemReadWitness(engine: activeEngine) == witness else { throw ChangedPrivateKeySource() }
+                return try result.get()
+            }
+            guard epoch == sessionEpoch, status == .unlocked else {
+                throw status == .signedOut ? FfiError.SignedOut : FfiError.VaultLocked
+            }
+            guard !Task.isCancelled, engine === activeEngine, itemVersion(for: id) == version else { return nil }
+            guard !syncInProgress, completedSyncCount == syncCount,
+                  mutationsInFlight == 0, mutationSequence == mutation
+            else { throw FfiError.Conflict(message: "The vault changed during the request. Try again.") }
+            guard confirmedWitness == witness, ItemReadWitness(engine: activeEngine) == witness else {
+                throw ChangedPrivateKeySource()
+            }
+            recordUserActivity()
+            return key
+        } catch is ChangedPrivateKeySource {
+            if engine === activeEngine, itemVersion(for: id) == version, !syncInProgress, mutationsInFlight == 0 {
+                confirmedWitness = nil
+                try reloadItemsFromSharedStorage()
+            }
+            return nil
         }
-        guard epoch == sessionEpoch, status == .unlocked else {
-            throw status == .signedOut ? FfiError.SignedOut : FfiError.VaultLocked
-        }
-        recordUserActivity()
-        return key
     }
 
     @discardableResult
@@ -1923,6 +1971,8 @@ public final class VaultStore {
             return previous == current ? .unchanged : .content
         case .refresh:
             return classifyItemChange(previous: previous, current: current, authoritative: true)
+        case .unchangedCheck:
+            return classifyItemChange(previous: previous, current: current, authoritative: false)
         case .localWrite(let itemId):
             return classifyItemChange(previous: previous, current: current, authoritative: current.id == itemId)
         }

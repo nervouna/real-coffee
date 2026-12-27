@@ -368,8 +368,13 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    var reportsUnchanged = false
+
     func syncIfChanged() throws -> FfiSyncIfChangedOutcome {
-        .synced(summary: try sync())
+        if reportsUnchanged {
+            return .unchanged(checkedAtMs: 1_765_000_000_000)
+        }
+        return .synced(summary: try sync())
     }
 
     func lastSyncAtMs() throws -> Int64? {
