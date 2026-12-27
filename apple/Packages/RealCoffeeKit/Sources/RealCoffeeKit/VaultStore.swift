@@ -102,7 +102,6 @@ public final class VaultStore {
     public private(set) var status: VaultStatus = .signedOut
     public private(set) var items: [FfiVaultItem] = []
     public private(set) var deletedItems: [FfiVaultItem] = []
-    public private(set) var itemCollectionGeneration: UInt64 = 0
     public private(set) var folders: [FfiVaultFolder] = []
     public private(set) var profile: FfiVaultProfile?
     public private(set) var lastSyncAt: Date?
@@ -185,6 +184,13 @@ public final class VaultStore {
         sessionGeneration.current
     }
 
+    public func itemGeneration(for id: String) -> UInt64? {
+        guard let index = itemGenerations.index(forKey: id) else { return nil }
+        let entry = itemGenerations[index]
+        guard entry.key.utf8.elementsEqual(id.utf8) else { return nil }
+        return entry.value
+    }
+
     public var canUnlockWithBiometrics: Bool {
         status == .locked
             && isBiometricUnlockEnabled
@@ -228,6 +234,8 @@ public final class VaultStore {
     @ObservationIgnored private var accountSession: UInt64 = 0
     private let sessionGeneration = SessionGeneration()
     private nonisolated static let itemReads = ItemReadClock()
+    private var itemGenerations: [String: UInt64] = [:]
+    @ObservationIgnored private var lastItemGeneration: UInt64 = 0
     @ObservationIgnored private var confirmedItemsStamp: UInt64 = 0
     @ObservationIgnored private var confirmedSnapshotStamp: UInt64 = 0
     @ObservationIgnored private var confirmedItems: [FfiVaultItem] = []
@@ -1760,10 +1768,38 @@ public final class VaultStore {
         setItemCollections(active: active, trashed: trashed)
     }
 
+    private static func samePublishedItem(_ lhs: FfiVaultItem, _ rhs: FfiVaultItem) -> Bool {
+        lhs == rhs
+            && lhs.name.utf8.elementsEqual(rhs.name.utf8)
+            && (lhs.notes ?? "").utf8.elementsEqual((rhs.notes ?? "").utf8)
+            && (lhs.login?.password ?? "").utf8.elementsEqual((rhs.login?.password ?? "").utf8)
+    }
+
     private func setItemCollections(active: [FfiVaultItem], trashed: [FfiVaultItem]) {
-        if items != active || deletedItems != trashed {
-            itemCollectionGeneration &+= 1
+        var next: [String: UInt64] = [:]
+        var seen = Set<String>()
+
+        for (previous, incoming) in [(items, active), (deletedItems, trashed)] where !incoming.isEmpty {
+            var positions: [String: Int] = [:]
+            for (index, item) in previous.enumerated() {
+                positions[item.id] = index
+            }
+            for item in incoming where !item.id.isEmpty {
+                guard seen.insert(item.id).inserted else {
+                    next.removeValue(forKey: item.id)
+                    continue
+                }
+                if let index = positions[item.id], let generation = itemGeneration(for: item.id),
+                   Self.samePublishedItem(previous[index], item) {
+                    next[item.id] = generation
+                } else {
+                    lastItemGeneration &+= 1
+                    next[item.id] = lastItemGeneration
+                }
+            }
         }
+
+        itemGenerations = next
         items = active
         deletedItems = trashed
     }

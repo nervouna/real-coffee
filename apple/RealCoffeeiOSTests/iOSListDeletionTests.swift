@@ -214,6 +214,35 @@ struct iOSListDeletionTests {
     }
 
     @Test(arguments: [false, true])
+    func unrelatedEditsAndReorderingPreserveTheIntendedDeletion(queued: Bool) async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = iOSListDeletion()
+        let split = VaultSplitViewModel()
+        let item = try #require(store.deletedItems.first)
+        let request = try #require(model.stage(item, in: store))
+        let presentation = model.presentation(for: request, in: store)
+        let task = queued ? model.confirm(request, in: store, using: split) : nil
+        #expect((task != nil) == queued)
+
+        harness.engine.storedItems[1].name = "Edited neighbor"
+        harness.engine.storedItems.reverse()
+        try store.reloadItemsFromSharedStorage()
+        #expect(request.name(in: store) == item.name)
+        if let task {
+            await task.value
+        } else {
+            #expect(presentation.wrappedValue)
+            let confirmed = try #require(model.confirm(request, in: store, using: split))
+            await confirmed.value
+        }
+        #expect(harness.engine.deleteItemCallCount == 1)
+        #expect(store.deletedItems.map(\.id) == ["second"])
+        #expect(store.deletedItems.first?.name == "Edited neighbor")
+    }
+
+    @Test(arguments: [false, true])
     func revisionChangesInvalidatePresentedAndQueuedActions(queued: Bool) async throws {
         let harness = try await signedIn()
         defer { harness.cleanup() }

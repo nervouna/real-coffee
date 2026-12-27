@@ -1539,41 +1539,136 @@ struct VaultStoreTests {
 
     @Test
     @MainActor
-    func itemCollectionGenerationTracksOnlyChangesToPublishedItems() async throws {
+    func itemGenerationsSurviveReorderingAndTrackOnlyChangedRows() async throws {
         let tempDir = makeStoreTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let pasteboard = makeTestPasteboard()
         defer { releaseTestPasteboard(pasteboard) }
-        let engine = MockVaultEngine()
-        engine.storedItems = [makeLoginItem(id: "item", name: "Login", username: nil, password: nil)]
-        let store = makeStore(engine: engine, pasteboard: pasteboard, tempDir: tempDir)
-        let initial = store.itemCollectionGeneration
-        _ = try await store.signIn(
-            baseUrl: "https://vault.example",
-            email: "alice@example.com",
-            masterPassword: engine.expectedMasterPassword
-        )
-        let active = store.itemCollectionGeneration
-        #expect(active == initial + 1)
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        let first = try #require(store.itemGeneration(for: "first"))
+        let active = try #require(store.itemGeneration(for: "active"))
+        let trashed = try #require(store.itemGeneration(for: "trashed"))
         _ = try await store.sync()
-        #expect(store.itemCollectionGeneration == active)
-        engine.storedItems[0].favorite = true
+        #expect(store.itemGeneration(for: "active") == active)
+        engine.storedItems.reverse()
         try store.reloadItemsFromSharedStorage()
-        #expect(store.itemCollectionGeneration == active + 1)
+        #expect(store.itemGeneration(for: "first") == first)
+        #expect(store.itemGeneration(for: "active") == active)
+        #expect(store.itemGeneration(for: "trashed") == trashed)
 
-        engine.storedItems[0].deletedDate = "2026-12-01T00:00:00Z"
+        let index = try #require(engine.storedItems.firstIndex { $0.id == "active" })
+        engine.storedItems[index].favorite.toggle()
         try store.reloadItemsFromSharedStorage()
-        #expect(store.itemCollectionGeneration == active + 2)
-        engine.storedItems[0].notes = "Changed"
-        try store.reloadItemsFromSharedStorage()
-        #expect(store.itemCollectionGeneration == active + 3)
-        try store.reloadItemsFromSharedStorage()
-        #expect(store.itemCollectionGeneration == active + 3)
+        let changed = try #require(store.itemGeneration(for: "active"))
+        #expect(changed != active)
+        #expect(store.itemGeneration(for: "first") == first)
+        #expect(store.itemGeneration(for: "trashed") == trashed)
 
         try await store.lock()
-        #expect(store.itemCollectionGeneration == active + 4)
+        #expect(store.itemGeneration(for: "active") == nil)
+        #expect(store.itemGeneration(for: "trashed") == nil)
+        try await store.unlockWithPassword(engine.expectedMasterPassword)
+        let unlocked = try #require(store.itemGeneration(for: "active"))
+        #expect(unlocked != changed)
         try await store.signOut()
-        #expect(store.itemCollectionGeneration == active + 4)
+        #expect(store.itemGeneration(for: "active") == nil)
+    }
+
+    @Test
+    @MainActor
+    func optimisticMovesInvalidateOnlyTheMovingItemBeforeTheEngineAnswers() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        let active = try #require(store.itemGeneration(for: "active"))
+        let first = try #require(store.itemGeneration(for: "first"))
+
+        let trashGate = OneShotGate()
+        defer { trashGate.open() }
+        engine.softDeleteGate = trashGate
+        let move = Task { try await store.softDeleteItem(id: "active") }
+        try await trashGate.waitUntilEntered()
+        let moving = try #require(store.itemGeneration(for: "active"))
+        #expect(moving != active)
+        #expect(store.itemGeneration(for: "first") == first)
+        trashGate.open()
+        try await move.value
+
+        let trashed = try #require(store.itemGeneration(for: "active"))
+        let restoreGate = OneShotGate()
+        defer { restoreGate.open() }
+        engine.restoreGate = restoreGate
+        let restore = Task { try await store.restoreItem(id: "active") }
+        try await restoreGate.waitUntilEntered()
+        let restoring = try #require(store.itemGeneration(for: "active"))
+        #expect(restoring != trashed)
+        #expect(restoring != active)
+        #expect(store.itemGeneration(for: "first") == first)
+        restoreGate.open()
+        _ = try await restore.value
+        #expect(store.itemGeneration(for: "first") == first)
+    }
+
+    @Test
+    @MainActor
+    func duplicateIDsHaveNoGenerationUntilUniquenessIsRestored() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        let item = try #require(engine.storedItems.first)
+        let original = try #require(store.itemGeneration(for: item.id))
+        var duplicate = item
+        duplicate.deletedDate = "2026-12-01T00:00:00Z"
+        engine.storedItems.append(duplicate)
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.itemGeneration(for: item.id) == nil)
+        engine.storedItems.append(item)
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.itemGeneration(for: item.id) == nil)
+        engine.storedItems.removeLast(2)
+        try store.reloadItemsFromSharedStorage()
+        let restored = try #require(store.itemGeneration(for: item.id))
+        #expect(restored != original)
+    }
+
+    @Test
+    @MainActor
+    func itemGenerationsDistinguishExactIDNameNotesAndPasswordBytes() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        let composed = "\u{e9}"
+        let decomposed = "e\u{301}"
+        var item = makeLoginItem(id: composed, name: composed, username: nil, password: composed)
+        item.notes = composed
+        engine.storedItems = [item]
+        try store.reloadItemsFromSharedStorage()
+        let original = try #require(store.itemGeneration(for: composed))
+        #expect(store.itemGeneration(for: decomposed) == nil)
+
+        engine.storedItems[0].name = decomposed
+        try store.reloadItemsFromSharedStorage()
+        let renamed = try #require(store.itemGeneration(for: composed))
+        #expect(renamed != original)
+        engine.storedItems[0].notes = decomposed
+        try store.reloadItemsFromSharedStorage()
+        let edited = try #require(store.itemGeneration(for: composed))
+        #expect(edited != renamed)
+        engine.storedItems[0].login?.password = decomposed
+        try store.reloadItemsFromSharedStorage()
+        let changed = try #require(store.itemGeneration(for: composed))
+        #expect(changed != edited)
+        engine.storedItems[0].id = decomposed
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.itemGeneration(for: composed) == nil)
+        let replaced = try #require(store.itemGeneration(for: decomposed))
+        #expect(replaced != changed)
     }
 
     @Test
