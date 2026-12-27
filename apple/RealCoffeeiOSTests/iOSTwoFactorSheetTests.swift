@@ -35,9 +35,11 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         XCTAssertTrue(auth.twoFactorCode.isEmpty)
         try await capture(window, state: "empty")
 
+        let challengeEpoch = harness.store.sessionEpoch
         entry.insertText("9a9 9-99")
         try await waitUntil { auth.twoFactorCode == "99999" }
         XCTAssertNil(harness.engine.lastTwoFactorCode)
+        XCTAssertEqual(harness.store.sessionEpoch, challengeEpoch)
         entry.insertText("9")
         do {
             defer {
@@ -53,7 +55,9 @@ final class iOSTwoFactorSheetTests: XCTestCase {
                     "emptyField=\(emptyField) focused=\(focused) enabled=\(enabled) sameField=\(sameField)")
             }
             try await waitUntil {
-                auth.errorMessage != nil && self.field(in: window)?.isFirstResponder == true
+                guard let current = self.field(in: window) else { return false }
+                return auth.errorMessage != nil && current.isFirstResponder &&
+                    auth.twoFactorCode.isEmpty && current.text == ""
             }
         }
         XCTAssertEqual(auth.errorMessage, "invalid 2FA code")
@@ -61,6 +65,7 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         XCTAssertTrue(auth.twoFactorCode.isEmpty)
         XCTAssertEqual(field(in: window)?.text, "")
         XCTAssertEqual(harness.store.status, .signedOut)
+        XCTAssertEqual(harness.store.sessionEpoch, challengeEpoch &+ 1)
         try await capture(window, state: "rejected")
 
         sheet.selectProvider(.email)
@@ -75,6 +80,7 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         XCTAssertNil(auth.errorMessage)
         XCTAssertEqual(harness.engine.lastTwoFactorCode, "123456")
         XCTAssertEqual(harness.engine.syncCallCount, 1)
+        XCTAssertEqual(harness.store.sessionEpoch, challengeEpoch &+ 2)
     }
 
     @MainActor

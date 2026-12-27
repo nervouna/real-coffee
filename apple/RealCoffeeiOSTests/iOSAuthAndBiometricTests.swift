@@ -295,10 +295,10 @@ struct iOSAuthAndBiometricTests {
             store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults
         )
         auth.twoFactorCode = "12345"
-        let incomplete = iOSTwoFactorSubmission(auth)
+        let incomplete = iOSTwoFactorSubmission(auth, store: harness.store)
         #expect(incomplete == nil)
         auth.twoFactorCode = "123456"
-        let queuedSubmission = iOSTwoFactorSubmission(auth)
+        let queuedSubmission = iOSTwoFactorSubmission(auth, store: harness.store)
         let queued = try #require(queuedSubmission)
         auth.errorMessage = "Previous attempt"
         sheet.selectProvider(.email)
@@ -315,7 +315,7 @@ struct iOSAuthAndBiometricTests {
         await queued.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
         #expect(harness.engine.lastTwoFactorCode == nil)
 
-        let cancelledSubmission = iOSTwoFactorSubmission(auth)
+        let cancelledSubmission = iOSTwoFactorSubmission(auth, store: harness.store)
         let cancelled = try #require(cancelledSubmission)
         auth.cancelTwoFactor()
         await cancelled.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
@@ -340,7 +340,7 @@ struct iOSAuthAndBiometricTests {
         auth.twoFactorCode = "123456"
         let originalServer = auth.serverUrl
         let originalEmail = auth.email
-        let firstAttempt = iOSTwoFactorSubmission(auth)
+        let firstAttempt = iOSTwoFactorSubmission(auth, store: harness.store)
         let differentAccount = try #require(firstAttempt)
         auth.email = "bob@example.com"
         await differentAccount.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
@@ -350,7 +350,7 @@ struct iOSAuthAndBiometricTests {
 
         auth.email = originalEmail
         auth.twoFactorCode = "123456"
-        let secondAttempt = iOSTwoFactorSubmission(auth)
+        let secondAttempt = iOSTwoFactorSubmission(auth, store: harness.store)
         let differentServer = try #require(secondAttempt)
         auth.serverUrl = "https://other.example"
         await differentServer.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
@@ -360,7 +360,7 @@ struct iOSAuthAndBiometricTests {
 
         auth.serverUrl = originalServer
         auth.twoFactorCode = "123456"
-        let thirdAttempt = iOSTwoFactorSubmission(auth)
+        let thirdAttempt = iOSTwoFactorSubmission(auth, store: harness.store)
         let dismissed = try #require(thirdAttempt)
         signIn.twoFactorPresentation.wrappedValue = false
         let shouldRefocus = await dismissed.perform(
@@ -372,6 +372,44 @@ struct iOSAuthAndBiometricTests {
         #expect(auth.twoFactorChallenge == nil)
         #expect(auth.twoFactorCode.isEmpty)
         #expect(auth.errorMessage == nil)
+        #expect(harness.store.status == .signedOut)
+    }
+
+    @Test
+    @MainActor
+    func queuedTwoFactorSubmissionExpiresEvenWhenTheChallengeAndCodeRepeat() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.requireTwoFactorOnFirstSignIn = true
+        let auth = AuthViewModel()
+        auth.email = "alice@example.com"
+        auth.masterPassword = harness.engine.expectedMasterPassword
+        await auth.signIn(store: harness.store)
+        auth.twoFactorCode = "999999"
+        let previousSubmission = iOSTwoFactorSubmission(auth, store: harness.store)
+        let previous = try #require(previousSubmission)
+        auth.cancelTwoFactor()
+
+        await auth.signIn(store: harness.store)
+        auth.twoFactorCode = "999999"
+        let epoch = harness.store.sessionEpoch
+        await previous.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
+        #expect(harness.store.sessionEpoch == epoch)
+        #expect(harness.engine.lastTwoFactorCode == nil)
+
+        let currentSubmission = iOSTwoFactorSubmission(auth, store: harness.store)
+        let current = try #require(currentSubmission)
+        let rejected = await current.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
+        #expect(rejected)
+        #expect(auth.twoFactorCode.isEmpty)
+        #expect(auth.errorMessage != nil)
+
+        auth.twoFactorCode = "999999"
+        let reused = await current.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
+        #expect(!reused)
+        let rejectedEpoch = epoch &+ 1
+        #expect(harness.store.sessionEpoch == rejectedEpoch)
+        #expect(!auth.twoFactorCode.isEmpty)
         #expect(harness.store.status == .signedOut)
     }
 
@@ -390,10 +428,10 @@ struct iOSAuthAndBiometricTests {
         #expect(auth.isTwoFactorSheetPresented)
 
         auth.twoFactorCode = "123456"
-        let readySubmission = iOSTwoFactorSubmission(auth)
+        let readySubmission = iOSTwoFactorSubmission(auth, store: harness.store)
         let attempt = try #require(readySubmission)
         auth.isLoading = true
-        let busy = iOSTwoFactorSubmission(auth)
+        let busy = iOSTwoFactorSubmission(auth, store: harness.store)
         #expect(busy == nil)
         await attempt.perform(store: harness.store, authViewModel: auth, userDefaults: harness.userDefaults)
         #expect(harness.store.status == .signedOut)

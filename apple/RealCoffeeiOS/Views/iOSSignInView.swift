@@ -226,6 +226,7 @@ struct iOSSignInView: View {
 }
 
 struct iOSTwoFactorSubmission {
+    private let epoch: UInt64
     private let serverUrl: String
     private let email: String
     private let challenge: FfiTwoFactorChallenge
@@ -233,10 +234,11 @@ struct iOSTwoFactorSubmission {
     private let code: String
 
     @MainActor
-    init?(_ auth: AuthViewModel) {
+    init?(_ auth: AuthViewModel, store: VaultStore) {
         guard auth.isTwoFactorSheetPresented, !auth.isLoading, let challenge = auth.twoFactorChallenge else {
             return nil
         }
+        epoch = store.sessionEpoch
         serverUrl = auth.serverUrl
         email = auth.email
         self.challenge = challenge
@@ -250,7 +252,8 @@ struct iOSTwoFactorSubmission {
     @MainActor
     @discardableResult
     func perform(store: VaultStore, authViewModel: AuthViewModel, userDefaults: UserDefaults) async -> Bool {
-        guard let current = Self(authViewModel) else { return false }
+        guard !Task.isCancelled, store.sessionEpoch == epoch,
+              let current = Self(authViewModel, store: store) else { return false }
         guard current.challenge == challenge, current.provider == provider, current.code == code else {
             return false
         }
@@ -342,7 +345,6 @@ struct iOSTwoFactorChallengeSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         codeEntry
-                            .disabled(isSubmitting)
                         if let errorMessage = authViewModel.errorMessage {
                             Text(errorMessage)
                                 .font(.callout)
@@ -388,7 +390,7 @@ struct iOSTwoFactorChallengeSheet: View {
                             Text("Verify")
                         }
                     }
-                    .disabled(isSubmitting || iOSTwoFactorSubmission(authViewModel) == nil)
+                    .disabled(isSubmitting || iOSTwoFactorSubmission(authViewModel, store: store) == nil)
                 }
             }
             .onAppear { codeFocused = true }
@@ -430,6 +432,7 @@ struct iOSTwoFactorChallengeSheet: View {
             field
                 .font(.system(.title3, design: .monospaced))
                 .textFieldStyle(.roundedBorder)
+                .disabled(isSubmitting)
         }
     }
 
@@ -461,7 +464,7 @@ struct iOSTwoFactorChallengeSheet: View {
     }
 
     private func submitTwoFactor() {
-        guard !submissionQueued, let attempt = iOSTwoFactorSubmission(authViewModel) else { return }
+        guard !submissionQueued, let attempt = iOSTwoFactorSubmission(authViewModel, store: store) else { return }
         submissionQueued = true
         Task {
             let shouldRefocus = await attempt.perform(
