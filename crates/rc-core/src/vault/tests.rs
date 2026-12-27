@@ -2103,7 +2103,7 @@ async fn website_icons_require_the_unlocked_account_client_and_storage_to_agree(
     );
     engine.sign_out().unwrap();
     assert!(!matches(url, email, "user-42"));
-    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
 }
 
 #[tokio::test]
