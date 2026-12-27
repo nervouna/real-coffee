@@ -340,90 +340,6 @@ def finish_app(result, nodes, model, code, console, width):
     return code
 
 
-def report_detail_failure(result, output):
-    def summary(*query):
-        process = subprocess.run(
-            ["xcrun", "xcresulttool", "get", *query, "--path", result],
-            capture_output=True, timeout=30,
-        )
-        if process.returncode:
-            return {}
-        try:
-            data = json.loads(process.stdout)
-        except ValueError:
-            return {}
-        return data if isinstance(data, dict) else {}
-
-    def outcome(data):
-        value = str(data.get("result", data.get("status", ""))).lower()
-        if value in ("succeeded", "success", "passed", "failed", "cancelled", "unknown"):
-            return value
-        return "unavailable"
-
-    build = summary("build-results")
-    tests = summary("test-results", "summary")
-    console = re.sub(r"\x1b\[[0-9;]*m", "", output.decode(errors="replace"))
-    launch = "unconfirmed"
-    if tests.get("totalTestCount") or re.search(r"Test (Suite|Case) '.*' started", console):
-        launch = "observed"
-    elif build.get("errors") or outcome(build) == "failed" or "Testing cancelled because the build failed" in console:
-        launch = "blocked-by-build"
-    print(f"Detail build={outcome(build)} tests={outcome(tests)} launch={launch}")
-
-    targets = ("RealCoffeeiOSAutoFillTests", "RealCoffeeiOSAutoFill", "RealCoffeeiOSUITests",
-               "RealCoffeeiOSTests", "RealCoffeeiOS", "RealCoffeeKit", "RealCoffeeFFI")
-    sources = ("iOSItemDetailTapTests.swift", "iOSItemDetailLayoutTests.swift", "iOSItemDetailView.swift",
-               "iOSDetailAccess.swift", "iOSDetailRowMenuModifier.swift", "iOSLargeTypeView.swift",
-               "iOSItemDetailLayout.swift", "iOSUITestFixture.swift", "MoveToTrashConfirmation.swift",
-               "VaultSplitViewModel.swift")
-    categories = (
-        "cannot convert", "ambiguous", "cannot infer", "cannot find", "cannot be used", "has no member",
-        "is inaccessible", "unavailable", "could not be inferred", "no exact matches", "does not conform",
-        "missing argument", "extra argument", "must precede", "initialization", "cannot be referenced",
-        "cannot be mutated", "type-check", "main actor", "nonisolated", "Sendable", "escaping closure",
-        "must be initialized", "requires explicit", "macro expansion", "cannot assign", "immutable",
-        "must be unwrapped", "requires that", "mismatched", "cannot call", "invalid", "redeclara",
-        "must be declared", "expected", "unresolved", "conflicting", "linker command failed",
-        "Undefined symbols", "failed to launch", "failed to install", "failed to build", "timed out",
-        "crash", "SwiftCompile", "SwiftEmitModule", "SwiftDriver", "signal", "segmentation fault",
-        "Stack dump", "SmallVector", "swift-frontend", "failed to produce diagnostic", "submit a bug report",
-        "SILGen", "constraint solver", "nonzero exit code", "unable to boot", "early exit", "unexpected exit",
-        "abort", "terminated", "swift runtime", "bad access", "unable to run", "never began", "not executable",
-        "failed to initialize", "not launched", "fatal error", "compiler error", "unable to load", "could not load",
-        "failed to load", "unexpectedly exited", "disconnected", "test runner", "failed to start", "lost connection",
-        "test bundle", "code signature", "library not loaded", "symbol not found", "disk space", "assertion",
-        "XCTAssertEqual", "XCTAssertTrue", "XCTAssertFalse", "XCTUnwrap", "expectation failed", "test host",
-        "watchdog", "killed", "denied", "destination", "permission", "not found", "not supported", "incompatible",
-    )
-    messages = set()
-
-    def record(stage, text):
-        target = next((name for name in targets if name in text), "unknown")
-        source = next((name for name in sources if name in text), "unknown")
-        if source != "unknown":
-            match = re.search(re.escape(source) + r"(?::|#(?:[^ ]*?&)?StartingLineNumber=)([0-9]{1,6})", text)
-            if match:
-                source += ":" + match[1]
-        hits = [category for category in categories if category.lower() in text.lower()]
-        messages.add(f"Detail stage={stage} target={target} source={source} category={','.join(hits) or 'unknown'}")
-
-    for error in build.get("errors") or []:
-        record("build", str(error))
-    for failure in tests.get("testFailures") or []:
-        record("test", str(failure))
-    for line in console.splitlines():
-        if re.search(r"Stack dump|SmallVector|submit a bug report|While (evaluating|running|type-checking|emitting)", line, re.I):
-            record("compiler", line)
-        if re.search(r"error:|crashed|signal [0-9]|unexpected|in expansion of macro|timed out|dyld\[", line, re.I):
-            record("console", line)
-    for marker in ("Testing failed:", "The following build commands failed:"):
-        for line in console.partition(marker)[2].split("** TEST FAILED **")[0].splitlines():
-            if line.strip():
-                record("action", line)
-    for message in sorted(messages)[:40]:
-        print(message)
-
-
 def run_tests(command, phone, model, expected=None, *, hosted=False):
     code = 0
     try:
@@ -443,8 +359,6 @@ def run_tests(command, phone, model, expected=None, *, hosted=False):
                 with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                     print("kit_command_passed=true", file=output)
             if code and expected is not None:
-                if hosted and primary and os.environ.get("GITHUB_HEAD_REF") == "528-item-detail":
-                    report_detail_failure(result, process.stdout)
                 locations = re.findall(rb"iOSGeneratorStableLayoutTests\.swift:(\d{1,5}):(?:\d+:)? error:", process.stdout)
                 for line in sorted(set(locations)):
                     print(f"Generator diagnostic at {GENERATOR}.swift:{int(line)}")

@@ -339,8 +339,12 @@ extension iOSItemDetailTapTests {
             XCTAssertFalse(app.buttons[name].exists)
         }
         for value in ["avery.chen", "vK9#mQ2$xL7!pR4&wZ8^nB3*", "https://northwind.example"] {
-            let exposes = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", value, value)
-            XCTAssertFalse(app.descendants(matching: .any).matching(exposes).firstMatch.exists)
+            let elements = app.descendants(matching: XCUIElement.ElementType.any)
+            let matches = elements.matching(
+                NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", value, value)
+            )
+            let exposed = matches.firstMatch.exists
+            XCTAssertFalse(exposed)
         }
         XCTAssertFalse(date("Updated ").exists)
         XCTAssertFalse(date("Created ").exists)
