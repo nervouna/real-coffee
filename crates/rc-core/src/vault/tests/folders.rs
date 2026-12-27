@@ -242,7 +242,7 @@ async fn a_delayed_rename_cannot_recreate_the_deleted_folder() {
     wait_for_request(&guard, pending.as_mut()).await;
     engine.delete_folder(&target, None).await.unwrap();
     assert!(pending.await.is_err());
-    assert!(engine.list_folders().unwrap().is_empty());
+    assert_eq!(engine.list_folders().unwrap().len(), 0);
     assert!(engine.get_item(LOGIN).unwrap().folder_id.is_none());
 }
 
@@ -336,7 +336,7 @@ async fn sync_in_flight_cannot_restore_a_folder_removed_on_either_connection() {
         let writer = if use_peer { &peer } else { &engine };
         writer.delete_folder(&target, None).await.unwrap();
         assert!(matches!(sync.await, Err(CoreError::Conflict(_))));
-        assert!(engine.list_folders().unwrap().is_empty());
+        assert_eq!(engine.list_folders().unwrap().len(), 0);
         assert!(engine.get_item(LOGIN).unwrap().folder_id.is_none());
     }
 }
@@ -421,7 +421,7 @@ async fn changes_of_session_invalidate_a_successful_late_reply() {
         if logout {
             engine.sign_out().unwrap();
             assert!(matches!(pending.await, Err(CoreError::SignedOut)));
-            assert!(engine.storage().list_ciphers().unwrap().is_empty());
+            assert_eq!(engine.storage().list_ciphers().unwrap().len(), 0);
         } else {
             relock(&engine);
             assert!(matches!(pending.await, Err(CoreError::VaultLocked)));
@@ -644,7 +644,7 @@ async fn a_delayed_item_assignment_cannot_land_in_a_peer_account() {
     replacement.user_id = Some("new-account".to_owned());
     peer.commit_sign_in(&replacement, None, true).unwrap();
     assert!(matches!(pending.await, Err(CoreError::SignedOut)));
-    assert!(peer.list_ciphers().unwrap().is_empty());
+    assert_eq!(peer.list_ciphers().unwrap().len(), 0);
 }
 
 #[tokio::test]
