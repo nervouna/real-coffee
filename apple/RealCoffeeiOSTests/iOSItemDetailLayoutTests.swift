@@ -46,7 +46,8 @@ struct iOSItemDetailLayoutTests {
         model.openVaultItemId = id
         model.openItemDetail(id: id)
         let item = try #require(model.selectedItem(in: store))
-        return iOSDetailAccess(store: store, splitViewModel: model, item: item, showsVaultItem: true)
+        let access = iOSDetailAccess(store: store, splitViewModel: model, item: item, showsVaultItem: true)
+        return try #require(access)
     }
 
     @Test
@@ -59,7 +60,8 @@ struct iOSItemDetailLayoutTests {
         let gated = try select("gated", in: model, store: store)
         #expect(!gated.canReadFields)
         model.repromptPassword = "MasterPassword!2026"
-        #expect(await model.submitRepromptPassword(for: gated.item, store: store))
+        let gatedItem = try #require(gated.item)
+        #expect(await model.submitRepromptPassword(for: gatedItem, store: store))
         #expect(gated.canReadFields)
         let largeType = try #require(gated.largeTypeAction("password"))
         largeType()
@@ -77,7 +79,8 @@ struct iOSItemDetailLayoutTests {
         #expect(!reopened.canReadFields)
         #expect(!other.canReadFields)
         model.repromptPassword = "MasterPassword!2026"
-        #expect(await model.submitRepromptPassword(for: reopened.item, store: store))
+        let current = try #require(reopened.item)
+        #expect(await model.submitRepromptPassword(for: current, store: store))
         #expect(reopened.canReadFields)
         largeType()
         #expect(model.presentedLargeType(store: store) == nil)
@@ -96,7 +99,7 @@ struct iOSItemDetailLayoutTests {
         let detail = try select("other", in: model, store: store)
         let largeType = try #require(detail.largeTypeAction("password"))
         let trash = try #require(detail.requestTrash())
-        var updated = detail.item
+        var updated = try #require(detail.item)
         updated.reprompt = 1
         updated.login?.password = "replacement"
         _ = try await store.updateItem(updated)
@@ -119,7 +122,8 @@ struct iOSItemDetailLayoutTests {
         let access = try select(id, in: model, store: store)
         if id == "gated" {
             model.repromptPassword = "MasterPassword!2026"
-            #expect(await model.submitRepromptPassword(for: access.item, store: store))
+            let current = try #require(access.item)
+            #expect(await model.submitRepromptPassword(for: current, store: store))
         }
         #expect(access.canReadFields)
         let request = try #require(access.requestTrash())
@@ -144,7 +148,8 @@ struct iOSItemDetailLayoutTests {
         let store = harness.store
         let model = VaultSplitViewModel()
         let first = try select("gated", in: model, store: store)
-        #expect(!model.canEdit(first.item, store: store))
+        let item = try #require(first.item)
+        #expect(!model.canEdit(item, store: store))
         let original = try #require(first.requestTrash())
         let second = try select("other", in: model, store: store)
         #expect(original.confirm(store: store) == nil)
@@ -169,7 +174,7 @@ struct iOSItemDetailLayoutTests {
         let detail = try select("gated", in: model, store: store)
         let stale = try #require(detail.requestTrash())
         let other = try #require(store.items.first { $0.id == "other" })
-        model.requestTrash(other, from: .list)
+        model.requestTrash(other, from: .list, store: store)
         #expect(stale.confirm(store: store) == nil)
         await stale.dismiss().value
         #expect(model.pendingTrash == PendingTrash(id: other.id, name: other.name, origin: .list))
@@ -221,5 +226,143 @@ struct iOSItemDetailLayoutTests {
         #expect(store.items.map(\.id) == ["other"])
         #expect(store.deletedItems.map(\.id) == ["gated"])
         #expect(model.selectedItemId == "other")
+    }
+
+    @Test
+    @MainActor
+    func aQueuedConfirmationCannotFollowARemovedAndRecreatedDetail() async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let model = VaultSplitViewModel()
+        let store = harness.store
+        let detail = try select("gated", in: model, store: store)
+        let confirmation = try #require(detail.requestTrash())
+        let accepted = try #require(confirmation.confirm(store: store))
+        let removed = harness.engine.storedItems.removeFirst()
+        try store.reloadItemsFromSharedStorage()
+        harness.engine.storedItems.insert(removed, at: 0)
+        try store.reloadItemsFromSharedStorage()
+        await accepted.value
+        #expect(store.items.count == 2)
+        #expect(store.deletedItems.isEmpty)
+        #expect(!detail.isCurrent)
+        #expect(model.selectedItemId == "gated")
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func aDetailCannotPurgeAnItemUntilTheMoveHasSettled(fails: Bool) async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let model = VaultSplitViewModel()
+        let store = harness.store
+        let original = try select("gated", in: model, store: store)
+        let confirmation = try #require(original.requestTrash())
+        let (signal, entered) = AsyncStream<Bool>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        harness.engine.beforeSoftDelete = {
+            entered.yield(true)
+            guard release.wait(timeout: .now() + 30) == .success else { throw POSIXError(.ETIMEDOUT) }
+            if fails { throw FfiError.Network(message: "Synthetic failure") }
+        }
+        let accepted = try #require(confirmation.confirm(store: store))
+        let completion = Task {
+            defer { entered.finish() }
+            await accepted.value
+        }
+        var iterator = signal.makeAsyncIterator()
+        let held = await iterator.next()
+        try #require(held == true)
+        let detail = try select("gated", in: model, store: store)
+        let item = try #require(detail.item)
+        let deletion = PermanentDeletion()
+        #expect(!detail.scope.canDeletePermanently)
+        let premature = deletion.stage(item, in: store, detail: detail.scope)
+        #expect(premature == nil)
+        #expect(harness.engine.deleteItemCallCount == 0)
+        release.signal()
+        await completion.value
+        let settled = try select("gated", in: model, store: store)
+        if fails {
+            #expect(!settled.scope.canDeletePermanently)
+            #expect(store.deletedItems.isEmpty)
+            #expect(harness.engine.deleteItemCallCount == 0)
+        } else {
+            #expect(settled.scope.canDeletePermanently)
+            let current = try #require(settled.item)
+            let pending = deletion.stage(current, in: store, detail: settled.scope)
+            let request = try #require(pending)
+            let deletionTask = try #require(deletion.confirm(request, in: store, using: model))
+            _ = try select("other", in: model, store: store)
+            await deletionTask.value
+            #expect(harness.engine.deleteItemCallCount == 1)
+            #expect(store.deletedItems.isEmpty)
+            #expect(model.selectedItemId == "other")
+        }
+    }
+
+    @Test
+    @MainActor
+    func navigationRoundTripCannotReviveTheOldDetailBeforeSelectionCatchesUp() async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel()
+        let detail = try select("gated", in: model, store: store)
+        let item = try #require(detail.item)
+        model.repromptPassword = harness.engine.expectedMasterPassword
+        let approved = await model.submitRepromptPassword(for: item, store: store)
+        #expect(approved)
+        let action = try #require(detail.largeTypeAction("password"))
+        let removal = try #require(detail.requestTrash())
+        model.openVaultItemId = "other"
+        #expect(!detail.isCurrent)
+        #expect(!detail.canReadFields)
+        model.openVaultItemId = "gated"
+        #expect(model.selectedItemId == "gated")
+        #expect(!detail.isCurrent)
+        #expect(removal.confirm(store: store) == nil)
+        let current = try select("gated", in: model, store: store)
+        #expect(!current.canReadFields)
+        model.repromptPassword = harness.engine.expectedMasterPassword
+        let fresh = await model.submitRepromptPassword(for: item, store: store)
+        #expect(fresh)
+        action()
+        let absent = model.presentedLargeType(store: store) == nil
+        #expect(absent)
+        #expect(current.canReadFields)
+        #expect(store.deletedItems.isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func metadataRoundTripKeepsApprovalButExpiresRetainedDetailActions() async throws {
+        let harness = try await signedIn()
+        defer { harness.cleanup() }
+        let model = VaultSplitViewModel()
+        let store = harness.store
+        let detail = try select("gated", in: model, store: store)
+        let item = try #require(detail.item)
+        model.repromptPassword = harness.engine.expectedMasterPassword
+        let approved = await model.submitRepromptPassword(for: item, store: store)
+        #expect(approved)
+        let oldMenu = try #require(detail.largeTypeAction("password"))
+        let oldTrash = try #require(detail.requestTrash())
+        for _ in 0..<2 {
+            harness.engine.storedItems[0].favorite.toggle()
+            try store.reloadItemsFromSharedStorage()
+        }
+        let fresh = try select("gated", in: model, store: store)
+        #expect(!detail.canReadFields)
+        #expect(fresh.canReadFields)
+        let unavailable = detail.item == nil
+        #expect(unavailable)
+        oldMenu()
+        let absent = model.presentedLargeType(store: store) == nil
+        #expect(absent)
+        #expect(oldTrash.confirm(store: store) == nil)
+        #expect(detail.requestTrash() == nil)
+        #expect(fresh.requestTrash() != nil)
     }
 }

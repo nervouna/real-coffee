@@ -513,7 +513,7 @@ struct VaultSplitViewModelTests {
         defer { harness.cleanup() }
         let alpha = try #require(harness.store.items.first { $0.id == "a" })
         vm.selectedItemId = "a"
-        vm.requestTrash(alpha, from: .detail)
+        vm.requestTrash(alpha, from: .detail, store: harness.store)
         #expect(vm.pendingTrash == PendingTrash(id: "a", name: "Alpha", origin: .detail))
         #expect(harness.store.items.map(\.id).sorted() == ["a", "b"])
         #expect(vm.selectedItemId == "a")
@@ -527,7 +527,7 @@ struct VaultSplitViewModelTests {
         defer { harness.cleanup() }
         let alpha = try #require(harness.store.items.first { $0.id == "a" })
         vm.selectedItemId = "a"
-        vm.requestTrash(alpha, from: .list)
+        vm.requestTrash(alpha, from: .list, store: harness.store)
         vm.cancelTrash()
         if let pending = vm.takePendingTrash() {
             await vm.softDelete(id: pending.id, store: harness.store)
@@ -546,7 +546,7 @@ struct VaultSplitViewModelTests {
         gate.open()
         let alpha = try #require(harness.store.items.first { $0.id == "a" })
         vm.selectedItemId = "a"
-        vm.requestTrash(alpha, from: .detail)
+        vm.requestTrash(alpha, from: .detail, store: harness.store)
         if let pending = vm.takePendingTrash() {
             await vm.softDelete(id: pending.id, store: harness.store)
         }
@@ -564,8 +564,9 @@ struct VaultSplitViewModelTests {
         gate.open()
         let alpha = try #require(harness.store.items.first { $0.id == "a" })
         let bravo = try #require(harness.store.items.first { $0.id == "b" })
-        vm.requestTrash(alpha, from: .detail)
-        vm.requestTrash(bravo, from: .list)
+        vm.selectedItemId = alpha.id
+        vm.requestTrash(alpha, from: .detail, store: harness.store)
+        vm.requestTrash(bravo, from: .list, store: harness.store)
         #expect(vm.pendingTrash == PendingTrash(id: "b", name: "Bravo", origin: .list))
         if let pending = vm.takePendingTrash() {
             await vm.softDelete(id: pending.id, store: harness.store)
@@ -580,7 +581,8 @@ struct VaultSplitViewModelTests {
         defer { harness.cleanup() }
         gate.open()
         let alpha = try #require(harness.store.items.first { $0.id == "a" })
-        vm.requestTrash(alpha, from: .detail)
+        vm.selectedItemId = alpha.id
+        vm.requestTrash(alpha, from: .detail, store: harness.store)
         let first = vm.takePendingTrash()
         let second = vm.takePendingTrash()
         #expect(first != nil)

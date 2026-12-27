@@ -43,7 +43,7 @@ struct EngineOpenRaceTests {
         opened.storedProfile = signedIn.storedProfile
         opened.storedSessionTokens = signedIn.storedSessionTokens
         opened.storedItems = [login("old")]
-        opened.serverItems = [login("new")]
+        opened.serverItems = [MockVaultEngine.sshItem("new")]
         opened.storedSshPrivateKeys = ["new": "ssh-key-new"]
         return opened
     }

@@ -10,26 +10,42 @@ struct iOSItemDetailContainerView: View {
     var showsVaultItem = false
     @Environment(\.dismiss) private var dismiss
     @State private var isVisible = false
+    @State private var editorMode: ItemEditorMode?
+
+    private var editorBinding: Binding<ItemEditorMode?> {
+        Binding(
+            get: { editorMode },
+            set: { replacement in
+                if editorMode?.draft !== replacement?.draft {
+                    editorMode?.draft.cancel()
+                }
+                editorMode = replacement
+            }
+        )
+    }
 
     private var currentItem: FfiVaultItem? {
-        store.items.first(where: { $0.id == itemId })
-            ?? store.deletedItems.first(where: { $0.id == itemId })
+        store.publishedItem(for: itemId)
     }
 
     var body: some View {
         ZStack {
-            if let item = currentItem {
-                let access = iOSDetailAccess(
-                    store: store,
-                    splitViewModel: splitViewModel,
+            if let item = currentItem,
+               let access = iOSDetailAccess(
+                   store: store,
+                   splitViewModel: splitViewModel,
+                   itemId: itemId,
+                   showsVaultItem: showsVaultItem
+               ), access.isCurrent {
+                iOSItemDetailView(
+                    access: access,
+                    clipboardBanner: clipboardBanner,
                     item: item,
-                    showsVaultItem: showsVaultItem
+                    editorMode: editorBinding
                 )
-                if access.isCurrent {
-                    iOSItemDetailView(access: access, clipboardBanner: clipboardBanner)
-                        .id(access.revealEpoch)
-                }
-            } else {
+                .environment(\.vaultDetailAccess, access.scope)
+                .id(access.scope.target)
+            } else if currentItem == nil {
                 ContentUnavailableView(
                     "Item Unavailable",
                     systemImage: "questionmark.folder",
@@ -37,9 +53,14 @@ struct iOSItemDetailContainerView: View {
                 )
             }
         }
+        .sheet(item: editorBinding, onDismiss: closeIfMissing) { mode in
+            iOSItemEditorSheet(store: store, mode: mode)
+        }
         .onAppear {
             isVisible = true
-            guard store.status == .unlocked, !showsVaultItem || splitViewModel.openVaultItemId == itemId else {
+            guard store.status == .unlocked,
+                  !showsVaultItem || splitViewModel.openVaultItemId?.utf8.elementsEqual(itemId.utf8) == true
+            else {
                 return
             }
             splitViewModel.openItemDetail(id: itemId)
@@ -47,6 +68,7 @@ struct iOSItemDetailContainerView: View {
         }
         .onDisappear {
             isVisible = false
+            guard editorMode == nil else { return }
             if showsVaultItem {
                 splitViewModel.hideItemDetail(id: itemId, store: store)
             } else {
@@ -60,13 +82,17 @@ struct iOSItemDetailContainerView: View {
             keepSelected()
         }
         .onChange(of: currentItem == nil) { _, missing in
-            if missing {
-                if showsVaultItem {
-                    splitViewModel.closeVaultItem(store: store)
-                } else {
-                    dismiss()
-                }
-            }
+            if missing { closeIfMissing() }
+        }
+    }
+
+    private func closeIfMissing() {
+        guard editorMode == nil, currentItem == nil else { return }
+        if showsVaultItem {
+            guard splitViewModel.openVaultItemId?.utf8.elementsEqual(itemId.utf8) == true else { return }
+            splitViewModel.closeVaultItem(store: store)
+        } else if splitViewModel.selectedItemId == nil || splitViewModel.selectedItemId == itemId {
+            dismiss()
         }
     }
 
@@ -82,14 +108,14 @@ struct iOSItemDetailContainerView: View {
 struct iOSItemDetailView: View {
     let access: iOSDetailAccess
     let clipboardBanner: ClipboardBannerController
+    let item: FfiVaultItem
+    @Binding var editorMode: ItemEditorMode?
     @State private var showsBarTitle = false
     @State private var trashRequest: DetailTrashConfirmation?
-    @State private var permanentDelete: iOSDetailAccess?
-    @State private var isEditingStandardItem = false
+    @State private var deletion = PermanentDeletion()
 
     private var store: VaultStore { access.store }
     private var splitViewModel: VaultSplitViewModel { access.splitViewModel }
-    private var item: FfiVaultItem { access.item }
 
     private var isInTrash: Bool {
         item.deletedDate != nil
@@ -114,8 +140,8 @@ struct iOSItemDetailView: View {
                 }
                 if access.canReadFields {
                     fieldSections(iOSItemDetailLayout(item: item))
-                } else {
-                    iOSRepromptGateSection(store: store, splitViewModel: splitViewModel, item: item)
+                } else if access.isCurrent {
+                    iOSRepromptGateSection(store: store, splitViewModel: splitViewModel)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -123,6 +149,8 @@ struct iOSItemDetailView: View {
             .environment(\.detailAccess, access)
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .accessibilityHidden(!access.isCurrent)
+        .onDisappear { splitViewModel.hideSshPrivateKey(for: access.scope.target) }
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
         .detailBarTitle(visible: showsBarTitle)
@@ -130,10 +158,10 @@ struct iOSItemDetailView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if !isInTrash {
                     favoriteButton
-                    if splitViewModel.canEdit(item, store: store) {
+                    if access.canReadFields {
                         Button {
                             guard access.canReadFields else { return }
-                            isEditingStandardItem = true
+                            editorMode = .edit(item, access: access.scope)
                         } label: {
                             Image(systemName: "pencil")
                         }
@@ -141,11 +169,6 @@ struct iOSItemDetailView: View {
                     }
                 }
                 moreMenu
-            }
-        }
-        .sheet(isPresented: $isEditingStandardItem) {
-            if access.canReadFields, splitViewModel.canEdit(item, store: store) {
-                iOSItemEditorSheet(store: store, mode: .edit(item))
             }
         }
         .fullScreenCover(isPresented: Binding(
@@ -159,25 +182,7 @@ struct iOSItemDetailView: View {
             }
         }
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .detail, detailRequest: $trashRequest)
-        .confirmationDialog(
-            "Permanently delete \"\(item.name)\"?",
-            isPresented: Binding(
-                get: { permanentDelete?.isCurrent == true },
-                set: { if !$0 { permanentDelete = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: permanentDelete
-        ) { target in
-            Button("Delete Permanently", role: .destructive) {
-                Task {
-                    guard target.isCurrent, target.item.deletedDate != nil else { return }
-                    await splitViewModel.deletePermanently(id: target.item.id, store: store)
-                }
-            }
-            Button("Cancel", role: ButtonRole.detailConfirmationCancel) {}
-        } message: { _ in
-            Text("This item will be permanently removed and cannot be recovered.")
-        }
+        .modifier(PermanentDeletionDialog(deletion: deletion, store: store, splitViewModel: splitViewModel))
     }
 
     private var favoriteButton: some View {
@@ -207,9 +212,10 @@ struct iOSItemDetailView: View {
                     }
                 }
                 Button("Delete Permanently", systemImage: "trash", role: .destructive) {
-                    guard access.isCurrent else { return }
-                    permanentDelete = access
+                    guard access.isCurrent, access.scope.canDeletePermanently else { return }
+                    deletion.stage(item, in: store, detail: access.scope)
                 }
+                .disabled(!access.scope.canDeletePermanently)
             } else {
                 Button("Move to Trash", systemImage: "trash", role: .destructive) {
                     if let request = access.requestTrash() {
@@ -315,7 +321,7 @@ struct iOSItemDetailView: View {
                     store: store,
                     splitViewModel: splitViewModel,
                     clipboardBanner: clipboardBanner,
-                    item: item
+                    target: access.scope.target
                 )
             )
         case .secureNote, .other:
@@ -461,11 +467,11 @@ private extension View {
     }
 }
 
-private struct iOSRepromptGateSection: View {
+struct iOSRepromptGateSection: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
-    let item: FfiVaultItem
-    @Environment(\.detailAccess) private var access
+    @Environment(\.vaultDetailAccess) private var access
+    @State private var password = ""
     @FocusState private var isPasswordFocused: Bool
     @State private var biometryType = iOSRepromptGateSection.deviceBiometryType()
 
@@ -473,8 +479,8 @@ private struct iOSRepromptGateSection: View {
         iOSRepromptBiometricAction(
             store: store,
             splitViewModel: splitViewModel,
-            item: item,
-            biometryType: biometryType
+            biometryType: biometryType,
+            target: access?.target
         )
     }
 
@@ -487,7 +493,7 @@ private struct iOSRepromptGateSection: View {
 
     var body: some View {
         iOSDetailGroup("Master Password Required") {
-            SecureField("Master Password", text: $splitViewModel.repromptPassword)
+            SecureField("Master Password", text: $password)
                 .focused($isPasswordFocused)
                 .submitLabel(.go)
                 .onSubmit(submit)
@@ -504,7 +510,7 @@ private struct iOSRepromptGateSection: View {
                 .detailRow()
                 .contentShape(Rectangle())
             }
-            .disabled(splitViewModel.isVerifyingReprompt || splitViewModel.repromptPassword.isEmpty)
+            .disabled(splitViewModel.isVerifyingReprompt || password.isEmpty)
             if let offer = biometricAction.offer {
                 Button(offer.title, systemImage: offer.systemImage, action: submitBiometrics)
                     .disabled(splitViewModel.isVerifyingReprompt)
@@ -525,12 +531,17 @@ private struct iOSRepromptGateSection: View {
 
     private func submit() {
         Task {
-            guard access?.isCurrent == true else { return }
+            guard access?.isCurrent == true, !splitViewModel.isVerifyingReprompt,
+                  let item = splitViewModel.selectedItem(in: store)
+            else { return }
+            splitViewModel.repromptPassword = password
+            password = ""
             await splitViewModel.submitRepromptPassword(for: item, store: store)
         }
     }
 
     private func submitBiometrics() {
+        guard access?.isCurrent == true else { return }
         let action = biometricAction
         Task {
             guard access?.isCurrent == true else { return }
@@ -632,8 +643,10 @@ private struct iOSLoginDetailSections: View {
             ) { request in
                 Button("Delete Passkey", role: .destructive) {
                     Task {
-                        guard request.target.canReadFields, request.target.item.deletedDate == nil else { return }
-                        await splitViewModel.deletePasskey(at: request.index, from: request.target.item, store: store)
+                        guard request.target.canReadFields, let current = request.target.item,
+                              current.deletedDate == nil
+                        else { return }
+                        await splitViewModel.deletePasskey(at: request.index, from: current, store: store)
                     }
                 }
                 Button("Cancel", role: .cancel) {}
@@ -947,12 +960,12 @@ private struct iOSSshKeyDetailSection: View {
         iOSDetailGroup {
             iOSSshPrivateKeyRow(actions: actions)
                 .detailRow()
-            if let publicKey = actions.item.sshKey?.publicKey, !publicKey.isEmpty {
+            if let publicKey = actions.item?.sshKey?.publicKey, !publicKey.isEmpty {
                 iOSDetailFieldRow(label: "Public Key", value: publicKey, isSecret: false, monospace: true) { _ in
                     actions.copyPublicKey()
                 }
             }
-            if let fingerprint = actions.item.sshKey?.keyFingerprint, !fingerprint.isEmpty {
+            if let fingerprint = actions.item?.sshKey?.keyFingerprint, !fingerprint.isEmpty {
                 iOSDetailFieldRow(label: "Fingerprint", value: fingerprint, isSecret: false, monospace: true) { _ in
                     actions.copyFingerprint()
                 }
@@ -1089,19 +1102,20 @@ private struct iOSDetailFieldRow: View {
     }
 
     var body: some View {
+        let visible = menu.visibleValue(presentation.displayed, access: access?.scope)
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 0) {
                 iOSDetailRowTap(
                     menu: menu,
                     title: label,
-                    spokenValue: isSecret && !isRevealed ? "hidden" : presentation.displayed,
+                    spokenValue: visible ?? "hidden",
                     handlers: handlers
                 ) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(label)
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        Text(displayValue)
+                        Text(visible ?? hiddenValueMask)
                             .font(monospace ? .system(.body, design: .monospaced) : .body)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -1132,12 +1146,5 @@ private struct iOSDetailFieldRow: View {
         }
         .detailRowMenu(menu, handlers: handlers)
         .detailRow()
-    }
-
-    private var displayValue: String {
-        if !isSecret || isRevealed {
-            return presentation.displayed
-        }
-        return hiddenValueMask
     }
 }

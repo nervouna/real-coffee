@@ -5,42 +5,49 @@ struct ItemDetailView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
-    @State private var isConfirmingPermanentDelete = false
+
+    var body: some View {
+        if let access = VaultDetailAccess(store: store, model: splitViewModel, id: item.id),
+           let current = store.publishedItem(for: item.id) {
+            ItemDetailContent(store: store, splitViewModel: splitViewModel, item: current, access: access)
+                .environment(\.vaultDetailAccess, access)
+                .environment(\.openURL, OpenURLAction { _ in
+                    access.canReadFields ? .systemAction : .discarded
+                })
+                .id(access.target)
+        }
+    }
+}
+
+private struct ItemDetailContent: View {
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let item: FfiVaultItem
+    let access: VaultDetailAccess
+    @State private var deletion = PermanentDeletion()
 
     var body: some View {
         Group {
-            if let revealed = splitViewModel.revealedItem(item, store: store) {
+            if access.canReadFields {
                 RevealedItemDetailView(
                     store: store,
                     splitViewModel: splitViewModel,
-                    item: revealed,
-                    isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                    item: item,
+                    deletion: deletion
                 )
-            } else {
+            } else if access.isCurrent {
                 RepromptGateView(
                     store: store,
                     splitViewModel: splitViewModel,
                     item: item,
-                    isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                    deletion: deletion
                 )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onDisappear { splitViewModel.hideSshPrivateKey(for: access.target) }
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .detail)
-        .confirmationDialog(
-            "Permanently delete \"\(item.name)\"?",
-            isPresented: $isConfirmingPermanentDelete,
-            titleVisibility: .visible
-        ) {
-            Button("Delete Permanently", role: .destructive) {
-                Task {
-                    await splitViewModel.deletePermanently(id: item.id, store: store)
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This item will be permanently removed and cannot be recovered.")
-        }
+        .modifier(PermanentDeletionDialog(deletion: deletion, store: store, splitViewModel: splitViewModel))
     }
 }
 
@@ -48,8 +55,7 @@ private struct RepromptGateView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
-    @Binding var isConfirmingPermanentDelete: Bool
-    @FocusState private var isPasswordFocused: Bool
+    let deletion: PermanentDeletion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -57,41 +63,53 @@ private struct RepromptGateView: View {
                 store: store,
                 splitViewModel: splitViewModel,
                 item: item,
-                isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                deletion: deletion
             )
 
             if item.cipherType == .sshKey {
                 SshKeyDetailSection(store: store, splitViewModel: splitViewModel, item: item, includesPrivateKey: false)
             }
 
-            GroupBox("Master Password Required") {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        SecureField("Master Password", text: $splitViewModel.repromptPassword)
-                            .textFieldStyle(.roundedBorder)
-                            .romanOnlyInput()
-                            .focused($isPasswordFocused)
-                            .onSubmit(submit)
-                            .disabled(splitViewModel.isVerifyingReprompt)
-                        Button("Unlock", action: submit)
-                            .buttonStyle(.borderedProminent)
-                            .keyboardShortcut(.defaultAction)
-                            .disabled(splitViewModel.isVerifyingReprompt || splitViewModel.repromptPassword.isEmpty)
-                    }
-                    if store.canVerifyWithBiometrics {
-                        Button("Use Touch ID", systemImage: "touchid", action: submitBiometrics)
-                            .disabled(splitViewModel.isVerifyingReprompt)
-                    }
-                    if let message = splitViewModel.repromptErrorMessage {
-                        Text(message)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                }
-                .padding(6)
-            }
+            RepromptForm(store: store, splitViewModel: splitViewModel)
         }
         .padding(24)
+    }
+}
+
+struct RepromptForm: View {
+    @Environment(\.vaultDetailAccess) private var access
+    @State private var password = ""
+    @Bindable var store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    @FocusState private var isPasswordFocused: Bool
+
+    var body: some View {
+        GroupBox("Master Password Required") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    SecureField("Master Password", text: $password)
+                        .textFieldStyle(.roundedBorder)
+                        .romanOnlyInput()
+                        .focused($isPasswordFocused)
+                        .onSubmit(submit)
+                        .disabled(splitViewModel.isVerifyingReprompt)
+                    Button("Unlock", action: submit)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(splitViewModel.isVerifyingReprompt || password.isEmpty)
+                }
+                if store.canVerifyWithBiometrics {
+                    Button("Use Touch ID", systemImage: "touchid", action: submitBiometrics)
+                        .disabled(splitViewModel.isVerifyingReprompt)
+                }
+                if let message = splitViewModel.repromptErrorMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            .padding(6)
+        }
         .onAppear {
             isPasswordFocused = true
         }
@@ -99,22 +117,29 @@ private struct RepromptGateView: View {
 
     private func submit() {
         Task {
+            guard access?.isCurrent == true, !splitViewModel.isVerifyingReprompt,
+                  let item = splitViewModel.selectedItem(in: store)
+            else { return }
+            splitViewModel.repromptPassword = password
+            password = ""
             await splitViewModel.submitRepromptPassword(for: item, store: store)
         }
     }
 
     private func submitBiometrics() {
         Task {
+            guard access?.isCurrent == true, let item = splitViewModel.selectedItem(in: store) else { return }
             await splitViewModel.submitRepromptBiometrics(for: item, store: store)
         }
     }
 }
 
 private struct ItemDetailHeader: View {
+    @Environment(\.vaultDetailAccess) private var access
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
-    @Binding var isConfirmingPermanentDelete: Bool
+    let deletion: PermanentDeletion
 
     private var isInTrash: Bool {
         item.deletedDate != nil
@@ -162,6 +187,7 @@ private struct ItemDetailHeader: View {
                 if !isInTrash {
                     Button {
                         Task {
+                            guard access?.isCurrent == true else { return }
                             await splitViewModel.toggleFavorite(item, store: store)
                         }
                     } label: {
@@ -171,12 +197,14 @@ private struct ItemDetailHeader: View {
                     .help(item.favorite ? "Remove from Favorites" : "Add to Favorites")
 
                     Button("Edit") {
+                        guard access?.canReadFields == true else { return }
                         splitViewModel.beginEditing(item, store: store)
                     }
-                    .disabled(!splitViewModel.canEdit(item, store: store))
+                    .disabled(access?.canReadFields != true)
 
                     Button(role: .destructive) {
-                        splitViewModel.requestTrash(item, from: .detail)
+                        guard access?.isCurrent == true else { return }
+                        splitViewModel.requestTrash(item, from: .detail, store: store)
                     } label: {
                         Image(systemName: "trash")
                     }
@@ -184,14 +212,17 @@ private struct ItemDetailHeader: View {
                 } else {
                     Button("Restore") {
                         Task {
+                            guard access?.isCurrent == true else { return }
                             await splitViewModel.restore(id: item.id, store: store)
                         }
                     }
                     .buttonStyle(.borderedProminent)
 
                     Button("Delete Permanently", role: .destructive) {
-                        isConfirmingPermanentDelete = true
+                        guard let access, access.canDeletePermanently else { return }
+                        deletion.stage(item, in: store, detail: access)
                     }
+                    .disabled(access?.canDeletePermanently != true)
                 }
             }
         }
@@ -206,7 +237,7 @@ private struct RevealedItemDetailView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
-    @Binding var isConfirmingPermanentDelete: Bool
+    let deletion: PermanentDeletion
 
     private var isInTrash: Bool {
         item.deletedDate != nil
@@ -219,7 +250,7 @@ private struct RevealedItemDetailView: View {
                     store: store,
                     splitViewModel: splitViewModel,
                     item: item,
-                    isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                    deletion: deletion
                 )
 
                 switch item.cipherType {
@@ -292,7 +323,7 @@ private struct RevealedItemDetailView: View {
                             _ = splitViewModel.copySecret(value, of: item, store: store)
                         }
                     )
-                    .largeTypeContextMenu("field-\(index)", item: item, store: store, splitViewModel: splitViewModel)
+                    .largeTypeContextMenu("field-\(index)")
                 }
             }
             .padding(6)
@@ -339,6 +370,7 @@ private struct RevealedItemDetailView: View {
 }
 
 private struct LoginDetailSection: View {
+    @Environment(\.vaultDetailAccess) private var access
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
@@ -383,7 +415,7 @@ private struct LoginDetailSection: View {
                                 _ = splitViewModel.copySecret(value, of: item, store: store)
                             }
                         )
-                        .largeTypeContextMenu("password", item: item, store: store, splitViewModel: splitViewModel)
+                        .largeTypeContextMenu("password")
                         if let weakStrength = WeakPasswordDisclosure.strength(for: password) {
                             HStack {
                                 Spacer()
@@ -396,7 +428,7 @@ private struct LoginDetailSection: View {
                 if let totp = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines), !totp.isEmpty {
                     Divider()
                     TotpCodeView(store: store, splitViewModel: splitViewModel, item: item)
-                        .largeTypeContextMenu("totp", item: item, store: store, splitViewModel: splitViewModel)
+                        .largeTypeContextMenu("totp")
                 }
             }
             .padding(6)
@@ -413,6 +445,7 @@ private struct LoginDetailSection: View {
                             passkey: passkey,
                             canDelete: !isInTrash,
                             onDelete: {
+                                guard access?.canReadFields == true else { return }
                                 pendingDeletePasskeyIndex = index
                             }
                         )
@@ -436,6 +469,7 @@ private struct LoginDetailSection: View {
                     if let index = pendingDeletePasskeyIndex {
                         pendingDeletePasskeyIndex = nil
                         Task {
+                            guard access?.canReadFields == true else { return }
                             await splitViewModel.deletePasskey(at: index, from: item, store: store)
                         }
                     }
@@ -501,12 +535,7 @@ private struct ApiCredentialDetailSection: View {
                                         _ = splitViewModel.copySecret(value, of: item, store: store)
                                     }
                                 )
-                                .largeTypeContextMenu(
-                                    row.title == "Credential" ? "password" : "",
-                                    item: item,
-                                    store: store,
-                                    splitViewModel: splitViewModel
-                                )
+                                .largeTypeContextMenu(row.title == "Credential" ? "password" : "")
                             }
                             if let note = row.note {
                                 Text(note)
@@ -617,7 +646,7 @@ private struct CardDetailSection: View {
                     DetailFieldRow(label: "Number", value: number, isSecret: true, monospace: true) {
                         _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
-                    .largeTypeContextMenu("card-number", item: item, store: store, splitViewModel: splitViewModel)
+                    .largeTypeContextMenu("card-number")
                 }
                 let expiration = [card.expMonth, card.expYear].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
                 if !expiration.isEmpty {
@@ -629,7 +658,7 @@ private struct CardDetailSection: View {
                     DetailFieldRow(label: "Security Code", value: code, isSecret: true, monospace: true) {
                         _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
-                    .largeTypeContextMenu("card-code", item: item, store: store, splitViewModel: splitViewModel)
+                    .largeTypeContextMenu("card-code")
                 }
             }
             .padding(6)
@@ -713,12 +742,13 @@ private struct SshKeyDetailSection: View {
 }
 
 private struct SshPrivateKeyRow: View {
+    @Environment(\.vaultDetailAccess) private var access
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
 
     var body: some View {
-        let revealed = splitViewModel.revealedSshPrivateKey(of: item, store: store)
+        let revealed = access.flatMap { splitViewModel.revealedSshPrivateKey(for: $0.target, store: store) }
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Private Key")
@@ -732,10 +762,12 @@ private struct SshPrivateKeyRow: View {
             Spacer()
 
             Button {
+                guard access?.canReadFields == true else { return }
                 if revealed != nil {
                     splitViewModel.hideSshPrivateKey()
                 } else {
                     Task {
+                        guard access?.canReadFields == true else { return }
                         await splitViewModel.revealSshPrivateKey(of: item, store: store)
                     }
                 }
@@ -747,6 +779,7 @@ private struct SshPrivateKeyRow: View {
 
             CopyButton {
                 Task {
+                    guard access?.canReadFields == true else { return }
                     await splitViewModel.copySshPrivateKey(of: item, store: store)
                 }
             }
@@ -755,6 +788,7 @@ private struct SshPrivateKeyRow: View {
 }
 
 private struct TotpCodeView: View {
+    @Environment(\.vaultDetailAccess) private var access
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
@@ -762,7 +796,7 @@ private struct TotpCodeView: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1.0)) { context in
             let timestamp = UInt64(max(0, context.date.timeIntervalSince1970))
-            if let totp = splitViewModel.totpCode(for: item, store: store, timestampSecs: timestamp) {
+            if access?.canReadFields == true, let totp = try? store.totpCode(for: item, timestampSecs: timestamp) {
                 let progress = totp.periodSeconds > 0
                     ? Double(totp.remainingSeconds) / Double(totp.periodSeconds)
                     : 0
@@ -819,23 +853,27 @@ private struct TotpCodeView: View {
 }
 
 private extension View {
-    func largeTypeContextMenu(
-        _ fieldId: String,
-        item: FfiVaultItem,
-        store: VaultStore,
-        splitViewModel: VaultSplitViewModel
-    ) -> some View {
-        contextMenu {
-            if let field = splitViewModel.largeTypeField(id: fieldId, of: item) {
-                Button("Show in Large Type") {
-                    splitViewModel.showInLargeType(field, of: item, store: store)
-                }
+    func largeTypeContextMenu(_ fieldId: String) -> some View {
+        modifier(LargeTypeMenu(fieldId: fieldId))
+    }
+}
+
+private struct LargeTypeMenu: ViewModifier {
+    @Environment(\.vaultDetailAccess) private var access
+    let fieldId: String
+
+    func body(content: Content) -> some View {
+        let action = access?.largeTypeAction(fieldId)
+        content.contextMenu {
+            if let action {
+                Button("Show in Large Type", action: action)
             }
         }
     }
 }
 
 private struct DetailFieldRow: View {
+    @Environment(\.vaultDetailAccess) private var access
     let label: String
     let value: String
     let isSecret: Bool
@@ -858,6 +896,7 @@ private struct DetailFieldRow: View {
 
             if isSecret {
                 Button {
+                    guard access?.canReadFields == true else { return }
                     isRevealed.toggle()
                 } label: {
                     Image(systemName: isRevealed ? "eye.slash" : "eye")
@@ -873,7 +912,7 @@ private struct DetailFieldRow: View {
     }
 
     private var displayValue: String {
-        if !isSecret || isRevealed {
+        if access?.isCurrent == true, !isSecret || isRevealed {
             return value
         }
         return "••••••••••••"
@@ -881,11 +920,13 @@ private struct DetailFieldRow: View {
 }
 
 private struct CopyButton: View {
+    @Environment(\.vaultDetailAccess) private var access
     let action: () -> Void
     @State private var didCopy = false
 
     var body: some View {
         Button {
+            guard access?.isCurrent == true else { return }
             action()
             didCopy = true
             Task { @MainActor in
