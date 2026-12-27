@@ -87,7 +87,7 @@ final class iOSFilterBarEdgeTests: XCTestCase {
     private func observation(in bar: XCUIElement) -> (motion: String, pan: String) {
         let unknown = ("Filter motion unknown reveal unknown", "unavailable")
         guard #available(iOS 18.0, *), let label = try? bar.snapshot().label else { return unknown }
-        let allowed = /(Filter motion (unknown|stationary|departed|returned|redeparted) reveal (unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after))(?: pan (unavailable|armed|recognized))?/
+        let allowed = /(Filter motion (unknown|stationary|departed|returned|redeparted) reveal (unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after))(?: pan (unavailable|unbound|invalidated|armed|recognized))?/
         guard let match = label.wholeMatch(of: allowed) else { return unknown }
         return (String(match.1), String(match.4 ?? "unavailable"))
     }

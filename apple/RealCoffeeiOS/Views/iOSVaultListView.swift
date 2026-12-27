@@ -248,9 +248,9 @@ struct iOSVaultListView: View {
             .padding(.horizontal, 16)
             #if DEBUG
             .background {
-                if let observation = iOSFilterMotion.fixture {
-                    iOSFilterPanAnchor(observation: observation.pan)
-                        .allowsHitTesting(false)
+                if let pan = iOSFilterMotion.fixture?.pan,
+                   let anchor = iOSFilterPanAnchor(observation: pan, sectionMargin: filterBarSectionMargin) {
+                    anchor.allowsHitTesting(false)
                 }
             }
             #endif

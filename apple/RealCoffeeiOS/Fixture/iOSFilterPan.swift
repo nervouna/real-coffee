@@ -13,6 +13,11 @@ final class iOSFilterPan: NSObject {
     @ObservationIgnored private weak var recognizer: UIPanGestureRecognizer?
     @ObservationIgnored private var invalidated = false
 
+    var label: String {
+        guard reading == .unavailable else { return reading.rawValue }
+        return invalidated ? "invalidated" : "unbound"
+    }
+
     func observe(_ view: UIView) {
         guard !invalidated else { return }
         let candidate = horizontalPan(above: view)
@@ -30,7 +35,7 @@ final class iOSFilterPan: NSObject {
     }
 
     private func horizontalPan(above view: UIView) -> UIPanGestureRecognizer? {
-        guard view.window != nil else { return nil }
+        guard view.window != nil, view.bounds.height > 0 else { return nil }
         var ancestor = view.superview
         var scroll: UIScrollView?
         while let current = ancestor {
@@ -85,6 +90,11 @@ final class iOSFilterPan: NSObject {
 struct iOSFilterPanAnchor: UIViewRepresentable {
     let observation: iOSFilterPan
 
+    init?(observation: iOSFilterPan, sectionMargin: CGFloat?) {
+        if #available(iOS 26.0, *), sectionMargin == nil { return nil }
+        self.observation = observation
+    }
+
     final class Marker: UIView {
         weak var observation: iOSFilterPan?
 
@@ -113,6 +123,13 @@ struct iOSFilterPanAnchor: UIViewRepresentable {
 
     func updateUIView(_ marker: Marker, context: Context) {
         observation.observe(marker)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: Marker, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite,
+              let height = proposal.height, height.isFinite
+        else { return nil }
+        return CGSize(width: width, height: height)
     }
 
     static func dismantleUIView(_ marker: Marker, coordinator: ()) {

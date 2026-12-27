@@ -44,6 +44,11 @@ FILTER_PAN = re.compile(r"Filter pan .*", re.DOTALL)
 PAN_RESULTS = {
     "Filter pan armed to armed": "armed",
     "Filter pan armed to recognized": "recognized",
+    "Filter pan unbound to unbound": "unavailable (unbound)",
+    "Filter pan unbound to armed": "unavailable (unbound at start)",
+    "Filter pan unbound to recognized": "unavailable (unbound at start)",
+    "Filter pan invalidated to invalidated": "unavailable (invalidated before drag)",
+    "Filter pan armed to invalidated": "unavailable (invalidated after start)",
 }
 FILTER_ERROR = re.compile(
     rb"^(?:[^:\r\n]*/)?iOSFilterBarEdgeTests\.swift:([1-9][0-9]{0,4}):(?:[0-9]+:)? error: "

@@ -33,6 +33,44 @@ struct iOSFilterPanTests {
     }
 
     @Test
+    func onlyTheFinalSectionCanArmItsLaidOutMarker() throws {
+        let window = try makeWindow()
+        defer { window.isHidden = true }
+        let scroll = horizontalScroller()
+        window.addSubview(scroll)
+        let pan = iOSFilterPan()
+        let initial = iOSFilterPanAnchor(observation: pan, sectionMargin: nil)
+        if #available(iOS 26.0, *) {
+            #expect(initial == nil)
+        } else {
+            #expect(initial != nil)
+        }
+        let anchor = try #require(iOSFilterPanAnchor(observation: pan, sectionMargin: 16))
+        let marker = iOSFilterPanAnchor.Marker(frame: .zero)
+        marker.observation = anchor.observation
+        scroll.addSubview(marker)
+        #expect(pan.reading == .unavailable)
+        #expect(pan.label == "unbound")
+        marker.frame = content
+        marker.setNeedsLayout()
+        marker.layoutIfNeeded()
+        #expect(pan.label == "armed")
+        pan.record(scroll.panGestureRecognizer, state: .began)
+        #expect(pan.label == "recognized")
+    }
+
+    @Test
+    func losingMarkerHeightDuringTheDragInvalidatesTheReading() throws {
+        let (window, scroll, marker, pan) = try fixture()
+        defer { window.isHidden = true }
+        #expect(pan.reading == .armed)
+        marker.frame.size.height = 0
+        pan.record(scroll.panGestureRecognizer, state: .changed)
+        #expect(pan.reading == .unavailable)
+        #expect(pan.label == "invalidated")
+    }
+
+    @Test
     func recognizesOnlyTheBoundHorizontalPan() throws {
         let (window, scroll, marker, pan) = try fixture()
         defer { window.isHidden = true }
@@ -55,6 +93,7 @@ struct iOSFilterPanTests {
         #expect(pan.reading == .armed)
         marker.removeFromSuperview()
         #expect(pan.reading == .unavailable)
+        #expect(pan.label == "invalidated")
         scroll.addSubview(marker)
         pan.record(scroll.panGestureRecognizer, state: .changed)
         #expect(pan.reading == .unavailable)
@@ -70,6 +109,7 @@ struct iOSFilterPanTests {
         other.observation = pan
         scroll.addSubview(other)
         #expect(pan.reading == .unavailable)
+        #expect(pan.label == "invalidated")
     }
 
     @Test

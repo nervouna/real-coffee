@@ -2063,6 +2063,21 @@ class TwoPhoneReportTests(unittest.TestCase):
                 self.two_phones(b"", 65, 0, motion=data)
                 self.assertEqual(self.pan, ["Filter pan unavailable"])
 
+    def test_pan_binding_diagnostics_cannot_establish_recognition_or_a_missed_drag(self):
+        cases = {
+            "unbound to unbound": "unbound",
+            "unbound to armed": "unbound at start",
+            "unbound to recognized": "unbound at start",
+            "invalidated to invalidated": "invalidated before drag",
+            "armed to invalidated": "invalidated after start",
+        }
+        for status in (0, 65):
+            for pair, reason in cases.items():
+                with self.subTest(status=status, pair=pair):
+                    data = json.dumps([{"title": f"Filter pan {pair}"}]).encode()
+                    self.two_phones(b"", status, 0, failed=status != 0, motion=data)
+                    self.assertEqual(self.pan, [f"Filter pan unavailable ({reason})"])
+
     def test_missing_ambiguous_unrelated_or_malformed_pan_stays_unavailable(self):
         marker = "Filter pan armed to recognized"
         record = {"title": marker}
@@ -2077,6 +2092,9 @@ class TwoPhoneReportTests(unittest.TestCase):
             json.dumps([{"title": "private output " + marker}]).encode(),
             json.dumps([{"title": marker + " private output"}]).encode(),
             json.dumps([{"title": "Filter pan armed to inferred"}]).encode(),
+            json.dumps([{"title": "Filter pan invalidated to recognized"}]).encode(),
+            json.dumps([{"title": "Filter pan armed to invalidated private output"}]).encode(),
+            json.dumps([record, {"title": "Filter pan unbound to recognized"}]).encode(),
         ):
             with self.subTest(data=data):
                 self.two_phones(marker.encode(), 65, 0, motion=data)
