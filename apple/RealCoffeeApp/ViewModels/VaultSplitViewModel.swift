@@ -18,20 +18,24 @@ enum VaultSidebarSection: Hashable, Sendable, Identifiable {
     var id: Self { self }
 }
 
-enum ItemEditorMode: Identifiable {
-    case create(FfiCipherType)
-    case createApiCredential
-    case edit(FfiVaultItem)
+struct ItemEditorMode: Identifiable {
+    let id: String
+    let draft: ItemEditorViewModel
+    let access: VaultDetailAccess?
 
-    var id: String {
-        switch self {
-        case .create(let cipherType):
-            return "create-\(String(describing: cipherType))"
-        case .createApiCredential:
-            return "create-api-credential"
-        case .edit(let item):
-            return "edit-\(item.id)"
-        }
+    @MainActor
+    static func create(_ type: FfiCipherType) -> Self {
+        Self(id: "create-\(type)", draft: ItemEditorViewModel(creating: type), access: nil)
+    }
+
+    @MainActor
+    static var createApiCredential: Self {
+        Self(id: "create-api-credential", draft: ItemEditorViewModel(creatingApiCredential: nil), access: nil)
+    }
+
+    @MainActor
+    static func edit(_ item: FfiVaultItem, access: VaultDetailAccess? = nil) -> Self {
+        Self(id: "edit-\(item.id)", draft: ItemEditorViewModel(editing: item), access: access)
     }
 }
 
@@ -47,6 +51,82 @@ struct PendingTrash: Equatable {
 }
 
 @MainActor
+struct VaultDetailAccess {
+    private weak var store: VaultStore?
+    private weak var model: VaultSplitViewModel?
+    private let wasProtected: Bool
+    let target: VaultSplitViewModel.DetailTarget
+
+    init?(store: VaultStore, model: VaultSplitViewModel, item: FfiVaultItem) {
+        guard store.itemVersion(matching: item) != nil else { return nil }
+        self.init(store: store, model: model, id: item.id)
+    }
+
+    init?(store: VaultStore, model: VaultSplitViewModel, id: String) {
+        guard let target = model.detailTarget(for: id, store: store),
+              let item = store.publishedItem(for: id)
+        else { return nil }
+        self.store = store
+        self.model = model
+        wasProtected = VaultSplitViewModel.requiresReprompt(item)
+        self.target = target
+    }
+
+    var isCurrent: Bool {
+        guard let model, let store else { return false }
+        return model.isCurrent(target, store: store)
+    }
+
+    var canReadFields: Bool {
+        guard let model, let store else { return false }
+        return model.isRevealed(target, store: store)
+    }
+
+    var canDeletePermanently: Bool {
+        guard let store, isCurrent else { return false }
+        return store.confirmedTrashGeneration(for: target.version) != nil
+    }
+
+    func belongs(to model: VaultSplitViewModel) -> Bool {
+        self.model === model
+    }
+
+    func largeTypeAction(_ fieldId: String) -> (() -> Void)? {
+        guard let model, let store else { return nil }
+        return model.largeTypeAction(fieldId, target: target, store: store)
+    }
+
+    func draftState(in store: VaultStore) -> DraftState {
+        guard self.store === store, let model, model.detailStore === store,
+              store.isCurrentSession(of: target.version)
+        else { return .expired }
+        guard model.detailRevealEpoch == target.detailRevealEpoch,
+              let current = model.detailTarget(for: target.version.itemId, store: store),
+              let item = model.selectedItem(in: store)
+        else { return .unavailable }
+        guard !wasProtected || VaultSplitViewModel.requiresReprompt(item) else { return .unavailable }
+        guard model.isRevealed(current, store: store) else { return .requiresVerification }
+        return current == target ? .current : .changed
+    }
+
+    func canCompleteSave(of id: String, in store: VaultStore) -> Bool {
+        guard self.store === store, let model, model.detailStore === store,
+              store.isCurrentSession(of: target.version), let selection = model.selectedItemId
+        else { return false }
+        return model.detailRevealEpoch == target.detailRevealEpoch
+            && selection.utf8.elementsEqual(target.version.itemId.utf8)
+            && selection.utf8.elementsEqual(id.utf8)
+    }
+
+    var draftVerification: (model: VaultSplitViewModel, access: VaultDetailAccess)? {
+        guard let store, let model, draftState(in: store) == .requiresVerification,
+              let access = VaultDetailAccess(store: store, model: model, id: target.version.itemId)
+        else { return nil }
+        return (model, access)
+    }
+}
+
+@MainActor
 @Observable
 final class VaultSplitViewModel {
     var selectedSection: VaultSidebarSection = .allItems {
@@ -59,26 +139,40 @@ final class VaultSplitViewModel {
     private var usageSnapshotRevision: Int = 0
     var selectedItemId: String? {
         didSet {
-            if oldValue != selectedItemId {
+            if oldValue != selectedItemId || !(oldValue ?? "").utf8.elementsEqual((selectedItemId ?? "").utf8) {
                 endDetailReveal()
             }
         }
     }
-    var openVaultItemId: String?
+    var openVaultItemId: String? {
+        didSet {
+            if oldValue != openVaultItemId || !(oldValue ?? "").utf8.elementsEqual((openVaultItemId ?? "").utf8) {
+                endDetailReveal()
+            }
+        }
+    }
     private(set) var detailRevealEpoch: Int = 0
     var searchQuery: String = ""
     var searchFocusRequestToken: Int = 0
     var isNewFolderSheetPresented: Bool = false
     var newFolderName: String = ""
     var isGeneratorPresented: Bool = false
-    var presentedEditorMode: ItemEditorMode?
+    var presentedEditorMode: ItemEditorMode? {
+        didSet {
+            if oldValue?.draft !== presentedEditorMode?.draft {
+                oldValue?.draft.cancel()
+            }
+        }
+    }
     var errorMessage: String?
-    private(set) var pendingTrash: PendingTrash?
-    private(set) var trashRequestEpoch = 0
+    private(set) var trashTarget: TrashTarget?
+    @ObservationIgnored private var trashSequence: UInt64 = 0
     var repromptPassword: String = ""
     private(set) var repromptErrorMessage: String?
     private(set) var isVerifyingReprompt: Bool = false
-    private var repromptVerification: RepromptVerification?
+    @ObservationIgnored fileprivate weak var detailStore: VaultStore?
+    @ObservationIgnored private var detailStoreEpoch: UInt64 = 0
+    private var repromptVerification: VaultStore.ItemVersion?
     private var revealedSshKey: RevealedSshKey?
     private var largeType: PresentedLargeType?
     private let userDefaults: UserDefaults
@@ -115,20 +209,26 @@ final class VaultSplitViewModel {
         hidesEmptyCategories = userDefaults.object(forKey: Self.hidesEmptyCategoriesKey) as? Bool ?? true
     }
 
-    private struct RepromptVerification: Equatable {
-        let itemId: String
+    struct DetailTarget: Hashable {
+        let version: VaultStore.ItemVersion
         let detailRevealEpoch: Int
-        let sessionEpoch: UInt64
+    }
+
+    struct TrashTarget: Equatable {
+        let version: VaultStore.ItemVersion
+        let detail: DetailTarget?
+        let sequence: UInt64
     }
 
     private struct PresentedLargeType {
-        let context: RepromptVerification
-        let value: LargeTypeValue
+        let id = UUID()
+        let context: DetailTarget
+        let fieldId: String
+        let timestampSecs: UInt64
     }
 
     private struct RevealedSshKey {
-        let context: RepromptVerification
-        let item: FfiVaultItem
+        let context: DetailTarget
         let key: String
     }
 
@@ -136,14 +236,47 @@ final class VaultSplitViewModel {
         (item.reprompt ?? 0) != 0
     }
 
+    private func bindDetailStore(_ store: VaultStore) {
+        guard detailStore !== store else { return }
+        detailStoreEpoch &+= 1
+        presentedEditorMode?.draft.bind(to: store)
+        if detailStore != nil {
+            endDetailReveal()
+            cancelTrash()
+        }
+        detailStore = store
+    }
+
+    func detailTarget(for id: String, store: VaultStore) -> DetailTarget? {
+        bindDetailStore(store)
+        guard let selectedItemId, selectedItemId.utf8.elementsEqual(id.utf8),
+              let version = store.itemVersion(for: id)
+        else { return nil }
+        return DetailTarget(version: version, detailRevealEpoch: detailRevealEpoch)
+    }
+
+    func isCurrent(_ target: DetailTarget, store: VaultStore) -> Bool {
+        detailStore === store
+            && detailRevealEpoch == target.detailRevealEpoch
+            && selectedItemId == target.version.itemId
+            && store.itemVersion(for: target.version.itemId) == target.version
+    }
+
+    private func hasAccess(to item: FfiVaultItem, store: VaultStore) -> Bool {
+        guard Self.requiresReprompt(item) else { return true }
+        guard let repromptVerification, item.id == selectedItemId else { return false }
+        return store.repromptVersion(for: item.id) == repromptVerification
+    }
+
+    func isRevealed(_ target: DetailTarget, store: VaultStore) -> Bool {
+        guard isCurrent(target, store: store), let item = selectedItem(in: store) else { return false }
+        return hasAccess(to: item, store: store)
+    }
+
     func isRevealed(_ item: FfiVaultItem, store: VaultStore) -> Bool {
-        guard Self.requiresReprompt(item) else {
-            return true
-        }
-        guard store.status == .unlocked, item.id == selectedItemId else {
-            return false
-        }
-        return repromptVerification == currentVerification(for: item.id, store: store)
+        bindDetailStore(store)
+        guard store.itemVersion(matching: item) != nil else { return false }
+        return hasAccess(to: item, store: store)
     }
 
     func largeTypeFields(of item: FfiVaultItem) -> [LargeTypeField] {
@@ -152,6 +285,19 @@ final class VaultSplitViewModel {
 
     func largeTypeField(id: String, of item: FfiVaultItem) -> LargeTypeField? {
         LargeTypePresentation.fields(of: item).first { $0.id == id }
+    }
+
+    func largeTypeAction(_ fieldId: String, target: DetailTarget, store: VaultStore) -> (() -> Void)? {
+        guard isRevealed(target, store: store), let item = selectedItem(in: store),
+              largeTypeField(id: fieldId, of: item) != nil
+        else { return nil }
+        return { [weak self, weak store] in
+            guard let self, let store, isRevealed(target, store: store),
+                  let item = selectedItem(in: store),
+                  let field = largeTypeField(id: fieldId, of: item)
+            else { return }
+            showInLargeType(field, of: item, store: store)
+        }
     }
 
     func canShowSelectedPasswordInLargeType(store: VaultStore) -> Bool {
@@ -175,13 +321,27 @@ final class VaultSplitViewModel {
 
     func presentedLargeType(store: VaultStore) -> LargeTypeValue? {
         guard let largeType,
-              store.status == .unlocked,
-              largeType.context == currentVerification(for: largeType.context.itemId, store: store),
-              selectedItemId == largeType.context.itemId
+              isRevealed(largeType.context, store: store),
+              let item = selectedItem(in: store),
+              let field = largeTypeField(id: largeType.fieldId, of: item)
         else {
             return nil
         }
-        return largeType.value
+        let value: String
+        switch field.source {
+        case .value(let text):
+            value = text
+        case .totp:
+            guard let code = try? store.totpCode(for: item, timestampSecs: largeType.timestampSecs) else {
+                return nil
+            }
+            value = code.code
+        }
+        return LargeTypeValue(label: field.label, value: value)
+    }
+
+    var largeTypePresentationId: UUID? {
+        largeType?.id
     }
 
     func showInLargeType(
@@ -190,27 +350,16 @@ final class VaultSplitViewModel {
         store: VaultStore,
         timestampSecs: UInt64 = UInt64(Date().timeIntervalSince1970)
     ) {
+        guard store.itemVersion(matching: item) != nil else { return }
         if selectedItemId != item.id {
             selectedItemId = item.id
         }
         largeType = nil
-        guard store.status == .unlocked, isRevealed(item, store: store) else {
-            return
-        }
-        let value: String
-        switch field.source {
-        case .value(let text):
-            value = text
-        case .totp:
-            guard let code = try? store.totpCode(for: item, timestampSecs: timestampSecs) else {
-                return
-            }
-            value = code.code
-        }
-        largeType = PresentedLargeType(
-            context: currentVerification(for: item.id, store: store),
-            value: LargeTypeValue(label: field.label, value: value)
-        )
+        guard let target = detailTarget(for: item.id, store: store),
+              isRevealed(target, store: store),
+              largeTypeField(id: field.id, of: item) == field
+        else { return }
+        largeType = PresentedLargeType(context: target, fieldId: field.id, timestampSecs: timestampSecs)
     }
 
     func dismissLargeType() {
@@ -246,14 +395,16 @@ final class VaultSplitViewModel {
     }
 
     func revealedSshPrivateKey(of item: FfiVaultItem, store: VaultStore) -> String? {
-        guard let revealedSshKey,
-              isRevealed(item, store: store),
-              revealedSshKey.context == currentVerification(for: item.id, store: store),
-              revealedSshKey.item == item,
-              selectedItem(in: store) == item
-        else {
-            return nil
-        }
+        guard let target = revealedSshKey?.context,
+              store.itemVersion(matching: item) == target.version
+        else { return nil }
+        return revealedSshPrivateKey(for: target, store: store)
+    }
+
+    func revealedSshPrivateKey(for target: DetailTarget, store: VaultStore) -> String? {
+        guard let revealedSshKey, revealedSshKey.context == target,
+              isRevealed(target, store: store)
+        else { return nil }
         return revealedSshKey.key
     }
 
@@ -262,10 +413,8 @@ final class VaultSplitViewModel {
         guard let (key, context) = await fetchSshPrivateKey(of: item, store: store) else {
             return false
         }
-        guard selectedItem(in: store) == item else {
-            return false
-        }
-        revealedSshKey = RevealedSshKey(context: context, item: item, key: key)
+        guard !Task.isCancelled, isRevealed(context, store: store) else { return false }
+        revealedSshKey = RevealedSshKey(context: context, key: key)
         return true
     }
 
@@ -273,11 +422,17 @@ final class VaultSplitViewModel {
         revealedSshKey = nil
     }
 
+    func hideSshPrivateKey(for target: DetailTarget) {
+        if revealedSshKey?.context == target {
+            hideSshPrivateKey()
+        }
+    }
+
     @discardableResult
     func copySshPrivateKey(of item: FfiVaultItem, store: VaultStore) async -> Bool {
-        guard let (key, _) = await fetchSshPrivateKey(of: item, store: store) else {
-            return false
-        }
+        guard let (key, context) = await fetchSshPrivateKey(of: item, store: store),
+              !Task.isCancelled, isRevealed(context, store: store)
+        else { return false }
         _ = store.copySensitive(key, forItemId: item.id)
         return true
     }
@@ -293,7 +448,7 @@ final class VaultSplitViewModel {
     }
 
     private func copyPublicSshValue(_ value: String?, of item: FfiVaultItem, store: VaultStore) -> Bool {
-        guard item.cipherType == .sshKey, store.status == .unlocked, let value, !value.isEmpty else {
+        guard item.cipherType == .sshKey, store.itemVersion(matching: item) != nil, let value, !value.isEmpty else {
             return false
         }
         _ = store.copySensitive(value, forItemId: item.id)
@@ -301,35 +456,32 @@ final class VaultSplitViewModel {
     }
 
     func sshPrivateKeyForCopy(of item: FfiVaultItem, store: VaultStore) async -> String? {
-        await fetchSshPrivateKey(of: item, store: store)?.0
+        guard let (key, context) = await fetchSshPrivateKey(of: item, store: store),
+              !Task.isCancelled, isRevealed(context, store: store)
+        else { return nil }
+        return key
     }
 
     private func fetchSshPrivateKey(
         of item: FfiVaultItem,
         store: VaultStore
-    ) async -> (String, RepromptVerification)? {
+    ) async -> (String, DetailTarget)? {
         guard item.cipherType == .sshKey,
-              item.id == selectedItemId,
-              store.status == .unlocked,
+              let pending = detailTarget(for: item.id, store: store),
               isRevealed(item, store: store)
         else {
             return nil
         }
-        let pending = currentVerification(for: item.id, store: store)
         let key: String?
         do {
             key = try await store.sshPrivateKey(forItemId: item.id)
         } catch {
-            if pending == currentVerification(for: item.id, store: store) {
+            if !Task.isCancelled, isCurrent(pending, store: store) {
                 errorMessage = AuthViewModel.describeError(error)
             }
             return nil
         }
-        guard store.status == .unlocked,
-              item.id == selectedItemId,
-              isRevealed(item, store: store),
-              pending == currentVerification(for: item.id, store: store)
-        else {
+        guard !Task.isCancelled, isRevealed(pending, store: store) else {
             return nil
         }
         guard let key, !key.isEmpty else {
@@ -345,25 +497,23 @@ final class VaultSplitViewModel {
 
     @discardableResult
     func beginEditing(_ item: FfiVaultItem, store: VaultStore) -> Bool {
-        guard canEdit(item, store: store) else {
-            return false
-        }
-        presentedEditorMode = .edit(item)
+        guard item.deletedDate == nil,
+              let access = VaultDetailAccess(store: store, model: self, item: item),
+              access.canReadFields
+        else { return false }
+        presentedEditorMode = .edit(item, access: access)
         return true
     }
 
     @discardableResult
     func submitRepromptPassword(for item: FfiVaultItem, store: VaultStore) async -> Bool {
-        guard Self.requiresReprompt(item), item.id == selectedItemId, !isVerifyingReprompt else {
-            return false
-        }
+        guard let pending = repromptTarget(for: item, store: store) else { return false }
         let password = repromptPassword
         repromptPassword = ""
         guard !password.isEmpty else {
             repromptErrorMessage = "Enter your master password."
             return false
         }
-        let pending = currentVerification(for: item.id, store: store)
         isVerifyingReprompt = true
         repromptErrorMessage = nil
         defer { isVerifyingReprompt = false }
@@ -371,28 +521,18 @@ final class VaultSplitViewModel {
         do {
             try await store.verifyMasterPassword(password)
         } catch {
-            if pending == currentVerification(for: item.id, store: store) {
+            if !Task.isCancelled, isCurrent(pending, store: store) {
                 repromptErrorMessage = AuthViewModel.describeError(error)
             }
             return false
         }
 
-        guard store.status == .unlocked,
-              item.id == selectedItemId,
-              pending == currentVerification(for: item.id, store: store)
-        else {
-            return false
-        }
-        repromptVerification = pending
-        return true
+        return approve(pending, store: store)
     }
 
     @discardableResult
     func submitRepromptBiometrics(for item: FfiVaultItem, store: VaultStore) async -> Bool {
-        guard Self.requiresReprompt(item), item.id == selectedItemId, !isVerifyingReprompt else {
-            return false
-        }
-        let pending = currentVerification(for: item.id, store: store)
+        guard let pending = repromptTarget(for: item, store: store) else { return false }
         isVerifyingReprompt = true
         repromptErrorMessage = nil
         defer { isVerifyingReprompt = false }
@@ -402,32 +542,34 @@ final class VaultSplitViewModel {
         } catch BiometricAuthError.cancelled, BiometricAuthError.userFallback {
             return false
         } catch {
-            if pending == currentVerification(for: item.id, store: store) {
+            if !Task.isCancelled, isCurrent(pending, store: store) {
                 repromptErrorMessage = AuthViewModel.describeError(error)
             }
             return false
         }
 
-        guard store.status == .unlocked,
-              item.id == selectedItemId,
-              pending == currentVerification(for: item.id, store: store)
-        else {
-            return false
-        }
-        repromptVerification = pending
-        return true
+        return approve(pending, store: store)
     }
 
-    private func currentVerification(for itemId: String, store: VaultStore) -> RepromptVerification {
-        RepromptVerification(
-            itemId: itemId,
-            detailRevealEpoch: detailRevealEpoch,
-            sessionEpoch: store.sessionEpoch
-        )
+    private func repromptTarget(for item: FfiVaultItem, store: VaultStore) -> DetailTarget? {
+        guard !Task.isCancelled, !isVerifyingReprompt, Self.requiresReprompt(item),
+              let target = detailTarget(for: item.id, store: store),
+              store.itemVersion(matching: item) == target.version
+        else { return nil }
+        return target
+    }
+
+    private func approve(_ pending: DetailTarget, store: VaultStore) -> Bool {
+        guard !Task.isCancelled, isCurrent(pending, store: store),
+              let approval = store.repromptVersion(for: pending.version.itemId)
+        else { return false }
+        repromptVerification = approval
+        return true
     }
 
     func endDetailReveal() {
         detailRevealEpoch &+= 1
+        presentedEditorMode?.draft.invalidatePendingSave()
         clearReprompt()
     }
 
@@ -553,13 +695,11 @@ final class VaultSplitViewModel {
     }
 
     func selectedItem(in store: VaultStore) -> FfiVaultItem? {
+        bindDetailStore(store)
         guard let selectedItemId else {
             return nil
         }
-        if let active = store.items.first(where: { $0.id == selectedItemId }) {
-            return active
-        }
-        return store.deletedItems.first(where: { $0.id == selectedItemId })
+        return store.publishedItem(for: selectedItemId)
     }
 
     func navigateToWatchtowerItem(id: String, in store: VaultStore) {
@@ -571,6 +711,7 @@ final class VaultSplitViewModel {
     }
 
     private func selectItemInAllItems(id: String, in store: VaultStore) {
+        bindDetailStore(store)
         selectedSection = .allItems
         selectedFolderId = nil
         searchQuery = ""
@@ -606,67 +747,133 @@ final class VaultSplitViewModel {
         }
     }
 
-    func requestTrash(_ item: FfiVaultItem, from origin: TrashRequestOrigin) {
-        trashRequestEpoch &+= 1
-        pendingTrash = PendingTrash(id: item.id, name: item.name, origin: origin)
+    var pendingTrash: PendingTrash? {
+        guard let target = trashTarget, let store = detailStore,
+              isCurrent(target, store: store),
+              let item = store.publishedItem(for: target.version.itemId), item.deletedDate == nil
+        else { return nil }
+        return PendingTrash(id: item.id, name: item.name, origin: target.detail == nil ? .list : .detail)
+    }
+
+    @discardableResult
+    func requestTrash(_ item: FfiVaultItem, from origin: TrashRequestOrigin, store: VaultStore) -> TrashTarget? {
+        guard item.deletedDate == nil, let version = store.itemVersion(matching: item) else { return nil }
+        bindDetailStore(store)
+        let detail = origin == .detail ? detailTarget(for: item.id, store: store) : nil
+        guard origin == .list || detail != nil else { return nil }
+        trashSequence &+= 1
+        trashTarget = TrashTarget(version: version, detail: detail, sequence: trashSequence)
+        return trashTarget
+    }
+
+    func isCurrent(_ target: TrashTarget, store: VaultStore) -> Bool {
+        guard trashTarget == target, detailStore === store,
+              store.itemVersion(for: target.version.itemId) == target.version
+        else { return false }
+        guard let detail = target.detail else { return true }
+        return isCurrent(detail, store: store)
     }
 
     func cancelTrash() {
-        pendingTrash = nil
+        trashTarget = nil
     }
 
     func takePendingTrash() -> PendingTrash? {
-        defer { pendingTrash = nil }
+        defer { cancelTrash() }
         return pendingTrash
     }
 
-    func softDelete(id: String, store: VaultStore) async {
-        errorMessage = nil
-        let previous = selectedItemId
-        if previous == id {
-            selectedItemId = nil
+    @discardableResult
+    func confirmTrash(_ target: TrashTarget, store: VaultStore) -> Task<Void, Never>? {
+        guard isCurrent(target, store: store), takePendingTrash() != nil else { return nil }
+        return dispatchRemoval(of: target.version, store: store, permanent: false) {
+            self.trashSequence == target.sequence
         }
-        do {
-            try await store.softDeleteItem(id: id)
-        } catch {
-            if previous == id, selectedItemId == nil {
-                selectedItemId = previous
+    }
+
+    func dispatchRemoval(
+        of version: VaultStore.ItemVersion,
+        store: VaultStore,
+        permanent: Bool,
+        requestIsCurrent: @escaping @MainActor () -> Bool
+    ) -> Task<Void, Never>? {
+        guard store.itemVersion(for: version.itemId) == version else { return nil }
+        if detailStore == nil { bindDetailStore(store) }
+        guard detailStore === store else { return nil }
+        let origin = detailStoreEpoch
+        return Task {
+            guard !Task.isCancelled, requestIsCurrent(), origin == detailStoreEpoch, detailStore === store,
+                  store.itemVersion(for: version.itemId) == version
+            else { return }
+            if permanent {
+                guard let item = store.publishedItem(for: version.itemId),
+                      store.confirmedTrashGeneration(for: item) != nil
+                else { return }
+                await deletePermanently(id: version.itemId, store: store)
+            } else {
+                await softDelete(id: version.itemId, store: store)
             }
-            errorMessage = AuthViewModel.describeError(error)
+        }
+    }
+
+    func softDelete(id: String, store: VaultStore) async {
+        await moveTrashItem(id: id, store: store, restoring: false) {
+            try await store.softDeleteItem(id: id)
         }
     }
 
     func restore(id: String, store: VaultStore) async {
-        errorMessage = nil
-        let previous = selectedItemId
-        selectedItemId = id
-        do {
-            try await store.restoreItem(id: id)
-        } catch {
-            if selectedItemId == id {
-                selectedItemId = previous
-            }
-            errorMessage = AuthViewModel.describeError(error)
+        await moveTrashItem(id: id, store: store, restoring: true) {
+            _ = try await store.restoreItem(id: id)
         }
     }
 
     func deletePermanently(id: String, store: VaultStore) async {
+        await moveTrashItem(id: id, store: store, restoring: false) {
+            try await store.deleteItem(id: id)
+        }
+    }
+
+    private func moveTrashItem(
+        id: String,
+        store: VaultStore,
+        restoring: Bool,
+        operation: @MainActor () async throws -> Void
+    ) async {
+        guard let version = store.itemVersion(for: id) else { return }
+        bindDetailStore(store)
+        let origin = detailStoreEpoch
         errorMessage = nil
         let previous = selectedItemId
-        if previous == id {
+        if restoring {
+            selectedItemId = id
+        } else if previous == id {
             selectedItemId = nil
         }
+        let optimistic = selectedItemId
+        let selectionEpoch = detailRevealEpoch
         do {
-            try await store.deleteItem(id: id)
+            try await operation()
         } catch {
-            if previous == id, selectedItemId == nil {
-                selectedItemId = previous
+            guard origin == detailStoreEpoch, detailStore === store, store.isCurrentSession(of: version)
+            else { return }
+            if detailRevealEpoch == selectionEpoch {
+                if let previous {
+                    if store.itemVersion(for: previous) != nil { selectedItemId = previous }
+                } else {
+                    selectedItemId = nil
+                }
+            } else if selectedItemId == optimistic {
+                return
             }
-            errorMessage = AuthViewModel.describeError(error)
+            if errorMessage == nil {
+                errorMessage = AuthViewModel.describeError(error)
+            }
         }
     }
 
     func toggleFavorite(_ item: FfiVaultItem, store: VaultStore) async {
+        guard store.itemVersion(matching: item) != nil else { return }
         errorMessage = nil
         var updated = item
         updated.favorite.toggle()
@@ -678,6 +885,7 @@ final class VaultSplitViewModel {
     }
 
     func deletePasskey(at index: Int, from item: FfiVaultItem, store: VaultStore) async {
+        guard canEdit(item, store: store) else { return }
         errorMessage = nil
         guard var login = item.login, index >= 0, index < login.fido2Credentials.count else {
             return

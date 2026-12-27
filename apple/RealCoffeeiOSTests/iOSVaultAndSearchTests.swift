@@ -162,7 +162,7 @@ struct iOSVaultAndSearchTests {
         let vm = VaultSplitViewModel()
         let item = try #require(harness.store.items.first)
 
-        vm.requestTrash(item, from: .list)
+        vm.requestTrash(item, from: .list, store: harness.store)
         #expect(vm.pendingTrash == PendingTrash(id: "login-1", name: "GitHub", origin: .list))
         #expect(harness.store.items.map(\.id) == ["login-1"])
 
@@ -172,7 +172,8 @@ struct iOSVaultAndSearchTests {
         }
         #expect(harness.store.items.map(\.id) == ["login-1"])
 
-        vm.requestTrash(item, from: .detail)
+        vm.selectedItemId = item.id
+        vm.requestTrash(item, from: .detail, store: harness.store)
         if let pending = vm.takePendingTrash() {
             await vm.softDelete(id: pending.id, store: harness.store)
         }

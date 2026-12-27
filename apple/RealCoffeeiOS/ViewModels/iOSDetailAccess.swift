@@ -5,50 +5,49 @@ import SwiftUI
 struct iOSDetailAccess {
     let store: VaultStore
     let splitViewModel: VaultSplitViewModel
-    let item: FfiVaultItem
-    let showsVaultItem: Bool
-    let revealEpoch: Int
-    private let sessionEpoch: UInt64
+    let scope: VaultDetailAccess
+    private let showsVaultItem: Bool
 
-    init(store: VaultStore, splitViewModel: VaultSplitViewModel, item: FfiVaultItem, showsVaultItem: Bool) {
+    init?(store: VaultStore, splitViewModel: VaultSplitViewModel, item: FfiVaultItem, showsVaultItem: Bool) {
+        guard store.itemVersion(matching: item) != nil else { return nil }
+        self.init(store: store, splitViewModel: splitViewModel, itemId: item.id, showsVaultItem: showsVaultItem)
+    }
+
+    init?(store: VaultStore, splitViewModel: VaultSplitViewModel, itemId: String, showsVaultItem: Bool) {
+        guard !showsVaultItem || splitViewModel.openVaultItemId?.utf8.elementsEqual(itemId.utf8) == true,
+              let scope = VaultDetailAccess(store: store, model: splitViewModel, id: itemId)
+        else { return nil }
         self.store = store
         self.splitViewModel = splitViewModel
-        self.item = item
+        self.scope = scope
         self.showsVaultItem = showsVaultItem
-        revealEpoch = splitViewModel.detailRevealEpoch
-        sessionEpoch = store.sessionEpoch
     }
 
     var isCurrent: Bool {
-        store.status == .unlocked
-            && sessionEpoch == store.sessionEpoch
-            && revealEpoch == splitViewModel.detailRevealEpoch
-            && (!showsVaultItem || splitViewModel.openVaultItemId == item.id)
-            && splitViewModel.selectedItem(in: store) == item
+        let id = scope.target.version.itemId
+        return scope.isCurrent
+            && (!showsVaultItem || splitViewModel.openVaultItemId?.utf8.elementsEqual(id.utf8) == true)
+    }
+
+    var item: FfiVaultItem? {
+        guard isCurrent else { return nil }
+        return store.publishedItem(for: scope.target.version.itemId)
     }
 
     var canReadFields: Bool {
-        isCurrent && splitViewModel.isRevealed(item, store: store)
+        isCurrent && scope.canReadFields
     }
 
     func largeTypeAction(_ fieldId: String) -> (() -> Void)? {
-        guard canReadFields, let field = splitViewModel.largeTypeField(id: fieldId, of: item) else {
-            return nil
-        }
-        return {
-            guard canReadFields else { return }
-            splitViewModel.showInLargeType(field, of: item, store: store)
-        }
+        guard canReadFields else { return nil }
+        return scope.largeTypeAction(fieldId)
     }
 
     func requestTrash() -> DetailTrashConfirmation? {
-        guard isCurrent, item.deletedDate == nil, splitViewModel.pendingTrash == nil else {
-            return nil
-        }
-        splitViewModel.requestTrash(item, from: .detail)
-        return DetailTrashConfirmation(splitViewModel: splitViewModel) {
-            isCurrent
-        }
+        guard let item, item.deletedDate == nil, splitViewModel.pendingTrash == nil,
+              let target = splitViewModel.requestTrash(item, from: .detail, store: store)
+        else { return nil }
+        return DetailTrashConfirmation(splitViewModel: splitViewModel, target: target)
     }
 }
 
