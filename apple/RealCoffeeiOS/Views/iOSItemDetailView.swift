@@ -31,17 +31,20 @@ struct iOSItemDetailContainerView: View {
     var body: some View {
         ZStack {
             if let item = currentItem,
-               let access = VaultDetailAccess(store: store, model: splitViewModel, id: item.id) {
+               let access = iOSDetailAccess(
+                   store: store,
+                   splitViewModel: splitViewModel,
+                   itemId: itemId,
+                   showsVaultItem: showsVaultItem
+               ), access.isCurrent {
                 iOSItemDetailView(
-                    store: store,
-                    splitViewModel: splitViewModel,
+                    access: access,
                     clipboardBanner: clipboardBanner,
                     item: item,
-                    access: access,
                     editorMode: editorBinding
                 )
-                .environment(\.vaultDetailAccess, access)
-                .id(access.target)
+                .environment(\.vaultDetailAccess, access.scope)
+                .id(access.scope.target)
             } else if currentItem == nil {
                 ContentUnavailableView(
                     "Item Unavailable",
@@ -55,6 +58,11 @@ struct iOSItemDetailContainerView: View {
         }
         .onAppear {
             isVisible = true
+            guard store.status == .unlocked,
+                  !showsVaultItem || splitViewModel.openVaultItemId?.utf8.elementsEqual(itemId.utf8) == true
+            else {
+                return
+            }
             splitViewModel.openItemDetail(id: itemId)
             store.recordUserActivity()
         }
@@ -81,8 +89,9 @@ struct iOSItemDetailContainerView: View {
     private func closeIfMissing() {
         guard editorMode == nil, currentItem == nil else { return }
         if showsVaultItem {
+            guard splitViewModel.openVaultItemId?.utf8.elementsEqual(itemId.utf8) == true else { return }
             splitViewModel.closeVaultItem(store: store)
-        } else {
+        } else if splitViewModel.selectedItemId == nil || splitViewModel.selectedItemId == itemId {
             dismiss()
         }
     }
@@ -97,13 +106,16 @@ struct iOSItemDetailContainerView: View {
 }
 
 struct iOSItemDetailView: View {
-    @Bindable var store: VaultStore
-    @Bindable var splitViewModel: VaultSplitViewModel
-    @Bindable var clipboardBanner: ClipboardBannerController
+    let access: iOSDetailAccess
+    let clipboardBanner: ClipboardBannerController
     let item: FfiVaultItem
-    let access: VaultDetailAccess
     @Binding var editorMode: ItemEditorMode?
-    @State private var isConfirmingPermanentDelete = false
+    @State private var showsBarTitle = false
+    @State private var trashRequest: DetailTrashConfirmation?
+    @State private var deletion = PermanentDeletion()
+
+    private var store: VaultStore { access.store }
+    private var splitViewModel: VaultSplitViewModel { access.splitViewModel }
 
     private var isInTrash: Bool {
         item.deletedDate != nil
@@ -116,100 +128,47 @@ struct iOSItemDetailView: View {
         return store.folders.first(where: { $0.id == folderId })?.name
     }
 
-    private var layout: iOSItemDetailLayout {
-        iOSItemDetailLayout(item: item)
-    }
-
     var body: some View {
-        List {
-            Section {
-                HStack(spacing: 8) {
-                    Text(layout.typeTitle)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-
-                    if let folderName {
-                        Label(folderName, systemImage: "folder")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if isInTrash {
-                        Text("In Trash")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.red)
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-
-            if let errorMessage = splitViewModel.errorMessage {
-                Section {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                heading
+                if let errorMessage = splitViewModel.errorMessage {
                     Text(errorMessage)
                         .font(.callout)
                         .foregroundStyle(.red)
+                        .padding(.top, 16)
+                }
+                if access.canReadFields {
+                    fieldSections(iOSItemDetailLayout(item: item))
+                } else if access.isCurrent {
+                    iOSRepromptGateSection(store: store, splitViewModel: splitViewModel)
                 }
             }
-
-            if access.canReadFields {
-                fieldSections
-            } else if access.isCurrent {
-                iOSRepromptGateSection(store: store, splitViewModel: splitViewModel)
-            }
-
-            Section {
-                if isInTrash {
-                    Button("Restore Item") {
-                        Task {
-                            guard access.isCurrent else { return }
-                            await splitViewModel.restore(id: item.id, store: store)
-                        }
-                    }
-                    Button("Delete Permanently", role: .destructive) {
-                        guard access.isCurrent else { return }
-                        isConfirmingPermanentDelete = true
-                    }
-                } else {
-                    Button("Move to Trash", role: .destructive) {
-                        guard access.isCurrent else { return }
-                        splitViewModel.requestTrash(item, from: .detail, store: store)
-                    }
-                }
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .environment(\.detailAccess, access)
         }
-        .listStyle(.insetGrouped)
+        .background(Color(uiColor: .systemGroupedBackground))
         .accessibilityHidden(!access.isCurrent)
-        .onDisappear { splitViewModel.hideSshPrivateKey(for: access.target) }
+        .onDisappear { splitViewModel.hideSshPrivateKey(for: access.scope.target) }
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
+        .detailBarTitle(visible: showsBarTitle)
         .toolbar {
-            if !isInTrash {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        Task {
-                            guard access.isCurrent else { return }
-                            await splitViewModel.toggleFavorite(item, store: store)
-                        }
-                    } label: {
-                        if item.favorite {
-                            Image(systemName: "star.fill")
-                                .foregroundStyle(.yellow)
-                        } else {
-                            Image(systemName: "star")
-                        }
-                    }
-                    .accessibilityLabel(item.favorite ? "Remove from Favorites" : "Add to Favorites")
-
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if !isInTrash {
+                    favoriteButton
                     if access.canReadFields {
                         Button {
                             guard access.canReadFields else { return }
-                            editorMode = .edit(item, access: access)
+                            editorMode = .edit(item, access: access.scope)
                         } label: {
                             Image(systemName: "pencil")
                         }
                         .accessibilityLabel("Edit")
                     }
                 }
+                moreMenu
             }
         }
         .fullScreenCover(isPresented: Binding(
@@ -218,31 +177,107 @@ struct iOSItemDetailView: View {
         )) {
             if access.canReadFields, let value = splitViewModel.presentedLargeType(store: store) {
                 iOSLargeTypeView(value: value) {
-                    guard access.isCurrent else { return }
-                    splitViewModel.dismissLargeType()
+                    if access.isCurrent { splitViewModel.dismissLargeType() }
                 }
             }
         }
-        .moveToTrashConfirmation(splitViewModel, store: store, origin: .detail)
-        .confirmationDialog(
-            "Permanently delete \"\(item.name)\"?",
-            isPresented: $isConfirmingPermanentDelete,
-            titleVisibility: .visible
-        ) {
-            Button("Delete Permanently", role: .destructive) {
-                Task {
-                    guard access.isCurrent else { return }
-                    await splitViewModel.deletePermanently(id: item.id, store: store)
+        .moveToTrashConfirmation(splitViewModel, store: store, origin: .detail, detailRequest: $trashRequest)
+        .modifier(PermanentDeletionDialog(deletion: deletion, store: store, splitViewModel: splitViewModel))
+    }
+
+    private var favoriteButton: some View {
+        Button {
+            Task {
+                guard access.isCurrent else { return }
+                await splitViewModel.toggleFavorite(item, store: store)
+            }
+        } label: {
+            if item.favorite {
+                Image(systemName: "star.fill")
+                    .foregroundStyle(.yellow)
+            } else {
+                Image(systemName: "star")
+            }
+        }
+        .accessibilityLabel(item.favorite ? "Remove from Favorites" : "Add to Favorites")
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            if isInTrash {
+                Button("Restore Item", systemImage: "arrow.uturn.backward") {
+                    Task {
+                        guard access.isCurrent else { return }
+                        await splitViewModel.restore(id: item.id, store: store)
+                    }
+                }
+                Button("Delete Permanently", systemImage: "trash", role: .destructive) {
+                    guard access.isCurrent, access.scope.canDeletePermanently else { return }
+                    deletion.stage(item, in: store, detail: access.scope)
+                }
+                .disabled(!access.scope.canDeletePermanently)
+            } else {
+                Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                    if let request = access.requestTrash() {
+                        trashRequest = request
+                    }
                 }
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This item will be permanently removed and cannot be recovered.")
+        } label: {
+            Image(systemName: "ellipsis")
+        }
+        .accessibilityLabel("More")
+    }
+
+    private var heading: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: iOSVaultRowAppearance.systemImage(of: item))
+                .font(.system(size: 25, weight: .medium))
+                .foregroundStyle(.tint)
+                .frame(width: 52, height: 52)
+                .background(Color.accentColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 15))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.name)
+                    .font(.title.bold())
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityHidden(showsBarTitle)
+                    .opacity(showsBarTitle ? 0 : 1)
+                    .onGeometryChange(for: Bool.self) { proxy in
+                        proxy.frame(in: .scrollView).maxY <= 0
+                    } action: { isAboveViewport in
+                        showsBarTitle = isAboveViewport
+                    }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { metadata }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) { metadata }
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            }
         }
     }
 
     @ViewBuilder
-    private var fieldSections: some View {
+    private var metadata: some View {
+        Text(iOSVaultRowAppearance.typeLabel(of: item))
+        if let folderName, !folderName.isEmpty {
+            HStack(spacing: 5) {
+                Image(systemName: "folder")
+                    .accessibilityHidden(true)
+                Text(folderName)
+            }
+        }
+        if isInTrash {
+            Text("In Trash")
+                .foregroundStyle(.red)
+        }
+    }
+
+    @ViewBuilder
+    private func fieldSections(_ layout: iOSItemDetailLayout) -> some View {
         switch item.cipherType {
         case .login:
             if !layout.showsLoginSections {
@@ -286,7 +321,7 @@ struct iOSItemDetailView: View {
                     store: store,
                     splitViewModel: splitViewModel,
                     clipboardBanner: clipboardBanner,
-                    target: access.target
+                    target: access.scope.target
                 )
             )
         case .secureNote, .other:
@@ -294,7 +329,7 @@ struct iOSItemDetailView: View {
         }
 
         if !layout.customFields.isEmpty {
-            Section("Custom Fields") {
+            iOSDetailGroup("Custom Fields") {
                 ForEach(Array(layout.customFields.enumerated()), id: \.offset) { index, field in
                     iOSDetailFieldRow(
                         label: field.name ?? "Field",
@@ -315,7 +350,7 @@ struct iOSItemDetailView: View {
         }
 
         if let notes = item.notes, !notes.isEmpty {
-            Section {
+            iOSDetailGroup("Notes") {
                 let copyNotes = {
                     clipboardBanner.copySensitive(
                         notes,
@@ -331,18 +366,18 @@ struct iOSItemDetailView: View {
                     handlers: iOSDetailRowMenuHandlers(copy: copyNotes)
                 ) {
                     Text(notes)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .detailRowMenu(
                     iOSDetailRowMenu(value: notes),
                     handlers: iOSDetailRowMenuHandlers(copy: copyNotes)
                 )
-            } header: {
-                Text("Notes")
+                .detailRow()
             }
         }
 
         if !item.passwordHistory.isEmpty {
-            Section("Password History (\(item.passwordHistory.count))") {
+            iOSDetailGroup("Password History (\(item.passwordHistory.count))") {
                 ForEach(Array(item.passwordHistory.enumerated()), id: \.offset) { _, entry in
                     iOSDetailFieldRow(
                         label: entry.lastUsedDate ?? "Previous password",
@@ -361,41 +396,82 @@ struct iOSItemDetailView: View {
             }
         }
 
-        if !dateLines.isEmpty {
-            Section {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(dateLines, id: \.self) { line in
-                        Text(line)
+        if !layout.dateLines.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(layout.dateLines, id: \.self) { line in
+                    Text(line)
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, iOSDetailInsets.field)
+            .padding(.top, 10)
+        }
+    }
+}
+
+private enum iOSDetailInsets {
+    static let field: CGFloat = 19
+}
+
+private struct iOSDetailGroup<Content: View>: View {
+    let title: String?
+    let content: Content
+    @Environment(\.displayScale) private var scale
+
+    init(_ title: String? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let title {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.horizontal, iOSDetailInsets.field)
+            }
+            VStack(spacing: 1 / scale) {
+                content
+            }
+            .background(Color(uiColor: .separator))
+            .padding(.horizontal, iOSDetailInsets.field)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
+        }
+        .padding(.top, 16)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func detailBarTitle(visible: Bool) -> some View {
+        if #available(iOS 18, *) {
+            toolbar(removing: visible ? nil : .title)
+        } else {
+            toolbar {
+                if !visible {
+                    ToolbarItem(placement: .principal) {
+                        Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
                     }
                 }
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .listRowBackground(Color.clear)
             }
         }
     }
 
-    private var dateLines: [String] {
-        var lines: [String] = []
-        if let revisionDate = item.revisionDate {
-            lines.append("Updated \(vaultDateDisplayText(revisionDate))")
-        }
-        if let creationDate = item.creationDate {
-            lines.append("Created \(vaultDateDisplayText(creationDate))")
-        }
-        if let deletedDate = item.deletedDate {
-            lines.append("Deleted \(deletedDate)")
-        }
-        return lines
+    func detailRow() -> some View {
+        frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.vertical, 11)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
     }
 }
 
 struct iOSRepromptGateSection: View {
-    @Environment(\.vaultDetailAccess) private var access
-    @State private var password = ""
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
+    @Environment(\.vaultDetailAccess) private var access
+    @State private var password = ""
     @FocusState private var isPasswordFocused: Bool
     @State private var biometryType = iOSRepromptGateSection.deviceBiometryType()
 
@@ -416,12 +492,13 @@ struct iOSRepromptGateSection: View {
     }
 
     var body: some View {
-        Section {
+        iOSDetailGroup("Master Password Required") {
             SecureField("Master Password", text: $password)
                 .focused($isPasswordFocused)
                 .submitLabel(.go)
                 .onSubmit(submit)
                 .disabled(splitViewModel.isVerifyingReprompt)
+                .detailRow()
             Button(action: submit) {
                 HStack {
                     Text("Unlock")
@@ -430,22 +507,25 @@ struct iOSRepromptGateSection: View {
                         ProgressView()
                     }
                 }
+                .detailRow()
+                .contentShape(Rectangle())
             }
             .disabled(splitViewModel.isVerifyingReprompt || password.isEmpty)
             if let offer = biometricAction.offer {
                 Button(offer.title, systemImage: offer.systemImage, action: submitBiometrics)
                     .disabled(splitViewModel.isVerifyingReprompt)
-            }
-        } header: {
-            Text("Master Password Required")
-        } footer: {
-            if let message = splitViewModel.repromptErrorMessage {
-                Text(message)
-                    .foregroundStyle(.red)
+                    .detailRow()
             }
         }
         .onAppear {
             isPasswordFocused = true
+        }
+        if let message = splitViewModel.repromptErrorMessage {
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .padding(.horizontal, iOSDetailInsets.field)
+                .padding(.top, 10)
         }
     }
 
@@ -464,191 +544,149 @@ struct iOSRepromptGateSection: View {
         guard access?.isCurrent == true else { return }
         let action = biometricAction
         Task {
+            guard access?.isCurrent == true else { return }
             _ = await action.run()
         }
     }
 }
 
 private struct iOSLoginDetailSections: View {
-    @Environment(\.vaultDetailAccess) private var access
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var clipboardBanner: ClipboardBannerController
     let item: FfiVaultItem
     let login: FfiVaultLogin
     let isInTrash: Bool
-    @State private var pendingDeletePasskeyIndex: Int?
+    @Environment(\.detailAccess) private var access
+    @State private var pendingPasskey: PasskeyDeletion?
 
-    private var pendingDeletePasskeyRpId: String {
-        guard let index = pendingDeletePasskeyIndex,
-              index >= 0,
-              index < login.fido2Credentials.count,
-              let rpId = login.fido2Credentials[index].rpId,
-              !rpId.isEmpty
-        else {
-            return "this site"
-        }
-        return rpId
-    }
-
-    private func copyWebsite(_ uri: String) {
-        clipboardBanner.copySensitive(uri, label: "URL", forItemId: item.id, store: store)
+    private struct PasskeyDeletion {
+        let index: Int
+        let site: String
+        let target: iOSDetailAccess
     }
 
     var body: some View {
-        Section("Credentials") {
-            if let username = login.username, !username.isEmpty {
-                iOSDetailFieldRow(
-                    label: "Username",
-                    value: username,
-                    isSecret: false
-                ) { value in
-                    clipboardBanner.copySensitive(
-                        value,
-                        label: "Username",
-                        forItemId: item.id,
-                        store: store
-                    )
+        let username = login.username.flatMap { $0.isEmpty ? nil : $0 }
+        let password = login.password.flatMap { $0.isEmpty ? nil : $0 }
+        let hasCode = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if username != nil || password != nil || hasCode {
+            iOSDetailGroup {
+                if let username {
+                    iOSDetailFieldRow(label: "Username", value: username, isSecret: false) { value in
+                        clipboardBanner.copySensitive(value, label: "Username", forItemId: item.id, store: store)
+                    }
                 }
-            }
-
-            if let password = login.password, !password.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
+                if let password {
                     iOSDetailFieldRow(
                         label: "Password",
                         value: password,
                         isSecret: true,
                         monospace: true,
+                        weakStrength: WeakPasswordDisclosure.strength(for: password),
                         largeType: access?.largeTypeAction("password")
                     ) { value in
-                        clipboardBanner.copySensitive(
-                            value,
-                            label: "Password",
-                            forItemId: item.id,
-                            store: store
-                        )
-                    }
-                    if let weakStrength = WeakPasswordDisclosure.strength(for: password) {
-                        StrengthBadge(strength: weakStrength)
+                        clipboardBanner.copySensitive(value, label: "Password", forItemId: item.id, store: store)
                     }
                 }
+                if hasCode {
+                    iOSTotpCodeRow(store: store, clipboardBanner: clipboardBanner, item: item)
+                        .contextMenu {
+                            if let action = access?.largeTypeAction("totp") {
+                                Button("Show in Large Type", systemImage: "textformat.size", action: action)
+                            }
+                        }
+                        .detailRow()
+                }
             }
+        }
 
-            if let totp = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines), !totp.isEmpty {
-                iOSTotpCodeRow(
-                    store: store,
-                    clipboardBanner: clipboardBanner,
-                    item: item
-                )
-                .iOSLargeTypeContextMenu(access?.largeTypeAction("totp"))
+        let addresses = login.uris.compactMap(\.uri).filter { !$0.isEmpty }
+        if !addresses.isEmpty {
+            iOSDetailGroup {
+                ForEach(Array(addresses.enumerated()), id: \.offset) { _, uri in
+                    iOSDetailAddressRow(
+                        store: store,
+                        clipboardBanner: clipboardBanner,
+                        item: item,
+                        uri: uri,
+                        title: "Website",
+                        copyLabel: "URL"
+                    )
+                }
             }
         }
 
         if !login.fido2Credentials.isEmpty {
-            Section("Passkeys (\(login.fido2Credentials.count))") {
+            iOSDetailGroup("Passkeys (\(login.fido2Credentials.count))") {
                 ForEach(Array(login.fido2Credentials.enumerated()), id: \.offset) { index, passkey in
                     iOSPasskeyDetailRow(
                         passkey: passkey,
                         canDelete: !isInTrash,
                         onDelete: {
-                            guard access?.canReadFields == true else { return }
-                            pendingDeletePasskeyIndex = index
+                            guard let access, access.canReadFields else { return }
+                            let site = passkey.rpId.flatMap { $0.isEmpty ? nil : $0 } ?? "this site"
+                            pendingPasskey = PasskeyDeletion(index: index, site: site, target: access)
                         }
                     )
+                    .detailRow()
                 }
             }
             .confirmationDialog(
-                "Delete passkey for \"\(pendingDeletePasskeyRpId)\"?",
+                "Delete passkey for \"\(pendingPasskey?.site ?? "this site")\"?",
                 isPresented: Binding(
-                    get: { pendingDeletePasskeyIndex != nil },
-                    set: { presented in
-                        if !presented {
-                            pendingDeletePasskeyIndex = nil
-                        }
-                    }
+                    get: { pendingPasskey?.target.canReadFields == true },
+                    set: { if !$0 { pendingPasskey = nil } }
                 ),
-                titleVisibility: .visible
-            ) {
+                titleVisibility: .visible,
+                presenting: pendingPasskey
+            ) { request in
                 Button("Delete Passkey", role: .destructive) {
-                    if let index = pendingDeletePasskeyIndex {
-                        pendingDeletePasskeyIndex = nil
-                        Task {
-                            guard access?.canReadFields == true else { return }
-                            await splitViewModel.deletePasskey(at: index, from: item, store: store)
-                        }
+                    Task {
+                        guard request.target.canReadFields, let current = request.target.item,
+                              current.deletedDate == nil
+                        else { return }
+                        await splitViewModel.deletePasskey(at: request.index, from: current, store: store)
                     }
                 }
-                Button("Cancel", role: .cancel) {
-                    pendingDeletePasskeyIndex = nil
-                }
-            } message: {
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
                 Text("You will no longer be able to sign in with this passkey unless you register a new one.")
-            }
-        }
-
-        if !login.uris.isEmpty {
-            Section("Websites") {
-                ForEach(Array(login.uris.enumerated()), id: \.offset) { _, entry in
-                    if let uri = entry.uri, !uri.isEmpty {
-                        iOSDetailRowTap(
-                            menu: iOSDetailRowMenu(kind: .link, value: uri),
-                            title: "Website",
-                            spokenValue: uri,
-                            handlers: iOSDetailRowMenuHandlers(copy: { copyWebsite(uri) })
-                        ) {
-                            Text(uri)
-                                .lineLimit(2)
-                        }
-                        .detailRowMenu(
-                            iOSDetailRowMenu(kind: .link, value: uri),
-                            handlers: iOSDetailRowMenuHandlers(copy: { copyWebsite(uri) })
-                        )
-                    }
-                }
             }
         }
     }
 }
 
 private struct iOSApiCredentialDetailSection: View {
-    @Environment(\.vaultDetailAccess) private var access
     @Bindable var store: VaultStore
+    @Environment(\.detailAccess) private var access
     @Bindable var clipboardBanner: ClipboardBannerController
     let item: FfiVaultItem
     let rows: [ApiCredentialRow]
 
     var body: some View {
         if !rows.isEmpty {
-            Section {
+            iOSDetailGroup {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                    VStack(alignment: .leading, spacing: 4) {
-                        if row.isEndpoint {
-                            iOSEndpointRow(
-                                store: store,
-                                clipboardBanner: clipboardBanner,
-                                item: item,
-                                uri: row.value
-                            )
-                        } else {
-                            iOSDetailFieldRow(
-                                label: row.title,
-                                value: row.value,
-                                isSecret: row.isSecret,
-                                monospace: row.isSecret,
-                                largeType: row.title == "Credential" ? access?.largeTypeAction("password") : nil
-                            ) { value in
-                                clipboardBanner.copySensitive(
-                                    value,
-                                    label: row.title,
-                                    forItemId: item.id,
-                                    store: store
-                                )
-                            }
-                        }
-                        if let note = row.note {
-                            Text(note)
-                                .font(.caption)
-                                .foregroundStyle(.orange)
+                    if row.isEndpoint {
+                        iOSDetailAddressRow(
+                            store: store,
+                            clipboardBanner: clipboardBanner,
+                            item: item,
+                            uri: row.value,
+                            title: "Endpoint",
+                            copyLabel: "Endpoint"
+                        )
+                    } else {
+                        iOSDetailFieldRow(
+                            label: row.title,
+                            value: row.value,
+                            isSecret: row.isSecret,
+                            monospace: row.isSecret,
+                            note: row.note,
+                            largeType: row.title == "Credential" ? access?.largeTypeAction("password") : nil
+                        ) { value in
+                            clipboardBanner.copySensitive(value, label: row.title, forItemId: item.id, store: store)
                         }
                     }
                 }
@@ -657,35 +695,33 @@ private struct iOSApiCredentialDetailSection: View {
     }
 }
 
-private struct iOSEndpointRow: View {
-    @Bindable var store: VaultStore
-    @Bindable var clipboardBanner: ClipboardBannerController
+private struct iOSDetailAddressRow: View {
+    let store: VaultStore
+    let clipboardBanner: ClipboardBannerController
     let item: FfiVaultItem
     let uri: String
+    let title: String
+    let copyLabel: String
 
     var body: some View {
-        iOSDetailRowTap(
-            menu: iOSDetailRowMenu(kind: .link, value: uri),
-            title: "Endpoint",
-            spokenValue: uri,
-            handlers: iOSDetailRowMenuHandlers(copy: copyEndpoint)
-        ) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Endpoint")
-                    .font(.caption.weight(.semibold))
+        let menu = iOSDetailRowMenu(kind: .link, value: uri)
+        let handlers = iOSDetailRowMenuHandlers(copy: copyAddress)
+        iOSDetailRowTap(menu: menu, title: title, spokenValue: uri, handlers: handlers) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Text(uri)
-                    .lineLimit(2)
+                    .foregroundStyle(menu.openURL == nil ? Color.primary : Color.accentColor)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .detailRowMenu(
-            iOSDetailRowMenu(kind: .link, value: uri),
-            handlers: iOSDetailRowMenuHandlers(copy: copyEndpoint)
-        )
+        .detailRowMenu(menu, handlers: handlers)
+        .detailRow()
     }
 
-    private func copyEndpoint() {
-        clipboardBanner.copySensitive(uri, label: "Endpoint", forItemId: item.id, store: store)
+    private func copyAddress() {
+        clipboardBanner.copySensitive(uri, label: copyLabel, forItemId: item.id, store: store)
     }
 }
 
@@ -723,6 +759,8 @@ private struct iOSPasskeyDetailRow: View {
             if canDelete {
                 Button(role: .destructive, action: onDelete) {
                     Image(systemName: "trash")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Delete Passkey")
@@ -732,54 +770,60 @@ private struct iOSPasskeyDetailRow: View {
 }
 
 private struct iOSCardDetailSection: View {
-    @Environment(\.vaultDetailAccess) private var access
     @Bindable var store: VaultStore
+    @Environment(\.detailAccess) private var access
     @Bindable var clipboardBanner: ClipboardBannerController
     let item: FfiVaultItem
     let card: FfiVaultCard
 
     var body: some View {
-        Section {
-            if let name = card.cardholderName, !name.isEmpty {
-                iOSDetailFieldRow(label: "Cardholder", value: name, isSecret: false) {
-                    clipboardBanner.copySensitive($0, label: "Cardholder", forItemId: item.id, store: store)
-                }
+        let values = [card.cardholderName, card.number, card.brand, card.expMonth, card.expYear, card.code]
+        if values.contains(where: { $0?.isEmpty == false }) {
+            iOSDetailGroup { rows }
+        }
+    }
+
+    @ViewBuilder
+    private var rows: some View {
+        if let name = card.cardholderName, !name.isEmpty {
+            iOSDetailFieldRow(label: "Cardholder", value: name, isSecret: false) {
+                clipboardBanner.copySensitive($0, label: "Cardholder", forItemId: item.id, store: store)
             }
-            if let number = card.number, !number.isEmpty {
-                iOSDetailFieldRow(
-                    label: "Number",
-                    value: number,
-                    isSecret: true,
-                    monospace: true,
-                    badge: card.brand.flatMap { $0.isEmpty ? nil : $0 },
-                    format: CardNumberGrouping.grouped,
-                    largeType: access?.largeTypeAction("card-number")
-                ) {
-                    clipboardBanner.copySensitive($0, label: "Card Number", forItemId: item.id, store: store)
-                }
+        }
+        if let number = card.number, !number.isEmpty {
+            iOSDetailFieldRow(
+                label: "Number",
+                value: number,
+                isSecret: true,
+                monospace: true,
+                badge: card.brand.flatMap { $0.isEmpty ? nil : $0 },
+                format: CardNumberGrouping.grouped,
+                largeType: access?.largeTypeAction("card-number")
+            ) {
+                clipboardBanner.copySensitive($0, label: "Card Number", forItemId: item.id, store: store)
             }
-            if let brand = iOSCardBrandFallback.brandRow(brand: card.brand, number: card.number) {
-                iOSPlainDetailRow(label: "Brand", value: brand)
+        }
+        if let brand = iOSCardBrandFallback.brandRow(brand: card.brand, number: card.number) {
+            iOSPlainDetailRow(label: "Brand", value: brand)
+        }
+        let expiration = [card.expMonth, card.expYear]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " / ")
+        if !expiration.isEmpty {
+            iOSDetailFieldRow(label: "Expiration", value: expiration, isSecret: false) {
+                clipboardBanner.copySensitive($0, label: "Expiration", forItemId: item.id, store: store)
             }
-            let expiration = [card.expMonth, card.expYear]
-                .compactMap { $0 }
-                .filter { !$0.isEmpty }
-                .joined(separator: " / ")
-            if !expiration.isEmpty {
-                iOSDetailFieldRow(label: "Expiration", value: expiration, isSecret: false) {
-                    clipboardBanner.copySensitive($0, label: "Expiration", forItemId: item.id, store: store)
-                }
-            }
-            if let code = card.code, !code.isEmpty {
-                iOSDetailFieldRow(
-                    label: "Security Code",
-                    value: code,
-                    isSecret: true,
-                    monospace: true,
-                    largeType: access?.largeTypeAction("card-code")
-                ) {
-                    clipboardBanner.copySensitive($0, label: "Security Code", forItemId: item.id, store: store)
-                }
+        }
+        if let code = card.code, !code.isEmpty {
+            iOSDetailFieldRow(
+                label: "Security Code",
+                value: code,
+                isSecret: true,
+                monospace: true,
+                largeType: access?.largeTypeAction("card-code")
+            ) {
+                clipboardBanner.copySensitive($0, label: "Security Code", forItemId: item.id, store: store)
             }
         }
     }
@@ -792,41 +836,38 @@ private struct iOSIdentityDetailSection: View {
     let identity: FfiVaultIdentity
 
     var body: some View {
-        Section {
-            let rows: [(String, String?, Bool)] = [
-                ("Title", identity.title, false),
-                ("First Name", identity.firstName, false),
-                ("Middle Name", identity.middleName, false),
-                ("Last Name", identity.lastName, false),
-                ("Username", identity.username, false),
-                ("Company", identity.company, false),
-                ("Email", identity.email, false),
-                ("Phone", identity.phone, false),
-                ("Address 1", identity.address1, false),
-                ("Address 2", identity.address2, false),
-                ("Address 3", identity.address3, false),
-                ("City", identity.city, false),
-                ("State", identity.state, false),
-                ("Postal Code", identity.postalCode, false),
-                ("Country", identity.country, false),
-                ("SSN", identity.ssn, true),
-                ("Passport Number", identity.passportNumber, true),
-                ("License Number", identity.licenseNumber, true),
-            ]
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                if let value = row.1, !value.isEmpty {
-                    iOSDetailFieldRow(
-                        label: row.0,
-                        value: value,
-                        isSecret: row.2,
-                        monospace: row.2
-                    ) { copied in
-                        clipboardBanner.copySensitive(
-                            copied,
+        let rows: [(String, String?, Bool)] = [
+            ("Title", identity.title, false),
+            ("First Name", identity.firstName, false),
+            ("Middle Name", identity.middleName, false),
+            ("Last Name", identity.lastName, false),
+            ("Username", identity.username, false),
+            ("Company", identity.company, false),
+            ("Email", identity.email, false),
+            ("Phone", identity.phone, false),
+            ("Address 1", identity.address1, false),
+            ("Address 2", identity.address2, false),
+            ("Address 3", identity.address3, false),
+            ("City", identity.city, false),
+            ("State", identity.state, false),
+            ("Postal Code", identity.postalCode, false),
+            ("Country", identity.country, false),
+            ("SSN", identity.ssn, true),
+            ("Passport Number", identity.passportNumber, true),
+            ("License Number", identity.licenseNumber, true),
+        ]
+        if rows.contains(where: { $0.1?.isEmpty == false }) {
+            iOSDetailGroup {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    if let value = row.1, !value.isEmpty {
+                        iOSDetailFieldRow(
                             label: row.0,
-                            forItemId: item.id,
-                            store: store
-                        )
+                            value: value,
+                            isSecret: row.2,
+                            monospace: row.2
+                        ) { copied in
+                            clipboardBanner.copySensitive(copied, label: row.0, forItemId: item.id, store: store)
+                        }
                     }
                 }
             }
@@ -835,7 +876,8 @@ private struct iOSIdentityDetailSection: View {
 }
 
 private struct iOSTotpCodeRow: View {
-    @Environment(\.vaultDetailAccess) private var access
+    @Environment(\.detailAccess) private var access
+    @ScaledMetric(relativeTo: .footnote) private var countdownSize: CGFloat = 28
     @Bindable var store: VaultStore
     @Bindable var clipboardBanner: ClipboardBannerController
     let item: FfiVaultItem
@@ -844,13 +886,14 @@ private struct iOSTotpCodeRow: View {
         TimelineView(.periodic(from: .now, by: 1.0)) { context in
             let timestamp = UInt64(max(0, context.date.timeIntervalSince1970))
             if access?.canReadFields == true, let totp = try? store.totpCode(for: item, timestampSecs: timestamp) {
+                let unit = totp.remainingSeconds == 1 ? "second" : "seconds"
                 let progress = totp.periodSeconds > 0
                     ? Double(totp.remainingSeconds) / Double(totp.periodSeconds)
                     : 0
                 iOSDetailRowTap(
                     menu: iOSDetailRowMenu(value: totp.code),
                     title: "Verification Code",
-                    spokenValue: formatTotp(totp.code),
+                    spokenValue: "\(formatTotp(totp.code)), \(totp.remainingSeconds) \(unit) remaining",
                     handlers: iOSDetailRowMenuHandlers(copy: {
                         try? clipboardBanner.copyTotp(
                             for: item,
@@ -861,9 +904,9 @@ private struct iOSTotpCodeRow: View {
                     })
                 ) {
                     HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Verification Code (TOTP)")
-                                .font(.caption.weight(.semibold))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Verification Code")
+                                .font(.footnote.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Text(formatTotp(totp.code))
                                 .font(.system(.title3, design: .monospaced).weight(.semibold))
@@ -882,12 +925,14 @@ private struct iOSTotpCodeRow: View {
                                 )
                                 .rotationEffect(.degrees(-90))
                             Text("\(totp.remainingSeconds)")
-                                .font(.caption2.monospacedDigit())
+                                .font(.footnote.monospacedDigit().weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                         }
-                        .frame(width: 28, height: 28)
+                        .frame(width: countdownSize, height: countdownSize)
                     }
                 }
-            } else {
+            } else if access?.canReadFields == true {
                 Text("Invalid TOTP secret")
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -912,8 +957,9 @@ private struct iOSSshKeyDetailSection: View {
     let actions: iOSSshKeyActions
 
     var body: some View {
-        Section {
+        iOSDetailGroup {
             iOSSshPrivateKeyRow(actions: actions)
+                .detailRow()
             if let publicKey = actions.item?.sshKey?.publicKey, !publicKey.isEmpty {
                 iOSDetailFieldRow(label: "Public Key", value: publicKey, isSecret: false, monospace: true) { _ in
                     actions.copyPublicKey()
@@ -929,6 +975,7 @@ private struct iOSSshKeyDetailSection: View {
 }
 
 private struct iOSSshPrivateKeyRow: View {
+    @Environment(\.detailAccess) private var access
     let actions: iOSSshKeyActions
 
     var body: some View {
@@ -940,13 +987,14 @@ private struct iOSSshPrivateKeyRow: View {
                 spokenValue: revealed ?? "hidden",
                 handlers: iOSDetailRowMenuHandlers(copy: {
                     Task {
+                        guard access?.canReadFields == true else { return }
                         await actions.copyPrivateKeyWithoutRevealing()
                     }
                 })
             ) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("Private Key")
-                        .font(.caption.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Text(revealed ?? hiddenValueMask)
                         .font(.system(.body, design: .monospaced))
@@ -958,6 +1006,7 @@ private struct iOSSshPrivateKeyRow: View {
                     actions.hidePrivateKey()
                 } else {
                     Task {
+                        guard access?.canReadFields == true else { return }
                         _ = await actions.revealPrivateKey()
                     }
                 }
@@ -969,7 +1018,7 @@ private struct iOSSshPrivateKeyRow: View {
 private let hiddenValueMask = "••••••••••••"
 
 private struct iOSRevealButton: View {
-    @Environment(\.vaultDetailAccess) private var access
+    @Environment(\.detailAccess) private var access
     let isRevealed: Bool
     let action: () -> Void
 
@@ -979,7 +1028,8 @@ private struct iOSRevealButton: View {
             action()
         } label: {
             Image(systemName: isRevealed ? "eye.slash" : "eye")
-                .foregroundStyle(.secondary)
+                .font(.title3.weight(.medium))
+                .foregroundStyle(.tint)
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
@@ -993,30 +1043,42 @@ private struct iOSPlainDetailRow: View {
     let value: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(label)
-                .font(.caption.weight(.semibold))
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary)
             Text(value)
                 .font(.body)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
+        .detailRow()
     }
 }
 
 private struct iOSDetailFieldRow: View {
-    @Environment(\.vaultDetailAccess) private var access
     let label: String
     let value: String
     let isSecret: Bool
     var isCopyable: Bool = true
     var monospace: Bool = false
     var badge: String?
+    var weakStrength: FfiPasswordStrength?
+    var note: String?
     var format: (String) -> String = { $0 }
     var largeType: (() -> Void)?
     let onCopy: (String) -> Void
-    @State private var isRevealed = false
+    @Environment(\.detailAccess) private var access
+    @State private var revealedFor: iOSDetailAccess?
+
+    private var isRevealed: Bool {
+        revealedFor?.canReadFields == true
+    }
+
+    private func toggleReveal() {
+        guard let access, access.canReadFields else { return }
+        revealedFor = isRevealed ? nil : access
+    }
 
     private var presentation: iOSDetailFieldPresentation {
         iOSDetailFieldPresentation(value: value, format: format)
@@ -1034,45 +1096,55 @@ private struct iOSDetailFieldRow: View {
     private var handlers: iOSDetailRowMenuHandlers {
         iOSDetailRowMenuHandlers(
             copy: { onCopy(presentation.copied) },
-            toggleReveal: { isRevealed.toggle() },
+            toggleReveal: toggleReveal,
             showInLargeType: largeType
         )
     }
 
     var body: some View {
-        let visible = menu.visibleValue(presentation.displayed, access: access)
-        HStack(alignment: .center, spacing: 0) {
-            iOSDetailRowTap(
-                menu: menu,
-                title: label,
-                spokenValue: visible ?? "hidden",
-                handlers: handlers
-            ) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(label)
-                        .font(.caption.weight(.semibold))
+        let visible = menu.visibleValue(presentation.displayed, access: access?.scope)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 0) {
+                iOSDetailRowTap(
+                    menu: menu,
+                    title: label,
+                    spokenValue: visible ?? "hidden",
+                    handlers: handlers
+                ) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(label)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(visible ?? hiddenValueMask)
+                            .font(monospace ? .system(.body, design: .monospaced) : .body)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if let badge {
+                    Text(badge)
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    Text(visible ?? hiddenValueMask)
-                        .font(monospace ? .system(.body, design: .monospaced) : .body)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(.quaternary, in: Capsule())
+                        .accessibilityIdentifier("card-brand-badge")
+                }
+
+                if isSecret {
+                    iOSRevealButton(isRevealed: isRevealed, action: toggleReveal)
                 }
             }
-
-            if let badge {
-                Text(badge)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(.quaternary, in: Capsule())
-                    .accessibilityIdentifier("card-brand-badge")
+            if let weakStrength {
+                StrengthBadge(strength: weakStrength)
             }
-
-            if isSecret {
-                iOSRevealButton(isRevealed: isRevealed) {
-                    isRevealed.toggle()
-                }
+            if let note {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
         }
         .detailRowMenu(menu, handlers: handlers)
+        .detailRow()
     }
 }

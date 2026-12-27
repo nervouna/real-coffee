@@ -37,7 +37,7 @@ struct iOSDetailRowMenuHandlers {
 }
 
 private struct iOSDetailRowMenuModifier: ViewModifier {
-    @Environment(\.vaultDetailAccess) private var access
+    @Environment(\.detailAccess) private var access
     let menu: iOSDetailRowMenu
     let handlers: iOSDetailRowMenuHandlers
     @Environment(\.openURL) private var openURL
@@ -59,7 +59,8 @@ private struct iOSDetailRowMenuModifier: ViewModifier {
     }
 
     private func perform(_ action: iOSDetailRowMenu.Action) {
-        handlers.perform(action, menu: menu, access: access) { openURL($0) }
+        guard let access, access.canReadFields else { return }
+        handlers.perform(action, menu: menu, access: access.scope) { openURL($0) }
     }
 }
 
@@ -84,7 +85,7 @@ extension View {
 }
 
 struct iOSDetailRowTap<Content: View>: View {
-    @Environment(\.vaultDetailAccess) private var access
+    @Environment(\.detailAccess) private var access
     let menu: iOSDetailRowMenu
     let title: String
     let spokenValue: String
@@ -115,7 +116,8 @@ struct iOSDetailRowTap<Content: View>: View {
     }
 
     private func perform(_ action: iOSDetailRowMenu.Action) {
-        handlers.perform(action, menu: menu, access: access) { openURL($0) }
+        guard let access, access.canReadFields else { return }
+        handlers.perform(action, menu: menu, access: access.scope) { openURL($0) }
     }
 
     private func hint(for action: iOSDetailRowMenu.Action) -> String {

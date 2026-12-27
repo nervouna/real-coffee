@@ -55,7 +55,6 @@ struct VaultDetailAccess {
     private weak var store: VaultStore?
     private weak var model: VaultSplitViewModel?
     private let wasProtected: Bool
-    private let editorNavigationEpoch: UInt64
     let target: VaultSplitViewModel.DetailTarget
 
     init?(store: VaultStore, model: VaultSplitViewModel, item: FfiVaultItem) {
@@ -69,7 +68,6 @@ struct VaultDetailAccess {
         else { return nil }
         self.store = store
         self.model = model
-        editorNavigationEpoch = model.editorNavigationEpoch
         wasProtected = VaultSplitViewModel.requiresReprompt(item)
         self.target = target
     }
@@ -84,6 +82,15 @@ struct VaultDetailAccess {
         return model.isRevealed(target, store: store)
     }
 
+    var canDeletePermanently: Bool {
+        guard let store, isCurrent else { return false }
+        return store.confirmedTrashGeneration(for: target.version) != nil
+    }
+
+    func belongs(to model: VaultSplitViewModel) -> Bool {
+        self.model === model
+    }
+
     func largeTypeAction(_ fieldId: String) -> (() -> Void)? {
         guard let model, let store else { return nil }
         return model.largeTypeAction(fieldId, target: target, store: store)
@@ -94,7 +101,6 @@ struct VaultDetailAccess {
               store.isCurrentSession(of: target.version)
         else { return .expired }
         guard model.detailRevealEpoch == target.detailRevealEpoch,
-              model.editorNavigationEpoch == editorNavigationEpoch,
               let current = model.detailTarget(for: target.version.itemId, store: store),
               let item = model.selectedItem(in: store)
         else { return .unavailable }
@@ -108,7 +114,6 @@ struct VaultDetailAccess {
               store.isCurrentSession(of: target.version), let selection = model.selectedItemId
         else { return false }
         return model.detailRevealEpoch == target.detailRevealEpoch
-            && model.editorNavigationEpoch == editorNavigationEpoch
             && selection.utf8.elementsEqual(target.version.itemId.utf8)
             && selection.utf8.elementsEqual(id.utf8)
     }
@@ -142,12 +147,10 @@ final class VaultSplitViewModel {
     var openVaultItemId: String? {
         didSet {
             if oldValue != openVaultItemId || !(oldValue ?? "").utf8.elementsEqual((openVaultItemId ?? "").utf8) {
-                editorNavigationEpoch &+= 1
-                presentedEditorMode?.draft.invalidatePendingSave()
+                endDetailReveal()
             }
         }
     }
-    private(set) var editorNavigationEpoch: UInt64 = 0
     private(set) var detailRevealEpoch: Int = 0
     var searchQuery: String = ""
     var searchFocusRequestToken: Int = 0
@@ -168,6 +171,7 @@ final class VaultSplitViewModel {
     private(set) var repromptErrorMessage: String?
     private(set) var isVerifyingReprompt: Bool = false
     @ObservationIgnored fileprivate weak var detailStore: VaultStore?
+    @ObservationIgnored private var detailStoreEpoch: UInt64 = 0
     private var repromptVerification: VaultStore.ItemVersion?
     private var revealedSshKey: RevealedSshKey?
     private var largeType: PresentedLargeType?
@@ -234,6 +238,7 @@ final class VaultSplitViewModel {
 
     private func bindDetailStore(_ store: VaultStore) {
         guard detailStore !== store else { return }
+        detailStoreEpoch &+= 1
         presentedEditorMode?.draft.bind(to: store)
         if detailStore != nil {
             endDetailReveal()
@@ -750,25 +755,23 @@ final class VaultSplitViewModel {
         return PendingTrash(id: item.id, name: item.name, origin: target.detail == nil ? .list : .detail)
     }
 
-    func requestTrash(_ item: FfiVaultItem, from origin: TrashRequestOrigin, store: VaultStore) {
-        guard item.deletedDate == nil, let version = store.itemVersion(matching: item) else { return }
+    @discardableResult
+    func requestTrash(_ item: FfiVaultItem, from origin: TrashRequestOrigin, store: VaultStore) -> TrashTarget? {
+        guard item.deletedDate == nil, let version = store.itemVersion(matching: item) else { return nil }
         bindDetailStore(store)
         let detail = origin == .detail ? detailTarget(for: item.id, store: store) : nil
-        guard origin == .list || detail != nil else { return }
+        guard origin == .list || detail != nil else { return nil }
         trashSequence &+= 1
         trashTarget = TrashTarget(version: version, detail: detail, sequence: trashSequence)
+        return trashTarget
     }
 
-    private func matchesTrashItem(_ target: TrashTarget, store: VaultStore) -> Bool {
-        guard detailStore === store, trashSequence == target.sequence,
+    func isCurrent(_ target: TrashTarget, store: VaultStore) -> Bool {
+        guard trashTarget == target, detailStore === store,
               store.itemVersion(for: target.version.itemId) == target.version
         else { return false }
         guard let detail = target.detail else { return true }
         return isCurrent(detail, store: store)
-    }
-
-    func isCurrent(_ target: TrashTarget, store: VaultStore) -> Bool {
-        trashTarget == target && matchesTrashItem(target, store: store)
     }
 
     func cancelTrash() {
@@ -783,55 +786,89 @@ final class VaultSplitViewModel {
     @discardableResult
     func confirmTrash(_ target: TrashTarget, store: VaultStore) -> Task<Void, Never>? {
         guard isCurrent(target, store: store), takePendingTrash() != nil else { return nil }
+        return dispatchRemoval(of: target.version, store: store, permanent: false) {
+            self.trashSequence == target.sequence
+        }
+    }
+
+    func dispatchRemoval(
+        of version: VaultStore.ItemVersion,
+        store: VaultStore,
+        permanent: Bool,
+        requestIsCurrent: @escaping @MainActor () -> Bool
+    ) -> Task<Void, Never>? {
+        guard store.itemVersion(for: version.itemId) == version else { return nil }
+        if detailStore == nil { bindDetailStore(store) }
+        guard detailStore === store else { return nil }
+        let origin = detailStoreEpoch
         return Task {
-            guard !Task.isCancelled, matchesTrashItem(target, store: store) else { return }
-            await softDelete(id: target.version.itemId, store: store)
+            guard !Task.isCancelled, requestIsCurrent(), origin == detailStoreEpoch, detailStore === store,
+                  store.itemVersion(for: version.itemId) == version
+            else { return }
+            if permanent {
+                guard let item = store.publishedItem(for: version.itemId),
+                      store.confirmedTrashGeneration(for: item) != nil
+                else { return }
+                await deletePermanently(id: version.itemId, store: store)
+            } else {
+                await softDelete(id: version.itemId, store: store)
+            }
         }
     }
 
     func softDelete(id: String, store: VaultStore) async {
-        errorMessage = nil
-        let previous = selectedItemId
-        if previous == id {
-            selectedItemId = nil
-        }
-        do {
+        await moveTrashItem(id: id, store: store, restoring: false) {
             try await store.softDeleteItem(id: id)
-        } catch {
-            if previous == id, selectedItemId == nil {
-                selectedItemId = previous
-            }
-            errorMessage = AuthViewModel.describeError(error)
         }
     }
 
     func restore(id: String, store: VaultStore) async {
-        errorMessage = nil
-        let previous = selectedItemId
-        selectedItemId = id
-        do {
-            try await store.restoreItem(id: id)
-        } catch {
-            if selectedItemId == id {
-                selectedItemId = previous
-            }
-            errorMessage = AuthViewModel.describeError(error)
+        await moveTrashItem(id: id, store: store, restoring: true) {
+            _ = try await store.restoreItem(id: id)
         }
     }
 
     func deletePermanently(id: String, store: VaultStore) async {
+        await moveTrashItem(id: id, store: store, restoring: false) {
+            try await store.deleteItem(id: id)
+        }
+    }
+
+    private func moveTrashItem(
+        id: String,
+        store: VaultStore,
+        restoring: Bool,
+        operation: @MainActor () async throws -> Void
+    ) async {
+        guard let version = store.itemVersion(for: id) else { return }
+        bindDetailStore(store)
+        let origin = detailStoreEpoch
         errorMessage = nil
         let previous = selectedItemId
-        if previous == id {
+        if restoring {
+            selectedItemId = id
+        } else if previous == id {
             selectedItemId = nil
         }
+        let optimistic = selectedItemId
+        let selectionEpoch = detailRevealEpoch
         do {
-            try await store.deleteItem(id: id)
+            try await operation()
         } catch {
-            if previous == id, selectedItemId == nil {
-                selectedItemId = previous
+            guard origin == detailStoreEpoch, detailStore === store, store.isCurrentSession(of: version)
+            else { return }
+            if detailRevealEpoch == selectionEpoch {
+                if let previous {
+                    if store.itemVersion(for: previous) != nil { selectedItemId = previous }
+                } else {
+                    selectedItemId = nil
+                }
+            } else if selectedItemId == optimistic {
+                return
             }
-            errorMessage = AuthViewModel.describeError(error)
+            if errorMessage == nil {
+                errorMessage = AuthViewModel.describeError(error)
+            }
         }
     }
 

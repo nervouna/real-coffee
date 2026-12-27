@@ -61,13 +61,3 @@ struct iOSLargeTypeView: View {
         }
     }
 }
-
-extension View {
-    func iOSLargeTypeContextMenu(_ action: (() -> Void)?) -> some View {
-        contextMenu {
-            if let action {
-                Button("Show in Large Type", systemImage: "textformat.size", action: action)
-            }
-        }
-    }
-}

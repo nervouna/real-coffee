@@ -24,7 +24,7 @@ private struct ItemDetailContent: View {
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
     let access: VaultDetailAccess
-    @State private var isConfirmingPermanentDelete = false
+    @State private var deletion = PermanentDeletion()
 
     var body: some View {
         Group {
@@ -33,35 +33,21 @@ private struct ItemDetailContent: View {
                     store: store,
                     splitViewModel: splitViewModel,
                     item: item,
-                    isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                    deletion: deletion
                 )
             } else if access.isCurrent {
                 RepromptGateView(
                     store: store,
                     splitViewModel: splitViewModel,
                     item: item,
-                    isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                    deletion: deletion
                 )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onDisappear { splitViewModel.hideSshPrivateKey(for: access.target) }
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .detail)
-        .confirmationDialog(
-            "Permanently delete \"\(item.name)\"?",
-            isPresented: $isConfirmingPermanentDelete,
-            titleVisibility: .visible
-        ) {
-            Button("Delete Permanently", role: .destructive) {
-                Task {
-                    guard access.isCurrent else { return }
-                    await splitViewModel.deletePermanently(id: item.id, store: store)
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This item will be permanently removed and cannot be recovered.")
-        }
+        .modifier(PermanentDeletionDialog(deletion: deletion, store: store, splitViewModel: splitViewModel))
     }
 }
 
@@ -69,7 +55,7 @@ private struct RepromptGateView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
-    @Binding var isConfirmingPermanentDelete: Bool
+    let deletion: PermanentDeletion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -77,7 +63,7 @@ private struct RepromptGateView: View {
                 store: store,
                 splitViewModel: splitViewModel,
                 item: item,
-                isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                deletion: deletion
             )
 
             if item.cipherType == .sshKey {
@@ -153,7 +139,7 @@ private struct ItemDetailHeader: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
-    @Binding var isConfirmingPermanentDelete: Bool
+    let deletion: PermanentDeletion
 
     private var isInTrash: Bool {
         item.deletedDate != nil
@@ -233,9 +219,10 @@ private struct ItemDetailHeader: View {
                     .buttonStyle(.borderedProminent)
 
                     Button("Delete Permanently", role: .destructive) {
-                        guard access?.isCurrent == true else { return }
-                        isConfirmingPermanentDelete = true
+                        guard let access, access.canDeletePermanently else { return }
+                        deletion.stage(item, in: store, detail: access)
                     }
+                    .disabled(access?.canDeletePermanently != true)
                 }
             }
         }
@@ -250,7 +237,7 @@ private struct RevealedItemDetailView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
-    @Binding var isConfirmingPermanentDelete: Bool
+    let deletion: PermanentDeletion
 
     private var isInTrash: Bool {
         item.deletedDate != nil
@@ -263,7 +250,7 @@ private struct RevealedItemDetailView: View {
                     store: store,
                     splitViewModel: splitViewModel,
                     item: item,
-                    isConfirmingPermanentDelete: $isConfirmingPermanentDelete
+                    deletion: deletion
                 )
 
                 switch item.cipherType {
