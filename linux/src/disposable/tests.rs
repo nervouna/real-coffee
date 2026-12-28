@@ -248,7 +248,7 @@ fn edit(ui: &Live) -> Check {
     passed("edit-and-sync")
 }
 
-fn reject_write(ui: &Live, previous: Grant) -> Check {
+fn reject_write(ui: &Rc<Live>, previous: Grant) -> Check {
     let active = require_open(ui)?;
     assert!(active != previous);
     let draft = Edit {
@@ -267,7 +267,7 @@ fn reject_write(ui: &Live, previous: Grant) -> Check {
     Ok(())
 }
 
-fn lifecycle(ui: &Live, master: &SecretString) -> Check {
+fn lifecycle(ui: &Rc<Live>, master: &SecretString) -> Check {
     let original = require_open(ui)?;
     ui.edit.emit_clicked();
     assert!(ui.editor.form.is_visible());
@@ -317,7 +317,7 @@ async fn send(session: &mut Session, id: u64, command: Command) -> Check<Result<
 fn require_locked(session: &Session) -> Check {
     assert!(session.grant.is_none());
     let engine = session.engine.as_ref().ok_or("Lost locked session")?;
-    assert!(engine.status() == VaultStatus::Locked);
+    assert_eq!(engine.status(), VaultStatus::Locked);
     Ok(())
 }
 
