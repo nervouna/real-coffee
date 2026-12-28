@@ -156,6 +156,97 @@ struct LargeTypeActionTests {
 
     @Test
     @MainActor
+    func onlyThePasswordAndCredentialAdvertiseTheActiveLargeTypeShortcut() async throws {
+        let harness = try await Self.signedInHarness(items: [
+            Self.richLogin(),
+            TestFixtures.card(id: "card", name: "Visa"),
+            TestFixtures.login(id: "api", name: "API", isApiCredential: true),
+        ])
+        defer { harness.cleanup() }
+        let model = VaultSplitViewModel()
+        let menu = NSMenu()
+        let section = menu.addItem(withTitle: "Item", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "Item")
+        submenu.autoenablesItems = false
+        section.submenu = submenu
+        let item = submenu.addItem(withTitle: "Show in Large Type", action: nil, keyEquivalent: "p")
+        item.keyEquivalentModifierMask = [.command, .shift]
+        item.isEnabled = true
+
+        let cases = [
+            ("login", ["password", "totp", "field-1"]),
+            ("card", ["card-number", "card-code"]),
+            ("api", ["password"]),
+        ]
+        for (id, fields) in cases {
+            model.selectedItemId = id
+            let access = try #require(VaultDetailAccess(store: harness.store, model: model, id: id))
+            for field in fields {
+                let command = try #require(LargeTypeRowMenu(field, access: access))
+                let expected = field == "password" ? "Show in Large Type (⇧⌘P)" : "Show in Large Type"
+                #expect(command.tooltip(in: menu) == expected)
+            }
+        }
+
+        let access = try #require(VaultDetailAccess(store: harness.store, model: model, id: "api"))
+        let credential = try #require(LargeTypeRowMenu("password", access: access))
+        item.keyEquivalent = "k"
+        item.keyEquivalentModifierMask = [.control, .option, .command]
+        #expect(credential.tooltip(in: menu) == "Show in Large Type (⌃⌥⌘K)")
+        item.isEnabled = false
+        #expect(credential.tooltip(in: menu) == "Show in Large Type")
+        item.isEnabled = true
+        item.isHidden = true
+        #expect(credential.tooltip(in: menu) == "Show in Large Type")
+        item.isHidden = false
+        item.keyEquivalent = ""
+        #expect(credential.tooltip(in: menu) == "Show in Large Type")
+        #expect(credential.tooltip(in: nil) == "Show in Large Type")
+    }
+
+    @Test
+    @MainActor
+    func inlineLargeTypeActionsRequireTheCurrentAuthorizedFieldAndNeverCopy() async throws {
+        var login = Self.richLogin(reprompt: 1)
+        login.fields.append(Self.field("Empty", "", type: .hidden))
+        login.fields.append(Self.field("PIN", UUID().uuidString, type: .hidden))
+        let harness = try await Self.signedInHarness(items: [login])
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel()
+        model.selectedItemId = login.id
+        let access = try #require(VaultDetailAccess(store: store, model: model, id: login.id))
+        let count = harness.pasteboard.changeCount
+        #expect(LargeTypeRowMenu("password", access: access) == nil)
+        await Self.verify(login, viewModel: model, store: store)
+        for field in ["username", "notes", "field-0", "field-2"] {
+            #expect(LargeTypeRowMenu(field, access: access) == nil)
+        }
+        let password = try #require(LargeTypeRowMenu("password", access: access))
+        let totp = try #require(LargeTypeRowMenu("totp", access: access))
+        let hidden = try #require(LargeTypeRowMenu("field-3", access: access))
+        password.perform()
+        #expect(model.presentedLargeType(store: store)?.label == "Password")
+        model.dismissLargeType()
+        totp.perform()
+        #expect(model.presentedLargeType(store: store)?.label == "TOTP Code")
+        model.dismissLargeType()
+        hidden.perform()
+        let exact = model.presentedLargeType(store: store)?.value == login.fields[3].value
+        #expect(exact)
+        model.dismissLargeType()
+        harness.engine.storedItems[0].favorite.toggle()
+        try store.reloadItemsFromSharedStorage()
+        #expect(model.canShowSelectedPasswordInLargeType(store: store))
+        password.perform()
+        totp.perform()
+        hidden.perform()
+        #expect(model.largeTypePresentationId == nil)
+        #expect(harness.pasteboard.changeCount == count)
+    }
+
+    @Test
+    @MainActor
     func anOpenRowMenuKeepsItsOwnFieldUntilTheUnprotectedItemChanges() async throws {
         let harness = try await Self.signedInHarness(items: [Self.richLogin()])
         defer { harness.cleanup() }
