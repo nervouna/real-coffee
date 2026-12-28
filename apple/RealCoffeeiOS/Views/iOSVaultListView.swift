@@ -99,7 +99,7 @@ struct iOSVaultListView: View {
                     ForEach(displayed, id: \.id) { item in
                         let version = store.itemVersion(for: item.id)
                         NavigationLink(value: item.id) {
-                            iOSVaultItemRow(item: item)
+                            iOSVaultItemRow(store: store, item: item)
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             if let version {
@@ -467,14 +467,16 @@ struct iOSVaultListView: View {
 }
 
 private struct iOSVaultItemRow: View {
+    let store: VaultStore
     let item: FfiVaultItem
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: iconName)
+            iOSVaultItemIcon(store: store, item: item)
                 .font(.title3)
                 .foregroundStyle(.tint)
                 .frame(width: 28)
+                .accessibilityElement(children: .ignore)
                 .accessibilityLabel(iOSVaultRowAppearance.typeLabel(of: item))
 
             VaultRowLabel(item: item, subtitle: subtitle, subtitleStyle: .secondary)
@@ -496,10 +498,6 @@ private struct iOSVaultItemRow: View {
             return false
         }
         return !totp.isEmpty
-    }
-
-    private var iconName: String {
-        iOSVaultRowAppearance.systemImage(of: item)
     }
 
     private var subtitle: String? {
