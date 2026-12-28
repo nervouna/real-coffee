@@ -2232,6 +2232,7 @@ class DestinationTests(unittest.TestCase):
 class TwoPhoneReportTests(unittest.TestCase):
     method = "testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge"
     case = f"iOSFilterBarEdgeTests/{method}()"
+    initial_native = "Filter native contact unknown drag unknown unplaced edge to "
 
     def results(self, cases, failed=None):
         if self.case in cases:
@@ -2275,6 +2276,7 @@ class TwoPhoneReportTests(unittest.TestCase):
         self.assertIn("Generator width 440 pt", lines)
         self.motion = [line for line in lines if line.startswith("Filter motion")]
         self.pan = [line for line in lines if line.startswith("Filter pan")]
+        self.native = [line for line in lines if line.startswith("Filter native")]
         return [line for line in lines if line.startswith("Filter diagnostic")]
 
     def test_returned_motion_cannot_override_final_displacement_failure(self):
@@ -2366,6 +2368,91 @@ class TwoPhoneReportTests(unittest.TestCase):
             with self.subTest(data=data):
                 self.two_phones(marker.encode(), 65, 0, motion=data)
                 self.assertEqual(self.pan, ["Filter pan unavailable"])
+
+    def test_native_contact_is_independent_of_swiftui_and_recognition(self):
+        motion = "Filter motion unknown reveal unplaced"
+        for final, native in (
+            ("armed", "contact unknown drag unknown unplaced departed"),
+            ("armed", "contact seen drag unknown before edge after edge"),
+            ("recognized", "contact unknown drag seen unplaced returned"),
+            ("recognized", "contact seen drag seen before returned after unknown"),
+            ("recognized", "contact seen drag seen before edge after departed"),
+            ("recognized", "contact seen drag seen before departed after returned"),
+            ("recognized", "contact seen drag seen before redeparted after redeparted"),
+        ):
+            for status in (0, 65):
+                with self.subTest(final=final, native=native, status=status):
+                    activities = [
+                        {"title": motion},
+                        {"title": f"Filter pan armed to {final}"},
+                        {"title": self.initial_native + native},
+                    ]
+                    data = json.dumps({"testIdentifier": self.case, "activities": activities}).encode()
+                    self.two_phones(b"private output", status, 0, failed=status != 0, motion=data)
+                    self.assertEqual(self.motion, [motion])
+                    self.assertEqual(self.pan, [f"Filter pan {final}"])
+                    self.assertEqual(self.native, [f"Filter native {native}"])
+
+    def test_unbound_native_readings_cannot_establish_contact(self):
+        marker = {"title": self.initial_native + "contact seen drag seen before edge after departed"}
+        for records in (
+            [marker],
+            [marker, {"title": "Filter pan unbound to recognized"}],
+            [marker, {"title": "Filter pan armed to invalidated"}],
+            [marker, {"title": "Filter pan armed to armed"}, {"title": "Filter pan armed to recognized"}],
+        ):
+            with self.subTest(records=records):
+                self.two_phones(b"", 65, 0, motion=json.dumps(records).encode())
+                self.assertEqual(self.native, ["Filter native unknown"])
+
+    def test_native_samples_need_a_continuous_precontact_baseline(self):
+        final = "contact seen drag seen before returned after departed"
+        for initial in (
+            "unknown", "contact unknown drag unknown unplaced departed",
+            "contact seen drag unknown before edge after edge",
+            "contact unknown drag seen unplaced returned",
+            "contact unknown drag unknown unplaced returned",
+        ):
+            with self.subTest(initial=initial):
+                records = [
+                    {"title": "Filter pan armed to recognized"},
+                    {"title": f"Filter native {initial} to {final}"},
+                ]
+                self.two_phones(b"", 65, 0, motion=json.dumps(records).encode())
+                if initial == "contact unknown drag unknown unplaced returned":
+                    self.assertEqual(self.native, [f"Filter native {final}"])
+                else:
+                    self.assertEqual(self.native, ["Filter native unknown"])
+
+    def test_native_reports_reject_missing_duplicate_unrelated_or_untrusted_activity(self):
+        native = self.initial_native + "contact seen drag seen before edge after returned"
+        pan = {"title": "Filter pan armed to recognized"}
+        item = {"title": native}
+        for data in (
+            b"", OSError("private output"), b'{"title":"Filter native ',
+            json.dumps({"testIdentifier": "Other/testOther()", "activities": [pan, item]}).encode(),
+            b'[{"title":"Filter pan armed to recognized"},{"title":"private output","title":"' + native.encode() + b'"}]',
+        ):
+            with self.subTest(data=data):
+                self.two_phones(native.encode(), 65, 0, motion=data)
+                self.assertEqual(self.native, ["Filter native unknown"])
+        for extra in (
+            [], [item, item], [item, {"title": "Filter native private output"}],
+            [{"message": native}], [{"title": "private output " + native}],
+            [{"title": native + " private output"}], [{"title": native + "\n"}],
+            [{"title": native.replace("seen", "absent")}],
+            [{"title": native.replace("before edge", "before unknown")}],
+            [{"title": native.replace("contact seen", "contact unknown")}],
+            [{"title": native.replace("unplaced edge", "unplaced returned")}],
+            [{"title": native.replace(self.initial_native, "Filter native ")}],
+            [{"title": native.replace("after returned", "after inferred")}],
+        ):
+            with self.subTest(extra=extra):
+                data = json.dumps([pan, {"title": "Filter motion departed reveal before"}, *extra]).encode()
+                self.two_phones(native.encode(), 0, 74, failed=False, motion=data)
+                self.assertEqual(self.motion, ["Filter motion departed reveal before"])
+                self.assertEqual(self.pan, ["Filter pan recognized"])
+                self.assertEqual(self.native, ["Filter native unknown"])
 
     def test_filter_failure_reports_only_matching_line_numbers_and_keeps_both_failures(self):
         target = f"-[RealCoffeeiOSUITests.iOSFilterBarEdgeTests {self.method}]"
