@@ -33,15 +33,17 @@ concurrency:
 jobs:
   android:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 100
     env:
       CARGO_BUILD_JOBS: 2
+      ANDROID_IMAGE: "system-images;android-35;google_apis;x86_64"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: python3 scripts/hosted.py revision
       - run: python3 -m unittest discover -s android -p 'test_verify_ffi.py' -v
+      - run: python3 -m unittest discover -s android -p 'test_android_runtime.py' -v
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
@@ -58,11 +60,42 @@ jobs:
           cargo install cargo-ndk --version 4.1.2 --locked
       - name: Build both libraries and compare their Kotlin bindings
         run: ./android/build-ffi.sh
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: "9.1.0"
+          cache-disabled: true
+          add-job-summary: never
+      - name: Prepare SDK, platform tools and x86_64 system image
+        run: |
+          ./scripts/deadline 600 -- "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-36" "build-tools;36.0.0" "platform-tools" "emulator" "$ANDROID_IMAGE"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpulse0
+          "$ANDROID_HOME/emulator/emulator" -version
+          "$ANDROID_HOME/platform-tools/adb" version
+      - name: Lint and assemble the application and instrumentation APKs
+        run: |
+          work="$(mktemp -d "${RUNNER_TEMP:?}/rc-gradle.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          export HOME="$work"
+          export ANDROID_USER_HOME="$work/.android"
+          export GRADLE_USER_HOME="$work/.gradle"
+          mkdir -p "$ANDROID_USER_HOME"
+          bindings=("$PWD"/android/build/ffi.*)
+          test "${#bindings[@]}" = 1
+          test -d "${bindings[0]}"
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          ./scripts/deadline 1200 -- gradle -p android --no-daemon --max-workers=2 \
+            "-PffiDir=${bindings[0]}" "-PcoreVersion=$version" \
+            :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest
+          python3 android/verify_apk.py "${bindings[0]}"
+      - name: Verify native calls, Compose search and process isolation on the disposable emulator
+        run: ./android/run-emulator.sh
       - name: Check revision and build isolation
         if: always()
         run: |
           python3 scripts/hosted.py revision
           status="$(git status --porcelain)"
-          generated="$(git ls-files -- android/build 'android/**/*.so' 'android/**/uniffi/rc_ffi/rc_ffi.kt')"
+          generated="$(git ls-files -- android/build android/app/build 'android/**/*.so' 'android/**/uniffi/rc_ffi/rc_ffi.kt' 'android/**/*.apk' 'android/**/*.keystore')"
           test -z "$status"
           test -z "$generated"

@@ -37,17 +37,14 @@ def check_bindings(arm, x86):
     return symbols
 
 
-def check_library(abi, report, symbols):
+def check_elf(abi, report, symbols):
     headers = dict(re.findall(r"^ *(\w+): +(.+)$", report, re.M))
     if headers.get("Machine") != MACHINES[abi] or headers.get("Class") != "ELF64":
         raise ValueError(f"Wrong architecture for {abi}")
     if not headers.get("Data", "").endswith("little endian"):
         raise ValueError(f"Wrong byte order for {abi}")
-    if not headers.get("Type", "").startswith("DYN ") or ".note.android.ident" not in report:
-        raise ValueError(f"Expected an Android shared library for {abi}")
-
-    if re.findall(r"\(SONAME\)\s+Library soname: \[([^\]]+)\]", report) != ["librc_ffi.so"]:
-        raise ValueError(f"Incorrect shared library name for {abi}")
+    if not headers.get("Type", "").startswith("DYN "):
+        raise ValueError(f"Expected a shared library for {abi}")
 
     alignments = []
     exports = set()
@@ -74,6 +71,25 @@ def check_library(abi, report, symbols):
     return alignments
 
 
+def check_library(abi, report, symbols):
+    if ".note.android.ident" not in report:
+        raise ValueError(f"Expected an Android shared library for {abi}")
+    if re.findall(r"\(SONAME\)\s+Library soname: \[([^\]]+)\]", report) != ["librc_ffi.so"]:
+        raise ValueError(f"Incorrect shared library name for {abi}")
+    return check_elf(abi, report, symbols)
+
+
+def read_report(readelf, library):
+    return subprocess.check_output(
+        [
+            readelf, "--wide", "--file-header", "--program-headers", "--section-mapping",
+            "--dynamic", "--dyn-syms", library,
+        ],
+        text=True,
+        timeout=30,
+    )
+
+
 def verify(directory, readelf):
     binding = Path("uniffi/rc_ffi/rc_ffi.kt")
     arm = directory / "arm64-v8a" / binding
@@ -81,14 +97,7 @@ def verify(directory, readelf):
     symbols = check_bindings(arm, x86)
     for abi in MACHINES:
         library = directory / "jniLibs" / abi / "librc_ffi.so"
-        report = subprocess.check_output(
-            [
-                readelf, "--wide", "--file-header", "--program-headers", "--section-mapping",
-                "--dynamic", "--dyn-syms", library,
-            ],
-            text=True,
-            timeout=30,
-        )
+        report = read_report(readelf, library)
         alignments = check_library(abi, report, symbols)
         digest = hashlib.sha256(library.read_bytes()).hexdigest()
         print(f"{abi} {MACHINES[abi]} librc_ffi.so LOAD {alignments}, {len(symbols)} UniFFI exports, SHA-256 {digest}")
