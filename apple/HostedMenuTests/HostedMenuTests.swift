@@ -65,44 +65,30 @@ private struct MenuProbe {
     func measure(_ pasteboard: NSPasteboard) throws {
         let initialChangeCount = pasteboard.changeCount
         try run.report("RC_MENU receipt checking")
-        let initial = try requireFocus()
+        let initial = try requireFocus().receipt
         try run.report("RC_MENU receipt received")
         XCTAssertEqual(initial.count, 0)
         XCTAssertEqual(initial.menuStarts, 0)
         XCTAssertEqual(initial.menuEnds, 0)
         try run.report("RC_MENU host focused")
         try run.report("RC_MENU username locating")
-        let username = try textFrame("Username")
+        let initialWindow = try snapshot(showing: "Username")
+        let username = try textFrame("Username", in: initialWindow)
         try run.report("RC_MENU username located")
         var previous = try click("username", at: username.center, after: initial, expectedLargeType: false)
         for state in ["masked", "revealed"] {
             try run.report("RC_MENU \(state) locating")
-            let label = try textFrame("Password")
-            let value = try textFrame(state == "masked" ? "••••••••••••" : MenuRun.password)
+            let expected = state == "masked" ? "••••••••••••" : MenuRun.password
+            let current = try snapshot(showing: "Password", expected)
+            let label = try textFrame("Password", in: current)
+            let value = try textFrame(expected, in: current)
             XCTAssertLessThan(label.midY, value.minY)
             XCTAssertLessThan(abs(label.minX - value.minX), 12)
             let row = label.union(value)
-            let buttons = window.buttons.allElementsBoundByIndex.filter {
-                let frame = $0.frame
-                return frame.minX > row.maxX && abs(frame.midY - row.midY) < 8
-            }.sorted { $0.frame.minX < $1.frame.minX }
-            XCTAssertEqual(buttons.count, 3)
-            let largeType = try XCTUnwrap(buttons.first)
-            let eye = try XCTUnwrap(buttons.dropFirst().first)
-            let copy = try XCTUnwrap(buttons.last)
-            XCTAssertEqual(largeType.label, "Show in Large Type")
-            let largeTypeLabel = NSPredicate(format: "label == %@", "Show in Large Type")
-            XCTAssertEqual(window.buttons.matching(largeTypeLabel).count, 1)
-            XCTAssertTrue(largeType.isEnabled)
-            XCTAssertTrue(largeType.isHittable)
-            XCTAssertTrue(window.frame.contains(largeType.frame))
+            let (largeType, eye, copy) = try buttons(beside: row, in: current)
+            XCTAssertTrue(current.frame.contains(largeType.frame))
             XCTAssertLessThan(largeType.frame.maxX, eye.frame.minX)
             XCTAssertLessThan(eye.frame.maxX, copy.frame.minX)
-            XCTAssertTrue(eye.isHittable)
-            XCTAssertTrue(copy.isHittable)
-            let largeTypeFrame = largeType.frame
-            let eyeFrame = eye.frame
-            let copyFrame = copy.frame
             XCTAssertGreaterThan(eye.frame.minX - row.maxX, 40)
             XCTAssertGreaterThan(largeType.frame.minX - row.maxX, 40)
             let gap = CGPoint(x: (row.maxX + largeType.frame.minX) / 2, y: row.midY)
@@ -110,53 +96,126 @@ private struct MenuProbe {
             previous = try click("\(state)-value", at: value.center, after: previous, expectedLargeType: true)
             previous = try click("\(state)-gap", at: gap, after: previous, expectedLargeType: true)
             if state == "masked" {
-                _ = try requireFocus()
-                guard largeType.isHittable, largeType.frame == largeTypeFrame, window.frame.contains(largeTypeFrame) else {
-                    try run.report("RC_MENU host unsafe-target")
-                    throw InputError.unsafeTarget
-                }
-                previous = try requireIdle(after: previous)
-                largeType.click()
-                previous = try requireIdle(after: previous)
-                XCTAssertEqual(try textFrame("••••••••••••"), value)
+                let activation = try press(largeType, after: previous)
+                previous = try requireIdle(after: activation.before)
+                let afterPress = try snapshot(showing: expected)
+                XCTAssertEqual(try textFrame(expected, in: afterPress), value)
                 XCTAssertEqual(pasteboard.changeCount, initialChangeCount)
-                _ = try requireFocus()
-                guard eye.isHittable, eye.frame == eyeFrame, window.frame.contains(eyeFrame) else {
-                    try run.report("RC_MENU host unsafe-target")
-                    throw InputError.unsafeTarget
+                try run.report("RC_MENU masked mask-and-clipboard-unchanged")
+                let confirmed = try focusedReceipt()
+                guard activation.before.passwordPresentedAt == 0, confirmed.count == previous.count,
+                      confirmed.menuStarts == previous.menuStarts, confirmed.menuEnds == previous.menuEnds,
+                      confirmed.primaryCount == activation.before.primaryCount + 1,
+                      confirmed.primaryAt >= activation.sentAt, activation.target.contains(confirmed.primaryPoint),
+                      confirmed.passwordPresentedAt >= confirmed.primaryAt,
+                      confirmed.passwordPresentedAt <= DispatchTime.now().uptimeNanoseconds else {
+                    try run.report("RC_MENU host password-model-mismatch")
+                    throw InputError.missedClick
                 }
-                previous = try requireIdle(after: previous)
-                eye.click()
+                try run.report("RC_MENU masked password-model-confirmed")
+                previous = try press(eye, after: previous).before
+                try run.report("RC_MENU reveal sent")
             } else {
                 XCTAssertEqual(pasteboard.changeCount, initialChangeCount)
-                _ = try requireFocus()
-                guard copy.isHittable, copy.frame == copyFrame, window.frame.contains(copyFrame) else {
-                    try run.report("RC_MENU host unsafe-target")
-                    throw InputError.unsafeTarget
-                }
-                _ = try requireIdle(after: previous)
-                copy.click()
+                try run.report("RC_MENU copy checking")
+                _ = try press(copy, after: previous)
+                try run.report("RC_MENU copy sent")
                 _ = try requireFocus()
                 XCTAssertGreaterThan(pasteboard.changeCount, initialChangeCount)
                 XCTAssertTrue(pasteboard.string(forType: .string) == MenuRun.password)
                 XCTAssertTrue(pasteboard.types?.contains(.init("org.nspasteboard.ConcealedType")) == true)
+                try run.report("RC_MENU copy verified")
             }
         }
     }
 
-    private func textFrame(_ text: String) throws -> CGRect {
-        let match = NSPredicate(format: "value == %@ OR label == %@ OR title == %@", text, text, text)
-        let element = window.descendants(matching: .any).matching(match).firstMatch
-        XCTAssertTrue(element.waitForExistence(timeout: 5))
-        let frame = element.frame
-        XCTAssertTrue(window.frame.contains(frame))
+    private func snapshot(showing texts: String...) throws -> any XCUIElementSnapshot {
+        for text in texts {
+            let match = NSPredicate(format: "value == %@ OR label == %@ OR title == %@", text, text, text)
+            let element = window.descendants(matching: .any).matching(match).firstMatch
+            if !element.exists {
+                XCTAssertTrue(element.waitForExistence(timeout: 5))
+            }
+        }
+        return try requireFocus().snapshot
+    }
+
+    private func textFrame(_ text: String, in snapshot: any XCUIElementSnapshot) throws -> CGRect {
+        let element = descendants(.any, in: snapshot).first {
+            $0.label == text || $0.title == text || ($0.value as? String) == text
+        }
+        let frame = try XCTUnwrap(element?.frame)
+        XCTAssertTrue(snapshot.frame.contains(frame))
         XCTAssertGreaterThan(frame.width, 8)
         XCTAssertGreaterThan(frame.height, 8)
         return frame
     }
 
-    private func requireFocus() throws -> MenuReceipt {
-        guard window.exists, window.title == run.title else {
+    @MainActor
+    private struct RowButton {
+        let element: XCUIElement
+        let node: any XCUIElementSnapshot
+
+        var frame: CGRect { node.frame }
+
+        func matches(_ current: any XCUIElementSnapshot) -> Bool {
+            current.elementType == .button && current.frame == frame && current.identifier == node.identifier
+                && current.label == node.label && current.title == node.title
+        }
+    }
+
+    private func buttons(
+        beside row: CGRect, in snapshot: any XCUIElementSnapshot
+    ) throws -> (RowButton, RowButton, RowButton) {
+        let all = descendants(.button, in: snapshot)
+        let nodes = all.filter {
+            $0.frame.minX > row.maxX && abs($0.frame.midY - row.midY) < 8
+        }.sorted { $0.frame.minX < $1.frame.minX }
+        guard nodes.count == 3 else {
+            try run.report("RC_MENU host unsafe-target")
+            throw InputError.unsafeTarget
+        }
+        XCTAssertEqual(nodes.first?.label, "Show in Large Type")
+        XCTAssertEqual(all.filter { $0.label == "Show in Large Type" }.count, 1)
+        let labels = nodes.map { $0.label }
+        let matches = NSPredicate(format: "label IN %@", labels as NSArray)
+        let query = labels.contains("") ? window.buttons : window.buttons.matching(matches)
+        let bound = try query.allElementsBoundByAccessibilityElement.map { element in
+            (element: element, snapshot: try element.snapshot())
+        }
+        var buttons: [RowButton] = []
+        for node in nodes {
+            let candidates = bound.filter { $0.snapshot.frame == node.frame }
+            XCTAssertEqual(candidates.count, 1)
+            let candidate = try XCTUnwrap(candidates.first)
+            let button = RowButton(element: candidate.element, node: node)
+            XCTAssertTrue(button.matches(candidate.snapshot))
+            XCTAssertTrue(node.isEnabled)
+            XCTAssertTrue(candidate.snapshot.isEnabled)
+            XCTAssertTrue(candidate.element.isHittable)
+            buttons.append(button)
+        }
+        return (buttons[0], buttons[1], buttons[2])
+    }
+
+    private func press(
+        _ button: RowButton, after previous: MenuReceipt
+    ) throws -> (before: MenuReceipt, sentAt: UInt64, target: CGRect) {
+        let current = try requireFocus().snapshot
+        let live = try button.element.snapshot()
+        guard button.matches(live), live.isEnabled, button.element.isHittable, current.frame.contains(button.frame) else {
+            try run.report("RC_MENU host unsafe-target")
+            throw InputError.unsafeTarget
+        }
+        let target = button.frame.offsetBy(dx: -current.frame.minX, dy: -current.frame.minY)
+        let ready = try requireIdle(after: previous)
+        let sentAt = DispatchTime.now().uptimeNanoseconds
+        button.element.click()
+        return (ready, sentAt, target)
+    }
+
+    private func requireFocus() throws -> (snapshot: any XCUIElementSnapshot, receipt: MenuReceipt) {
+        guard let current = try? window.snapshot(), current.elementType == .window, current.title == run.title else {
             try run.report("RC_MENU window mismatch")
             throw InputError.wrongWindow
         }
@@ -164,7 +223,7 @@ private struct MenuProbe {
             try run.report("RC_MENU host background")
             throw InputError.focusLost
         }
-        return try focusedReceipt()
+        return (current, try focusedReceipt())
     }
 
     private func focusedReceipt() throws -> MenuReceipt {
@@ -199,7 +258,7 @@ private struct MenuProbe {
                 throw InputError.unexpectedMenu
             }
             if state.menuEnds == previous.menuStarts && !hasHittableMenu {
-                let verified = try requireFocus()
+                let verified = try requireFocus().receipt
                 guard escapeSentAt == nil || ContinuousClock.now < deadline else {
                     try run.report("RC_MENU host dismissal-timeout")
                     throw InputError.unexpectedMenu
@@ -251,7 +310,7 @@ private struct MenuProbe {
     ) -> [any XCUIElementSnapshot] {
         var matches: [any XCUIElementSnapshot] = []
         for child in node.children {
-            if child.elementType == type {
+            if type == .any || child.elementType == type {
                 matches.append(child)
             }
             matches.append(contentsOf: descendants(type, in: child))
@@ -565,8 +624,7 @@ private struct MenuProbe {
         _ region: String, at point: CGPoint, after previous: MenuReceipt, expectedLargeType: Bool
     ) throws -> MenuReceipt {
         try run.report("RC_MENU \(region) checking-target")
-        _ = try requireFocus()
-        let frame = window.frame
+        let frame = try requireFocus().snapshot.frame
         guard frame.contains(point) else {
             try run.report("RC_MENU host unsafe-target")
             throw InputError.unsafeTarget
@@ -586,7 +644,7 @@ private struct MenuProbe {
         }
         let sentAt = DispatchTime.now().uptimeNanoseconds
         target.rightClick()
-        let delivery = try requireFocus()
+        let delivery = try requireFocus().receipt
         guard delivery.count == before.count + 1, delivery.receivedAt >= sentAt,
               delivery.kind == "right-click" || delivery.kind == "control-click" else {
             try run.report("RC_MENU host delivery-missing")
@@ -620,7 +678,7 @@ private struct MenuProbe {
                 try run.report("RC_MENU host popup-identity-mismatch")
                 throw InputError.unexpectedMenu
             }
-            let active = try requireFocus()
+            let active = try requireFocus().receipt
             guard try isTracking(active, after: before), hasCurrentMenu(active),
                   active.menuStableSince == popup.stableSince else {
                 try run.report("RC_MENU host interaction-changed")
