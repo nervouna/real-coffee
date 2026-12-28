@@ -1312,6 +1312,15 @@ def width_activity(points):
     return json.dumps([{"title": f"Generator width {points} pt"}]).encode()
 
 
+def endpoint_activity_report(case, nodes, *, array=False):
+    run = {"activities": nodes}
+    return {
+        "testIdentifier": case,
+        "testName": case.split("/", 1)[1],
+        "testRuns": [run] if array else run,
+    }
+
+
 def destination(udid, model):
     return {
         "deviceId": udid,
@@ -1626,6 +1635,264 @@ class DestinationTests(unittest.TestCase):
         self.data = data
         target = PRIMARY if primary else SECONDARY
         return widths.run(target, widths.REQUIRED, primary, widths.DERIVED_DATA)
+
+    def test_endpoint_movements_distinguish_initial_hits_and_corrections_by_case(self):
+        evidence = {
+            widths.LENGTH_CASE: [
+                "Generator length minimum drag moved exact",
+                "Generator length maximum drag unchanged missed",
+                "Generator length maximum correction moved exact",
+            ],
+            widths.PASSPHRASE_CASE: [
+                "Generator passphrase minimum drag moved missed",
+                "Generator passphrase minimum correction moved exact",
+                "Generator passphrase maximum drag moved exact",
+            ],
+            widths.SLIDER_CASE: ["Generator slider minimum drag unchanged exact"],
+            widths.PINNED_CASE: [],
+        }
+
+        def activities(_, case):
+            nodes = [{"title": "Generator width 402 pt"}]
+            if case == widths.LENGTH_CASE:
+                nodes.append({"title": "Synthetic endpoint correction routing"})
+            nodes.append({"title": "Test steps", "childActivities": [{"title": title} for title in evidence[case]]})
+            return json.dumps(endpoint_activity_report(case, nodes, array=case == widths.LENGTH_CASE)).encode()
+
+        self.activities.side_effect = activities
+        self.assertEqual(self.app(app_report(widths.REQUIRED, PRIMARY, "iPhone 17")), (0, 402))
+        lines = self.log.getvalue().splitlines()
+        self.assertEqual(lines.count("Synthetic endpoint correction routing observed"), 1)
+        prefixes = ("Generator length ", "Generator passphrase ", "Generator slider ")
+        self.assertCountEqual(
+            [line for line in lines if line.startswith(prefixes)],
+            [title for titles in evidence.values() for title in titles],
+        )
+
+    def test_missed_maximum_correction_reports_movement_without_masking_failure(self):
+        titles = [
+            "Generator length maximum drag moved missed",
+            "Generator length maximum correction unchanged missed",
+        ]
+        nodes = [{"title": title} for title in ["Generator width 402 pt", *titles]]
+        report = json.dumps(endpoint_activity_report(widths.LENGTH_CASE, nodes)).encode()
+        self.activities.side_effect = lambda _, case: report if case == widths.LENGTH_CASE else width_activity(402)
+        data = app_report(widths.REQUIRED, PRIMARY, "iPhone 17", failed=widths.LENGTH_CASE)
+        self.assertEqual(self.app(data), (1, 402))
+        lines = self.log.getvalue().splitlines()
+        self.assertIn(f"{widths.LENGTH_CASE} Failed", lines)
+        self.assertEqual([line for line in lines if line.startswith("Generator length maximum ")], titles)
+
+    def test_endpoint_diagnostics_reject_unscoped_malformed_and_ambiguous_evidence(self):
+        drag = {"title": "Generator length maximum drag unchanged missed"}
+        correction = {"title": "Generator length maximum correction moved exact"}
+        synthetic = {"title": "Synthetic endpoint correction routing"}
+        for label, nodes in (
+            ("missing title", [{"message": drag["title"]}]),
+            ("extra text", [{"title": drag["title"] + " private output"}]),
+            ("numeric result", [{"title": "Generator length maximum drag moved 127"}]),
+            ("unchanged maximum hit", [{"title": "Generator length maximum drag unchanged exact"}]),
+            ("foreign phase", [{"title": "Generator passphrase minimum drag moved exact"}]),
+            ("multiple drags", [drag, drag]),
+            ("correction alone", [correction]),
+            ("multiple corrections", [drag, correction, correction]),
+            ("correction after hit", [{"title": "Generator length maximum drag moved exact"}, correction]),
+            ("unchanged correction hit", [drag, {"title": "Generator length maximum correction unchanged exact"}]),
+            ("multiple synthetic markers", [synthetic, synthetic]),
+            ("synthetic extra text", [{"title": synthetic["title"] + " private output"}]),
+        ):
+            with self.subTest(label=label):
+                report = endpoint_activity_report(widths.LENGTH_CASE, nodes)
+                widths.report_endpoints(json.dumps(report).encode(), widths.LENGTH_CASE)
+                self.assertEqual(self.log.getvalue(), "")
+        widths.report_endpoints(drag["title"].encode(), widths.LENGTH_CASE)
+        nodes = [synthetic, {"title": "Generator slider maximum drag moved exact"}]
+        report = endpoint_activity_report(widths.SLIDER_CASE, nodes)
+        widths.report_endpoints(json.dumps(report).encode(), widths.SLIDER_CASE)
+        self.assertEqual(self.log.getvalue(), "")
+
+    def test_endpoint_diagnostics_require_one_matching_run_and_drag_before_correction(self):
+        case = widths.LENGTH_CASE
+        drag = {"title": "Generator length maximum drag unchanged missed"}
+        correction = {"title": "Generator length maximum correction moved exact"}
+        synthetic = {"title": "Synthetic endpoint correction routing"}
+        nodes = [drag, correction, synthetic]
+        report = endpoint_activity_report(case, nodes)
+        for label, invalid in (
+            ("legacy array", nodes),
+            ("missing case", {"testRuns": report["testRuns"]}),
+            ("wrong case", endpoint_activity_report(widths.SLIDER_CASE, nodes)),
+            ("no runs", dict(report, testRuns=[])),
+            ("split runs", dict(report, testRuns=[{"activities": [drag]}, {"activities": [correction, synthetic]}])),
+            ("repeated run", dict(report, testRuns=[report["testRuns"], report["testRuns"]])),
+            ("malformed run", dict(report, testRuns=[nodes])),
+            ("malformed activity list", endpoint_activity_report(case, drag)),
+            ("malformed node", endpoint_activity_report(case, [*nodes, None])),
+            ("malformed children", endpoint_activity_report(case, [*nodes, dict(drag, childActivities=correction)])),
+            ("reversed siblings", endpoint_activity_report(case, [correction, drag])),
+            ("reversed across levels", endpoint_activity_report(case, [
+                {"title": "Test steps", "childActivities": [correction]}, drag,
+            ], array=True)),
+        ):
+            with self.subTest(label=label):
+                widths.report_endpoints(json.dumps(invalid).encode(), case)
+                self.assertEqual(self.log.getvalue(), "")
+
+    def test_endpoint_diagnostics_ignore_attachment_and_other_metadata_titles(self):
+        case = widths.LENGTH_CASE
+        drag = {"title": "Generator length maximum drag unchanged missed"}
+        correction = {"title": "Generator length maximum correction moved exact"}
+        nodes = [{
+            "title": "Test steps",
+            "attachments": [correction],
+            "metadata": {"title": "Synthetic endpoint correction routing"},
+        }]
+        report = endpoint_activity_report(case, nodes)
+        report["title"] = drag["title"]
+        report["testRuns"]["title"] = drag["title"]
+        report["activities"] = [drag, correction]
+        widths.report_endpoints(json.dumps(report).encode(), case)
+        self.assertEqual(self.log.getvalue(), "")
+        nodes.append(drag)
+        widths.report_endpoints(json.dumps(report).encode(), case)
+        self.assertEqual(self.log.getvalue().splitlines(), [drag["title"]])
+
+    def test_endpoint_diagnostics_reject_duplicate_keys_truncation_and_oversized_reports(self):
+        case = widths.LENGTH_CASE
+        nodes = [{"title": "Generator length maximum drag moved exact"}]
+        report = json.dumps(endpoint_activity_report(case, nodes)).encode()
+        for label, invalid in (
+            ("duplicate case key", b'{"testIdentifier": null, ' + report[1:]),
+            ("duplicate node key", report.replace(b'"title": ', b'"title": "Test steps", ', 1)),
+            ("truncated report", report[:-1]),
+            ("missing report", b""),
+        ):
+            with self.subTest(label=label):
+                widths.report_endpoints(invalid, case)
+                self.assertEqual(self.log.getvalue(), "")
+        with patch.object(widths, "MAX_ENDPOINT_ACTIVITY_JSON", len(report) - 1):
+            widths.report_endpoints(report, case)
+        self.assertEqual(self.log.getvalue(), "")
+
+    def test_endpoint_gestures_report_only_the_observed_actions_in_order(self):
+        for case, marker, titles in (
+            (widths.LENGTH_CASE, "Synthetic endpoint correction routing", [
+                "Generator length minimum edge-drag unchanged missed",
+                "Generator length minimum wide-drag moved exact",
+                "Generator length maximum edge-drag moved missed",
+                "Generator length maximum adjust-maximum moved exact",
+            ]),
+            (widths.PASSPHRASE_CASE, None, [
+                "Generator passphrase minimum edge-drag moved missed",
+                "Generator passphrase minimum wide-drag moved exact",
+                "Generator passphrase maximum edge-drag unchanged missed",
+                "Generator passphrase maximum adjust-maximum moved exact",
+            ]),
+            (widths.SLIDER_CASE, "Synthetic sweep minimum routing", [
+                "Generator slider minimum adjust-minimum moved exact",
+            ]),
+            (widths.SLIDER_CASE, "Synthetic sweep minimum routing", [
+                "Generator slider minimum adjust-minimum moved missed",
+                "Generator slider minimum wide-drag moved exact",
+            ]),
+            (widths.SLIDER_CASE, None, [
+                "Generator slider minimum drag unchanged missed",
+                "Generator slider minimum correction moved exact",
+            ]),
+        ):
+            with self.subTest(case=case, titles=titles), redirect_stdout(io.StringIO()) as log:
+                nodes = [{"title": marker}] if marker else []
+                if case == widths.LENGTH_CASE:
+                    nodes.append({"title": "Generator length minimum 20ms"})
+                nodes.append({"title": "Test steps", "childActivities": [{"title": title} for title in titles]})
+                report = endpoint_activity_report(case, nodes, array=True)
+                widths.report_endpoints(json.dumps(report).encode(), case)
+                expected = [f"{marker} observed"] if marker else []
+                self.assertEqual(log.getvalue().splitlines(), expected + titles)
+
+    def test_sweep_wide_drag_miss_keeps_failure_and_adjustment_checkpoint(self):
+        titles = [
+            "Generator slider minimum adjust-minimum unchanged missed",
+            "Generator slider minimum wide-drag unchanged missed",
+        ]
+        activities = ["Generator width 402 pt", "Generator slider initial-adjustment 30ms", *titles]
+        nodes = [{"title": title} for title in activities]
+        report = json.dumps(endpoint_activity_report(widths.SLIDER_CASE, nodes)).encode()
+        self.activities.side_effect = lambda _, case: report if case == widths.SLIDER_CASE else width_activity(402)
+        data = app_report(widths.REQUIRED, PRIMARY, "iPhone 17", failed=widths.SLIDER_CASE)
+        self.assertEqual(self.app(data), (1, 402))
+        lines = self.log.getvalue().splitlines()
+        self.assertIn(f"{widths.SLIDER_CASE} Failed", lines)
+        self.assertIn("Slider phase initial-adjustment at 30ms from setup", lines)
+        self.assertEqual([line for line in lines if line.startswith("Generator slider ")], titles)
+
+    def test_endpoint_gestures_reject_mixed_routes_and_impossible_sequences_as_a_unit(self):
+        marker = "Synthetic sweep minimum routing"
+        miss = "Generator slider minimum adjust-minimum moved missed"
+        hit = "Generator slider minimum adjust-minimum moved exact"
+        wide = "Generator slider minimum wide-drag moved exact"
+        legacy = "Generator slider minimum drag moved missed"
+        minimum = "Generator length minimum edge-drag moved exact"
+        maximum = "Generator length maximum edge-drag moved exact"
+        for case, titles in (
+            (widths.SLIDER_CASE, [marker, marker, hit]),
+            (widths.SLIDER_CASE, [hit, marker]),
+            (widths.SLIDER_CASE, [marker, legacy]),
+            (widths.SLIDER_CASE, [miss, miss]),
+            (widths.SLIDER_CASE, [wide, miss]),
+            (widths.SLIDER_CASE, [hit, wide]),
+            (widths.SLIDER_CASE, [miss, wide, wide]),
+            (widths.SLIDER_CASE, [miss, wide.replace("moved", "unchanged")]),
+            (widths.SLIDER_CASE, [miss, wide.replace("wide-drag", "correction")]),
+            (widths.SLIDER_CASE, [miss, wide.replace("wide-drag", "adjust-maximum")]),
+            (widths.SLIDER_CASE, [legacy, wide]),
+            (widths.SLIDER_CASE, [miss, wide + " private output"]),
+            (widths.SLIDER_CASE, [miss, wide.replace("exact", "9")]),
+            (widths.SLIDER_CASE, [hit, minimum]),
+            (widths.SLIDER_CASE, [hit, maximum.replace("length", "slider")]),
+            (widths.LENGTH_CASE, [marker, minimum]),
+            (widths.LENGTH_CASE, [maximum, minimum]),
+            (widths.LENGTH_CASE, [minimum.replace("exact", "missed"), maximum]),
+            (widths.LENGTH_CASE, [minimum, maximum.replace("edge-drag", "drag")]),
+            (widths.LENGTH_CASE, [minimum, maximum.replace("moved", "unchanged")]),
+            (widths.LENGTH_CASE, [
+                minimum, maximum.replace("exact", "missed"), maximum.replace("edge-drag", "wide-drag"),
+            ]),
+            (widths.PASSPHRASE_CASE, [hit.replace("slider", "passphrase")]),
+            (widths.PINNED_CASE, [hit]),
+        ):
+            with self.subTest(case=case, titles=titles):
+                nodes = [{"title": title} for title in titles]
+                widths.report_endpoints(json.dumps(endpoint_activity_report(case, nodes)), case)
+                self.assertEqual(self.log.getvalue(), "")
+
+    def test_sweep_gestures_require_matching_run_and_child_activity_identity(self):
+        case = widths.SLIDER_CASE
+        first = {"title": "Generator slider minimum adjust-minimum moved missed"}
+        second = {"title": "Generator slider minimum wide-drag moved exact"}
+        run = {"activities": [first, second]}
+        for invalid in (
+            dict(run, testIdentifier=widths.LENGTH_CASE),
+            {"activities": [first, dict(second, testIdentifier=widths.LENGTH_CASE)]},
+            {"activities": [{"title": "Test steps", "testIdentifier": widths.LENGTH_CASE, "childActivities": [first]}]},
+            {"activities": [{"title": "Test steps", "childActivities": [second]}, first]},
+        ):
+            with self.subTest(run=invalid):
+                report = {"testIdentifier": case, "testRuns": [invalid]}
+                widths.report_endpoints(json.dumps(report), case)
+                self.assertEqual(self.log.getvalue(), "")
+
+    def test_mixed_sweep_gestures_do_not_change_passing_result_or_width(self):
+        nodes = [
+            {"title": "Generator width 440 pt"},
+            {"title": "Generator slider minimum adjust-minimum moved exact"},
+            {"title": "Generator slider minimum drag moved exact"},
+        ]
+        report = json.dumps(endpoint_activity_report(widths.SLIDER_CASE, nodes)).encode()
+        self.activities.side_effect = lambda _, case: report if case == widths.SLIDER_CASE else width_activity(440)
+        data = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
+        self.assertEqual(self.app(data, primary=False), (0, 440))
+        self.assertNotIn("Generator slider ", self.log.getvalue())
 
     def test_slider_failure_reports_correction_phases_without_claiming_success(self):
         records = (
@@ -1965,6 +2232,7 @@ class DestinationTests(unittest.TestCase):
 class TwoPhoneReportTests(unittest.TestCase):
     method = "testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge"
     case = f"iOSFilterBarEdgeTests/{method}()"
+    initial_native = "Filter native contact unknown drag unknown unplaced edge to "
 
     def results(self, cases, failed=None):
         if self.case in cases:
@@ -2007,6 +2275,8 @@ class TwoPhoneReportTests(unittest.TestCase):
         self.assertIn("Generator width 402 pt", lines)
         self.assertIn("Generator width 440 pt", lines)
         self.motion = [line for line in lines if line.startswith("Filter motion")]
+        self.pan = [line for line in lines if line.startswith("Filter pan")]
+        self.native = [line for line in lines if line.startswith("Filter native")]
         return [line for line in lines if line.startswith("Filter diagnostic")]
 
     def test_returned_motion_cannot_override_final_displacement_failure(self):
@@ -2039,6 +2309,150 @@ class TwoPhoneReportTests(unittest.TestCase):
             with self.subTest(data=data):
                 self.two_phones(marker.encode(), 65, 0, motion=data)
                 self.assertEqual(self.motion, ["Filter motion unknown reveal unknown"])
+
+    def test_bound_pan_reports_independently_on_pass_and_displacement_failure(self):
+        motion = "Filter motion unknown reveal unplaced"
+        for status in (0, 65):
+            for final in ("armed", "recognized"):
+                with self.subTest(status=status, final=final):
+                    activities = [
+                        {"title": motion},
+                        {"title": f"Filter pan armed to {final}"},
+                    ]
+                    data = json.dumps({"testIdentifier": self.case, "activities": activities}).encode()
+                    self.two_phones(b"private output", status, 0, failed=status != 0, motion=data)
+                    self.assertEqual(self.motion, [motion])
+                    self.assertEqual(self.pan, [f"Filter pan {final}"])
+
+    def test_late_detached_or_previously_recognized_pan_stays_unavailable(self):
+        for pair in ("unavailable to armed", "unavailable to recognized", "armed to unavailable",
+                     "recognized to recognized", "recognized to armed"):
+            with self.subTest(pair=pair):
+                data = json.dumps([{"title": f"Filter pan {pair}"}]).encode()
+                self.two_phones(b"", 65, 0, motion=data)
+                self.assertEqual(self.pan, ["Filter pan unavailable"])
+
+    def test_pan_binding_diagnostics_cannot_establish_recognition_or_a_missed_drag(self):
+        cases = {
+            "unbound to unbound": "unbound",
+            "unbound to armed": "unbound at start",
+            "unbound to recognized": "unbound at start",
+            "invalidated to invalidated": "invalidated before drag",
+            "armed to invalidated": "invalidated after start",
+        }
+        for status in (0, 65):
+            for pair, reason in cases.items():
+                with self.subTest(status=status, pair=pair):
+                    data = json.dumps([{"title": f"Filter pan {pair}"}]).encode()
+                    self.two_phones(b"", status, 0, failed=status != 0, motion=data)
+                    self.assertEqual(self.pan, [f"Filter pan unavailable ({reason})"])
+
+    def test_missing_ambiguous_unrelated_or_malformed_pan_stays_unavailable(self):
+        marker = "Filter pan armed to recognized"
+        record = {"title": marker}
+        for data in (
+            b"", b"[]", OSError("private output"), b'{"title":"Filter pan armed to recognized"',
+            b'{"title":"private output","title":"Filter pan armed to recognized"}',
+            json.dumps({"message": marker}).encode(),
+            json.dumps({"testIdentifier": "Other/testOther()", "activities": [record]}).encode(),
+            json.dumps([record, record]).encode(),
+            json.dumps([record, {"title": "Filter pan armed to armed"}]).encode(),
+            json.dumps([record, {"title": "Filter pan private output"}]).encode(),
+            json.dumps([{"title": "private output " + marker}]).encode(),
+            json.dumps([{"title": marker + " private output"}]).encode(),
+            json.dumps([{"title": "Filter pan armed to inferred"}]).encode(),
+            json.dumps([{"title": "Filter pan invalidated to recognized"}]).encode(),
+            json.dumps([{"title": "Filter pan armed to invalidated private output"}]).encode(),
+            json.dumps([record, {"title": "Filter pan unbound to recognized"}]).encode(),
+        ):
+            with self.subTest(data=data):
+                self.two_phones(marker.encode(), 65, 0, motion=data)
+                self.assertEqual(self.pan, ["Filter pan unavailable"])
+
+    def test_native_contact_is_independent_of_swiftui_and_recognition(self):
+        motion = "Filter motion unknown reveal unplaced"
+        for final, native in (
+            ("armed", "contact unknown drag unknown unplaced departed"),
+            ("armed", "contact seen drag unknown before edge after edge"),
+            ("recognized", "contact unknown drag seen unplaced returned"),
+            ("recognized", "contact seen drag seen before returned after unknown"),
+            ("recognized", "contact seen drag seen before edge after departed"),
+            ("recognized", "contact seen drag seen before departed after returned"),
+            ("recognized", "contact seen drag seen before redeparted after redeparted"),
+        ):
+            for status in (0, 65):
+                with self.subTest(final=final, native=native, status=status):
+                    activities = [
+                        {"title": motion},
+                        {"title": f"Filter pan armed to {final}"},
+                        {"title": self.initial_native + native},
+                    ]
+                    data = json.dumps({"testIdentifier": self.case, "activities": activities}).encode()
+                    self.two_phones(b"private output", status, 0, failed=status != 0, motion=data)
+                    self.assertEqual(self.motion, [motion])
+                    self.assertEqual(self.pan, [f"Filter pan {final}"])
+                    self.assertEqual(self.native, [f"Filter native {native}"])
+
+    def test_unbound_native_readings_cannot_establish_contact(self):
+        marker = {"title": self.initial_native + "contact seen drag seen before edge after departed"}
+        for records in (
+            [marker],
+            [marker, {"title": "Filter pan unbound to recognized"}],
+            [marker, {"title": "Filter pan armed to invalidated"}],
+            [marker, {"title": "Filter pan armed to armed"}, {"title": "Filter pan armed to recognized"}],
+        ):
+            with self.subTest(records=records):
+                self.two_phones(b"", 65, 0, motion=json.dumps(records).encode())
+                self.assertEqual(self.native, ["Filter native unknown"])
+
+    def test_native_samples_need_a_continuous_precontact_baseline(self):
+        final = "contact seen drag seen before returned after departed"
+        for initial in (
+            "unknown", "contact unknown drag unknown unplaced departed",
+            "contact seen drag unknown before edge after edge",
+            "contact unknown drag seen unplaced returned",
+            "contact unknown drag unknown unplaced returned",
+        ):
+            with self.subTest(initial=initial):
+                records = [
+                    {"title": "Filter pan armed to recognized"},
+                    {"title": f"Filter native {initial} to {final}"},
+                ]
+                self.two_phones(b"", 65, 0, motion=json.dumps(records).encode())
+                if initial == "contact unknown drag unknown unplaced returned":
+                    self.assertEqual(self.native, [f"Filter native {final}"])
+                else:
+                    self.assertEqual(self.native, ["Filter native unknown"])
+
+    def test_native_reports_reject_missing_duplicate_unrelated_or_untrusted_activity(self):
+        native = self.initial_native + "contact seen drag seen before edge after returned"
+        pan = {"title": "Filter pan armed to recognized"}
+        item = {"title": native}
+        for data in (
+            b"", OSError("private output"), b'{"title":"Filter native ',
+            json.dumps({"testIdentifier": "Other/testOther()", "activities": [pan, item]}).encode(),
+            b'[{"title":"Filter pan armed to recognized"},{"title":"private output","title":"' + native.encode() + b'"}]',
+        ):
+            with self.subTest(data=data):
+                self.two_phones(native.encode(), 65, 0, motion=data)
+                self.assertEqual(self.native, ["Filter native unknown"])
+        for extra in (
+            [], [item, item], [item, {"title": "Filter native private output"}],
+            [{"message": native}], [{"title": "private output " + native}],
+            [{"title": native + " private output"}], [{"title": native + "\n"}],
+            [{"title": native.replace("seen", "absent")}],
+            [{"title": native.replace("before edge", "before unknown")}],
+            [{"title": native.replace("contact seen", "contact unknown")}],
+            [{"title": native.replace("unplaced edge", "unplaced returned")}],
+            [{"title": native.replace(self.initial_native, "Filter native ")}],
+            [{"title": native.replace("after returned", "after inferred")}],
+        ):
+            with self.subTest(extra=extra):
+                data = json.dumps([pan, {"title": "Filter motion departed reveal before"}, *extra]).encode()
+                self.two_phones(native.encode(), 0, 74, failed=False, motion=data)
+                self.assertEqual(self.motion, ["Filter motion departed reveal before"])
+                self.assertEqual(self.pan, ["Filter pan recognized"])
+                self.assertEqual(self.native, ["Filter native unknown"])
 
     def test_filter_failure_reports_only_matching_line_numbers_and_keeps_both_failures(self):
         target = f"-[RealCoffeeiOSUITests.iOSFilterBarEdgeTests {self.method}]"

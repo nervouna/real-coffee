@@ -381,6 +381,16 @@ impl VaultStorage {
         }))
     }
 
+    pub fn data_version(&self) -> Result<i64, CoreError> {
+        let conn = self.lock_conn()?;
+        conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_sqlite()
+    }
+
+    pub fn local_change_count(&self) -> Result<u64, CoreError> {
+        Ok(self.lock_conn()?.total_changes())
+    }
+
     pub fn list_ciphers(&self) -> Result<Vec<Cipher>, CoreError> {
         let conn = self.lock_conn()?;
         load_json_rows(&conn, "SELECT payload_json FROM ciphers ORDER BY rowid ASC")
