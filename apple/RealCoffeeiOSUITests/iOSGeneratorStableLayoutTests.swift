@@ -73,9 +73,21 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         recordPhase(phase, checkpoint: "tab tapped")
     }
 
-    private enum Correction {
-        case wideDrag
-        case adjustMaximum
+    private enum Gesture: String {
+        case edgeDrag = "edge-drag"
+        case wideDrag = "wide-drag"
+        case adjustMinimum = "adjust-minimum"
+        case adjustMaximum = "adjust-maximum"
+    }
+
+    private enum EndpointCase: String {
+        case length, passphrase, slider
+
+        var setting: Setting { self == .passphrase ? .words : .length }
+
+        func firstGesture(to target: Int) -> Gesture {
+            self == .slider && target == setting.range.lowerBound ? .adjustMinimum : .edgeDrag
+        }
     }
 
     private enum Setting: String {
@@ -89,7 +101,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             }
         }
 
-        func correction(from measured: Int, to target: Int) -> Correction? {
+        func correction(from measured: Int, to target: Int) -> Gesture? {
             guard measured != target else { return nil }
             return target == range.upperBound ? .adjustMaximum : .wideDrag
         }
@@ -257,19 +269,23 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             (slider.minY - output.header, number.minY - output.header, slider.height)
         }
 
-        func moveSlider(in app: XCUIApplication, to target: Int, correction: Correction? = nil) {
+        func moveSlider(in app: XCUIApplication, to target: Int, gesture: Gesture) {
             let range = setting.range
             XCTAssertTrue(target == range.lowerBound || target == range.upperBound)
             let track = slider.insetBy(dx: slider.height / 2, dy: 0)
             XCTAssertFalse(track.isEmpty)
             XCTAssertTrue(output.appFrame.contains(slider))
-            if correction == .adjustMaximum {
-                app.sliders.matching(identifier: setting.slider).element.adjust(toNormalizedSliderPosition: 1)
+            switch gesture {
+            case .adjustMinimum, .adjustMaximum:
+                let control = app.sliders.matching(identifier: setting.slider).element
+                control.adjust(toNormalizedSliderPosition: gesture == .adjustMinimum ? 0 : 1)
                 return
+            case .edgeDrag, .wideDrag:
+                break
             }
             let fraction = CGFloat(value - range.lowerBound) / CGFloat(range.upperBound - range.lowerBound)
             let thumbX = track.minX + fraction * track.width
-            let bounds = correction == .wideDrag ? output.appFrame.insetBy(dx: slider.height / 2, dy: 0) : slider
+            let bounds = gesture == .wideDrag ? output.appFrame.insetBy(dx: slider.height / 2, dy: 0) : slider
             let edgeX = target == range.upperBound ? bounds.maxX : bounds.minX
             let thumb = app.coordinate(withNormalizedOffset: output.coordinateOffset(x: thumbX, y: slider.midY))
             let edge = thumb.withOffset(CGVector(dx: edgeX - thumbX, dy: 0))
@@ -291,25 +307,29 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func setEndpoint(_ target: Int, from initial: SliderLayout, phase: String) throws -> SliderLayout {
-        func recordMovement(_ action: String, from before: Int, to after: Int) {
+    private func setEndpoint(_ target: Int, from initial: SliderLayout, scenario: EndpointCase) throws -> SliderLayout {
+        XCTAssertEqual(initial.setting, scenario.setting)
+        let phase = scenario.rawValue
+        func recordMovement(_ gesture: Gesture, from before: Int, to after: Int) {
             let endpoint = target == initial.setting.range.upperBound ? "maximum" : "minimum"
             let movement = before == after ? "unchanged" : "moved"
             let result = after == target ? "exact" : "missed"
-            XCTContext.runActivity(named: "Generator \(phase) \(endpoint) \(action) \(movement) \(result)") { _ in }
+            let title = "Generator \(phase) \(endpoint) \(gesture.rawValue) \(movement) \(result)"
+            XCTContext.runActivity(named: title) { _ in }
         }
 
-        initial.moveSlider(in: app, to: target)
+        let first = scenario.firstGesture(to: target)
+        initial.moveSlider(in: app, to: target, gesture: first)
         recordPhase("\(phase) measure")
         var layout = try SliderLayout(GeneratorSnapshot(app), setting: initial.setting)
-        recordMovement("drag", from: initial.value, to: layout.value)
+        recordMovement(first, from: initial.value, to: layout.value)
         if let correction = initial.setting.correction(from: layout.value, to: target) {
             recordPhase("\(phase) correct")
             let before = layout.value
-            layout.moveSlider(in: app, to: target, correction: correction)
+            layout.moveSlider(in: app, to: target, gesture: correction)
             recordPhase("\(phase) remeasure")
             layout = try SliderLayout(GeneratorSnapshot(app), setting: initial.setting)
-            recordMovement("correction", from: before, to: layout.value)
+            recordMovement(correction, from: before, to: layout.value)
         } else {
             recordPhase("\(phase) no-correction")
         }
@@ -320,6 +340,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     @MainActor
     func testLengthSectionStaysPutFromTheShortestToTheLongestPassword() throws {
         XCTContext.runActivity(named: "Synthetic endpoint correction routing") { _ in
+            XCTAssertEqual(EndpointCase.length.firstGesture(to: 8), .edgeDrag)
+            XCTAssertEqual(EndpointCase.length.firstGesture(to: 128), .edgeDrag)
+            XCTAssertEqual(EndpointCase.passphrase.firstGesture(to: 3), .edgeDrag)
+            XCTAssertEqual(EndpointCase.passphrase.firstGesture(to: 20), .edgeDrag)
             for setting in [Setting.length, .words] {
                 let minimum = setting.range.lowerBound
                 let maximum = setting.range.upperBound
@@ -333,11 +357,11 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         try launchGenerator("length controls")
         let initial = try controls(.length)
         recordPhase("length minimum")
-        let minimum = try setEndpoint(8, from: initial, phase: "length")
+        let minimum = try setEndpoint(8, from: initial, scenario: .length)
         let short = minimum.offsets
 
         recordPhase("length maximum")
-        var layout = try setEndpoint(128, from: minimum, phase: "length")
+        var layout = try setEndpoint(128, from: minimum, scenario: .length)
         let long = layout.offsets
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
         XCTAssertEqual(long.number, short.number, accuracy: 0.5)
@@ -366,9 +390,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let initial = try controls(.words)
         let header = initial.output.header
         let rest = initial.slider.minY - header
-        let minimum = try setEndpoint(3, from: initial, phase: "passphrase")
+        let minimum = try setEndpoint(3, from: initial, scenario: .passphrase)
         XCTAssertEqual(minimum.slider.minY - header, rest, accuracy: 0.5)
-        var layout = try setEndpoint(20, from: minimum, phase: "passphrase")
+        var layout = try setEndpoint(20, from: minimum, scenario: .passphrase)
         XCTAssertEqual(layout.slider.minY - header, rest, accuracy: 0.5)
         XCTAssertEqual(app.buttons.matching(identifier: "Regenerate").count, 1)
         for attempt in 1...20 {
@@ -387,11 +411,18 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
 
     @MainActor
     func testSliderPositionHoldsWhileTheSliderIsDragged() throws {
+        XCTContext.runActivity(named: "Synthetic sweep minimum routing") { _ in
+            let sweep = EndpointCase.slider
+            XCTAssertEqual(sweep.setting, .length)
+            XCTAssertEqual(sweep.firstGesture(to: 8), .adjustMinimum)
+            XCTAssertNil(sweep.setting.correction(from: 8, to: 8))
+            XCTAssertEqual(sweep.setting.correction(from: 9, to: 8), .wideDrag)
+        }
         try launchGenerator("slider controls")
         recordPhase("slider discover")
         let initial = try controls(.length)
-        recordPhase("slider initial-drag")
-        let restY = try setEndpoint(8, from: initial, phase: "slider").slider.minY
+        recordPhase("slider initial-adjustment")
+        let restY = try setEndpoint(8, from: initial, scenario: .slider).slider.minY
         recordPhase("slider minimum-ready")
         let slider = app.sliders[Setting.length.slider]
         var intermediateLengths = Set<Int>()

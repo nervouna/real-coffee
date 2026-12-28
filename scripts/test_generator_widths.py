@@ -1774,6 +1774,126 @@ class DestinationTests(unittest.TestCase):
             widths.report_endpoints(report, case)
         self.assertEqual(self.log.getvalue(), "")
 
+    def test_endpoint_gestures_report_only_the_observed_actions_in_order(self):
+        for case, marker, titles in (
+            (widths.LENGTH_CASE, "Synthetic endpoint correction routing", [
+                "Generator length minimum edge-drag unchanged missed",
+                "Generator length minimum wide-drag moved exact",
+                "Generator length maximum edge-drag moved missed",
+                "Generator length maximum adjust-maximum moved exact",
+            ]),
+            (widths.PASSPHRASE_CASE, None, [
+                "Generator passphrase minimum edge-drag moved missed",
+                "Generator passphrase minimum wide-drag moved exact",
+                "Generator passphrase maximum edge-drag unchanged missed",
+                "Generator passphrase maximum adjust-maximum moved exact",
+            ]),
+            (widths.SLIDER_CASE, "Synthetic sweep minimum routing", [
+                "Generator slider minimum adjust-minimum moved exact",
+            ]),
+            (widths.SLIDER_CASE, "Synthetic sweep minimum routing", [
+                "Generator slider minimum adjust-minimum moved missed",
+                "Generator slider minimum wide-drag moved exact",
+            ]),
+            (widths.SLIDER_CASE, None, [
+                "Generator slider minimum drag unchanged missed",
+                "Generator slider minimum correction moved exact",
+            ]),
+        ):
+            with self.subTest(case=case, titles=titles), redirect_stdout(io.StringIO()) as log:
+                nodes = [{"title": marker}] if marker else []
+                if case == widths.LENGTH_CASE:
+                    nodes.append({"title": "Generator length minimum 20ms"})
+                nodes.append({"title": "Test steps", "childActivities": [{"title": title} for title in titles]})
+                report = endpoint_activity_report(case, nodes, array=True)
+                widths.report_endpoints(json.dumps(report).encode(), case)
+                expected = [f"{marker} observed"] if marker else []
+                self.assertEqual(log.getvalue().splitlines(), expected + titles)
+
+    def test_sweep_wide_drag_miss_keeps_failure_and_adjustment_checkpoint(self):
+        titles = [
+            "Generator slider minimum adjust-minimum unchanged missed",
+            "Generator slider minimum wide-drag unchanged missed",
+        ]
+        activities = ["Generator width 402 pt", "Generator slider initial-adjustment 30ms", *titles]
+        nodes = [{"title": title} for title in activities]
+        report = json.dumps(endpoint_activity_report(widths.SLIDER_CASE, nodes)).encode()
+        self.activities.side_effect = lambda _, case: report if case == widths.SLIDER_CASE else width_activity(402)
+        data = app_report(widths.REQUIRED, PRIMARY, "iPhone 17", failed=widths.SLIDER_CASE)
+        self.assertEqual(self.app(data), (1, 402))
+        lines = self.log.getvalue().splitlines()
+        self.assertIn(f"{widths.SLIDER_CASE} Failed", lines)
+        self.assertIn("Slider phase initial-adjustment at 30ms from setup", lines)
+        self.assertEqual([line for line in lines if line.startswith("Generator slider ")], titles)
+
+    def test_endpoint_gestures_reject_mixed_routes_and_impossible_sequences_as_a_unit(self):
+        marker = "Synthetic sweep minimum routing"
+        miss = "Generator slider minimum adjust-minimum moved missed"
+        hit = "Generator slider minimum adjust-minimum moved exact"
+        wide = "Generator slider minimum wide-drag moved exact"
+        legacy = "Generator slider minimum drag moved missed"
+        minimum = "Generator length minimum edge-drag moved exact"
+        maximum = "Generator length maximum edge-drag moved exact"
+        for case, titles in (
+            (widths.SLIDER_CASE, [marker, marker, hit]),
+            (widths.SLIDER_CASE, [hit, marker]),
+            (widths.SLIDER_CASE, [marker, legacy]),
+            (widths.SLIDER_CASE, [miss, miss]),
+            (widths.SLIDER_CASE, [wide, miss]),
+            (widths.SLIDER_CASE, [hit, wide]),
+            (widths.SLIDER_CASE, [miss, wide, wide]),
+            (widths.SLIDER_CASE, [miss, wide.replace("moved", "unchanged")]),
+            (widths.SLIDER_CASE, [miss, wide.replace("wide-drag", "correction")]),
+            (widths.SLIDER_CASE, [miss, wide.replace("wide-drag", "adjust-maximum")]),
+            (widths.SLIDER_CASE, [legacy, wide]),
+            (widths.SLIDER_CASE, [miss, wide + " private output"]),
+            (widths.SLIDER_CASE, [miss, wide.replace("exact", "9")]),
+            (widths.SLIDER_CASE, [hit, minimum]),
+            (widths.SLIDER_CASE, [hit, maximum.replace("length", "slider")]),
+            (widths.LENGTH_CASE, [marker, minimum]),
+            (widths.LENGTH_CASE, [maximum, minimum]),
+            (widths.LENGTH_CASE, [minimum.replace("exact", "missed"), maximum]),
+            (widths.LENGTH_CASE, [minimum, maximum.replace("edge-drag", "drag")]),
+            (widths.LENGTH_CASE, [minimum, maximum.replace("moved", "unchanged")]),
+            (widths.LENGTH_CASE, [
+                minimum, maximum.replace("exact", "missed"), maximum.replace("edge-drag", "wide-drag"),
+            ]),
+            (widths.PASSPHRASE_CASE, [hit.replace("slider", "passphrase")]),
+            (widths.PINNED_CASE, [hit]),
+        ):
+            with self.subTest(case=case, titles=titles):
+                nodes = [{"title": title} for title in titles]
+                widths.report_endpoints(json.dumps(endpoint_activity_report(case, nodes)), case)
+                self.assertEqual(self.log.getvalue(), "")
+
+    def test_sweep_gestures_require_matching_run_and_child_activity_identity(self):
+        case = widths.SLIDER_CASE
+        first = {"title": "Generator slider minimum adjust-minimum moved missed"}
+        second = {"title": "Generator slider minimum wide-drag moved exact"}
+        run = {"activities": [first, second]}
+        for invalid in (
+            dict(run, testIdentifier=widths.LENGTH_CASE),
+            {"activities": [first, dict(second, testIdentifier=widths.LENGTH_CASE)]},
+            {"activities": [{"title": "Test steps", "testIdentifier": widths.LENGTH_CASE, "childActivities": [first]}]},
+            {"activities": [{"title": "Test steps", "childActivities": [second]}, first]},
+        ):
+            with self.subTest(run=invalid):
+                report = {"testIdentifier": case, "testRuns": [invalid]}
+                widths.report_endpoints(json.dumps(report), case)
+                self.assertEqual(self.log.getvalue(), "")
+
+    def test_mixed_sweep_gestures_do_not_change_passing_result_or_width(self):
+        nodes = [
+            {"title": "Generator width 440 pt"},
+            {"title": "Generator slider minimum adjust-minimum moved exact"},
+            {"title": "Generator slider minimum drag moved exact"},
+        ]
+        report = json.dumps(endpoint_activity_report(widths.SLIDER_CASE, nodes)).encode()
+        self.activities.side_effect = lambda _, case: report if case == widths.SLIDER_CASE else width_activity(440)
+        data = app_report(widths.REQUIRED, SECONDARY, "iPhone 17 Pro Max")
+        self.assertEqual(self.app(data, primary=False), (0, 440))
+        self.assertNotIn("Generator slider ", self.log.getvalue())
+
     def test_slider_failure_reports_correction_phases_without_claiming_success(self):
         records = (
             b"Generator width 402 pt\nGenerator slider controls 10ms tab tapped\n"
