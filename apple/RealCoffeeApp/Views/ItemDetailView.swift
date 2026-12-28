@@ -320,11 +320,11 @@ private struct RevealedItemDetailView: View {
                         label: field.name ?? "Field",
                         value: field.value ?? "",
                         isSecret: field.fieldType == .hidden,
+                        largeTypeFieldId: field.fieldType == .hidden ? "field-\(index)" : nil,
                         onCopy: { value in
                             _ = splitViewModel.copySecret(value, of: item, store: store)
                         }
                     )
-                    .largeTypeContextMenu("field-\(index)")
                 }
             }
             .padding(6)
@@ -412,11 +412,11 @@ private struct LoginDetailSection: View {
                             value: password,
                             isSecret: true,
                             monospace: true,
+                            largeTypeFieldId: "password",
                             onCopy: { value in
                                 _ = splitViewModel.copySecret(value, of: item, store: store)
                             }
                         )
-                        .largeTypeContextMenu("password")
                         if let weakStrength = WeakPasswordDisclosure.strength(for: password) {
                             HStack {
                                 Spacer()
@@ -429,7 +429,6 @@ private struct LoginDetailSection: View {
                 if let totp = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines), !totp.isEmpty {
                     Divider()
                     TotpCodeView(store: store, splitViewModel: splitViewModel, item: item)
-                        .largeTypeContextMenu("totp")
                 }
             }
             .padding(6)
@@ -532,11 +531,11 @@ private struct ApiCredentialDetailSection: View {
                                     value: row.value,
                                     isSecret: row.isSecret,
                                     monospace: row.isSecret,
+                                    largeTypeFieldId: row.isSecret ? "password" : nil,
                                     onCopy: { value in
                                         _ = splitViewModel.copySecret(value, of: item, store: store)
                                     }
                                 )
-                                .largeTypeContextMenu(row.title == "Credential" ? "password" : "")
                             }
                             if let note = row.note {
                                 Text(note)
@@ -644,10 +643,15 @@ private struct CardDetailSection: View {
                     }
                 }
                 if let number = card.number, !number.isEmpty {
-                    DetailFieldRow(label: "Number", value: number, isSecret: true, monospace: true) {
+                    DetailFieldRow(
+                        label: "Number",
+                        value: number,
+                        isSecret: true,
+                        monospace: true,
+                        largeTypeFieldId: "card-number"
+                    ) {
                         _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
-                    .largeTypeContextMenu("card-number")
                 }
                 let expiration = [card.expMonth, card.expYear].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
                 if !expiration.isEmpty {
@@ -656,10 +660,15 @@ private struct CardDetailSection: View {
                     }
                 }
                 if let code = card.code, !code.isEmpty {
-                    DetailFieldRow(label: "Security Code", value: code, isSecret: true, monospace: true) {
+                    DetailFieldRow(
+                        label: "Security Code",
+                        value: code,
+                        isSecret: true,
+                        monospace: true,
+                        largeTypeFieldId: "card-code"
+                    ) {
                         _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
-                    .largeTypeContextMenu("card-code")
                 }
             }
             .padding(6)
@@ -795,6 +804,7 @@ private struct TotpCodeView: View {
     let item: FfiVaultItem
 
     var body: some View {
+        let command = LargeTypeRowMenu("totp", access: access)
         TimelineView(.periodic(from: .now, by: 1.0)) { context in
             let timestamp = UInt64(max(0, context.date.timeIntervalSince1970))
             if access?.canReadFields == true, let totp = try? store.totpCode(for: item, timestampSecs: timestamp) {
@@ -828,6 +838,8 @@ private struct TotpCodeView: View {
                     }
                     .frame(width: 28, height: 28)
 
+                    command?.button
+
                     CopyButton {
                         splitViewModel.copyTotp(of: item, store: store, timestampSecs: timestamp)
                     }
@@ -838,6 +850,7 @@ private struct TotpCodeView: View {
                     .foregroundStyle(.red)
             }
         }
+        .modifier(LargeTypeMenu(command: command))
     }
 
     private func formatTotp(_ code: String) -> String {
@@ -853,18 +866,11 @@ private struct TotpCodeView: View {
     }
 }
 
-private extension View {
-    func largeTypeContextMenu(_ fieldId: String) -> some View {
-        modifier(LargeTypeMenu(fieldId: fieldId))
-    }
-}
-
 private struct LargeTypeMenu: ViewModifier {
-    @Environment(\.vaultDetailAccess) private var access
-    let fieldId: String
+    let command: LargeTypeRowMenu?
 
     func body(content: Content) -> some View {
-        if let command = LargeTypeRowMenu(fieldId, access: access) {
+        if let command {
             content
                 .contentShape(Rectangle())
                 .accessibilityAction(named: Text(LargeTypeRowMenu.title), command.perform)
@@ -880,11 +886,39 @@ private struct LargeTypeMenu: ViewModifier {
 @MainActor
 struct LargeTypeRowMenu: NSViewRepresentable {
     static let title = "Show in Large Type"
+    private let fieldId: String
     let perform: () -> Void
 
-    init?(_ fieldId: String, access: VaultDetailAccess?) {
-        guard let action = access?.largeTypeAction(fieldId) else { return nil }
+    init?(_ fieldId: String?, access: VaultDetailAccess?) {
+        guard let fieldId, let action = access?.largeTypeAction(fieldId) else { return nil }
+        self.fieldId = fieldId
         perform = action
+    }
+
+    var button: some View {
+        Button(action: perform) {
+            Image(systemName: "textformat.size")
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(Self.title)
+        .help(tooltip(in: NSApplication.shared.mainMenu))
+    }
+
+    func tooltip(in mainMenu: NSMenu?) -> String {
+        guard fieldId == "password", let mainMenu,
+              let command = mainMenu.items.lazy.compactMap({ $0.submenu?.item(withTitle: Self.title) }).first,
+              command.isEnabled, !command.isHiddenOrHasHiddenAncestor,
+              command.keyEquivalent.count == 1, let key = command.keyEquivalent.first,
+              key.isLetter || key.isNumber
+        else { return Self.title }
+        let flags = command.keyEquivalentModifierMask
+        guard flags.isSubset(of: [.control, .option, .shift, .command]) else { return Self.title }
+        var shortcut = ""
+        if flags.contains(.control) { shortcut += "⌃" }
+        if flags.contains(.option) { shortcut += "⌥" }
+        if flags.contains(.shift) || key.isUppercase { shortcut += "⇧" }
+        if flags.contains(.command) { shortcut += "⌘" }
+        return "\(Self.title) (\(shortcut)\(key.uppercased()))"
     }
 
     func makeNSView(context: Context) -> Target {
@@ -941,10 +975,12 @@ private struct DetailFieldRow: View {
     let value: String
     let isSecret: Bool
     var monospace: Bool = false
+    var largeTypeFieldId: String?
     let onCopy: (String) -> Void
     @State private var isRevealed = false
 
     var body: some View {
+        let command = LargeTypeRowMenu(largeTypeFieldId, access: access)
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label)
@@ -956,6 +992,8 @@ private struct DetailFieldRow: View {
             }
 
             Spacer()
+
+            command?.button
 
             if isSecret {
                 Button {
@@ -972,6 +1010,7 @@ private struct DetailFieldRow: View {
                 onCopy(value)
             }
         }
+        .modifier(LargeTypeMenu(command: command))
     }
 
     private var displayValue: String {
