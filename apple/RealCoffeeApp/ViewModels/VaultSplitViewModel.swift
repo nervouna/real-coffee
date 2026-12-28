@@ -220,11 +220,53 @@ final class VaultSplitViewModel {
         let sequence: UInt64
     }
 
+    struct LargeTypePage: Hashable {
+        let presentationId: UUID
+        fileprivate let generation: UInt64
+        let index: Int
+        let count: Int
+        let isTotp: Bool
+    }
+
+    struct LargeTypeContent {
+        let title: String
+        let field: LargeTypeValue
+        let remainingSeconds: UInt64?
+    }
+
     private struct PresentedLargeType {
         let id = UUID()
         let context: DetailTarget
-        let fieldId: String
-        let timestampSecs: UInt64?
+        private let fieldIds: [String]
+        private var index: Int
+        private var generation: UInt64 = 0
+        private(set) var timestampSecs: UInt64?
+
+        init(context: DetailTarget, selection: LargeTypePresentation, timestampSecs: UInt64? = nil) {
+            self.context = context
+            fieldIds = selection.orderedFields.map(\.id)
+            index = selection.selectedIndex
+            self.timestampSecs = timestampSecs
+        }
+
+        var fieldId: String { fieldIds[index] }
+
+        var page: LargeTypePage {
+            LargeTypePage(
+                presentationId: id,
+                generation: generation,
+                index: index,
+                count: fieldIds.count,
+                isTotp: fieldId == LargeTypeField.totp.id
+            )
+        }
+
+        mutating func cycle(forward: Bool) {
+            let offset = forward ? 1 : fieldIds.count - 1
+            index = (index + offset) % fieldIds.count
+            generation &+= 1
+            timestampSecs = nil
+        }
     }
 
     private struct RevealedSshKey {
@@ -322,7 +364,7 @@ final class VaultSplitViewModel {
     private func selectedLargeTypeEntry(
         in store: VaultStore,
         startingAt field: LargeTypeField? = nil
-    ) -> (target: DetailTarget, fieldId: String)? {
+    ) -> (target: DetailTarget, selection: LargeTypePresentation)? {
         guard let selectedItemId,
               let target = detailTarget(for: selectedItemId, store: store),
               isRevealed(target, store: store),
@@ -330,7 +372,7 @@ final class VaultSplitViewModel {
               let selection = LargeTypePresentation(item: item, startingAt: field?.id, store: store)
         else { return nil }
         if let field, selection.current != field { return nil }
-        return (target, selection.current.id)
+        return (target, selection)
     }
 
     func canShowSelectedItemInLargeType(store: VaultStore) -> Bool {
@@ -339,7 +381,7 @@ final class VaultSplitViewModel {
 
     func showSelectedItemInLargeType(store: VaultStore) {
         guard let entry = selectedLargeTypeEntry(in: store) else { return }
-        largeType = PresentedLargeType(context: entry.target, fieldId: entry.fieldId, timestampSecs: nil)
+        largeType = PresentedLargeType(context: entry.target, selection: entry.selection)
     }
 
     func showInLargeType(
@@ -358,7 +400,7 @@ final class VaultSplitViewModel {
         guard let entry = selectedLargeTypeEntry(in: store, startingAt: field),
               entry.target.version == version
         else { return }
-        largeType = PresentedLargeType(context: entry.target, fieldId: entry.fieldId, timestampSecs: timestampSecs)
+        largeType = PresentedLargeType(context: entry.target, selection: entry.selection, timestampSecs: timestampSecs)
     }
 
     var largeTypePresentationId: UUID? {
@@ -378,11 +420,40 @@ final class VaultSplitViewModel {
         return LargeTypePresentation(item: item, startingAt: presentation.fieldId, store: store)
     }
 
+    func largeTypePage(store: VaultStore) -> LargeTypePage? {
+        currentLargeType(in: store)?.presentation.page
+    }
+
+    @discardableResult
+    func cycleLargeType(from page: LargeTypePage, forward: Bool, store: VaultStore) -> Bool {
+        guard page.count > 1, largeTypePage(store: store) == page else { return false }
+        largeType?.cycle(forward: forward)
+        return true
+    }
+
+    func largeTypeContent(on page: LargeTypePage, store: VaultStore, timestampSecs: UInt64) -> LargeTypeContent? {
+        guard largeType?.page == page else { return nil }
+        return resolveLargeType(store: store, timestampSecs: timestampSecs)
+    }
+
+    @discardableResult
+    func copyLargeType(on page: LargeTypePage, store: VaultStore, timestampSecs: UInt64) -> Bool {
+        guard let content = largeTypeContent(on: page, store: store, timestampSecs: timestampSecs),
+              let item = selectedItem(in: store)
+        else { return false }
+        return copySecret(content.field.value, of: item, store: store)
+    }
+
     func presentedLargeType(store: VaultStore, timestampSecs: UInt64? = nil) -> LargeTypeValue? {
+        resolveLargeType(store: store, timestampSecs: timestampSecs)?.field
+    }
+
+    private func resolveLargeType(store: VaultStore, timestampSecs: UInt64?) -> LargeTypeContent? {
         guard let (presentation, item) = currentLargeType(in: store),
               let field = LargeTypePresentation.orderedField(id: presentation.fieldId, of: item)
         else { return nil }
         let value: String?
+        var remainingSeconds: UInt64?
         switch field {
         case .username, .keyID:
             value = item.login?.username
@@ -390,7 +461,9 @@ final class VaultSplitViewModel {
             value = item.login?.password
         case .totp:
             let time = timestampSecs ?? presentation.timestampSecs
-            value = try? store.totpCode(for: item, timestampSecs: time)?.code
+            guard let code = try? store.totpCode(for: item, timestampSecs: time) else { return nil }
+            value = code.code
+            remainingSeconds = code.remainingSeconds
         case .cardholder:
             value = item.card?.cardholderName
         case .cardNumber:
@@ -414,7 +487,11 @@ final class VaultSplitViewModel {
             value = fields[index].value
         }
         guard let value, !value.isEmpty else { return nil }
-        return LargeTypeValue(label: field.label, value: value)
+        return LargeTypeContent(
+            title: item.name,
+            field: LargeTypeValue(label: field.label, value: value),
+            remainingSeconds: remainingSeconds
+        )
     }
 
     func dismissLargeType() {
