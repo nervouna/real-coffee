@@ -71,8 +71,8 @@ struct LargeTypeWindowControllerTests {
     ) throws -> NSMenu {
         let access = try #require(VaultDetailAccess(store: store, model: model, id: "login"))
         let command = try #require(LargeTypeRowMenu("password", access: access))
-        target.install(command)
-        return try #require(target.menu)
+        target.command = command
+        return try target.menuForSecondaryClick()
     }
 
     @MainActor
@@ -101,7 +101,7 @@ struct LargeTypeWindowControllerTests {
         let access = try #require(VaultDetailAccess(store: store, model: model, id: item.id))
         #expect(LargeTypeRowMenu("username", access: access) == nil)
         let target = LargeTypeRowMenu.Target()
-        defer { target.menu = nil }
+        defer { target.command = nil }
         let menu = try Self.passwordMenu(target, model: model, store: store)
         #expect(menu.items.map(\.title) == ["Show in Large Type"])
         #expect(menu.items.allSatisfy { $0.keyEquivalent.isEmpty })
@@ -132,7 +132,7 @@ struct LargeTypeWindowControllerTests {
         #expect(LargeTypeRowMenu("password", access: locked) == nil)
         try await Self.authorize(model, store: store, biometric: biometric)
         let target = LargeTypeRowMenu.Target()
-        defer { target.menu = nil }
+        defer { target.command = nil }
         let menu = try Self.passwordMenu(target, model: model, store: store)
         model.selectedItemId = "other"
         menu.performActionForItem(at: 0)
@@ -170,7 +170,7 @@ struct LargeTypeWindowControllerTests {
         model.selectedItemId = guarded.id
         try await Self.authorize(model, store: store, biometric: biometric)
         let target = LargeTypeRowMenu.Target()
-        defer { target.menu = nil }
+        defer { target.command = nil }
         let original = try Self.passwordMenu(target, model: model, store: store)
         harness.engine.storedItems[1].name = "Unrelated"
         _ = try await store.sync()
@@ -215,7 +215,7 @@ struct LargeTypeWindowControllerTests {
         let model = VaultSplitViewModel()
         model.selectedItemId = login.id
         let target = LargeTypeRowMenu.Target()
-        defer { target.menu = nil }
+        defer { target.command = nil }
         let original = try Self.passwordMenu(target, model: model, store: first.store)
         let alternate = try Self.passwordMenu(target, model: model, store: second.store)
         original.performActionForItem(at: 0)

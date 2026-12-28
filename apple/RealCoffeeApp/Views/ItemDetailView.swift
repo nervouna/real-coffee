@@ -867,9 +867,7 @@ private struct LargeTypeMenu: ViewModifier {
         if let command = LargeTypeRowMenu(fieldId, access: access) {
             content
                 .contentShape(Rectangle())
-                .contextMenu {
-                    Button(LargeTypeRowMenu.title, action: command.perform)
-                }
+                .accessibilityAction(named: Text(LargeTypeRowMenu.title), command.perform)
                 .overlay {
                     command.accessibilityHidden(true)
                 }
@@ -894,7 +892,7 @@ struct LargeTypeRowMenu: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: Target, context: Context) {
-        nsView.install(self)
+        nsView.command = self
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: Target, context: Context) -> CGSize? {
@@ -906,6 +904,8 @@ struct LargeTypeRowMenu: NSViewRepresentable {
     }
 
     final class Target: NSView {
+        var command: LargeTypeRowMenu?
+
         static func accepts(_ type: NSEvent.EventType, modifiers: NSEvent.ModifierFlags) -> Bool {
             type == .rightMouseDown || (type == .leftMouseDown && modifiers.contains(.control))
         }
@@ -918,14 +918,15 @@ struct LargeTypeRowMenu: NSViewRepresentable {
             return super.hitTest(point)
         }
 
-        func install(_ command: LargeTypeRowMenu) {
+        override func menu(for event: NSEvent) -> NSMenu? {
+            guard Self.accepts(event.type, modifiers: event.modifierFlags), let command else { return nil }
             let menu = NSMenu()
             let item = menu.addItem(
                 withTitle: LargeTypeRowMenu.title, action: #selector(showInLargeType(_:)), keyEquivalent: ""
             )
             item.target = self
             item.representedObject = command
-            self.menu = menu
+            return menu
         }
 
         @objc private func showInLargeType(_ sender: NSMenuItem) {

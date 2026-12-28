@@ -311,7 +311,7 @@ private struct MenuProbe {
         let menus = app.menus.allElementsBoundByAccessibilityElement
         timing.finish(.menus)
         guard menus.count == snapshots.count else {
-            try run.report("RC_MENU host interaction-changed")
+            try run.report("RC_MENU host snapshot-menu-count-changed")
             throw InputError.unexpectedMenu
         }
         var popup: PopupHit?
@@ -322,12 +322,12 @@ private struct MenuProbe {
             let menu = menus[index]
             let items = menu.menuItems.allElementsBoundByAccessibilityElement
             guard items.count == nodes.count else {
-                try run.report("RC_MENU host interaction-changed")
+                try run.report("RC_MENU host snapshot-item-count-changed")
                 throw InputError.unexpectedMenu
             }
             guard let hit = visible.first(where: { items[$0].isHittable }) else { continue }
             guard items[hit].frame == nodes[hit].frame else {
-                try run.report("RC_MENU host interaction-changed")
+                try run.report("RC_MENU host snapshot-item-frame-changed")
                 throw InputError.unexpectedMenu
             }
             guard popup == nil else {
@@ -399,10 +399,13 @@ private struct MenuProbe {
     private func hasCurrentMenu(_ state: MenuReceipt) -> Bool {
         let now = DispatchTime.now().uptimeNanoseconds
         return state.menuPopulated && state.menuSampledAt >= state.receivedAt
+            && state.menuStableSince >= state.receivedAt && state.menuSampledAt > state.menuStableSince
             && state.menuSampledAt <= now && now - state.menuSampledAt < 2_000_000_000
     }
 
-    private func popup(for region: String, after previous: MenuReceipt) throws -> XCUIElement? {
+    private func popup(
+        for region: String, after previous: MenuReceipt
+    ) throws -> (menu: XCUIElement, stableSince: UInt64)? {
         let deadline = ContinuousClock.now + .seconds(2)
         var timing = PopupTiming()
         defer {
@@ -420,6 +423,7 @@ private struct MenuProbe {
                 let menu = try visiblePopup(identifier: identifier, observation: &observation, timing: &timing)
                 let confirmed = try focusedReceipt()
                 guard try isTracking(confirmed, after: previous), hasCurrentMenu(confirmed),
+                      confirmed.menuStableSince == state.menuStableSince,
                       confirmed.menuSampledAt >= state.menuSampledAt, confirmed.menuInWindow == requestedExposure else {
                     try run.report("RC_MENU host interaction-changed")
                     throw InputError.unexpectedMenu
@@ -435,7 +439,7 @@ private struct MenuProbe {
                     } else {
                         try run.report("RC_MENU host xcui-live-native")
                     }
-                    return menu
+                    return (menu, confirmed.menuStableSince)
                 }
                 if !observation.sawMenu, !requestedExposure, ContinuousClock.now < deadline {
                     if observation.sawAnyMenu {
@@ -513,7 +517,8 @@ private struct MenuProbe {
 
         let completed: MenuReceipt
         let outcome: String
-        if let menu = try popup(for: region, after: before) {
+        if let popup = try popup(for: region, after: before) {
+            let menu = popup.menu
             let items = menu.menuItems
             XCTAssertGreaterThan(items.count, 0)
             let large = items["Show in Large Type"]
@@ -533,13 +538,15 @@ private struct MenuProbe {
                 throw InputError.unexpectedMenu
             }
             let active = try requireFocus()
-            guard try isTracking(active, after: before), hasCurrentMenu(active) else {
+            guard try isTracking(active, after: before), hasCurrentMenu(active),
+                  active.menuStableSince == popup.stableSince else {
                 try run.report("RC_MENU host interaction-changed")
                 throw InputError.unexpectedMenu
             }
             try run.report("RC_MENU \(region) \(outcome) escape-sending")
             let readyForEscape = try focusedReceipt()
             guard try isTracking(readyForEscape, after: before), hasCurrentMenu(readyForEscape),
+                  readyForEscape.menuStableSince == active.menuStableSince,
                   readyForEscape.menuSampledAt >= active.menuSampledAt,
                   readyForEscape.menuInWindow == active.menuInWindow else {
                 try run.report("RC_MENU host interaction-changed")

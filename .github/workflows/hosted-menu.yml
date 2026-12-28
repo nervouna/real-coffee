@@ -86,6 +86,8 @@ jobs:
               "RC_MENU host background", "RC_MENU host focus-lost",
               "RC_MENU host invalid-tracking", "RC_MENU host refused-click", "RC_MENU host unsafe-target",
               "RC_MENU host interaction-changed", "RC_MENU host tracking-active", "RC_MENU host popup-visible",
+              "RC_MENU host snapshot-menu-count-changed", "RC_MENU host snapshot-item-count-changed",
+              "RC_MENU host snapshot-item-frame-changed",
               "RC_MENU host multiple-popups", "RC_MENU host tracking-ended", "RC_MENU host dismissal-timeout",
               "RC_MENU host popup-no-candidates", "RC_MENU host popup-no-hittable-items", "RC_MENU host popup-late",
               "RC_MENU host appkit-identifier-lost", "RC_MENU host appkit-unsampled", "RC_MENU host appkit-no-items",

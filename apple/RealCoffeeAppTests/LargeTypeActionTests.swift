@@ -4,6 +4,25 @@ import RealCoffeeKit
 import Testing
 @testable import RealCoffee
 
+extension LargeTypeRowMenu.Target {
+    func menuForSecondaryClick() throws -> NSMenu {
+        let click = NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        )
+        let event = try #require(click)
+        let opened = menu(for: event)
+        return try #require(opened)
+    }
+}
+
 @Suite
 struct LargeTypeActionTests {
     private static let masterPassword = "MasterPassword!2026"
@@ -145,11 +164,17 @@ struct LargeTypeActionTests {
         model.selectedItemId = "login"
         let access = try #require(VaultDetailAccess(store: store, model: model, id: "login"))
         let target = LargeTypeRowMenu.Target()
-        defer { target.menu = nil }
-        target.install(try #require(LargeTypeRowMenu("password", access: access)))
-        let passwordMenu = try #require(target.menu)
-        target.install(try #require(LargeTypeRowMenu("field-1", access: access)))
-        let hiddenMenu = try #require(target.menu)
+        defer { target.command = nil }
+        target.command = try #require(LargeTypeRowMenu("password", access: access))
+        #expect(target.menu == nil)
+        let passwordMenu = try target.menuForSecondaryClick()
+        let passwordItem = try #require(passwordMenu.items.first)
+        target.command = try #require(LargeTypeRowMenu("field-1", access: access))
+        #expect(target.menu == nil)
+        let hiddenMenu = try target.menuForSecondaryClick()
+        #expect(hiddenMenu !== passwordMenu)
+        #expect(passwordMenu.items.first === passwordItem)
+        #expect(passwordItem.menu === passwordMenu)
         passwordMenu.performActionForItem(at: 0)
         #expect(model.presentedLargeType(store: store)?.label == "Password")
         hiddenMenu.performActionForItem(at: 0)
