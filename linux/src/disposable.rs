@@ -7,7 +7,7 @@ use rc_core::storage::VaultStorage;
 use rc_core::vault::{DeviceInfo, SessionEpoch, SignInOutcome, VaultEngine, VaultStatus};
 use std::fs;
 use tokio::runtime::Runtime;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 mod widgets;
 pub(super) use widgets::login_window;
@@ -199,14 +199,34 @@ enum Reply {
 struct Job {
     id: u64,
     command: Command,
-    cancelled: oneshot::Receiver<()>,
+    cancelled: watch::Receiver<()>,
     reply: oneshot::Sender<Result<Reply, Fault>>,
+}
+
+type Receipt = oneshot::Receiver<Result<Reply, Fault>>;
+
+fn request(id: u64, command: Command) -> (Job, watch::Sender<()>, Receipt) {
+    let (cancel, cancelled) = watch::channel(());
+    let (reply, receipt) = oneshot::channel();
+    let job = Job {
+        id,
+        command,
+        cancelled,
+        reply,
+    };
+    (job, cancel, receipt)
 }
 
 #[derive(Default)]
 struct Session {
     engine: Option<VaultEngine>,
     grant: Option<Grant>,
+    #[cfg(test)]
+    fail_grant: bool,
+    #[cfg(test)]
+    fail_listing: bool,
+    #[cfg(test)]
+    cancel_after_preflight: Option<watch::Sender<()>>,
 }
 
 impl Session {
@@ -225,6 +245,10 @@ impl Session {
     }
 
     fn issue_grant(&mut self, id: u64) -> Result<Grant, Fault> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_grant) {
+            return Err(Fault::Operation);
+        }
         let engine = self.engine.as_ref().ok_or(Fault::Changed)?;
         if engine.status() != VaultStatus::Unlocked {
             return Err(Fault::Changed);
@@ -272,7 +296,12 @@ impl Session {
         Ok(())
     }
 
-    async fn perform(&mut self, id: u64, command: Command) -> Result<Reply, Fault> {
+    async fn perform(
+        &mut self,
+        id: u64,
+        command: Command,
+        cancelled: &watch::Receiver<()>,
+    ) -> Result<Reply, Fault> {
         server()?;
         let grant = match command {
             Command::SignIn(account, password) => {
@@ -297,8 +326,10 @@ impl Session {
                 if edit.target.is_some() {
                     self.authorize(grant)?.sync().await?;
                     server()?;
+                    #[cfg(test)]
+                    drop(self.cancel_after_preflight.take());
                 }
-                save(self.authorize(grant)?, grant.epoch, edit).await?;
+                save(self.authorize(grant)?, grant.epoch, edit, cancelled).await?;
                 server()?;
                 self.authorize(grant)?.sync().await?;
                 grant
@@ -306,6 +337,10 @@ impl Session {
             Command::End(reason) => return Ok(self.end(reason)),
         };
         server()?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_listing) {
+            return Err(Fault::Operation);
+        }
         let items = self
             .authorize(grant)?
             .list_items()?
@@ -314,9 +349,50 @@ impl Session {
             .collect();
         Ok(Reply::Open(grant, items))
     }
+
+    async fn execute(&mut self, job: Job) {
+        let rollback = match job.command {
+            Command::SignIn(..) => Some(End::SignOut),
+            Command::Unlock(_) => Some(End::Lock),
+            _ => None,
+        };
+        let mut cancellation = job.cancelled.clone();
+        let mut result = tokio::select! {
+            biased;
+            _ = cancellation.changed() => return,
+            result = self.perform(job.id, job.command, &job.cancelled) => result,
+        };
+        if matches!(result, Err(Fault::Origin)) {
+            self.end(End::SignOut);
+        } else if let Some(reason) = rollback {
+            if result.is_ok() {
+                if check_active(&job.cancelled).is_err() || job.reply.send(result).is_err() {
+                    self.end(reason);
+                }
+                return;
+            }
+            let restored = self.end(reason);
+            if reason == End::Lock && matches!(restored, Reply::SignedOut) {
+                result = Ok(Reply::SignedOut);
+            }
+        }
+        let _ = job.reply.send(result);
+    }
 }
 
-async fn save(engine: &VaultEngine, epoch: SessionEpoch, edit: Edit) -> Result<(), Fault> {
+fn check_active(cancelled: &watch::Receiver<()>) -> Result<(), Fault> {
+    if !matches!(cancelled.has_changed(), Ok(false)) {
+        return Err(Fault::Changed);
+    }
+    Ok(())
+}
+
+async fn save(
+    engine: &VaultEngine,
+    epoch: SessionEpoch,
+    edit: Edit,
+    cancelled: &watch::Receiver<()>,
+) -> Result<(), Fault> {
     if edit.name.trim().is_empty() {
         return Err(Fault::Rejected);
     }
@@ -340,6 +416,7 @@ async fn save(engine: &VaultEngine, epoch: SessionEpoch, edit: Edit) -> Result<(
         } else {
             login.uris.push(address);
         }
+        check_active(cancelled)?;
         engine
             .update_item(&item, Some(epoch))
             .await
@@ -351,6 +428,7 @@ async fn save(engine: &VaultEngine, epoch: SessionEpoch, edit: Edit) -> Result<(
             uris: vec![address],
             ..VaultLogin::default()
         };
+        check_active(cancelled)?;
         engine
             .create_item(&NewVaultItem::login(edit.name, login), Some(epoch))
             .await
@@ -368,22 +446,14 @@ fn runtime() -> std::io::Result<Runtime> {
 async fn work(mut queue: mpsc::Receiver<Job>) {
     let mut session = Session::default();
     while let Some(job) = queue.recv().await {
-        let result = if let Command::End(reason) = job.command {
+        if let Command::End(reason) = job.command {
             let reply = session.end(reason);
             if reason == End::Close {
                 return;
             }
-            Ok(reply)
+            let _ = job.reply.send(Ok(reply));
         } else {
-            tokio::select! {
-                biased;
-                _ = job.cancelled => continue,
-                result = session.perform(job.id, job.command) => result,
-            }
-        };
-        if matches!(result, Err(Fault::Origin)) {
-            session.end(End::SignOut);
+            session.execute(job).await;
         }
-        let _ = job.reply.send(result);
     }
 }

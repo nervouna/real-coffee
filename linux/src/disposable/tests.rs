@@ -1,12 +1,12 @@
 use super::*;
-use crate::disposable::{device, eligible, new_engine, owns_listener, summary};
+use crate::disposable::{Session, device, eligible, new_engine, owns_listener, summary};
 use crate::support::register_user;
 use crate::{application, initialize, launch_mode, sample_login};
 use gtk::gio;
 use rc_core::api::CipherRequest;
 use rc_core::crypto::KdfConfig;
 use rc_core::model::VaultItem;
-use rc_core::vault::{SessionEpoch, SignInOutcome, VaultEngine};
+use rc_core::vault::{SessionEpoch, SignInOutcome, VaultEngine, VaultStatus};
 use serde_json::json;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -308,6 +308,88 @@ fn lifecycle(ui: &Live, master: &SecretString) -> Check {
     passed("account-replacement")
 }
 
+async fn send(session: &mut Session, id: u64, command: Command) -> Check<Result<Reply, Fault>> {
+    let (job, _cancel, mut receipt) = request(id, command);
+    session.execute(job).await;
+    receipt.try_recv().map_err(|_| "Missing worker reply")
+}
+
+fn require_locked(session: &Session) -> Check {
+    assert!(session.grant.is_none());
+    let engine = session.engine.as_ref().ok_or("Lost locked session")?;
+    assert!(engine.status() == VaultStatus::Locked);
+    Ok(())
+}
+
+async fn recover_session(master: &SecretString) -> Check<Session> {
+    let mut session = Session {
+        fail_grant: true,
+        ..Session::default()
+    };
+    let sign_in = || Command::SignIn(Account::First, master.clone());
+    let unlock = || Command::Unlock(master.clone());
+    let result = send(&mut session, 1, sign_in()).await?;
+    assert!(matches!(result, Err(Fault::Operation)));
+    assert!(!session.fail_grant && session.engine.is_none() && session.grant.is_none());
+    let retry = send(&mut session, 2, sign_in()).await?;
+    assert!(matches!(retry, Ok(Reply::Open(_, _))));
+    passed("failed-sign-in-rolled-back")?;
+    assert!(matches!(session.end(End::Lock), Reply::Locked));
+    session.fail_listing = true;
+    let result = send(&mut session, 3, unlock()).await?;
+    assert!(matches!(result, Err(Fault::Operation)));
+    assert!(!session.fail_listing);
+    require_locked(&session)?;
+    let (job, _cancel, receipt) = request(4, unlock());
+    drop(receipt);
+    session.execute(job).await;
+    require_locked(&session)?;
+    let retry = send(&mut session, 5, unlock()).await?;
+    assert!(matches!(retry, Ok(Reply::Open(_, _))));
+    passed("failed-unlock-relocked-and-retried")?;
+    Ok(session)
+}
+
+async fn cancel_preflight(master: &SecretString, observer: &VaultEngine) -> Check {
+    let mut session = recover_session(master).await?;
+    let grant = session.grant.ok_or("Missing grant")?;
+    let invalid = Edit {
+        target: None,
+        name: String::new(),
+        username: String::new(),
+        site: String::new(),
+        password: password()?,
+    };
+    let rejected = send(&mut session, 6, Command::Save(grant, invalid)).await?;
+    assert!(matches!(rejected, Err(Fault::Rejected)));
+    assert!(session.authorize(grant).is_ok());
+    let item = created_item(observer)?;
+    let edit = Edit {
+        target: Some(Target {
+            id: item.id,
+            revision: item.revision_date.ok_or("Missing revision")?,
+        }),
+        name: "Cancelled".into(),
+        username: "cancelled".into(),
+        site: "https://cancelled.invalid".into(),
+        password: password()?,
+    };
+    let (job, cancel, mut receipt) = request(7, Command::Save(grant, edit));
+    session.cancel_after_preflight = Some(cancel);
+    session.execute(job).await;
+    assert!(session.cancel_after_preflight.is_none());
+    assert!(matches!(receipt.try_recv(), Ok(Err(Fault::Changed))));
+    session.end(End::SignOut);
+    assert!(session.authorize(grant).is_err());
+    observer
+        .sync()
+        .await
+        .map_err(|_| "Cancellation check failed")?;
+    let unchanged = created_item(observer)?.name == "Summer trip";
+    assert!(unchanged);
+    passed("cancelled-preflight-did-not-write")
+}
+
 async fn protection_changes(
     ui: &Live,
     observer: &VaultEngine,
@@ -394,6 +476,7 @@ async fn round_trip(app: &gtk::Application) -> Check {
     require_extras(wire.login)?;
     passed("unknown-fields")?;
     lifecycle(&ui, &master)?;
+    cancel_preflight(&master, &observer).await?;
     observer.sync().await.map_err(|_| "Final readback failed")?;
     verify_login(&created_item(&observer)?, "alex", &secret)?;
     protection_changes(&ui, &observer, &master, &secret).await?;
@@ -508,7 +591,7 @@ fn late_work(app: &gtk::Application, end: End, delayed: Delayed) -> Check {
             retry_rejected_save(&ui, &mut receiver)?;
         }
     }
-    let mut old = next(&mut receiver)?;
+    let old = next(&mut receiver)?;
     assert!(matches!(
         (delayed, &old.command),
         (Delayed::SignIn, Command::SignIn(Account::First, _))
@@ -525,10 +608,7 @@ fn late_work(app: &gtk::Application, end: End, delayed: Delayed) -> Check {
     }
     let current = next(&mut receiver)?;
     assert!(matches!(current.command, Command::End(reason) if reason == end));
-    assert!(matches!(
-        old.cancelled.try_recv(),
-        Err(oneshot::error::TryRecvError::Closed)
-    ));
+    assert!(old.cancelled.has_changed().is_err());
     cleared(&ui);
     if end == End::Close {
         drop(current);

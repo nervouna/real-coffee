@@ -1,11 +1,13 @@
-use super::{Account, Command, Edit, End, Fault, Grant, Job, Reply, Target, runtime, server, work};
+use super::{
+    Account, Command, Edit, End, Fault, Grant, Job, Reply, Target, request, runtime, server, work,
+};
 use crate::{LoginSummary, Mode, Vault, VaultView, column, label, present};
 use gtk::glib;
 use gtk::prelude::*;
 use rc_core::secret::SecretString;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -122,7 +124,7 @@ pub(crate) struct Live {
     view: Rc<VaultView>,
     channel: RefCell<Option<mpsc::Sender<Job>>>,
     next: Cell<u64>,
-    pending: RefCell<Option<oneshot::Sender<()>>>,
+    pending: RefCell<Option<watch::Sender<()>>>,
     phase: Cell<Phase>,
     account: Cell<Account>,
     email: gtk::Label,
@@ -401,14 +403,7 @@ impl Live {
         let id = self.next.get().wrapping_add(1);
         self.next.set(id);
         self.message.set_visible(false);
-        let (cancel, cancelled) = oneshot::channel();
-        let (reply, receipt) = oneshot::channel();
-        let job = Job {
-            id,
-            command,
-            cancelled,
-            reply,
-        };
+        let (job, cancel, receipt) = request(id, command);
         let sent = self
             .channel
             .borrow()

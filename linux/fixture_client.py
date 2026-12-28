@@ -21,7 +21,8 @@ TESTS = {
         "wrong-password", "sign-in-and-sync", "invalid-draft", "create", "search", "edit-and-sync",
         "independent-readback", "unknown-fields", "lock", "password-unlock",
         "same-account-sign-in", "reject-stale-write", "account-replacement",
-        "protected-edit-rejected", "simulated-suspend", "sign-out",
+        "failed-sign-in-rolled-back", "failed-unlock-relocked-and-retried",
+        "cancelled-preflight-did-not-write", "protected-edit-rejected", "simulated-suspend", "sign-out",
     ),
     "fresh_process_is_signed_out": ("restart",),
 }
