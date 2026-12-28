@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from fixture_client import TESTS, require
+from fixture_client import TESTS, Failure, require
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vw_docker import IMAGE, docker, remaining
@@ -172,11 +172,25 @@ def interrupt_server(server, client):
     raise TimeoutError
 
 
+def client_failure(result):
+    diagnostics = result.stderr.splitlines()
+    for failure in Failure:
+        if failure.value.encode() in diagnostics:
+            return failure.value
+    if result.returncode:
+        return "Disposable client exited without a test diagnostic"
+    return Failure.EVIDENCE.value
+
+
 def verify_client(client, mode):
-    result = subprocess.run(
-        ["docker", "start", "--attach", client], stdin=subprocess.DEVNULL,
-        capture_output=True, timeout=360,
-    )
+    try:
+        result = subprocess.run(
+            ["docker", "start", "--attach", client], stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=360,
+        )
+    except subprocess.TimeoutExpired:
+        print("Disposable client timed out")
+        raise
     lines = result.stdout.decode(errors="replace").splitlines()
     expected = []
     if mode == "foreign":
@@ -187,6 +201,8 @@ def verify_client(client, mode):
             expected.extend(f"{stage} passed" for stage in stages)
             expected.append(f"{name} passed")
         expected.append("Fixture compositor stopped")
+    if result.returncode or lines != expected:
+        print(client_failure(result))
     for line in expected:
         if lines.count(line) != 1:
             print(f"Missing outcome: {line}")

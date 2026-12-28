@@ -11,6 +11,7 @@ from gi.repository import Atspi, GLib
 
 BINARY = Path("/usr/bin/real-coffee-prototype")
 DESKTOP = "/usr/share/applications/io.damao.realcoffee.desktop"
+SWAY = Path("/opt/check/sway")
 
 
 def wait_for(check):
@@ -24,7 +25,9 @@ def wait_for(check):
     raise TimeoutError
 
 
-def sockets():
+def sockets(sway):
+    if sway.poll() is not None:
+        raise ChildProcessError
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     for pattern, variable in (("wayland-*", "WAYLAND_DISPLAY"), ("sway-ipc.*.sock", "SWAYSOCK")):
         matches = [path for path in runtime.glob(pattern) if path.is_socket() and not path.is_symlink()]
@@ -33,6 +36,18 @@ def sockets():
         path, = matches
         os.environ[variable] = str(path)
     return True
+
+
+def verify_compositor(sway):
+    process = Path("/proc") / str(sway.pid)
+    if (process / "exe").resolve(strict=True) != SWAY:
+        raise RuntimeError
+    lines = (process / "status").read_text().splitlines()
+    status = dict(line.split(":", 1) for line in lines if ":" in line)
+    if status["Uid"].split() != ["10002"] * 4 or status["NoNewPrivs"].strip() != "1":
+        raise PermissionError
+    if any(int(status[key], 16) for key in ("CapInh", "CapPrm", "CapEff", "CapAmb")):
+        raise PermissionError
 
 
 def window():
@@ -82,9 +97,10 @@ def main():
             raise RuntimeError
     config = Path(os.environ["XDG_RUNTIME_DIR"]) / "sway.conf"
     config.write_text("xwayland disable\n")
-    with subprocess.Popen(["sway", "-c", config], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as sway:
+    with subprocess.Popen([SWAY, "-c", config], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as sway:
         try:
-            wait_for(sockets)
+            wait_for(lambda: sockets(sway))
+            verify_compositor(sway)
             Atspi.init()
             subprocess.run(["gio", "launch", DESKTOP], check=True, timeout=5, stdout=subprocess.DEVNULL)
             process = wait_for(window)

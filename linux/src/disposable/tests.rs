@@ -98,6 +98,7 @@ fn verify_login(item: &VaultItem, user: &str, secret: &SecretString) -> Check {
 
 async fn register(master: &SecretString) -> Check<VaultEngine> {
     let origin = server().map_err(|_| "Fixture unavailable")?;
+    passed("server-binding")?;
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -119,6 +120,7 @@ async fn register(master: &SecretString) -> Check<VaultEngine> {
         .await
         .map_err(|_| "Registration failed")?;
     }
+    passed("registration")?;
     let engine = new_engine().map_err(|_| "Observer unavailable")?;
     let observer = device("observer");
     let outcome = engine
@@ -126,6 +128,7 @@ async fn register(master: &SecretString) -> Check<VaultEngine> {
         .await
         .map_err(|_| "Observer sign-in failed")?;
     assert!(matches!(outcome, SignInOutcome::Unlocked));
+    passed("observer-ready")?;
     Ok(engine)
 }
 
@@ -449,8 +452,10 @@ async fn round_trip(app: &gtk::Application) -> Check {
     let observer = register(&master).await?;
     let (window, ui) = login_window(app).map_err(|_| "Login window unavailable")?;
     wait_for(|| window.is_mapped())?;
+    passed("login-window-mapped")?;
     authenticate(&ui, &password()?);
     settled(&ui)?;
+    passed("wrong-password-settled")?;
     cleared(&ui);
     assert!(matches!(ui.phase.get(), Phase::SignedOut));
     assert!(ui.message.is_visible());
@@ -499,6 +504,7 @@ async fn round_trip(app: &gtk::Application) -> Check {
 fn wayland_login_round_trip() -> Check {
     let app = launch()?;
     let runtime = runtime().map_err(|_| "Runtime unavailable")?;
+    passed("round-trip-runtime")?;
     runtime.block_on(round_trip(&app))
 }
 

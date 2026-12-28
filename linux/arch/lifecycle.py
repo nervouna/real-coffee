@@ -32,11 +32,29 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def report_smoke_failure(errors):
+    causes = {
+        b"PermissionError": "permission denied",
+        b"FileNotFoundError": "required file unavailable",
+        b"ChildProcessError": "compositor exited early",
+        b"TimeoutError": "condition timed out",
+        b"subprocess.TimeoutExpired": "command timed out",
+        b"subprocess.CalledProcessError": "command failed",
+    }
+    for line in errors.splitlines():
+        reason = causes.get(line.partition(b":")[0])
+        if reason:
+            print(f"Wayland verification failed ({reason})")
+            break
+    for location in re.findall(rb'File "/opt/check/smoke.py", line (\d+)', errors):
+        print(f"Wayland verification stopped at smoke.py:{int(location)}")
+
+
 def run(*command, status=0, timeout=30, **kwargs):
     result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, **kwargs)
     if result.returncode != status:
-        for location in re.findall(rb'File "/opt/check/smoke.py", line (\d+)', result.stderr):
-            print(f"Wayland verification stopped at smoke.py:{int(location)}")
+        if command[0] == "dbus-run-session":
+            report_smoke_failure(result.stderr)
         raise RuntimeError
     return result.stdout.decode().strip()
 
@@ -88,6 +106,22 @@ def preserved():
     for path in HOME.rglob("*"):
         if path != SENTINEL:
             require(path.is_dir() and not path.is_symlink())
+
+
+def prepare_compositor():
+    source = Path("/usr/bin/sway")
+    target = Path("/opt/check/sway")
+    require(run("pacman", "-Qoq", source) == "sway")
+    require(run("pacman", "-Q", "sway") == "sway 1:1.12-4")
+    require(source.is_file() and not source.is_symlink())
+    with target.open("xb") as executable:
+        executable.write(source.read_bytes())
+    target.chmod(0o555)
+    metadata = target.lstat()
+    require(metadata.st_uid == metadata.st_gid == 0 and stat.S_IMODE(metadata.st_mode) == 0o555)
+    require(digest(target) == digest(source))
+    require("security.capability" not in os.listxattr(target))
+    print("Verified the pinned Sway executable without file capabilities")
 
 
 def launch():
@@ -142,6 +176,7 @@ def lifecycle():
     require(not INPUT.exists())
     run("pacman", "-Q", "rust", status=1)
     print(run("pacman", "-Q", "pacman", "gtk4", "sway", "python", "at-spi2-core"))
+    prepare_compositor()
     previous, old_version, old_files = inspect_package(1)
     candidate, version, files = inspect_package(2)
     print("Manifest root:root 0755 executable and directories, 0644 launcher and package metadata")
