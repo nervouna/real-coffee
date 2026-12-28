@@ -3,7 +3,8 @@ import SwiftUI
 
 struct ItemEditorSheet: View {
     @Bindable var store: VaultStore
-    @State private var viewModel: ItemEditorViewModel
+    @Bindable private var viewModel: ItemEditorViewModel
+    private let access: VaultDetailAccess?
     @State private var isGeneratorPresented = false
     var onSaved: ((FfiVaultItem) -> Void)?
     @Environment(\.dismiss) private var dismiss
@@ -15,22 +16,53 @@ struct ItemEditorSheet: View {
         onSaved: ((FfiVaultItem) -> Void)? = nil
     ) {
         self.store = store
-        switch mode {
-        case .create(let cipherType):
-            self._viewModel = State(
-                initialValue: ItemEditorViewModel(creating: cipherType, folderId: initialFolderId)
-            )
-        case .createApiCredential:
-            self._viewModel = State(
-                initialValue: ItemEditorViewModel(creatingApiCredential: initialFolderId)
-            )
-        case .edit(let item):
-            self._viewModel = State(initialValue: ItemEditorViewModel(editing: item))
-        }
+        access = mode.access
+        mode.draft.bind(to: store)
+        mode.draft.setInitialFolder(initialFolderId)
+        self.viewModel = mode.draft
         self.onSaved = onSaved
     }
 
+    private var draftState: DraftState {
+        viewModel.state(for: access, in: store)
+    }
+
+    private func cancel() {
+        guard !viewModel.isClosed else { return }
+        viewModel.cancel()
+        dismiss()
+    }
+
     var body: some View {
+        ZStack {
+            if draftState.showsDraft {
+                editor
+            } else {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let warning = draftState.warning {
+                        Text(warning)
+                    }
+                    if draftState == .requiresVerification, let gate = access?.draftVerification {
+                        RepromptForm(store: store, splitViewModel: gate.model)
+                            .environment(\.vaultDetailAccess, gate.access)
+                            .id(gate.access.target)
+                    }
+                    Button("Cancel", role: .cancel, action: cancel)
+                }
+                .padding(24)
+            }
+        }
+        .frame(width: 560, height: 600)
+        .onChange(of: draftState, initial: true) { _, state in
+            if !state.showsDraft { isGeneratorPresented = false }
+            if state == .expired { cancel() }
+        }
+        .onDisappear {
+            if !isGeneratorPresented { viewModel.cancel() }
+        }
+    }
+
+    private var editor: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(viewModel.isEditing ? "Edit Item" : "New Item")
@@ -40,6 +72,12 @@ struct ItemEditorSheet: View {
             .padding(20)
 
             Divider()
+
+            if let warning = draftState.warning {
+                Text(warning)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 20)
+            }
 
             Form {
                 Section("General") {
@@ -88,6 +126,7 @@ struct ItemEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .disabled(viewModel.isSaving)
 
             if let errorMessage = viewModel.errorMessage {
                 Text(errorMessage)
@@ -100,28 +139,16 @@ struct ItemEditorSheet: View {
             Divider()
 
             HStack {
-                Button("Cancel", role: .cancel) {
-                    viewModel.cancel()
-                    dismiss()
-                }
+                Button("Cancel", role: .cancel, action: cancel)
                 Spacer()
                 Button("Save") {
-                    Task {
-                        if let saved = await viewModel.save(store: store) {
-                            onSaved?(saved)
-                            dismiss()
-                        }
-                    }
+                    viewModel.submitSave(access: access, store: store, onSaved: onSaved) { dismiss() }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(viewModel.isSaving || !viewModel.canSave)
+                .disabled(draftState != .current || viewModel.isSaving || !viewModel.canSave)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(16)
-        }
-        .frame(width: 560, height: 600)
-        .onDisappear {
-            viewModel.cancel()
         }
         .sheet(isPresented: $isGeneratorPresented) {
             GeneratorView(store: store) { generated in
@@ -274,9 +301,18 @@ struct ItemEditorSheet: View {
     private var cardSection: some View {
         Section("Card Details") {
             TextField("Cardholder Name", text: $viewModel.cardholderName)
-            TextField("Brand", text: $viewModel.cardBrand)
-            SecureField("Card Number", text: $viewModel.cardNumber)
-                .romanOnlyInput()
+            HStack {
+                SecureField("Card Number", text: $viewModel.cardNumber)
+                    .romanOnlyInput()
+                if let brand = viewModel.detectedCardBrand {
+                    Text(brand)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(.quaternary, in: Capsule())
+                }
+            }
             TextField("Expiration Month (MM)", text: $viewModel.cardExpMonth)
             TextField("Expiration Year (YYYY)", text: $viewModel.cardExpYear)
             SecureField("Security Code", text: $viewModel.cardCode)

@@ -223,6 +223,11 @@ final class QuickAccessPanelController {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard viewModel.isPresented(in: store) else { return event }
+        guard !viewModel.hasInvalidatedReprompt else {
+            dismiss()
+            return nil
+        }
         guard let action = QuickAccessKeyMap.action(
             keyCode: event.keyCode,
             characters: event.charactersIgnoringModifiers,
@@ -238,7 +243,9 @@ final class QuickAccessPanelController {
             dismiss()
         case .submitReprompt:
             let activeStore = store
+            let generation = viewModel.repromptGeneration
             Task { @MainActor [viewModel] in
+                guard generation == viewModel.repromptGeneration else { return }
                 _ = await viewModel.submitRepromptPassword(store: activeStore)
             }
         case .openInMainWindow:

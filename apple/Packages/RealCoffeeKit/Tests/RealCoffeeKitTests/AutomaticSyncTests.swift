@@ -148,7 +148,7 @@ private struct AutomaticSyncFixture {
         opened.storedProfile = engine.storedProfile
         opened.storedSessionTokens = engine.storedSessionTokens
         opened.storedItems = [makeLogin("old")]
-        opened.serverItems = [makeLogin("new")]
+        opened.serverItems = [MockVaultEngine.sshItem("new")]
         opened.storedSshPrivateKeys = ["new": "ssh-key-new"]
         return opened
     }

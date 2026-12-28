@@ -164,6 +164,34 @@ struct LargeTypeWindowControllerTests {
     }
 
     @Test
+    @MainActor
+    func anUpdatedTargetClosesThePanelAndExpiresItsMenuWithoutLosingMetadataApproval() async throws {
+        var item = TestFixtures.login(id: "login", name: "Item")
+        item.reprompt = 1
+        let fixture = try await Self.fixture(items: [item])
+        defer { fixture.harness.cleanup() }
+        let model = fixture.viewModel
+        let store = fixture.harness.store
+        model.repromptPassword = Self.masterPassword
+        let verified = await model.submitRepromptPassword(for: item, store: store)
+        #expect(verified)
+        let access = try #require(VaultDetailAccess(store: store, model: model, id: item.id))
+        let show = try #require(access.largeTypeAction("password"))
+        show()
+        await Self.settle { fixture.controller.panel != nil }
+        let previous = try #require(fixture.controller.panel)
+        fixture.harness.engine.storedItems[0].favorite.toggle()
+        try store.reloadItemsFromSharedStorage()
+        await Self.settle { fixture.controller.panel == nil }
+        #expect(!previous.isVisible)
+        #expect(previous.contentView == nil)
+        #expect(model.canShowSelectedPasswordInLargeType(store: store))
+        show()
+        let absent = model.presentedLargeType(store: store) == nil
+        #expect(absent)
+    }
+
+    @Test
     func theLongestPasswordKeepsThePanelWithinTheVisibleFrame() {
         let visible = CGSize(width: 1280, height: 800)
         let availableWidth = visible.width * 0.9

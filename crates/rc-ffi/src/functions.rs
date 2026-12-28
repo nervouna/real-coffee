@@ -1,10 +1,11 @@
 use crate::error::FfiError;
 use crate::types::{
-    FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCreatePasskeyRequest,
-    FfiCreatePasskeyResult, FfiDotenvAnalysis, FfiFrecencyEntry, FfiPassphraseOptions,
-    FfiPasswordAssessment, FfiPasswordOptions, FfiSearchHit, FfiSearchOptions, FfiSshKeyMaterial,
-    FfiTotpCode, FfiUriMatchMode, FfiVaultFido2Credential, FfiVaultField, FfiVaultItem,
-    FfiVaultLogin, FfiVaultPasskeyEntry, FfiWatchtowerReport, NewFfiVaultItem,
+    FfiAssertPasskeyRequest, FfiAssertPasskeyResult, FfiCipherType, FfiCreatePasskeyRequest,
+    FfiCreatePasskeyResult, FfiDotenvAnalysis, FfiFieldType, FfiFrecencyEntry, FfiItemChange,
+    FfiPassphraseOptions, FfiPasswordAssessment, FfiPasswordOptions, FfiSearchHit,
+    FfiSearchOptions, FfiSshKeyMaterial, FfiTotpCode, FfiUriMatchMode, FfiVaultFido2Credential,
+    FfiVaultField, FfiVaultItem, FfiVaultLogin, FfiVaultPasskeyEntry, FfiWatchtowerReport,
+    NewFfiVaultItem,
 };
 use rc_core::generator::{PassphraseOptions, PasswordOptions};
 use rc_core::model::{
@@ -28,6 +29,65 @@ fn current_unix_secs() -> Option<i64> {
 #[must_use]
 pub fn core_version() -> String {
     rc_core::version().to_owned()
+}
+
+fn can_compare_contents(item: &FfiVaultItem) -> bool {
+    let has_payload = match item.cipher_type {
+        FfiCipherType::Login => item.login.is_some(),
+        FfiCipherType::SecureNote => item.secure_note.is_some(),
+        FfiCipherType::Card => item.card.is_some(),
+        FfiCipherType::Identity => item.identity.is_some(),
+        FfiCipherType::SshKey | FfiCipherType::Other { .. } => false,
+    };
+    has_payload
+        && matches!(item.reprompt, None | Some(0 | 1))
+        && item.ssh_key.is_none()
+        && item
+            .secure_note
+            .as_ref()
+            .is_none_or(|note| note.note_type == 0)
+        && item.fields.iter().all(|field| {
+            matches!(
+                field.field_type,
+                FfiFieldType::Text
+                    | FfiFieldType::Hidden
+                    | FfiFieldType::Boolean
+                    | FfiFieldType::Linked
+            )
+        })
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn classify_item_change(
+    previous: FfiVaultItem,
+    current: FfiVaultItem,
+    authoritative: bool,
+) -> FfiItemChange {
+    if previous == current {
+        if authoritative && !can_compare_contents(&current) {
+            return FfiItemChange::Content;
+        }
+        return FfiItemChange::Unchanged;
+    }
+    if current.reprompt != Some(1)
+        || !can_compare_contents(&current)
+        || (previous.favorite == current.favorite && previous.folder_id == current.folder_id)
+    {
+        return FfiItemChange::Content;
+    }
+    let mut before = previous;
+    let mut after = current;
+    before.favorite = after.favorite;
+    before.folder_id = None;
+    after.folder_id = None;
+    before.revision_date = None;
+    after.revision_date = None;
+    if before == after {
+        FfiItemChange::MetadataOnly
+    } else {
+        FfiItemChange::Content
+    }
 }
 
 #[uniffi::export]

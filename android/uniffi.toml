@@ -1,0 +1,10 @@
+[crates.rc_ffi.bindings.kotlin.rename]
+"FfiError.InvalidInput.message" = "detail"
+"FfiError.Crypto.message" = "detail"
+"FfiError.Network.message" = "detail"
+"FfiError.Auth.message" = "detail"
+"FfiError.Api.message" = "detail"
+"FfiError.Storage.message" = "detail"
+"FfiError.Serialization.message" = "detail"
+"FfiError.Conflict.message" = "detail"
+"FfiError.NotFound.message" = "detail"

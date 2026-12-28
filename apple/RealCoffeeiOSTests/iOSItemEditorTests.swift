@@ -52,8 +52,9 @@ struct iOSItemEditorTests {
 
         let cardEditor = ItemEditorViewModel(creating: .card)
         cardEditor.name = "Work Card"
-        cardEditor.cardBrand = "Mastercard"
+        #expect(cardEditor.detectedCardBrand == nil)
         cardEditor.cardNumber = "5555444433332222"
+        #expect(cardEditor.detectedCardBrand == "Mastercard")
         let card = try #require(await cardEditor.save(store: harness.store))
         #expect(card.cipherType == .card)
         #expect(card.card?.brand == "Mastercard")
