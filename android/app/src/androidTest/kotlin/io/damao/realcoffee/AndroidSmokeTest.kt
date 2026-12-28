@@ -26,6 +26,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import uniffi.rc_ffi.FfiCipherType
+import uniffi.rc_ffi.FfiException
 import uniffi.rc_ffi.FfiVaultItem
 import uniffi.rc_ffi.FfiVaultLogin
 import uniffi.rc_ffi.FfiVaultStatus
@@ -56,6 +57,7 @@ class AndroidSmokeTest {
             assertEquals(FfiVaultStatus.SIGNED_OUT, engine.status())
         }
         assertTrue(invoked)
+        assertErrorDetails()
         completed()
     }
 
@@ -104,6 +106,24 @@ class AndroidSmokeTest {
         compose.onNodeWithText("Atlas").assertDoesNotExist()
         compose.onNodeWithText("Beacon").assertDoesNotExist()
         completed()
+    }
+
+    private fun assertErrorDetails() {
+        val detail = "synthetic error"
+        val errors = listOf(
+            FfiException.InvalidInput(detail = detail),
+            FfiException.Crypto(detail = detail),
+            FfiException.Network(detail = detail),
+            FfiException.Auth(detail = detail),
+            FfiException.Api(status = 400u, detail = detail),
+            FfiException.Storage(detail = detail),
+            FfiException.Serialization(detail = detail),
+            FfiException.Conflict(detail = detail),
+            FfiException.NotFound(detail = detail),
+        )
+        for (error in errors) {
+            assertTrue(error.message.orEmpty().contains(detail))
+        }
     }
 
     private fun assertSignedOut() {
