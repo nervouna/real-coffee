@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Real Coffee</string>
+    <string name="signed_out">Signed out</string>
+    <string name="version">Core %1$s</string>
+    <string name="unavailable">The vault is unavailable</string>
+    <string name="search_logins">Search logins</string>
+    <string name="clear_search">Clear search</string>
+    <string name="no_results">No matching logins</string>
+    <string name="selected">Selected %1$s</string>
+</resources>
