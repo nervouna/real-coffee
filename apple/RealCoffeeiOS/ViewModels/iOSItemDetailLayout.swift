@@ -6,12 +6,34 @@ struct iOSItemDetailLayout {
     let apiCredentialRows: [ApiCredentialRow]
     let customFields: [FfiVaultField]
     let showsLoginSections: Bool
+    let dateLines: [String]
 
     init(item: FfiVaultItem, today: Date = .now) {
+        dateLines = Self.footnote(for: item)
         typeTitle = ApiCredentialPresentation.typeTitle(of: item)
         apiCredentialRows = ApiCredentialPresentation.rows(for: item, today: today)
         customFields = ApiCredentialPresentation.detailFields(of: item)
         showsLoginSections = item.cipherType == .login && ApiCredentialPresentation.showsLoginOnlyParts(of: item)
+    }
+
+    private static func footnote(for item: FfiVaultItem) -> [String] {
+        let updated = item.revisionDate.map { vaultDateDisplayText($0) }
+        let created = item.creationDate.map { vaultDateDisplayText($0) }
+        var lines: [String] = []
+        if let created, created == updated {
+            lines.append("Created and updated \(created)")
+        } else {
+            if let updated {
+                lines.append("Updated \(updated)")
+            }
+            if let created {
+                lines.append("Created \(created)")
+            }
+        }
+        if let deleted = item.deletedDate {
+            lines.append("Deleted \(deleted)")
+        }
+        return lines
     }
 }
 
@@ -78,6 +100,7 @@ extension VaultSplitViewModel {
     }
 
     func closeLockedVault() {
+        cancelTrash()
         openVaultItemId = nil
         selectedItemId = nil
         presentedEditorMode = nil

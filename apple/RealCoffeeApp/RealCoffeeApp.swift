@@ -156,11 +156,12 @@ struct RealCoffeeApp: App {
                 .keyboardShortcut("g", modifiers: .command)
                 .disabled(store.status != .unlocked)
 
-                Button("Show in Large Type") {
-                    splitViewModel.showSelectedPasswordInLargeType(store: store)
+                let showPassword = splitViewModel.selectedItemId.flatMap { id in
+                    VaultDetailAccess(store: store, model: splitViewModel, id: id)?.largeTypeAction("password")
                 }
-                .keyboardShortcut("l", modifiers: [.command, .option])
-                .disabled(!splitViewModel.canShowSelectedPasswordInLargeType(store: store))
+                Button("Show in Large Type") { showPassword?() }
+                    .keyboardShortcut("l", modifiers: [.command, .option])
+                    .disabled(showPassword == nil)
 
                 Divider()
 

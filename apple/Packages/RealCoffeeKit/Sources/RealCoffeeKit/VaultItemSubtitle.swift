@@ -13,6 +13,18 @@ public enum VaultItemSubtitle {
         if (item.reprompt ?? 0) != 0 {
             return first(ownValues)
         }
+        if item.cipherType == .secureNote, let notes = item.notes {
+            let analysis = analyzeDotenv(source: notes)
+            switch analysis.kind {
+            case .ordinary:
+                break
+            case .invalid:
+                return nil
+            case .complete:
+                let count = analysis.occurrences.count
+                return count == 1 ? "1 variable" : "\(count) variables"
+            }
+        }
         return first(ownValues + [firstNotesLine(of: item), firstTextField(of: item)])
     }
 
