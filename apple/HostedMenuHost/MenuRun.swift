@@ -73,6 +73,10 @@ struct MenuReceipt: Codable {
     var receivedAt: UInt64 = 0
     var point = CGPoint.zero
     var kind = ""
+    var primaryCount = 0
+    var primaryAt: UInt64 = 0
+    var primaryPoint = CGPoint.zero
+    var passwordPresentedAt: UInt64 = 0
     var completed = 0
     var released = 0
     var menuStarts = 0

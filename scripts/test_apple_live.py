@@ -1,0 +1,778 @@
+import contextlib
+import fcntl
+import http.client
+import io
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import apple_live as live
+
+
+class AdmissionProbe:
+    def __init__(self, server):
+        self.lock = server.admission
+        self.failed = server.failed
+        self.waiting = threading.Event()
+        self.releases = []
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.waiting.set()
+            if not self.lock.acquire(timeout=30):
+                raise TimeoutError
+
+    def __exit__(self, *args):
+        self.releases.append(self.failed.is_set())
+        self.lock.release()
+
+
+def replacement_listener():
+    with socket.socket(fileno=int(sys.argv[1])) as listener:
+        listener.settimeout(5)
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(2)
+            if connection.recv(1) != b"":
+                return 1
+        os.write(1, b"E")
+        if not select.select([0], [], [], 10)[0] or os.read(0, 1) != b"Q":
+            return 1
+        listener.setblocking(False)
+        try:
+            connection, _ = listener.accept()
+        except BlockingIOError:
+            return 0
+        connection.close()
+        return 1
+
+
+class AppleLiveTests(unittest.TestCase):
+    def setUp(self):
+        self.binary = live.hosted_binary()
+        temp = tempfile.TemporaryDirectory(dir=self.binary.parent)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_collision_never_contacts_the_listener(self):
+        with socket.socket() as other:
+            other.bind((live.HOST, 0))
+            other.listen()
+            other.setblocking(False)
+            with self.assertRaises(OSError), mock.patch("apple_live.subprocess.Popen") as launch:
+                with live.instance(self.binary, self.root, other.getsockname()[1]):
+                    self.fail("Accepted occupied endpoint")
+            launch.assert_not_called()
+            with self.assertRaises(BlockingIOError):
+                other.accept()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_startup_failure_removes_private_state(self):
+        with self.assertRaises(live.IsolationError):
+            with live.instance(Path(sys.executable), self.root):
+                self.fail("Accepted an exited server")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_interference_preserves_the_other_instance(self):
+        with live.instance(self.binary, self.root) as first:
+            marker = first.data / "marker"
+            marker.touch()
+            with self.assertRaises(live.IsolationError):
+                with live.instance(self.binary, self.root) as second:
+                    self.assertNotEqual(first.endpoint, second.endpoint)
+                    self.assertNotEqual(first.data, second.data)
+                    second.endpoint = first.endpoint
+                    with self.assertRaises((OSError, http.client.HTTPException)):
+                        live.health(second)
+                    self.assertTrue(second.failed.is_set())
+            self.assertFalse(second.data.exists())
+            self.assertIsNotNone(second.child.returncode)
+            self.assertTrue(marker.is_file())
+            live.health(first)
+        self.assertFalse(first.data.exists())
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_replaced_process_is_not_contacted_or_stopped(self):
+        with socket.socket() as other:
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with self.assertRaises(live.IsolationError):
+                with live.instance(self.binary, self.root) as server:
+                    server.child.terminate()
+                    server.child.wait(timeout=20)
+                    other.bind(server.endpoint)
+                    other.listen()
+                    other.setblocking(False)
+                    with self.assertRaises((OSError, http.client.HTTPException)):
+                        live.health(server)
+            with self.assertRaises(BlockingIOError):
+                other.accept()
+            self.assertEqual(live.listening_address(other), server.endpoint)
+            with self.assertRaises(BlockingIOError):
+                other.accept()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    @contextlib.contextmanager
+    def replacement(self, endpoint):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(endpoint)
+            listener.listen()
+            fd = listener.fileno()
+            code = "from test_apple_live import replacement_listener; raise SystemExit(replacement_listener())"
+            child = subprocess.Popen(
+                [sys.executable, "-S", "-c", code, str(fd)], pass_fds=(fd,),
+                cwd=Path(__file__).resolve().parent, env={"HOME": str(self.root), "TMPDIR": str(self.root)},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+            )
+        with child:
+            yield child
+            self.assertIsNone(child.poll())
+            child.stdin.write(b"Q")
+            self.assertEqual(child.wait(timeout=3), 0)
+
+    def test_listener_replaced_after_check_closes_one_empty_stream_and_blocks_waiters(self):
+        checked = threading.Event()
+        release = threading.Event()
+        verified = threading.Event()
+        connect = live.connect_backend
+
+        def pause_before_connect(port):
+            checked.set()
+            if not release.wait(30):
+                raise TimeoutError
+            return connect(port)
+
+        def queue_client(server):
+            accepted, client = socket.socketpair()
+            self.addCleanup(accepted.close)
+            self.addCleanup(client.close)
+            client.settimeout(3)
+            client.sendall(b"pending")
+            server.process_request(accepted, None)
+            return client
+
+        def run_client(server, root):
+            probe = AdmissionProbe(server)
+            with (
+                mock.patch.object(server, "admission", probe),
+                mock.patch("apple_live.listener", wraps=live.listener) as lookup,
+                mock.patch("apple_live.connect_backend", side_effect=pause_before_connect) as dial,
+                mock.patch("apple_live.verify_connection", wraps=live.verify_connection) as verify,
+                mock.patch.object(live.Relay, "forward", autospec=True, side_effect=live.Relay.forward) as forward,
+            ):
+                try:
+                    first = queue_client(server)
+                    self.assertTrue(checked.wait(8))
+                    lookup.assert_called_once_with(server.child, 0)
+                    second = queue_client(server)
+                    self.assertTrue(probe.waiting.wait(3))
+                    server.child.terminate()
+                    server.child.wait(timeout=20)
+                    other = fixtures.enter_context(self.replacement(server.endpoint))
+                finally:
+                    release.set()
+                self.assertTrue(server.failed.wait(3))
+                self.assertTrue(select.select([other.stdout], [], [], 5)[0])
+                self.assertEqual(other.stdout.read(1), b"E")
+                for client in (first, second, queue_client(server)):
+                    try:
+                        self.assertEqual(client.recv(1), b"")
+                    except ConnectionResetError:
+                        pass
+                self.assertIsNone(other.poll())
+                self.assertGreaterEqual(len(probe.releases), 2)
+                self.assertTrue(all(probe.releases))
+                lookup.assert_called_once_with(server.child, 0)
+                dial.assert_called_once_with(server.endpoint[1])
+                verify.assert_called_once()
+                forward.assert_not_called()
+                verified.set()
+            return 0, passing_output()
+
+        messages = []
+        with contextlib.ExitStack() as fixtures:
+            with (
+                mock.patch("apple_live.run_client", run_client),
+                mock.patch("apple_live.health", wraps=live.health) as health,
+                mock.patch("apple_live.complete", wraps=live.complete) as complete,
+            ):
+                self.assertEqual(live.exercise(self.binary, self.root, messages.append), 1)
+                self.assertTrue(verified.is_set())
+                health.assert_called_once()
+                complete.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertFalse(any("passed" in message for message in messages))
+
+    def test_admission_failure_stops_the_active_client(self):
+        failed = threading.Event()
+        queues = []
+        create = select.kqueue
+
+        def watch():
+            queue = create()
+            queues.append(queue)
+            return queue
+
+        with subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"], cwd=self.root,
+            env=live.client_environment(self.root), start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as process:
+            failed.set()
+            start = time.monotonic()
+            with mock.patch("apple_live.select.kqueue", watch):
+                self.assertEqual(live.wait_client(process, failed), 1)
+            self.assertLess(time.monotonic() - start, 8)
+            self.assertEqual(len(queues), 1)
+            self.assertTrue(queues[0].closed)
+            self.assertIsNotNone(process.returncode)
+
+    def test_peer_mismatch_transmits_no_bytes(self):
+        with live.instance(self.binary, self.root) as server, socket.socket() as other:
+            other.bind((live.HOST, 0))
+            other.listen()
+            with socket.create_connection(other.getsockname(), timeout=3) as stream:
+                peer, _ = other.accept()
+                with peer:
+                    peer.settimeout(3)
+                    with mock.patch("apple_live.connect_backend", return_value=stream):
+                        with self.assertRaises(live.IsolationError):
+                            with live.verified_stream(server) as upstream:
+                                upstream.sendall(b"must not pass")
+                    self.assertEqual(peer.recv(1), b"")
+            live.health(server)
+
+    def test_accepted_port_without_owned_connection_fails_closed(self):
+        with live.instance(self.binary, self.root) as server:
+            prefix = f"{live.HOST}:{server.endpoint[1]}->{live.HOST}:"
+            expected = prefix + "12345"
+            other = prefix + "12346"
+            for names in ([], [expected, expected], [other]):
+                with (
+                    mock.patch("apple_live.sockets", side_effect=[names]) as lookup,
+                    mock.patch("apple_live.time", wraps=time) as clock,
+                ):
+                    with self.assertRaises(live.IsolationError):
+                        live.verify_connection(server, (live.HOST, 12345))
+                    lookup.assert_called_once_with(server.child, "ESTABLISHED")
+                    clock.sleep.assert_not_called()
+            with mock.patch("apple_live.sockets", return_value=[other, expected]):
+                live.verify_connection(server, (live.HOST, 12345))
+            live.health(server)
+
+    def test_missing_proof_closes_the_stream_before_releasing_admission(self):
+        streams = []
+        connect = live.connect_backend
+        sockets = live.sockets
+
+        @contextlib.contextmanager
+        def observe(port):
+            try:
+                with connect(port) as stream:
+                    streams.append(stream)
+                    yield stream
+            finally:
+                self.assertTrue(probe.lock.locked())
+                self.assertEqual([stream.fileno() for stream in streams], [-1])
+
+        def lookup(child, state):
+            if state == "LISTEN":
+                return sockets(child, state)
+            self.assertIsNone(child.poll())
+            return []
+
+        with self.assertRaises(live.IsolationError):
+            with live.instance(self.binary, self.root) as server:
+                probe = AdmissionProbe(server)
+                with (
+                    mock.patch.object(server, "admission", probe),
+                    mock.patch("apple_live.connect_backend", observe),
+                    mock.patch("apple_live.sockets", side_effect=lookup) as inspect,
+                    mock.patch("apple_live.time", wraps=time) as clock,
+                ):
+                    clock.sleep.side_effect = AssertionError("Unexpected polling during admission")
+                    with self.assertRaises(live.IsolationError), server.admit():
+                        self.fail("Admitted an unverified stream")
+                    self.assertEqual(inspect.call_args_list, [
+                        mock.call(server.child, "LISTEN"), mock.call(server.child, "ESTABLISHED"),
+                    ])
+                    clock.sleep.assert_not_called()
+                    self.assertIsNone(server.child.poll())
+        self.assertEqual(len(streams), 1)
+        self.assertEqual(probe.releases, [True])
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    @contextlib.contextmanager
+    def unused_url(self):
+        with socket.socket() as sentinel:
+            sentinel.bind((live.HOST, 0))
+            sentinel.listen()
+            sentinel.setblocking(False)
+            yield f"http://{live.HOST}:{sentinel.getsockname()[1]}"
+            with self.assertRaises(BlockingIOError):
+                sentinel.accept()
+
+    def test_client_uses_the_inherited_listening_socket_only(self):
+        with socket.socket() as listener, self.unused_url() as url:
+            listener.bind((live.HOST, 0))
+            fd = listener.fileno()
+            env = live.client_environment(self.root)
+            env.update(RC_APPLE_LIVE_FD=str(fd), RC_VW_URL=url)
+
+            def check():
+                return subprocess.run(
+                    [sys.executable, "scripts/apple_live.py", "endpoint"],
+                    env=env, pass_fds=(fd,), capture_output=True, text=True, timeout=10,
+                )
+
+            self.assertNotEqual(check().returncode, 0)
+            listener.listen()
+            valid = check()
+            self.assertEqual(valid.returncode, 0)
+            self.assertEqual(valid.stdout.strip(), f"http://{live.HOST}:{listener.getsockname()[1]}")
+            listener.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+
+    def test_another_listening_descriptor_cannot_validate_the_chosen_fd(self):
+        with (
+            socket.socket() as listener,
+            socket.socket() as bound,
+            socket.socket(type=socket.SOCK_DGRAM) as datagram,
+            socket.socket(socket.AF_UNIX) as local,
+            tempfile.TemporaryFile(dir=self.root) as regular,
+        ):
+            for sock in (listener, bound, datagram):
+                sock.bind((live.HOST, 0))
+            listener.listen()
+            listener.setblocking(False)
+            env = live.client_environment(self.root)
+            env["RC_VW_URL"] = f"http://{live.HOST}:{listener.getsockname()[1]}"
+            for name, source in (
+                ("bound", bound), ("datagram", datagram), ("unix", local), ("file", regular),
+            ):
+                with self.subTest(source=name):
+                    env["RC_APPLE_LIVE_FD"] = str(source.fileno())
+                    result = subprocess.run(
+                        [sys.executable, "scripts/apple_live.py", "endpoint"],
+                        env=env, pass_fds=(listener.fileno(), source.fileno()),
+                        capture_output=True, timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(len(result.stdout), 0)
+                    self.assertFalse(b"127.0.0.1" in result.stderr)
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+
+    def test_listener_proof_requires_one_exact_pid_fd_family_protocol_address_and_state(self):
+        with socket.socket() as listener:
+            listener.bind((live.HOST, 0))
+            listener.listen()
+            pid = os.getpid()
+            fd = listener.fileno()
+            host, port = listener.getsockname()
+            record = f"p{pid}\nf{fd}\ntIPv4\nPTCP\nn{host}:{port}\nTST=LISTEN\n"
+            result = subprocess.CompletedProcess([], 0, record, "")
+            with mock.patch("apple_live.subprocess.run", return_value=result) as inspect:
+                self.assertEqual(live.listening_address(listener), (host, port))
+                args = inspect.call_args.args[0]
+                self.assertIn("-a", args)
+                self.assertEqual(args[args.index("-p") + 1], str(pid))
+                self.assertEqual(args[args.index("-d") + 1], str(fd))
+                self.assertIn("-i4TCP", args)
+                self.assertIn("-sTCP:LISTEN", args)
+                for invalid in (
+                    "", record + record, record + f"f{fd}\n",
+                    record.replace(f"p{pid}", f"p{pid + 1}"),
+                    record.replace(f"f{fd}", f"f{fd + 1}"),
+                    record.replace("tIPv4", "tIPv6"),
+                    record.replace("PTCP", "PUDP"),
+                    record.replace(host, "127.0.0.2"),
+                    record.replace(f":{port}", ":0"),
+                    record.replace("TST=LISTEN", "TST=BOUND"),
+                    record.replace("TST=LISTEN\n", ""),
+                ):
+                    result.stdout = invalid
+                    with self.assertRaises(live.IsolationError):
+                        live.listening_address(listener)
+                result.stdout = record
+                result.returncode = 1
+                with self.assertRaises(live.IsolationError):
+                    live.listening_address(listener)
+
+    def test_missing_live_configuration_fails_without_a_server(self):
+        env = live.client_environment(self.root)
+        with self.unused_url() as url:
+            env["RC_VW_URL"] = url
+            result = subprocess.run(
+                ["./scripts/test-e2e.sh", "--apple"],
+                env=env, capture_output=True, timeout=10,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(b"127.0.0.1" in result.stdout + result.stderr)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_client_environment_ignores_inherited_credentials_and_proxies(self):
+        names = ["HTTP_PROXY", "https_proxy", "ALL_PROXY", "GITHUB_TOKEN", "RC_VW_URL",
+                 "RC_APPLE_E2E_PASSWORD", "RC_APPLE_E2E_EMAIL", "RC_APPLE_E2E_WRITE_EMAIL"]
+        with mock.patch.dict(os.environ, dict.fromkeys(names, "unused")):
+            client = live.client_environment(self.root)
+            server = live.server_environment(self.root, 12345)
+        for name in names:
+            self.assertNotIn(name, client)
+            self.assertNotIn(name, server)
+        self.assertEqual(server["ROCKET_ADDRESS"], live.HOST)
+        self.assertEqual(server["ROCKET_PORT"], "0")
+        self.assertEqual(server["DATA_FOLDER"], str(self.root))
+        self.assertEqual(server["DISABLE_ICON_DOWNLOAD"], "true")
+
+    def test_early_shell_exit_does_not_leave_a_writer_after_cancellation(self):
+        self.check_writer_cleanup(cancel=True)
+
+    def test_stage_timeout_drains_the_supervised_group_including_grandchildren(self):
+        self.check_writer_cleanup(cancel=False)
+
+    def check_writer_cleanup(self, *, cancel):
+        writer = self.root / "writer.py"
+        writer.write_text(
+            "import fcntl, os, signal\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "if os.environ.get('RC_VW_URL') == os.environ['EXPECTED_APPLE_ENDPOINT']:\n"
+            "    Path('endpoint-verified').touch()\n"
+            "with open('ready', 'w') as ready:\n"
+            "    fcntl.flock(ready, fcntl.LOCK_EX)\n"
+            "    print(os.getpgrp(), file=ready, flush=True)\n"
+            "    with open('release') as gate:\n"
+            "        fcntl.flock(gate, fcntl.LOCK_SH)\n"
+            "    Path('late').touch()\n"
+        )
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        for name in ("test-e2e.sh", "apple_live.py", "hosted.py", "deadline"):
+            shutil.copy2(Path(live.__file__).with_name(name), scripts / name)
+        build = scripts / "build-apple-rust.sh"
+        if cancel:
+            build.write_text("#!/bin/bash\nexec python3 writer.py\n")
+            shell = "trap 'exit 23' TERM; ./scripts/test-e2e.sh --apple & wait"
+            command = ["/bin/bash", "-c", shell]
+        else:
+            build.write_text("#!/bin/bash\npython3 writer.py &\nwait \"$!\"\n")
+            command = ["./scripts/test-e2e.sh", "--apple"]
+        build.chmod(0o700)
+        ready = self.root / "ready"
+        with (self.root / "release").open("w") as gate, socket.socket() as listener:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            listener.bind((live.HOST, 0))
+            listener.listen()
+            env = live.client_environment(self.root)
+            env["RC_APPLE_LIVE_FD"] = str(listener.fileno())
+            env["EXPECTED_APPLE_ENDPOINT"] = f"http://{live.HOST}:{listener.getsockname()[1]}"
+            if not cancel:
+                env["RC_APPLE_BUILD_DEADLINE_SECONDS"] = "3"
+            process = subprocess.Popen(
+                command, cwd=self.root, env=env, pass_fds=(listener.fileno(),),
+                start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() or not ready.stat().st_size:
+                    if time.monotonic() >= deadline:
+                        self.fail("Writer never became ready")
+                    time.sleep(0.01)
+                self.assertEqual(int(ready.read_text()), process.pid)
+                self.assertTrue((self.root / "endpoint-verified").is_file())
+                with mock.patch.object(live, "cancel_signal", None):
+                    if cancel:
+                        live.interrupted(signal.SIGTERM, None)
+                        live.interrupted(signal.SIGINT, None)
+                    expired = threading.Event()
+                    timer = threading.Timer(9, expired.set)
+                    timer.start()
+                    try:
+                        start = time.monotonic()
+                        status = live.wait_client(process, expired)
+                        self.assertLess(time.monotonic() - start, 9)
+                    finally:
+                        timer.cancel()
+            finally:
+                if process.returncode is None:
+                    live.drain_client(process)
+        self.assertEqual(status, 128 + signal.SIGTERM if cancel else 124)
+        self.assertEqual(process.returncode, 23 if cancel else 124)
+        with ready.open() as done:
+            fcntl.flock(done, fcntl.LOCK_SH)
+        self.assertFalse((self.root / "late").exists())
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(process.pid, 0)
+
+    def test_ignored_child_exit_signals_prevent_client_launch(self):
+        with mock.patch("apple_live.signal.getsignal", return_value=signal.SIG_IGN):
+            with mock.patch("apple_live.subprocess.Popen") as launch:
+                with self.assertRaises(live.IsolationError):
+                    live.run_client(None, self.root)
+                launch.assert_not_called()
+
+    def test_native_stages_keep_timeouts_and_failure_codes(self):
+        self.assertEqual(live.run_stage(["1", "--", sys.executable, "-c", "import time; time.sleep(30)"]), 124)
+        self.assertEqual(live.run_stage(["10", "--", sys.executable, "-c", "raise SystemExit(37)"]), 37)
+
+    def test_startup_timeout_precedes_child_shutdown_failure(self):
+        child = mock.Mock()
+        child.poll.return_value = None
+        child.wait.return_value = 1
+        timeout = subprocess.TimeoutExpired("listener", 5)
+        with (
+            mock.patch("apple_live.subprocess.Popen", return_value=child),
+            mock.patch("apple_live.listener", side_effect=timeout),
+        ):
+            status = live.exercise(self.binary, self.root, lambda _: None)
+        self.assertEqual(status, 124)
+        child.terminate.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=15)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_idle_streams_close_before_the_owned_server_stops(self):
+        self.check_held_relay(0, 0)
+
+    def test_inflight_verification_finishes_before_child_reap(self):
+        self.check_held_relay(0, 0, verifying=True)
+
+    def test_late_handler_failure_rejects_success_and_preserves_client_failure(self):
+        self.check_held_relay(0, 1, fail=True)
+        self.check_held_relay(37, 37, fail=True)
+
+    def check_held_relay(self, status, expected, *, verifying=False, fail=False):
+        accepted, client = socket.socketpair()
+        upstream, backend = socket.socketpair()
+        for stream in (accepted, client, upstream, backend):
+            self.addCleanup(stream.close)
+            stream.settimeout(3)
+        entered = threading.Event()
+        owner = mock.Mock()
+        owner.poll.return_value = None
+        owner.wait.return_value = 0
+
+        @contextlib.contextmanager
+        def held(server):
+            handler = threading.current_thread()
+
+            def before_stop():
+                self.assertFalse(handler.is_alive())
+                self.assertEqual(server.fileno(), -1)
+                self.assertEqual(accepted.fileno(), -1)
+                self.assertEqual(upstream.fileno(), -1)
+                self.assertTrue(server.data.is_dir())
+                self.assertEqual(server.failed.is_set(), fail)
+
+            owner.terminate.side_effect = before_stop
+            with upstream:
+                entered.set()
+                if verifying:
+                    if not server.closing.wait(3) or server.child.poll() is not None:
+                        raise live.IsolationError
+                yield upstream
+                if fail:
+                    raise OSError("private relay error")
+
+        def run_client(server, root):
+            server.process_request(accepted, None)
+            self.assertTrue(entered.wait(3))
+            if not verifying:
+                client.sendall(b"x")
+                self.assertEqual(backend.recv(1), b"x")
+                self.assertFalse(server.admission.locked())
+            return status, passing_output()
+
+        messages = []
+        with (
+            mock.patch("apple_live.subprocess.Popen", return_value=owner),
+            mock.patch("apple_live.listener", return_value=(live.HOST, 12345)),
+            mock.patch("apple_live.health"),
+            mock.patch("apple_live.verified_stream", held),
+            mock.patch("apple_live.run_client", run_client),
+        ):
+            start = time.monotonic()
+            result = live.exercise(self.binary, self.root, messages.append)
+            self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(result, expected)
+        if verifying:
+            self.assertEqual(owner.poll.call_count, 2)
+        owner.terminate.assert_called_once_with()
+        owner.wait.assert_called_once_with(timeout=15)
+        self.assertEqual(client.recv(1), b"")
+        self.assertEqual(backend.recv(1), b"")
+        self.assertNotIn("private relay error", "\n".join(messages))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_cleanup_failure_cannot_turn_a_failed_child_into_success(self):
+        messages = []
+        with mock.patch("apple_live.stop", side_effect=self.stop_then_fail):
+            with mock.patch("apple_live.run_client", return_value=(37, "untrusted output")):
+                self.assertEqual(live.exercise(self.binary, self.root, messages.append), 37)
+            with mock.patch("apple_live.run_client", return_value=(0, passing_output())):
+                self.assertNotEqual(live.exercise(self.binary, self.root, messages.append), 0)
+        self.assertNotIn("untrusted output", "\n".join(messages))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    @staticmethod
+    def stop_then_fail(child):
+        child.terminate()
+        child.wait(timeout=20)
+        raise live.IsolationError
+
+
+def passing_output():
+    lines = [
+        "test seeds_apple_e2e_account_with_one_login ... ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s",
+        "◇ Test run started.",
+    ]
+    for group in live.SUITES:
+        lines.append(f"◇ Suite {group} started.")
+        for case in sorted(live.KIT_LIVE_CASES):
+            suite, name = case.split("/")
+            if suite == group:
+                lines.append(f"◇ Test {name} started.")
+                lines.append(f"✔ Test {name} passed after 1 second.")
+        lines.append(f"✔ Suite {group} passed after 2 seconds.")
+    lines.append("✔ Test run with 5 tests in 2 suites passed after 3 seconds.")
+    return "\n".join(lines)
+
+
+class LiveResultsTests(unittest.TestCase):
+    def test_oversized_success_never_accepts_a_complete_prefix(self):
+        data = passing_output().encode()
+        with mock.patch.object(live, "OUTPUT_LIMIT", len(data)):
+            self.assertEqual(live.client_result(0, io.BytesIO(data)), (0, passing_output()))
+            output = io.BytesIO(data + b"unexpected trailer")
+            self.assertEqual(live.client_result(0, output), (0, None))
+            self.assertEqual(output.tell(), len(data) + 1)
+
+    def test_failed_or_cancelled_client_never_reads_output(self):
+        output = mock.Mock()
+        for status in (37, 124, 143):
+            self.assertEqual(live.client_result(status, output), (status, None))
+        with mock.patch.object(live, "cancel_signal", signal.SIGTERM):
+            self.assertEqual(live.client_result(0, output), (143, None))
+            self.assertEqual(live.client_result(37, output), (37, None))
+        output.read.assert_not_called()
+        output.seek.assert_not_called()
+
+    def test_only_fixed_names_and_totals_reach_the_report(self):
+        messages = []
+        self.assertTrue(live.complete("private prefix\n" + passing_output() + "\nprivate suffix", messages.append))
+        self.assertEqual(len(messages), 6)
+        self.assertIn(f"apple_seed_e2e/{live.SEED} passed", messages)
+        for case in live.KIT_LIVE_CASES:
+            self.assertIn(f"{case} passed", messages)
+        self.assertNotIn("private", "\n".join(messages))
+
+    def test_serial_swift_results_accept_fractional_durations_and_color(self):
+        output = passing_output().replace("1 second.", "0.001 seconds.")
+        output = output.replace("✔", "\x1b[32m✔\x1b[0m")
+        self.assertTrue(live.complete(output, lambda _: None))
+
+    def test_plain_and_apple_markers_preserve_all_six_verified_results(self):
+        expected = [f"apple_seed_e2e/{live.SEED} passed"]
+        expected.extend(f"{case} passed" for case in sorted(live.KIT_LIVE_CASES))
+        for start, passed in (("", ""), ("􀟈 ", "􁁛 ")):
+            with self.subTest(start=start):
+                output = passing_output().replace("◇ ", start).replace("✔ ", passed)
+                output = output.replace("1 second.", "<0.001 seconds.")
+                messages = []
+                self.assertTrue(live.complete(output, messages.append))
+                self.assertEqual(messages, expected)
+
+    def test_ambiguous_swift_events_cannot_produce_individual_success(self):
+        output = passing_output()
+        case = "VaultStoreLiveWriteTests/createdItemReachesTheServer()"
+        name = case.split("/")[1]
+        start = f"◇ Test {name} started."
+        passed = f"✔ Test {name} passed after 1 second."
+        for label, extra in (
+            ("duplicate start", start),
+            ("duplicate pass", passed),
+            ("skip", f"➜ Test {name} skipped."),
+            ("failure", f"Test {name} failed after 1 second."),
+            ("issue", f"Test {name} recorded an issue at private location"),
+            ("external start", f"private diagnostic: {start}"),
+            ("external pass", f"private diagnostic: {passed}"),
+        ):
+            for position, invalid in (
+                ("inside", output.replace(start, f"{start}\n{extra}")),
+                ("before", f"{extra}\n{output}"),
+                ("after", f"{output}\n{extra}"),
+            ):
+                with self.subTest(event=label, position=position):
+                    messages = []
+                    self.assertFalse(live.complete(invalid, messages.append))
+                    self.assertIn(f"apple_seed_e2e/{live.SEED} passed", messages)
+                    self.assertIn(f"{case} missing or failed", messages)
+                    for required in live.KIT_LIVE_CASES:
+                        self.assertNotIn(f"{required} passed", messages)
+                    self.assertNotIn("private", "\n".join(messages))
+
+    def test_duplicate_pass_does_not_report_the_required_case_as_passed(self):
+        case = "VaultStoreLiveWriteTests/createdItemReachesTheServer()"
+        output = passing_output() + "\n✔ Test createdItemReachesTheServer() passed after 0.001 seconds."
+        messages = []
+        self.assertFalse(live.complete(output, messages.append))
+        self.assertIn(f"{case} missing or failed", messages)
+
+    def test_live_cases_must_start_and_finish_once_in_their_own_suite(self):
+        output = passing_output()
+        write = "createdItemReachesTheServer()"
+        read = "signsInSyncsAndListsTheSeededLogin()"
+        started = f"◇ Test {write} started."
+        passed = f"✔ Test {write} passed after 1 second."
+        swapped = output.replace(write, "swap()").replace(read, write).replace("swap()", read)
+        for invalid in (
+            swapped,
+            output.replace(write, read),
+            output.replace(started, ""),
+            output.replace(started, f"{started}\n{started}"),
+            output.replace(started, "◇ Test other() started."),
+            output.replace(passed, f"{passed}\n{passed}"),
+            output.replace(passed, f"private diagnostic: {passed}"),
+            output.replace(passed, "") + "\n" + passed,
+            output.replace("◇ Suite VaultStoreLiveWriteTests started.", "◇ Suite OtherTests started."),
+        ):
+            messages = []
+            self.assertFalse(live.complete(invalid, messages.append))
+            self.assertNotIn(f"VaultStoreLiveWriteTests/{write} passed", messages)
+            self.assertNotIn("private", "\n".join(messages))
+
+    def test_incomplete_or_contradictory_live_results_never_pass(self):
+        output = passing_output()
+        for invalid in (
+            "",
+            output.replace("... ok", "... ignored"),
+            output.replace("0 ignored", "1 ignored"),
+            output.replace("5 tests", "4 tests"),
+            output.replace("2 suites", "1 suites"),
+            output + "\nTest run with 5 tests in 2 suites passed",
+            output.replace("✔ Suite VaultStoreLiveTests", "✔ Suite UnrelatedTests"),
+            output.replace("✔ Test createdItemReachesTheServer()", "✔ Test other()"),
+            output + "\n✘ Test createdItemReachesTheServer() recorded an issue",
+            output + "\n✘ Suite VaultStoreLiveTests failed after 2 seconds.",
+            output + "\n➜ Test other() skipped.",
+            output + "\n✔ Test other() passed after 1 second.",
+            output + "\n✔ Test other(with:) passed after 1 second.",
+            output + "\n" + output,
+        ):
+            self.assertFalse(live.complete(invalid, lambda _: None))
+        for case in live.KIT_LIVE_CASES:
+            name = case.split("/")[1]
+            skipped = output.replace(f"{name} passed after 1 second.", f"{name} skipped.")
+            self.assertFalse(live.complete(skipped, lambda _: None))

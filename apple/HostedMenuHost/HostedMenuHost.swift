@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import RealCoffeeKit
 import SwiftUI
 
@@ -69,6 +70,7 @@ final class HostedMenuHost: NSObject, NSApplicationDelegate {
         let detail = ItemDetailView(store: store, splitViewModel: model, item: item)
         let window = DeliveryWindow(run: run)
         self.window = window
+        window.observePasswordPresentation(model: model, store: store)
         window.contentView = NSHostingView(rootView: detail)
         window.center()
         try run.report("RC_MENU window created")
@@ -117,6 +119,23 @@ private final class DeliveryWindow: NSWindow {
 
     required init?(coder: NSCoder) {
         return nil
+    }
+
+    func observePasswordPresentation(model: VaultSplitViewModel, store: VaultStore) {
+        withObservationTracking {
+            _ = model.largeTypePresentationId
+        } onChange: { [weak self, weak model, weak store] in
+            let changedAt = DispatchTime.now().uptimeNanoseconds
+            Task { @MainActor [weak self, weak model, weak store] in
+                guard let self, let model, let store, self.receipt.focused, self.isKeyWindow, NSApp.isActive,
+                      self.trackedMenu == nil, self.receipt.primaryAt > 0, self.receipt.primaryAt <= changedAt,
+                      model.selectedItemId == "probe", let presented = model.presentedLargeType(store: store),
+                      presented.label == "Password", presented.value == MenuRun.password
+                else { return }
+                self.receipt.passwordPresentedAt = changedAt
+                self.run.record(self.receipt)
+            }
+        }
     }
 
     func finish() {
@@ -256,6 +275,12 @@ private final class DeliveryWindow: NSWindow {
             run.record(receipt)
         }
         let controlClick = event.type == .leftMouseDown && event.modifierFlags.contains(.control)
+        if event.type == .leftMouseDown && !controlClick {
+            receipt.primaryCount += 1
+            receipt.primaryAt = DispatchTime.now().uptimeNanoseconds
+            receipt.primaryPoint = CGPoint(x: event.locationInWindow.x, y: frame.height - event.locationInWindow.y)
+            run.record(receipt)
+        }
         guard event.type == .rightMouseDown || controlClick else {
             super.sendEvent(event)
             return
