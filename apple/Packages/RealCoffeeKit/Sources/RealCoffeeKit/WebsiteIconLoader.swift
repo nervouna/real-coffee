@@ -2,6 +2,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import os
 
 private struct WebsiteIconFile: Codable, Sendable {
     let date: Date
@@ -79,10 +80,57 @@ private final class WebsiteIconEntry: Sendable {
 
 @MainActor
 final class WebsiteIconLoader {
-    private struct Lookup {
+    private struct Waiter {
+        let id: UUID
         let version: VaultStore.ItemVersion
+        let verifyIdentity: @MainActor () async -> Bool
         let allowed: @MainActor () -> Bool
-        let task: Task<CGImage?, Never>
+        let result: CheckedContinuation<CGImage?, Never>
+    }
+
+    @MainActor
+    private final class Lookup {
+        let request: WebsiteIconRequest
+        var waiters: [Waiter]
+        var task: Task<Void, Never>?
+
+        init(_ request: WebsiteIconRequest, first: Waiter) {
+            self.request = request
+            waiters = [first]
+        }
+
+        var hasLiveWaiter: Bool {
+            waiters.contains { $0.allowed() }
+        }
+
+        func authorized() async -> Bool {
+            for _ in 0...waiters.count {
+                guard !Task.isCancelled else { return false }
+                let live = waiters.filter { $0.allowed() }
+                guard let caller = live.first else { return false }
+                let verified = await caller.verifyIdentity()
+                guard !Task.isCancelled else { return false }
+                if verified && caller.allowed() { return true }
+                guard live.contains(where: { !$0.allowed() }) else { return false }
+            }
+            return false
+        }
+
+        func finish(_ image: CGImage?) {
+            for waiter in waiters {
+                if let image, waiter.allowed() {
+                    waiter.result.resume(returning: image)
+                } else {
+                    waiter.result.resume(returning: nil)
+                }
+            }
+            waiters.removeAll()
+        }
+
+        func cancel() {
+            task?.cancel()
+            finish(nil)
+        }
     }
 
     static let vaultwardenFallbackDigest = "01d7ddb3c3c46ca24f7d911abd32849aa19627c8be515273bdfb98100460aacb"
@@ -95,8 +143,8 @@ final class WebsiteIconLoader {
     private let memory = NSCache<NSString, WebsiteIconEntry>()
     private var pending: [String: Lookup] = [:]
     private var generation: UInt64 = 0
-    private var active = 0
-    private var waiting: [CheckedContinuation<Bool, Never>] = []
+    private(set) var active = 0
+    private var waiting: [Lookup] = []
 
     static func directory(for environment: AppEnvironment) -> URL {
         let caches: URL
@@ -122,16 +170,19 @@ final class WebsiteIconLoader {
         memory.countLimit = 128
     }
 
+    func hasWaiter(for version: VaultStore.ItemVersion) -> Bool {
+        pending.values.contains { lookup in
+            lookup.waiters.contains { $0.version == version }
+        }
+    }
+
     func invalidate(removeFiles: Bool) {
         generation &+= 1
         memory.removeAllObjects()
         for lookup in pending.values {
-            lookup.task.cancel()
+            lookup.cancel()
         }
         pending.removeAll()
-        for waiter in waiting {
-            waiter.resume(returning: false)
-        }
         waiting.removeAll()
         if removeFiles {
             Self.writes.sync {
@@ -146,59 +197,87 @@ final class WebsiteIconLoader {
         verifyIdentity: @escaping @MainActor () async -> Bool,
         allowed: @escaping @MainActor () -> Bool
     ) async -> CGImage? {
-        guard !Task.isCancelled, allowed() else { return nil }
-        let key = request.key
         let epoch = generation
-        let work: Task<CGImage?, Never>
-        if let existing = pending[key], existing.allowed() {
-            work = existing.task
-        } else {
-            pending[key]?.task.cancel()
-            work = Task { [self] in
-                defer {
-                    if generation == epoch, pending[key]?.version == version {
-                        pending[key] = nil
-                    }
-                }
-                guard !Task.isCancelled, await acquire() else { return nil }
-                defer { release() }
-                guard !Task.isCancelled, allowed() else { return nil }
-                return await load(request, verifyIdentity: verifyIdentity, allowed: allowed)
-            }
-            pending[key] = Lookup(version: version, allowed: allowed, task: work)
+        let key = request.key
+        let id = UUID()
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let eligible: @MainActor () -> Bool = {
+            let isCancelled = cancelled.withLock { $0 }
+            return !isCancelled && allowed()
         }
-        let image = await work.value
+        let image: CGImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { (result: CheckedContinuation<CGImage?, Never>) in
+                guard !Task.isCancelled, epoch == generation, eligible() else {
+                    result.resume(returning: nil)
+                    return
+                }
+                let waiter = Waiter(
+                    id: id, version: version, verifyIdentity: verifyIdentity, allowed: eligible, result: result
+                )
+                enqueue(request, waiter: waiter)
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+            Task { @MainActor in
+                self.cancelWaiter(id, for: key)
+            }
+        }
         guard !Task.isCancelled, epoch == generation, allowed() else { return nil }
         return image
     }
 
-    private func acquire() async -> Bool {
+    private func cancelWaiter(_ id: UUID, for key: String) {
+        guard let lookup = pending[key],
+              let index = lookup.waiters.firstIndex(where: { $0.id == id })
+        else { return }
+        lookup.waiters.remove(at: index).result.resume(returning: nil)
+        if !lookup.hasLiveWaiter {
+            discard(lookup)
+        }
+    }
+
+    private func discard(_ lookup: Lookup) {
+        pending[lookup.request.key] = nil
+        waiting.removeAll { $0 === lookup }
+        lookup.cancel()
+    }
+
+    private func enqueue(_ request: WebsiteIconRequest, waiter: Waiter) {
+        if let existing = pending[request.key] {
+            if existing.hasLiveWaiter {
+                existing.waiters.append(waiter)
+                return
+            }
+            discard(existing)
+        }
+        let lookup = Lookup(request, first: waiter)
+        pending[request.key] = lookup
         if active < 4 {
-            active += 1
-            return true
-        }
-        return await withCheckedContinuation { waiting.append($0) }
-    }
-
-    private func release() {
-        if waiting.isEmpty {
-            active -= 1
+            start(lookup)
         } else {
-            waiting.removeFirst().resume(returning: true)
+            waiting.append(lookup)
         }
     }
 
-    private func load(
-        _ request: WebsiteIconRequest,
-        verifyIdentity: @MainActor () async -> Bool,
-        allowed: @MainActor () -> Bool
-    ) async -> CGImage? {
-        @MainActor
-        func authorized() async -> Bool {
-            guard !Task.isCancelled, allowed(), await verifyIdentity() else { return false }
-            return !Task.isCancelled && allowed()
+    private func start(_ lookup: Lookup) {
+        active += 1
+        lookup.task = Task { [self] in
+            let image = await load(lookup)
+            let key = lookup.request.key
+            if pending[key] === lookup {
+                pending[key] = nil
+                lookup.finish(image)
+            }
+            active -= 1
+            if !waiting.isEmpty {
+                start(waiting.removeFirst())
+            }
         }
+    }
 
+    private func load(_ lookup: Lookup) async -> CGImage? {
+        guard !Task.isCancelled, lookup.hasLiveWaiter else { return nil }
+        let request = lookup.request
         let url = directory.appendingPathComponent(request.key)
         let fallback = fallbackDigest
         var saved = memory.object(forKey: request.key as NSString)
@@ -207,18 +286,18 @@ final class WebsiteIconLoader {
                 WebsiteIconFile.read(url).map { WebsiteIconEntry($0, fallback: fallback) }
             }
         }
-        guard await authorized() else { return nil }
+        guard await lookup.authorized() else { return nil }
         if let saved, saved.isFresh(at: now()) {
             memory.setObject(saved, forKey: request.key as NSString)
             return saved.image
         }
 
         let data = await fetch(request.url)
-        guard !Task.isCancelled, allowed() else { return nil }
+        guard !Task.isCancelled, lookup.hasLiveWaiter else { return nil }
         let date = now()
         let record = WebsiteIconFile(date: date, data: data)
         let entry = try? await BlockingWork.run { WebsiteIconEntry(record, fallback: fallback) }
-        guard let entry, await authorized() else { return nil }
+        guard let entry, await lookup.authorized() else { return nil }
 
         let file = WebsiteIconFile(date: date, data: entry.image == nil ? nil : data)
         let folder = directory
@@ -227,7 +306,7 @@ final class WebsiteIconLoader {
                 finished.resume(returning: file.stage(in: folder))
             }
         }
-        guard await authorized() else {
+        guard await lookup.authorized() else {
             if let staged {
                 try? FileManager.default.removeItem(at: staged)
             }

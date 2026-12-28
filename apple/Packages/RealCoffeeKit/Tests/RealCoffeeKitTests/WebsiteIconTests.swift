@@ -65,6 +65,24 @@ private struct IconFixture {
         let metadata = try store.keychainStore.loadAccountMetadata()
         engine.websiteIconAccount = try #require(metadata)
     }
+
+    func begin(_ item: FfiVaultItem) async throws -> Task<CGImage?, Never> {
+        let current = store.itemVersion(matching: item)
+        let version = try #require(current)
+        let task = Task { await store.websiteIcon(for: version) }
+        _ = try await eventually { store.websiteIcons.hasWaiter(for: version) ? true : nil }
+        return task
+    }
+
+    func replaceItems(_ items: [FfiVaultItem]) throws {
+        engine.storedItems = items
+        try store.reloadItemsFromSharedStorage()
+    }
+
+    func cachedFileCount() throws -> Int {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return 0 }
+        return try FileManager.default.contentsOfDirectory(atPath: directory.path).count
+    }
 }
 
 @Suite
@@ -622,6 +640,333 @@ struct WebsiteIconTests {
                 #expect(await store.websiteIcon(for: versions[0]) == nil)
             }
             #expect(await store.websiteIcon(for: store.itemVersion(matching: items[0])) != nil)
+            #expect(fixture.server.requests.count == 5)
+        }
+    }
+
+    @Test
+    @MainActor
+    func sharedActiveIconSurvivesOneLoginChangingOrCancelling() async throws {
+        enum Change: CaseIterable {
+            case editFirst, removeFirst, cancelFirst, editLater, cancelLater
+        }
+        for change in Change.allCases {
+            let first = login("first", "https://site.example")
+            let later = login("later", "https://site.example/other")
+            let fixture = IconFixture([first, later])
+            defer { fixture.shared.tearDown() }
+            try await fixture.signIn()
+            let gate = AsyncGate()
+            fixture.server.gate = gate
+            defer { gate.open() }
+            let original = try await fixture.begin(first)
+            _ = try await eventually { gate.waitingCount == 1 ? true : nil }
+            let joined = try await fixture.begin(later)
+            switch change {
+            case .editFirst:
+                var replacement = first
+                replacement.favorite.toggle()
+                try fixture.replaceItems([replacement, later])
+            case .removeFirst:
+                try fixture.replaceItems([later])
+            case .cancelFirst:
+                original.cancel()
+            case .editLater:
+                var replacement = later
+                replacement.favorite.toggle()
+                try fixture.replaceItems([first, replacement])
+            case .cancelLater:
+                joined.cancel()
+            }
+            gate.open()
+            let keepFirst = change == .editLater || change == .cancelLater
+            let firstReceived = await original.value != nil
+            let laterReceived = await joined.value != nil
+            #expect(firstReceived == keepFirst)
+            #expect(laterReceived != keepFirst)
+            #expect(fixture.server.requests.count == 1)
+            #expect(try fixture.cachedFileCount() == 1)
+
+            let store = fixture.store
+            let survivor = store.itemVersion(matching: keepFirst ? first : later)
+            fixture.server.data = nil
+            fixture.restartLoader()
+            #expect(await store.websiteIcon(for: survivor) != nil)
+            try FileManager.default.removeItem(at: fixture.directory)
+            #expect(await store.websiteIcon(for: survivor) != nil)
+            #expect(fixture.server.requests.count == 1)
+        }
+    }
+
+    @Test
+    @MainActor
+    func queuedSharedIconsUseOnlyLiveWaitersAndReleaseTheirSlots() async throws {
+        enum Change: CaseIterable {
+            case removeFirst, cancelFirst, removeBoth, cancelBoth
+        }
+        for change in Change.allCases {
+            let busy = (0..<4).map { login("\($0)", "https://busy\($0).example") }
+            let first = login("first", "https://site.example")
+            let later = login("later", "https://site.example/other")
+            let fixture = IconFixture(busy + [first, later])
+            defer { fixture.shared.tearDown() }
+            try await fixture.signIn()
+            let gate = AsyncGate()
+            fixture.server.gate = gate
+            defer { gate.open() }
+            var blockers: [Task<CGImage?, Never>] = []
+            for item in busy {
+                blockers.append(try await fixture.begin(item))
+            }
+            _ = try await eventually { gate.waitingCount == 4 ? true : nil }
+            let original = try await fixture.begin(first)
+            let joined = try await fixture.begin(later)
+            #expect(fixture.store.websiteIcons.active == 4)
+            #expect(fixture.server.requests.count == 4)
+            switch change {
+            case .removeFirst:
+                try fixture.replaceItems(busy + [later])
+            case .cancelFirst:
+                original.cancel()
+            case .removeBoth:
+                try fixture.replaceItems(busy)
+            case .cancelBoth:
+                original.cancel()
+                joined.cancel()
+            }
+            gate.open()
+            for blocker in blockers {
+                #expect(await blocker.value != nil)
+            }
+            let survives = change == .removeFirst || change == .cancelFirst
+            #expect(await original.value == nil)
+            let received = await joined.value != nil
+            #expect(received == survives)
+            let expected = survives ? 5 : 4
+            #expect(fixture.server.requests.count == expected)
+            #expect(try fixture.cachedFileCount() == expected)
+            _ = try await eventually { fixture.store.websiteIcons.active == 0 ? true : nil }
+        }
+    }
+
+    @Test
+    @MainActor
+    func sharedIconRevalidatesAtPublicationAfterEitherLoginChanges() async throws {
+        enum Change: CaseIterable {
+            case removeFirst, removeLater, removeBoth
+        }
+        for change in Change.allCases {
+            let first = login("first", "https://site.example")
+            let later = login("later", "https://site.example/other")
+            let fixture = IconFixture([first, later])
+            defer { fixture.shared.tearDown() }
+            try await fixture.signIn()
+            let fetch = AsyncGate()
+            let publication = OneShotGate(holdsFirstPassOnly: true)
+            fixture.server.gate = fetch
+            defer {
+                fetch.open()
+                publication.open()
+            }
+            let directory = fixture.directory
+            fixture.engine.beforeWebsiteIconCheck = {
+                if FileManager.default.fileExists(atPath: directory.path) {
+                    publication.pass()
+                }
+            }
+            let original = try await fixture.begin(first)
+            _ = try await eventually { fetch.waitingCount == 1 ? true : nil }
+            let joined = try await fixture.begin(later)
+            fetch.open()
+            try await publication.waitUntilEntered()
+            #expect(try fixture.cachedFileCount() == 1)
+            switch change {
+            case .removeFirst:
+                try fixture.replaceItems([later])
+            case .removeLater:
+                try fixture.replaceItems([first])
+            case .removeBoth:
+                try fixture.replaceItems([])
+            }
+            publication.open()
+            let firstReceived = await original.value != nil
+            let laterReceived = await joined.value != nil
+            #expect(firstReceived == (change == .removeLater))
+            #expect(laterReceived == (change == .removeFirst))
+            #expect(fixture.server.requests.count == 1)
+            if change == .removeBoth {
+                #expect(try fixture.cachedFileCount() == 0)
+                try fixture.replaceItems([first, later])
+                fixture.server.data = nil
+                let version = fixture.store.itemVersion(matching: first)
+                #expect(await fixture.store.websiteIcon(for: version) == nil)
+                #expect(fixture.server.requests.count == 2)
+            } else {
+                #expect(publication.enteredCount == 2)
+                #expect(try fixture.cachedFileCount() == 1)
+            }
+        }
+    }
+
+    @Test
+    @MainActor
+    func aLaterLoginCannotAdoptAnAlreadyRevokedIconTransfer() async throws {
+        let first = login("first", "https://site.example")
+        let later = login("later", "https://site.example/other")
+        let fixture = IconFixture([first, later])
+        defer { fixture.shared.tearDown() }
+        try await fixture.signIn()
+        let stale = AsyncGate()
+        let fresh = AsyncGate()
+        fixture.server.gate = stale
+        defer {
+            stale.open()
+            fresh.open()
+        }
+        let original = try await fixture.begin(first)
+        _ = try await eventually { stale.waitingCount == 1 ? true : nil }
+        try fixture.replaceItems([later])
+        fixture.server.gate = fresh
+        let replacement = try await fixture.begin(later)
+        _ = try await eventually { fresh.waitingCount == 1 ? true : nil }
+        stale.open()
+        _ = try await eventually { fixture.store.websiteIcons.active == 1 ? true : nil }
+        #expect(await original.value == nil)
+        #expect(try fixture.cachedFileCount() == 0)
+        fixture.server.data = nil
+        fresh.open()
+        #expect(await replacement.value == nil)
+        #expect(fixture.server.requests.count == 2)
+        #expect(try fixture.cachedFileCount() == 1)
+    }
+
+    @Test
+    @MainActor
+    func cancelledSharedIconCannotPublishOrRemoveItsSameVersionReplacement() async throws {
+        let first = login("first", "https://site.example")
+        let later = login("later", "https://site.example/other")
+        let fixture = IconFixture([first, later])
+        defer { fixture.shared.tearDown() }
+        try await fixture.signIn()
+        let stale = AsyncGate()
+        let fresh = AsyncGate()
+        fixture.server.gate = stale
+        defer {
+            stale.open()
+            fresh.open()
+        }
+        let original = try await fixture.begin(first)
+        _ = try await eventually { stale.waitingCount == 1 ? true : nil }
+        let joined = try await fixture.begin(later)
+        original.cancel()
+        joined.cancel()
+        let loader = fixture.store.websiteIcons
+        let version = try #require(fixture.store.itemVersion(matching: first))
+        _ = try await eventually { loader.hasWaiter(for: version) ? nil : true }
+        #expect(await original.value == nil)
+        #expect(await joined.value == nil)
+        fixture.server.gate = fresh
+        let replacement = try await fixture.begin(first)
+        _ = try await eventually { fresh.waitingCount == 1 ? true : nil }
+        stale.open()
+        _ = try await eventually { loader.active == 1 ? true : nil }
+        #expect(try fixture.cachedFileCount() == 0)
+        #expect(loader.hasWaiter(for: version))
+        let other = try await fixture.begin(later)
+        fresh.open()
+        #expect(await replacement.value != nil)
+        #expect(await other.value != nil)
+        #expect(fixture.server.requests.count == 2)
+        #expect(try fixture.cachedFileCount() == 1)
+        #expect(loader.active == 0)
+    }
+
+    @Test
+    @MainActor
+    func sharedIconMissesAndRejectedImagesDoNotRetry() async throws {
+        for response in [nil, Data("invalid".utf8)] {
+            let first = login("first", "https://site.example")
+            let later = login("later", "https://site.example/other")
+            let fixture = IconFixture([first, later])
+            defer { fixture.shared.tearDown() }
+            try await fixture.signIn()
+            let gate = AsyncGate()
+            fixture.server.gate = gate
+            fixture.server.data = response
+            defer { gate.open() }
+            let original = try await fixture.begin(first)
+            _ = try await eventually { gate.waitingCount == 1 ? true : nil }
+            let joined = try await fixture.begin(later)
+            try fixture.replaceItems([later])
+            gate.open()
+            #expect(await original.value == nil)
+            #expect(await joined.value == nil)
+            #expect(fixture.server.requests.count == 1)
+            #expect(try fixture.cachedFileCount() == 1)
+            fixture.server.data = iconPNG
+            let version = fixture.store.itemVersion(matching: later)
+            #expect(await fixture.store.websiteIcon(for: version) == nil)
+            fixture.restartLoader()
+            #expect(await fixture.store.websiteIcon(for: version) == nil)
+            #expect(fixture.server.requests.count == 1)
+            fixture.clock.advance(by: .seconds(86_400))
+            #expect(await fixture.store.websiteIcon(for: version) != nil)
+            #expect(fixture.server.requests.count == 2)
+        }
+    }
+
+    @Test
+    @MainActor
+    func sessionAndPreferenceChangesRevokeActiveAndQueuedSharedIcons() async throws {
+        enum Change: CaseIterable {
+            case disable, lock, account
+        }
+        for change in Change.allCases {
+            let busy = (0..<3).map { login("\($0)", "https://busy\($0).example") }
+            let first = login("first", "https://site.example")
+            let later = login("later", "https://site.example/other")
+            let queued = login("queued", "https://queued.example")
+            let alias = login("alias", "https://queued.example/other")
+            let fixture = IconFixture(busy + [first, later, queued, alias])
+            defer { fixture.shared.tearDown() }
+            try await fixture.signIn()
+            let store = fixture.store
+            let gate = AsyncGate()
+            fixture.server.gate = gate
+            defer { gate.open() }
+            var work: [Task<CGImage?, Never>] = []
+            for item in busy + [first] {
+                work.append(try await fixture.begin(item))
+            }
+            _ = try await eventually { gate.waitingCount == 4 ? true : nil }
+            for item in [later, queued, alias] {
+                work.append(try await fixture.begin(item))
+            }
+            let original = try #require(fixture.engine.websiteIconAccount)
+            switch change {
+            case .disable:
+                store.showWebsiteIcons = false
+                store.showWebsiteIcons = true
+            case .lock:
+                try await store.lock()
+                try await store.unlockWithPassword(fixture.engine.expectedMasterPassword)
+            case .account:
+                let changed = KeychainAccountMetadata(
+                    baseUrl: original.baseUrl, email: original.email, deviceId: "replacement"
+                )
+                try store.keychainStore.saveAccountMetadata(changed)
+            }
+            gate.open()
+            for task in work {
+                #expect(await task.value == nil)
+            }
+            _ = try await eventually { store.websiteIcons.active == 0 ? true : nil }
+            #expect(fixture.server.requests.count == 4)
+            #expect(try fixture.cachedFileCount() == 0)
+            if change == .account {
+                try store.keychainStore.saveAccountMetadata(original)
+            }
+            #expect(await store.websiteIcon(for: store.itemVersion(matching: later)) != nil)
             #expect(fixture.server.requests.count == 5)
         }
     }
