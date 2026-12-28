@@ -53,7 +53,14 @@ enum iOSUITestFixture {
     @MainActor
     static func makeStore() -> (store: VaultStore, userDefaults: UserDefaults) {
         let engine = iOSTestVaultEngine()
-        engine.storedItems = isLong ? items() + filler() : items()
+        if let detail = detailFixture() {
+            engine.storedItems = [detail]
+            engine.storedFolders = [
+                FfiVaultFolder(id: "personal", name: "Personal", creationDate: nil, revisionDate: nil)
+            ]
+        } else {
+            engine.storedItems = isLong ? items() + filler() : items()
+        }
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-uitest-\(UUID().uuidString)", isDirectory: true)
         let environment = AppEnvironment(
@@ -84,6 +91,49 @@ enum iOSUITestFixture {
             email: "alice@example.com",
             masterPassword: "MasterPassword!2026"
         )
+    }
+
+    private static func detailFixture() -> FfiVaultItem? {
+        guard let variant = CommandLine.arguments.first(where: { $0.hasPrefix("-rcDetail-") }),
+              var item = items().first(where: { $0.name == loginName })
+        else {
+            return nil
+        }
+        item.name = "Northwind"
+        item.folderId = "personal"
+        item.creationDate = "2026-12-08T09:42:00.000Z"
+        item.revisionDate = item.creationDate
+        item.login?.username = "avery.chen"
+        item.login?.password = "vK9#mQ2$xL7!pR4&wZ8^nB3*"
+        item.login?.uris = []
+        let website = FfiVaultLoginUri(uri: "https://northwind.example", matchType: nil)
+        switch variant {
+        case "-rcDetail-populated", "-rcDetail-gated":
+            item.login?.totp = "GEZDGNBVGY3TQOJQ"
+            item.login?.uris = [website]
+            item.revisionDate = "2026-12-18T14:23:00.000Z"
+            if variant == "-rcDetail-gated" {
+                item.reprompt = 1
+            }
+        case "-rcDetail-minimal":
+            break
+        case "-rcDetail-long":
+            item.name = "Northwind design and engineering shared services in Singapore"
+            item.folderId = nil
+            item.login?.username = nil
+            item.login?.password = nil
+            item.login?.totp = " "
+            item.login?.uris = [
+                FfiVaultLoginUri(uri: nil, matchType: nil),
+                website,
+                FfiVaultLoginUri(uri: "", matchType: nil),
+                FfiVaultLoginUri(uri: otherAddress, matchType: nil),
+            ]
+            item.notes = Array(repeating: "Synthetic note", count: 64).joined(separator: "\n")
+        default:
+            return nil
+        }
+        return item
     }
 
     static func items() -> [FfiVaultItem] {
