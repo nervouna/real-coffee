@@ -39,8 +39,12 @@ struct iOSFilterSamples: Equatable {
         }
     }
 
+    fileprivate var hasBaseline: Bool {
+        before != .unknown
+    }
+
     var label: String {
-        guard before != .unknown else { return "unknown" }
+        guard hasBaseline else { return "unknown" }
         let dragging = drag ? "seen" : "unknown"
         if contact {
             return "contact seen drag \(dragging) before \(before.rawValue) after \(after.rawValue)"
@@ -49,7 +53,7 @@ struct iOSFilterSamples: Equatable {
     }
 
     var fingerLabel: String {
-        guard before != .unknown, contact else { return "unknown reveal after contact unknown" }
+        guard hasBaseline, contact else { return "unknown reveal after contact unknown" }
         let travel = movedLeft ? "left" : "unknown"
         let reveal = revealedAfterContact ? "seen" : "unobserved"
         return "\(travel) reveal after contact \(reveal)"
@@ -64,7 +68,8 @@ final class iOSFilterPan: NSObject {
     }
 
     private(set) var reading = Reading.unavailable
-    private(set) var samples = iOSFilterSamples()
+    private(set) var publishedSamples = iOSFilterSamples()
+    @ObservationIgnored private(set) var samples = iOSFilterSamples()
     @ObservationIgnored private weak var marker: UIView?
     @ObservationIgnored private weak var recognizer: UIPanGestureRecognizer?
     @ObservationIgnored private var invalidated = false
@@ -123,6 +128,12 @@ final class iOSFilterPan: NSObject {
         sampleDeadline = nil
         fingerOrigin = nil
         samples = iOSFilterSamples()
+        publishSamples()
+    }
+
+    private func publishSamples() {
+        let snapshot = samples.hasBaseline ? samples : iOSFilterSamples()
+        if publishedSamples != snapshot { publishedSamples = snapshot }
     }
 
     private func boundScroller(at time: ContinuousClock.Instant) -> (UIScrollView, UIWindow)? {
@@ -163,12 +174,15 @@ final class iOSFilterPan: NSObject {
             stopSampling()
             return
         }
-        var next = samples
-        next.record(tracking: scroll.isTracking, touches: touches, dragging: scroll.isDragging, atEdge: offset <= 0)
-        if !next.movedLeft {
-            next.movedLeft = movedLeft(touches == 1 ? point : nil, in: window, state: sender.state)
+        let tracking = scroll.isTracking
+        let dragging = scroll.isDragging
+        let state = sender.state
+        samples.record(tracking: tracking, touches: touches, dragging: dragging, atEdge: offset <= 0)
+        if !samples.movedLeft {
+            samples.movedLeft = movedLeft(touches == 1 ? point : nil, in: window, state: state)
         }
-        if next != samples { samples = next }
+        guard !tracking, touches == 0, !dragging, state != .began, state != .changed else { return }
+        publishSamples()
     }
 
     private func movedLeft(_ point: CGPoint?, in window: UIWindow, state: UIGestureRecognizer.State) -> Bool {

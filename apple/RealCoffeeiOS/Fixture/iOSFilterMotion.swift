@@ -34,6 +34,11 @@ final class iOSFilterMotion {
         "Filter motion \(motion.rawValue) reveal \(revealTiming)"
     }
 
+    var accessibilityLabel: String {
+        let samples = pan.publishedSamples
+        return "\(label) pan \(pan.label) native \(samples.label) finger \(samples.fingerLabel)"
+    }
+
     private var revealTiming: String {
         guard !reveals.isEmpty else { return "unobserved" }
         guard timing != .before else { return "unplaced" }
@@ -116,10 +121,7 @@ struct iOSFilterMotionObservation: ViewModifier {
                         atEdge: Self.atEdge(context.geometry)
                     )
                 }
-                .accessibilityLabel(Text(verbatim:
-                    "\(observation.label) pan \(observation.pan.label) native \(observation.pan.samples.label)"
-                        + " finger \(observation.pan.samples.fingerLabel)"
-                ))
+                .accessibilityLabel(Text(verbatim: observation.accessibilityLabel))
         } else {
             content
         }
