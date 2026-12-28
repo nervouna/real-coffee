@@ -92,7 +92,6 @@ final class ItemEditorViewModel {
     var loginUris: [EditableLoginUri] = []
 
     var cardholderName: String = ""
-    var cardBrand: String = ""
     var cardNumber: String = ""
     var cardExpMonth: String = ""
     var cardExpYear: String = ""
@@ -222,7 +221,6 @@ final class ItemEditorViewModel {
 
         if let card = item.card {
             self.cardholderName = card.cardholderName ?? ""
-            self.cardBrand = card.brand ?? ""
             self.cardNumber = card.number ?? ""
             self.cardExpMonth = card.expMonth ?? ""
             self.cardExpYear = card.expYear ?? ""
@@ -405,7 +403,6 @@ final class ItemEditorViewModel {
             hasher.combine(uri.matchType)
         }
         hasher.combine(cardholderName)
-        hasher.combine(cardBrand)
         hasher.combine(cardNumber)
         hasher.combine(cardExpMonth)
         hasher.combine(cardExpYear)
@@ -587,10 +584,57 @@ final class ItemEditorViewModel {
         )
     }
 
+    nonisolated static func cardBrand(for number: String) -> String? {
+        let digits = number.lazy.filter { $0.isASCII && $0.isNumber }
+        let prefix = String(digits.prefix(4))
+        guard let firstTwo = Int(prefix.prefix(2)),
+              let firstThree = Int(prefix.prefix(3)),
+              let firstFour = Int(prefix) else {
+            return nil
+        }
+        if prefix.hasPrefix("4") {
+            return "Visa"
+        }
+        if (51...55).contains(firstTwo) || (2221...2720).contains(firstFour) {
+            return "Mastercard"
+        }
+        if firstTwo == 34 || firstTwo == 37 {
+            return "Amex"
+        }
+        if firstFour == 6011 || firstTwo == 65 || (644...649).contains(firstThree) {
+            return "Discover"
+        }
+        if (300...305).contains(firstThree) || firstTwo == 36 || firstTwo == 38 {
+            return "Diners Club"
+        }
+        if (3528...3589).contains(firstFour) {
+            return "JCB"
+        }
+        if [5018, 5020, 5038, 6304].contains(firstFour) {
+            return "Maestro"
+        }
+        if firstTwo == 62 {
+            return "UnionPay"
+        }
+        if [60, 81, 82].contains(firstTwo) {
+            return "RuPay"
+        }
+        return nil
+    }
+
+    var detectedCardBrand: String? {
+        Self.cardBrand(for: cardNumber)
+    }
+
     private func buildCardPayload() -> FfiVaultCard {
-        FfiVaultCard(
+        let original = existingItem?.card
+        var brand = original?.brand
+        if cardNumber != (original?.number ?? ""), let detectedCardBrand {
+            brand = detectedCardBrand
+        }
+        return FfiVaultCard(
             cardholderName: normalizedOptional(cardholderName),
-            brand: normalizedOptional(cardBrand),
+            brand: brand,
             number: normalizedOptional(cardNumber),
             expMonth: normalizedOptional(cardExpMonth),
             expYear: normalizedOptional(cardExpYear),
