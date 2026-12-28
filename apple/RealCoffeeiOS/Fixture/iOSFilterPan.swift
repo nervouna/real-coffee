@@ -22,7 +22,9 @@ struct iOSFilterSamples: Equatable {
         }
     }
 
-    private var contact = false
+    fileprivate var contact = false
+    fileprivate var movedLeft = false
+    fileprivate var revealedAfterContact = false
     private var drag = false
     private var before = Travel.unknown
     private var after = Travel.unknown
@@ -45,6 +47,13 @@ struct iOSFilterSamples: Equatable {
         }
         return "contact unknown drag \(dragging) unplaced \(before.rawValue)"
     }
+
+    var fingerLabel: String {
+        guard before != .unknown, contact else { return "unknown reveal after contact unknown" }
+        let travel = movedLeft ? "left" : "unknown"
+        let reveal = revealedAfterContact ? "seen" : "unobserved"
+        return "\(travel) reveal after contact \(reveal)"
+    }
 }
 
 @MainActor
@@ -62,6 +71,7 @@ final class iOSFilterPan: NSObject {
     @ObservationIgnored private weak var sampleWindow: UIWindow?
     @ObservationIgnored private weak var displayLink: CADisplayLink?
     @ObservationIgnored private var sampleDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var fingerOrigin: CGPoint?
 
     var label: String {
         guard reading == .unavailable else { return reading.rawValue }
@@ -111,32 +121,71 @@ final class iOSFilterPan: NSObject {
         displayLink = nil
         sampleWindow = nil
         sampleDeadline = nil
+        fingerOrigin = nil
         samples = iOSFilterSamples()
     }
 
-    func sample(_ sender: UIPanGestureRecognizer, at time: ContinuousClock.Instant = .now) {
-        guard sender === recognizer, let sampleDeadline else { return }
-        guard time < sampleDeadline, let window = sampleWindow,
+    private func boundScroller(at time: ContinuousClock.Instant) -> (UIScrollView, UIWindow)? {
+        guard let sampleDeadline else { return nil }
+        guard time < sampleDeadline, let window = sampleWindow, let sender = recognizer,
               let marker = marker as? iOSFilterPanAnchor.Marker, marker.observation === self,
               marker.window === window, horizontalPan(above: marker) === sender,
               let scroll = sender.view as? UIScrollView, scroll.window === window
         else {
             stopSampling()
-            return
+            return nil
         }
         guard isVisible(marker, in: window) else {
             if samples != iOSFilterSamples() { stopSampling() }
-            return
+            return nil
         }
+        return (scroll, window)
+    }
+
+    func revealed() {
+        guard samples.contact, boundScroller(at: .now) != nil, !samples.revealedAfterContact else { return }
+        samples.revealedAfterContact = true
+    }
+
+    func sample(
+        _ sender: UIPanGestureRecognizer,
+        at time: ContinuousClock.Instant = .now,
+        touch: @MainActor (UIPanGestureRecognizer, UIWindow) -> (Int, CGPoint?) = { sender, window in
+            let count = sender.numberOfTouches
+            guard count == 1 else { return (count, nil) }
+            return (count, sender.location(ofTouch: 0, in: window))
+        }
+    ) {
+        guard sender === recognizer, let (scroll, window) = boundScroller(at: time) else { return }
         let offset = scroll.contentOffset.x + scroll.adjustedContentInset.left
-        let touches = sender.numberOfTouches
+        let (touches, point) = touch(sender, window)
         guard offset.isFinite, (0...1).contains(touches) else {
             stopSampling()
             return
         }
         var next = samples
         next.record(tracking: scroll.isTracking, touches: touches, dragging: scroll.isDragging, atEdge: offset <= 0)
+        if !next.movedLeft {
+            next.movedLeft = movedLeft(touches == 1 ? point : nil, in: window, state: sender.state)
+        }
         if next != samples { samples = next }
+    }
+
+    private func movedLeft(_ point: CGPoint?, in window: UIWindow, state: UIGestureRecognizer.State) -> Bool {
+        guard state == .possible || state == .began || state == .changed,
+              let point, point.x.isFinite, point.y.isFinite, window.bounds.contains(point)
+        else {
+            fingerOrigin = nil
+            return false
+        }
+        guard let origin = fingerOrigin else {
+            fingerOrigin = point
+            return false
+        }
+        let left = origin.x - point.x
+        guard left >= 24, left > abs(origin.y - point.y) else { return false }
+        fingerOrigin = nil
+        return true
     }
 
     private func isVisible(_ marker: UIView, in window: UIWindow) -> Bool {
@@ -200,6 +249,9 @@ final class iOSFilterPan: NSObject {
         guard let marker, horizontalPan(above: marker) === sender else {
             invalidate()
             return
+        }
+        if state == .ended || state == .failed || state == .cancelled || sender.numberOfTouches != 1 {
+            fingerOrigin = nil
         }
         if reading == .armed, state == .began || state == .changed || state == .ended {
             reading = .recognized

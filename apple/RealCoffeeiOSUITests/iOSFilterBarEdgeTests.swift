@@ -106,10 +106,14 @@ final class iOSFilterBarEdgeTests: XCTestCase {
 
     #if DEBUG
     @MainActor
-    private func observation(in snapshot: (any XCUIElementSnapshot)?) -> (motion: String, pan: String, native: String) {
-        let unknown = ("Filter motion unknown reveal unknown", "unavailable", "unknown")
+    private func observation(in snapshot: (any XCUIElementSnapshot)?) -> (
+        motion: String, pan: String, native: String, finger: String
+    ) {
+        let missingFinger = "unknown reveal after contact unknown"
+        let unknown = ("Filter motion unknown reveal unknown", "unavailable", "unknown", missingFinger)
         guard #available(iOS 18.0, *), let label = snapshot?.label else { return unknown }
-        let parts = label.components(separatedBy: " native ")
+        let fields = label.components(separatedBy: " finger ")
+        let parts = fields[0].components(separatedBy: " native ")
         let allowed = /(Filter motion (unknown|stationary|departed|returned|redeparted) reveal (unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after))(?: pan (unavailable|unbound|invalidated|armed|recognized))?/
         guard let match = parts.first?.wholeMatch(of: allowed) else { return unknown }
         let samples = /contact (?:unknown drag (?:seen|unknown) unplaced (?:edge|departed|returned|redeparted)|seen drag (?:seen|unknown) before (?:edge|departed|returned|redeparted) after (?:unknown|edge|departed|returned|redeparted))/
@@ -117,7 +121,12 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         if parts.count == 2, parts[1].wholeMatch(of: samples) != nil {
             native = parts[1]
         }
-        return (String(match.1), String(match.4 ?? "unavailable"), native)
+        let travel = /(?:left|unknown) reveal after contact (?:seen|unobserved)/
+        var finger = missingFinger
+        if fields.count == 2, fields[1].wholeMatch(of: travel) != nil {
+            finger = fields[1]
+        }
+        return (String(match.1), String(match.4 ?? "unavailable"), native, finger)
     }
     #endif
 
@@ -170,6 +179,7 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTContext.runActivity(named: final.motion) { _ in }
         XCTContext.runActivity(named: "Filter pan \(initial.pan) to \(final.pan)") { _ in }
         XCTContext.runActivity(named: "Filter native \(initial.native) to \(final.native)") { _ in }
+        XCTContext.runActivity(named: "Filter finger \(final.finger)") { _ in }
         #endif
         XCTAssertLessThan(scrolledFrame.minX, restX)
         attachScreenshot("filter-bar-scrolled")
