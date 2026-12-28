@@ -1,0 +1,68 @@
+name: Android bindings
+
+on:
+  pull_request:
+    paths:
+      - "android/**"
+      - "crates/rc-core/**"
+      - "crates/rc-ffi/**"
+      - "Cargo.*"
+      - ".cargo/**"
+      - "scripts/deadline"
+      - "scripts/hosted.py"
+      - ".github/workflows/android.yml"
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "crates/rc-core/**"
+      - "crates/rc-ffi/**"
+      - "Cargo.*"
+      - ".cargo/**"
+      - "scripts/deadline"
+      - "scripts/hosted.py"
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - run: python3 -m unittest discover -s android -p 'test_verify_ffi.py' -v
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Prepare Android NDK and cargo-ndk
+        run: |
+          java -version
+          if [[ ! -f "$ANDROID_HOME/ndk/27.2.12479018/source.properties" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
+          fi
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build both libraries and compare their Kotlin bindings
+        run: ./android/build-ffi.sh
+      - name: Check revision and build isolation
+        if: always()
+        run: |
+          python3 scripts/hosted.py revision
+          status="$(git status --porcelain)"
+          generated="$(git ls-files -- android/build 'android/**/*.so' 'android/**/uniffi/rc_ffi/rc_ffi.kt')"
+          test -z "$status"
+          test -z "$generated"
