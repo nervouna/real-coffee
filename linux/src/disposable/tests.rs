@@ -317,7 +317,7 @@ async fn send(session: &mut Session, id: u64, command: Command) -> Check<Result<
 fn require_locked(session: &Session) -> Check {
     assert!(session.grant.is_none());
     let engine = session.engine.as_ref().ok_or("Lost locked session")?;
-    assert!(engine.status() == VaultStatus::Locked);
+    assert_eq!(engine.status(), VaultStatus::Locked);
     Ok(())
 }
 
