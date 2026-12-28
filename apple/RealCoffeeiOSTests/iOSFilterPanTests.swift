@@ -1,4 +1,6 @@
 #if DEBUG
+import Observation
+import os
 import Testing
 import UIKit
 @testable import RealCoffeeiOS
@@ -22,15 +24,169 @@ struct iOSFilterPanTests {
     }
 
     private func fixture(
-        pan: iOSFilterPan = iOSFilterPan()
+        pan: iOSFilterPan = iOSFilterPan(),
+        scroller: UIScrollView? = nil
     ) throws -> (UIWindow, UIScrollView, iOSFilterPanAnchor.Marker, iOSFilterPan) {
         let window = try makeWindow()
-        let scroll = horizontalScroller()
+        let scroll = scroller ?? horizontalScroller()
         window.addSubview(scroll)
         let marker = iOSFilterPanAnchor.Marker(frame: content)
         marker.observation = pan
         scroll.addSubview(marker)
         return (window, scroll, marker, pan)
+    }
+
+    private func trackLabel(_ motion: iOSFilterMotion) -> () -> Bool {
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        _ = withObservationTracking {
+            motion.accessibilityLabel
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+        return { changed.withLock { $0 } }
+    }
+
+    @Test
+    func recognizedPanPublishesAccumulatedSamplesOnlyAfterRelease() throws {
+        final class Scroller: UIScrollView {
+            var trackingTouch = false
+            var draggingContent = false
+            override var isTracking: Bool { trackingTouch }
+            override var isDragging: Bool { draggingContent }
+        }
+
+        let motion = iOSFilterMotion()
+        let scroll = Scroller(frame: viewport)
+        scroll.contentSize = content.size
+        scroll.contentInsetAdjustmentBehavior = .never
+        let (window, _, _, pan) = try fixture(pan: motion.pan, scroller: scroll)
+        defer { window.isHidden = true }
+        window.isHidden = false
+        let sender = scroll.panGestureRecognizer
+        let initial = trackLabel(motion)
+        pan.sample(sender)
+        #expect(initial())
+        let baseline = "native contact unknown drag unknown unplaced edge finger unknown reveal after contact unknown"
+        #expect(motion.accessibilityLabel == "Filter motion unknown reveal unobserved pan armed \(baseline)")
+
+        let beforeRecognition = trackLabel(motion)
+        scroll.trackingTouch = true
+        pan.sample(sender)
+        pan.sample(sender) { _, _ in (1, CGPoint(x: 200, y: 20)) }
+        scroll.contentOffset.x = 80
+        pan.sample(sender) { _, _ in (1, CGPoint(x: 100, y: 20)) }
+        #expect(!beforeRecognition())
+        #expect(motion.accessibilityLabel.hasSuffix(baseline))
+        pan.record(sender, state: .began)
+        #expect(beforeRecognition())
+        #expect(motion.accessibilityLabel == "Filter motion unknown reveal unobserved pan recognized \(baseline)")
+
+        let reveal = trackLabel(motion)
+        motion.revealed()
+        #expect(reveal())
+        #expect(motion.accessibilityLabel == "Filter motion unknown reveal unplaced pan recognized \(baseline)")
+        let duringDrag = trackLabel(motion)
+        scroll.trackingTouch = false
+        scroll.draggingContent = true
+        pan.sample(sender)
+        scroll.contentOffset.x = 0
+        pan.sample(sender)
+        #expect(!duringDrag())
+        #expect(motion.accessibilityLabel.hasSuffix(baseline))
+        pan.record(sender, state: .ended)
+        scroll.draggingContent = false
+        pan.sample(sender)
+        #expect(duringDrag())
+        #expect(motion.accessibilityLabel.hasSuffix(
+            "native contact seen drag seen before edge after returned finger left reveal after contact seen"
+        ))
+        let idle = trackLabel(motion)
+        pan.sample(sender)
+        #expect(!idle())
+    }
+
+    @Test
+    func contactWithoutAPanPublishesOnTheNextIdleSample() throws {
+        let motion = iOSFilterMotion()
+        let (window, scroll, _, pan) = try fixture(pan: motion.pan)
+        defer { window.isHidden = true }
+        window.isHidden = false
+        let sender = scroll.panGestureRecognizer
+        pan.sample(sender)
+        motion.revealed()
+        let baseline = motion.accessibilityLabel
+        let changed = trackLabel(motion)
+        pan.sample(sender)
+        pan.sample(sender) { _, _ in (1, nil) }
+        #expect(!changed())
+        #expect(motion.accessibilityLabel == baseline)
+        pan.sample(sender)
+        #expect(changed())
+        #expect(motion.accessibilityLabel == "Filter motion unknown reveal unplaced pan armed "
+            + "native contact seen drag unknown before edge after edge finger unknown reveal after contact unobserved")
+        let laterReveal = trackLabel(motion)
+        pan.revealed()
+        pan.sample(sender)
+        #expect(laterReveal())
+        #expect(motion.accessibilityLabel.hasSuffix("finger unknown reveal after contact seen"))
+    }
+
+    @Test
+    func missingBaselineKeepsUnreportableSamplesPrivate() throws {
+        let motion = iOSFilterMotion()
+        let (window, scroll, _, pan) = try fixture(pan: motion.pan)
+        defer { window.isHidden = true }
+        window.isHidden = false
+        let sender = scroll.panGestureRecognizer
+        let changed = trackLabel(motion)
+        pan.sample(sender) { _, _ in (1, CGPoint(x: 200, y: 20)) }
+        pan.sample(sender) { _, _ in (1, CGPoint(x: 100, y: 20)) }
+        pan.revealed()
+        pan.sample(sender)
+        #expect(!changed())
+        #expect(motion.accessibilityLabel.hasSuffix("native unknown finger unknown reveal after contact unknown"))
+    }
+
+    @Test
+    func invalidationRevokesPublishedAndPendingSamplesTogether() throws {
+        enum Invalidation: CaseIterable {
+            case detached, replaced, expired
+        }
+        for invalidation in Invalidation.allCases {
+            let motion = iOSFilterMotion()
+            let (window, scroll, marker, pan) = try fixture(pan: motion.pan)
+            defer { window.isHidden = true }
+            window.isHidden = false
+            let sender = scroll.panGestureRecognizer
+            pan.sample(sender)
+            pan.sample(sender) { _, _ in (1, nil) }
+            pan.sample(sender)
+            #expect(motion.accessibilityLabel.contains("native contact seen"))
+            let changed = trackLabel(motion)
+            pan.sample(sender) { _, _ in (1, CGPoint(x: 200, y: 20)) }
+            pan.sample(sender) { _, _ in (1, CGPoint(x: 100, y: 20)) }
+            pan.revealed()
+            #expect(pan.samples.fingerLabel == "left reveal after contact seen")
+            #expect(!changed())
+            switch invalidation {
+            case .detached:
+                marker.removeFromSuperview()
+            case .replaced:
+                let replacement = iOSFilterPanAnchor.Marker(frame: content)
+                replacement.observation = pan
+                scroll.addSubview(replacement)
+            case .expired:
+                pan.sample(sender, at: .now.advanced(by: .seconds(181)))
+            }
+            #expect(changed())
+            #expect(pan.samples == iOSFilterSamples())
+            #expect(motion.accessibilityLabel.hasSuffix("native unknown finger unknown reveal after contact unknown"))
+            let revoked = trackLabel(motion)
+            pan.sample(sender)
+            pan.revealed()
+            #expect(!revoked())
+            #expect(pan.samples == iOSFilterSamples())
+        }
     }
 
     @Test
