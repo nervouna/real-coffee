@@ -14,6 +14,7 @@ struct MenuRun {
 
     let root: URL
     var title: String { root.lastPathComponent }
+    var pasteboardName: String { "io.damao.realcoffee.dev.menu.\(title)" }
     private var receiptURL: URL { root.appending(path: "delivery.json") }
 
     init?(environment: [String: String], executable: URL) {
@@ -78,6 +79,7 @@ struct MenuReceipt: Codable {
     var menuEnds = 0
     var trackingClick = 0
     var menuSampledAt: UInt64 = 0
+    var menuStableSince: UInt64 = 0
     var menuPopulated = false
     var menuInWindow = false
     var endedAt: UInt64 = 0
