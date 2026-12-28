@@ -4,14 +4,19 @@ import select
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
+
+GTK_STARTUP = ("gtk-test-entered", "wayland-initialized", "application-created", "application-registered")
 
 TESTS = {
     "identity_requires_owner_and_private_loopback": (),
     "protected_logins_are_unavailable": (),
     "stale_gtk_replies": (
+        *GTK_STARTUP,
         "lock-rejects-late-replies",
         "sign-out-and-sign-in-reject-late-replies",
         "replacement-rejects-late-replies",
@@ -19,6 +24,7 @@ TESTS = {
         "suspend-rejects-late-replies",
     ),
     "wayland_login_round_trip": (
+        *GTK_STARTUP,
         "round-trip-runtime", "server-binding", "registration", "observer-ready",
         "login-window-mapped", "wrong-password-settled",
         "wrong-password", "sign-in-and-sync", "invalid-draft", "create", "search", "edit-and-sync",
@@ -27,22 +33,36 @@ TESTS = {
         "failed-sign-in-rolled-back", "failed-unlock-relocked-and-retried",
         "cancelled-preflight-did-not-write", "protected-edit-rejected", "simulated-suspend", "sign-out",
     ),
-    "fresh_process_is_signed_out": ("restart",),
+    "fresh_process_is_signed_out": (*GTK_STARTUP, "restart"),
 }
+
+
+def stage_outcome(name, stage):
+    if stage in GTK_STARTUP:
+        return f"{name} {stage} passed"
+    return f"{stage} passed"
 
 
 class Failure(Enum):
     SERVER = "Disposable server readiness timed out"
+    BUS = "Private session bus unavailable"
+    DISPLAY = "Private Weston display unavailable"
     TIMEOUT = "Disposable command timed out"
     INTERRUPTED = "Disposable test was interrupted"
+    WAYLAND = "Disposable GTK Wayland initialization failed"
+    REGISTRATION = "Disposable GTK application registration failed"
+    RUNTIME = "Disposable runtime initialization failed"
+    RUST = "Disposable Rust test returned another named error"
     UI = "Disposable UI did not settle"
     PANIC = "Disposable test panicked"
     EXIT = "Disposable test exited unsuccessfully"
     EVIDENCE = "Disposable test evidence missing or inconsistent"
 
 
-def require(valid):
+def require(valid, failure=None):
     if not valid:
+        if failure is not None:
+            print(failure.value, file=sys.stderr)
         raise RuntimeError("Missing fixture evidence")
 
 
@@ -71,19 +91,27 @@ def failure_kind(result):
         return Failure.EVIDENCE
     if result.returncode < 0:
         return Failure.INTERRUPTED
-    if b'Error: "Widget did not settle"' in result.stderr.splitlines():
-        return Failure.UI
+    errors = {
+        b'Error: "Wayland startup failed"': Failure.WAYLAND,
+        b'Error: "GTK unavailable"': Failure.REGISTRATION,
+        b'Error: "Runtime unavailable"': Failure.RUNTIME,
+        b'Error: "Widget did not settle"': Failure.UI,
+        b'Error: "Evidence unavailable"': Failure.EVIDENCE,
+    }
+    for line in result.stderr.splitlines():
+        if line.startswith(b'Error: "') and line.endswith(b'"'):
+            return errors.get(line, Failure.RUST)
     if b"panicked at" in result.stderr:
         return Failure.PANIC
     return Failure.EXIT
 
 
-def check_result(case, stages, result):
+def check_result(name, case, stages, result):
     evidence = result.stderr.decode(errors="replace").splitlines()
     outcomes = [line for line in evidence if line.startswith("Fixture ")]
     for index, stage in enumerate(stages):
         require(index < len(outcomes) and outcomes[index] == f"Fixture {stage} passed")
-        print(f"{stage} passed")
+        print(stage_outcome(name, stage))
     require(len(outcomes) == len(stages))
     stdout = result.stdout.decode(errors="replace").splitlines()
     passed = f"test {case} ... ok"
@@ -92,24 +120,23 @@ def check_result(case, stages, result):
     require(sum(bool(re.fullmatch(summary, line)) for line in stdout) == 1)
 
 
-def test_case(name, stages):
+def test_case(name, stages, environment):
     case = f"disposable::widgets::tests::{name}"
     result = subprocess.run(
         ["/fixture/tests", "--exact", case, "--test-threads=1", "--nocapture"],
-        stdin=subprocess.DEVNULL, capture_output=True, timeout=180,
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=180, env=environment,
     )
     try:
-        check_result(case, stages, result)
+        check_result(name, case, stages, result)
     except RuntimeError:
         print(failure_kind(result).value, file=sys.stderr)
         raise
-    print(f"{name} passed")
 
 
-def interrupt_fixture():
+def interrupt_fixture(environment):
     with subprocess.Popen(
         ["/fixture/app", "--disposable-login"], stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environment,
     ) as client:
         try:
             time.sleep(0.5)
@@ -120,6 +147,75 @@ def interrupt_fixture():
         finally:
             if client.poll() is None:
                 client.kill()
+
+
+@contextmanager
+def service(command, address, environment, deadline, failure):
+    try:
+        child = subprocess.Popen(
+            command, env=environment, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        print(failure.value, file=sys.stderr)
+        raise
+    with child:
+        try:
+            while not address.is_socket():
+                require(child.poll() is None and time.monotonic() < deadline, failure)
+                time.sleep(0.05)
+            require(not address.is_symlink() and child.poll() is None, failure)
+            yield
+            require(child.poll() is None, failure)
+        finally:
+            child.terminate()
+            try:
+                status = child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                print(failure.value, file=sys.stderr)
+                raise
+            require(status in (0, -15), failure)
+
+
+def probe(command, environment, deadline, failure):
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, failure)
+    try:
+        result = subprocess.run(
+            command, env=environment, stdin=subprocess.DEVNULL, capture_output=True, timeout=remaining,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        print(failure.value, file=sys.stderr)
+        raise
+    require(result.returncode == 0, failure)
+    return result.stdout
+
+
+@contextmanager
+def private_desktop(root):
+    with tempfile.TemporaryDirectory(dir=root) as directory:
+        bus = Path(directory) / "bus"
+        socket_path = Path(directory) / "wayland-1"
+        address = f"unix:path={bus}"
+        environment = {**os.environ, "XDG_RUNTIME_DIR": directory, "DBUS_SESSION_BUS_ADDRESS": address}
+        daemon = ["dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={address}"]
+        weston = ["weston", "--backend=headless", "--renderer=pixman", "--shell=kiosk-shell.so",
+                  "--no-config", "--socket=wayland-1", "--idle-time=0"]
+        deadline = time.monotonic() + 10
+        with service(daemon, bus, environment, deadline, Failure.BUS):
+            probe(
+                ["dbus-send", "--session", "--print-reply=literal", "--dest=org.freedesktop.DBus",
+                 "/org/freedesktop/DBus", "org.freedesktop.DBus.Peer.Ping"],
+                environment, deadline, Failure.BUS,
+            )
+            with service(weston, socket_path, environment, deadline, Failure.DISPLAY):
+                environment["WAYLAND_DISPLAY"] = socket_path.name
+                protocols = probe(["wayland-info"], environment, deadline, Failure.DISPLAY)
+                for protocol in (b"wl_compositor", b"wl_output", b"xdg_wm_base"):
+                    require(protocol in protocols, Failure.DISPLAY)
+                yield environment
+    require(not Path(directory).exists())
 
 
 def run(mode):
@@ -143,30 +239,14 @@ def run(mode):
     require(launch_status() == 69)
     print("Disabled session and ambient proxies rejected")
     require(mode in ("exercise", "interrupt"))
-    with subprocess.Popen(
-        ["weston", "--backend=headless", "--renderer=pixman", "--shell=kiosk-shell.so",
-         "--no-config", "--socket=wayland-1", "--idle-time=0"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ) as compositor:
-        try:
-            deadline = time.monotonic() + 10
-            while not (root / "wayland-1").is_socket():
-                require(compositor.poll() is None and time.monotonic() < deadline)
-                time.sleep(0.05)
-            os.environ["WAYLAND_DISPLAY"] = "wayland-1"
-            if mode == "interrupt":
-                interrupt_fixture()
-            for name, stages in TESTS.items():
-                test_case(name, stages)
-                require(compositor.poll() is None)
-        finally:
-            compositor.terminate()
-            try:
-                status = compositor.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                compositor.kill()
-                raise
-            require(status in (0, -15))
+    if mode == "interrupt":
+        with private_desktop(root) as environment:
+            interrupt_fixture(environment)
+    for name, stages in TESTS.items():
+        with private_desktop(root) as environment:
+            print(f"{name} private display and bus ready")
+            test_case(name, stages, environment)
+        print(f"{name} passed")
     print("Fixture compositor stopped")
 
 

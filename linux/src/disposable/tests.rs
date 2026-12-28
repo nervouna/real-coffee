@@ -38,10 +38,14 @@ fn password() -> Check<SecretString> {
 }
 
 fn launch() -> Check<gtk::Application> {
+    passed("gtk-test-entered")?;
     initialize()?;
+    passed("wayland-initialized")?;
     let app = application();
+    passed("application-created")?;
     app.register(None::<&gio::Cancellable>)
         .map_err(|_| "GTK unavailable")?;
+    passed("application-registered")?;
     Ok(app)
 }
 

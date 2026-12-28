@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from fixture_client import TESTS, Failure, require
+from fixture_client import TESTS, Failure, require, stage_outcome
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vw_docker import IMAGE, docker, remaining
@@ -172,14 +172,16 @@ def interrupt_server(server, client):
     raise TimeoutError
 
 
-def client_failure(result):
+def report_client_failure(result):
     diagnostics = result.stderr.splitlines()
-    for failure in Failure:
-        if failure.value.encode() in diagnostics:
-            return failure.value
-    if result.returncode:
-        return "Disposable client exited without a test diagnostic"
-    return Failure.EVIDENCE.value
+    reasons = [failure.value for failure in Failure if failure.value.encode() in diagnostics]
+    if reasons:
+        for reason in reasons:
+            print(reason)
+    elif result.returncode:
+        print("Disposable client exited without a test diagnostic")
+    else:
+        print(Failure.EVIDENCE.value)
 
 
 def verify_client(client, mode):
@@ -198,11 +200,12 @@ def verify_client(client, mode):
     else:
         expected.append("Disabled session and ambient proxies rejected")
         for name, stages in TESTS.items():
-            expected.extend(f"{stage} passed" for stage in stages)
+            expected.append(f"{name} private display and bus ready")
+            expected.extend(stage_outcome(name, stage) for stage in stages)
             expected.append(f"{name} passed")
         expected.append("Fixture compositor stopped")
     if result.returncode or lines != expected:
-        print(client_failure(result))
+        report_client_failure(result)
     for line in expected:
         if lines.count(line) != 1:
             print(f"Missing outcome: {line}")
