@@ -42,6 +42,7 @@ FILTER_MOTION = re.compile(
 )
 FILTER_PAN = re.compile(r"Filter pan .*", re.DOTALL)
 FILTER_NATIVE = re.compile(r"Filter native.*", re.DOTALL)
+FINGER_READING = re.compile(r"Filter finger ((?:left|unknown) reveal after contact (?:seen|unobserved))")
 NATIVE_READING = re.compile(
     r"Filter native contact unknown drag unknown unplaced (?P<initial>edge|returned) to "
     r"(?P<final>contact (?:unknown drag (?:seen|unknown) unplaced (?P<unplaced>edge|departed|returned|redeparted)"
@@ -143,7 +144,7 @@ def report_phases(activities, output, case):
         print(line)
 
 
-def endpoint_activity_titles(activities, case):
+def scoped_activity_titles(activities, case):
     if not isinstance(activities, (str, bytes, bytearray)) or len(activities) > MAX_ENDPOINT_ACTIVITY_JSON:
         return []
     try:
@@ -170,6 +171,14 @@ def endpoint_activity_titles(activities, case):
         children = node.get("childActivities", [])
         if not isinstance(title, str) or not isinstance(children, list):
             return []
+        titles.append(title)
+        pending.extend(reversed(children))
+    return titles
+
+
+def endpoint_activity_titles(activities, case):
+    titles = []
+    for title in scoped_activity_titles(activities, case):
         if ENDPOINT_ACTIVITY.fullmatch(title) or title in ROUTING_ACTIVITIES.values():
             titles.append(title)
             if len(titles) > 5:
@@ -179,7 +188,6 @@ def endpoint_activity_titles(activities, case):
                 return []
         elif title.startswith(("Synthetic endpoint ", "Synthetic sweep ")):
             return []
-        pending.extend(reversed(children))
     return titles
 
 
@@ -263,6 +271,22 @@ def native_filter_reading(activities, pan):
     return match["final"]
 
 
+def filter_finger_reading(activities, native):
+    unknown = "unknown reveal after contact unknown"
+    if not native.startswith("contact seen "):
+        return unknown
+    titles = scoped_activity_titles(activities, FILTER_EDGE_CASE)
+    if not any(FILTER_PAN.fullmatch(title) for title in titles):
+        return unknown
+    if not any(FILTER_NATIVE.fullmatch(title) for title in titles):
+        return unknown
+    fingers = [title for title in titles if title.startswith("Filter finger")]
+    if len(fingers) != 1:
+        return unknown
+    match = FINGER_READING.fullmatch(fingers[0])
+    return match[1] if match else unknown
+
+
 def report_filter_motion(result):
     try:
         activities = test_activities(result, FILTER_EDGE_CASE)
@@ -278,7 +302,9 @@ def report_filter_motion(result):
     if len(pans) == 1:
         pan = PAN_RESULTS.get(pans[0], "unavailable")
     print(f"Filter pan {pan}")
-    print(f"Filter native {native_filter_reading(activities, pan)}")
+    native = native_filter_reading(activities, pan)
+    print(f"Filter native {native}")
+    print(f"Filter finger {filter_finger_reading(activities, native)}")
 
 
 def report_filter_locations(case, output):

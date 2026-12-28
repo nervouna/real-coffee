@@ -2277,6 +2277,7 @@ class TwoPhoneReportTests(unittest.TestCase):
         self.motion = [line for line in lines if line.startswith("Filter motion")]
         self.pan = [line for line in lines if line.startswith("Filter pan")]
         self.native = [line for line in lines if line.startswith("Filter native")]
+        self.finger = [line for line in lines if line.startswith("Filter finger")]
         return [line for line in lines if line.startswith("Filter diagnostic")]
 
     def test_returned_motion_cannot_override_final_displacement_failure(self):
@@ -2453,6 +2454,83 @@ class TwoPhoneReportTests(unittest.TestCase):
                 self.assertEqual(self.motion, ["Filter motion departed reveal before"])
                 self.assertEqual(self.pan, ["Filter pan recognized"])
                 self.assertEqual(self.native, ["Filter native unknown"])
+
+    def test_finger_and_post_contact_reveal_are_independent_of_recognition_and_verdict(self):
+        for exit_code, pan, native in (
+            (0, "recognized", "contact seen drag seen before edge after departed"),
+            (65, "armed", "contact seen drag unknown before edge after edge"),
+        ):
+            for travel, reveal in (
+                ("left", "seen"), ("unknown", "seen"), ("left", "unobserved"), ("unknown", "unobserved"),
+            ):
+                with self.subTest(exit_code=exit_code, travel=travel, reveal=reveal):
+                    finger = f"Filter finger {travel} reveal after contact {reveal}"
+                    nodes = [
+                        {"title": "Filter motion unknown reveal unplaced"},
+                        {"title": f"Filter pan armed to {pan}"},
+                        {"title": self.initial_native + native},
+                        {"title": "Test steps", "childActivities": [{"title": finger}]},
+                    ]
+                    report = endpoint_activity_report(self.case, nodes, array=exit_code == 0)
+                    self.two_phones(b"", exit_code, 0, failed=exit_code != 0, motion=json.dumps(report).encode())
+                    self.assertEqual(self.motion, ["Filter motion unknown reveal unplaced"])
+                    self.assertEqual(self.pan, [f"Filter pan {pan}"])
+                    self.assertEqual(self.native, [f"Filter native {native}"])
+                    self.assertEqual(self.finger, [finger])
+
+    def test_incomplete_or_ambiguous_finger_evidence_preserves_independent_readings(self):
+        marker = "Filter finger left reveal after contact seen"
+        item = {"title": marker}
+        native = "contact seen drag unknown before edge after edge"
+        common = [
+            {"title": "Filter motion unknown reveal unplaced"},
+            {"title": "Filter pan armed to armed"},
+            {"title": self.initial_native + native},
+        ]
+        for extra in (
+            [], [item, item], [item, {"title": "Filter finger private output"}],
+            [{"title": "Test steps", "attachments": [item]}], [{"message": marker}],
+            [{"title": "private output " + marker}], [{"title": marker + " private output"}],
+            [{"title": marker + "\n"}], [{"title": marker.replace("left", "right")}],
+            [{"title": marker.replace("seen", "absent")}], [{"title": marker.replace("seen", "unknown")}],
+        ):
+            with self.subTest(extra=extra):
+                report = endpoint_activity_report(self.case, [*common, *extra])
+                self.two_phones(marker.encode(), 0, 74, failed=False, motion=json.dumps(report).encode())
+                self.assertEqual(self.motion, ["Filter motion unknown reveal unplaced"])
+                self.assertEqual(self.pan, ["Filter pan armed"])
+                self.assertEqual(self.native, [f"Filter native {native}"])
+                self.assertEqual(self.finger, ["Filter finger unknown reveal after contact unknown"])
+
+    def test_finger_evidence_requires_one_scoped_run_with_bound_native_contact(self):
+        marker = "Filter finger left reveal after contact seen"
+        finger = {"title": marker}
+        pan = {"title": "Filter pan armed to recognized"}
+        native = {"title": self.initial_native + "contact seen drag seen before edge after departed"}
+        no_contact = {"title": self.initial_native + "contact unknown drag seen unplaced edge"}
+        nodes = [pan, native, finger]
+        report = endpoint_activity_report(self.case, nodes)
+        for invalid in (
+            nodes, {"testRuns": report["testRuns"]}, endpoint_activity_report("Other/testOther()", nodes),
+            dict(report, testRuns=[{"activities": [pan, native]}, {"activities": [finger]}]),
+            dict(report, testRuns=[report["testRuns"], report["testRuns"]]),
+            endpoint_activity_report(self.case, [pan, native, dict(finger, testIdentifier="Other/testOther()")]),
+            endpoint_activity_report(self.case, [pan, native, dict(finger, childActivities={})]),
+            endpoint_activity_report(self.case, [pan, finger]),
+            endpoint_activity_report(self.case, [native, finger]),
+            endpoint_activity_report(self.case, [pan, native, native, finger]),
+            endpoint_activity_report(self.case, [pan, native, pan, finger]),
+            endpoint_activity_report(self.case, [pan, no_contact, finger]),
+            endpoint_activity_report(self.case, [{"title": "Filter pan armed to invalidated"}, native, finger]),
+            dict(endpoint_activity_report(self.case, [finger]), metadata=[pan, native]),
+        ):
+            with self.subTest(invalid=invalid):
+                self.two_phones(marker.encode(), 65, 0, motion=json.dumps(invalid).encode())
+                self.assertEqual(self.finger, ["Filter finger unknown reveal after contact unknown"])
+        encoded = json.dumps(report).encode()
+        for data in (b"", encoded[:-1], encoded.replace(b'"title":', b'"title":"private output","title":')):
+            self.two_phones(marker.encode(), 65, 0, motion=data)
+            self.assertEqual(self.finger, ["Filter finger unknown reveal after contact unknown"])
 
     def test_filter_failure_reports_only_matching_line_numbers_and_keeps_both_failures(self):
         target = f"-[RealCoffeeiOSUITests.iOSFilterBarEdgeTests {self.method}]"
