@@ -52,6 +52,8 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     var sshPrivateKeyGate: OneShotGate?
     var currentStatus: FfiVaultStatus = .signedOut
+    var websiteIconAccount: KeychainAccountMetadata?
+    var beforeWebsiteIconCheck: (@Sendable () -> Void)?
     var storedProfile: FfiVaultProfile?
     var storedLastSyncAtMs: Int64?
     private var localChanges: UInt64 = 0
@@ -138,6 +140,14 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func status() -> FfiVaultStatus {
         withLock { currentStatus }
+    }
+
+    func matchesWebsiteIconAccount(baseUrl: String, email: String, userId: String, deviceId: String) -> Bool {
+        beforeWebsiteIconCheck?()
+        let expected = KeychainAccountMetadata(baseUrl: baseUrl, email: email, deviceId: deviceId)
+        return withLock {
+            currentStatus == .unlocked && websiteIconAccount == expected && storedProfile?.id == userId
+        }
     }
 
     func signIn(

@@ -152,6 +152,25 @@ impl FfiVaultEngine {
         FfiVaultStatus::from(self.engine.status())
     }
 
+    #[must_use]
+    pub fn matches_website_icon_account(
+        &self,
+        base_url: String,
+        email: String,
+        user_id: String,
+        device_id: String,
+    ) -> bool {
+        if self.device.device_identifier != device_id {
+            return false;
+        }
+        let Ok(server) = ServerUrl::parse_loopback_http(&base_url) else {
+            return false;
+        };
+        self.engine
+            .matches_website_icon_account(&server, &email, &user_id)
+            .unwrap_or(false)
+    }
+
     pub fn sign_in(
         &self,
         email: String,

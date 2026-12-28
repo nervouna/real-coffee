@@ -1739,6 +1739,35 @@ fn ssh_key_engine_fixture(label: &str) -> SshKeyEngineFixture {
 }
 
 #[test]
+fn website_icon_account_check_rejects_mismatched_identity_without_network_access() {
+    let fixture = ssh_key_engine_fixture("website-icons");
+    let url = fixture.server.uri();
+    let matches = |server: &str, device: &str| {
+        fixture.engine.matches_website_icon_account(
+            server.to_owned(),
+            "ssh@example.com".to_owned(),
+            "user-ssh-1".to_owned(),
+            device.to_owned(),
+        )
+    };
+    let request_count = || {
+        fixture
+            .rt
+            .block_on(fixture.server.received_requests())
+            .unwrap()
+            .len()
+    };
+    let before = request_count();
+    assert!(matches(&url, "device-ssh"));
+    assert!(!matches(&url, "other-device"));
+    assert!(!matches("https://other.invalid", "device-ssh"));
+    assert!(!matches("https://user@other.invalid", "device-ssh"));
+    fixture.engine.lock().unwrap();
+    assert!(!matches(&url, "device-ssh"));
+    assert_eq!(request_count(), before);
+}
+
+#[test]
 fn ssh_private_key_is_returned_only_while_unlocked_in_the_expected_session() {
     let fixture = ssh_key_engine_fixture("ssh-private-key");
     let engine = &fixture.engine;
