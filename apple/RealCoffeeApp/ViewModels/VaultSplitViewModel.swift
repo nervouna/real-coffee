@@ -224,7 +224,7 @@ final class VaultSplitViewModel {
         let id = UUID()
         let context: DetailTarget
         let fieldId: String
-        let timestampSecs: UInt64
+        let timestampSecs: UInt64?
     }
 
     private struct RevealedSshKey {
@@ -319,47 +319,102 @@ final class VaultSplitViewModel {
         showInLargeType(field, of: item, store: store)
     }
 
-    func presentedLargeType(store: VaultStore) -> LargeTypeValue? {
-        guard let largeType,
-              isRevealed(largeType.context, store: store),
+    private func selectedLargeTypeEntry(
+        in store: VaultStore,
+        startingAt field: LargeTypeField? = nil
+    ) -> (target: DetailTarget, fieldId: String)? {
+        guard let selectedItemId,
+              let target = detailTarget(for: selectedItemId, store: store),
+              isRevealed(target, store: store),
               let item = selectedItem(in: store),
-              let field = largeTypeField(id: largeType.fieldId, of: item)
-        else {
-            return nil
-        }
-        let value: String
-        switch field.source {
-        case .value(let text):
-            value = text
-        case .totp:
-            guard let code = try? store.totpCode(for: item, timestampSecs: largeType.timestampSecs) else {
-                return nil
-            }
-            value = code.code
-        }
-        return LargeTypeValue(label: field.label, value: value)
+              let selection = LargeTypePresentation(item: item, startingAt: field?.id, store: store)
+        else { return nil }
+        if let field, selection.current != field { return nil }
+        return (target, selection.current.id)
     }
 
-    var largeTypePresentationId: UUID? {
-        largeType?.id
+    func canShowSelectedItemInLargeType(store: VaultStore) -> Bool {
+        selectedLargeTypeEntry(in: store) != nil
+    }
+
+    func showSelectedItemInLargeType(store: VaultStore) {
+        guard let entry = selectedLargeTypeEntry(in: store) else { return }
+        largeType = PresentedLargeType(context: entry.target, fieldId: entry.fieldId, timestampSecs: nil)
     }
 
     func showInLargeType(
         _ field: LargeTypeField,
         of item: FfiVaultItem,
         store: VaultStore,
-        timestampSecs: UInt64 = UInt64(Date().timeIntervalSince1970)
+        timestampSecs: UInt64? = nil
     ) {
-        guard store.itemVersion(matching: item) != nil else { return }
+        guard let version = store.itemVersion(matching: item) else { return }
         if selectedItemId != item.id {
-            selectedItemId = item.id
+            if Self.requiresReprompt(item) {
+                selectedItemId = item.id
+            }
+            return
         }
-        largeType = nil
-        guard let target = detailTarget(for: item.id, store: store),
-              isRevealed(target, store: store),
-              largeTypeField(id: field.id, of: item) == field
+        guard let entry = selectedLargeTypeEntry(in: store, startingAt: field),
+              entry.target.version == version
         else { return }
-        largeType = PresentedLargeType(context: target, fieldId: field.id, timestampSecs: timestampSecs)
+        largeType = PresentedLargeType(context: entry.target, fieldId: entry.fieldId, timestampSecs: timestampSecs)
+    }
+
+    var largeTypePresentationId: UUID? {
+        largeType?.id
+    }
+
+    private func currentLargeType(in store: VaultStore) -> (presentation: PresentedLargeType, item: FfiVaultItem)? {
+        guard let largeType,
+              isRevealed(largeType.context, store: store),
+              let item = selectedItem(in: store)
+        else { return nil }
+        return (largeType, item)
+    }
+
+    func activeLargeTypeSelection(store: VaultStore) -> LargeTypePresentation? {
+        guard let (presentation, item) = currentLargeType(in: store) else { return nil }
+        return LargeTypePresentation(item: item, startingAt: presentation.fieldId, store: store)
+    }
+
+    func presentedLargeType(store: VaultStore, timestampSecs: UInt64? = nil) -> LargeTypeValue? {
+        guard let (presentation, item) = currentLargeType(in: store),
+              let field = LargeTypePresentation.orderedField(id: presentation.fieldId, of: item)
+        else { return nil }
+        let value: String?
+        switch field {
+        case .username, .keyID:
+            value = item.login?.username
+        case .password, .credential:
+            value = item.login?.password
+        case .totp:
+            let time = timestampSecs ?? presentation.timestampSecs
+            value = try? store.totpCode(for: item, timestampSecs: time)?.code
+        case .cardholder:
+            value = item.card?.cardholderName
+        case .cardNumber:
+            value = item.card?.number
+        case .expiration:
+            value = [item.card?.expMonth, item.card?.expYear]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: " / ")
+        case .securityCode:
+            value = item.card?.code
+        case .ssn:
+            value = item.identity?.ssn
+        case .passport:
+            value = item.identity?.passportNumber
+        case .license:
+            value = item.identity?.licenseNumber
+        case .hidden(let index, _):
+            let fields = ApiCredentialPresentation.detailFields(of: item)
+            guard fields.indices.contains(index), fields[index].fieldType == .hidden else { return nil }
+            value = fields[index].value
+        }
+        guard let value, !value.isEmpty else { return nil }
+        return LargeTypeValue(label: field.label, value: value)
     }
 
     func dismissLargeType() {
