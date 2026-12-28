@@ -587,6 +587,7 @@ class LiveResultsTests(unittest.TestCase):
         messages = []
         self.assertTrue(live.complete("private prefix\n" + passing_output() + "\nprivate suffix", messages.append))
         self.assertEqual(len(messages), 6)
+        self.assertIn(f"apple_seed_e2e/{live.SEED} passed", messages)
         for case in live.KIT_LIVE_CASES:
             self.assertIn(f"{case} passed", messages)
         self.assertNotIn("private", "\n".join(messages))
@@ -595,6 +596,46 @@ class LiveResultsTests(unittest.TestCase):
         output = passing_output().replace("1 second.", "0.001 seconds.")
         output = output.replace("✔", "\x1b[32m✔\x1b[0m")
         self.assertTrue(live.complete(output, lambda _: None))
+
+    def test_plain_and_apple_markers_preserve_all_six_verified_results(self):
+        expected = [f"apple_seed_e2e/{live.SEED} passed"]
+        expected.extend(f"{case} passed" for case in sorted(live.KIT_LIVE_CASES))
+        for start, passed in (("", ""), ("􀟈 ", "􁁛 ")):
+            with self.subTest(start=start):
+                output = passing_output().replace("◇ ", start).replace("✔ ", passed)
+                output = output.replace("1 second.", "<0.001 seconds.")
+                messages = []
+                self.assertTrue(live.complete(output, messages.append))
+                self.assertEqual(messages, expected)
+
+    def test_ambiguous_swift_events_cannot_produce_individual_success(self):
+        output = passing_output()
+        case = "VaultStoreLiveWriteTests/createdItemReachesTheServer()"
+        name = case.split("/")[1]
+        start = f"◇ Test {name} started."
+        passed = f"✔ Test {name} passed after 1 second."
+        for label, extra in (
+            ("duplicate start", start),
+            ("duplicate pass", passed),
+            ("skip", f"➜ Test {name} skipped."),
+            ("failure", f"Test {name} failed after 1 second."),
+            ("issue", f"Test {name} recorded an issue at private location"),
+            ("external start", f"private diagnostic: {start}"),
+            ("external pass", f"private diagnostic: {passed}"),
+        ):
+            for position, invalid in (
+                ("inside", output.replace(start, f"{start}\n{extra}")),
+                ("before", f"{extra}\n{output}"),
+                ("after", f"{output}\n{extra}"),
+            ):
+                with self.subTest(event=label, position=position):
+                    messages = []
+                    self.assertFalse(live.complete(invalid, messages.append))
+                    self.assertIn(f"apple_seed_e2e/{live.SEED} passed", messages)
+                    self.assertIn(f"{case} missing or failed", messages)
+                    for required in live.KIT_LIVE_CASES:
+                        self.assertNotIn(f"{required} passed", messages)
+                    self.assertNotIn("private", "\n".join(messages))
 
     def test_duplicate_pass_does_not_report_the_required_case_as_passed(self):
         case = "VaultStoreLiveWriteTests/createdItemReachesTheServer()"
@@ -623,6 +664,7 @@ class LiveResultsTests(unittest.TestCase):
         ):
             messages = []
             self.assertFalse(live.complete(invalid, messages.append))
+            self.assertNotIn(f"VaultStoreLiveWriteTests/{write} passed", messages)
             self.assertNotIn("private", "\n".join(messages))
 
     def test_incomplete_or_contradictory_live_results_never_pass(self):

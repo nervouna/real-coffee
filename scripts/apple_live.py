@@ -464,17 +464,17 @@ def complete(output, emit):
     emit(f"apple_seed_e2e/{SEED} passed" if valid else "apple_seed_e2e missing or failed")
     cases, swift_valid = swift_results(output)
     names = re.findall(r"\bTest (?!run with )(.+?) passed after ", output)
+    counts = re.findall(r"\bTest run with (\d+) tests in (\d+) suites passed\b", output)
+    if (len(names) != len(KIT_LIVE_CASES) or counts != [(str(len(KIT_LIVE_CASES)), str(len(SUITES)))]
+            or re.search(r"✘|\b(?:Test|Suite) .+ (?:skipped|failed|recorded an issue)\b", output)):
+        swift_valid = False
     for case in sorted(KIT_LIVE_CASES):
         _, name = case.split("/")
-        if cases.count(case) == 1 and names.count(name) == 1:
+        if swift_valid and cases.count(case) == 1 and names.count(name) == 1:
             emit(f"{case} passed")
         else:
             emit(f"{case} missing or failed")
             valid = False
-    counts = re.findall(r"\bTest run with (\d+) tests in (\d+) suites passed\b", output)
-    if (len(names) != len(KIT_LIVE_CASES) or counts != [(str(len(KIT_LIVE_CASES)), str(len(SUITES)))]
-            or re.search(r"✘|\b(?:Test|Suite) .+ (?:skipped|failed|recorded an issue)\b", output)):
-        return False
     return valid and swift_valid
 
 
