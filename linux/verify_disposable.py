@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from fixture_client import TESTS, require
+from fixture_client import TESTS, Failure, require, stage_outcome
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vw_docker import IMAGE, docker, remaining
@@ -172,11 +172,27 @@ def interrupt_server(server, client):
     raise TimeoutError
 
 
+def report_client_failure(result):
+    diagnostics = result.stderr.splitlines()
+    reasons = [failure.value for failure in Failure if failure.value.encode() in diagnostics]
+    if reasons:
+        for reason in reasons:
+            print(reason)
+    elif result.returncode:
+        print("Disposable client exited without a test diagnostic")
+    else:
+        print(Failure.EVIDENCE.value)
+
+
 def verify_client(client, mode):
-    result = subprocess.run(
-        ["docker", "start", "--attach", client], stdin=subprocess.DEVNULL,
-        capture_output=True, timeout=360,
-    )
+    try:
+        result = subprocess.run(
+            ["docker", "start", "--attach", client], stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=360,
+        )
+    except subprocess.TimeoutExpired:
+        print("Disposable client timed out")
+        raise
     lines = result.stdout.decode(errors="replace").splitlines()
     expected = []
     if mode == "foreign":
@@ -184,9 +200,15 @@ def verify_client(client, mode):
     else:
         expected.append("Disabled session and ambient proxies rejected")
         for name, stages in TESTS.items():
-            expected.extend(f"{stage} passed" for stage in stages)
+            if name == "stale_gtk_replies":
+                expected.append("Private Weston desktop shell ready")
+            expected.append(f"{name} private display and bus ready")
+            expected.extend(stage_outcome(name, stage) for stage in stages)
+            expected.append(f"{name} private display responded after client exit")
             expected.append(f"{name} passed")
         expected.append("Fixture compositor stopped")
+    if result.returncode or lines != expected:
+        report_client_failure(result)
     for line in expected:
         if lines.count(line) != 1:
             print(f"Missing outcome: {line}")

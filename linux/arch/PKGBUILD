@@ -1,0 +1,23 @@
+pkgname=real-coffee-prototype
+pkgver=0.1.0.r${SOURCE_DATE_EPOCH:?}.g${RC_REVISION:0:12}
+pkgrel=${RC_PKGREL:-1}
+pkgdesc='Signed-out GTK prototype for Wayland'
+arch=(x86_64)
+url="https://github.com/nervouna/real-coffee/tree/${RC_REVISION:?}"
+license=(MIT)
+depends=(adwaita-icon-theme glib2 glibc 'gtk4>=1:4.12' libgcc pango)
+makedepends=(rust)
+options=(!debug)
+source=(source.tar)
+sha256sums=("${RC_SOURCE_SHA256:?}")
+
+build() {
+    cd "$srcdir/linux"
+    cargo build --release --frozen --no-default-features --bin real-coffee-linux
+}
+
+package() {
+    cd "$srcdir/linux"
+    install -Dm755 target/release/real-coffee-linux "$pkgdir/usr/bin/$pkgname"
+    install -Dm644 arch/io.damao.realcoffee.desktop "$pkgdir/usr/share/applications/io.damao.realcoffee.desktop"
+}
