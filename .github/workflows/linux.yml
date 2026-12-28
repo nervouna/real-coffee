@@ -10,6 +10,7 @@ on:
       - "rustfmt.toml"
       - "scripts/deadline"
       - "scripts/hosted.py"
+      - "scripts/vw_docker.py"
       - ".github/workflows/linux.yml"
   push:
     branches: [main]
@@ -21,6 +22,7 @@ on:
       - "rustfmt.toml"
       - "scripts/deadline"
       - "scripts/hosted.py"
+      - "scripts/vw_docker.py"
       - ".github/workflows/linux.yml"
 
 permissions:
@@ -80,6 +82,13 @@ jobs:
               result=$status
             fi
           done
+          if [[ "$result" == 0 ]]; then
+            echo "Checking the isolated disposable login"
+            cargo clippy --manifest-path linux/Cargo.toml --locked --features disposable --all-targets --message-format short -- -D warnings
+            cargo build --manifest-path linux/Cargo.toml --locked --features disposable --bin real-coffee-linux --message-format short
+            cargo test --manifest-path linux/Cargo.toml --locked --features disposable --bin real-coffee-linux --no-run --message-format=json > "$root/tests.jsonl"
+            ./scripts/deadline 900 -- python3 -Bu linux/verify_disposable.py
+          fi
           rm -rf -- "$root"
           test ! -e "$root"
           echo "Private Wayland sessions and build directory removed"

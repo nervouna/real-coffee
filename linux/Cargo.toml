@@ -7,9 +7,17 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+disposable = ["rc-core/native", "dep:tokio", "dep:reqwest", "dep:getrandom", "dep:serde", "dep:serde_json"]
+
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 rc-core = { path = "../crates/rc-core", default-features = false }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
+getrandom = { version = "0.4", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"
