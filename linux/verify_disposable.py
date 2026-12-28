@@ -202,6 +202,7 @@ def verify_client(client, mode):
         for name, stages in TESTS.items():
             expected.append(f"{name} private display and bus ready")
             expected.extend(stage_outcome(name, stage) for stage in stages)
+            expected.append(f"{name} private display responded after client exit")
             expected.append(f"{name} passed")
         expected.append("Fixture compositor stopped")
     if result.returncode or lines != expected:

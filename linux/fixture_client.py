@@ -1,6 +1,7 @@
 import os
 import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -47,9 +48,18 @@ class Failure(Enum):
     SERVER = "Disposable server readiness timed out"
     BUS = "Private session bus unavailable"
     DISPLAY = "Private Weston display unavailable"
+    DISPLAY_PROBE = "Private Weston failed the post-client display check"
+    DISPLAY_EXIT = "Private Weston exited before shutdown"
+    DISPLAY_SIGNAL = "Private Weston was terminated by a signal before shutdown"
+    DISPLAY_STOP = "Private Weston shutdown failed"
+    DISPLAY_STOP_SIGNAL = "Private Weston received an unexpected signal during shutdown"
+    DISPLAY_STOP_TIMEOUT = "Private Weston shutdown timed out"
     TIMEOUT = "Disposable command timed out"
     INTERRUPTED = "Disposable test was interrupted"
     WAYLAND = "Disposable GTK Wayland initialization failed"
+    SURFACE = "Disposable GTK window surface unavailable"
+    FRAME = "Disposable GTK frame did not complete"
+    CLOSE = "Disposable GTK window surface did not close"
     REGISTRATION = "Disposable GTK application registration failed"
     RUNTIME = "Disposable runtime initialization failed"
     RUST = "Disposable Rust test returned another named error"
@@ -93,6 +103,9 @@ def failure_kind(result):
         return Failure.INTERRUPTED
     errors = {
         b'Error: "Wayland startup failed"': Failure.WAYLAND,
+        b'Error: "Window surface unavailable"': Failure.SURFACE,
+        b'Error: "Window frame did not complete"': Failure.FRAME,
+        b'Error: "Window surface did not close"': Failure.CLOSE,
         b'Error: "GTK unavailable"': Failure.REGISTRATION,
         b'Error: "Runtime unavailable"': Failure.RUNTIME,
         b'Error: "Widget did not settle"': Failure.UI,
@@ -131,6 +144,9 @@ def test_case(name, stages, environment):
     except RuntimeError:
         print(failure_kind(result).value, file=sys.stderr)
         raise
+    finally:
+        check_display(environment, time.monotonic() + 10, Failure.DISPLAY_PROBE)
+        print(f"{name} private display responded after client exit")
 
 
 def interrupt_fixture(environment):
@@ -147,6 +163,27 @@ def interrupt_fixture(environment):
         finally:
             if client.poll() is None:
                 client.kill()
+
+
+def stop_service(child, failure):
+    status = child.poll()
+    if status is not None:
+        if failure is Failure.DISPLAY:
+            failure = Failure.DISPLAY_SIGNAL if status < 0 else Failure.DISPLAY_EXIT
+        print(failure.value, file=sys.stderr)
+        raise RuntimeError("Private service exited before shutdown")
+    try:
+        child.terminate()
+        status = child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        if failure is Failure.DISPLAY:
+            failure = Failure.DISPLAY_STOP_TIMEOUT
+        print(failure.value, file=sys.stderr)
+        child.kill()
+        raise
+    if failure is Failure.DISPLAY:
+        failure = Failure.DISPLAY_STOP_SIGNAL if status < 0 else Failure.DISPLAY_STOP
+    require(status in (0, -signal.SIGTERM), failure)
 
 
 @contextmanager
@@ -166,16 +203,8 @@ def service(command, address, environment, deadline, failure):
                 time.sleep(0.05)
             require(not address.is_symlink() and child.poll() is None, failure)
             yield
-            require(child.poll() is None, failure)
         finally:
-            child.terminate()
-            try:
-                status = child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                print(failure.value, file=sys.stderr)
-                raise
-            require(status in (0, -15), failure)
+            stop_service(child, failure)
 
 
 def probe(command, environment, deadline, failure):
@@ -190,6 +219,14 @@ def probe(command, environment, deadline, failure):
         raise
     require(result.returncode == 0, failure)
     return result.stdout
+
+
+def check_display(environment, deadline, failure):
+    address = Path(environment["XDG_RUNTIME_DIR"]) / environment["WAYLAND_DISPLAY"]
+    require(address.is_socket() and not address.is_symlink(), failure)
+    protocols = probe(["wayland-info"], environment, deadline, failure)
+    for protocol in (b"wl_compositor", b"wl_output", b"xdg_wm_base"):
+        require(protocol in protocols, failure)
 
 
 @contextmanager
@@ -211,9 +248,7 @@ def private_desktop(root):
             )
             with service(weston, socket_path, environment, deadline, Failure.DISPLAY):
                 environment["WAYLAND_DISPLAY"] = socket_path.name
-                protocols = probe(["wayland-info"], environment, deadline, Failure.DISPLAY)
-                for protocol in (b"wl_compositor", b"wl_output", b"xdg_wm_base"):
-                    require(protocol in protocols, Failure.DISPLAY)
+                check_display(environment, deadline, Failure.DISPLAY)
                 yield environment
     require(not Path(directory).exists())
 
