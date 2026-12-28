@@ -88,6 +88,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         func firstGesture(to target: Int) -> Gesture {
             self == .slider && target == setting.range.lowerBound ? .adjustMinimum : .edgeDrag
         }
+
+        func dragVelocity(for gesture: Gesture) -> XCUIGestureVelocity {
+            self == .slider && gesture == .wideDrag ? .slow : .fast
+        }
     }
 
     private enum Setting: String {
@@ -269,7 +273,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             (slider.minY - output.header, number.minY - output.header, slider.height)
         }
 
-        func moveSlider(in app: XCUIApplication, to target: Int, gesture: Gesture) {
+        func moveSlider(in app: XCUIApplication, to target: Int, gesture: Gesture, scenario: EndpointCase) {
             let range = setting.range
             XCTAssertTrue(target == range.lowerBound || target == range.upperBound)
             let track = slider.insetBy(dx: slider.height / 2, dy: 0)
@@ -289,7 +293,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             let edgeX = target == range.upperBound ? bounds.maxX : bounds.minX
             let thumb = app.coordinate(withNormalizedOffset: output.coordinateOffset(x: thumbX, y: slider.midY))
             let edge = thumb.withOffset(CGVector(dx: edgeX - thumbX, dy: 0))
-            thumb.press(forDuration: 0.1, thenDragTo: edge, withVelocity: .fast, thenHoldForDuration: 0.1)
+            let velocity = scenario.dragVelocity(for: gesture)
+            thumb.press(forDuration: 0.1, thenDragTo: edge, withVelocity: velocity, thenHoldForDuration: 0.1)
         }
     }
 
@@ -319,14 +324,14 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         }
 
         let first = scenario.firstGesture(to: target)
-        initial.moveSlider(in: app, to: target, gesture: first)
+        initial.moveSlider(in: app, to: target, gesture: first, scenario: scenario)
         recordPhase("\(phase) measure")
         var layout = try SliderLayout(GeneratorSnapshot(app), setting: initial.setting)
         recordMovement(first, from: initial.value, to: layout.value)
         if let correction = initial.setting.correction(from: layout.value, to: target) {
             recordPhase("\(phase) correct")
             let before = layout.value
-            layout.moveSlider(in: app, to: target, gesture: correction)
+            layout.moveSlider(in: app, to: target, gesture: correction, scenario: scenario)
             recordPhase("\(phase) remeasure")
             layout = try SliderLayout(GeneratorSnapshot(app), setting: initial.setting)
             recordMovement(correction, from: before, to: layout.value)
@@ -344,6 +349,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             XCTAssertEqual(EndpointCase.length.firstGesture(to: 128), .edgeDrag)
             XCTAssertEqual(EndpointCase.passphrase.firstGesture(to: 3), .edgeDrag)
             XCTAssertEqual(EndpointCase.passphrase.firstGesture(to: 20), .edgeDrag)
+            for scenario in [EndpointCase.length, .passphrase] {
+                XCTAssertEqual(scenario.dragVelocity(for: .edgeDrag), .fast)
+                XCTAssertEqual(scenario.dragVelocity(for: .wideDrag), .fast)
+            }
             for setting in [Setting.length, .words] {
                 let minimum = setting.range.lowerBound
                 let maximum = setting.range.upperBound
@@ -417,6 +426,10 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             XCTAssertEqual(sweep.firstGesture(to: 8), .adjustMinimum)
             XCTAssertNil(sweep.setting.correction(from: 8, to: 8))
             XCTAssertEqual(sweep.setting.correction(from: 9, to: 8), .wideDrag)
+            XCTAssertEqual(sweep.setting.correction(from: 128, to: 8), .wideDrag)
+            XCTAssertEqual(sweep.dragVelocity(for: .wideDrag), .slow)
+            XCTAssertEqual(sweep.firstGesture(to: 128), .edgeDrag)
+            XCTAssertEqual(sweep.dragVelocity(for: .edgeDrag), .fast)
         }
         try launchGenerator("slider controls")
         recordPhase("slider discover")
