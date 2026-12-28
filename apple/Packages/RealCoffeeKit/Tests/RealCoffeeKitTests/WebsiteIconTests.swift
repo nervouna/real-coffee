@@ -62,7 +62,8 @@ private struct IconFixture {
 
     func signIn() async throws {
         try await shared.signIn(store)
-        engine.websiteIconAccount = try #require(store.keychainStore.loadAccountMetadata())
+        let metadata = try store.keychainStore.loadAccountMetadata()
+        engine.websiteIconAccount = try #require(metadata)
     }
 }
 
@@ -407,7 +408,8 @@ struct WebsiteIconTests {
         try await fixture.shared.signIn(store)
         #expect(await store.websiteIcon(for: store.itemVersion(matching: items[0])) == nil)
         #expect(fixture.server.requests.isEmpty)
-        let original = try #require(store.keychainStore.loadAccountMetadata())
+        let metadata = try store.keychainStore.loadAccountMetadata()
+        let original = try #require(metadata)
         fixture.engine.websiteIconAccount = original
         let gate = AsyncGate()
         fixture.server.gate = gate
@@ -602,7 +604,8 @@ struct WebsiteIconTests {
                     email: "bob@example.com",
                     masterPassword: fixture.engine.expectedMasterPassword
                 )
-                fixture.engine.websiteIconAccount = try #require(store.keychainStore.loadAccountMetadata())
+                let metadata = try store.keychainStore.loadAccountMetadata()
+                fixture.engine.websiteIconAccount = try #require(metadata)
             case .sharedPreference:
                 let peer = fixture.shared.makeStore(notifier: notifier)
                 peer.showWebsiteIcons = false

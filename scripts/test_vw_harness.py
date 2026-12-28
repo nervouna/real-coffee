@@ -206,11 +206,19 @@ class DockerIsolationTests(unittest.TestCase):
         icon = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         )
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / "hit.invalid.png"
-            source.write_bytes(icon)
-            vw_docker.docker("exec", cid, "mkdir", "-p", "/data/icon_cache")
-            vw_docker.docker("cp", str(source), f"{cid}:/data/icon_cache/hit.invalid.png")
+        seed = (
+            'test "$DISABLE_ICON_DOWNLOAD" = true\n'
+            "mkdir -p /data/icon_cache\n"
+            "cat > /data/icon_cache/hit.invalid.png\n"
+            'head -c "$1" /data/icon_cache/hit.invalid.png'
+        )
+        result = subprocess.run(
+            ["docker", "exec", "-i", cid, "/bin/sh", "-ec", seed, "seed-icon", str(len(icon) + 1)],
+            input=icon, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10,
+        )
+        self.assertTrue(self.server.container_id() == cid)
+        self.assertTrue(self.server.running(cid))
+        self.assertTrue(result.stdout == icon)
 
         def get(path):
             self.assertTrue(self.server.running(cid))
@@ -323,6 +331,26 @@ class DockerIsolationTests(unittest.TestCase):
 
 
 class LiveEvidenceTests(unittest.TestCase):
+    def test_icon_failure_location_is_limited_to_the_named_test(self):
+        name = "test_internal_icon_hit_and_fallback_with_downloads_disabled"
+        line = Path(__file__).read_text().splitlines().index(f"    def {name}(self):") + 2
+        result = f"{name} (test_vw_harness.DockerIsolationTests.{name}) ... ERROR\n"
+        frame = f'  File "/private-path/test_vw_harness.py", line {line}, in {name}\n'
+        expected = f"Icon fixture failed at line {line}"
+        for detail, locations in (
+            (frame, [expected]),
+            (frame + frame, []),
+            (frame.replace(name, "unrelated"), []),
+            (frame.replace(str(line), "1"), []),
+            (frame.replace(str(line), "99999"), []),
+            (frame.replace("test_vw_harness.py", "other.py"), []),
+        ):
+            messages = []
+            output = result + detail + "private-result\n"
+            self.assertFalse(vw_hosted.complete("harness", output, messages.append))
+            self.assertEqual([m for m in messages if m.startswith("Icon fixture")], locations)
+            self.assertNotIn("private-", "\n".join(messages))
+
     def test_live_evidence_requires_each_case_and_excludes_raw_details(self):
         lines = [f"test {case} ... ok" for case in vw_hosted.CORE]
         lines.extend([
