@@ -1,10 +1,13 @@
 """Tests for bin/context-diet. Run: python3 -m unittest discover -s tests (Python 3.9+, git)."""
 
 import contextlib
+import fcntl
 import io
 import json
 import os
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,6 +16,7 @@ import unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "context-diet"
 _loader = SourceFileLoader("context_diet", str(SCRIPT))
@@ -302,6 +306,121 @@ class Transcripts(unittest.TestCase):
             self.assertFalse((root / "run.sh").is_symlink())
             self.assertEqual((root / "run.sh").read_text(), "probe\n")
             self.assertEqual((outside / "keep.sh").read_text(), "outside\n")
+
+
+class RunnerTimeout(Fixture):
+    def test_ignored_sigchld_is_rejected_before_launch(self):
+        script = textwrap.dedent("""
+            import runpy
+            import signal
+            import sys
+            from concurrent.futures import ThreadPoolExecutor
+
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+            execute = runpy.run_path(sys.argv[1])["execute"]
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(execute, "touch started", ".", "runner.log", 5).result()
+            """)
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(SCRIPT)],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertFalse((self.repo / "started").exists())
+        self.assertFalse((self.repo / "runner.log").exists())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SIGCHLD is ignored", result.stderr)
+
+    def test_shell_exit_does_not_leave_a_writer_in_the_checkout(self):
+        write(self.tmp / "writer.py", """
+            import fcntl
+            import signal
+            from pathlib import Path
+
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            with open("../ready", "w") as ready:
+                fcntl.flock(ready, fcntl.LOCK_EX)
+                print("ready", file=ready, flush=True)
+                with open("../release") as release:
+                    fcntl.flock(release, fcntl.LOCK_SH)
+                Path("late").touch()
+            """)
+        command = f"trap 'exit 23' TERM; {shlex.quote(sys.executable)} ../writer.py & wait"
+        with (self.tmp / "release").open("w") as release:
+            fcntl.flock(release, fcntl.LOCK_EX)
+            result = cd.execute(command, self.repo, self.tmp / "runner.log", timeout=1)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["exit"], 23)
+        with (self.tmp / "ready").open() as ready:
+            fcntl.flock(ready, fcntl.LOCK_SH)
+            self.assertEqual(ready.read(), "ready\n")
+        self.assertFalse((self.repo / "late").exists())
+
+
+class LinuxRunnerCleanup(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.proc = Path(directory.name)
+        self.mounts = self.proc / "self/mountinfo"
+        write(self.mounts, "22 21 0:20 / /proc rw - proc proc rw\n")
+        self.member(101)
+
+    def member(self, pid, state="Z", threads=1):
+        stat = f"{pid} (worker ) with spaces) {state} 1 100 100 " + "0 " * 13 + f"{threads} 0 42\n"
+        write(self.proc / str(pid) / "stat", stat)
+
+    def stop(self, snapshots=None, groups=None):
+        runner = mock.Mock(pid=100)
+        runner.wait.return_value = 23
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch.object(cd, "sys", platform="linux"))
+            patches.enter_context(mock.patch.object(cd, "Path", return_value=self.proc))
+            clock = patches.enter_context(mock.patch.object(cd, "time"))
+            system = patches.enter_context(mock.patch.object(cd, "os", wraps=os))
+            clock.monotonic.side_effect = [0, 11, 12, 23]
+            system.killpg.return_value = None
+            system.getpgid.return_value = runner.pid
+            system.getpgid.side_effect = groups
+            system.readlink.return_value = str(os.getpid())
+            system.listdir.side_effect = snapshots
+            code = cd.stop_timed_out_runner(runner)
+            signals = [call.args[1] for call in system.killpg.call_args_list if call.args[1]]
+            self.assertEqual(signals, [signal.SIGTERM, signal.SIGKILL])
+            return code
+
+    def test_nonreaping_pid_one_leaves_only_zombies(self):
+        self.member(102)
+        self.assertEqual(self.stop(), 23)
+
+    def test_unrelated_process_disappears_during_inspection(self):
+        snapshots = [["99", "101"], ["101"]]
+        self.assertEqual(self.stop(snapshots, [ProcessLookupError(), 100, 100]), 23)
+
+    def test_live_threads_or_unknown_members_block_collection(self):
+        for state, threads in (("S", 1), ("T", 1), ("Z", 2)):
+            with self.subTest(state=state, threads=threads):
+                self.member(102, state, threads)
+                with self.assertRaises(TimeoutError):
+                    self.stop()
+        write(self.proc / "102/stat", "102 (truncated) Z 1 100")
+        with self.assertRaises(TimeoutError):
+            self.stop()
+
+    def test_incomplete_or_changing_membership_blocks_collection(self):
+        with self.assertRaises(TimeoutError):
+            self.stop([["101"], ["101", "102"]])
+        with self.assertRaises(TimeoutError):
+            self.stop([[]])
+        with self.assertRaises(TimeoutError):
+            self.stop(groups=[PermissionError()])
+        with self.assertRaises(TimeoutError):
+            self.stop([["101", "102"]])
+        write(self.mounts, "22 21 0:20 / /proc rw - proc proc rw,hidepid=2\n")
+        with self.assertRaises(TimeoutError):
+            self.stop()
 
 
 class Rule(unittest.TestCase):

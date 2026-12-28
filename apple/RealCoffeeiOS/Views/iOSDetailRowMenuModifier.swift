@@ -1,18 +1,50 @@
 import SwiftUI
 
+extension iOSDetailRowMenu {
+    @MainActor
+    func visibleValue(_ displayed: @autoclosure () -> String, access: VaultDetailAccess?) -> String? {
+        guard access?.canReadFields == true, !isSecret || isRevealed else { return nil }
+        return displayed()
+    }
+}
+
 struct iOSDetailRowMenuHandlers {
     var copy: () -> Void
     var toggleReveal: (() -> Void)?
     var showInLargeType: (() -> Void)?
+
+    @MainActor
+    func perform(
+        _ action: iOSDetailRowMenu.Action,
+        menu: iOSDetailRowMenu,
+        access: VaultDetailAccess?,
+        openURL: (URL) -> Void
+    ) {
+        guard access?.canReadFields == true, menu.action(action) != nil else { return }
+        switch action {
+        case .open:
+            if let url = menu.openURL {
+                openURL(url)
+            }
+        case .copy:
+            copy()
+        case .reveal, .hide:
+            toggleReveal?()
+        case .showInLargeType:
+            showInLargeType?()
+        }
+    }
 }
 
 private struct iOSDetailRowMenuModifier: ViewModifier {
+    @Environment(\.detailAccess) private var access
     let menu: iOSDetailRowMenu
     let handlers: iOSDetailRowMenuHandlers
     @Environment(\.openURL) private var openURL
 
     func body(content: Content) -> some View {
         content
+            .accessibilityHidden(access?.canReadFields != true)
             .contextMenu {
                 ForEach(menu.actions, id: \.self) { action in
                     Button(action.title, systemImage: action.systemImage) {
@@ -27,18 +59,8 @@ private struct iOSDetailRowMenuModifier: ViewModifier {
     }
 
     private func perform(_ action: iOSDetailRowMenu.Action) {
-        switch action {
-        case .open:
-            if let url = menu.openURL {
-                openURL(url)
-            }
-        case .copy:
-            handlers.copy()
-        case .reveal, .hide:
-            handlers.toggleReveal?()
-        case .showInLargeType:
-            handlers.showInLargeType?()
-        }
+        guard let access, access.canReadFields else { return }
+        handlers.perform(action, menu: menu, access: access.scope) { openURL($0) }
     }
 }
 
@@ -63,6 +85,7 @@ extension View {
 }
 
 struct iOSDetailRowTap<Content: View>: View {
+    @Environment(\.detailAccess) private var access
     let menu: iOSDetailRowMenu
     let title: String
     let spokenValue: String
@@ -71,7 +94,9 @@ struct iOSDetailRowTap<Content: View>: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        if let action = menu.tapAction {
+        if access?.canReadFields != true {
+            EmptyView()
+        } else if let action = menu.tapAction {
             Button {
                 perform(action)
             } label: {
@@ -91,11 +116,8 @@ struct iOSDetailRowTap<Content: View>: View {
     }
 
     private func perform(_ action: iOSDetailRowMenu.Action) {
-        if action == .open, let url = menu.openURL {
-            openURL(url)
-        } else {
-            handlers.copy()
-        }
+        guard let access, access.canReadFields else { return }
+        handlers.perform(action, menu: menu, access: access.scope) { openURL($0) }
     }
 
     private func hint(for action: iOSDetailRowMenu.Action) -> String {
