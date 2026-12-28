@@ -69,6 +69,8 @@ jobs:
         run: |
           ./scripts/deadline 600 -- "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             "platforms;android-36" "build-tools;36.0.0" "platform-tools" "emulator" "$ANDROID_IMAGE"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpulse0
           "$ANDROID_HOME/emulator/emulator" -version
           "$ANDROID_HOME/platform-tools/adb" version
       - name: Lint and assemble the application and instrumentation APKs
