@@ -48,9 +48,13 @@ class Failure(Enum):
     SERVER = "Disposable server readiness timed out"
     BUS = "Private session bus unavailable"
     DISPLAY = "Private Weston display unavailable"
+    DISPLAY_SHELL = "Private Weston shell did not match the selected mode"
     DISPLAY_PROBE = "Private Weston failed the post-client display check"
     DISPLAY_EXIT = "Private Weston exited before shutdown"
     DISPLAY_SIGNAL = "Private Weston was terminated by a signal before shutdown"
+    DISPLAY_ABORT = "Private Weston received SIGABRT before shutdown"
+    DISPLAY_FAULT = "Private Weston received SIGSEGV before shutdown"
+    DISPLAY_KILL = "Private Weston received SIGKILL before shutdown"
     DISPLAY_STOP = "Private Weston shutdown failed"
     DISPLAY_STOP_SIGNAL = "Private Weston received an unexpected signal during shutdown"
     DISPLAY_STOP_TIMEOUT = "Private Weston shutdown timed out"
@@ -133,7 +137,7 @@ def check_result(name, case, stages, result):
     require(sum(bool(re.fullmatch(summary, line)) for line in stdout) == 1)
 
 
-def test_case(name, stages, environment):
+def test_case(name, stages, environment, *, desktop):
     case = f"disposable::widgets::tests::{name}"
     result = subprocess.run(
         ["/fixture/tests", "--exact", case, "--test-threads=1", "--nocapture"],
@@ -145,7 +149,7 @@ def test_case(name, stages, environment):
         print(failure_kind(result).value, file=sys.stderr)
         raise
     finally:
-        check_display(environment, time.monotonic() + 10, Failure.DISPLAY_PROBE)
+        check_display(environment, time.monotonic() + 10, Failure.DISPLAY_PROBE, desktop=desktop)
         print(f"{name} private display responded after client exit")
 
 
@@ -165,11 +169,21 @@ def interrupt_fixture(environment):
                 client.kill()
 
 
+def early_display_exit(status):
+    if status >= 0:
+        return Failure.DISPLAY_EXIT
+    return {
+        signal.SIGABRT: Failure.DISPLAY_ABORT,
+        signal.SIGSEGV: Failure.DISPLAY_FAULT,
+        signal.SIGKILL: Failure.DISPLAY_KILL,
+    }.get(-status, Failure.DISPLAY_SIGNAL)
+
+
 def stop_service(child, failure):
     status = child.poll()
     if status is not None:
         if failure is Failure.DISPLAY:
-            failure = Failure.DISPLAY_SIGNAL if status < 0 else Failure.DISPLAY_EXIT
+            failure = early_display_exit(status)
         print(failure.value, file=sys.stderr)
         raise RuntimeError("Private service exited before shutdown")
     try:
@@ -221,23 +235,26 @@ def probe(command, environment, deadline, failure):
     return result.stdout
 
 
-def check_display(environment, deadline, failure):
+def check_display(environment, deadline, failure, *, desktop):
     address = Path(environment["XDG_RUNTIME_DIR"]) / environment["WAYLAND_DISPLAY"]
     require(address.is_socket() and not address.is_symlink(), failure)
     protocols = probe(["wayland-info"], environment, deadline, failure)
     for protocol in (b"wl_compositor", b"wl_output", b"xdg_wm_base"):
         require(protocol in protocols, failure)
+    desktop_advertised = b"weston_desktop_shell" in protocols
+    require(desktop_advertised == desktop, Failure.DISPLAY_SHELL)
 
 
 @contextmanager
-def private_desktop(root):
+def private_desktop(root, *, desktop=False):
     with tempfile.TemporaryDirectory(dir=root) as directory:
         bus = Path(directory) / "bus"
         socket_path = Path(directory) / "wayland-1"
         address = f"unix:path={bus}"
         environment = {**os.environ, "XDG_RUNTIME_DIR": directory, "DBUS_SESSION_BUS_ADDRESS": address}
         daemon = ["dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={address}"]
-        weston = ["weston", "--backend=headless", "--renderer=pixman", "--shell=kiosk-shell.so",
+        shell = "desktop-shell.so" if desktop else "kiosk-shell.so"
+        weston = ["weston", "--backend=headless", "--renderer=pixman", f"--shell={shell}",
                   "--no-config", "--socket=wayland-1", "--idle-time=0"]
         deadline = time.monotonic() + 10
         with service(daemon, bus, environment, deadline, Failure.BUS):
@@ -248,7 +265,9 @@ def private_desktop(root):
             )
             with service(weston, socket_path, environment, deadline, Failure.DISPLAY):
                 environment["WAYLAND_DISPLAY"] = socket_path.name
-                check_display(environment, deadline, Failure.DISPLAY)
+                check_display(environment, deadline, Failure.DISPLAY, desktop=desktop)
+                if desktop:
+                    print("Private Weston desktop shell ready")
                 yield environment
     require(not Path(directory).exists())
 
@@ -278,9 +297,10 @@ def run(mode):
         with private_desktop(root) as environment:
             interrupt_fixture(environment)
     for name, stages in TESTS.items():
-        with private_desktop(root) as environment:
+        desktop = name == "stale_gtk_replies"
+        with private_desktop(root, desktop=desktop) as environment:
             print(f"{name} private display and bus ready")
-            test_case(name, stages, environment)
+            test_case(name, stages, environment, desktop=desktop)
         print(f"{name} passed")
     print("Fixture compositor stopped")
 

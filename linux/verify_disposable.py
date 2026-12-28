@@ -200,6 +200,8 @@ def verify_client(client, mode):
     else:
         expected.append("Disabled session and ambient proxies rejected")
         for name, stages in TESTS.items():
+            if name == "stale_gtk_replies":
+                expected.append("Private Weston desktop shell ready")
             expected.append(f"{name} private display and bus ready")
             expected.extend(stage_outcome(name, stage) for stage in stages)
             expected.append(f"{name} private display responded after client exit")
