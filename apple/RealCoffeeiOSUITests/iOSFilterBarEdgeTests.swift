@@ -69,6 +69,12 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTAssertEqual(right, left + 1)
 
         let bounds = bar.frame
+        for frame in [appFrame, bounds, buttons[left].frame, buttons[right].frame] {
+            XCTAssertFalse(frame.isInfinite)
+            XCTAssertTrue(frame.minX.isFinite && frame.maxX.isFinite)
+            XCTAssertTrue(frame.minY.isFinite && frame.maxY.isFinite)
+            XCTAssertTrue(frame.size.width > 0 && frame.size.height > 0)
+        }
         XCTAssertFalse(bounds.isEmpty)
         XCTAssertTrue(appFrame.contains(bounds))
         let loginFrame = buttons[left].frame.intersection(bounds)
@@ -83,12 +89,27 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         let start = (gapMidX - bounds.minX) / bounds.width
         XCTAssertGreaterThan(start, 0.5)
         XCTAssertLessThan(start, 1)
-        let gap = CGVector(
-            dx: (gapMidX - appFrame.minX) / appFrame.width,
-            dy: (bounds.midY - appFrame.minY) / appFrame.height
-        )
-        let dragStart = app.coordinate(withNormalizedOffset: gap)
+
+        let identifier = NSPredicate(format: "identifier == %@", bar.identifier)
+        let scrollers = app.scrollViews.matching(identifier).allElementsBoundByAccessibilityElement
+        XCTAssertEqual(scrollers.count, 1)
+        let scroller = try XCTUnwrap(scrollers.first)
+        XCTAssertTrue(scroller.isHittable)
+        XCTAssertTrue(scroller.isEnabled)
+        XCTAssertTrue(scroller.frame == bounds)
+
+        let dragStart = scroller.coordinate(withNormalizedOffset: CGVector(dx: start, dy: 0.5))
         let dragEnd = dragStart.withOffset(CGVector(dx: -bounds.width / 2, dy: 0))
+        let startPoint = dragStart.screenPoint
+        let endPoint = dragEnd.screenPoint
+        for point in [startPoint, endPoint] {
+            XCTAssertTrue(point.x.isFinite && point.y.isFinite)
+            XCTAssertTrue(bounds.contains(point) && point.y == bounds.midY)
+        }
+        XCTAssertTrue(startPoint.x == bounds.minX + start * bounds.width)
+        XCTAssertTrue(startPoint.x > loginFrame.maxX && startPoint.x < noteFrame.minX)
+        XCTAssertFalse(buttons.contains { $0.frame.contains(startPoint) })
+        XCTAssertTrue(endPoint.x == startPoint.x - bounds.width / 2)
         dragStart.press(forDuration: 0.1, thenDragTo: dragEnd, withVelocity: .slow, thenHoldForDuration: 0.1)
     }
 
