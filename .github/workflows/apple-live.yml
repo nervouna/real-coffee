@@ -1,0 +1,110 @@
+name: Apple live Vaultwarden
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/apple-live.yml"
+      - ".cargo/**"
+      - "Cargo.*"
+      - "crates/rc-core/**"
+      - "crates/rc-ffi/**"
+      - "apple/Packages/RealCoffeeKit/**"
+      - "scripts/apple_live.py"
+      - "scripts/test_apple_live.py"
+      - "scripts/build-apple-rust.sh"
+      - "scripts/deadline"
+      - "scripts/hosted.py"
+      - "scripts/test-e2e.sh"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/apple-live.yml"
+      - ".cargo/**"
+      - "Cargo.*"
+      - "crates/rc-core/**"
+      - "crates/rc-ffi/**"
+      - "apple/Packages/RealCoffeeKit/**"
+      - "scripts/apple_live.py"
+      - "scripts/test_apple_live.py"
+      - "scripts/build-apple-rust.sh"
+      - "scripts/deadline"
+      - "scripts/hosted.py"
+      - "scripts/test-e2e.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-live-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  apple-live:
+    runs-on: macos-26
+    timeout-minutes: 165
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      SERVER_REVISION: 6ed6921cc2b0e03b4d74189574d2a5e71c512e97
+    steps:
+      - uses: actions/checkout@v4
+        id: source
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - uses: actions/checkout@v4
+        with:
+          repository: dani-garcia/vaultwarden
+          ref: ${{ env.SERVER_REVISION }}
+          path: build/apple-live-source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build pinned native SQLite server and exercise Apple live suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 && "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          [[ "$(git -C build/apple-live-source rev-parse HEAD)" == "$SERVER_REVISION" ]]
+          [[ -z "$(git -C build/apple-live-source status --porcelain)" ]]
+          xcodebuild -version
+          rustc --version
+          echo "Vaultwarden 1.37.5 SQLite $SERVER_REVISION"
+          echo "Vaultwarden 1.37.5 SQLite $SERVER_REVISION" >> "$GITHUB_STEP_SUMMARY"
+          root="$(mktemp -d "$RUNNER_TEMP/rc-live.XXXXXXXX")"
+          cleanup() {
+            local status=$?
+            trap - EXIT
+            if rm -rf -- "$root" && [[ ! -e "$root" ]]; then
+              echo "Disposable Apple live workspace removed"
+            else
+              echo "Disposable Apple live workspace cleanup failed"
+              if [[ "$status" == 0 ]]; then status=1; fi
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT TERM HUP
+          mkdir "$root/home" "$root/tmp"
+          openssl="$(brew --prefix openssl@3)"
+          [[ -f "$openssl/include/openssl/ssl.h" ]]
+          ./scripts/deadline 3000 -- env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root/tmp" \
+            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" RUSTUP_TOOLCHAIN=stable DEVELOPER_DIR="$DEVELOPER_DIR" \
+            CARGO_HOME="$root/cargo" CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 OPENSSL_DIR="$openssl" \
+            VW_VERSION=1.37.5 nice -n 15 cargo build --locked --features sqlite --bin vaultwarden \
+            --manifest-path build/apple-live-source/Cargo.toml --target-dir "$root/target"
+          mv "$root/target/debug/vaultwarden" "$root/vaultwarden"
+          rm -rf -- "$root/target" "$root/cargo" "$root/home" "$root/tmp"
+          export RC_APPLE_LIVE_ROOT="$root"
+          ./scripts/deadline 600 -- python3 -m unittest discover -s scripts -p test_apple_live.py -v
+          ./scripts/deadline 5700 -- nice -n 15 python3 scripts/apple_live.py run
+      - name: Confirm current integration and checkout
+        if: always() && steps.source.outcome == 'success'
+        run: |
+          python3 scripts/hosted.py revision
+          test -z "$(git status --porcelain)"
