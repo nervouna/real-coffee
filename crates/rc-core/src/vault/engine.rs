@@ -225,6 +225,31 @@ impl VaultEngine {
         Ok(SessionEpoch(self.read_state()?.session_epoch))
     }
 
+    pub fn matches_website_icon_account(
+        &self,
+        server: &ServerUrl,
+        email: &str,
+        user_id: &str,
+    ) -> Result<bool, CoreError> {
+        let guard = self.read_state()?;
+        let SessionState::Unlocked { account, .. } = &guard.session else {
+            return Ok(false);
+        };
+        if email.trim().is_empty()
+            || user_id.trim().is_empty()
+            || self.client.base_url() != server
+            || account.server_url.as_deref() != Some(server_identity(server).as_str())
+            || account.user_id.as_deref() != Some(user_id)
+            || normalize_email(&account.email) != normalize_email(email)
+        {
+            return Ok(false);
+        }
+        let Some(stored) = self.storage.load_account()? else {
+            return Ok(false);
+        };
+        Ok(same_account(&stored, account) && stored.user_id == account.user_id)
+    }
+
     fn read_state(&self) -> Result<RwLockReadGuard<'_, InnerState>, CoreError> {
         self.state
             .read()

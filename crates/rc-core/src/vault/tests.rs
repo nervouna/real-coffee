@@ -2047,6 +2047,66 @@ fn cached_account_email(engine: &VaultEngine) -> String {
 }
 
 #[tokio::test]
+async fn website_icons_require_the_unlocked_account_client_and_storage_to_agree() {
+    let server = MockServer::start().await;
+    let email = "icons@example.com";
+    let (engine, key) = setup_synced_engine(&server, email, "pw-icons").await;
+    let url = engine.client().base_url();
+    let other = offline_client();
+    let matches = |client: &ServerUrl, email: &str, id: &str| {
+        engine
+            .matches_website_icon_account(client, email, id)
+            .unwrap()
+    };
+    assert!(matches(url, email, "user-42"));
+    assert!(!matches(other.base_url(), email, "user-42"));
+    assert!(!matches(url, "other@example.com", "user-42"));
+    assert!(!matches(url, email, "other-id"));
+
+    let mut stored = engine.storage().load_account().unwrap().unwrap();
+    let reopened_storage = VaultStorage::open_in_memory().unwrap();
+    reopened_storage.save_account(&stored).unwrap();
+    let reopened = VaultEngine::new(reopened_storage, other).unwrap();
+    reopened
+        .unlock_with_user_key(key.to_secret_bytes())
+        .unwrap();
+    assert!(
+        !reopened
+            .matches_website_icon_account(reopened.client().base_url(), email, "user-42")
+            .unwrap()
+    );
+    assert!(
+        !reopened
+            .matches_website_icon_account(url, email, "user-42")
+            .unwrap()
+    );
+
+    engine.lock().unwrap();
+    assert!(!matches(url, email, "user-42"));
+    engine.unlock_with_user_key(key.to_secret_bytes()).unwrap();
+    assert!(matches(url, email, "user-42"));
+    stored.user_id = Some("other-id".to_owned());
+    engine.storage().save_account(&stored).unwrap();
+    assert!(!matches(url, email, "user-42"));
+    stored.user_id = Some("user-42".to_owned());
+    stored.server_url = None;
+    engine.storage().save_account(&stored).unwrap();
+    assert!(!matches(url, email, "user-42"));
+    let legacy = VaultStorage::open_in_memory().unwrap();
+    legacy.save_account(&stored).unwrap();
+    let legacy = VaultEngine::new(legacy, test_client(&server)).unwrap();
+    legacy.unlock_with_user_key(key.to_secret_bytes()).unwrap();
+    assert!(
+        !legacy
+            .matches_website_icon_account(url, email, "user-42")
+            .unwrap()
+    );
+    engine.sign_out().unwrap();
+    assert!(!matches(url, email, "user-42"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn signing_in_a_different_account_clears_the_previous_cache_with_the_new_account() {
     let server = MockServer::start().await;
     let (engine, _alice_key) =
