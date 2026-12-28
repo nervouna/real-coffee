@@ -38,7 +38,8 @@ generate() {
     mkdir -p "$work/jniLibs/$abi"
     cp "$CARGO_TARGET_DIR/$target/release/librc_ffi.so" "$library"
     ./scripts/deadline 120 -- "$CARGO_TARGET_DIR/debug/uniffi-bindgen" generate \
-        --language kotlin --no-format --out-dir "$work/$abi" "$library"
+        --language kotlin --config "$PWD/android/uniffi.toml" --no-format \
+        --out-dir "$work/$abi" "$library"
 }
 
 generate arm64-v8a aarch64-linux-android
