@@ -16,9 +16,10 @@ WORK = ROOT / ".local-test"
 HARNESS = {
     "WorktreeDerivationTests": 6,
     "VaultwardenHarnessTests": 1,
-    "DockerIsolationTests": 6,
-    "LiveEvidenceTests": 2,
+    "DockerIsolationTests": 7,
+    "LiveEvidenceTests": 3,
 }
+ICON_CASE = "test_internal_icon_hit_and_fallback_with_downloads_disabled"
 CORE = (
     "pbkdf2_2fa_remember_refresh_crud_and_sync_contract",
     "argon2id_registration_sign_in_and_sync_roundtrip",
@@ -132,6 +133,21 @@ def cleanup():
     report("Removed disposable server state and temporary directories. Default CLI profile absent.")
 
 
+def report_icon_failure(output, source, emit):
+    frames = re.findall(
+        rf'^  File "[^"\r\n]*/test_vw_harness\.py", line ([1-9][0-9]{{0,3}}), in {ICON_CASE}$',
+        output, re.M,
+    )
+    if len(frames) != 1:
+        return
+    number = int(frames[0])
+    lines = source.splitlines()
+    if number <= len(lines) and lines[number - 1].startswith("        "):
+        method = next((s for s in reversed(lines[:number]) if s.startswith("    def ")), None)
+        if method == f"    def {ICON_CASE}(self):":
+            emit(f"Icon fixture failed at line {number}")
+
+
 def harness_complete(output, emit):
     results = re.findall(
         r"^(test_\w+) \(test_vw_harness\.(\w+)\.\1\) \.\.\. (ok|ERROR|FAIL|skipped)", output, re.M
@@ -151,6 +167,8 @@ def harness_complete(output, emit):
         for name, result in rows:
             if name in expected:
                 emit(f"{suite}.{name} {result}")
+            if suite == "DockerIsolationTests" and name == ICON_CASE and result in ("ERROR", "FAIL"):
+                report_icon_failure(output, source, emit)
     return complete
 
 
