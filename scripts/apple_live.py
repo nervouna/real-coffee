@@ -117,13 +117,17 @@ def connect_backend(port):
 @contextlib.contextmanager
 def verified_stream(server):
     server.require_open()
+    server.admission_phase = "listener-proof"
     endpoint = listener(server.child, 0)
     if endpoint != server.endpoint:
         raise IsolationError
     server.require_open()
+    server.admission_phase = "backend-connect"
     with connect_backend(endpoint[1]) as stream:
+        server.admission_phase = "peer-proof"
         if stream.getpeername() != endpoint or server.endpoint != endpoint:
             raise IsolationError
+        server.admission_phase = "connection-proof"
         verify_connection(server, stream.getsockname())
         yield stream
 
@@ -158,6 +162,8 @@ class Relay(socketserver.BaseRequestHandler):
 class Gateway(socketserver.ThreadingTCPServer):
     def __init__(self, address):
         self.failed = threading.Event()
+        self.failure_phase = None
+        self.admission_phase = "admission"
         self.closing = threading.Event()
         self.streams = set()
         self.guard = threading.Lock()
@@ -182,6 +188,7 @@ class Gateway(socketserver.ThreadingTCPServer):
                 except RelayClosed:
                     raise
                 except Exception:
+                    self.failure_phase = self.admission_phase
                     self.failed.set()
                     raise
             yield stream
@@ -210,6 +217,12 @@ class Gateway(socketserver.ThreadingTCPServer):
 
     def handle_error(self, request, client_address):
         with self.admission:
+            if not self.failed.is_set():
+                self.failure_phase = {
+                    ConnectionResetError: "relay-reset",
+                    BrokenPipeError: "relay-broken-pipe",
+                    TimeoutError: "relay-timeout",
+                }.get(type(sys.exc_info()[1]), "relay")
             self.failed.set()
 
 

@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import apple_live as live
+import ios_website_icons as icons
 
 
 class AdmissionProbe:
@@ -648,6 +649,99 @@ def passing_output():
         lines.append(f"✔ Suite {group} passed after 2 seconds.")
     lines.append("✔ Test run with 5 tests in 2 suites passed after 3 seconds.")
     return "\n".join(lines)
+
+
+class IconDiagnosticsTests(unittest.TestCase):
+    def gateway(self):
+        with mock.patch("apple_live.socketserver.ThreadingTCPServer.__init__", return_value=None):
+            return live.Gateway((live.HOST, 0))
+
+    def test_ownership_failure_is_not_relabelled_by_the_handler(self):
+        server = self.gateway()
+        server.endpoint = (live.HOST, 12345)
+        upstream = mock.Mock()
+        upstream.getpeername.return_value = server.endpoint
+        with (
+            mock.patch("apple_live.listener", return_value=server.endpoint),
+            mock.patch("apple_live.connect_backend", return_value=contextlib.nullcontext(upstream)),
+            mock.patch("apple_live.verify_connection", side_effect=live.IsolationError("private")),
+            self.assertRaises(live.IsolationError),
+            server.admit(),
+        ):
+            self.fail("Admitted an unverified stream")
+        self.assertTrue(server.failed.is_set())
+        server.handle_error(None, None)
+        self.assertEqual(server.failure_phase, "connection-proof")
+
+    def test_relay_failure_uses_a_fixed_label(self):
+        server = self.gateway()
+        with (
+            mock.patch("apple_live.instance", return_value=contextlib.nullcontext(server)),
+            contextlib.redirect_stdout(io.StringIO()) as console,
+            self.assertRaises(SystemExit) as exit_status,
+            icons.icon_server(None, None),
+        ):
+            try:
+                raise ConnectionResetError("private")
+            except ConnectionResetError:
+                server.handle_error(None, None)
+            raise SystemExit(1)
+        self.assertTrue(server.failed.is_set())
+        self.assertEqual(exit_status.exception.code, 1)
+        self.assertEqual(console.getvalue().splitlines(), ["Icon phase gateway-setup", "Icon gateway failure relay-reset"])
+
+    def test_an_unrelated_assertion_does_not_classify_a_build_error(self):
+        output = io.BytesIO(b"iOSWebsiteIconTests.swift:12:34: error: private\nprivate XCTest XCTAssertTrue\n")
+        with contextlib.redirect_stdout(io.StringIO()) as console:
+            icons.diagnose_client(output)
+        self.assertEqual(console.getvalue().splitlines(), ["Icon diagnostic at iOSWebsiteIconTests.swift:12"])
+
+    def test_attachment_export_failure_reports_only_the_phases_reached(self):
+        case = {"nodeType": "Test Case", "nodeIdentifier": icons.CASE, "result": "Passed"}
+        bundle = {"nodeType": "Unit test bundle", "name": icons.TARGET, "children": [case]}
+        error = subprocess.CalledProcessError(1, "private", stderr=b"private")
+        with (
+            mock.patch("ios_website_icons.ios.verified_tests", return_value=[bundle]),
+            mock.patch("ios_website_icons.subprocess.run", side_effect=error),
+            contextlib.redirect_stdout(io.StringIO()) as console,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            icons.export(Path("private"), None, "private", "private")
+        self.assertEqual(console.getvalue().splitlines(), [
+            "Icon phase xcresult-destination",
+            "Icon phase xcresult-case",
+            "Icon phase attachment-export",
+        ])
+
+    def test_icon_client_failure_reports_only_bounded_tail_diagnostics_and_preserves_status(self):
+        server = mock.Mock()
+        server.stopping.return_value = False
+        server.server_address = (live.HOST, 12345)
+        output = io.BytesIO(
+            b"private" * 100 + b"\n/private/iOSWebsiteIconTests.swift:228: error: XCTFail - Missing live response\n"
+            b"iOSWebsiteIconTests.swift:12345: error: private\n"
+        )
+        client = mock.MagicMock()
+        client.__enter__.return_value.returncode = -signal.SIGTERM
+        environment = dict.fromkeys(("HOME", "PATH", "TMPDIR", "DEVELOPER_DIR"), "private")
+        with (
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(icons, "DIAGNOSTIC_LIMIT", 192),
+            mock.patch("ios_website_icons.tempfile.TemporaryFile", return_value=output),
+            mock.patch("ios_website_icons.subprocess.Popen", return_value=client),
+            mock.patch("apple_live.wait_client", return_value=1),
+            contextlib.redirect_stdout(io.StringIO()) as console,
+            self.assertRaises(SystemExit) as exit_status,
+        ):
+            icons.run_case(server, "private", Path("private"), "private")
+        self.assertEqual(exit_status.exception.code, 1)
+        self.assertEqual(console.getvalue().splitlines(), [
+            "Icon phase client",
+            "Icon client exit -15 status 1",
+            "Icon diagnostic fixture-assertion",
+            "Icon diagnostic missing-response",
+            "Icon diagnostic at iOSWebsiteIconTests.swift:228",
+        ])
 
 
 class LiveResultsTests(unittest.TestCase):

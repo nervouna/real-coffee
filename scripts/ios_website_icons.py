@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -19,6 +21,7 @@ BRANCH = "546-ios-website-icons"
 TABLET = "iPad Pro 13-inch (M5)"
 TARGET = "RealCoffeeiOSTests"
 CASE = "iOSWebsiteIconTests/testVaultwardenIconsInListAndDetail()"
+DIAGNOSTIC_LIMIT = 16_000_000
 
 
 def require(condition):
@@ -44,7 +47,9 @@ def devices():
 
 
 def export(result, output, device, model):
+    print("Icon phase xcresult-destination")
     nodes = ios.verified_tests(result, device, model)
+    print("Icon phase xcresult-case")
     for node in nodes:
         hosted_apple.require_consistent_pass(node, TARGET)
     bundle, = [n for n in ios.walk(nodes) if n["nodeType"] in ("Unit test bundle", "UI test bundle")]
@@ -53,15 +58,18 @@ def export(result, output, device, model):
     require(test["nodeIdentifier"] == CASE and test["result"] == "Passed")
     hosted_apple.require_unit_success(bundle, [test], 1)
     directory = result.parent / "attachments"
+    print("Icon phase attachment-export")
     subprocess.run([
         "xcrun", "xcresulttool", "export", "attachments", "--path", result,
         "--test-id", CASE, "--output-path", directory,
     ], capture_output=True, check=True, timeout=60)
+    print("Icon phase attachment-manifest")
     entry, = json.loads((directory / "manifest.json").read_text(), object_pairs_hook=ios.unique_fields)
     require(entry["testIdentifier"] == CASE)
     files = entry["attachments"]
     form = "iphone" if model == ios.PRIMARY_MODEL else "ipad"
     for region in ("list", "detail"):
+        print(f"Icon phase attachment-{region}")
         name = "website-icon-" + region
         item, = [f for f in files if f["suggestedHumanReadableName"].startswith(name)]
         suffix = item["suggestedHumanReadableName"].removeprefix(name)
@@ -72,6 +80,7 @@ def export(result, output, device, model):
         source = directory / filename
         require(not source.is_symlink() and source.is_file() and 0 < source.stat().st_size <= 2_000_000)
         destination = output / f"{form}-{region}.png"
+        print(f"Icon phase crop-{region}")
         subprocess.run([
             "swift", "scripts/website_icon_capture.swift", source, destination, form, region,
         ], capture_output=True, check=True, timeout=90)
@@ -79,7 +88,37 @@ def export(result, output, device, model):
         hosted.report(f"Verified synthetic {form} {region} icon crop")
 
 
+def diagnose_client(output):
+    size = output.seek(0, os.SEEK_END)
+    output.seek(max(0, size - DIAGNOSTIC_LIMIT))
+    tail = output.read(DIAGNOSTIC_LIMIT)
+    location = rb"\biOSWebsiteIconTests\.swift:([1-9][0-9]{0,2}):(?:[0-9]{1,4}:)? error:"
+    lines = {int(match[1]) for match in re.finditer(location, tail)}
+    if lines and re.search(location + rb"[^\r\n]{0,512}(?:\bXCT(?:Assert|Fail|Unwrap)| : failed - )", tail):
+        print("Icon diagnostic fixture-assertion")
+    for marker, label in (
+        (b"xcodebuild: error:", "xcodebuild-error"),
+        (b"** BUILD FAILED **", "build-failed"),
+        (b"** TEST BUILD FAILED **", "test-build-failed"),
+        (b"** TEST FAILED **", "test-failed"),
+        (b"Test Suite 'iOSWebsiteIconTests' started", "fixture-started"),
+        (b"Missing disposable icon server", "fixture-configuration"),
+        (b"Unexpected icon request", "unexpected-request"),
+        (b"Missing live response", "missing-response"),
+        (b"Unexpected icon response", "response-mismatch"),
+        (b"Expected exactly one hit and one miss", "request-count"),
+        (b"Unexpected website icon or fallback glyph in the real list", "list-glyph"),
+        (b"Unexpected website icon or fallback glyph in the detail heading", "detail-glyph"),
+        (b"Not a synthetic row or header", "crop-bounds"),
+    ):
+        if marker in tail:
+            print(f"Icon diagnostic {label}")
+    for line in sorted(lines)[:12]:
+        print(f"Icon diagnostic at iOSWebsiteIconTests.swift:{line}")
+
+
 def run_case(server, device, result, digest):
+    print("Icon phase client")
     require(not server.stopping())
     command = ios.app_command("test", device, ios.DERIVED_DATA)
     command.extend([
@@ -95,13 +134,27 @@ def run_case(server, device, result, digest):
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
         ) as process:
             code = apple_live.wait_client(process, server.failed)
+        print(f"Icon client exit {process.returncode} status {code}")
         if code:
-            output.seek(0)
-            lines = re.findall(rb"iOSWebsiteIconTests\.swift:(\d{1,5}):", output.read(16_000_000))
-            for line in sorted(set(lines))[:12]:
-                print(f"Icon diagnostic at iOSWebsiteIconTests.swift:{int(line)}")
+            try:
+                diagnose_client(output)
+            except OSError:
+                print("Icon diagnostic output-unavailable")
             raise SystemExit(code)
     require(not server.stopping())
+
+
+@contextlib.contextmanager
+def icon_server(binary, root):
+    server = None
+    try:
+        print("Icon phase gateway-setup")
+        with apple_live.instance(binary, root) as server:
+            yield server
+            print("Icon phase gateway-cleanup")
+    finally:
+        if server is not None and server.failed.is_set():
+            print(f"Icon gateway failure {server.failure_phase or 'shutdown'}")
 
 
 def exercise(binary, device, output, icon):
@@ -111,7 +164,8 @@ def exercise(binary, device, output, icon):
     with tempfile.TemporaryDirectory(dir=binary.parent) as temp:
         root = Path(temp)
         result = root / "icons.xcresult"
-        with apple_live.instance(binary, root) as server, socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as reservation:
+        with icon_server(binary, root) as server, socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as reservation:
+            print("Icon phase fixture-setup")
             host, port = server.server_address
             require(host == apple_live.HOST and 1024 <= port <= 65535)
             addresses = {entry[4][0] for entry in socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM)}
@@ -127,6 +181,7 @@ def exercise(binary, device, output, icon):
             try:
                 ios.simctl("bootstatus", identifier, "-b", timeout=ios.BOOT_TIMEOUT)
                 run_case(server, identifier, result, hashlib.sha256(icon).hexdigest())
+                print("Icon phase gateway-health")
                 apple_live.health(server)
             finally:
                 ios.simctl("shutdown", identifier, timeout=60)
@@ -152,11 +207,12 @@ def main():
     require(icon.startswith(b"\x89PNG\r\n\x1a\n") and len(icon) <= 65_536)
     for device in devices():
         exercise(binary, device, output, icon)
+    print("Icon phase evidence-inventory")
     require({f.name for f in output.iterdir()} == {"iphone-list.png", "iphone-detail.png", "ipad-list.png", "ipad-detail.png"})
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (apple_live.IsolationError, *ios.EVIDENCE_ERRORS):
+    except (apple_live.IsolationError, http.client.HTTPException, *ios.EVIDENCE_ERRORS):
         sys.exit("Website icon fixture, isolation or evidence check failed")
