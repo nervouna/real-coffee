@@ -115,7 +115,9 @@ struct iOSFilterMotionObservation: ViewModifier {
                         atEdge: Self.atEdge(context.geometry)
                     )
                 }
-                .accessibilityLabel(Text(verbatim: "\(observation.label) pan \(observation.pan.label)"))
+                .accessibilityLabel(Text(verbatim:
+                    "\(observation.label) pan \(observation.pan.label) native \(observation.pan.samples.label)"
+                ))
         } else {
             content
         }

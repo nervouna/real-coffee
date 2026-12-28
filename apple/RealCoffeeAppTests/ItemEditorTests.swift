@@ -6,6 +6,73 @@ import Testing
 @Suite
 struct ItemEditorTests {
     @Test
+    func cardBrandMatchesBitwardenPrefixes() {
+        let cases: [(String, [String])] = [
+            ("Visa", ["4"]),
+            ("Mastercard", ["51", "55", "2221", "2720", " 2 22 1 "]),
+            ("Amex", ["34", "37"]),
+            ("Discover", ["6011", "65", "644", "649"]),
+            ("Diners Club", ["300", "305", "36", "38"]),
+            ("JCB", ["3528", "3589"]),
+            ("Maestro", ["5018", "5020", "5038", "6304"]),
+            ("UnionPay", ["62", "622126"]),
+            ("RuPay", ["60", "6010", "81", "82"]),
+        ]
+        for (brand, numbers) in cases {
+            for number in numbers {
+                #expect(ItemEditorViewModel.cardBrand(for: number) == brand)
+            }
+        }
+    }
+
+    @Test
+    func unknownAndIncompleteCardPrefixesHaveNoBrand() {
+        let unknown = ["", " ", "9", "5", "222", "2220", "2721", "50", "56", "643", "306", "3527", "3590", "501", "04"]
+        for number in unknown {
+            #expect(ItemEditorViewModel.cardBrand(for: number) == nil)
+        }
+    }
+
+    @Test(arguments: [String?.none, "", " ", "Other", "Custom"])
+    @MainActor
+    func savingACardKeepsItsBrandUnlessTheNumberChangesToAKnownBrand(stored: String?) async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        var item = TestFixtures.card(id: "card", name: "Test Card")
+        item.card?.brand = stored
+        harness.engine.storedItems = [item]
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.example",
+            email: "alice@example.com",
+            masterPassword: "fixture"
+        )
+
+        let editor = ItemEditorViewModel(editing: item)
+        let original = editor.cardNumber
+        #expect(editor.detectedCardBrand == "Visa")
+        editor.name = "Renamed"
+        let renamed = try #require(await editor.save(store: harness.store))
+        #expect(renamed.card?.brand == stored)
+
+        editor.cardNumber = "51"
+        #expect(editor.detectedCardBrand == "Mastercard")
+        editor.cardNumber = original
+        let reverted = try #require(await editor.save(store: harness.store))
+        #expect(reverted.card?.brand == stored)
+
+        editor.cardNumber = "99"
+        #expect(editor.detectedCardBrand == nil)
+        let unknown = try #require(await editor.save(store: harness.store))
+        #expect(unknown.card?.brand == stored)
+
+        editor.cardNumber = " 60 11 "
+        #expect(editor.detectedCardBrand == "Discover")
+        let changed = try #require(await editor.save(store: harness.store))
+        #expect(changed.card?.number == editor.cardNumber)
+        #expect(changed.card?.brand == "Discover")
+    }
+
+    @Test
     @MainActor
     func itemEditorPreservesUntouchedMetadataAndCustomFields() async throws {
         let harness = TestStoreHarness.make()
