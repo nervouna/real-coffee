@@ -38,10 +38,14 @@ fn password() -> Check<SecretString> {
 }
 
 fn launch() -> Check<gtk::Application> {
+    passed("gtk-test-entered")?;
     initialize()?;
+    passed("wayland-initialized")?;
     let app = application();
+    passed("application-created")?;
     app.register(None::<&gio::Cancellable>)
         .map_err(|_| "GTK unavailable")?;
+    passed("application-registered")?;
     Ok(app)
 }
 
@@ -98,6 +102,7 @@ fn verify_login(item: &VaultItem, user: &str, secret: &SecretString) -> Check {
 
 async fn register(master: &SecretString) -> Check<VaultEngine> {
     let origin = server().map_err(|_| "Fixture unavailable")?;
+    passed("server-binding")?;
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -119,6 +124,7 @@ async fn register(master: &SecretString) -> Check<VaultEngine> {
         .await
         .map_err(|_| "Registration failed")?;
     }
+    passed("registration")?;
     let engine = new_engine().map_err(|_| "Observer unavailable")?;
     let observer = device("observer");
     let outcome = engine
@@ -126,6 +132,7 @@ async fn register(master: &SecretString) -> Check<VaultEngine> {
         .await
         .map_err(|_| "Observer sign-in failed")?;
     assert!(matches!(outcome, SignInOutcome::Unlocked));
+    passed("observer-ready")?;
     Ok(engine)
 }
 
@@ -435,9 +442,44 @@ async fn protection_changes(
     passed("protected-edit-rejected")
 }
 
+fn wait_for_paint(window: &gtk::ApplicationWindow) -> Check {
+    let surface = window.surface().ok_or("Window surface unavailable")?;
+    let clock = surface.frame_clock();
+    let first_frame = clock.frame_counter() + 1;
+    window.queue_draw();
+    wait_for(|| {
+        let start = first_frame.max(clock.history_start());
+        let painted = (start..=clock.frame_counter())
+            .filter_map(|id| clock.timings(id))
+            .any(|frame| frame.is_complete());
+        window.is_mapped() && surface.is_mapped() && painted
+    })
+    .map_err(|_| "Window frame did not complete")?;
+    surface.display().sync();
+    Ok(())
+}
+
+fn suspend(window: &gtk::ApplicationWindow) -> Check {
+    let surface = window.surface().ok_or("Window surface unavailable")?;
+    window.set_visible(false);
+    wait_for(|| !window.is_mapped() && !surface.is_mapped())?;
+    surface.display().sync();
+    Ok(())
+}
+
+fn close_window(window: &gtk::ApplicationWindow) -> Check {
+    let surface = window.surface().ok_or("Window surface unavailable")?;
+    let display = surface.display();
+    window.close();
+    wait_for(|| !window.is_mapped() && surface.is_destroyed())
+        .map_err(|_| "Window surface did not close")?;
+    display.sync();
+    Ok(())
+}
+
 fn close(window: &gtk::ApplicationWindow, ui: &Live) -> Check {
     let sender = ui.channel.borrow().clone().ok_or("Missing worker")?;
-    window.close();
+    close_window(window)?;
     wait_for(|| !window.is_mapped() && sender.is_closed())?;
     cleared(ui);
     Ok(())
@@ -448,9 +490,11 @@ async fn round_trip(app: &gtk::Application) -> Check {
     let secret = password()?;
     let observer = register(&master).await?;
     let (window, ui) = login_window(app).map_err(|_| "Login window unavailable")?;
-    wait_for(|| window.is_mapped())?;
+    wait_for_paint(&window)?;
+    passed("login-window-mapped")?;
     authenticate(&ui, &password()?);
     settled(&ui)?;
+    passed("wrong-password-settled")?;
     cleared(&ui);
     assert!(matches!(ui.phase.get(), Phase::SignedOut));
     assert!(ui.message.is_visible());
@@ -480,12 +524,12 @@ async fn round_trip(app: &gtk::Application) -> Check {
     observer.sync().await.map_err(|_| "Final readback failed")?;
     verify_login(&created_item(&observer)?, "alex", &secret)?;
     protection_changes(&ui, &observer, &master, &secret).await?;
-    window.set_visible(false);
+    suspend(&window)?;
     settled(&ui)?;
     cleared(&ui);
     assert!(matches!(ui.phase.get(), Phase::Locked));
     window.present();
-    wait_for(|| window.is_mapped())?;
+    wait_for_paint(&window)?;
     passed("simulated-suspend")?;
     ui.sign_out.emit_clicked();
     settled(&ui)?;
@@ -499,6 +543,7 @@ async fn round_trip(app: &gtk::Application) -> Check {
 fn wayland_login_round_trip() -> Check {
     let app = launch()?;
     let runtime = runtime().map_err(|_| "Runtime unavailable")?;
+    passed("round-trip-runtime")?;
     runtime.block_on(round_trip(&app))
 }
 
@@ -508,13 +553,12 @@ fn fresh_process_is_signed_out() -> Check {
     let mode = launch_mode(std::iter::empty()).ok_or("Missing default launch")?;
     assert!(matches!(mode, Mode::SignedOut));
     let (fresh, clean) = present(&app, Vault::new(mode));
-    wait_for(|| fresh.is_mapped())?;
+    wait_for_paint(&fresh)?;
     assert!(clean.vault.borrow().items.is_none());
     assert_eq!(clean.status.text(), "Signed out");
-    fresh.close();
-    wait_for(|| !fresh.is_mapped())?;
+    close_window(&fresh)?;
     let (window, ui) = login_window(&app).map_err(|_| "Login window unavailable")?;
-    wait_for(|| window.is_mapped())?;
+    wait_for_paint(&window)?;
     cleared(&ui);
     assert!(matches!(ui.phase.get(), Phase::SignedOut));
     close(&window, &ui)?;
@@ -575,7 +619,7 @@ fn late_work(app: &gtk::Application, end: End, delayed: Delayed) -> Check {
     let (window, view) = present(app, Vault::new(Mode::SignedOut));
     let (sender, mut receiver) = mpsc::channel(4);
     let ui = Live::attach(&window, view, sender);
-    wait_for(|| window.is_mapped())?;
+    wait_for_paint(&window)?;
     authenticate(&ui, &password()?);
     if !matches!(delayed, Delayed::SignIn) {
         deliver(next(&mut receiver)?, test_reply(1))?;
@@ -603,8 +647,8 @@ fn late_work(app: &gtk::Application, end: End, delayed: Delayed) -> Check {
         End::Lock => ui.view.lock.emit_clicked(),
         End::Switch => ui.switch.emit_clicked(),
         End::SignOut => ui.sign_out.emit_clicked(),
-        End::Suspend => window.set_visible(false),
-        End::Close => window.close(),
+        End::Suspend => suspend(&window)?,
+        End::Close => close_window(&window)?,
     }
     let current = next(&mut receiver)?;
     assert!(matches!(current.command, Command::End(reason) if reason == end));
@@ -649,7 +693,9 @@ fn late_work(app: &gtk::Application, end: End, delayed: Delayed) -> Check {
     if !matches!(phase, Phase::Open(_)) {
         cleared(&ui);
     }
-    window.close();
+    if end != End::Close {
+        close_window(&window)?;
+    }
     Ok(())
 }
 
