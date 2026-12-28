@@ -79,6 +79,7 @@ struct MenuReceipt: Codable {
     var menuEnds = 0
     var trackingClick = 0
     var menuSampledAt: UInt64 = 0
+    var menuStableSince: UInt64 = 0
     var menuPopulated = false
     var menuInWindow = false
     var endedAt: UInt64 = 0

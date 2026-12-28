@@ -1,0 +1,112 @@
+name: Linux desktop
+
+on:
+  pull_request:
+    paths:
+      - "linux/**"
+      - "crates/rc-core/**"
+      - ".cargo/**"
+      - "Cargo.*"
+      - "rustfmt.toml"
+      - "scripts/deadline"
+      - "scripts/hosted.py"
+      - "scripts/vw_docker.py"
+      - ".github/workflows/linux.yml"
+  push:
+    branches: [main]
+    paths:
+      - "linux/**"
+      - "crates/rc-core/**"
+      - ".cargo/**"
+      - "Cargo.*"
+      - "rustfmt.toml"
+      - "scripts/deadline"
+      - "scripts/hosted.py"
+      - "scripts/vw_docker.py"
+      - ".github/workflows/linux.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  wayland:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install GTK and headless Wayland tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev adwaita-icon-theme dbus-daemon weston sway wtype
+          pkg-config --modversion gtk4
+          weston --version
+          sway --version
+      - name: Check the standalone crate and exercise the Wayland window
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$(mktemp -d "$RUNNER_TEMP/rc-linux.XXXXXXXX")"
+          trap 'rm -rf -- "$root"' EXIT
+          export CARGO_HOME="$root/cargo" CARGO_TARGET_DIR="$root/target"
+          cargo fmt --manifest-path linux/Cargo.toml --check > "$root/format"
+          cargo clippy --manifest-path linux/Cargo.toml --locked --all-targets --message-format short -- -D warnings
+          cargo build --manifest-path linux/Cargo.toml --locked --message-format short
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
+          export GDK_BACKEND=wayland GSK_RENDERER=cairo GSETTINGS_BACKEND=memory
+          result=0
+          for backend in weston sway; do
+            echo "Checking $backend"
+            export XDG_RUNTIME_DIR="$root/$backend/runtime" XDG_CONFIG_HOME="$root/$backend/config"
+            export XDG_CACHE_HOME="$root/$backend/cache" XDG_DATA_HOME="$root/$backend/data"
+            export XDG_STATE_HOME="$root/$backend/state"
+            mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+            status=0
+            ./scripts/deadline 240 -- dbus-run-session -- bash linux/check-wayland.sh "$backend" || status=$?
+            echo "$backend exit $status"
+            if [[ "$status" != 0 && "$result" == 0 ]]; then
+              result=$status
+            fi
+          done
+          if [[ "$result" == 0 ]]; then
+            echo "Checking the isolated disposable login"
+            cargo clippy --manifest-path linux/Cargo.toml --locked --features disposable --all-targets --message-format short -- -D warnings
+            cargo build --manifest-path linux/Cargo.toml --locked --features disposable --bin real-coffee-linux --message-format short
+            cargo test --manifest-path linux/Cargo.toml --locked --features disposable --bin real-coffee-linux --no-run --message-format=json > "$root/tests.jsonl"
+            ./scripts/deadline 900 -- python3 -Bu linux/verify_disposable.py
+          fi
+          rm -rf -- "$root"
+          test ! -e "$root"
+          echo "Private Wayland sessions and build directory removed"
+          exit "$result"
+      - name: Confirm current revision
+        if: always()
+        run: python3 scripts/hosted.py revision
+
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - name: Build and verify the unsigned Arch prototype in disposable roots
+        run: ./scripts/deadline 2520 -- python3 -Bu linux/arch/verify.py
+      - name: Confirm current revision
+        if: always()
+        run: python3 scripts/hosted.py revision

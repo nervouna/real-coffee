@@ -83,12 +83,19 @@ final class HostedMenuHost: NSObject, NSApplicationDelegate {
 }
 
 private final class DeliveryWindow: NSWindow {
+    private struct MenuItemSample: Equatable {
+        let identity: ObjectIdentifier
+        let frame: NSRect
+        let enabled: Bool
+    }
+
     private let run: MenuRun
     private var receipt = MenuReceipt()
     private var lostFocus = false
     private var trackedMenu: NSMenu?
     private var previousIdentifier: String?
     private var menuTimer: Timer?
+    private var previousSample: [MenuItemSample] = []
 
     init(run: MenuRun) {
         self.run = run
@@ -182,7 +189,11 @@ private final class DeliveryWindow: NSWindow {
             NSApp.terminate(nil)
             return
         }
-        let populated = menu.items.contains { $0.menu === menu && !$0.isSeparatorItem && !$0.isHidden }
+        let visible = menu.items.filter { $0.menu === menu && !$0.isSeparatorItem && !$0.isHidden }
+        let populated = !visible.isEmpty
+        let sample = visible.map { item in
+            MenuItemSample(identity: ObjectIdentifier(item), frame: item.accessibilityFrame(), enabled: item.isEnabled)
+        }
         if receipt.menuSampledAt == 0 {
             try? run.report("RC_MENU host appkit-identifier-retained")
         }
@@ -190,10 +201,15 @@ private final class DeliveryWindow: NSWindow {
             try? run.report(populated ? "RC_MENU host appkit-populated" : "RC_MENU host appkit-empty")
         }
         receipt.menuSampledAt = DispatchTime.now().uptimeNanoseconds
+        if !populated || sample != previousSample {
+            receipt.menuStableSince = receipt.menuSampledAt
+        }
+        previousSample = sample
         receipt.menuPopulated = populated
         let request = run.exposureRequest(for: receipt.count)
         if populated, !receipt.menuInWindow, FileManager.default.fileExists(atPath: request.path) {
             receipt.menuInWindow = true
+            receipt.menuStableSince = receipt.menuSampledAt
             NSAccessibility.post(element: self, notification: .layoutChanged, userInfo: [.uiElements: [menu]])
             try? run.report("RC_MENU host appkit-window-exposure")
         }
@@ -203,7 +219,9 @@ private final class DeliveryWindow: NSWindow {
     private func stopSampling() {
         menuTimer?.invalidate()
         menuTimer = nil
+        previousSample = []
         receipt.menuSampledAt = 0
+        receipt.menuStableSince = 0
         receipt.menuPopulated = false
         receipt.menuInWindow = false
         trackedMenu?.setAccessibilityIdentifier(previousIdentifier)

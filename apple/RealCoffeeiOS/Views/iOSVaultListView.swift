@@ -25,6 +25,7 @@ struct iOSVaultListView: View {
         if horizontalSizeClass == .regular {
             NavigationSplitView(columnVisibility: $columnVisibility) {
                 vaultList(selection: $splitViewModel.openVaultItemId)
+                    .navigationSplitViewColumnWidth(min: 360, ideal: 384, max: 480)
             } detail: {
                 if let itemId = splitViewModel.openVaultItemId {
                     itemDetail(itemId: itemId)
@@ -134,19 +135,20 @@ struct iOSVaultListView: View {
             await splitViewModel.sync(store: store)
         }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItemGroup(placement: .topBarLeading) {
                 folderFilterMenu
-            }
-            ToolbarItemGroup(placement: .topBarTrailing) {
+
                 Button {
                     Task {
                         try? await store.lock()
                     }
                 } label: {
-                    Image(systemName: "lock.fill")
+                    Image(systemName: "lock")
+                        .environment(\.symbolVariants, .none)
                 }
                 .accessibilityLabel("Lock Vault")
-
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 sortMenu
                 addMenu
             }
@@ -285,7 +287,8 @@ struct iOSVaultListView: View {
             }
             .pickerStyle(.inline)
         } label: {
-            Label("Sort", systemImage: "arrow.up.arrow.down")
+            Label("Sort", systemImage: "line.3.horizontal.decrease")
+                .labelStyle(.iconOnly)
         }
     }
 
@@ -327,6 +330,8 @@ struct iOSVaultListView: View {
             }
         } label: {
             Label(activeFolderName, systemImage: "folder")
+                .labelStyle(.iconOnly)
+                .environment(\.symbolVariants, .none)
         }
     }
 
