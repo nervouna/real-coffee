@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Observation
 
@@ -145,6 +146,7 @@ public final class VaultStore {
         static let idleAutoLockTimeoutSeconds = "realcoffee.idleAutoLockTimeoutSeconds"
         static let clipboardClearTimeoutSeconds = "realcoffee.clipboardClearTimeoutSeconds"
         static let autoCopyTotp = "realcoffee.autoCopyTotp"
+        static let showWebsiteIcons = "realcoffee.showWebsiteIcons"
         static let frecencyMap = "realcoffee.frecencyMap"
         static let legacyItemUseCounts = "realcoffee.itemUseCounts"
         static let biometricKeyPolicySignature = "realcoffee.biometricKeyPolicySignature"
@@ -231,6 +233,73 @@ public final class VaultStore {
     public var autoCopyTotp: Bool {
         didSet {
             userDefaults?.set(autoCopyTotp, forKey: DefaultsKey.autoCopyTotp)
+        }
+    }
+
+    private struct WebsiteIconPreference: Equatable {
+        let enabled: Bool
+        let generation: String
+
+        static func read(_ defaults: UserDefaults?) -> Self {
+            guard let value = defaults?.object(forKey: DefaultsKey.showWebsiteIcons) else {
+                return Self(enabled: true, generation: "initial")
+            }
+            guard let stored = value as? [String: Any],
+                  let enabled = stored["enabled"] as? Bool,
+                  let generation = stored["generation"] as? String, UUID(uuidString: generation) != nil
+            else { return Self(enabled: false, generation: "invalid") }
+            return Self(enabled: enabled, generation: generation)
+        }
+    }
+
+    private var websiteIconPreference: WebsiteIconPreference
+
+    public var showWebsiteIcons: Bool {
+        get { websiteIconPreference.enabled }
+        set {
+            guard newValue != showWebsiteIcons else { return }
+            let generation = UUID().uuidString
+            let value: [String: Any] = ["enabled": newValue, "generation": generation]
+            userDefaults?.set(value, forKey: DefaultsKey.showWebsiteIcons)
+            websiteIconPreference = WebsiteIconPreference(enabled: newValue, generation: generation)
+            websiteIcons.invalidate(removeFiles: true)
+            crossProcessNotifier?.post(.websiteIconsChanged, origin: signalOrigin)
+        }
+    }
+
+    public func websiteIcon(for version: ItemVersion?) async -> CGImage? {
+        let preference = websiteIconPreference
+        guard let version, itemVersion(for: version.itemId) == version,
+              let item = publishedItem(for: version.itemId),
+              preference.enabled, let engine, let account = sessionAccount,
+              let profile, profile.email.lowercased() == account.email.lowercased(),
+              let request = WebsiteIconRequest(
+                item: item, account: account, userID: profile.id, generation: preference.generation
+              )
+        else { return nil }
+        let userID = profile.id
+        let keychain = keychainStore
+        let verifyIdentity: @MainActor () async -> Bool = { [weak self] in
+            guard let witness = self?.confirmedWitness else { return false }
+            let verified = try? await BlockingWork.run {
+                guard ItemReadWitness(engine: engine) == witness,
+                      engine.matchesWebsiteIconAccount(
+                        baseUrl: account.baseUrl, email: account.email, userId: userID, deviceId: account.deviceId
+                      ),
+                      try keychain.loadAccountMetadata() == account
+                else { return false }
+                return ItemReadWitness(engine: engine) == witness
+            }
+            return verified == true && self?.confirmedWitness == witness
+        }
+        return await websiteIcons.image(for: request, version: version, verifyIdentity: verifyIdentity) { [weak self] in
+            guard let self else { return false }
+            return self.itemVersion(for: version.itemId) == version
+                && self.confirmedWitness != nil && !self.syncInProgress && self.mutationsInFlight == 0
+                && self.engine === engine && self.profile?.id == userID
+                && self.sessionAccount == account && self.activeEngineBaseUrl == account.baseUrl
+                && self.websiteIconPreference == preference
+                && (self.userDefaults == nil || WebsiteIconPreference.read(self.userDefaults) == preference)
         }
     }
 
@@ -367,7 +436,14 @@ public final class VaultStore {
     private let clock: VaultStoreClock
     private var engine: (any FfiVaultEngineProtocol)?
     private var activeEngineBaseUrl: String?
-    private var sessionAccount: KeychainAccountMetadata?
+    @ObservationIgnored var websiteIcons: WebsiteIconLoader
+    private var sessionAccount: KeychainAccountMetadata? {
+        didSet {
+            if let oldValue, let sessionAccount, oldValue != sessionAccount {
+                websiteIcons.invalidate(removeFiles: true)
+            }
+        }
+    }
     private var idleLockTask: Task<Void, Never>?
     @ObservationIgnored private var automaticSyncTimerTask: Task<Void, Never>?
     @ObservationIgnored private var automaticSyncRun: (epoch: UInt64, token: UInt64, task: Task<Void, Never>)?
@@ -435,6 +511,7 @@ public final class VaultStore {
         self.keychainStore = keychainStore
         self.biometricAuthenticator = biometricAuthenticator
         self.userDefaults = userDefaults
+        self.websiteIcons = WebsiteIconLoader(directory: WebsiteIconLoader.directory(for: environment), now: clock.now)
         userDefaults?.removeObject(forKey: DefaultsKey.legacyItemUseCounts)
         self.engine = engine
         self.engineFactory = engineFactory
@@ -458,6 +535,10 @@ public final class VaultStore {
         self.idleAutoLockTimeoutSeconds = storedIdleTimeout ?? Self.defaultIdleAutoLockTimeoutSeconds
         self.clipboardClearTimeoutSeconds = resolvedClipboardTimeout
         self.autoCopyTotp = storedAutoCopyTotp ?? true
+        self.websiteIconPreference = WebsiteIconPreference.read(userDefaults)
+        if !showWebsiteIcons {
+            websiteIcons.invalidate(removeFiles: true)
+        }
 
         if let data = userDefaults?.data(forKey: DefaultsKey.frecencyMap),
            let decoded = try? JSONDecoder().decode([String: StoredFrecencyEntry].self, from: data) {
@@ -473,6 +554,9 @@ public final class VaultStore {
                 },
                 crossProcessNotifier.observe(.policyChanged) { [weak self] origin in
                     MainActor.assumeIsolated { self?.enqueueCrossProcessSignal(.policyChanged, origin: origin) }
+                },
+                crossProcessNotifier.observe(.websiteIconsChanged) { [weak self] origin in
+                    MainActor.assumeIsolated { self?.applyWebsiteIconPreference(origin: origin) }
                 },
             ]
         }
@@ -530,6 +614,7 @@ public final class VaultStore {
     public func bootstrap() async throws {
         bootstrapsInFlight += 1
         defer { finishBootstrap() }
+        websiteIcons.invalidate(removeFiles: false)
         sessionGeneration.advance()
         let epoch = sessionEpoch
         replacingSession = epoch
@@ -597,6 +682,9 @@ public final class VaultStore {
         email = result.metadata?.email
         hasBiometricKeyStored = result.hasUserKey
         status = result.status
+        if status == .signedOut {
+            websiteIcons.invalidate(removeFiles: true)
+        }
 
         if let snapshot = result.snapshot {
             applyUnlockedSnapshot(snapshot)
@@ -655,6 +743,7 @@ public final class VaultStore {
         let dbPath = environment.storagePaths.databaseURL.path
         let deviceName = environment.deviceName
 
+        websiteIcons.invalidate(removeFiles: false)
         sessionGeneration.advance()
         let epoch = sessionEpoch
         replacingSession = epoch
@@ -1069,6 +1158,14 @@ public final class VaultStore {
         trackBiometricKeyCompletion(enqueueBiometricKeyPolicyReconcile(engine: unlockedEngine))
     }
 
+    private func applyWebsiteIconPreference(origin: UInt64?) {
+        guard origin != signalOrigin else { return }
+        let preference = WebsiteIconPreference.read(userDefaults)
+        guard websiteIconPreference != preference else { return }
+        websiteIconPreference = preference
+        websiteIcons.invalidate(removeFiles: true)
+    }
+
     private func enqueueCrossProcessSignal(_ signal: CrossProcessSignal, origin: UInt64?) {
         if signal == .lock, origin != signalOrigin {
             noteLockTrigger()
@@ -1084,7 +1181,7 @@ public final class VaultStore {
                 await self.handleLockSignal(origin: origin)
             case .policyChanged:
                 await self.handlePolicySignal()
-            case .keyOffered:
+            case .websiteIconsChanged, .keyOffered:
                 return
             }
         }
@@ -1181,6 +1278,7 @@ public final class VaultStore {
 
     public func noteLockTrigger() {
         lockArrivals &+= 1
+        websiteIcons.invalidate(removeFiles: false)
     }
 
     private func performLock(broadcast: Bool) async throws {
@@ -1209,6 +1307,7 @@ public final class VaultStore {
     }
 
     private func resetInMemorySession() {
+        websiteIcons.invalidate(removeFiles: true)
         engine = nil
         activeEngineBaseUrl = nil
         sessionAccount = nil

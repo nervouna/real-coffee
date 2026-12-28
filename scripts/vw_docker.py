@@ -128,6 +128,7 @@ class Server:
                 "--publish", f"127.0.0.1:{self.port}:80",
                 "-e", "SIGNUPS_ALLOWED=true", "-e", f"DOMAIN={self.url}",
                 "-e", "WEBSOCKET_ENABLED=true", "-e", "ROCKET_PORT=80",
+                "-e", "DISABLE_ICON_DOWNLOAD=true",
                 IMAGE, timeout=self.start,
             )
             if cid != self.container_id():
