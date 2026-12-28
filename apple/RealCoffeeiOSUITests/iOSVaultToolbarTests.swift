@@ -9,7 +9,8 @@ final class iOSVaultToolbarTests: XCTestCase {
         app.launchArguments = ["-rcUITestFixture"]
         app.launch()
 
-        let bar = app.navigationBars["Vault"]
+        let title = "Vault"
+        let bar = app.navigationBars[title]
         XCTAssertTrue(bar.waitForExistence(timeout: 20))
         let folders = bar.buttons["All Folders"]
         let lock = bar.buttons["Lock Vault"]
@@ -21,11 +22,21 @@ final class iOSVaultToolbarTests: XCTestCase {
         }
 
         let bounds = bar.frame
-        XCTAssertLessThan(folders.frame.midX, lock.frame.midX)
-        XCTAssertLessThan(lock.frame.midX, bounds.midX)
-        XCTAssertGreaterThan(sort.frame.midX, bounds.midX)
-        XCTAssertLessThan(sort.frame.midX, addItem.frame.midX)
-        XCTAssertLessThan(lock.frame.maxX, sort.frame.minX)
+        let lockFrame = lock.frame
+        let sortFrame = sort.frame
+        XCTAssertLessThan(folders.frame.midX, lockFrame.midX)
+        XCTAssertLessThan(lockFrame.midX, bounds.midX)
+        XCTAssertGreaterThan(sortFrame.midX, bounds.midX)
+        XCTAssertLessThan(sortFrame.midX, addItem.frame.midX)
+        XCTAssertLessThan(lockFrame.maxX, sortFrame.minX)
+
+        let font = UIFont.preferredFont(forTextStyle: .headline)
+        let titleWidth = (title as NSString).size(withAttributes: [.font: font]).width.rounded(.up)
+        let minimumButtonWidth: CGFloat = 44
+        let lockEdge = lockFrame.midX + max(minimumButtonWidth, lockFrame.width) / 2
+        let sortEdge = sortFrame.midX - max(minimumButtonWidth, sortFrame.width) / 2
+        let titlePadding: CGFloat = 12
+        XCTAssertGreaterThanOrEqual(sortEdge - lockEdge, titleWidth + 2 * titlePadding)
 
         #if VAULT_TOOLBAR_REVIEW
         let filter = app.scrollViews["categoryFilterBar"]

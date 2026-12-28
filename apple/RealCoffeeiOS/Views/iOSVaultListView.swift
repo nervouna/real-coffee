@@ -25,6 +25,7 @@ struct iOSVaultListView: View {
         if horizontalSizeClass == .regular {
             NavigationSplitView(columnVisibility: $columnVisibility) {
                 vaultList(selection: $splitViewModel.openVaultItemId)
+                    .navigationSplitViewColumnWidth(min: 360, ideal: 384, max: 480)
             } detail: {
                 if let itemId = splitViewModel.openVaultItemId {
                     itemDetail(itemId: itemId)
