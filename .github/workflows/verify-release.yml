@@ -1,0 +1,47 @@
+name: Verify published pre-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published pre-release tag
+        required: true
+        type: string
+      commit:
+        description: Full release commit ID
+        required: true
+        type: string
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/verify-release.yml
+      - scripts/hosted_release.py
+      - scripts/test_hosted_release.py
+      - scripts/verify_sparkle.swift
+
+permissions:
+  contents: read
+
+jobs:
+  verify-release:
+    if: github.repository == 'nervouna/real-coffee' && (github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '656-hosted-release-verification'))
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Require main for manual verification
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: exit 1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check synthetic replacement, stale feed and failure cases
+        run: python3 -m unittest discover -s scripts -p test_hosted_release.py -v
+      - name: Verify the published bytes and matching Sparkle entry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+        run: python3 scripts/hosted_release.py
