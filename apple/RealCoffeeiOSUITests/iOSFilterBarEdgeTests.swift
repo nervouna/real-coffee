@@ -33,8 +33,25 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         return bar
     }
 
-    private func dragFromChipGap(in bar: XCUIElement) throws {
-        let buttons = bar.buttons.allElementsBoundByAccessibilityElement
+    @MainActor
+    private func descendants(
+        _ type: XCUIElement.ElementType,
+        in root: any XCUIElementSnapshot
+    ) -> [any XCUIElementSnapshot] {
+        var matches = [any XCUIElementSnapshot]()
+        var pending = Array(root.children.reversed())
+        while let element = pending.popLast() {
+            if element.elementType == type {
+                matches.append(element)
+            }
+            pending.append(contentsOf: element.children.reversed())
+        }
+        return matches
+    }
+
+    @MainActor
+    private func dragFromChipGap(in bar: any XCUIElementSnapshot, appFrame: CGRect) throws {
+        let buttons = descendants(.button, in: bar)
         var logins = [Int]()
         var notes = [Int]()
         for (index, button) in buttons.enumerated() {
@@ -53,6 +70,7 @@ final class iOSFilterBarEdgeTests: XCTestCase {
 
         let bounds = bar.frame
         XCTAssertFalse(bounds.isEmpty)
+        XCTAssertTrue(appFrame.contains(bounds))
         let loginFrame = buttons[left].frame.intersection(bounds)
         let noteFrame = buttons[right].frame.intersection(bounds)
         for frame in [loginFrame, noteFrame] {
@@ -65,8 +83,12 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         let start = (gapMidX - bounds.minX) / bounds.width
         XCTAssertGreaterThan(start, 0.5)
         XCTAssertLessThan(start, 1)
-        let dragStart = bar.coordinate(withNormalizedOffset: CGVector(dx: start, dy: 0.5))
-        let dragEnd = bar.coordinate(withNormalizedOffset: CGVector(dx: start - 0.5, dy: 0.5))
+        let gap = CGVector(
+            dx: (gapMidX - appFrame.minX) / appFrame.width,
+            dy: (bounds.midY - appFrame.minY) / appFrame.height
+        )
+        let dragStart = app.coordinate(withNormalizedOffset: gap)
+        let dragEnd = dragStart.withOffset(CGVector(dx: -bounds.width / 2, dy: 0))
         dragStart.press(forDuration: 0.1, thenDragTo: dragEnd, withVelocity: .slow, thenHoldForDuration: 0.1)
     }
 
@@ -84,12 +106,18 @@ final class iOSFilterBarEdgeTests: XCTestCase {
 
     #if DEBUG
     @MainActor
-    private func motionLabel(in bar: XCUIElement) -> String {
-        let unknown = "Filter motion unknown reveal unknown"
-        guard #available(iOS 18.0, *), let label = try? bar.snapshot().label else { return unknown }
-        let allowed = /Filter motion (unknown|stationary|departed|returned|redeparted) reveal (unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after)/
-        guard label.wholeMatch(of: allowed) != nil else { return unknown }
-        return label
+    private func observation(in snapshot: (any XCUIElementSnapshot)?) -> (motion: String, pan: String, native: String) {
+        let unknown = ("Filter motion unknown reveal unknown", "unavailable", "unknown")
+        guard #available(iOS 18.0, *), let label = snapshot?.label else { return unknown }
+        let parts = label.components(separatedBy: " native ")
+        let allowed = /(Filter motion (unknown|stationary|departed|returned|redeparted) reveal (unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after))(?: pan (unavailable|unbound|invalidated|armed|recognized))?/
+        guard let match = parts.first?.wholeMatch(of: allowed) else { return unknown }
+        let samples = /contact (?:unknown drag (?:seen|unknown) unplaced (?:edge|departed|returned|redeparted)|seen drag (?:seen|unknown) before (?:edge|departed|returned|redeparted) after (?:unknown|edge|departed|returned|redeparted))/
+        var native = "unknown"
+        if parts.count == 2, parts[1].wholeMatch(of: samples) != nil {
+            native = parts[1]
+        }
+        return (String(match.1), String(match.4 ?? "unavailable"), native)
     }
     #endif
 
@@ -124,14 +152,24 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTAssertEqual(restFrame, leadingButton.frame)
         let restX = restFrame.minX
         XCTAssertEqual(restX, firstItemRow().frame.minX + 16, accuracy: 1)
-        try dragFromChipGap(in: bar)
+        let root = try app.snapshot()
+        let bars = descendants(.scrollView, in: root).filter { $0.identifier == "categoryFilterBar" }
+        XCTAssertEqual(bars.count, 1)
+        let snapshot = try XCTUnwrap(bars.first)
+        #if DEBUG
+        let initial = observation(in: snapshot)
+        #endif
+        try dragFromChipGap(in: snapshot, appFrame: root.frame)
         XCTAssertEqual(allChips.count, 1)
         XCTAssertTrue(first.exists)
         let scrolledFrame = first.frame
         XCTAssertFalse(scrolledFrame.isEmpty)
         XCTAssertEqual(scrolledFrame, allChips.element.frame)
         #if DEBUG
-        XCTContext.runActivity(named: motionLabel(in: bar)) { _ in }
+        let final = observation(in: try? bar.snapshot())
+        XCTContext.runActivity(named: final.motion) { _ in }
+        XCTContext.runActivity(named: "Filter pan \(initial.pan) to \(final.pan)") { _ in }
+        XCTContext.runActivity(named: "Filter native \(initial.native) to \(final.native)") { _ in }
         #endif
         XCTAssertLessThan(scrolledFrame.minX, restX)
         attachScreenshot("filter-bar-scrolled")
