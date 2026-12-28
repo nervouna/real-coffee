@@ -1,3 +1,4 @@
+import AppKit
 import RealCoffeeKit
 import SwiftUI
 
@@ -863,11 +864,73 @@ private struct LargeTypeMenu: ViewModifier {
     let fieldId: String
 
     func body(content: Content) -> some View {
-        let action = access?.largeTypeAction(fieldId)
-        content.contextMenu {
-            if let action {
-                Button("Show in Large Type", action: action)
+        if let command = LargeTypeRowMenu(fieldId, access: access) {
+            content
+                .contentShape(Rectangle())
+                .accessibilityAction(named: Text(LargeTypeRowMenu.title), command.perform)
+                .overlay {
+                    command.accessibilityHidden(true)
+                }
+        } else {
+            content
+        }
+    }
+}
+
+@MainActor
+struct LargeTypeRowMenu: NSViewRepresentable {
+    static let title = "Show in Large Type"
+    let perform: () -> Void
+
+    init?(_ fieldId: String, access: VaultDetailAccess?) {
+        guard let action = access?.largeTypeAction(fieldId) else { return nil }
+        perform = action
+    }
+
+    func makeNSView(context: Context) -> Target {
+        Target()
+    }
+
+    func updateNSView(_ nsView: Target, context: Context) {
+        nsView.command = self
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Target, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite,
+              let height = proposal.height, height.isFinite else {
+            return nil
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    final class Target: NSView {
+        var command: LargeTypeRowMenu?
+
+        static func accepts(_ type: NSEvent.EventType, modifiers: NSEvent.ModifierFlags) -> Bool {
+            type == .rightMouseDown || (type == .leftMouseDown && modifiers.contains(.control))
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let window, let event = window.currentEvent, event.window === window,
+                  Self.accepts(event.type, modifiers: event.modifierFlags) else {
+                return nil
             }
+            return super.hitTest(point)
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            guard Self.accepts(event.type, modifiers: event.modifierFlags), let command else { return nil }
+            let menu = NSMenu()
+            let item = menu.addItem(
+                withTitle: LargeTypeRowMenu.title, action: #selector(showInLargeType(_:)), keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = command
+            return menu
+        }
+
+        @objc private func showInLargeType(_ sender: NSMenuItem) {
+            (sender.representedObject as? LargeTypeRowMenu)?.perform()
         }
     }
 }
