@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import subprocess
@@ -13,6 +14,10 @@ PACKAGE = "io.damao.realcoffee"
 OUTPUTS = Path("android/app/build/outputs/apk")
 APP = OUTPUTS / "debug/app-debug.apk"
 TEST = OUTPUTS / "androidTest/debug/app-debug-androidTest.apk"
+JNA_5_18_1_SHA256 = {
+    "arm64-v8a": "abc26e994517bcaa3309acdb0a27373864086c7569c89d3087b8626fada9ef06",
+    "x86_64": "3809247e9b804a05ed8377b87d545cf5b5e97f960f75e725bc8497b40260e417",
+}
 JNA_EXPORTS = {
     "JNI_OnLoad",
     "Java_com_sun_jna_Native_initIDs",
@@ -62,6 +67,11 @@ def check_contents(archive, bindings, application):
             raise ValueError(f"Packaged {abi} library differs from the verified build")
         symbols = JNA_EXPORTS if name == "libjnidispatch.so" else set()
         alignments = check_elf(abi, elf_report(data), symbols)
+        if name == "libjnidispatch.so":
+            digest = hashlib.sha256(data).hexdigest()
+            if digest != JNA_5_18_1_SHA256[abi]:
+                raise ValueError(f"JNA digest mismatch for {abi}")
+            print(f"{abi} JNA 5.18.1 SHA-256 {digest}")
         pending.discard((abi, name))
         print(f"{abi} {name} LOAD {alignments}")
     if application and pending:

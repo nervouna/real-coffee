@@ -38,6 +38,7 @@ android {
     packaging {
         jniLibs {
             keepDebugSymbols += "**/librc_ffi.so"
+            keepDebugSymbols += "**/libjnidispatch.so"
             useLegacyPackaging = false
         }
     }

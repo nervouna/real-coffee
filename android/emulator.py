@@ -46,11 +46,13 @@ def target(*args, timeout=15):
     return adb("-s", SERIAL, *args, timeout=timeout)
 
 
-def ready(listing):
+def ready(listing, *, booting=False):
     lines = listing.splitlines()
     if not lines or lines[0] != "List of devices attached":
         raise RuntimeError("Unexpected ADB inventory")
     if not lines[1:] or lines[1:] == [f"{SERIAL}\toffline"]:
+        return False
+    if booting and len(lines) == 2 and lines[1] in {f"{SERIAL}\tconnecting", f"{SERIAL}\tauthorizing"}:
         return False
     if lines[1:] != [f"{SERIAL}\tdevice"]:
         raise RuntimeError("Foreign or shared ADB target")
@@ -62,7 +64,7 @@ def wait_for_boot(process, name):
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError("Emulator exited during startup")
-        if ready(adb("devices")) and target("shell", "getprop", "sys.boot_completed") == "1":
+        if ready(adb("devices"), booting=True) and target("shell", "getprop", "sys.boot_completed") == "1":
             if target("emu", "avd", "name").splitlines() != [name, "OK"]:
                 raise RuntimeError("Unexpected AVD")
             if target("shell", "getprop", "ro.product.cpu.abi") != "x86_64":

@@ -1,3 +1,4 @@
+import hashlib
 import io
 import tempfile
 import unittest
@@ -28,12 +29,21 @@ class ApkTests(unittest.TestCase):
             jna = jna.replace("ffi_rc_ffi_uniffi_contract_version", "Java_com_sun_jna_Native_registerMethod")
             self.entries[f"lib/{abi}/libjnidispatch.so"] = jna
 
-    def check(self, entries, compression=zipfile.ZIP_STORED):
+    def check(self, entries, compression=zipfile.ZIP_STORED, *, jna_source=None):
+        source = self.entries if jna_source is None else jna_source
+        expected = {}
+        for abi in MACHINES:
+            library = source[f"lib/{abi}/libjnidispatch.so"]
+            expected[abi] = hashlib.sha256(library.encode()).hexdigest()
         data = io.BytesIO()
         with zipfile.ZipFile(data, "w", compression=compression) as archive:
             for path, report in entries.items():
                 archive.writestr(path, report)
-        with zipfile.ZipFile(data) as archive, patch("verify_apk.elf_report", side_effect=lambda data: data.decode()):
+        with (
+            zipfile.ZipFile(data) as archive,
+            patch("verify_apk.elf_report", side_effect=lambda data: data.decode()),
+            patch("verify_apk.JNA_5_18_1_SHA256", expected),
+        ):
             check_contents(archive, self.bindings, application=True)
 
     def test_verified_core_and_jna_are_required_for_both_abis(self):
@@ -61,7 +71,14 @@ class ApkTests(unittest.TestCase):
                 altered = self.entries.copy()
                 altered[path] = altered[path].replace(value, "0x1000")
                 with self.subTest(abi=abi, field=value), self.assertRaises(ValueError):
-                    self.check(altered)
+                    self.check(altered, jna_source=altered)
+
+    def test_different_jna_build_with_the_same_exports_is_rejected(self):
+        for abi in MACHINES:
+            altered = self.entries.copy()
+            altered[f"lib/{abi}/libjnidispatch.so"] += "different build"
+            with self.subTest(abi=abi), self.assertRaisesRegex(ValueError, "JNA digest mismatch"):
+                self.check(altered)
 
     def test_application_identity_and_permissions(self):
         manifest = "package: name='io.damao.realcoffee' versionCode='1'\n"
@@ -126,6 +143,43 @@ class EmulatorTests(unittest.TestCase):
         for listing in ("", READY + "\nother\tdevice", READY.replace("emulator-5554", "other")):
             with self.subTest(listing=listing), self.assertRaises(RuntimeError):
                 emulator.ready(listing)
+
+    def test_only_the_booting_emulator_can_connect_and_authorize(self):
+        process = Mock()
+        process.poll.return_value = None
+        connecting = EMPTY + "\nemulator-5554\tconnecting"
+        authorizing = EMPTY + "\nemulator-5554\tauthorizing"
+        replies = [connecting, authorizing, READY, "1", "owned\nOK", "x86_64", "35"]
+        with patch("emulator.adb", side_effect=replies), patch("emulator.time.sleep") as pause:
+            emulator.wait_for_boot(process, "owned")
+        self.assertEqual(pause.call_count, 2)
+        for listing in (connecting, authorizing):
+            with self.subTest(listing=listing), self.assertRaises(RuntimeError):
+                emulator.ready(listing)
+
+    def test_stalled_authorization_cannot_extend_the_boot_deadline(self):
+        process = Mock()
+        process.poll.return_value = None
+        with (
+            patch("emulator.adb", return_value=EMPTY + "\nemulator-5554\tauthorizing") as adb,
+            patch("emulator.time.monotonic", side_effect=[0, 299, 301]),
+            patch("emulator.time.sleep"),
+            self.assertRaises(TimeoutError),
+        ):
+            emulator.wait_for_boot(process, "owned")
+        adb.assert_called_once_with("devices")
+
+    def test_boot_rejects_unauthorized_unknown_foreign_and_shared_targets(self):
+        for devices in (
+            "emulator-5554\tunauthorized",
+            "emulator-5554\tunknown",
+            "other\tconnecting",
+            "other\tauthorizing",
+            "emulator-5554\tconnecting\nother\tdevice",
+            "other\tdevice\nemulator-5554\tauthorizing",
+        ):
+            with self.subTest(devices=devices), self.assertRaises(RuntimeError):
+                emulator.ready(EMPTY + "\n" + devices, booting=True)
 
     def test_failed_start_and_boot_timeout_never_install(self):
         process = Mock()
