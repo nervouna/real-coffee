@@ -116,7 +116,9 @@ class AppleLiveTests(unittest.TestCase):
                         live.health(server)
             with self.assertRaises(BlockingIOError):
                 other.accept()
-            self.assertEqual(other.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1)
+            self.assertEqual(live.listening_address(other), server.endpoint)
+            with self.assertRaises(BlockingIOError):
+                other.accept()
         self.assertEqual(list(self.root.iterdir()), [])
 
     @contextlib.contextmanager
@@ -213,6 +215,14 @@ class AppleLiveTests(unittest.TestCase):
 
     def test_admission_failure_stops_the_active_client(self):
         failed = threading.Event()
+        queues = []
+        create = select.kqueue
+
+        def watch():
+            queue = create()
+            queues.append(queue)
+            return queue
+
         with subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(30)"], cwd=self.root,
             env=live.client_environment(self.root), start_new_session=True,
@@ -220,8 +230,11 @@ class AppleLiveTests(unittest.TestCase):
         ) as process:
             failed.set()
             start = time.monotonic()
-            self.assertEqual(live.wait_client(process, failed), 1)
+            with mock.patch("apple_live.select.kqueue", watch):
+                self.assertEqual(live.wait_client(process, failed), 1)
             self.assertLess(time.monotonic() - start, 8)
+            self.assertEqual(len(queues), 1)
+            self.assertTrue(queues[0].closed)
             self.assertIsNotNone(process.returncode)
 
     def test_peer_mismatch_transmits_no_bytes(self):
@@ -327,6 +340,75 @@ class AppleLiveTests(unittest.TestCase):
             valid = check()
             self.assertEqual(valid.returncode, 0)
             self.assertEqual(valid.stdout.strip(), f"http://{live.HOST}:{listener.getsockname()[1]}")
+            listener.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+
+    def test_another_listening_descriptor_cannot_validate_the_chosen_fd(self):
+        with (
+            socket.socket() as listener,
+            socket.socket() as bound,
+            socket.socket(type=socket.SOCK_DGRAM) as datagram,
+            socket.socket(socket.AF_UNIX) as local,
+            tempfile.TemporaryFile(dir=self.root) as regular,
+        ):
+            for sock in (listener, bound, datagram):
+                sock.bind((live.HOST, 0))
+            listener.listen()
+            listener.setblocking(False)
+            env = live.client_environment(self.root)
+            env["RC_VW_URL"] = f"http://{live.HOST}:{listener.getsockname()[1]}"
+            for name, source in (
+                ("bound", bound), ("datagram", datagram), ("unix", local), ("file", regular),
+            ):
+                with self.subTest(source=name):
+                    env["RC_APPLE_LIVE_FD"] = str(source.fileno())
+                    result = subprocess.run(
+                        [sys.executable, "scripts/apple_live.py", "endpoint"],
+                        env=env, pass_fds=(listener.fileno(), source.fileno()),
+                        capture_output=True, timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(len(result.stdout), 0)
+                    self.assertFalse(b"127.0.0.1" in result.stderr)
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+
+    def test_listener_proof_requires_one_exact_pid_fd_family_protocol_address_and_state(self):
+        with socket.socket() as listener:
+            listener.bind((live.HOST, 0))
+            listener.listen()
+            pid = os.getpid()
+            fd = listener.fileno()
+            host, port = listener.getsockname()
+            record = f"p{pid}\nf{fd}\ntIPv4\nPTCP\nn{host}:{port}\nTST=LISTEN\n"
+            result = subprocess.CompletedProcess([], 0, record, "")
+            with mock.patch("apple_live.subprocess.run", return_value=result) as inspect:
+                self.assertEqual(live.listening_address(listener), (host, port))
+                args = inspect.call_args.args[0]
+                self.assertIn("-a", args)
+                self.assertEqual(args[args.index("-p") + 1], str(pid))
+                self.assertEqual(args[args.index("-d") + 1], str(fd))
+                self.assertIn("-i4TCP", args)
+                self.assertIn("-sTCP:LISTEN", args)
+                for invalid in (
+                    "", record + record, record + f"f{fd}\n",
+                    record.replace(f"p{pid}", f"p{pid + 1}"),
+                    record.replace(f"f{fd}", f"f{fd + 1}"),
+                    record.replace("tIPv4", "tIPv6"),
+                    record.replace("PTCP", "PUDP"),
+                    record.replace(host, "127.0.0.2"),
+                    record.replace(f":{port}", ":0"),
+                    record.replace("TST=LISTEN", "TST=BOUND"),
+                    record.replace("TST=LISTEN\n", ""),
+                ):
+                    result.stdout = invalid
+                    with self.assertRaises(live.IsolationError):
+                        live.listening_address(listener)
+                result.stdout = record
+                result.returncode = 1
+                with self.assertRaises(live.IsolationError):
+                    live.listening_address(listener)
 
     def test_missing_live_configuration_fails_without_a_server(self):
         env = live.client_environment(self.root)
@@ -366,6 +448,8 @@ class AppleLiveTests(unittest.TestCase):
             "import fcntl, os, signal\n"
             "from pathlib import Path\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "if os.environ.get('RC_VW_URL') == os.environ['EXPECTED_APPLE_ENDPOINT']:\n"
+            "    Path('endpoint-verified').touch()\n"
             "with open('ready', 'w') as ready:\n"
             "    fcntl.flock(ready, fcntl.LOCK_EX)\n"
             "    print(os.getpgrp(), file=ready, flush=True)\n"
@@ -393,6 +477,7 @@ class AppleLiveTests(unittest.TestCase):
             listener.listen()
             env = live.client_environment(self.root)
             env["RC_APPLE_LIVE_FD"] = str(listener.fileno())
+            env["EXPECTED_APPLE_ENDPOINT"] = f"http://{live.HOST}:{listener.getsockname()[1]}"
             if not cancel:
                 env["RC_APPLE_BUILD_DEADLINE_SECONDS"] = "3"
             process = subprocess.Popen(
@@ -406,6 +491,7 @@ class AppleLiveTests(unittest.TestCase):
                         self.fail("Writer never became ready")
                     time.sleep(0.01)
                 self.assertEqual(int(ready.read_text()), process.pid)
+                self.assertTrue((self.root / "endpoint-verified").is_file())
                 with mock.patch.object(live, "cancel_signal", None):
                     if cancel:
                         live.interrupted(signal.SIGTERM, None)

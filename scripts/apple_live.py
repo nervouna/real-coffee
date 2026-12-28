@@ -280,16 +280,33 @@ def instance(binary, root, port=0):
         raise IsolationError
 
 
+def listening_address(guard):
+    fd = guard.fileno()
+    if fd < 3 or guard.family != socket.AF_INET or guard.type != socket.SOCK_STREAM:
+        raise IsolationError
+    host, port = guard.getsockname()
+    if host != HOST or not 1024 <= port <= 65535:
+        raise IsolationError
+    pid = os.getpid()
+    result = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-d", str(fd),
+         "-i4TCP", "-sTCP:LISTEN", "-FpftPnT", "-Ts"],
+        capture_output=True, text=True, timeout=5,
+    )
+    fields = result.stdout.splitlines()
+    if result.returncode or fields[:2] != [f"p{pid}", f"f{fd}"]:
+        raise IsolationError
+    expected = ["tIPv4", "PTCP", f"n{host}:{port}", "TST=LISTEN"]
+    if sorted(fields[2:]) != sorted(expected):
+        raise IsolationError
+    return host, port
+
+
 def endpoint():
     require_hosted()
     with socket.socket(fileno=int(os.environ["RC_APPLE_LIVE_FD"])) as guard:
-        if (guard.family != socket.AF_INET or guard.type != socket.SOCK_STREAM
-                or guard.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1):
-            raise IsolationError
-        host, port = guard.getsockname()
-        if host != HOST or not 1024 <= port <= 65535:
-            raise IsolationError
-        return f"http://{HOST}:{port}"
+        host, port = listening_address(guard)
+        return f"http://{host}:{port}"
 
 
 def client_environment(root):
@@ -353,7 +370,7 @@ def wait_client(process, failed=None):
     deadline = time.monotonic() + 5550
     timed_out = False
     try:
-        with select.kqueue() as queue:
+        with contextlib.closing(select.kqueue()) as queue:
             event = select.kevent(
                 process.pid, filter=select.KQ_FILTER_PROC,
                 flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT,
