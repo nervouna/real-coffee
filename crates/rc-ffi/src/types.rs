@@ -55,6 +55,13 @@ pub enum FfiCipherType {
     Other { code: u8 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiItemChange {
+    Unchanged,
+    MetadataOnly,
+    Content,
+}
+
 impl From<CipherType> for FfiCipherType {
     fn from(value: CipherType) -> Self {
         match value {

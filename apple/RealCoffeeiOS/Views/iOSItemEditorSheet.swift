@@ -3,7 +3,8 @@ import SwiftUI
 
 struct iOSItemEditorSheet: View {
     @Bindable var store: VaultStore
-    @State private var viewModel: ItemEditorViewModel
+    @Bindable private var viewModel: ItemEditorViewModel
+    private let access: VaultDetailAccess?
     @State private var isGeneratorPresented = false
     var onSaved: ((FfiVaultItem) -> Void)?
     @Environment(\.dismiss) private var dismiss
@@ -15,24 +16,67 @@ struct iOSItemEditorSheet: View {
         onSaved: ((FfiVaultItem) -> Void)? = nil
     ) {
         self.store = store
-        self._viewModel = State(initialValue: Self.makeViewModel(mode: mode, initialFolderId: initialFolderId))
+        access = mode.access
+        mode.draft.bind(to: store)
+        self.viewModel = Self.makeViewModel(mode: mode, initialFolderId: initialFolderId)
         self.onSaved = onSaved
     }
 
     static func makeViewModel(mode: ItemEditorMode, initialFolderId: String?) -> ItemEditorViewModel {
-        switch mode {
-        case .create(let cipherType):
-            ItemEditorViewModel(creating: cipherType, folderId: initialFolderId)
-        case .createApiCredential:
-            ItemEditorViewModel(creatingApiCredential: initialFolderId)
-        case .edit(let item):
-            ItemEditorViewModel(editing: item)
-        }
+        mode.draft.setInitialFolder(initialFolderId)
+        return mode.draft
+    }
+
+    private var draftState: DraftState {
+        viewModel.state(for: access, in: store)
+    }
+
+    private func cancel() {
+        guard !viewModel.isClosed else { return }
+        viewModel.cancel()
+        dismiss()
     }
 
     var body: some View {
+        ZStack {
+            if draftState.showsDraft {
+                editor
+            } else {
+                NavigationStack {
+                    List {
+                        if let warning = draftState.warning {
+                            Text(warning)
+                        }
+                        if draftState == .requiresVerification, let gate = access?.draftVerification {
+                            iOSRepromptGateSection(store: store, splitViewModel: gate.model)
+                                .environment(\.vaultDetailAccess, gate.access)
+                                .id(gate.access.target)
+                        }
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel", role: .cancel, action: cancel)
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: draftState, initial: true) { _, state in
+            if !state.showsDraft { isGeneratorPresented = false }
+            if state == .expired { cancel() }
+        }
+        .onDisappear {
+            if !isGeneratorPresented { viewModel.cancel() }
+        }
+    }
+
+    private var editor: some View {
         NavigationStack {
             Form {
+                if let warning = draftState.warning {
+                    Text(warning)
+                        .foregroundStyle(.orange)
+                }
                 Section("General") {
                     if !viewModel.isEditing && !viewModel.isApiCredential {
                         Picker("Type", selection: $viewModel.cipherType) {
@@ -86,6 +130,7 @@ struct iOSItemEditorSheet: View {
                     }
                 }
             }
+            .disabled(viewModel.isSaving)
             .onChange(of: viewModel.editFingerprint) { _, _ in
                 store.recordUserActivity()
             }
@@ -93,20 +138,13 @@ struct iOSItemEditorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", role: .cancel) {
-                        dismiss()
-                    }
+                    Button("Cancel", role: .cancel, action: cancel)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        Task {
-                            if let saved = await viewModel.save(store: store) {
-                                onSaved?(saved)
-                                dismiss()
-                            }
-                        }
+                        viewModel.submitSave(access: access, store: store, onSaved: onSaved) { dismiss() }
                     }
-                    .disabled(viewModel.isSaving)
+                    .disabled(draftState != .current || viewModel.isSaving)
                 }
             }
             .sheet(isPresented: $isGeneratorPresented) {
