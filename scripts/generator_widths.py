@@ -41,6 +41,13 @@ FILTER_MOTION = re.compile(
     r"(unobserved|unplaced|before|during|after|before-during|before-after|during-after|before-during-after)"
 )
 FILTER_PAN = re.compile(r"Filter pan .*", re.DOTALL)
+FILTER_NATIVE = re.compile(r"Filter native.*", re.DOTALL)
+NATIVE_READING = re.compile(
+    r"Filter native contact unknown drag unknown unplaced (?P<initial>edge|returned) to "
+    r"(?P<final>contact (?:unknown drag (?:seen|unknown) unplaced (?P<unplaced>edge|departed|returned|redeparted)"
+    r"|seen drag (?:seen|unknown) before (?P<before>edge|departed|returned|redeparted) "
+    r"after (?:unknown|edge|departed|returned|redeparted)))"
+)
 PAN_RESULTS = {
     "Filter pan armed to armed": "armed",
     "Filter pan armed to recognized": "recognized",
@@ -58,11 +65,20 @@ FILTER_ERROR = re.compile(
 )
 GENERATOR = "iOSGeneratorStableLayoutTests"
 WIDTH = re.compile(r"Generator width ([1-9][0-9]{2,3}) pt")
+MAX_ENDPOINT_ACTIVITY_JSON = 4 * 1024 * 1024
+ENDPOINT_ACTIVITY = re.compile(
+    r"Generator (length|passphrase|slider) (minimum|maximum) "
+    r"(edge-drag|wide-drag|adjust-minimum|adjust-maximum|drag|correction) (moved|unchanged) (exact|missed)"
+)
 LENGTH_CASE = f"{GENERATOR}/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()"
 PASSPHRASE_CASE = f"{GENERATOR}/testPassphraseControlsStayPutAcrossRegenerations()"
 SLIDER_CASE = f"{GENERATOR}/testSliderPositionHoldsWhileTheSliderIsDragged()"
 PINNED_CASE = f"{GENERATOR}/testOutputAndActionsStayPinnedAboveOptions()"
 REQUIRED = {LENGTH_CASE, PASSPHRASE_CASE, SLIDER_CASE, PINNED_CASE}
+ROUTING_ACTIVITIES = {
+    LENGTH_CASE: "Synthetic endpoint correction routing",
+    SLIDER_CASE: "Synthetic sweep minimum routing",
+}
 PHASES = {
     LENGTH_CASE: (
         "length",
@@ -72,7 +88,8 @@ PHASES = {
     PINNED_CASE: ("pinned", rb"controls|complete"),
     SLIDER_CASE: (
         "slider",
-        rb"controls|discover|initial-drag|measure|correct|taps|remeasure|no-correction|minimum-ready|drag-[048]|complete",
+        rb"controls|discover|initial-drag|initial-adjustment|measure|correct|taps|remeasure|no-correction|"
+        rb"minimum-ready|drag-[048]|complete",
     ),
 }
 
@@ -126,6 +143,92 @@ def report_phases(activities, output, case):
         print(line)
 
 
+def endpoint_activity_titles(activities, case):
+    if not isinstance(activities, (str, bytes, bytearray)) or len(activities) > MAX_ENDPOINT_ACTIVITY_JSON:
+        return []
+    try:
+        record = json.loads(activities, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(record, dict) or record.get("testIdentifier") != case:
+        return []
+    run = record.get("testRuns")
+    if isinstance(run, list) and len(run) == 1:
+        run = run[0]
+    if not isinstance(run, dict) or run.get("testIdentifier", case) != case:
+        return []
+    nodes = run.get("activities")
+    if not isinstance(nodes, list):
+        return []
+    pending = list(reversed(nodes))
+    titles = []
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict) or node.get("testIdentifier", case) != case:
+            return []
+        title = node.get("title")
+        children = node.get("childActivities", [])
+        if not isinstance(title, str) or not isinstance(children, list):
+            return []
+        if ENDPOINT_ACTIVITY.fullmatch(title) or title in ROUTING_ACTIVITIES.values():
+            titles.append(title)
+            if len(titles) > 5:
+                return []
+        elif re.match(r"Generator \S+ (?:minimum|maximum)(?:\s|$)", title):
+            if case != LENGTH_CASE or not re.fullmatch(r"Generator length (?:minimum|maximum) [0-9]{1,6}ms", title):
+                return []
+        elif title.startswith(("Synthetic endpoint ", "Synthetic sweep ")):
+            return []
+        pending.extend(reversed(children))
+    return titles
+
+
+def report_endpoints(activities, case):
+    if case not in (LENGTH_CASE, PASSPHRASE_CASE, SLIDER_CASE):
+        return
+    titles = endpoint_activity_titles(activities, case)
+    if not titles:
+        return
+    marker = ROUTING_ACTIVITIES.get(case)
+    observed = titles[0] == marker
+    if observed:
+        titles.pop(0)
+    phase, _ = PHASES[case]
+    records = []
+    for title in titles:
+        match = ENDPOINT_ACTIVITY.fullmatch(title)
+        if not match or match[1] != phase:
+            return
+        records.append(match.groups()[1:])
+
+    starts = {"minimum": "edge-drag", "maximum": "edge-drag"}
+    corrections = {"minimum": "wide-drag", "maximum": "adjust-maximum"}
+    if case == SLIDER_CASE:
+        starts = {"minimum": "adjust-minimum"}
+    if records and records[0][1] == "drag":
+        if observed and case == SLIDER_CASE:
+            return
+        starts = {endpoint: "drag" for endpoint in starts}
+        corrections = {endpoint: "correction" for endpoint in starts}
+    expected = starts
+    for endpoint, gesture, movement, result in records:
+        if expected.get(endpoint) != gesture:
+            return
+        first = gesture == starts[endpoint]
+        expected = {}
+        if result == "exact":
+            if movement == "unchanged" and (endpoint == "maximum" or not first):
+                return
+            if endpoint == "minimum" and "maximum" in starts:
+                expected = {"maximum": starts["maximum"]}
+        elif first:
+            expected = {endpoint: corrections[endpoint]}
+    if observed:
+        print(f"{marker} observed")
+    for title in titles:
+        print(title)
+
+
 def activity_titles(activities, case, pattern):
     observations = []
 
@@ -145,6 +248,21 @@ def activity_titles(activities, case, pattern):
     return observations
 
 
+def native_filter_reading(activities, pan):
+    if pan not in ("armed", "recognized"):
+        return "unknown"
+    samples = activity_titles(activities, FILTER_EDGE_CASE, FILTER_NATIVE)
+    if len(samples) != 1:
+        return "unknown"
+    match = NATIVE_READING.fullmatch(samples[0])
+    if not match:
+        return "unknown"
+    prior = match["unplaced"] or match["before"]
+    if match["initial"] == "returned" and prior not in ("returned", "redeparted"):
+        return "unknown"
+    return match["final"]
+
+
 def report_filter_motion(result):
     try:
         activities = test_activities(result, FILTER_EDGE_CASE)
@@ -160,6 +278,7 @@ def report_filter_motion(result):
     if len(pans) == 1:
         pan = PAN_RESULTS.get(pans[0], "unavailable")
     print(f"Filter pan {pan}")
+    print(f"Filter native {native_filter_reading(activities, pan)}")
 
 
 def report_filter_locations(case, output):
@@ -288,6 +407,8 @@ def report(result, nodes, expected, primary, output):
             except (OSError, subprocess.SubprocessError):
                 print(f"{name} activities unavailable")
                 activities = b""
+            if status in ("Passed", "Failed"):
+                report_endpoints(activities, name)
             if status == "Failed":
                 report_phases(activities, output, name)
             measured = activity_titles(activities, name, WIDTH)

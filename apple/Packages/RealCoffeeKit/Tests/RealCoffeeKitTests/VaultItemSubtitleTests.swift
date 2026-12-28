@@ -115,6 +115,45 @@ struct VaultItemSubtitleTests {
         #expect(text == "first line")
     }
 
+    @Test func dotenvCountsOccurrencesInsteadOfShowingSource() {
+        let single = item(type: .secureNote, notes: "REGION=west")
+        let multiple = item(type: .secureNote, notes: "# heading\r\nexport REGION='east'\r\nREGION=\nOTHER=北", reprompt: 0)
+        #expect(VaultItemSubtitle.text(for: single) == "1 variable")
+        #expect(VaultItemSubtitle.text(for: multiple) == "3 variables")
+        let loginNote = item(type: .login, notes: "REGION=west")
+        #expect(VaultItemSubtitle.text(for: loginNote) == "REGION=west")
+    }
+
+    @Test func invalidOrProtectedDotenvShowsNeitherSourceNorCount() {
+        let fields = [field("Other", "extra", .text)]
+        for notes in ["# heading\nBAD-NAME=value", "REGION='open", "preface\nREGION=east"] {
+            let invalid = item(type: .secureNote, notes: notes, fields: fields)
+            #expect(VaultItemSubtitle.text(for: invalid) == nil)
+        }
+        let guarded = item(type: .secureNote, notes: "REGION=east", fields: fields, reprompt: 1)
+        #expect(VaultItemSubtitle.text(for: guarded) == nil)
+    }
+
+    @Test func dotenvRangesIndexTheOriginalUTF8Bytes() throws {
+        let source = "\u{FEFF}# 中文\r\nexport CITY='北京' # ☕️\r\nNEXT=🎈"
+        let analysis = analyzeDotenv(source: source)
+        #expect(analysis.kind == .complete)
+        try #require(analysis.occurrences.count == 2)
+        try #require(analysis.comments.count == 2)
+        let first = analysis.occurrences[0]
+        let second = analysis.occurrences[1]
+        let bytes = Array(source.utf8)
+        let spans = [analysis.comments[0], first.name, first.valueToken, first.value, analysis.comments[1], second.name, second.value]
+        var tokens: [String] = []
+        for span in spans {
+            let start = try #require(Int(exactly: span.start))
+            let end = try #require(Int(exactly: span.endExclusive))
+            try #require(start <= end && end <= bytes.count)
+            tokens.append(String(decoding: bytes[start..<end], as: UTF8.self))
+        }
+        #expect(tokens == ["# 中文", "CITY", "'北京'", "北京", "# ☕️", "NEXT", "🎈"])
+    }
+
     @Test func secureNoteWithOnlyBlankLinesIsNil() {
         #expect(VaultItemSubtitle.text(for: item(type: .secureNote, notes: " \n\n")) == nil)
     }

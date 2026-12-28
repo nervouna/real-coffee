@@ -24,7 +24,7 @@ final class LargeTypeWindowController {
     private let store: VaultStore
     private let viewModel: VaultSplitViewModel
     private(set) var panel: LargeTypePanel?
-    private var presented: LargeTypeValue?
+    private var presentedId: UUID?
     private var resignObserver: NSObjectProtocol?
 
     init(store: VaultStore, viewModel: VaultSplitViewModel) {
@@ -45,17 +45,18 @@ final class LargeTypeWindowController {
     }
 
     private func apply(_ value: LargeTypeValue?) {
-        guard value != presented else {
+        let id = value == nil ? nil : viewModel.largeTypePresentationId
+        guard id != presentedId else {
             return
         }
-        presented = value
+        presentedId = id
         closePanel()
-        if let value {
-            openPanel(for: value)
+        if let value, let id {
+            openPanel(for: value, id: id)
         }
     }
 
-    private func openPanel(for value: LargeTypeValue) {
+    private func openPanel(for value: LargeTypeValue, id: UUID) {
         let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let availableWidth = visibleFrame.width * 0.9
         let layout = LargeTypeLayout(
@@ -87,7 +88,8 @@ final class LargeTypeWindowController {
         created.collectionBehavior = [.fullScreenAuxiliary, .transient]
         created.contentView = NSHostingView(rootView: LargeTypeView(label: value.label, layout: layout))
         created.onCancelOperation = { [weak self] in
-            self?.viewModel.dismissLargeType()
+            guard let self, self.viewModel.largeTypePresentationId == id else { return }
+            self.viewModel.dismissLargeType()
         }
         resignObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didResignKeyNotification,
@@ -95,7 +97,8 @@ final class LargeTypeWindowController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.viewModel.dismissLargeType()
+                guard let self, self.viewModel.largeTypePresentationId == id else { return }
+                self.viewModel.dismissLargeType()
             }
         }
         panel = created
