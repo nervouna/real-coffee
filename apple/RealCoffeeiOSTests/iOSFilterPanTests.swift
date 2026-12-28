@@ -21,11 +21,12 @@ struct iOSFilterPanTests {
         return UIWindow(windowScene: scene)
     }
 
-    private func fixture() throws -> (UIWindow, UIScrollView, iOSFilterPanAnchor.Marker, iOSFilterPan) {
+    private func fixture(
+        pan: iOSFilterPan = iOSFilterPan()
+    ) throws -> (UIWindow, UIScrollView, iOSFilterPanAnchor.Marker, iOSFilterPan) {
         let window = try makeWindow()
         let scroll = horizontalScroller()
         window.addSubview(scroll)
-        let pan = iOSFilterPan()
         let marker = iOSFilterPanAnchor.Marker(frame: content)
         marker.observation = pan
         scroll.addSubview(marker)
@@ -195,6 +196,122 @@ struct iOSFilterPanTests {
         drag.record(tracking: false, touches: 0, dragging: false, atEdge: true)
         drag.record(tracking: false, touches: 0, dragging: true, atEdge: false)
         #expect(drag.label == "contact unknown drag seen unplaced departed")
+    }
+
+    @Test
+    func onlySubstantialLeftwardWindowTravelCountsWhileTheContentScrolls() throws {
+        let (window, scroll, _, pan) = try fixture()
+        defer { window.isHidden = true }
+        window.isHidden = false
+        scroll.contentInsetAdjustmentBehavior = .never
+        let sender = scroll.panGestureRecognizer
+        pan.sample(sender)
+        #expect(pan.samples.fingerLabel == "unknown reveal after contact unknown")
+        let offsets: [CGFloat] = [0, 80, 0]
+        for offset in offsets {
+            scroll.contentOffset.x = offset
+            pan.sample(sender) { recognizer, target in
+                #expect(recognizer === sender)
+                #expect(target === window)
+                return (1, CGPoint(x: 200, y: 20))
+            }
+            #expect(pan.samples.fingerLabel == "unknown reveal after contact unobserved")
+        }
+        for point in [CGPoint(x: 240, y: 20), CGPoint(x: 176, y: 80), CGPoint(x: 177, y: 20)] {
+            pan.sample(sender) { _, _ in (1, point) }
+            #expect(pan.samples.fingerLabel == "unknown reveal after contact unobserved")
+        }
+        pan.sample(sender) { _, _ in (1, CGPoint(x: 176, y: 22)) }
+        pan.sample(sender)
+        #expect(pan.samples.fingerLabel == "left reveal after contact unobserved")
+        #expect(pan.samples.label == "contact seen drag unknown before edge after returned")
+        #expect(pan.label == "armed")
+    }
+
+    @Test
+    func fingerTravelCannotSpanALiftOrAnInvalidLocation() throws {
+        let (window, scroll, _, pan) = try fixture()
+        defer { window.isHidden = true }
+        window.isHidden = false
+        let sender = scroll.panGestureRecognizer
+        pan.sample(sender)
+        let missing: [(Int, CGPoint?)] = [
+            (0, nil), (1, nil), (1, CGPoint(x: CGFloat.nan, y: 20)),
+            (1, CGPoint(x: 100, y: CGFloat.infinity)), (1, CGPoint(x: -10, y: 20))
+        ]
+        for sample in missing {
+            pan.sample(sender) { _, _ in (1, CGPoint(x: 200, y: 20)) }
+            pan.sample(sender) { _, _ in sample }
+            pan.sample(sender) { _, _ in (1, CGPoint(x: 100, y: 20)) }
+            #expect(pan.samples.fingerLabel == "unknown reveal after contact unobserved")
+            pan.sample(sender)
+        }
+        #expect(pan.samples.label == "contact seen drag unknown before edge after edge")
+    }
+
+    @Test
+    func terminalOrTouchlessCallbacksBetweenFramesDiscardTheFingerOrigin() throws {
+        let (window, scroll, _, pan) = try fixture()
+        defer { window.isHidden = true }
+        window.isHidden = false
+        let sender = scroll.panGestureRecognizer
+        pan.sample(sender)
+        let states: [UIGestureRecognizer.State] = [.ended, .cancelled, .failed, .changed]
+        for state in states {
+            pan.sample(sender) { _, _ in (1, CGPoint(x: 200, y: 20)) }
+            pan.record(sender, state: state)
+            pan.sample(sender) { _, _ in (1, CGPoint(x: 100, y: 20)) }
+            #expect(pan.samples.fingerLabel == "unknown reveal after contact unobserved")
+            pan.sample(sender)
+        }
+        #expect(pan.label == "recognized")
+    }
+
+    @Test
+    func revealOrderingUsesNativeContactEvenWithoutMovementOrSwiftUIPhases() throws {
+        let motion = iOSFilterMotion()
+        let (window, scroll, _, pan) = try fixture(pan: motion.pan)
+        defer { window.isHidden = true }
+        window.isHidden = false
+        let sender = scroll.panGestureRecognizer
+        pan.sample(sender)
+        motion.revealed()
+        #expect(pan.samples.fingerLabel == "unknown reveal after contact unknown")
+        pan.sample(sender) { _, _ in (1, nil) }
+        pan.sample(sender)
+        #expect(pan.samples.fingerLabel == "unknown reveal after contact unobserved")
+        motion.revealed()
+        #expect(pan.samples.fingerLabel == "unknown reveal after contact seen")
+        #expect(motion.label == "Filter motion unknown reveal unplaced")
+    }
+
+    @Test
+    func invalidationDiscardsTravelAndRevealWithoutChangingSwiftUIEvidence() throws {
+        enum Invalidation: CaseIterable {
+            case expired, multipleTouches, detached, lostOwner
+        }
+        for invalidation in Invalidation.allCases {
+            let motion = iOSFilterMotion()
+            let (window, scroll, marker, pan) = try fixture(pan: motion.pan)
+            defer { window.isHidden = true }
+            window.isHidden = false
+            let sender = scroll.panGestureRecognizer
+            pan.sample(sender)
+            pan.sample(sender) { _, _ in (1, CGPoint(x: 200, y: 20)) }
+            pan.sample(sender) { _, _ in (1, CGPoint(x: 100, y: 20)) }
+            motion.revealed()
+            #expect(pan.samples.fingerLabel == "left reveal after contact seen")
+            switch invalidation {
+            case .expired: pan.sample(sender, at: .now.advanced(by: .seconds(181)))
+            case .multipleTouches: pan.sample(sender) { _, _ in (2, nil) }
+            case .detached: marker.removeFromSuperview()
+            case .lostOwner: marker.observation = nil
+            }
+            pan.sample(sender)
+            motion.revealed()
+            #expect(pan.samples.fingerLabel == "unknown reveal after contact unknown")
+            #expect(motion.label == "Filter motion unknown reveal unplaced")
+        }
     }
 
     @Test

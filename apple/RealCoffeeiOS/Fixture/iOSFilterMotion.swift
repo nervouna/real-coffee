@@ -42,6 +42,7 @@ final class iOSFilterMotion {
 
     func revealed() {
         reveals.insert(timing)
+        pan.revealed()
     }
 
     func phaseChanged(touching: Bool, atEdge: Bool?) {
@@ -117,6 +118,7 @@ struct iOSFilterMotionObservation: ViewModifier {
                 }
                 .accessibilityLabel(Text(verbatim:
                     "\(observation.label) pan \(observation.pan.label) native \(observation.pan.samples.label)"
+                        + " finger \(observation.pan.samples.fingerLabel)"
                 ))
         } else {
             content
