@@ -1,0 +1,224 @@
+import AppKit
+import XCTest
+
+final class CommandWalkthroughUITests: XCTestCase {
+    @MainActor
+    func testIntegratedCommands() async throws {
+        continueAfterFailure = false
+        let environment = ProcessInfo.processInfo.environment
+        let executable = try XCTUnwrap(Bundle.main.executableURL)
+        let run = try XCTUnwrap(CommandRun(environment, executable: executable, role: .runner))
+        for key in run.environment.keys {
+            var missing = environment
+            missing.removeValue(forKey: key)
+            XCTAssertNil(CommandRun(missing, executable: executable, role: .runner))
+        }
+        for (key, value) in [
+            ("GITHUB_EVENT_NAME", "push"), ("GITHUB_BASE_REF", "other"),
+            ("GITHUB_HEAD_REF", "751-Mac-command-walkthrough"), ("RUNNER_ENVIRONMENT", "self-hosted"),
+            ("GITHUB_RUN_ATTEMPT", "000"), ("RC_COMMAND_INPUT", "local"),
+            ("GITHUB_SHA", String(repeating: "0", count: 40)),
+            ("RC_COMMAND_ROOT", run.root.appending(path: "other").path),
+        ] {
+            var invalid = environment
+            invalid[key] = value
+            XCTAssertNil(CommandRun(invalid, executable: executable, role: .runner))
+        }
+        XCTAssertNil(CommandRun(environment, executable: executable, role: .host))
+        XCTAssertNil(CommandRun(environment, executable: executable.appendingPathExtension("other"), role: .runner))
+        XCTAssertFalse(run.acceptsCaller(ProcessInfo.processInfo.processIdentifier, role: .host))
+        let request = CommandRequest(step: .ready)
+        let sample = CommandReceipt(request: request, process: 12, main: 4, key: 4, time: 1)
+        XCTAssertTrue(sample.accepts(request, process: 12, main: 4, now: 2))
+        XCTAssertFalse(sample.accepts(request, process: 13, main: 4, now: 2))
+        XCTAssertFalse(sample.accepts(request, process: 12, main: 5, now: 2))
+        let wrongWindow = CommandReceipt(request: request, process: 12, main: 4, key: 5, time: 1)
+        XCTAssertFalse(wrongWindow.accepts(request, process: 12, main: 4, now: 2))
+        XCTAssertFalse(sample.accepts(request, process: 12, main: 4, now: 1_000_000_001))
+        XCTAssertFalse(sample.accepts(CommandRequest(step: .ready), process: 12, main: 4, now: 2))
+        let unfocused = CommandReceipt(request: request, process: 12, main: 4, key: nil, time: 1)
+        XCTAssertFalse(unfocused.accepts(request, process: 12, main: 4, now: 2))
+        try run.record("guarded")
+
+        let app = XCUIApplication(url: run.host)
+        guard app.state == .notRunning, run.hosts.isEmpty else { throw TrialFailure.identity }
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchEnvironment = run.environment
+        app.launchEnvironment["RC_COMMAND_CALLER"] = String(ProcessInfo.processInfo.processIdentifier)
+        addTeardownBlock {
+            let terminated = await MainActor.run {
+                let hosts = run.hosts
+                if hosts.count == 1, let host = hosts.first, run.isFixture(host) {
+                    app.terminate()
+                }
+                guard app.wait(for: .notRunning, timeout: 6), run.hosts.isEmpty else { return false }
+                NSPasteboard(name: .init(rawValue: run.title)).releaseGlobally()
+                return true
+            }
+            XCTAssertTrue(terminated)
+            if terminated { try run.record("terminated") }
+        }
+        app.launch()
+        do {
+            try await CommandTrial(app: app, run: run).exercise()
+        } catch let failure as TrialFailure {
+            try run.write(failure.rawValue, to: "failure")
+            throw failure
+        }
+    }
+}
+
+private enum TrialFailure: String, Error {
+    case identity, focus, control, timeout
+}
+
+@MainActor
+private final class CommandTrial {
+    private let app: XCUIApplication
+    private let run: CommandRun
+    private let fixture: NSRunningApplication
+    private let window: XCUIElement
+    private var mainNumber: Int?
+
+    init(app: XCUIApplication, run: CommandRun) throws {
+        let hosts = run.hosts
+        guard hosts.count == 1, let host = hosts.first, run.isFixture(host) else { throw TrialFailure.identity }
+        self.app = app
+        self.run = run
+        fixture = host
+        window = app.windows[run.title]
+        guard window.waitForExistence(timeout: 10) else { throw TrialFailure.focus }
+    }
+
+    private func check(_ step: CommandStep, menu: String? = nil) async throws {
+        guard window.exists, window.title == run.title,
+              app.windows.matching(NSPredicate(format: "title == %@", run.title)).count == 1
+        else { throw TrialFailure.focus }
+        let request = CommandRequest(step: step, menu: menu)
+        try run.write(request, to: "request")
+        let deadline = ContinuousClock.now + .seconds(8)
+        while ContinuousClock.now < deadline {
+            if let reply: CommandReceipt = run.read("receipt"), reply.request == request {
+                guard app.state == .runningForeground, run.hosts.count == 1, run.isFixture(fixture), run.isArmed,
+                      NSWorkspace.shared.frontmostApplication == fixture,
+                      reply.accepts(request, process: fixture.processIdentifier, main: mainNumber)
+                else { throw TrialFailure.focus }
+                mainNumber = reply.main
+                return
+            }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        throw TrialFailure.timeout
+    }
+
+    private func key(_ key: String, _ modifiers: XCUIElement.KeyModifierFlags, at step: CommandStep) async throws {
+        try await check(step)
+        app.typeKey(key, modifierFlags: modifiers)
+    }
+
+    private func text(_ title: String) -> NSPredicate {
+        NSPredicate(format: "title == %@ OR label == %@ OR value == %@", title, title, title)
+    }
+
+    private func click(
+        _ query: XCUIElementQuery, at step: CommandStep, menu: String? = nil
+    ) async throws {
+        try await check(step, menu: menu)
+        guard query.element.waitForExistence(timeout: 5) else { throw TrialFailure.control }
+        let matches = query.allElementsBoundByAccessibilityElement
+        guard matches.count == 1, let element = matches.first, element.isEnabled, element.isHittable else {
+            throw TrialFailure.control
+        }
+        let frame = element.frame
+        guard !frame.isEmpty else { throw TrialFailure.control }
+        if element.elementType != .menuBarItem && element.elementType != .menuItem {
+            guard window.frame.contains(frame) else { throw TrialFailure.control }
+        }
+        guard query.count == 1, element.isEnabled, element.isHittable, element.frame == frame else {
+            throw TrialFailure.control
+        }
+        try await check(step, menu: menu)
+        element.click()
+    }
+
+    private func choose(_ menu: String, _ item: String, at step: CommandStep) async throws {
+        let bar = app.menuBars.menuBarItems.matching(text(menu))
+        try await click(bar, at: step)
+        try await click(bar.element.menuItems.matching(text(item)), at: step, menu: menu)
+    }
+
+    private func button(_ title: String, at step: CommandStep) async throws {
+        guard app.sheets.element.waitForExistence(timeout: 5), app.sheets.count == 1 else {
+            throw TrialFailure.control
+        }
+        try await click(app.sheets.buttons.matching(text(title)), at: step)
+    }
+
+    private func mask(_ visible: Bool, at step: CommandStep) async throws {
+        try await check(step)
+        let title = visible ? "Hide Password" : "Reveal Password"
+        let button = window.buttons.matching(text(title))
+        let mask = window.descendants(matching: .any).matching(text("••••••••••••"))
+        guard button.element.waitForExistence(timeout: 5), button.count == 1, button.element.isHittable,
+              mask.count == (visible ? 0 : 1) else { throw TrialFailure.control }
+    }
+
+    func exercise() async throws {
+        try await choose("Vault", "New Item", at: .ready)
+        try await key(XCUIKeyboardKey.escape.rawValue, [], at: .contextualNote)
+        try await key("n", [.command, .shift], at: .cancelled)
+        try await key("x", [], at: .newFolder)
+        try await button("Create", at: .folderNamed)
+        try await key("n", .command, at: .folderCreated)
+        let name = NSPredicate(format: "label IN %@ OR placeholderValue == %@ OR identifier == %@",
+                               ["Name", "Name:"] as NSArray, "Name", "Name")
+        let names = app.sheets.textFields.matching(name)
+        try await click(names, at: .folderLogin)
+        guard names.count == 1, names.element.isEnabled, names.element.isHittable else { throw TrialFailure.control }
+        try await check(.nameFocused)
+        names.element.typeKey("w", modifierFlags: [])
+        try await key("s", .command, at: .draftNamed)
+        try await choose("Vault", "Rename Folder…", at: .saved)
+        try await key("a", .command, at: .renameFolder)
+        try await key("y", [], at: .renameSelected)
+        try await button("Rename", at: .renameTyped)
+        try await choose("Item", "Duplicate", at: .renamed)
+        try await button("Cancel", at: .duplicate)
+
+        try await choose("Item", "Move to Trash…", at: .duplicateCancelled)
+        try await button("Cancel", at: .trashConfirmation)
+        try await choose("Item", "Move to Trash…", at: .trashCancelled)
+        try await button("Move to Trash", at: .confirmedTarget)
+        try await click(window.staticTexts.matching(text("Trash")), at: .trashed)
+        try await click(window.staticTexts.matching(text("w")), at: .trashOpened)
+        try await key("[", .command, at: .trashSelected)
+        try await click(window.staticTexts.matching(text("Trash")), at: .backToFolder)
+        try await click(window.staticTexts.matching(text("w")), at: .trashReopened)
+        try await choose("Item", "Restore", at: .trashReselected)
+        try await choose("View", "Hide Details", at: .restored)
+        try await choose("Window", "Quick Access (⌥Space)", at: .detailsHidden)
+        try await key("z", [], at: .quickSearch)
+        try await key(XCUIKeyboardKey.return.rawValue, .shift, at: .quickResult)
+
+        try await mask(false, at: .handoff)
+        try await choose("Item", "Copy Password", at: .handoff)
+        try await key("p", .command, at: .itemCopied)
+        try await mask(true, at: .revealed)
+        try await choose("Item", "Hide", at: .revealed)
+        try await mask(false, at: .masked)
+        try await key("p", [.command, .shift], at: .masked)
+        try await key(XCUIKeyboardKey.rightArrow.rawValue, [], at: .passwordPage)
+        try await key("c", .command, at: .usernamePage)
+        try await key(XCUIKeyboardKey.escape.rawValue, [], at: .pageCopied)
+        try await key("f", .command, at: .dismissed)
+        try await key("z", [], at: .findFocused)
+        try await key("a", .command, at: .filtered)
+        try await key("p", .command, at: .selectAll)
+        try await key(XCUIKeyboardKey.delete.rawValue, [], at: .textProtected)
+        try await key("l", .command, at: .cleared)
+        try await check(.locked)
+        guard window.staticTexts.matching(text("Fixture locked")).element.waitForExistence(timeout: 5) else {
+            throw TrialFailure.control
+        }
+    }
+}
