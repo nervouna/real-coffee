@@ -151,6 +151,10 @@ final class iOSWebsiteIconTests: XCTestCase {
         let fixture = try WebsiteIconFixture(port: port, digest: digest)
         defer { fixture.close() }
         try await fixture.signIn()
+        print("Website icon fixture readiness")
+        guard await Self.iconServiceIsReady(port: port) else {
+            return XCTFail("Disposable icon readiness failed")
+        }
         print("Website icon fixture phase 1")
         try await fixture.loadMissingIcon()
         print("Website icon fixture phase 2")
@@ -161,6 +165,35 @@ final class iOSWebsiteIconTests: XCTestCase {
             attachment.name = "website-icon-\(name)"
             attachment.lifetime = .keepAlways
             add(attachment)
+        }
+    }
+
+    private static func iconServiceIsReady(port: UInt16) async -> Bool {
+        guard !Task.isCancelled, port >= 1024, let url = URL(string: "http://localhost:\(port)/alive") else {
+            return false
+        }
+        let configuration = WebsiteIconHTTP.configuration
+        configuration.timeoutIntervalForResource = 12
+        let delegate = WebsiteIconHTTP()
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        do {
+            let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == url else {
+                return false
+            }
+            var count = 0
+            for try await _ in bytes {
+                guard !Task.isCancelled, count < WebsiteIconHTTP.byteLimit else { return false }
+                count += 1
+            }
+            return !Task.isCancelled
+        } catch {
+            return false
         }
     }
     #endif

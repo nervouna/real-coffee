@@ -85,6 +85,36 @@ class AppleLiveTests(unittest.TestCase):
                 self.fail("Accepted an exited server")
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_icon_gateway_reserves_before_launch_and_reaps_before_storage_cleanup(self):
+        child = mock.Mock()
+        child.poll.return_value = None
+        child.wait.return_value = 0
+
+        def terminating():
+            self.assertEqual(server.fileno(), -1)
+            self.assertTrue(server.data.is_dir())
+
+        child.terminate.side_effect = terminating
+        with (
+            mock.patch("apple_live.subprocess.Popen", return_value=child) as launch,
+            mock.patch("apple_live.listener", return_value=(live.HOST, 12346)),
+            mock.patch("apple_live.verified_stream", return_value=contextlib.nullcontext(mock.Mock())),
+            mock.patch("apple_live.health") as health,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with icons.icon_server(self.binary, self.root) as server:
+                self.assertTrue(server.data.is_dir())
+                self.assertGreaterEqual(server.fileno(), 3)
+                launch.assert_not_called()
+                with server.admit():
+                    launch.assert_called_once()
+                    child.terminate.assert_not_called()
+                child.terminate.assert_not_called()
+            health.assert_not_called()
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once_with(timeout=15)
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_interference_preserves_the_other_instance(self):
         with live.instance(self.binary, self.root) as first:
             marker = first.data / "marker"
@@ -779,6 +809,148 @@ class GatewayDescriptorTests(unittest.TestCase):
         self.stream.sendall.assert_not_called()
 
 
+class OnDemandGatewayTests(unittest.TestCase):
+    def setUp(self):
+        with mock.patch("apple_live.socketserver.ThreadingTCPServer.__init__", return_value=None):
+            self.server = live.Gateway((live.HOST, 0))
+        self.server.server_address = (live.HOST, 12345)
+        self.server.data = Path("private")
+        self.server.on_demand_binary = Path("private") / "vaultwarden"
+
+    def test_first_admission_launches_once_and_each_stream_requires_ownership(self):
+        endpoint = (live.HOST, 12346)
+
+        @contextlib.contextmanager
+        def verified(server):
+            self.assertTrue(server.admission.locked())
+            self.assertIs(server.child, launch.return_value)
+            self.assertEqual(server.endpoint, endpoint)
+            yield mock.Mock()
+
+        with (
+            mock.patch("apple_live.subprocess.Popen") as launch,
+            mock.patch("apple_live.listener", return_value=endpoint) as listen,
+            mock.patch("apple_live.verified_stream", side_effect=verified) as verify,
+            mock.patch("apple_live.health") as health,
+        ):
+            launch.assert_not_called()
+            self.assertFalse(self.server.admitted.is_set())
+            with self.server.admit(), self.server.admit():
+                self.assertTrue(self.server.admitted.is_set())
+            launch.assert_called_once_with(
+                [self.server.on_demand_binary], cwd=self.server.data,
+                env=live.server_environment(self.server.data, self.server.server_address[1]),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            listen.assert_called_once_with(launch.return_value, 60)
+            self.assertEqual(verify.call_args_list, [mock.call(self.server), mock.call(self.server)])
+            health.assert_not_called()
+
+    def test_failed_launch_is_terminal(self):
+        with (
+            mock.patch("apple_live.subprocess.Popen", side_effect=OSError("private")) as launch,
+            mock.patch("apple_live.verified_stream") as verify,
+        ):
+            with self.assertRaises(OSError), self.server.admit():
+                self.fail("Admitted a failed launch")
+            with self.assertRaises(live.RelayClosed), self.server.admit():
+                self.fail("Reopened a failed launch")
+            launch.assert_called_once()
+            verify.assert_not_called()
+        self.assertEqual(self.server.failure_phase, "backend-launch")
+        self.assertTrue(self.server.failed.is_set())
+
+    def test_cancellation_seals_an_unused_gateway_without_launching(self):
+        with mock.patch("apple_live.subprocess.Popen") as launch:
+            with mock.patch.object(live, "cancel_signal", signal.SIGTERM):
+                with self.assertRaises(live.RelayClosed), self.server.admit():
+                    self.fail("Admitted after cancellation")
+            with self.assertRaises(live.RelayClosed), self.server.admit():
+                self.fail("Reopened after cancellation")
+            launch.assert_not_called()
+
+    def test_cancellation_during_startup_cannot_open_a_stream(self):
+        def cancel(child, timeout):
+            live.interrupted(signal.SIGTERM, None)
+            return live.HOST, 12346
+
+        with (
+            mock.patch.object(live, "cancel_signal", None),
+            mock.patch("apple_live.subprocess.Popen") as launch,
+            mock.patch("apple_live.listener", side_effect=cancel),
+            mock.patch("apple_live.verified_stream") as verify,
+            self.assertRaises(live.RelayClosed),
+            self.server.admit(),
+        ):
+            self.fail("Opened a cancelled backend")
+        launch.assert_called_once()
+        verify.assert_not_called()
+        self.assertTrue(self.server.stopping())
+
+    def test_missing_first_proof_seals_the_gateway_without_relaunch(self):
+        with (
+            mock.patch("apple_live.subprocess.Popen") as launch,
+            mock.patch("apple_live.listener", return_value=(live.HOST, 12346)),
+            mock.patch("apple_live.verified_stream", side_effect=live.IsolationError) as verify,
+        ):
+            with self.assertRaises(live.IsolationError), self.server.admit():
+                self.fail("Admitted without ownership")
+            with self.assertRaises(live.RelayClosed), self.server.admit():
+                self.fail("Retried missing ownership")
+            launch.assert_called_once()
+            verify.assert_called_once_with(self.server)
+        self.assertFalse(self.server.admitted.is_set())
+        self.assertTrue(self.server.failed.is_set())
+
+    def test_service_starts_after_xcode_and_final_health_cannot_supply_missing_demand(self):
+        environment = dict.fromkeys(("HOME", "PATH", "TMPDIR", "DEVELOPER_DIR"), "private")
+
+        @contextlib.contextmanager
+        def serving(server):
+            launch.assert_called_once()
+            wait.assert_not_called()
+            yield
+
+        with (
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(self.server, "fileno", return_value=83),
+            mock.patch("ios_website_icons.tempfile.TemporaryFile", return_value=io.BytesIO()),
+            mock.patch("ios_website_icons.subprocess.Popen") as launch,
+            mock.patch("apple_live.serving", side_effect=serving) as serve,
+            mock.patch("apple_live.wait_client", return_value=0) as wait,
+            mock.patch("apple_live.health") as health,
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(live.IsolationError),
+        ):
+            launch.return_value.__enter__.return_value.returncode = 0
+            icons.run_case(self.server, "private", Path("private"), "private")
+        serve.assert_called_once_with(self.server)
+        wait.assert_called_once_with(launch.return_value.__enter__.return_value, self.server.failed)
+        health.assert_not_called()
+        self.assertTrue(self.server.stopping())
+
+    def test_failed_gateway_activation_drains_the_launched_client(self):
+        environment = dict.fromkeys(("HOME", "PATH", "TMPDIR", "DEVELOPER_DIR"), "private")
+        with (
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(self.server, "fileno", return_value=83),
+            mock.patch("ios_website_icons.tempfile.TemporaryFile", return_value=io.BytesIO()),
+            mock.patch("ios_website_icons.subprocess.Popen") as launch,
+            mock.patch("apple_live.serving", side_effect=OSError("private")),
+            mock.patch("apple_live.drain_client") as drain,
+            mock.patch("apple_live.wait_client") as wait,
+            mock.patch("apple_live.health") as health,
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(OSError),
+        ):
+            icons.run_case(self.server, "private", Path("private"), "private")
+        launch.assert_called_once()
+        drain.assert_called_once_with(launch.return_value.__enter__.return_value)
+        wait.assert_not_called()
+        health.assert_not_called()
+        self.assertTrue(self.server.stopping())
+
+
 class IconDiagnosticsTests(unittest.TestCase):
     def gateway(self):
         with mock.patch("apple_live.socketserver.ThreadingTCPServer.__init__", return_value=None):
@@ -878,6 +1050,7 @@ class IconDiagnosticsTests(unittest.TestCase):
             mock.patch("ios_website_icons.tempfile.TemporaryFile", return_value=output),
             mock.patch("ios_website_icons.subprocess.Popen", return_value=client),
             mock.patch("apple_live.wait_client", return_value=1),
+            mock.patch("apple_live.serving", return_value=contextlib.nullcontext()),
             contextlib.redirect_stdout(io.StringIO()) as console,
             self.assertRaises(SystemExit) as exit_status,
         ):
@@ -921,15 +1094,18 @@ class IconFixtureTests(unittest.TestCase):
             yield server
             events.append("close")
 
-        def invoke(command, root, env, *, pass_fds, failed):
+        def invoke(command, root, env, *, pass_fds, failed, on_launch=None):
             commands.append(command)
             events.append(command[1])
             if command[1] == "build-for-testing":
                 self.assertEqual(env, environment)
                 self.assertEqual(pass_fds, ())
                 self.assertIsNone(failed)
+                self.assertIsNone(on_launch)
                 return
             server = servers[-1]
+            on_launch()
+            server.admitted.is_set.return_value = True
             self.assertEqual(pass_fds, (server.fileno(),))
             self.assertIs(failed, server.failed)
             self.assertEqual(env["TEST_RUNNER_RC_ICON_PORT"], str(server.server_address[1]))
@@ -945,6 +1121,7 @@ class IconFixtureTests(unittest.TestCase):
             mock.patch("ios_website_icons.ios.simctl", simulator),
             mock.patch("ios_website_icons.fixture_server", serve),
             mock.patch("ios_website_icons.run_xcode", invoke),
+            mock.patch("apple_live.serving", side_effect=lambda server: contextlib.nullcontext()) as serving,
             mock.patch("ios_website_icons.hosted.report"),
             mock.patch("apple_live.health") as health,
             mock.patch("ios_website_icons.export") as export,
@@ -958,6 +1135,7 @@ class IconFixtureTests(unittest.TestCase):
             "bootstatus", "open", "test-without-building", "shutdown", "close",
         ])
         self.assertEqual(health.call_count, 2)
+        self.assertEqual(serving.call_count, 2)
         self.assertEqual(export.call_count, 2)
         models = (icons.ios.PRIMARY_MODEL, icons.ios.PRIMARY_MODEL, icons.TABLET)
         for command, model in zip(commands, models, strict=True):

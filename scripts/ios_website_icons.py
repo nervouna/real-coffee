@@ -102,6 +102,8 @@ def diagnose_client(output):
         (b"** TEST BUILD FAILED **", "test-build-failed"),
         (b"** TEST FAILED **", "test-failed"),
         (b"Test Suite 'iOSWebsiteIconTests' started", "fixture-started"),
+        (b"Website icon fixture readiness", "readiness-started"),
+        (b"Disposable icon readiness failed", "readiness-failed"),
         (b"Website icon fixture phase 1", "missing-lookup-started"),
         (b"Website icon fixture phase 2", "missing-lookup-verified"),
         (b"Missing disposable icon server", "fixture-configuration"),
@@ -137,7 +139,7 @@ def xcode_environment():
     return {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "DEVELOPER_DIR")}
 
 
-def run_xcode(command, root, env, *, pass_fds, failed):
+def run_xcode(command, root, env, *, pass_fds, failed, on_launch=None):
     phase = "build" if command[1] == "build-for-testing" else "client"
     print(f"Icon phase {phase}")
     with tempfile.TemporaryFile(dir=root) as output:
@@ -145,6 +147,12 @@ def run_xcode(command, root, env, *, pass_fds, failed):
             command, env=env, pass_fds=pass_fds, start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
         ) as process:
+            if on_launch is not None:
+                try:
+                    on_launch()
+                except BaseException:
+                    apple_live.drain_client(process)
+                    raise
             code = apple_live.wait_client(process, failed)
         print(f"Icon {phase} exit {process.returncode} status {code}")
         if code:
@@ -166,8 +174,22 @@ def run_case(server, device, result, digest):
     command.extend(["-resultBundlePath", result])
     env = xcode_environment()
     env.update(TEST_RUNNER_RC_ICON_PORT=str(server.server_address[1]), TEST_RUNNER_RC_ICON_DIGEST=digest)
-    run_xcode(command, result.parent, env, pass_fds=(server.fileno(),), failed=server.failed)
-    require(not server.stopping())
+    with contextlib.ExitStack() as lifetime:
+        def accept_requests():
+            require(not server.stopping())
+            lifetime.enter_context(apple_live.serving(server))
+
+        try:
+            run_xcode(
+                command, result.parent, env, pass_fds=(server.fileno(),), failed=server.failed,
+                on_launch=accept_requests,
+            )
+            require(server.child is not None and server.admitted.is_set() and not server.stopping())
+            print("Icon phase gateway-health")
+            apple_live.health(server)
+            print("Icon final health verified")
+        finally:
+            server.closing.set()
 
 
 @contextlib.contextmanager
@@ -175,7 +197,7 @@ def icon_server(binary, root):
     server = None
     try:
         print("Icon phase gateway-setup")
-        with apple_live.instance(binary, root) as server:
+        with apple_live.instance(binary, root, on_demand=True) as server:
             yield server
             print("Icon phase gateway-cleanup")
     finally:
@@ -218,8 +240,6 @@ def exercise(binary, device, output, icon):
                     raise SystemExit(128 + apple_live.cancel_signal)
                 server = services.enter_context(fixture_server(binary, root, icon))
                 run_case(server, identifier, result, hashlib.sha256(icon).hexdigest())
-                print("Icon phase gateway-health")
-                apple_live.health(server)
             finally:
                 ios.simctl("shutdown", identifier, timeout=60)
         export(result, output, identifier, model)

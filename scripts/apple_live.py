@@ -227,9 +227,13 @@ class Gateway(socketserver.ThreadingTCPServer):
         self.guard = threading.Lock()
         self.admission = threading.Lock()
         self.child = None
+        self.on_demand_binary = None
+        self.admitted = threading.Event()
         super().__init__(address, Relay)
 
     def stopping(self):
+        if self.on_demand_binary is not None and cancel_signal is not None:
+            self.closing.set()
         return self.closing.is_set() or self.failed.is_set()
 
     def require_open(self):
@@ -242,7 +246,14 @@ class Gateway(socketserver.ThreadingTCPServer):
             with self.admission:
                 self.require_open()
                 try:
+                    if self.on_demand_binary is not None and self.child is None:
+                        self.admission_phase = "backend-launch"
+                        start_backend(self, self.on_demand_binary)
+                        self.require_open()
                     stream = lifetime.enter_context(verified_stream(self))
+                    if self.on_demand_binary is not None:
+                        self.require_open()
+                        self.admitted.set()
                 except RelayClosed:
                     raise
                 except Exception:
@@ -311,12 +322,11 @@ def stop(child):
 
 
 @contextlib.contextmanager
-def accepting(server):
+def serving(server):
     server.socket.setblocking(False)
     thread = threading.Thread(target=server.serve_forever, args=(0.1,))
     thread.start()
     try:
-        health(server)
         yield
     finally:
         server.shutdown()
@@ -324,7 +334,22 @@ def accepting(server):
 
 
 @contextlib.contextmanager
-def instance(binary, root, port=0):
+def accepting(server):
+    with serving(server):
+        health(server)
+        yield
+
+
+def start_backend(server, binary):
+    server.child = subprocess.Popen(
+        [binary], cwd=server.data, env=server_environment(server.data, server.server_address[1]),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    server.endpoint = listener(server.child, 60)
+
+
+@contextlib.contextmanager
+def instance(binary, root, port=0, *, on_demand=False):
     require_hosted()
     with tempfile.TemporaryDirectory(dir=root) as temp:
         server = Gateway((HOST, port))
@@ -332,13 +357,15 @@ def instance(binary, root, port=0):
         try:
             with server:
                 server.data = Path(temp)
-                server.child = subprocess.Popen(
-                    [binary], cwd=temp, env=server_environment(server.data, server.server_address[1]),
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-                server.endpoint = listener(server.child, 60)
-                with accepting(server):
+                if on_demand:
+                    server.on_demand_binary = binary
                     yield server
+                    if server.child is None or not server.admitted.is_set():
+                        raise IsolationError
+                else:
+                    start_backend(server, binary)
+                    with accepting(server):
+                        yield server
             completed = True
         finally:
             if server.child is not None:
