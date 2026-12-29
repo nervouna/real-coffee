@@ -2,6 +2,10 @@ import AppKit
 import RealCoffeeKit
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var vaultCopyContext: VaultMenuContext? = nil
+}
+
 struct ItemDetailView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
@@ -165,6 +169,7 @@ struct ItemDetailHeader: View {
                 Text(item.name)
                     .font(.title.weight(.semibold))
                     .textSelection(.enabled)
+                    .modifier(DetailFieldMenu(command: nil, field: item.cipherType == .secureNote ? .title : nil))
 
                 HStack(spacing: 8) {
                     Text(typeBadgeTitle)
@@ -297,6 +302,7 @@ private struct RevealedItemDetailView: View {
                             Text(notes)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .modifier(DetailFieldMenu(command: nil, field: item.cipherType == .secureNote ? .note : nil))
                             HStack {
                                 Spacer()
                                 CopyButton {
@@ -405,6 +411,7 @@ private struct LoginDetailSection: View {
                         label: "Username",
                         value: username,
                         isSecret: false,
+                        copyField: .username,
                         onCopy: { value in
                             _ = splitViewModel.copySecret(value, of: item, store: store)
                         }
@@ -419,6 +426,7 @@ private struct LoginDetailSection: View {
                             isSecret: true,
                             monospace: true,
                             largeTypeFieldId: "password",
+                            copyField: .password,
                             onCopy: { value in
                                 _ = splitViewModel.copySecret(value, of: item, store: store)
                             }
@@ -538,6 +546,7 @@ private struct ApiCredentialDetailSection: View {
                                     isSecret: row.isSecret,
                                     monospace: row.isSecret,
                                     largeTypeFieldId: row.isSecret ? "password" : nil,
+                                    copyField: VaultCopyField(rawValue: row.title),
                                     onCopy: { value in
                                         _ = splitViewModel.copySecret(value, of: item, store: store)
                                     }
@@ -639,7 +648,7 @@ private struct CardDetailSection: View {
         GroupBox("Card") {
             VStack(spacing: 10) {
                 if let name = card.cardholderName, !name.isEmpty {
-                    DetailFieldRow(label: "Cardholder", value: name, isSecret: false) {
+                    DetailFieldRow(label: "Cardholder", value: name, isSecret: false, copyField: .cardholder) {
                         _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
                 }
@@ -654,7 +663,8 @@ private struct CardDetailSection: View {
                         value: number,
                         isSecret: true,
                         monospace: true,
-                        largeTypeFieldId: "card-number"
+                        largeTypeFieldId: "card-number",
+                        copyField: .cardNumber
                     ) {
                         _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
@@ -671,7 +681,8 @@ private struct CardDetailSection: View {
                         value: code,
                         isSecret: true,
                         monospace: true,
-                        largeTypeFieldId: "card-code"
+                        largeTypeFieldId: "card-code",
+                        copyField: .securityCode
                     ) {
                         _ = splitViewModel.copySecret($0, of: item, store: store)
                     }
@@ -691,25 +702,25 @@ private struct IdentityDetailSection: View {
     var body: some View {
         GroupBox("Identity") {
             VStack(spacing: 10) {
-                let rows: [(String, String?, Bool)] = [
-                    ("Title", identity.title, false),
-                    ("First Name", identity.firstName, false),
-                    ("Middle Name", identity.middleName, false),
-                    ("Last Name", identity.lastName, false),
-                    ("Username", identity.username, false),
-                    ("Company", identity.company, false),
-                    ("Email", identity.email, false),
-                    ("Phone", identity.phone, false),
-                    ("Address 1", identity.address1, false),
-                    ("Address 2", identity.address2, false),
-                    ("Address 3", identity.address3, false),
-                    ("City", identity.city, false),
-                    ("State", identity.state, false),
-                    ("Postal Code", identity.postalCode, false),
-                    ("Country", identity.country, false),
-                    ("SSN", identity.ssn, true),
-                    ("Passport Number", identity.passportNumber, true),
-                    ("License Number", identity.licenseNumber, true),
+                let rows: [(String, String?, Bool, VaultCopyField?)] = [
+                    ("Title", identity.title, false, nil),
+                    ("First Name", identity.firstName, false, .name),
+                    ("Middle Name", identity.middleName, false, .name),
+                    ("Last Name", identity.lastName, false, .name),
+                    ("Username", identity.username, false, nil),
+                    ("Company", identity.company, false, nil),
+                    ("Email", identity.email, false, .email),
+                    ("Phone", identity.phone, false, nil),
+                    ("Address 1", identity.address1, false, nil),
+                    ("Address 2", identity.address2, false, nil),
+                    ("Address 3", identity.address3, false, nil),
+                    ("City", identity.city, false, nil),
+                    ("State", identity.state, false, nil),
+                    ("Postal Code", identity.postalCode, false, nil),
+                    ("Country", identity.country, false, nil),
+                    ("SSN", identity.ssn, true, nil),
+                    ("Passport Number", identity.passportNumber, true, nil),
+                    ("License Number", identity.licenseNumber, true, nil),
                 ]
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     if let value = row.1, !value.isEmpty {
@@ -717,7 +728,8 @@ private struct IdentityDetailSection: View {
                             label: row.0,
                             value: value,
                             isSecret: row.2,
-                            monospace: row.2
+                            monospace: row.2,
+                            copyField: row.3
                         ) { copied in
                             _ = splitViewModel.copySecret(copied, of: item, store: store)
                         }
@@ -742,12 +754,18 @@ private struct SshKeyDetailSection: View {
                     SshPrivateKeyRow(store: store, splitViewModel: splitViewModel, item: item)
                 }
                 if let publicKey = item.sshKey?.publicKey, !publicKey.isEmpty {
-                    DetailFieldRow(label: "Public Key", value: publicKey, isSecret: false, monospace: true) { _ in
+                    DetailFieldRow(
+                        label: "Public Key", value: publicKey, isSecret: false, monospace: true,
+                        copyField: .publicKey
+                    ) { _ in
                         _ = splitViewModel.copySshPublicKey(of: item, store: store)
                     }
                 }
                 if let fingerprint = item.sshKey?.keyFingerprint, !fingerprint.isEmpty {
-                    DetailFieldRow(label: "Fingerprint", value: fingerprint, isSecret: false, monospace: true) { _ in
+                    DetailFieldRow(
+                        label: "Fingerprint", value: fingerprint, isSecret: false, monospace: true,
+                        copyField: .fingerprint
+                    ) { _ in
                         _ = splitViewModel.copySshFingerprint(of: item, store: store)
                     }
                 }
@@ -846,7 +864,7 @@ private struct TotpCodeView: View {
 
                     command?.button
 
-                    CopyButton {
+                    CopyButton(field: .totp) {
                         splitViewModel.copyTotp(of: item, store: store, timestampSecs: timestamp)
                     }
                 }
@@ -856,7 +874,7 @@ private struct TotpCodeView: View {
                     .foregroundStyle(.red)
             }
         }
-        .modifier(LargeTypeMenu(command: command))
+        .modifier(DetailFieldMenu(command: command, field: .totp))
     }
 
     private func formatTotp(_ code: String) -> String {
@@ -872,16 +890,33 @@ private struct TotpCodeView: View {
     }
 }
 
-private struct LargeTypeMenu: ViewModifier {
+private struct DetailFieldMenu: ViewModifier {
+    @Environment(\.vaultDetailAccess) private var access
+    @Environment(\.vaultCopyContext) private var menu
     let command: LargeTypeRowMenu?
+    let field: VaultCopyField?
+
+    private var copy: VaultFieldCopy? {
+        guard let access, let field else { return nil }
+        return menu?.fieldCopy(field, access: access)
+    }
 
     func body(content: Content) -> some View {
-        if let command {
+        let copy = self.copy
+        if command != nil || copy != nil {
             content
                 .contentShape(Rectangle())
-                .accessibilityAction(named: Text(LargeTypeRowMenu.title), command.perform)
+                .accessibilityActions {
+                    if let command {
+                        Button(LargeTypeRowMenu.title, action: command.perform)
+                    }
+                    if let copy {
+                        Button(copy.field.command, action: copy.perform)
+                    }
+                }
                 .overlay {
-                    command.accessibilityHidden(true)
+                    FieldMenuOverlay(command: command, copy: copy)
+                        .accessibilityHidden(true)
                 }
         } else {
             content
@@ -889,8 +924,31 @@ private struct LargeTypeMenu: ViewModifier {
     }
 }
 
+private struct FieldMenuOverlay: NSViewRepresentable {
+    typealias Target = LargeTypeRowMenu.Target
+    let command: LargeTypeRowMenu?
+    let copy: VaultFieldCopy?
+
+    func makeNSView(context: Context) -> Target {
+        Target()
+    }
+
+    func updateNSView(_ nsView: Target, context: Context) {
+        nsView.command = command
+        nsView.fieldCopy = copy
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Target, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite,
+              let height = proposal.height, height.isFinite else {
+            return nil
+        }
+        return CGSize(width: width, height: height)
+    }
+}
+
 @MainActor
-struct LargeTypeRowMenu: NSViewRepresentable {
+struct LargeTypeRowMenu {
     static let title = "Show in Large Type"
     private let fieldId: String
     let perform: () -> Void
@@ -927,46 +985,48 @@ struct LargeTypeRowMenu: NSViewRepresentable {
         return "\(Self.title) (\(shortcut)\(key.uppercased()))"
     }
 
-    func makeNSView(context: Context) -> Target {
-        Target()
-    }
-
-    func updateNSView(_ nsView: Target, context: Context) {
-        nsView.command = self
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Target, context: Context) -> CGSize? {
-        guard let width = proposal.width, width.isFinite,
-              let height = proposal.height, height.isFinite else {
-            return nil
-        }
-        return CGSize(width: width, height: height)
-    }
-
     final class Target: NSView {
         var command: LargeTypeRowMenu?
+        var fieldCopy: VaultFieldCopy?
 
         static func accepts(_ type: NSEvent.EventType, modifiers: NSEvent.ModifierFlags) -> Bool {
             type == .rightMouseDown || (type == .leftMouseDown && modifiers.contains(.control))
         }
 
+        private func accepts(_ event: NSEvent) -> Bool {
+            Self.accepts(event.type, modifiers: event.modifierFlags)
+                && (command != nil || fieldCopy != nil)
+                && VaultCopyFocus.allows(window?.firstResponder)
+        }
+
         override func hitTest(_ point: NSPoint) -> NSView? {
-            guard let window, let event = window.currentEvent, event.window === window,
-                  Self.accepts(event.type, modifiers: event.modifierFlags) else {
+            guard let window, let event = window.currentEvent, event.window === window, accepts(event) else {
                 return nil
             }
             return super.hitTest(point)
         }
 
         override func menu(for event: NSEvent) -> NSMenu? {
-            guard Self.accepts(event.type, modifiers: event.modifierFlags), let command else { return nil }
+            guard accepts(event) else { return nil }
             let menu = NSMenu()
-            let item = menu.addItem(
-                withTitle: LargeTypeRowMenu.title, action: #selector(showInLargeType(_:)), keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = command
+            if let command {
+                let item = menu.addItem(
+                    withTitle: LargeTypeRowMenu.title, action: #selector(showInLargeType(_:)), keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = command
+            }
+            if let copy = fieldCopy {
+                let item = menu.addItem(withTitle: copy.field.command, action: #selector(copyField(_:)), keyEquivalent: "")
+                item.target = self
+                item.toolTip = copy.field.hint
+                item.representedObject = copy
+            }
             return menu
+        }
+
+        @objc private func copyField(_ sender: NSMenuItem) {
+            (sender.representedObject as? VaultFieldCopy)?.perform()
         }
 
         @objc private func showInLargeType(_ sender: NSMenuItem) {
@@ -982,6 +1042,7 @@ private struct DetailFieldRow: View {
     let isSecret: Bool
     var monospace: Bool = false
     var largeTypeFieldId: String?
+    var copyField: VaultCopyField?
     let onCopy: (String) -> Void
     @State private var isRevealed = false
 
@@ -1012,11 +1073,11 @@ private struct DetailFieldRow: View {
                 .help(isRevealed ? "Hide" : "Reveal")
             }
 
-            CopyButton {
+            CopyButton(field: copyField == .name ? nil : copyField) {
                 onCopy(value)
             }
         }
-        .modifier(LargeTypeMenu(command: command))
+        .modifier(DetailFieldMenu(command: command, field: copyField))
     }
 
     private var displayValue: String {
@@ -1029,6 +1090,7 @@ private struct DetailFieldRow: View {
 
 private struct CopyButton: View {
     @Environment(\.vaultDetailAccess) private var access
+    var field: VaultCopyField?
     let action: () -> Void
     @State private var didCopy = false
 
@@ -1046,6 +1108,6 @@ private struct CopyButton: View {
                 .foregroundStyle(didCopy ? .green : .secondary)
         }
         .buttonStyle(.borderless)
-        .help("Copy (Concealed)")
+        .help(field?.hint ?? "Copy (Concealed)")
     }
 }

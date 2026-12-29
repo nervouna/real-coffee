@@ -62,6 +62,7 @@ struct VaultMenuTarget: Equatable {
     let authorized: Bool
     let hasWebsite: Bool
     let hasPassword: Bool
+    let copyFields: [VaultCopyField]
 
     var id: String { version.itemId }
 
@@ -128,8 +129,20 @@ struct VaultMenuPrompt: Equatable {
 }
 
 @MainActor
+struct VaultFieldCopy {
+    let field: VaultCopyField
+    let perform: @MainActor () -> Void
+}
+
+@MainActor
 @Observable
 final class VaultMenuState {
+    struct CopyNotice {
+        let id = UUID()
+        let field: VaultCopyField
+    }
+
+    var copyNotice: CopyNotice?
     let marker = NSView(frame: .zero)
     fileprivate var staged: VaultMenuPrompt?
     fileprivate var latest: UUID?
@@ -283,6 +296,11 @@ struct VaultMenuContext {
         return item
     }
 
+    func rowTarget(for ids: Set<String>) -> VaultMenuTarget? {
+        guard ids.count == 1 else { return nil }
+        return target(id: ids.first)
+    }
+
     func target(id: String?) -> VaultMenuTarget? {
         guard let id, let version = store.itemVersion(for: id), let item = visibleItem(for: version) else { return nil }
         return makeTarget(item, version: version)
@@ -301,7 +319,8 @@ struct VaultMenuContext {
             folderID: item.folderId,
             authorized: authorized,
             hasWebsite: authorized && VaultMenuTarget.website(for: item) != nil,
-            hasPassword: authorized && model.largeTypeField(id: "password", of: item) != nil
+            hasPassword: authorized && model.largeTypeField(id: "password", of: item) != nil,
+            copyFields: authorized || item.cipherType == .sshKey ? VaultCopyField.fields(for: item) : []
         )
     }
 
@@ -314,6 +333,51 @@ struct VaultMenuContext {
     func canUse(_ target: VaultMenuTarget?) -> Bool {
         guard isAvailable, let target else { return false }
         return resolve(target) != nil
+    }
+
+    private func copyItem(_ field: VaultCopyField, on target: VaultMenuTarget, clickedRow: Bool) -> FfiVaultItem? {
+        guard isAvailable, target.copyFields.contains(field),
+              clickedRow || model.selectedItemId?.utf8.elementsEqual(target.id.utf8) == true,
+              model.largeTypePage(store: store) == nil,
+              VaultCopyFocus.allows(state.marker.window?.firstResponder)
+        else { return nil }
+        return resolve(target)
+    }
+
+    func canCopy(_ field: VaultCopyField, on target: VaultMenuTarget, clickedRow: Bool = false) -> Bool {
+        copyItem(field, on: target, clickedRow: clickedRow) != nil
+    }
+
+    @discardableResult
+    func copy(
+        _ field: VaultCopyField,
+        on target: VaultMenuTarget,
+        clickedRow: Bool = false,
+        timestampSecs: UInt64? = nil
+    ) -> Bool {
+        guard let item = copyItem(field, on: target, clickedRow: clickedRow) else { return false }
+        switch field {
+        case .publicKey:
+            guard model.copySshPublicKey(of: item, store: store) else { return false }
+        case .fingerprint:
+            guard model.copySshFingerprint(of: item, store: store) else { return false }
+        default:
+            guard target.authorized, let value = field.value(in: item, store: store, timestampSecs: timestampSecs),
+                  model.copySecret(value, of: item, store: store) else { return false }
+        }
+        state.copyNotice = VaultMenuState.CopyNotice(field: field)
+        return true
+    }
+
+    func fieldCopy(_ field: VaultCopyField, access: VaultDetailAccess) -> VaultFieldCopy? {
+        guard access.belongs(to: model), access.isCurrent,
+              let target = target(id: access.target.version.itemId),
+              target.version == access.target.version, target.copyFields.contains(field)
+        else { return nil }
+        return VaultFieldCopy(field: field) {
+            guard access.isCurrent else { return }
+            copy(field, on: target)
+        }
     }
 
     @discardableResult
