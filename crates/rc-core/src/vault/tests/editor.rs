@@ -179,7 +179,7 @@ async fn legacy_uri_has_one_source_only_when_the_uri_array_is_absent() {
     engine.storage().upsert_cipher(&original).unwrap();
     let mut item = engine.get_item(&original.id).unwrap();
     let uris = &mut item.login.as_mut().unwrap().uris;
-    assert!(uris.is_empty());
+    assert_eq!(uris.len(), 0);
     uris.push(VaultLoginUri {
         uri: None,
         match_type: None,
