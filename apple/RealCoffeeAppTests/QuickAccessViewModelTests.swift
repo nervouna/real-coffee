@@ -137,7 +137,9 @@ struct QuickAccessViewModelTests {
         let copiedSecret = vm.performPrimaryAction(store: harness.store)
         #expect(copiedSecret)
         #expect(dismissCount == 2)
-        #expect(harness.pasteboard.string(forType: .string) == "sk-live-secret-999")
+        let copiedBody = harness.pasteboard.string(forType: .string) == "Production token"
+        #expect(copiedBody)
+        #expect(vm.toastMessage == "Copied Note")
     }
 
     @Test
@@ -161,10 +163,16 @@ struct QuickAccessViewModelTests {
         )
 
         let vm = QuickAccessViewModel()
-        let secret = try #require(vm.primarySecret(for: note, store: harness.store))
-        #expect(secret.label == "API Key")
-        #expect(secret.value == "sk-live-secret-999")
-        #expect(vm.secondaryIdentifier(for: note, store: harness.store).value != "org-1")
+        await vm.prepareForPresentation(store: harness.store)
+        let writes = harness.pasteboard.changeCount
+        #expect(!vm.performPrimaryAction(store: harness.store))
+        #expect(!vm.copyPrimarySecret(store: harness.store))
+        #expect(!vm.copyTotp(store: harness.store))
+        #expect(harness.pasteboard.changeCount == writes)
+        #expect(vm.copyUsernameOrLabel(store: harness.store))
+        let copiedTitle = harness.pasteboard.string(forType: .string) == note.name
+        #expect(copiedTitle)
+        #expect(vm.toastMessage == "Copied Title")
     }
 
     @Test
@@ -493,6 +501,67 @@ struct QuickAccessViewModelTests {
         #expect(vm.pendingReprompt?.action == .secret)
         #expect(vm.errorMessage == nil)
         #expect(!vm.isVerifyingReprompt)
+    }
+
+    @Test(arguments: [BiometricAuthError?.none, BiometricAuthError.cancelled, BiometricAuthError.failed("")])
+    @MainActor
+    func supersededTouchIDCannotFinishOrResetANewerPasswordCheck(_ failure: BiometricAuthError?) async throws {
+        let (harness, vm) = try await Self.presentBiometricRepromptCopy()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let itemId = try #require(vm.selectedItemId)
+        let row = try #require(vm.rowTarget(for: itemId, store: store))
+        let original = vm.repromptGeneration
+        let writes = harness.pasteboard.changeCount
+        let biometric = TrashMoveGate()
+        let password = TrashMoveGate()
+        defer {
+            biometric.open()
+            password.open()
+        }
+        harness.keychainBackend.authenticationGate = {
+            biometric.pass()
+            if let failure { throw failure }
+        }
+        harness.engine.repromptGate = password
+        vm.repromptPassword = UUID().uuidString
+        let first = Task { await vm.submitRepromptBiometrics(store: store) }
+        try await biometric.waitUntilEntered()
+
+        #expect(!vm.copy(.primary, store: store))
+        #expect(!vm.copyPrimarySecret(store: store, target: row))
+        #expect(!vm.copyUsernameOrLabel(store: store))
+        #expect(!vm.copyTotp(store: store))
+        #expect(vm.repromptGeneration == original)
+        #expect(vm.isVerifyingReprompt)
+        #expect(vm.toastMessage == nil)
+        #expect(!vm.copyPrimarySecret(store: store))
+        let replacement = vm.repromptGeneration
+        try #require(replacement != original)
+        #expect(vm.pendingReprompt?.action == .secret)
+        #expect(vm.repromptPassword.isEmpty)
+        try #require(!vm.isVerifyingReprompt)
+
+        vm.repromptPassword = harness.engine.expectedMasterPassword
+        let second = Task { await vm.submitRepromptPassword(store: store) }
+        try await password.waitUntilEntered()
+        biometric.open()
+        #expect(!(await first.value))
+        #expect(vm.isVerifyingReprompt)
+        #expect(vm.repromptGeneration == replacement)
+        #expect(vm.pendingReprompt?.action == .secret)
+        let unchanged = vm.repromptPassword == harness.engine.expectedMasterPassword
+        #expect(unchanged)
+        #expect(vm.errorMessage == nil)
+        #expect(vm.toastMessage == nil)
+        #expect(harness.pasteboard.changeCount == writes)
+
+        password.open()
+        #expect(await second.value)
+        #expect(harness.engine.verifyMasterPasswordCallCount == 1)
+        #expect(!vm.isVerifyingReprompt)
+        #expect(vm.pendingReprompt == nil)
+        #expect(harness.pasteboard.changeCount > writes)
     }
 
     @Test

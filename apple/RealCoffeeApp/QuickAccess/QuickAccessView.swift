@@ -44,6 +44,7 @@ struct QuickAccessView: View {
             requestFocus(.password)
         }
         .onChange(of: focusedField) { _, newField in
+            viewModel.isSearchFocused = newField == .search
             let swapTarget = pendingFocus
             pendingFocus = nil
             if newField == nil, let swapTarget {
@@ -158,6 +159,16 @@ struct QuickAccessView: View {
                                         viewModel.selectRow(target, store: store, performPrimary: false)
                                     }
                                 }
+                                .contextMenu {
+                                    if let target {
+                                        ForEach(viewModel.rowCopyFields(target, store: store), id: \.self) { field in
+                                            Button(field.command) {
+                                                viewModel.copyFromRow(field.shortcut, target: target, store: store)
+                                            }
+                                            .help(field.hint)
+                                        }
+                                    }
+                                }
                             }
                         }
                         .padding(8)
@@ -270,31 +281,25 @@ struct QuickAccessView: View {
         let request = viewModel.repromptGeneration
         let target = selectedItem.flatMap { viewModel.rowTarget(for: $0.id, store: store) }
         let available = target != nil && viewModel.pendingReprompt == nil
-        let hasTotp = selectedItem.map { viewModel.hasTotp($0) } ?? false
-        return HStack(spacing: 12) {
+        let fields = selectedItem.map { VaultCopyField.quickAccessFields(for: $0) } ?? []
+        let primary = fields.first { $0.shortcut == .primary }
+        return HStack(spacing: 8) {
             ShortcutHintButton(keys: "↩", label: "Copy") {
                 guard let target else { return }
                 _ = viewModel.performPrimaryAction(store: store, target: target)
             }
-            .disabled(!available)
+            .disabled(!available || primary == nil)
+            .help(primary.map { "\($0.command) and Close" } ?? "No primary field")
 
-            ShortcutHintButton(keys: "⌘1", label: "User") {
-                guard let target else { return }
-                _ = viewModel.copyUsernameOrLabel(store: store, target: target)
+            ForEach(fields, id: \.self) { field in
+                ShortcutHintButton(keys: field.shortcut.keys, label: field.label) {
+                    guard let target else { return }
+                    viewModel.copy(field.shortcut, store: store, target: target)
+                }
+                .disabled(!available)
+                .help(field.hint)
+                .accessibilityLabel(field.command)
             }
-            .disabled(!available)
-
-            ShortcutHintButton(keys: "⌘2", label: "Secret") {
-                guard let target else { return }
-                _ = viewModel.copyPrimarySecret(store: store, target: target)
-            }
-            .disabled(!available)
-
-            ShortcutHintButton(keys: "⌘3", label: "TOTP") {
-                guard let target else { return }
-                _ = viewModel.copyTotp(store: store, target: target)
-            }
-            .disabled(!available || !hasTotp)
 
             Spacer()
 

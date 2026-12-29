@@ -34,6 +34,78 @@ struct VaultWindowMarker: NSViewRepresentable {
 }
 
 @MainActor
+final class VaultCopyResponder: NSResponder, NSMenuItemValidation {
+    var context: VaultMenuContext?
+    private weak var attachedWindow: NSWindow?
+    private var validated: VaultMenuTarget?
+    private weak var validatedItem: NSMenuItem?
+
+    func attach(to newWindow: NSWindow?) {
+        guard newWindow !== attachedWindow else { return }
+        if let window = attachedWindow, window.nextResponder === self {
+            window.nextResponder = nextResponder
+        }
+        if let existing = newWindow?.nextResponder as? VaultCopyResponder {
+            existing.attach(to: nil)
+        }
+        attachedWindow = newWindow
+        validated = nil
+        validatedItem = nil
+        nextResponder = newWindow?.nextResponder
+        newWindow?.nextResponder = self
+    }
+
+    private var current: (VaultMenuContext, VaultMenuTarget, VaultCopyField)? {
+        guard let window = attachedWindow, let menu = context,
+              menu.state.marker.window === window, menu.isAvailable,
+              let target = menu.target(id: menu.model.selectedItemId),
+              let field = target.copyFields.first(where: { $0.shortcut == .primary }),
+              menu.canCopy(field, on: target)
+        else { return nil }
+        return (menu, target, field)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard menuItem.action == #selector(NSText.copy(_:)) else { return false }
+        validatedItem = menuItem
+        validated = current?.1
+        return validated != nil
+    }
+
+    @objc func copy(_ sender: Any?) {
+        guard let (menu, target, field) = current else { return }
+        if let item = sender as? NSMenuItem, item === validatedItem, validated != target { return }
+        menu.copy(field, on: target)
+    }
+}
+
+struct VaultCopyBridge: NSViewRepresentable {
+    let menu: VaultMenuContext
+
+    final class Anchor: NSView {
+        let responder = VaultCopyResponder()
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            responder.attach(to: window)
+        }
+    }
+
+    func makeNSView(context: Context) -> Anchor {
+        Anchor()
+    }
+
+    func updateNSView(_ view: Anchor, context: Context) {
+        view.responder.context = menu
+    }
+
+    static func dismantleNSView(_ view: Anchor, coordinator: ()) {
+        view.responder.context = nil
+        view.responder.attach(to: nil)
+    }
+}
+
+@MainActor
 final class VaultMenuTitle: NSObject {
     static let shared = VaultMenuTitle()
 
@@ -256,6 +328,16 @@ private struct VaultDestinations: View {
     }
 }
 
+private extension VaultCopyShortcut {
+    var itemKey: KeyboardShortcut? {
+        switch self {
+        case .primary: nil
+        case .secondary: KeyboardShortcut("c", modifiers: [.command, .shift])
+        case .tertiary: KeyboardShortcut("c", modifiers: [.command, .option])
+        }
+    }
+}
+
 struct VaultItemActions: View {
     let menu: VaultMenuContext?
     let target: VaultMenuTarget?
@@ -269,6 +351,18 @@ struct VaultItemActions: View {
     @ViewBuilder
     private var actions: some View {
         button("Edit Item…", .edit, key: KeyboardShortcut("e", modifiers: .command))
+        if let menu, let target, !target.copyFields.isEmpty {
+            Divider()
+            ForEach(target.copyFields, id: \.self) { field in
+                Button(field.command) {
+                    menu.copy(field, on: target, clickedRow: !shortcuts)
+                }
+                .help(field.hint)
+                .keyboardShortcut(shortcuts ? field.shortcut.itemKey : nil)
+                .disabled(!menu.canCopy(field, on: target, clickedRow: !shortcuts))
+            }
+            Divider()
+        }
         button("Show in Large Type", .largeType, key: KeyboardShortcut("l", modifiers: [.command, .option]))
         button("Open Website", .website, key: KeyboardShortcut("o", modifiers: .command))
         Divider()

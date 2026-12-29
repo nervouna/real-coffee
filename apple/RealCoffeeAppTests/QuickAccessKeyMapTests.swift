@@ -56,13 +56,31 @@ struct QuickAccessKeyMapTests {
         #expect(action(kVK_DownArrow) == .moveSelectionDown)
         #expect(action(kVK_ANSI_O, "o", .command) == .openInMainWindow)
         #expect(action(kVK_ANSI_O, "o", .command, unlocked: false) == .openInMainWindow)
-        #expect(action(kVK_ANSI_1, "1", .command) == .copyUsernameOrLabel)
-        #expect(action(kVK_ANSI_2, "2", .command) == .copyPrimarySecret)
-        #expect(action(kVK_ANSI_3, "3", .command) == .copyTotp)
+        #expect(action(kVK_ANSI_1, "1", .command) == nil)
+        #expect(action(kVK_ANSI_2, "2", .command) == nil)
+        #expect(action(kVK_ANSI_3, "3", .command) == nil)
         #expect(action(kVK_ANSI_1, "1", .command, unlocked: false) == nil)
         #expect(action(kVK_Return, nil, .shift) == nil)
         #expect(action(kVK_UpArrow, nil, .shift) == nil)
         #expect(action(kVK_Return, unlocked: false) == nil)
+    }
+
+    @Test
+    func onlyTheThreeContextualCopyChordsAreActive() {
+        for shortcut in VaultCopyShortcut.allCases {
+            let flags = shortcut.modifiers
+            #expect(action(kVK_ANSI_C, "c", flags) == .copy(shortcut))
+            #expect(action(kVK_ANSI_C, "C", flags) == .copy(shortcut))
+            #expect(action(kVK_ANSI_C, "c", flags, unlocked: false) == nil)
+            #expect(action(kVK_ANSI_C, "c", flags, reprompt: true) == nil)
+            #expect(action(kVK_ANSI_C, "c", flags.union(.control)) == nil)
+            #expect(action(kVK_ANSI_X, "x", flags) == nil)
+        }
+        #expect(action(kVK_ANSI_C, "c", .command) == .copy(.primary))
+        #expect(action(kVK_ANSI_C, "C", [.command, .shift]) == .copy(.secondary))
+        #expect(action(kVK_ANSI_C, "c", [.command, .option]) == .copy(.tertiary))
+        #expect(action(kVK_ANSI_C, "c", [.command, .shift, .option]) == nil)
+        #expect(action(kVK_ANSI_C, "c", []) == nil)
     }
 
     @Test

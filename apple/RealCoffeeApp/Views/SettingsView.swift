@@ -115,6 +115,10 @@ struct SettingsView: View {
             Text("Press the global shortcut from any app to toggle Quick Access without Accessibility permissions.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            Text("Use ⌘C, ⇧⌘C or ⌥⌘C for the fields shown under the results. For a login these copy the password, username and verification code. Select text in the search field to copy it instead.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .formStyle(.grouped)
         .frame(width: 480)
