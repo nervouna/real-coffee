@@ -454,21 +454,35 @@ struct EnvironmentNoteTests {
         return text.joined(separator: "\n")
     }
 
+    private func showsMaskedFields(_ fields: [NSTextField], variable: String, sensitive: [String]) -> Bool {
+        let strings = fields.map(\.stringValue)
+        let visible = strings.joined(separator: "\n")
+        let mask = String(repeating: "•", count: 12)
+        let accessibleMask = fields.contains {
+            $0.stringValue == mask && $0.isAccessibilityElement() && $0.accessibilityRole() == .staticText
+                && $0.accessibilityValue() == "Hidden value"
+        }
+        return strings.contains(variable) && accessibleMask && sensitive.allSatisfy { !visible.contains($0) }
+    }
+
     private func waitForContent(
         _ markers: [String],
         in host: NSView,
         failure: Comment
-    ) async throws -> (text: String, controls: [any NSAccessibilityProtocol]) {
+    ) async throws -> (text: String, fields: [NSTextField], controls: [any NSAccessibilityProtocol]) {
         let deadline = ContinuousClock.now + .seconds(5)
         while true {
             host.layoutSubtreeIfNeeded()
             let elements = accessibleElements(in: host)
             let text = accessibleText(in: elements)
+            let fields = elements.compactMap { $0 as? NSTextField }.filter {
+                $0.window === host.window && !$0.isHiddenOrHasHiddenAncestor && !$0.bounds.isEmpty
+            }
             let controls = elements.filter {
                 $0.accessibilityRole() == .button && $0.accessibilityIdentifier() == "environmentSourceToggle"
             }
             if controls.count == 1 && markers.allSatisfy({ text.contains($0) }) {
-                return (text, controls)
+                return (text, fields, controls)
             }
             if ContinuousClock.now >= deadline {
                 if text.isEmpty {
@@ -477,7 +491,7 @@ struct EnvironmentNoteTests {
                     Issue.record("[environment:multiple]")
                 }
                 Issue.record(failure)
-                return (text, controls)
+                return (text, fields, controls)
             }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -485,7 +499,10 @@ struct EnvironmentNoteTests {
 
     private func pressSourceToggle(_ controls: [any NSAccessibilityProtocol]) throws {
         try #require(controls.count == 1, "[environment:button]")
-        let pressed = controls[0].accessibilityPerformPress()
+        let button = try #require(controls[0] as? NSButton, "[environment:button]")
+        let visible = button.window != nil && !button.isHiddenOrHasHiddenAncestor && !button.bounds.isEmpty
+        try #require(visible && button.isEnabled && button.isAccessibilityElement(), "[environment:button]")
+        let pressed = button.accessibilityPerformPress()
         try #require(pressed, "[environment:press]")
     }
 
@@ -525,6 +542,8 @@ struct EnvironmentNoteTests {
         let masked = initial.text
         let hidden = sensitive.allSatisfy { !masked.contains($0) }
         #expect(hidden, "[environment:mask]")
+        let showsMask = showsMaskedFields(initial.fields, variable: variable, sensitive: sensitive)
+        #expect(showsMask, "[environment:mask]")
         let labelled = masked.contains("Hidden value") && masked.contains("View Source")
         #expect(labelled, "[environment:labels]")
         try pressSourceToggle(initial.controls)
@@ -533,10 +552,19 @@ struct EnvironmentNoteTests {
         )
         let explicit = source.text.contains(value)
         #expect(explicit, "[environment:value]")
+        let sourceFields = source.fields.filter { $0.stringValue == fixture.original.notes }
+        let visibleSource = sourceFields.count == 1
+        #expect(visibleSource, "[environment:value]")
         try pressSourceToggle(source.controls)
         let returned = try await waitForContent(maskedLabels, in: controller.view, failure: "[environment:return]")
         let maskedAgain = sensitive.allSatisfy { !returned.text.contains($0) }
         #expect(maskedAgain, "[environment:remask]")
+        let showsMaskAgain = showsMaskedFields(returned.fields, variable: variable, sensitive: sensitive)
+        #expect(showsMaskAgain, "[environment:remask]")
+        let cleared = sourceFields.allSatisfy {
+            $0.stringValue.isEmpty && $0.accessibilityValue()?.isEmpty == true
+        }
+        #expect(cleared, "[environment:remask]")
         #expect(fixture.board.changeCount == count, "[environment:clipboard]")
     }
 }

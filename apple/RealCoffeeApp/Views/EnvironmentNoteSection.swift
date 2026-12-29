@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct EnvironmentNoteSection: View {
@@ -24,19 +25,20 @@ struct EnvironmentNoteSection: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(source == nil ? "View Source" : "Hide Source") {
+                    EnvironmentButton(
+                        title: source == nil ? "View Source" : "Hide Source",
+                        identifier: "environmentSourceToggle"
+                    ) {
                         note.toggleSource()
                     }
-                    .accessibilityIdentifier("environmentSourceToggle")
-                    Button(copied == .all ? "Copied" : "Copy All") {
+                    EnvironmentButton(title: copied == .all ? "Copied" : "Copy All") {
                         copy(.all)
                     }
                     .help("Copy the original source")
                 }
                 if let source {
                     Divider()
-                    Text(verbatim: source)
-                        .font(.body.monospaced())
+                    EnvironmentText(text: source)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
@@ -59,27 +61,21 @@ struct EnvironmentNoteSection: View {
     private func variable(_ row: EnvironmentNote.Row) -> some View {
         let line = row.id
         let target = "\(row.name), line \(line)"
-        let label = row.isDuplicate ? "\(target), duplicate name" : target
+        let label = row.isDuplicate ? "Duplicate name on line \(line)" : "Line \(line)"
         let reveal = row.value == nil ? "Reveal" : "Hide"
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: row.name)
-                    .font(.caption.monospaced().weight(.semibold))
-                    .foregroundStyle(.secondary)
+                EnvironmentText(text: row.name, keyLabel: label)
                     .fixedSize(horizontal: false, vertical: true)
                 if row.isDuplicate {
                     Label("Duplicate name on line \(line)", systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text(verbatim: row.displayValue)
-                    .font(.body.monospaced())
+                EnvironmentText(text: row.displayValue, maskedValue: row.value == nil ? row.accessibilityValue : nil)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(verbatim: label))
-            .accessibilityValue(Text(verbatim: row.accessibilityValue))
             Button {
                 note.toggle(line)
             } label: {
@@ -110,5 +106,117 @@ struct EnvironmentNoteSection: View {
         if note.copy(target) {
             copied = target
         }
+    }
+}
+
+private struct EnvironmentButton: NSViewRepresentable {
+    let title: String
+    var identifier: String?
+    let action: @MainActor () -> Void
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var action: (@MainActor () -> Void)?
+
+        @objc func press(_ sender: NSButton) {
+            action?()
+        }
+    }
+
+    final class Control: NSButton {
+        override func accessibilityPerformPress() -> Bool {
+            guard isEnabled, !isHiddenOrHasHiddenAncestor, let window, window.attachedSheet == nil,
+                  let target = target as? Coordinator, target.action != nil,
+                  let action, action == #selector(Coordinator.press(_:)) else { return false }
+            return sendAction(action, to: target)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = Control(frame: .zero)
+        button.setButtonType(.momentaryPushIn)
+        button.bezelStyle = .push
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.press(_:))
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.action = action
+        button.title = title
+        button.isEnabled = context.environment.isEnabled
+        button.setAccessibilityElement(true)
+        button.setAccessibilityRole(.button)
+        button.setAccessibilityIdentifier(identifier)
+        button.setAccessibilityLabel(title)
+    }
+
+    static func dismantleNSView(_ button: NSButton, coordinator: Coordinator) {
+        coordinator.action = nil
+        button.target = nil
+        button.action = nil
+    }
+}
+
+private struct EnvironmentText: NSViewRepresentable {
+    let text: String
+    var keyLabel: String?
+    var maskedValue: String?
+
+    final class Field: NSTextField {
+        var maskedValue: String?
+
+        override func isAccessibilityElement() -> Bool {
+            true
+        }
+
+        override func accessibilityRole() -> NSAccessibility.Role? {
+            .staticText
+        }
+
+        override func accessibilityValue() -> String? {
+            maskedValue ?? stringValue
+        }
+    }
+
+    func makeNSView(context: Context) -> Field {
+        let field = Field(frame: .zero)
+        field.isEditable = false
+        field.isSelectable = false
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.cell?.wraps = true
+        field.lineBreakMode = .byCharWrapping
+        field.maximumNumberOfLines = 0
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: Field, context: Context) {
+        let key = keyLabel != nil
+        let size = key ? NSFont.smallSystemFontSize : NSFont.systemFontSize
+        field.font = .monospacedSystemFont(ofSize: size, weight: key ? .semibold : .regular)
+        field.textColor = key ? .secondaryLabelColor : .labelColor
+        field.maskedValue = maskedValue
+        field.stringValue = text
+        field.setAccessibilityLabel(keyLabel)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Field, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite else { return nil }
+        guard width > 0 else { return .zero }
+        let size = nsView.sizeThatFits(CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+        return CGSize(width: width, height: size.height.rounded(.up))
+    }
+
+    static func dismantleNSView(_ field: Field, coordinator: ()) {
+        field.stringValue = ""
+        field.maskedValue = nil
+        field.setAccessibilityLabel(nil)
     }
 }
