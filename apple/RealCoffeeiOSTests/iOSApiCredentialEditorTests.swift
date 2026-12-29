@@ -80,6 +80,9 @@ struct iOSApiCredentialEditorTests {
         editor.name = "AWS prod"
         let updated = try #require(await editor.save(store: harness.store))
         #expect(updated.fields == item.fields)
+        let expected: [UInt32?] = (item.login?.uris ?? []).indices.map { UInt32($0) }
+        let endpointSources = try #require(harness.engine.editedUriSources)
+        #expect(endpointSources == expected)
         #expect(updated.isApiCredential)
     }
 
@@ -112,11 +115,15 @@ struct iOSApiCredentialEditorTests {
         clearing.expiry = nil
         let cleared = try #require(await clearing.save(store: harness.store))
         #expect(cleared.apiCredentialExpiry == nil)
+        let clearedSources = try #require(harness.engine.editedFieldSources)
+        #expect(clearedSources == [0, 2])
         #expect(cleared.fields == [marker, unknown])
 
         let adding = iOSItemEditorSheet.makeViewModel(mode: .edit(cleared), initialFolderId: nil)
         adding.expiry = "2033-06-30"
         let added = try #require(await adding.save(store: harness.store))
+        let addedSources = try #require(harness.engine.editedFieldSources)
+        #expect(addedSources == [0, 1, nil])
         #expect(added.apiCredentialExpiry == "2033-06-30")
         #expect(added.fields == [marker, unknown, expires("2033-06-30")])
     }

@@ -11,6 +11,7 @@ targets:
       - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
       - path: RealCoffeeApp/ViewModels/EnvironmentNote.swift
       - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift
+      - path: RealCoffeeApp/ViewModels/ItemEditorSession.swift
       - path: RealCoffeeApp/ViewModels/ItemEditorViewModel.swift
       - path: RealCoffeeApp/ViewModels/LargeTypeField.swift
       - path: RealCoffeeApp/ViewModels/VaultCopy.swift

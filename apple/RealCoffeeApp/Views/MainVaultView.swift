@@ -6,6 +6,22 @@ struct MainVaultView: View {
     @Bindable var splitViewModel: VaultSplitViewModel
     @FocusState private var isSearchFocused: Bool
     @State private var menuState = VaultMenuState()
+    @State private var editor: ItemEditorSession?
+
+    private struct EditorIdentity: Equatable {
+        let store: ObjectIdentifier
+        let model: ObjectIdentifier
+        let draft: ObjectIdentifier
+        let session: UInt64
+    }
+
+    private var editorIdentity: EditorIdentity? {
+        guard let mode = splitViewModel.presentedEditorMode else { return nil }
+        return EditorIdentity(
+            store: ObjectIdentifier(store), model: ObjectIdentifier(splitViewModel),
+            draft: ObjectIdentifier(mode.draft), session: store.sessionEpoch
+        )
+    }
 
     private var menu: VaultMenuContext {
         VaultMenuContext(store: store, model: splitViewModel, state: menuState) { [weak menuState] in
@@ -30,6 +46,7 @@ struct MainVaultView: View {
                 .accessibilityHidden(true)
         }
         .focusedSceneValue(\.vaultMenu, menu.focusedCommands)
+        .focusedSceneValue(\.vaultEditor, editor)
         .modifier(VaultMenuConfirmation(menu: menu))
         .onAppear {
             splitViewModel.refreshUsageSnapshot(in: store)
@@ -77,16 +94,13 @@ struct MainVaultView: View {
         .sheet(isPresented: $splitViewModel.isGeneratorPresented) {
             GeneratorView(store: store)
         }
-        .sheet(item: $splitViewModel.presentedEditorMode) { mode in
-            ItemEditorSheet(
-                store: store,
-                mode: mode,
-                initialFolderId: activeFolderId
-            ) { saved in
-                guard splitViewModel.presentedEditorMode?.draft === mode.draft,
-                      store.itemVersion(matching: saved) != nil else { return }
-                splitViewModel.selectedItemId = saved.id
+        .onChange(of: editorIdentity, initial: true) {
+            editor = splitViewModel.presentedEditorMode.map { mode in
+                ItemEditorSession(store: store, model: splitViewModel, mode: mode, initialFolderId: activeFolderId)
             }
+        }
+        .sheet(item: ItemEditorSheet.presentation($editor)) { session in
+            ItemEditorSheet(session: session)
         }
     }
 

@@ -11,7 +11,7 @@ use crate::secret::SecretString;
 #[cfg(feature = "native")]
 use crate::vault::now_utc_iso8601;
 use crate::vault::now_utc_iso8601_at;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use subtle::ConstantTimeEq;
 
 const USER_KEY_VERIFIER_PLAINTEXT: &[u8] = b"real-coffee:user-key-verifier:v1";
@@ -318,7 +318,63 @@ fn decrypt_password_history(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ItemEditSources<'a> {
+    pub fields: &'a [Option<u32>],
+    pub uris: &'a [Option<u32>],
+}
+
+impl ItemEditSources<'_> {
+    fn validate(self, existing: &Cipher, item: &VaultItem) -> Result<(), CoreError> {
+        let field_count = existing.fields.as_ref().map_or(0, Vec::len);
+        validate_sources(self.fields, item.fields.len(), field_count)?;
+        let uri_count = existing
+            .login
+            .as_ref()
+            .map_or(0, |login| match &login.uris {
+                Some(uris) => uris.len(),
+                None => usize::from(login.uri.as_ref().is_some_and(|uri| !uri.is_empty())),
+            });
+        let edited_uri_count = item.login.as_ref().map_or(0, |login| login.uris.len());
+        validate_sources(self.uris, edited_uri_count, uri_count)
+    }
+}
+
+fn validate_sources(
+    sources: &[Option<u32>],
+    edited_count: usize,
+    original_count: usize,
+) -> Result<(), CoreError> {
+    let mut seen = BTreeSet::new();
+    let valid = sources.len() == edited_count
+        && sources.iter().flatten().all(|&source| {
+            usize::try_from(source).is_ok_and(|index| index < original_count && seen.insert(index))
+        });
+    if !valid {
+        return Err(CoreError::InvalidInput(
+            "invalid editor row sources".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn original_row<'a, T>(
+    rows: Option<&'a [T]>,
+    sources: Option<&[Option<u32>]>,
+    index: usize,
+) -> Option<&'a T> {
+    let original = match sources {
+        Some(indices) => {
+            let source = indices.get(index).copied().flatten()?;
+            usize::try_from(source).ok()?
+        }
+        None => index,
+    };
+    rows?.get(original)
+}
+
 struct CipherBody<'a> {
+    sources: Option<ItemEditSources<'a>>,
     organization_id: &'a Option<String>,
     folder_id: &'a Option<String>,
     cipher_type: CipherType,
@@ -355,13 +411,27 @@ fn build_cipher_request(
     req.notes = encrypt_optional_secret(body.notes, key)?;
     req.favorite = body.favorite;
     req.reprompt = body.reprompt.or_else(|| existing.and_then(|c| c.reprompt));
-    req.fields = encrypt_fields(body.fields, existing.and_then(|c| c.fields.as_deref()), key)?;
+    req.fields = encrypt_fields(
+        body.fields,
+        existing.and_then(|c| c.fields.as_deref()),
+        body.sources.map(|s| s.fields),
+        key,
+    )?;
     let existing_login = existing.and_then(|c| c.login.as_ref());
     let password_changed = login_password_changed(existing_login, body.login, key)?;
 
     req.login = body
         .login
-        .map(|l| encrypt_login(l, existing_login, password_changed, now_iso8601, key))
+        .map(|login| {
+            encrypt_login(
+                login,
+                existing_login,
+                body.sources.map(|s| s.uris),
+                password_changed,
+                now_iso8601,
+                key,
+            )
+        })
         .transpose()?;
     req.secure_note = body.secure_note.map(|n| SecureNote {
         note_type: n.note_type,
@@ -437,6 +507,7 @@ pub fn encrypt_new_item(
 ) -> Result<CipherRequest, CoreError> {
     ensure_ssh_key_part(item)?;
     let body = CipherBody {
+        sources: None,
         organization_id: &item.organization_id,
         folder_id: &item.folder_id,
         cipher_type: item.cipher_type,
@@ -470,6 +541,19 @@ pub fn encrypt_update_item_at(
     user_key: &UserKey,
     now_iso8601: &str,
 ) -> Result<CipherRequest, CoreError> {
+    encrypt_update_item_with_sources(existing, item, user_key, now_iso8601, None)
+}
+
+pub(super) fn encrypt_update_item_with_sources(
+    existing: &Cipher,
+    item: &VaultItem,
+    user_key: &UserKey,
+    now_iso8601: &str,
+    sources: Option<ItemEditSources<'_>>,
+) -> Result<CipherRequest, CoreError> {
+    if let Some(sources) = sources {
+        sources.validate(existing, item)?;
+    }
     let trimmed_now = now_iso8601.trim();
     if trimmed_now.is_empty() {
         return Err(CoreError::InvalidInput(
@@ -478,6 +562,7 @@ pub fn encrypt_update_item_at(
     }
     let key_holder = resolve_cipher_key(existing, user_key)?;
     let body = CipherBody {
+        sources,
         organization_id: &item.organization_id,
         folder_id: &item.folder_id,
         cipher_type: item.cipher_type,
@@ -514,6 +599,7 @@ pub fn encrypt_update_item_at_epoch(
 fn encrypt_fields(
     fields: &[VaultField],
     existing: Option<&[Field]>,
+    sources: Option<&[Option<u32>]>,
     key: &SymmetricKey,
 ) -> Result<Option<Vec<Field>>, CoreError> {
     if fields.is_empty() {
@@ -521,9 +607,7 @@ fn encrypt_fields(
     }
     let mut out = Vec::with_capacity(fields.len());
     for (idx, field) in fields.iter().enumerate() {
-        let extra = existing
-            .and_then(|list| list.get(idx))
-            .map_or_default(|f| f.extra.clone());
+        let extra = original_row(existing, sources, idx).map_or_default(|f| f.extra.clone());
         let name = encrypt_optional_str(field.name.as_ref(), key)?;
         let value = match &field.value {
             VaultFieldValue::Text(v) | VaultFieldValue::Boolean(v) | VaultFieldValue::Linked(v) => {
@@ -547,6 +631,7 @@ fn encrypt_fields(
 fn encrypt_login(
     login: &VaultLogin,
     existing: Option<&Login>,
+    sources: Option<&[Option<u32>]>,
     password_changed: bool,
     now_iso8601: Option<&str>,
     key: &SymmetricKey,
@@ -557,7 +642,7 @@ fn encrypt_login(
     } else {
         let mut out = Vec::with_capacity(login.uris.len());
         for (idx, uri) in login.uris.iter().enumerate() {
-            let prev = existing_uris.and_then(|list| list.get(idx));
+            let prev = original_row(existing_uris, sources, idx);
             let extra = prev.map_or_default(|u| u.extra.clone());
             let uri_checksum = match prev {
                 Some(prev_uri)

@@ -5,6 +5,15 @@ import Observation
 public typealias VaultStatus = FfiVaultStatus
 
 public extension FfiVaultEngineProtocol {
+    func updateEditedItem(
+        item: FfiVaultItem,
+        fieldSources: [UInt32?],
+        uriSources: [UInt32?],
+        expectedEpoch: UInt64?
+    ) throws -> FfiVaultItem {
+        throw FfiError.InvalidInput(message: "This engine does not support editor updates.")
+    }
+
     func peerDataVersion() -> Int64? { nil }
     func localChangeCount() -> UInt64? { nil }
 }
@@ -1545,6 +1554,21 @@ public final class VaultStore {
     public func updateItemWithVersion(_ item: FfiVaultItem) async throws -> ItemWrite {
         try await writeItem(expectedId: item.id) {
             try $0.engine.updateItem(item: item, expectedEpoch: $0.engineSessionEpoch)
+        }
+    }
+
+    public func updateEditedItem(
+        _ item: FfiVaultItem,
+        fieldSources: [UInt32?],
+        uriSources: [UInt32?]
+    ) async throws -> ItemWrite {
+        try await writeItem(expectedId: item.id) {
+            try $0.engine.updateEditedItem(
+                item: item,
+                fieldSources: fieldSources,
+                uriSources: uriSources,
+                expectedEpoch: $0.engineSessionEpoch
+            )
         }
     }
 

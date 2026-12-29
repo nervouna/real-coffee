@@ -7,7 +7,16 @@ private struct VaultMenuKey: FocusedValueKey {
     typealias Value = VaultMenuContext
 }
 
+private struct VaultEditorKey: FocusedValueKey {
+    typealias Value = ItemEditorSession
+}
+
 extension FocusedValues {
+    var vaultEditor: ItemEditorSession? {
+        get { self[VaultEditorKey.self] }
+        set { self[VaultEditorKey.self] = newValue }
+    }
+
     var vaultMenu: VaultMenuContext? {
         get { self[VaultMenuKey.self] }
         set { self[VaultMenuKey.self] = newValue }
@@ -156,12 +165,14 @@ final class VaultMenuTitle: NSObject {
 
 struct VaultCommands: Commands {
     @FocusedValue(\.vaultMenu) private var menu
+    @FocusedValue(\.vaultEditor) private var editor
     let quickAccessShortcut: String
     let showQuickAccess: (@MainActor () -> Void)?
 
     private var available: Bool { menu?.isAvailable == true }
 
     var body: some Commands {
+        let activeEditor = editor
         CommandGroup(replacing: .newItem) {
             Button("New Item") { menu?.create() }
                 .keyboardShortcut("n", modifiers: .command)
@@ -173,6 +184,15 @@ struct VaultCommands: Commands {
             Button("New Folder…") { menu?.newFolder() }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(!available)
+            if let activeEditor {
+                Divider()
+                Button("Save") { activeEditor.save() }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(!activeEditor.permits(.save))
+                Button("Cancel Editing") { activeEditor.cancel() }
+                    .keyboardShortcut(activeEditor.permits(.cancel) ? .cancelAction : nil)
+                    .disabled(!activeEditor.permits(.cancel))
+            }
             Divider()
             Button("Sync Now") {
                 guard let menu else { return }
@@ -181,11 +201,14 @@ struct VaultCommands: Commands {
             .keyboardShortcut("r", modifiers: .command)
             .disabled(!available || menu?.store.syncInProgress == true)
             Button("Lock Vault") {
-                guard let menu else { return }
-                Task { await menu.lock() }
+                if let activeEditor {
+                    Task { await activeEditor.lock() }
+                } else if let menu {
+                    Task { await menu.lock() }
+                }
             }
             .keyboardShortcut("l", modifiers: .command)
-            .disabled(menu?.canLock != true)
+            .disabled(!(activeEditor?.permits(.lock) ?? menu?.canLock ?? false))
             Button("Sign Out…") { menu?.requestSignOut() }
                 .disabled(!available)
         }
@@ -220,6 +243,15 @@ struct VaultCommands: Commands {
 
         CommandMenu("Item") {
             VaultItemActions(menu: menu, target: menu?.target(id: menu?.model.selectedItemId), shortcuts: true)
+            if let activeEditor {
+                Divider()
+                if let title = activeEditor.websiteTitle {
+                    Button(title) { activeEditor.addWebsite() }
+                        .disabled(!activeEditor.permits(.addWebsite))
+                }
+                Button("Add Custom Field") { activeEditor.addField() }
+                    .disabled(!activeEditor.permits(.addField))
+            }
         }
 
         CommandGroup(before: .windowArrangement) {
@@ -228,9 +260,15 @@ struct VaultCommands: Commands {
                 showQuickAccess?()
             }
             .disabled(!available || showQuickAccess == nil)
-            Button("Password Generator") { menu?.openGenerator() }
-                .keyboardShortcut("g", modifiers: .command)
-                .disabled(!available)
+            Button("Password Generator") {
+                if let activeEditor {
+                    activeEditor.openGenerator()
+                } else {
+                    menu?.openGenerator()
+                }
+            }
+            .keyboardShortcut("g", modifiers: .command)
+            .disabled(!(activeEditor?.permits(.generator) ?? available))
             Button("Watchtower") { menu?.go(to: .watchtower) }
                 .disabled(!available)
         }

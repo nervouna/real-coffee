@@ -4,15 +4,21 @@ import SwiftUI
 struct GeneratorView: View {
     @Bindable var store: VaultStore
     @State private var viewModel: GeneratorViewModel
-    var onInsert: ((String) -> Void)?
+    private let insertTitle: LocalizedStringKey
+    private let canUseValue: @MainActor () -> Bool
+    private let onInsert: ((String) -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     init(
         store: VaultStore,
         defaults: UserDefaults = .standard,
+        insertTitle: LocalizedStringKey = "Use Password",
+        canUseValue: @escaping @MainActor () -> Bool = { true },
         onInsert: ((String) -> Void)? = nil
     ) {
         self.store = store
+        self.insertTitle = insertTitle
+        self.canUseValue = canUseValue
         self.onInsert = onInsert
         _viewModel = State(initialValue: GeneratorViewModel(defaults: defaults))
     }
@@ -88,18 +94,21 @@ struct GeneratorView: View {
                 Button("Close") {
                     dismiss()
                 }
+                .keyboardShortcut(onInsert == nil ? nil : .cancelAction)
                 Spacer()
                 Button {
+                    guard canUseValue() else { return }
                     viewModel.copy(using: store)
                 } label: {
                     Label("Copy", systemImage: "doc.on.doc")
                 }
                 if let onInsert {
-                    Button("Use Password") {
+                    Button(insertTitle) {
+                        guard canUseValue(), !viewModel.generatedValue.isEmpty, viewModel.errorMessage == nil else { return }
                         onInsert(viewModel.generatedValue)
-                        dismiss()
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.generatedValue.isEmpty || viewModel.errorMessage != nil)
                 }
             }
         }
