@@ -53,8 +53,20 @@ struct EnvironmentNoteTests {
             #expect(note.copy(action))
             #expect(board.changeCount != count)
             #expect(board.types?.contains(.concealed) == true)
-            let exact = board.string(forType: .string)?.utf8.elementsEqual(expected.utf8) == true
-            #expect(exact)
+            let expectedBytes = Data(expected.utf8)
+            let bytes = board.data(forType: .string)
+            let exactBytes = bytes == expectedBytes
+            #expect(exactBytes, "[environment:bytes]")
+            let exact = bytes.map { String(decoding: $0, as: UTF8.self).utf8.elementsEqual(expected.utf8) } == true
+            #expect(exact, "[environment:decode]")
+            let reference = NSString(data: expectedBytes, encoding: String.Encoding.utf8.rawValue) as String?
+            let text = board.string(forType: .string)
+            let exactText = if let reference, let text {
+                text.utf8.elementsEqual(reference.utf8)
+            } else {
+                false
+            }
+            #expect(exactText, "[environment:text]")
         }
     }
 
@@ -417,14 +429,22 @@ struct EnvironmentNoteTests {
             guard let element = node as? any NSAccessibilityProtocol,
                   visited.insert(ObjectIdentifier(element)).inserted else { continue }
             elements.append(element)
+            if let view = element as? NSView {
+                for subview in view.subviews {
+                    pending.append(subview)
+                }
+            }
             pending.append(contentsOf: element.accessibilityChildren() ?? [])
+            for child in element.accessibilityChildrenInNavigationOrder() ?? [] {
+                pending.append(child)
+            }
         }
         return elements
     }
 
-    private func accessibleText(in host: NSView) -> String {
+    private func accessibleText(in elements: [any NSAccessibilityProtocol]) -> String {
         var text: [String] = []
-        for element in accessibleElements(in: host) {
+        for element in elements {
             let value = element.accessibilityValue()
             text.append(contentsOf: [
                 element.accessibilityTitle(), element.accessibilityLabel(), element.accessibilityHelp(),
@@ -434,37 +454,52 @@ struct EnvironmentNoteTests {
         return text.joined(separator: "\n")
     }
 
-    private func waitForContent(_ marker: String, in host: NSView) async throws {
+    private func waitForContent(
+        _ markers: [String],
+        in host: NSView,
+        failure: Comment
+    ) async throws -> (text: String, controls: [any NSAccessibilityProtocol]) {
         let deadline = ContinuousClock.now + .seconds(5)
-        while ContinuousClock.now < deadline {
+        while true {
             host.layoutSubtreeIfNeeded()
-            if accessibleText(in: host).contains(marker) { return }
+            let elements = accessibleElements(in: host)
+            let text = accessibleText(in: elements)
+            let controls = elements.filter {
+                $0.accessibilityRole() == .button && $0.accessibilityIdentifier() == "environmentSourceToggle"
+            }
+            if controls.count == 1 && markers.allSatisfy({ text.contains($0) }) {
+                return (text, controls)
+            }
+            if ContinuousClock.now >= deadline {
+                if text.isEmpty {
+                    Issue.record("[environment:empty]")
+                } else if controls.count > 1 {
+                    Issue.record("[environment:multiple]")
+                }
+                Issue.record(failure)
+                return (text, controls)
+            }
             try await Task.sleep(for: .milliseconds(20))
         }
-        Issue.record("The expected environment presentation did not appear")
     }
 
-    private func pressSourceToggle(in host: NSView) throws {
-        let controls = accessibleElements(in: host).filter {
-            $0.accessibilityRole() == .button && $0.accessibilityIdentifier() == "environmentSourceToggle"
-        }
-        try #require(controls.count == 1)
+    private func pressSourceToggle(_ controls: [any NSAccessibilityProtocol]) throws {
+        try #require(controls.count == 1, "[environment:button]")
         let pressed = controls[0].accessibilityPerformPress()
-        try #require(pressed)
+        try #require(pressed, "[environment:press]")
     }
 
     @Test
     func hostedDetailMasksTheOnlyBodyUntilSourceIsRequested() async throws {
         let value = UUID().uuidString
         let comment = UUID().uuidString
-        let fixture = try await Fixture("# \(comment)\nSAMPLE_VARIABLE=\(value)")
+        let variable = "SAMPLE_VARIABLE"
+        let fixture = try await Fixture("# \(comment)\n\(variable)=\(value)")
         defer { fixture.harness.cleanup() }
         let root = ItemDetailView(store: fixture.store, splitViewModel: fixture.model, item: fixture.original)
         let controller = NSHostingController(rootView: root)
         let size = CGSize(width: 480, height: 560)
-        let fitting = controller.sizeThatFits(in: size)
-        #expect(fitting.width > 0 && fitting.width <= size.width)
-        #expect(fitting.height > 0)
+        controller.sizingOptions = []
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: .borderless,
@@ -475,25 +510,33 @@ struct EnvironmentNoteTests {
         window.sharingType = .none
         window.ignoresMouseEvents = true
         window.contentViewController = controller
+        window.setContentSize(size)
         window.orderBack(nil)
         defer { window.orderOut(nil) }
+        controller.view.layoutSubtreeIfNeeded()
+        let fitting = controller.sizeThatFits(in: size)
+        #expect(fitting.width > 0 && fitting.width <= size.width, "[environment:layout]")
+        #expect(fitting.height > 0, "[environment:layout]")
 
         let count = fixture.board.changeCount
-        try await waitForContent("SAMPLE_VARIABLE", in: controller.view)
-        let masked = accessibleText(in: controller.view)
-        let hidden = !masked.contains(value) && !masked.contains(comment) && !masked.contains("SAMPLE_VARIABLE=")
-        #expect(hidden)
+        let maskedLabels = [variable, "Hidden value", "View Source"]
+        let sensitive = [value, comment, "\(variable)="]
+        let initial = try await waitForContent(maskedLabels, in: controller.view, failure: "[environment:rows]")
+        let masked = initial.text
+        let hidden = sensitive.allSatisfy { !masked.contains($0) }
+        #expect(hidden, "[environment:mask]")
         let labelled = masked.contains("Hidden value") && masked.contains("View Source")
-        #expect(labelled)
-        try pressSourceToggle(in: controller.view)
-        try await waitForContent(comment, in: controller.view)
-        let explicit = accessibleText(in: controller.view).contains(value)
-        #expect(explicit)
-        try pressSourceToggle(in: controller.view)
-        try await waitForContent("Hidden value", in: controller.view)
-        let returned = accessibleText(in: controller.view)
-        let maskedAgain = !returned.contains(comment) && !returned.contains(value)
-        #expect(maskedAgain)
-        #expect(fixture.board.changeCount == count)
+        #expect(labelled, "[environment:labels]")
+        try pressSourceToggle(initial.controls)
+        let source = try await waitForContent(
+            [comment, value, "Hide Source"], in: controller.view, failure: "[environment:source]"
+        )
+        let explicit = source.text.contains(value)
+        #expect(explicit, "[environment:value]")
+        try pressSourceToggle(source.controls)
+        let returned = try await waitForContent(maskedLabels, in: controller.view, failure: "[environment:return]")
+        let maskedAgain = sensitive.allSatisfy { !returned.text.contains($0) }
+        #expect(maskedAgain, "[environment:remask]")
+        #expect(fixture.board.changeCount == count, "[environment:clipboard]")
     }
 }

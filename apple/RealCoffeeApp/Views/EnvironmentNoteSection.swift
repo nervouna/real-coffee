@@ -59,6 +59,7 @@ struct EnvironmentNoteSection: View {
     private func variable(_ row: EnvironmentNote.Row) -> some View {
         let line = row.id
         let target = "\(row.name), line \(line)"
+        let label = row.isDuplicate ? "\(target), duplicate name" : target
         let reveal = row.value == nil ? "Reveal" : "Hide"
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
@@ -74,9 +75,11 @@ struct EnvironmentNoteSection: View {
                 Text(verbatim: row.displayValue)
                     .font(.body.monospaced())
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel(Text(verbatim: row.accessibilityValue))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: label))
+            .accessibilityValue(Text(verbatim: row.accessibilityValue))
             Button {
                 note.toggle(line)
             } label: {

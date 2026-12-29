@@ -1040,6 +1040,31 @@ private extension iOSSelectedChipVisibleTests {
         self.assertNotIn("XCTAssertTrue", output)
         self.assertNotIn("Other.swift", output)
 
+    def test_environment_failures_report_only_allowed_stages_for_the_two_cases(self):
+        cases = bundle(
+            "RealCoffeeAppTests",
+            "EnvironmentNoteTests/orderedOccurrencesKeepExactCopyFormsWithoutRevealing()",
+            "EnvironmentNoteTests/hostedDetailMasksTheOnlyBodyUntilSourceIsRequested()",
+            "EnvironmentNoteTests/unrelated()",
+        )["children"]
+        self.mac[0]["children"].extend(cases)
+        for case, message in zip(cases, (
+            "[environment:bytes] [environment:labels]",
+            "[environment:rows] [environment:rows] [environment:unknown-private]",
+            "[environment:button]",
+        )):
+            case.update(result="Failed", children=[
+                {"nodeType": "Failure Message", "name": f"/private/path {message} private"},
+                {"nodeType": "Activity", "name": "[environment:source]"},
+            ])
+        with patch("sys.stdout", new_callable=io.StringIO) as log:
+            self.check_mac_unit_rejection()
+        output = self.output.getvalue() + log.getvalue()
+        self.assertIn("Environment check failed at bytes", output)
+        self.assertIn("Environment check failed at rows", output)
+        for hidden in ("private", "labels", "button", "source", "rows,rows"):
+            self.assertNotIn(hidden, output)
+
     def test_focus_tests_are_required_even_when_other_tests_pass(self):
         apple.check_results("RealCoffee", self.mac)
         app = self.mac[0]
