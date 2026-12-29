@@ -405,6 +405,7 @@ final class ItemEditorViewModel {
         guard !isClosed else { return }
         isClosed = true
         invalidatePendingSave()
+        notes = ""
         clearSshKey()
     }
 
@@ -588,6 +589,11 @@ final class ItemEditorViewModel {
         }
     }
 
+    private var storedNotes: String? {
+        if cipherType == .secureNote, isEditing || !notes.isEmpty { return notes }
+        return normalizedOptional(notes)
+    }
+
     private func normalizedOptional(_ value: String) -> String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : value
@@ -746,7 +752,7 @@ final class ItemEditorViewModel {
             folderId: folderId,
             cipherType: cipherType,
             name: trimmedName,
-            notes: normalizedOptional(notes),
+            notes: storedNotes,
             favorite: favorite,
             reprompt: reprompt ? 1 : nil,
             fields: fields,
@@ -788,14 +794,15 @@ final class ItemEditorViewModel {
         fields: [FfiVaultField],
         uris: [FfiVaultLoginUri]
     ) -> FfiVaultItem {
+        let keepName = existing.cipherType == .secureNote && name.utf8.elementsEqual(existing.name.utf8)
         let sameNotes = notes.utf8.elementsEqual((existing.notes ?? "").utf8)
         return FfiVaultItem(
             id: existing.id,
             organizationId: existing.organizationId,
             folderId: folderId,
             cipherType: existing.cipherType,
-            name: trimmedName,
-            notes: sameNotes ? existing.notes : normalizedOptional(notes),
+            name: keepName ? existing.name : trimmedName,
+            notes: sameNotes ? existing.notes : storedNotes,
             favorite: favorite,
             reprompt: reprompt == ((existing.reprompt ?? 0) != 0) ? existing.reprompt : (reprompt ? 1 : 0),
             fields: fields,

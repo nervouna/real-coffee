@@ -24,6 +24,7 @@ final class ItemEditorSession: Identifiable {
     private let initialType: FfiCipherType
     private let initialFolder: String?
     private let focused: @MainActor (NSView) -> Bool
+    @ObservationIgnored weak var sourceEditor: EnvironmentSourceTextView?
     private var pendingGenerator: GeneratorRequest?
     private(set) var confirmation: UUID?
     private(set) var submitting = false
@@ -113,13 +114,13 @@ final class ItemEditorSession: Identifiable {
 
     @discardableResult
     func save() -> Task<Void, Never>? {
-        guard accepts(.save) else { return nil }
+        guard accepts(.save), sourceEditor?.hasMarkedText() != true else { return nil }
         submitting = true
         let selection = model.detailRevealEpoch
         return Task {
             defer { submitting = false }
             guard !Task.isCancelled, focused(marker), selection == model.detailRevealEpoch,
-                  draftState == .current, draft.canSave else { return }
+                  draftState == .current, draft.canSave, sourceEditor?.hasMarkedText() != true else { return }
             let result = await draft.saveIfCurrent(
                 access: access,
                 store: store,
@@ -168,6 +169,7 @@ final class ItemEditorSession: Identifiable {
     }
 
     private func close() {
+        sourceEditor?.detach()
         confirmation = nil
         pendingGenerator = nil
         if presented { model.presentedEditorMode = nil }
@@ -177,6 +179,7 @@ final class ItemEditorSession: Identifiable {
         if draftState == .expired {
             close()
         } else if draftState != .current {
+            if !draftState.showsDraft { sourceEditor?.detach() }
             pendingGenerator = nil
         }
     }

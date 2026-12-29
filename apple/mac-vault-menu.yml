@@ -18,6 +18,7 @@ targets:
       - path: RealCoffeeApp/ViewModels/VaultMenuContext.swift
       - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
       - path: RealCoffeeApp/Views/EnvironmentNoteSection.swift
+      - path: RealCoffeeApp/Views/EnvironmentSourceEditor.swift
       - path: RealCoffeeApp/Views/GeneratorView.swift
       - path: RealCoffeeApp/Views/ItemDetailView.swift
       - path: RealCoffeeApp/Views/ItemEditorSheet.swift

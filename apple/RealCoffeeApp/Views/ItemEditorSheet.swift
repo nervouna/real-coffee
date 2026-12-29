@@ -164,8 +164,14 @@ struct ItemEditorSheet: View {
                 customFieldsSection
 
                 Section("Notes") {
-                    TextEditor(text: $viewModel.notes)
-                        .frame(minHeight: 80)
+                    if viewModel.cipherType == .secureNote {
+                        EnvironmentSourceEditor(session: session)
+                            .id(ObjectIdentifier(session))
+                            .frame(height: 168)
+                    } else {
+                        TextEditor(text: $viewModel.notes)
+                            .frame(minHeight: 80)
+                    }
                 }
             }
             .formStyle(.grouped)
