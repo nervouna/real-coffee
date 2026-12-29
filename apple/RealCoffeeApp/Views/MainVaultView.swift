@@ -26,7 +26,7 @@ struct MainVaultView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
-        .focusedSceneValue(\.vaultMenu, menu)
+        .focusedSceneValue(\.vaultMenu, menu.focusedCommands)
         .modifier(VaultMenuConfirmation(menu: menu))
         .onAppear {
             splitViewModel.refreshUsageSnapshot(in: store)

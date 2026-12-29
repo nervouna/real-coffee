@@ -356,6 +356,102 @@ struct VaultMenuTests {
     }
 
     @Test
+    func cancellingBeforeTheSheetDetachesRefreshesTheSameItemCommandsOnFocusReturn() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let gate = TrashMoveGate()
+        gate.open()
+        fixture.harness.engine.trashMoveGate = gate
+        let menu = fixture.menu
+        fixture.model.selectedItemId = "one"
+        menu.refreshCommandFocus()
+        let commands = try #require(menu.focusedCommands)
+        let target = try #require(commands.target(id: fixture.model.selectedItemId))
+        commands.perform(.trash, on: target)
+        let canceled = try #require(menu.state.pending)
+        #expect(menu.focusedCommands == nil)
+        fixture.focused = false
+        menu.refreshCommandFocus()
+        menu.cancel(canceled)
+
+        let changed = ChangeFlag()
+        let enabled = withObservationTracking {
+            commands.canUse(target)
+        } onChange: {
+            changed.fire()
+        }
+        #expect(!enabled)
+        #expect(menu.focusedCommands == nil)
+        menu.refreshCommandFocus()
+        #expect(!changed.isSet)
+        fixture.focused = true
+        let regained = menu.refreshCommandFocus()
+        #expect(regained)
+        #expect(changed.isSet)
+        #expect(commands.canUse(target))
+        #expect(menu.confirm(canceled) == nil)
+        #expect(menu.resumeConfirmation() == nil)
+        #expect(gate.enteredCount == 0)
+
+        let returned = try #require(menu.focusedCommands)
+        returned.perform(.trash, on: target)
+        let confirmed = try #require(menu.state.pending)
+        #expect(confirmed != canceled)
+        fixture.focused = false
+        menu.refreshCommandFocus()
+        #expect(menu.confirm(confirmed) == nil)
+        #expect(menu.resumeConfirmation() == nil)
+        fixture.focused = true
+        let restored = menu.refreshCommandFocus()
+        #expect(restored)
+        let task = try #require(menu.resumeConfirmation())
+        #expect(!menu.refreshCommandFocus())
+        #expect(menu.resumeConfirmation() == nil)
+        await task.value
+        #expect(gate.enteredCount == 1)
+        #expect(fixture.store.deletedItems.contains { $0.id == "one" })
+    }
+
+    @Test
+    func publishedMenuFocusCannotOverrideLiveFocusOrRestoreStaleConsent() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        fixture.model.selectedItemId = "one"
+        menu.refreshCommandFocus()
+        let commands = try #require(menu.focusedCommands)
+        let target = try #require(commands.target(id: "one"))
+        fixture.focused = false
+        #expect(!commands.canUse(target))
+        #expect(!commands.canLock)
+        commands.perform(.trash, on: target)
+        #expect(menu.state.pending == nil)
+        fixture.focused = true
+        commands.perform(.trash, on: target)
+        let prompt = try #require(menu.state.pending)
+        fixture.focused = false
+        menu.refreshCommandFocus()
+        #expect(menu.confirm(prompt) == nil)
+        fixture.model.selectedItemId = "two"
+        fixture.model.selectedItemId = "one"
+        fixture.focused = true
+        menu.refreshCommandFocus()
+        #expect(menu.resumeConfirmation() == nil)
+        #expect(menu.state.pending == nil)
+        #expect(!commands.canUse(target))
+        #expect(fixture.store.items.contains { $0.id == "one" })
+        fixture.model.isNewFolderSheetPresented = true
+        #expect(menu.focusedCommands == nil)
+        fixture.model.isNewFolderSheetPresented = false
+        #expect(menu.focusedCommands != nil)
+        try await fixture.store.lock()
+        try await fixture.unlock()
+        menu.refreshCommandFocus()
+        #expect(menu.focusedCommands == nil)
+        #expect(!commands.canLock)
+    }
+
+    @Test
     func anApprovedRequestWaitsForItsOwnWindowAndDispatchesExactlyOnce() async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanup() }

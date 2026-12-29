@@ -307,6 +307,15 @@ struct VaultMenuConfirmation: ViewModifier {
     let menu: VaultMenuContext
     @State private var displayed: NSAlert?
 
+    private static let focusChanges = Publishers.MergeMany([
+        NSApplication.didUpdateNotification,
+        NSApplication.didBecomeActiveNotification,
+        NSApplication.didResignActiveNotification,
+        NSWindow.didBecomeKeyNotification,
+        NSWindow.didResignKeyNotification,
+        NSWindow.didEndSheetNotification,
+    ].map { NotificationCenter.default.publisher(for: $0) })
+
     func body(content: Content) -> some View {
         let pending = menu.state.pending
         let title = pending.flatMap { menu.title(for: $0) }
@@ -320,21 +329,31 @@ struct VaultMenuConfirmation: ViewModifier {
             .onChange(of: invalidated, initial: true) { _, stale in
                 if let stale { menu.cancel(stale) }
             }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { _ in
+            .onAppear { menu.refreshCommandFocus() }
+            .onReceive(Self.focusChanges) { updateFocus($0) }
+            .onDisappear { cancel() }
+    }
+
+    private func updateFocus(_ notification: Notification) {
+        let regainedFocus = menu.refreshCommandFocus()
+        switch notification.name {
+        case NSApplication.didUpdateNotification where regainedFocus:
+            menu.resumeConfirmation()
+        case NSWindow.didEndSheetNotification:
+            guard let parent = notification.object as? NSWindow, parent === menu.state.marker.window else { return }
+            menu.resumeConfirmation()
+        case NSWindow.didBecomeKeyNotification:
+            guard menu.state.pending != nil, let key = notification.object as? NSWindow else { return }
+            if key === menu.state.marker.window {
                 menu.resumeConfirmation()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
-                guard menu.state.pending != nil, let key = note.object as? NSWindow else { return }
-                if key === menu.state.marker.window {
-                    menu.resumeConfirmation()
-                } else if key !== displayed?.window {
-                    cancel()
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            } else if key !== displayed?.window {
                 cancel()
             }
-            .onDisappear { cancel() }
+        case NSApplication.didResignActiveNotification:
+            cancel()
+        default:
+            break
+        }
     }
 
     private func present(_ prompt: VaultMenuPrompt) {

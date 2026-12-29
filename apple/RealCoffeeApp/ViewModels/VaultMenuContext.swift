@@ -135,6 +135,7 @@ final class VaultMenuState {
     fileprivate var latest: UUID?
     fileprivate var approved: UUID?
     fileprivate var writing = false
+    fileprivate var commandWindowFocused = false
 
     var pending: VaultMenuPrompt? {
         guard let staged, staged.isCurrent else { return nil }
@@ -173,9 +174,22 @@ struct VaultMenuContext {
         store.status == .unlocked && store.sessionEpoch == session
     }
 
+    @discardableResult
+    func refreshCommandFocus() -> Bool {
+        let focused = hasFocus()
+        guard state.commandWindowFocused != focused else { return false }
+        state.commandWindowFocused = focused
+        return focused
+    }
+
+    var focusedCommands: Self? {
+        state.commandWindowFocused && mainWindowReady ? self : nil
+    }
+
     private var mainWindowReady: Bool {
-        current && hasFocus() && model.presentedEditorMode == nil && !model.isNewFolderSheetPresented
-            && !model.isGeneratorPresented && model.pendingTrash == nil && state.pending == nil
+        _ = state.commandWindowFocused
+        return current && state.pending == nil && model.presentedEditorMode == nil && !model.isNewFolderSheetPresented
+            && !model.isGeneratorPresented && model.pendingTrash == nil && hasFocus()
     }
 
     var canLock: Bool { mainWindowReady }
