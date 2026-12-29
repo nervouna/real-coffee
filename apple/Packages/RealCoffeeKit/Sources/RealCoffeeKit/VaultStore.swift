@@ -267,6 +267,24 @@ public final class VaultStore {
         }
     }
 
+    public struct WebsiteIconTarget: Hashable, Sendable {
+        public let version: ItemVersion
+        fileprivate let generation: String
+    }
+
+    public func websiteIconTarget(for item: FfiVaultItem) -> WebsiteIconTarget? {
+        guard item.cipherType == .login, !item.isApiCredential, item.login?.uris.isEmpty == false,
+              showWebsiteIcons, let version = itemVersion(matching: item)
+        else { return nil }
+        return WebsiteIconTarget(version: version, generation: websiteIconPreference.generation)
+    }
+
+    public func websiteIconReady(for target: WebsiteIconTarget) -> Bool {
+        showWebsiteIcons && websiteIconPreference.generation == target.generation
+            && itemVersion(for: target.version.itemId) == target.version
+            && confirmedWitness != nil && !syncInProgress && mutationsInFlight == 0
+    }
+
     public func websiteIcon(for version: ItemVersion?) async -> CGImage? {
         let preference = websiteIconPreference
         guard let version, itemVersion(for: version.itemId) == version,
@@ -461,8 +479,8 @@ public final class VaultStore {
     private var itemIdentities: [String: PublishedItemIdentity] = [:]
     @ObservationIgnored private var lastItemGeneration: UInt64 = 0
     @ObservationIgnored private var confirmedItemsStamp: UInt64 = 0
-    @ObservationIgnored private var confirmedWitness: ItemReadWitness?
-    @ObservationIgnored private var mutationsInFlight = 0
+    private var confirmedWitness: ItemReadWitness?
+    private var mutationsInFlight = 0
     @ObservationIgnored private var mutationSequence: UInt64 = 0
     @ObservationIgnored private var confirmedSnapshotStamp: UInt64 = 0
     @ObservationIgnored private var confirmedItems: [FfiVaultItem] = []

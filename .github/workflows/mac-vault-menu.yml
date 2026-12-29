@@ -1,0 +1,130 @@
+name: Vault menu evidence
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/mac-vault-menu.yml
+      - apple/mac-vault-menu.yml
+      - apple/VaultMenuHost/**
+      - apple/VaultMenuUITests/**
+      - apple/RealCoffeeApp/RealCoffeeApp.swift
+      - apple/RealCoffeeApp/ViewModels/VaultMenuContext.swift
+      - apple/RealCoffeeApp/Views/MainVaultView.swift
+      - apple/RealCoffeeApp/Views/VaultCommands.swift
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vault-menu-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  vault-menu:
+    if: github.repository == 'nervouna/real-coffee' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '638-mac-vault-menu'
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - run: brew install xcodegen
+      - run: nice -n 15 ./scripts/build-apple-rust.sh --macos
+      - name: Exercise native menus in the synthetic app
+        shell: bash
+        env:
+          RC_VAULT_MENU_INPUT: enabled
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS ]]
+          umask 077
+          root="$(mktemp -d "$RUNNER_TEMP/rc-vault-menu.XXXXXXXX")"
+          trap 'rm -rf -- "$root"' EXIT
+          export RC_VAULT_MENU_DIRECTORY="$root"
+          touch "$root/allowed"
+          xcodegen generate --spec apple/mac-vault-menu.yml
+          status=0
+          nice -n 15 xcodebuild test -project apple/VaultMenu.xcodeproj -scheme VaultMenu \
+            -destination 'platform=macOS' -derivedDataPath "$root/DerivedData" \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 \
+            -resultBundlePath "$root/commands.xcresult" CODE_SIGNING_ALLOWED=NO \
+            > "$root/test.log" 2>&1 || status=$?
+          PYTHONPATH=scripts python3 - "$status" <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          from hosted_apple import require_consistent_pass, walk
+
+          directory = Path(os.environ["RC_VAULT_MENU_DIRECTORY"])
+          required = (
+              "guarded", "fixture-ready", "focused", "menu-order", "native-keys",
+              "first-selected", "contextual-note", "menu-click", "toolbar-card", "toolbar-click",
+              "favorite-on-second-only", "secondary-click", "trash-cancelled", "first-trashed",
+              "trash-confirmed", "settings-focus",
+              "folder-requested", "full-screen", "locked", "locked-commands", "terminated",
+          )
+          missing = []
+          for name in required:
+              if (directory / name).is_file():
+                  print(f"Menu check {name} passed")
+              else:
+                  missing.append(name)
+          if missing:
+              print("Missing menu evidence", ", ".join(missing))
+          status = int(sys.argv[1])
+          if status:
+              output = (directory / "test.log").read_text(errors="replace")
+              sources = r"(MenuEvidence|VaultMenuHost|VaultMenuUITests|VaultCommands|VaultMenuContext|MainVaultView)"
+              errors = re.findall(rf"\b{sources}\.swift:([0-9]+)(?::[0-9]+)?: error:", output)
+              for file, line in sorted(set(errors))[:12]:
+                  print(f"Menu diagnostic {file}.swift:{line}")
+              stage = (
+                  r"launch|new-item|native-menus|new-card|editor-(?:open|close)|favorite-(?:command|write)|first-row|"
+                  r"(?:cancel|confirm)-(?:selection|command|open|button|close)|trash-write|settings-(?:open|close)|"
+                  r"screen-(?:enter|exit)(?:-(?:window|view|target|command))?|folder-(?:open|close)|lock"
+              )
+              wait = re.search(
+                  rf"\bMenu wait ({stage}) "
+                  r"(pending|missing|hidden|ambiguous|disabled|inactive|unsupported|wrongAction|wrongTarget|wrongTitle|"
+                  r"enter|exit|notification|unchanged|focus|style) "
+                  r"(main|editor|trash|folder|settings|outside|missing) "
+                  r"(initial|favorite|ready|trashed|locked|other|missing) (windowed|entered|exited|missing)\b",
+                  output,
+              )
+              if wait:
+                  print("Menu wait", *wait.groups())
+              failure = re.search(r"\bMenu input (screen-enter|screen-exit) (window|edge|view|target|command)\b", output)
+              if failure:
+                  print("Menu input", *failure.groups())
+              sys.exit(status)
+          if missing:
+              sys.exit("Missing native menu checks")
+          data = subprocess.check_output([
+              "xcrun", "xcresulttool", "get", "test-results", "tests", "--path",
+              directory / "commands.xcresult",
+          ], stderr=subprocess.PIPE, timeout=60)
+          nodes = json.loads(data)["testNodes"]
+          bundle, = [entry for entry in walk(nodes) if entry["nodeType"] == "UI test bundle"]
+          if bundle["name"] != "VaultMenuUITests":
+              sys.exit("Wrong menu test bundle")
+          require_consistent_pass(bundle, "VaultMenuUITests")
+          case, = [entry for entry in walk([bundle]) if entry["nodeType"] == "Test Case"]
+          if case["nodeIdentifier"] != "VaultMenuUITests/testVaultCommands()" or case["result"] != "Passed":
+              sys.exit("Missing menu test pass")
+          print("VaultMenuUITests/testVaultCommands() passed 1/1")
+          PY
+      - name: Confirm current revision
+        if: always()
+        run: python3 scripts/hosted.py revision

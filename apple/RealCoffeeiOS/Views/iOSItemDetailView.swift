@@ -231,7 +231,7 @@ struct iOSItemDetailView: View {
 
     private var heading: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: iOSVaultRowAppearance.systemImage(of: item))
+            iOSVaultItemIcon(store: store, item: item)
                 .font(.system(size: 25, weight: .medium))
                 .foregroundStyle(.tint)
                 .frame(width: 52, height: 52)

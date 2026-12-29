@@ -14,6 +14,29 @@ from verify_disposable import Resource, SIGNALS, docker, interrupted, require, s
 DESKTOP = "linux/arch/io.damao.realcoffee.desktop"
 SOURCES = ("Cargo.toml", "crates/rc-core/Cargo.toml", "crates/rc-core/src",
            "crates/rc-core/tests/*.rs", "linux/Cargo.toml", "linux/Cargo.lock", "linux/src", DESKTOP)
+UNKNOWN = ("unknown", "unknown")
+REGISTRY_ERRORS = (
+    ("authorization", ("failed to authorize:", "failed to fetch anonymous token:")),
+    ("request", ("failed to do request:", "unexpected status from ")),
+)
+PACKAGE_ERRORS = (
+    ("download", ("error: failed retrieving file ",
+                  "error: failed to commit transaction (failed to retrieve some files)")),
+    ("unavailable", ("error: target not found:",)),
+    ("integrity", ("sha256sum: WARNING: ", "error: failed to commit transaction (invalid or corrupted package")),
+)
+DEPENDENCY_ERRORS = (
+    ("download", ("error: failed to download ", "error: download of ")),
+    ("resolution", ("error: failed to select a version for ", "error: no matching package named ")),
+    ("lockfile", ("error: cannot update the lock file ",)),
+)
+IMAGE_STEPS = (
+    (r"\[internal\] load metadata for ", "registry", REGISTRY_ERRORS),
+    (r"\[desktop \d+/\d+\] FROM ", "registry", REGISTRY_ERRORS),
+    (r"\[desktop \d+/\d+\] RUN printf ", "desktop-packages", PACKAGE_ERRORS),
+    (r"\[builder \d+/\d+\] RUN pacman -S ", "toolchain", PACKAGE_ERRORS),
+    (r"\[builder \d+/\d+\] RUN mkdir fetch && tar ", "dependency-fetch", DEPENDENCY_ERRORS),
+)
 
 
 def git(*args):
@@ -37,11 +60,74 @@ def prepare(root):
             f"RC_SOURCE_SHA256={checksum}", f"RC_DESKTOP_SHA256={desktop}", f"RC_PKGBUILD_SHA256={recipe}"]
 
 
+def unique_build_event(pattern, progress):
+    matches = re.finditer(pattern, progress, re.M)
+    event = next(matches, None)
+    if next(matches, None) is not None:
+        return None
+    return event
+
+
+def image_failure(failure):
+    progress = None
+    for stream in (failure.stdout, failure.stderr):
+        if not stream:
+            continue
+        if len(stream) > 2 * 1024 * 1024:
+            return UNKNOWN
+        if isinstance(stream, bytes):
+            stream = stream.decode(errors="replace")
+        if re.search(r"^#[0-9]+ ", stream, re.M):
+            if progress is not None:
+                return UNKNOWN
+            progress = stream
+    if not progress:
+        return UNKNOWN
+    error = unique_build_event(r"^(#[0-9]+) ERROR: *", progress)
+    if not error or len(error[1]) > 9:
+        return UNKNOWN
+    step = error[1]
+    header = unique_build_event(rf"^{step} (?=\[)", progress)
+    if not header or header.start() > error.start():
+        return UNKNOWN
+    if re.search(rf"^{step} (?:DONE|CACHED|CANCELED)\b", progress, re.M):
+        return UNKNOWN
+    for pattern, phase, signatures in IMAGE_STEPS:
+        if not re.compile(pattern).match(progress, header.end()):
+            continue
+        if phase == "registry":
+            positions = (error.end(),)
+        else:
+            timestamp = re.compile(rf"^{step} [0-9]+\.[0-9]+ ", re.M)
+            positions = (event.end() for event in timestamp.finditer(progress, header.end(), error.start()))
+        reasons = set()
+        for position in positions:
+            for reason, prefixes in signatures:
+                if progress.startswith(prefixes, position):
+                    reasons.add(reason)
+        if len(reasons) != 1:
+            return phase, "unknown"
+        return phase, reasons.pop()
+    return UNKNOWN
+
+
 def image(context, resource, target):
     identifier = context.parent / target
     print(f"Preparing pinned Arch {target} userspace")
-    docker("build", "--pull", "--target", target, "--label", resource.label,
-           "--iidfile", str(identifier), str(context), timeout=900)
+    try:
+        docker("build", "--pull", "--target", target, "--label", resource.label,
+               "--iidfile", str(identifier), str(context), timeout=900)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as failure:
+        failure.cmd = "<redacted>"
+        if isinstance(failure, subprocess.TimeoutExpired):
+            failure.args = (failure.cmd, failure.timeout)
+            status = "timeout"
+        else:
+            failure.args = (failure.returncode, failure.cmd)
+            status = f"exit={failure.returncode}"
+        phase, reason = image_failure(failure)
+        print(f"Arch image build failed ({status} phase={phase} reason={reason})", file=sys.stderr)
+        raise
     return resource.claim(identifier.read_text().strip())
 
 

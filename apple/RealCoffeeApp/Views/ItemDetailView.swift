@@ -135,7 +135,7 @@ struct RepromptForm: View {
     }
 }
 
-private struct ItemDetailHeader: View {
+struct ItemDetailHeader: View {
     @Environment(\.vaultDetailAccess) private var access
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
@@ -155,6 +155,12 @@ private struct ItemDetailHeader: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
+            VaultItemIcon(store: store, item: item)
+                .font(.title)
+                .foregroundStyle(.tint)
+                .frame(width: 36, height: 36)
+                .accessibilityHidden(true)
+
             VStack(alignment: .leading, spacing: 6) {
                 Text(item.name)
                     .font(.title.weight(.semibold))

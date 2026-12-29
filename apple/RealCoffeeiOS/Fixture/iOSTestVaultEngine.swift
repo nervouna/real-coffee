@@ -7,6 +7,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     var currentStatus: FfiVaultStatus = .signedOut
     var storedProfile: FfiVaultProfile?
+    var websiteIconAccount: KeychainAccountMetadata?
     var storedLastSyncAtMs: Int64?
     private var localChanges: UInt64 = 0
     var storedItems: [FfiVaultItem] = [] {
@@ -39,6 +40,14 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func sessionEpoch() throws -> UInt64 { 0 }
+
+    func matchesWebsiteIconAccount(baseUrl: String, email: String, userId: String, deviceId: String) -> Bool {
+        let account = KeychainAccountMetadata(baseUrl: baseUrl, email: email, deviceId: deviceId)
+        return withLock {
+            currentStatus == .unlocked && websiteIconAccount == account
+                && storedProfile?.id == userId && storedProfile?.email == email
+        }
+    }
 
     func status() -> FfiVaultStatus {
         withLock { currentStatus }

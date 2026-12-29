@@ -19,6 +19,7 @@ targets:
       - path: RealCoffeeApp/Views/ItemDetailView.swift
       - path: RealCoffeeApp/Views/MoveToTrashConfirmation.swift
       - path: RealCoffeeApp/Views/RomanOnlyInput.swift
+      - path: RealCoffeeApp/Views/VaultItemIcon.swift
     dependencies:
       - package: RealCoffeeKit
     settings:
