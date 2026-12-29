@@ -1,0 +1,499 @@
+import AppKit
+import RealCoffeeKit
+import SwiftUI
+import Testing
+@testable import RealCoffee
+
+@Suite
+@MainActor
+struct EnvironmentNoteTests {
+    @MainActor
+    private final class Fixture {
+        let harness = TestStoreHarness.make()
+        let model = VaultSplitViewModel()
+        let password = UUID().uuidString
+        let original: FfiVaultItem
+
+        var store: VaultStore { harness.store }
+        var board: NSPasteboard { harness.pasteboard }
+
+        init(_ text: String, protected: Bool = false) async throws {
+            var item = TestFixtures.secureNote(id: "sample", name: "Fixture", notes: text)
+            if protected { item.reprompt = 1 }
+            original = item
+            try await signIn()
+            model.selectedItemId = item.id
+        }
+
+        func signIn() async throws {
+            harness.engine.storedItems = [original]
+            _ = try await store.signIn(
+                baseUrl: "https://vault.example",
+                email: "fixture@example.com",
+                masterPassword: password
+            )
+        }
+
+        func verify() async throws {
+            let item = try #require(model.selectedItem(in: store))
+            model.repromptPassword = password
+            let accepted = await model.submitRepromptPassword(for: item, store: store)
+            try #require(accepted)
+        }
+
+        func open(retaining previous: EnvironmentNote? = nil) -> EnvironmentNote? {
+            let access = VaultDetailAccess(store: store, model: model, id: original.id)
+            let content = ItemNotesContent.make(for: access, store: store, model: model, retaining: previous)
+            guard case .environment(let note) = content else { return nil }
+            return note
+        }
+
+        func checkCopy(_ action: EnvironmentNote.Copy, in note: EnvironmentNote, expected: String) {
+            let count = board.changeCount
+            #expect(note.copy(action))
+            #expect(board.changeCount != count)
+            #expect(board.types?.contains(.concealed) == true)
+            let exact = board.string(forType: .string)?.utf8.elementsEqual(expected.utf8) == true
+            #expect(exact)
+        }
+    }
+
+    @Test
+    func orderedOccurrencesKeepExactCopyFormsWithoutRevealing() async throws {
+        let literal = "\u{FEFF}茶 ${HOST}\\\"\r\n# inside"
+        let source = "\u{FEFF}# header\r\nexport MODE = \"\(literal)\" # tail\r\nEMPTY=\r\nMODE='two=2'"
+        let fixture = try await Fixture(source)
+        defer { fixture.harness.cleanup() }
+        let note = try #require(fixture.open())
+        let rows = note.rows
+        #expect(rows.map(\.name) == ["MODE", "EMPTY", "MODE"])
+        #expect(rows.map(\.id) == [2, 4, 5])
+        #expect(rows.map(\.isDuplicate) == [true, false, true])
+        #expect(rows.allSatisfy { $0.value == nil })
+        #expect(Set(rows.map(\.displayValue)).count == 1)
+        #expect(rows.allSatisfy { $0.accessibilityValue == "Hidden value" })
+        let sourceHidden = note.sourceText == nil
+        #expect(sourceHidden)
+        fixture.checkCopy(.value(2), in: note, expected: literal)
+        fixture.checkCopy(.assignment(2), in: note, expected: "MODE=\"\(literal)\"")
+        fixture.checkCopy(.value(4), in: note, expected: "")
+        fixture.checkCopy(.assignment(4), in: note, expected: "EMPTY=")
+        fixture.checkCopy(.value(5), in: note, expected: "two=2")
+        fixture.checkCopy(.assignment(5), in: note, expected: "MODE='two=2'")
+        fixture.checkCopy(.all, in: note, expected: source)
+        #expect(note.rows.allSatisfy { $0.value == nil })
+        #expect(!note.copy(.value(3)))
+    }
+
+    @Test
+    func independentRevealsAndSourceNeverCopyAndReturningMasksAll() async throws {
+        let source = "A=first\nA=second\nEMPTY=\n"
+        let fixture = try await Fixture(source)
+        defer { fixture.harness.cleanup() }
+        let count = fixture.board.changeCount
+        let note = try #require(fixture.open())
+        #expect(note.toggle(2))
+        let secondOnly = note.rows.map(\.value) == [nil, "second", nil]
+        #expect(secondOnly)
+        #expect(note.toggle(1))
+        #expect(note.toggle(2))
+        #expect(note.toggle(3))
+        let firstAndEmpty = note.rows.map(\.value) == ["first", nil, ""]
+        #expect(firstAndEmpty)
+        #expect(note.toggleSource())
+        let exact = note.sourceText?.utf8.elementsEqual(source.utf8) == true
+        #expect(exact)
+        #expect(note.rows.isEmpty)
+        #expect(!note.copy(.assignment(1)))
+        #expect(note.toggleSource())
+        let sourceHidden = note.sourceText == nil
+        #expect(sourceHidden)
+        #expect(note.rows.count == 3)
+        #expect(note.rows.allSatisfy { $0.value == nil })
+        #expect(fixture.board.changeCount == count)
+    }
+
+    @Test
+    func originalNotesStayPlainOutsideCompleteSecureNotes() async throws {
+        let fixture = try await Fixture("A line of prose")
+        defer { fixture.harness.cleanup() }
+        let login = TestFixtures.login(id: "login", name: "Example", notes: "EXAMPLE=value")
+        fixture.harness.engine.storedItems.append(login)
+        _ = try await fixture.store.sync()
+        for item in [fixture.original, login] {
+            fixture.model.selectedItemId = item.id
+            let access = try #require(VaultDetailAccess(store: fixture.store, model: fixture.model, item: item))
+            let content = ItemNotesContent.make(for: access, store: fixture.store, model: fixture.model)
+            guard case .plain(let text) = content else {
+                Issue.record("Expected the ordinary Notes section")
+                continue
+            }
+            let untouched = text == item.notes
+            #expect(untouched)
+        }
+    }
+
+    @Test
+    func unrelatedRefreshAndReorderingKeepTheSameIndependentDisclosures() async throws {
+        let fixture = try await Fixture("FIRST=one\nSECOND=two", protected: true)
+        defer { fixture.harness.cleanup() }
+        try await fixture.verify()
+        let rows = try #require(fixture.open())
+        let source = try #require(fixture.open())
+        #expect(rows.toggle(2))
+        #expect(source.toggleSource())
+        let before = fixture.board.changeCount
+        var other = TestFixtures.secureNote(id: "other", name: "Other", notes: "THIRD=three")
+        fixture.harness.engine.storedItems.append(other)
+        _ = try await fixture.store.sync()
+        _ = try await fixture.store.sync()
+        other.notes = "FOURTH=four"
+        fixture.harness.engine.storedItems = [other, fixture.original]
+        try fixture.store.reloadItemsFromSharedStorage()
+        #expect(fixture.open(retaining: rows) === rows)
+        #expect(fixture.open(retaining: source) === source)
+        let unchanged = rows.rows.map(\.value) == [nil, "two"] && source.sourceText == fixture.original.notes
+        #expect(unchanged)
+        #expect(fixture.harness.engine.verifyMasterPasswordCallCount == 1)
+        #expect(fixture.board.changeCount == before)
+        fixture.checkCopy(.assignment(2), in: rows, expected: "SECOND=two")
+    }
+
+    @Test(arguments: [false, true])
+    func metadataRetainsApprovalButInvalidatesEveryPreviousAction(_ folderChange: Bool) async throws {
+        let fixture = try await Fixture("FIRST=one", protected: true)
+        defer { fixture.harness.cleanup() }
+        try await fixture.verify()
+        let rows = try #require(fixture.open())
+        let source = try #require(fixture.open())
+        #expect(rows.toggle(1))
+        #expect(source.toggleSource())
+        let before = fixture.board.changeCount
+        var changed = fixture.original
+        if folderChange {
+            changed.folderId = "other-folder"
+        } else {
+            changed.favorite.toggle()
+        }
+        changed.revisionDate = "2026-12-27T00:00:01Z"
+        fixture.harness.engine.storedItems = [changed]
+        _ = try await fixture.store.sync()
+        let dismissed = rows.rows.isEmpty && source.sourceText == nil
+        #expect(dismissed)
+        #expect(!rows.toggle(1))
+        #expect(!rows.copy(.value(1)))
+        #expect(!rows.copy(.assignment(1)))
+        #expect(!source.toggleSource())
+        #expect(!source.copy(.all))
+        let fresh = try #require(fixture.open(retaining: rows))
+        #expect(fresh !== rows)
+        let masked = fresh.rows.count == 1 && fresh.rows.first?.value == nil && fresh.sourceText == nil
+        #expect(masked)
+        #expect(fixture.harness.engine.verifyMasterPasswordCallCount == 1)
+        #expect(fixture.board.changeCount == before)
+        fixture.checkCopy(.value(1), in: fresh, expected: "one")
+    }
+
+    @Test
+    func repeatedReplacementAndReverificationCannotReviveEitherPriorTarget() async throws {
+        let fixture = try await Fixture("KEY=é", protected: true)
+        defer { fixture.harness.cleanup() }
+        try await fixture.verify()
+        let first = try #require(fixture.open())
+        let firstAccess = try #require(VaultDetailAccess(store: fixture.store, model: fixture.model, item: fixture.original))
+        #expect(first.toggle(1))
+        let before = fixture.board.changeCount
+        var changed = fixture.original
+        changed.favorite.toggle()
+        changed.notes = "KEY=e\u{301}"
+        fixture.harness.engine.storedItems = [changed]
+        try fixture.store.reloadItemsFromSharedStorage()
+        #expect(fixture.open() == nil)
+        try await fixture.verify()
+        let second = try #require(fixture.open())
+        #expect(second.toggleSource())
+        #expect(!first.copy(.value(1)))
+        fixture.harness.engine.storedItems = [fixture.original]
+        _ = try await fixture.store.sync()
+        #expect(fixture.open() == nil)
+        try await fixture.verify()
+        let current = try #require(fixture.open())
+        let staleRejected = ItemNotesContent.make(for: firstAccess, store: fixture.store, model: fixture.model) == nil
+        #expect(staleRejected)
+        for previous in [first, second] {
+            let hidden = previous.rows.isEmpty && previous.sourceText == nil
+            #expect(hidden)
+            #expect(!previous.toggle(1))
+            #expect(!previous.toggleSource())
+            #expect(!previous.copy(.all))
+            #expect(!previous.copy(.assignment(1)))
+        }
+        let masked = current.rows.count == 1 && current.rows.first?.value == nil && current.sourceText == nil
+        #expect(masked)
+        #expect(fixture.harness.engine.verifyMasterPasswordCallCount == 3)
+        #expect(fixture.board.changeCount == before)
+        fixture.checkCopy(.assignment(1), in: current, expected: "KEY=é")
+    }
+
+    @Test
+    func protectedSourceCannotBorrowAnEqualEpochFromAnotherStoreOrModel() async throws {
+        let first = try await Fixture("K=example", protected: true)
+        defer { first.harness.cleanup() }
+        let second = try await Fixture("K=example", protected: true)
+        defer { second.harness.cleanup() }
+        try await first.verify()
+        let old = try #require(first.open())
+        #expect(old.toggleSource())
+        let firstAccess = try #require(VaultDetailAccess(store: first.store, model: first.model, item: first.original))
+        let refusedStore = ItemNotesContent.make(for: firstAccess, store: second.store, model: first.model) == nil
+        let refusedModel = ItemNotesContent.make(for: firstAccess, store: first.store, model: second.model) == nil
+        #expect(refusedStore)
+        #expect(refusedModel)
+        let secondAccess = try #require(VaultDetailAccess(store: second.store, model: first.model, item: second.original))
+        #expect(!secondAccess.canReadFields)
+        let hidden = old.sourceText == nil
+        #expect(hidden)
+        #expect(!old.copy(.all))
+        #expect(first.open() == nil)
+        try await first.verify()
+        #expect(!old.toggleSource())
+        #expect(!old.copy(.all))
+    }
+
+    enum Change: CaseIterable, Equatable, Sendable {
+        case lock, signOut, selection, reprompt, revision, replacement, removal, trash
+    }
+
+    @Test(arguments: Change.allCases)
+    func previousActionsStayRevokedAfterReturningToTheSameNote(_ change: Change) async throws {
+        let fixture = try await Fixture("NAME=original", protected: true)
+        defer { fixture.harness.cleanup() }
+        #expect(fixture.open() == nil)
+        try await fixture.verify()
+        let note = try #require(fixture.open())
+        let sourceNote = try #require(fixture.open())
+        let pendingCopy = { note.copy(.value(1)) }
+        let pendingReveal = { note.toggle(1) }
+        #expect(note.toggle(1))
+        #expect(sourceNote.toggleSource())
+        let showingSource = sourceNote.sourceText != nil
+        #expect(showingSource)
+        switch change {
+        case .lock:
+            try await fixture.store.lock()
+            let hidden = sourceNote.sourceText == nil
+            #expect(hidden)
+            try await fixture.store.unlockWithPassword(fixture.password)
+        case .signOut:
+            try await fixture.store.signOut()
+            let hidden = sourceNote.sourceText == nil
+            #expect(hidden)
+            try await fixture.signIn()
+        case .selection:
+            fixture.model.selectedItemId = nil
+            fixture.model.selectedItemId = fixture.original.id
+        case .reprompt:
+            fixture.model.endDetailReveal()
+            #expect(fixture.open() == nil)
+        case .removal:
+            fixture.harness.engine.storedItems = []
+            try fixture.store.reloadItemsFromSharedStorage()
+            let hidden = note.rows.isEmpty && sourceNote.sourceText == nil
+            #expect(hidden)
+            fixture.harness.engine.storedItems = [fixture.original]
+            try fixture.store.reloadItemsFromSharedStorage()
+            #expect(fixture.open() == nil)
+        case .revision, .replacement, .trash:
+            var changed = fixture.original
+            if change == .revision {
+                changed.revisionDate = "2026-12-20T00:00:00Z"
+            } else if change == .replacement {
+                changed.notes = "NEW_NAME=changed"
+            } else {
+                changed.deletedDate = "2026-12-20T00:00:00Z"
+            }
+            fixture.harness.engine.storedItems = [changed]
+            _ = try await fixture.store.sync()
+            let hidden = sourceNote.sourceText == nil
+            #expect(hidden)
+            if change == .replacement {
+                try await fixture.verify()
+                let updated = try #require(fixture.open(retaining: note))
+                #expect(updated.rows.map(\.name) == ["NEW_NAME"])
+                #expect(updated.rows.allSatisfy { $0.value == nil })
+            }
+            fixture.harness.engine.storedItems = [fixture.original]
+            _ = try await fixture.store.sync()
+        }
+        try await fixture.verify()
+        let baseline = fixture.board.changeCount
+        #expect(!pendingCopy())
+        #expect(!pendingReveal())
+        #expect(!sourceNote.copy(.all))
+        #expect(!note.toggleSource())
+        let hidden = sourceNote.sourceText == nil && note.rows.isEmpty
+        #expect(hidden)
+        #expect(fixture.board.changeCount == baseline)
+        let reopened = try #require(fixture.open(retaining: note))
+        #expect(reopened !== note)
+        #expect(reopened.rows.count == 1)
+        #expect(reopened.rows.allSatisfy { $0.value == nil })
+        let reopenedMasked = reopened.sourceText == nil
+        #expect(reopenedMasked)
+    }
+
+    @Test
+    func canonicallyEquivalentReplacementRequiresFreshByteRanges() async throws {
+        let fixture = try await Fixture("FIRST=é\nSECOND=end")
+        defer { fixture.harness.cleanup() }
+        let old = try #require(fixture.open())
+        #expect(old.toggle(1))
+        var changed = fixture.original
+        changed.notes = "FIRST=e\u{301}\nSECOND=end"
+        fixture.harness.engine.storedItems = [changed]
+        _ = try await fixture.store.sync()
+        let count = fixture.board.changeCount
+        #expect(!old.copy(.value(2)))
+        #expect(!old.toggleSource())
+        let oldRowsHidden = old.rows.isEmpty
+        #expect(oldRowsHidden)
+        #expect(fixture.board.changeCount == count)
+        let fresh = try #require(fixture.open(retaining: old))
+        #expect(fresh !== old)
+        #expect(fresh.rows.allSatisfy { $0.value == nil })
+        fixture.checkCopy(.value(1), in: fresh, expected: "e\u{301}")
+        fixture.checkCopy(.assignment(2), in: fresh, expected: "SECOND=end")
+    }
+
+    @Test
+    func anotherStoreWithTheSameItemCannotReuseARevealedPresentation() async throws {
+        let first = try await Fixture("A=example")
+        defer { first.harness.cleanup() }
+        let second = try await Fixture("A=example")
+        defer { second.harness.cleanup() }
+        let previously = try #require(first.open())
+        #expect(previously.toggle(1))
+        let fresh = try #require(second.open(retaining: previously))
+        #expect(fresh !== previously)
+        #expect(fresh.rows.first?.value == nil)
+        #expect(!previously.copy(.all))
+    }
+
+    @Test
+    func hidingTheDetailInvalidatesRevealedRowsAndTheirCallbacks() async throws {
+        let fixture = try await Fixture("A=example")
+        defer { fixture.harness.cleanup() }
+        let note = try #require(fixture.open())
+        #expect(note.toggle(1))
+        #expect(note.rows.first?.value != nil)
+        note.invalidate()
+        #expect(note.rows.isEmpty)
+        #expect(!note.copy(.assignment(1)))
+        #expect(!note.toggle(1))
+        let reopened = try #require(fixture.open(retaining: note))
+        #expect(reopened.rows.count == 1)
+        #expect(reopened.rows.first?.value == nil)
+    }
+
+    @Test
+    func copyingUsesTheExistingConcealedClipboardTimeout() async throws {
+        let fixture = try await Fixture("A=example")
+        defer { fixture.harness.cleanup() }
+        fixture.store.clipboardClearTimeoutSeconds = 0.25
+        let note = try #require(fixture.open())
+        fixture.checkCopy(.value(1), in: note, expected: "example")
+        let deadline = ContinuousClock.now + .seconds(5)
+        while fixture.board.string(forType: .string) != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect((fixture.board.types ?? []).isEmpty)
+    }
+
+    private func accessibleElements(in host: NSView) -> [any NSAccessibilityProtocol] {
+        var elements = [any NSAccessibilityProtocol]()
+        var visited = Set<ObjectIdentifier>()
+        var pending: [Any] = [host]
+        while let node = pending.popLast() {
+            guard let element = node as? any NSAccessibilityProtocol,
+                  visited.insert(ObjectIdentifier(element)).inserted else { continue }
+            elements.append(element)
+            pending.append(contentsOf: element.accessibilityChildren() ?? [])
+        }
+        return elements
+    }
+
+    private func accessibleText(in host: NSView) -> String {
+        var text: [String] = []
+        for element in accessibleElements(in: host) {
+            let value = element.accessibilityValue()
+            text.append(contentsOf: [
+                element.accessibilityTitle(), element.accessibilityLabel(), element.accessibilityHelp(),
+                value as? String, (value as? NSAttributedString)?.string,
+            ].compactMap { $0 })
+        }
+        return text.joined(separator: "\n")
+    }
+
+    private func waitForContent(_ marker: String, in host: NSView) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            host.layoutSubtreeIfNeeded()
+            if accessibleText(in: host).contains(marker) { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        Issue.record("The expected environment presentation did not appear")
+    }
+
+    private func pressSourceToggle(in host: NSView) throws {
+        let controls = accessibleElements(in: host).filter {
+            $0.accessibilityRole() == .button && $0.accessibilityIdentifier() == "environmentSourceToggle"
+        }
+        try #require(controls.count == 1)
+        let pressed = controls[0].accessibilityPerformPress()
+        try #require(pressed)
+    }
+
+    @Test
+    func hostedDetailMasksTheOnlyBodyUntilSourceIsRequested() async throws {
+        let value = UUID().uuidString
+        let comment = UUID().uuidString
+        let fixture = try await Fixture("# \(comment)\nSAMPLE_VARIABLE=\(value)")
+        defer { fixture.harness.cleanup() }
+        let root = ItemDetailView(store: fixture.store, splitViewModel: fixture.model, item: fixture.original)
+        let controller = NSHostingController(rootView: root)
+        let size = CGSize(width: 480, height: 560)
+        let fitting = controller.sizeThatFits(in: size)
+        #expect(fitting.width > 0 && fitting.width <= size.width)
+        #expect(fitting.height > 0)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.sharingType = .none
+        window.ignoresMouseEvents = true
+        window.contentViewController = controller
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+
+        let count = fixture.board.changeCount
+        try await waitForContent("SAMPLE_VARIABLE", in: controller.view)
+        let masked = accessibleText(in: controller.view)
+        let hidden = !masked.contains(value) && !masked.contains(comment) && !masked.contains("SAMPLE_VARIABLE=")
+        #expect(hidden)
+        let labelled = masked.contains("Hidden value") && masked.contains("View Source")
+        #expect(labelled)
+        try pressSourceToggle(in: controller.view)
+        try await waitForContent(comment, in: controller.view)
+        let explicit = accessibleText(in: controller.view).contains(value)
+        #expect(explicit)
+        try pressSourceToggle(in: controller.view)
+        try await waitForContent("Hidden value", in: controller.view)
+        let returned = accessibleText(in: controller.view)
+        let maskedAgain = !returned.contains(comment) && !returned.contains(value)
+        #expect(maskedAgain)
+        #expect(fixture.board.changeCount == count)
+    }
+}
