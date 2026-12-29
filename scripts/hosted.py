@@ -6,6 +6,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+KIT_COMMAND = "swift test --package-path apple/Packages/RealCoffeeKit"
 KIT_SKIP_REASONS = {
     "VaultStoreLiveTests": "Live vault configuration unavailable",
     "VaultStoreLiveWriteTests": "Live write configuration unavailable",
@@ -218,8 +219,12 @@ def require_kit_report(output, passed, skipped):
 
 
 def run_suite(kind, command):
-    label = "swift test" if kind == "kit" else " ".join(command)
-    stderr = subprocess.PIPE if kind == "kit" else subprocess.STDOUT
+    if kind == "kit":
+        label = KIT_COMMAND if command == KIT_COMMAND.split() else "swift test"
+        stderr = subprocess.PIPE
+    else:
+        label = " ".join(command)
+        stderr = subprocess.STDOUT
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=stderr, text=True, errors="replace")
     output = result.stdout
     if kind == "kit":

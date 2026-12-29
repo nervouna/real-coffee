@@ -155,7 +155,9 @@ WRITE_SKIP = "Live write configuration unavailable"
 
 
 class MacKitTests(unittest.TestCase):
-    def collect(self, output, stderr=""):
+    def collect(self, output, stderr="", *, command=None):
+        if command is None:
+            command = ["swift", "test"]
         with (
             patch("hosted.subprocess.run") as run,
             patch("hosted.report") as report,
@@ -164,9 +166,9 @@ class MacKitTests(unittest.TestCase):
             run.return_value.returncode = 0
             run.return_value.stdout = output
             run.return_value.stderr = stderr
-            self.assertEqual(hosted.run_suite("kit", ["swift", "test"]), 0)
+            self.assertEqual(hosted.run_suite("kit", command), 0)
             run.assert_called_once_with(
-                ["swift", "test"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
             )
         return report
 
@@ -183,6 +185,25 @@ class MacKitTests(unittest.TestCase):
         self.collect(self.result()).assert_called_once_with("swift test passed 1, skipped 5")
         report = self.collect(self.result(passed=("one()", "two(_:)")))
         report.assert_called_once_with("swift test passed 2, skipped 5")
+
+    def test_mac_kit_hosted_command_reports_the_package_and_counts_only_methods(self):
+        command = ["swift", "test", "--package-path", "apple/Packages/RealCoffeeKit"]
+        output = self.result(passed=("sample(_:) with 2 test cases",))
+        output = output.replace("✔ Test run with", "✔ Suite Sample passed after 0.001 seconds.\n✔ Test run with")
+        report = self.collect(output, command=command)
+        report.assert_called_once_with("swift test --package-path apple/Packages/RealCoffeeKit passed 1, skipped 5")
+        with self.assertRaises(ValueError):
+            self.collect(output.replace("6 tests", "7 tests"), command=command)
+
+    def test_mac_kit_does_not_report_unknown_arguments(self):
+        for command in (
+            ["swift", "test", "--package-path", "/private/other"],
+            ["swift", "test", "--package-path", "apple/Packages/RealCoffeeKit", "--filter", "private"],
+        ):
+            with self.subTest(command=command):
+                report = self.collect(self.result(), command=command)
+                report.assert_called_once_with("swift test passed 1, skipped 5")
+                self.assertNotIn("private", self.log.getvalue())
 
     def test_mac_kit_keeps_complete_records_from_both_streams_separate(self):
         lines = self.result().splitlines()
