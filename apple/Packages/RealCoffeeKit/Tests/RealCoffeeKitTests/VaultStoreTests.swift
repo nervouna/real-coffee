@@ -89,6 +89,7 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var softDeleteGates: [String: OneShotGate] = [:]
     private var nextListFoldersHold: OneShotGate?
     private var nextListFoldersFailure: FfiError?
+    var folderWriteGate: OneShotGate?
     var restoreGate: OneShotGate?
     var deleteGate: OneShotGate?
     var trashMoveFailure: FfiError?
@@ -594,6 +595,34 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
             )
             storedFolders.append(folder)
             return folder
+        }
+    }
+
+    func renameFolder(folder: FfiVaultFolder, name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder {
+        folderWriteGate?.pass()
+        return try withLock {
+            try requireUnlocked()
+            try requireSessionEpoch(expectedEpoch)
+            guard let index = storedFolders.firstIndex(of: folder) else {
+                throw FfiError.Conflict(message: "stale folder")
+            }
+            storedFolders[index].name = name
+            return storedFolders[index]
+        }
+    }
+
+    func deleteFolder(folder: FfiVaultFolder, expectedEpoch: UInt64?) throws {
+        folderWriteGate?.pass()
+        try withLock {
+            try requireUnlocked()
+            try requireSessionEpoch(expectedEpoch)
+            guard let index = storedFolders.firstIndex(of: folder) else {
+                throw FfiError.Conflict(message: "stale folder")
+            }
+            storedFolders.remove(at: index)
+            for index in storedItems.indices where storedItems[index].folderId == folder.id {
+                storedItems[index].folderId = nil
+            }
         }
     }
 
@@ -1853,6 +1882,224 @@ struct VaultStoreTests {
         #if os(macOS)
         #expect(Set(pasteboard.types ?? []).contains(.concealed))
         #endif
+    }
+
+    @Test
+    @MainActor
+    func folderWritesRefreshSearchAndTheTwoItemCollectionsDespiteAnOlderSync() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        let folder = try await store.createFolder(name: "Shared name")
+        let other = try await store.createFolder(name: "Shared name")
+        for index in engine.storedItems.indices {
+            let destination = engine.storedItems[index].id == "first" ? other.id : folder.id
+            engine.storedItems[index].folderId = destination
+        }
+        try store.reloadItemsFromSharedStorage()
+        let gate = OneShotGate()
+        defer { gate.open() }
+        engine.holdNextListFolders(at: gate)
+        let oldSync = Task { try await store.sync() }
+        try await gate.waitUntilEntered()
+        let renamed = try await store.renameFolder(folder, name: "RenamedFolder")
+        #expect(renamed.id == folder.id)
+        #expect(store.folders == [renamed, other])
+        #expect(store.search(query: "RenamedFolder", includeDeleted: true).count == 3)
+        await #expect(throws: FfiError.Conflict(message: "folder changed; sync again")) {
+            try await store.deleteFolder(folder)
+        }
+        try await store.deleteFolder(renamed)
+        let afterDelete = try #require(store.itemVersion(for: "active"))
+        let afterTrash = try #require(store.itemVersion(for: "trashed"))
+        gate.open()
+        _ = try await oldSync.value
+        #expect(store.itemVersion(for: "active") == afterDelete)
+        #expect(store.itemVersion(for: "trashed") == afterTrash)
+        #expect(store.folders == [other])
+        #expect(store.search(query: "RenamedFolder", includeDeleted: true).isEmpty)
+        #expect(store.items.count == 3)
+        #expect(store.deletedItems.count == 1)
+        #expect(store.deletedItems.first?.folderId == nil)
+        #expect(store.items.first(where: { $0.id == "first" })?.folderId == other.id)
+        #expect(store.items.filter { $0.folderId == nil }.count == 2)
+        try expectStoreMatchesEngine(store, engine)
+    }
+
+    @Test
+    @MainActor
+    func folderDeletionCannotCrossLockAndUnlock() async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: pasteboard, tempDir: tempDir)
+        let folder = try await store.createFolder(name: "Keep")
+        let gate = OneShotGate()
+        defer { gate.open() }
+        engine.folderWriteGate = gate
+        let write = Task { try await store.deleteFolder(folder) }
+        try await gate.waitUntilEntered()
+        try await store.lock()
+        try await store.unlockWithPassword(engine.expectedMasterPassword)
+        gate.open()
+        await #expect(throws: FfiError.VaultLocked) {
+            try await write.value
+        }
+        #expect(store.folders == [folder])
+        #expect(engine.storedFolders == [folder])
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func folderWriteRejectsReplacementAccountMetadata(duringSnapshot: Bool) async throws {
+        let tempDir = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pasteboard = makeTestPasteboard()
+        defer { releaseTestPasteboard(pasteboard) }
+        let engine = MockVaultEngine()
+        let backend = MockKeychainBackend()
+        let store = makeStore(engine: engine, keychainBackend: backend, pasteboard: pasteboard, tempDir: tempDir)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example",
+            email: "folder@example.com",
+            masterPassword: engine.expectedMasterPassword
+        )
+        let folder = try await store.createFolder(name: "Keep")
+        let keychain = KeychainStore(service: "io.damao.realcoffee.test", backend: backend)
+        let replacement = KeychainAccountMetadata(baseUrl: "https://other.example", email: "peer@example.com", deviceId: "other")
+        if duringSnapshot {
+            let gate = OneShotGate()
+            defer { gate.open() }
+            engine.holdNextListFolders(at: gate)
+            let write = Task { try await store.renameFolder(folder, name: "Changed") }
+            try await gate.waitUntilEntered()
+            try keychain.saveAccountMetadata(replacement)
+            gate.open()
+            await #expect(throws: FfiError.SignedOut) {
+                _ = try await write.value
+            }
+            #expect(engine.storedFolders.first?.name == "Changed")
+        } else {
+            try keychain.saveAccountMetadata(replacement)
+            await #expect(throws: FfiError.SignedOut) {
+                try await store.deleteFolder(folder)
+            }
+            #expect(engine.storedFolders == [folder])
+        }
+        #expect(store.folders == [folder])
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func folderRemovalRetiresEveryAffectedActionAndOnlyKeepsProvenApprovals(recovering: Bool) async throws {
+        let directory = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = makeTestPasteboard()
+        defer { releaseTestPasteboard(board) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: board, tempDir: directory)
+        let folder = try await store.createFolder(name: "Group")
+        let affected = ["active", "last", "trashed"]
+        for index in engine.storedItems.indices where affected.contains(engine.storedItems[index].id) {
+            engine.storedItems[index].folderId = folder.id
+            engine.storedItems[index].reprompt = 1
+        }
+        var opaque = MockVaultEngine.sshItem("opaque")
+        opaque.folderId = folder.id
+        opaque.reprompt = 1
+        engine.storedItems.append(opaque)
+        try store.reloadItemsFromSharedStorage()
+        let oldApproval = try #require(store.repromptVersion(for: opaque.id))
+        let first = try #require(store.itemVersion(for: "first"))
+        let oldTrash = try #require(store.publishedItem(for: "trashed"))
+        let generation = try #require(store.confirmedTrashGeneration(for: oldTrash))
+        let previous = try affected.map { id in
+            let action = try #require(store.itemVersion(for: id))
+            let approval = try #require(store.repromptVersion(for: id))
+            return (id, action, approval)
+        }
+        if recovering {
+            let failure = FfiError.Storage(message: "Synthetic folder read failure")
+            engine.failNextListFolders(with: failure)
+            await #expect(throws: failure) { try await store.deleteFolder(folder) }
+            #expect(store.confirmedTrashGeneration(for: oldTrash) == generation)
+            let replacement = try await store.createFolder(name: "Next")
+            #expect(store.folders == [replacement])
+        } else {
+            try await store.deleteFolder(folder)
+            #expect(store.folders.isEmpty)
+        }
+        for (id, action, approval) in previous {
+            let item = try #require(store.publishedItem(for: id))
+            let current = try #require(store.itemVersion(matching: item))
+            #expect(item.folderId == nil)
+            #expect(current != action)
+            #expect(store.repromptVersion(for: id) == approval)
+        }
+        let newTrash = try #require(store.publishedItem(for: "trashed"))
+        let updated = try #require(store.confirmedTrashGeneration(for: newTrash))
+        let newApproval = try #require(store.repromptVersion(for: opaque.id))
+        #expect(newApproval != oldApproval)
+        #expect(updated != generation)
+        #expect(store.confirmedTrashGeneration(for: oldTrash) == nil)
+        #expect(store.itemVersion(for: "first") == first)
+        try expectStoreMatchesEngine(store, engine)
+    }
+
+    @Test
+    @MainActor
+    func folderRenameRequiresAnIsolatedWriteToReuseOpaqueApproval() async throws {
+        let directory = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = makeTestPasteboard()
+        defer { releaseTestPasteboard(board) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: board, tempDir: directory)
+        let folder = try await store.createFolder(name: "Group")
+        var opaque = MockVaultEngine.sshItem("opaque")
+        opaque.reprompt = 1
+        engine.storedItems.append(opaque)
+        engine.storedItems[0].reprompt = 1
+        engine.storedItems[0].notes = "é"
+        try store.reloadItemsFromSharedStorage()
+        let first = try #require(store.itemVersion(for: "first"))
+        let approval = try #require(store.repromptVersion(for: opaque.id))
+        let renamed = try await store.renameFolder(folder, name: "Second")
+        #expect(store.itemVersion(for: "first") == first)
+        #expect(store.repromptVersion(for: opaque.id) == approval)
+        engine.storedItems[0].notes = "e\u{301}"
+        _ = try await store.renameFolder(renamed, name: "Third")
+        let changed = try #require(store.itemVersion(for: "first"))
+        let refreshed = try #require(store.repromptVersion(for: opaque.id))
+        #expect(changed != first)
+        #expect(refreshed != approval)
+    }
+
+    @Test
+    @MainActor
+    func replacingTheSessionBlocksFolderChangesBeforeTheEngineRuns() async throws {
+        let directory = makeStoreTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = makeTestPasteboard()
+        defer { releaseTestPasteboard(board) }
+        let (store, engine) = try await makeTrashFixture(pasteboard: board, tempDir: directory)
+        let folder = try await store.createFolder(name: "Original")
+        let gate = OneShotGate()
+        defer { gate.open() }
+        engine.signInGate = gate
+        let replacement = Task {
+            try await store.signIn(
+                baseUrl: "https://vault.example",
+                email: "next@example.com",
+                masterPassword: engine.expectedMasterPassword
+            )
+        }
+        try await gate.waitUntilEntered()
+        await #expect(throws: FfiError.VaultLocked) { try await store.deleteFolder(folder) }
+        #expect(engine.storedFolders == [folder])
+        gate.open()
+        _ = try await replacement.value
     }
 
     @Test

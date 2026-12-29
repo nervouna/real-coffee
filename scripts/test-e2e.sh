@@ -152,12 +152,25 @@ if [[ "${run_core}" == true ]]; then
 fi
 
 if [[ "${run_extension}" == true ]]; then
+  isolated_wasm=false
+  if [[ "${hosted}" == true && "${run_core}" == true ]]; then
+    isolated_wasm=true
+    printf 'WASM stage: reset\n'
+    reset_harness
+    printf 'WASM stage: build\n'
+  fi
   ./scripts/build-extension-wasm.sh
   node_args=(--test)
   if [[ "${hosted}" == true ]]; then
     node_args+=(--test-reporter=tap)
   fi
+  if [[ "${isolated_wasm}" == true ]]; then
+    printf 'WASM stage: live\n'
+  fi
   "${DEADLINE}" "${EXTENSION_E2E_DEADLINE_SECONDS}" -- node "${node_args[@]}" extension/tests/e2e/vaultwarden_wasm_e2e.ts
+  if [[ "${isolated_wasm}" == true ]]; then
+    printf 'WASM stage: complete\n'
+  fi
 fi
 
 if [[ "${run_interop}" == true ]]; then

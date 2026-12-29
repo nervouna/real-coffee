@@ -427,6 +427,8 @@ final class AutoFillMockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable
         }
     }
     func createFolder(name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
+    func renameFolder(folder: FfiVaultFolder, name: String, expectedEpoch: UInt64?) throws -> FfiVaultFolder { throw FfiError.VaultLocked }
+    func deleteFolder(folder: FfiVaultFolder, expectedEpoch: UInt64?) throws { throw FfiError.VaultLocked }
 
     func listPasskeysForRp(rpId: String, allowCredentialIds: [Data]) throws -> [FfiVaultPasskeyEntry] {
         try withLock {
