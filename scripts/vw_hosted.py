@@ -17,6 +17,7 @@ HARNESS = {
     "WorktreeDerivationTests": 6,
     "VaultwardenHarnessTests": 1,
     "DockerIsolationTests": 7,
+    "ExtensionFixtureTests": 2,
     "LiveEvidenceTests": 3,
 }
 ICON_CASE = "test_internal_icon_hit_and_fallback_with_downloads_disabled"
@@ -173,6 +174,25 @@ def harness_complete(output, emit):
     return complete
 
 
+def wasm_complete(output, emit):
+    stages = ["WASM stage: reset", "WASM stage: build", "WASM stage: live", "WASM stage: complete"]
+    rows = re.findall(
+        r"^(?:WASM stage: .*|(?:not )?ok \d+\b.*|# (?:tests|pass|fail|cancelled|skipped|todo) \d+)$",
+        output, re.M,
+    )
+    observed = [line for line in rows if line.startswith("WASM stage: ")]
+    if observed and observed == stages[:len(observed)]:
+        emit(stages[len(observed) - 1])
+    else:
+        emit("WASM stage evidence missing or invalid")
+    return rows == [
+        *stages[:3],
+        f"ok 1 - {WASM}",
+        "# tests 1", "# pass 1", "# fail 0", "# cancelled 0", "# skipped 0", "# todo 0",
+        stages[-1],
+    ]
+
+
 def e2e_complete(output, emit):
     rust = re.findall(
         r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
@@ -201,11 +221,7 @@ def e2e_complete(output, emit):
                 complete = False
             else:
                 emit(f"{suite}.{name} executed")
-    tap = re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", output, re.M)
-    if f"ok 1 - {WASM}" in output.splitlines() and tap == [
-        ("tests", "1"), ("pass", "1"), ("fail", "0"), ("cancelled", "0"),
-        ("skipped", "0"), ("todo", "0"),
-    ]:
+    if wasm_complete(output, emit):
         emit(f"{WASM} passed 1, skipped 0")
     else:
         emit("WASM missing or failed result")

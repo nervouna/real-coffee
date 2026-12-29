@@ -330,6 +330,106 @@ class DockerIsolationTests(unittest.TestCase):
         self.check_interop_cleanup("exec sleep 30", "1", 124)
 
 
+class ExtensionFixtureTests(unittest.TestCase):
+    def run_fixture(self, *args, backend="docker", failure=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for name in ("test-e2e.sh", "deadline"):
+                shutil.copy(REPO_ROOT / "scripts" / name, scripts)
+            harness = """
+echo "$1" >> actions
+if [ "$1" = down ]; then
+    if [ -n "$FAILURE" ]; then exit 29; fi
+    exit 0
+fi
+if [ -f started ]; then
+    if [ "$FAILURE" = reset ]; then exit 25; fi
+    echo '{"url":"second"}'
+else
+    touch started
+    echo '{"url":"first"}'
+fi
+"""
+            build = """
+echo "build $RC_VW_URL" >> actions
+if [ "$FAILURE" = build ]; then exit 26; fi
+"""
+            node = """
+echo "live $RC_VW_URL $*" >> actions
+if [ "$FAILURE" = live ]; then exit 27; fi
+if [ "$FAILURE" = timeout ]; then exec sleep 5; fi
+"""
+            for name, body in (
+                ("vw-test.sh", harness),
+                ("build-extension-wasm.sh", build),
+                ("cargo", 'echo "core $RC_VW_URL" >> actions'),
+                ("node", node),
+            ):
+                stub = scripts / name
+                stub.write_text(f"#!/bin/sh\nset -eu\n{body}\n")
+                stub.chmod(0o700)
+            job = "a" * 32
+            job_dir = root / ".local-test" / job
+            job_dir.mkdir(parents=True)
+            env = {
+                "PATH": f"{scripts}:{os.environ['PATH']}",
+                "RC_VW_BACKEND": backend,
+                "RC_VW_JOB": job,
+                "RC_VW_INSTANCE": "b" * 32,
+                "RC_EXTENSION_E2E_DEADLINE_SECONDS": "1" if failure == "timeout" else "30",
+                "FAILURE": failure,
+            }
+            result = subprocess.run(
+                [scripts / "test-e2e.sh", *args], cwd=root, env=env,
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(list(job_dir.iterdir()), [])
+            actions = (root / "actions").read_text().splitlines()
+            self.assertEqual(actions.count("down"), 1)
+            self.assertEqual(actions[-1], "down")
+            return result, actions
+
+    def test_only_combined_docker_resets_before_extension(self):
+        tap = " --test-reporter=tap"
+        case = "extension/tests/e2e/vaultwarden_wasm_e2e.ts"
+        for backend, args, before_build, fixture, reporter in (
+            ("docker", ("--core", "--extension"), ["reset", "core first", "reset"], "second", tap),
+            ("docker", ("--extension",), ["reset"], "first", tap),
+            ("apple", ("--core", "--extension"), ["reset", "core first"], "first", ""),
+        ):
+            with self.subTest(backend=backend, args=args):
+                result, actions = self.run_fixture(*args, backend=backend)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(actions, [
+                    *before_build, f"build {fixture}", f"live {fixture} --test{reporter} {case}", "down",
+                ])
+                if fixture == "second":
+                    self.assertEqual(result.stdout.splitlines(), [
+                        "WASM stage: reset", "WASM stage: build", "WASM stage: live", "WASM stage: complete",
+                    ])
+                else:
+                    self.assertEqual(result.stdout, "")
+
+    def test_combined_failures_preserve_exit_stage_and_cleanup(self):
+        for failure, status, stage in (
+            ("reset", 25, "reset"),
+            ("build", 26, "build"),
+            ("live", 27, "live"),
+            ("timeout", 124, "live"),
+            ("down", 29, "complete"),
+        ):
+            with self.subTest(failure=failure):
+                result, _ = self.run_fixture("--core", "--extension", failure=failure)
+                self.assertEqual(result.returncode, status)
+                messages = []
+                output = result.stdout + "private-result\n"
+                self.assertFalse(vw_hosted.complete("e2e", output, messages.append))
+                self.assertIn(f"WASM stage: {stage}", messages)
+                self.assertNotIn("private-", "\n".join(messages))
+
+
 class LiveEvidenceTests(unittest.TestCase):
     def test_icon_failure_location_is_limited_to_the_named_test(self):
         name = "test_internal_icon_hit_and_fallback_with_downloads_disabled"
@@ -355,8 +455,12 @@ class LiveEvidenceTests(unittest.TestCase):
         lines = [f"test {case} ... ok" for case in vw_hosted.CORE]
         lines.extend([
             "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+            "WASM stage: reset",
+            "WASM stage: build",
+            "WASM stage: live",
             f"ok 1 - {vw_hosted.WASM}",
             "# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0",
+            "WASM stage: complete",
         ])
         for case in vw_hosted.INTEROP:
             lines.append(f"test {case} ... [interop pbkdf2] PASS synthetic-canary\nok")
@@ -373,11 +477,22 @@ class LiveEvidenceTests(unittest.TestCase):
         for field in (*vw_hosted.CORE, *vw_hosted.INTEROP, vw_hosted.WASM, lines[-1]):
             self.assertFalse(vw_hosted.complete("e2e", output.replace(field, "")))
         for before, after in (
+            ("WASM stage: reset", ""),
+            ("WASM stage: complete", ""),
+            ("WASM stage: build", "WASM stage: build\nWASM stage: build"),
+            ("WASM stage: live", "WASM stage: private-marker"),
+            ("WASM stage: live", ""),
+            ("WASM stage: build\nWASM stage: live", "WASM stage: live\nWASM stage: build"),
+            ("# todo 0\nWASM stage: complete", "WASM stage: complete\n# todo 0"),
+            ("ok 1 -", f"ok 1 - {vw_hosted.WASM}\nok 1 -"),
+            ("ok 1 -", f"not ok 1 - {vw_hosted.WASM}\nok 1 -"),
             ("# skipped 0", "# skipped 1"),
             ("0 ignored", "1 ignored"),
             ("PASS synthetic-canary", "SKIP synthetic-canary"),
         ):
-            self.assertFalse(vw_hosted.complete("e2e", output.replace(before, after)))
+            messages = []
+            self.assertFalse(vw_hosted.complete("e2e", output.replace(before, after), messages.append))
+            self.assertNotIn("private-", "\n".join(messages))
 
     def test_missing_skipped_and_failed_suites_are_incomplete(self):
         for output in (
