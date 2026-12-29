@@ -1,0 +1,75 @@
+name: LayoutReview
+options:
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  RealCoffeeKit:
+    path: Packages/RealCoffeeKit
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    TARGETED_DEVICE_FAMILY: "1,2"
+    GENERATE_INFOPLIST_FILE: YES
+    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.1.0"
+    CODE_SIGNING_ALLOWED: NO
+    SKIP_INSTALL: YES
+  configs:
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG IOS_LAYOUT_REVIEW"
+      ENABLE_TESTABILITY: YES
+targets:
+  LayoutReviewHost:
+    type: application
+    platform: iOS
+    sources:
+      - path: LayoutReviewHost/LayoutReviewHost.swift
+      - path: RealCoffeeiOS/Fixture
+      - path: RealCoffeeiOS/ViewModels
+      - path: RealCoffeeiOS/Views
+        excludes:
+          - iOSRootView.swift
+          - iOSMainTabView.swift
+      - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
+      - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
+      - path: RealCoffeeApp/ViewModels/LargeTypeField.swift
+      - path: RealCoffeeApp/ViewModels/LargeTypeLayout.swift
+      - path: RealCoffeeApp/ViewModels/ItemEditorViewModel.swift
+      - path: RealCoffeeApp/ViewModels/ApiCredentialPresentation.swift
+      - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift
+      - path: RealCoffeeApp/Views/MoveToTrashConfirmation.swift
+      - path: RealCoffeeApp/Views/VaultRowLabel.swift
+    dependencies:
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: RealCoffeeiOS
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.layout
+        INFOPLIST_FILE: LayoutReviewHost/Info.plist
+        INFOPLIST_EXPAND_BUILD_SETTINGS: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+  LayoutReviewTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: RealCoffeeiOSTests/iOSTestSupport.swift
+      - path: RealCoffeeiOSTests/iOSLayoutReviewTests.swift
+    dependencies:
+      - target: LayoutReviewHost
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.layout.tests
+schemes:
+  LayoutReview:
+    build:
+      targets:
+        LayoutReviewHost: [test]
+        LayoutReviewTests: [test]
+    test:
+      config: Debug
+      targets:
+        - LayoutReviewTests
