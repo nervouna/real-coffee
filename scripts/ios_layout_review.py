@@ -296,11 +296,19 @@ def diagnose(output):
         rb"transition|list|selection|detail|viewport|content|overlap|inset|unstable|split|collapsed|column|scroll|"
         rb"frameWidth|frameHeight|rawHeight|missingBody|bodyWidth|bodyHeight|visibleHeight|visibleWidth|"
         rb"transformedHeight|viewportHeight|viewportWidth|clippedHeight|clippedWidth|"
-        rb"headingMissing|headingMismatch|headingClipped|extentMismatch|ambiguous)\r?$",
+        rb"headingMissing|headingMismatch|headingClipped|extentMismatch|ambiguous|titleRegion|recognition|"
+        rb"emptyReading|ambiguousReading|incorrectReading)\r?$",
         output, re.MULTILINE,
     )
     for stage in sorted(set(stages)):
         print("Layout stage: " + stage.decode("ascii"))
+    evidence = re.findall(
+        rb"Layout evidence: (backing|bodySafe|bodyMargins|columnMargins|underlay|aligned|unaligned|"
+        rb"header|navigation|noTitle|pendingReading|readTitle)\r?$",
+        output, re.MULTILINE,
+    )
+    for observation in sorted(set(evidence)):
+        print("Layout evidence: " + observation.decode("ascii"))
     positions = re.findall(
         rb"Layout position: ((?:light|dark) (?:vault|(?:close-)?(?:detail|large-type|editor)|watchtower|settings) "
         rb"(?:none|login|api|note|card|identity|ssh|checking|enabled|disabled|unavailable))\r?$",

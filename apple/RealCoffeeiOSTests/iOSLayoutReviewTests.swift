@@ -1,6 +1,8 @@
 #if DEBUG && IOS_LAYOUT_REVIEW && targetEnvironment(simulator)
+import CoreML
 import CryptoKit
 import SwiftUI
+import Vision
 import XCTest
 @testable import RealCoffeeKit
 @testable import RealCoffeeiOS
@@ -62,12 +64,18 @@ private func expectLayout(
     }
 }
 
-private enum VaultIssue: String {
+private enum VaultIssue: String, Error {
     case transition, selection, list, overlap, inset, unstable
     case transformedHeight, viewportWidth, viewportHeight, clippedWidth, clippedHeight
     case split, collapsed, column, scroll, frameWidth, frameHeight, rawHeight
     case missingBody, bodyWidth, bodyHeight, visibleHeight, visibleWidth, extentMismatch
     case headingMissing, headingMismatch, headingClipped, ambiguous
+    case titleRegion, recognition, emptyReading, ambiguousReading, incorrectReading
+}
+
+private enum DetailObservation: String {
+    case backing, bodySafe, bodyMargins, columnMargins, underlay, aligned, unaligned
+    case header, navigation, noTitle, pendingReading, readTitle
 }
 
 private struct DetailGeometry {
@@ -95,6 +103,66 @@ private struct DetailGeometry {
     }
 }
 
+private struct MountedDetail {
+    let geometry: DetailGeometry
+    let list: CGRect
+    let visible: CGRect
+    let bodySafe: CGRect
+    let margins: CGRect
+    let columnMargins: CGRect
+    let aligned: Bool
+
+    func separated(_ guide: CGRect) -> Bool {
+        guard geometry.content.contains(guide), guide.minX >= 300, guide.minX >= list.maxX else { return false }
+        let area = visible.intersection(guide)
+        return area.width > 320 && area.height > 120
+    }
+
+    var visibleIssue: VaultIssue? {
+        if let original = geometry.issue(beside: list), original != .inset { return original }
+        guard visible.height > 120 else { return .clippedHeight }
+        guard visible.width > 320 else { return .clippedWidth }
+        return nil
+    }
+
+    var guided: Bool { separated(bodySafe) || separated(margins) }
+
+    var columnIsSeparated: Bool {
+        guard columnMargins.minX >= 300, columnMargins.minX >= list.maxX else { return false }
+        let area = columnMargins.intersection(visible)
+        return area.width > 320 && area.height > 120
+    }
+
+    func issue(heading: CGRect?, navigation: Bool = false) -> VaultIssue? {
+        if let visibleIssue { return visibleIssue }
+        if let heading {
+            guard !heading.isEmpty, visible.contains(heading), heading.minY < visible.minY + 120,
+                  heading.minX >= 300, heading.minX >= list.maxX else { return .headingClipped }
+        } else if !aligned {
+            return .extentMismatch
+        }
+        if geometry.issue(beside: list) == .inset {
+            let namedColumn = navigation && columnIsSeparated
+            guard guided || (aligned && (heading != nil || namedColumn)) else { return .inset }
+        }
+        guard heading != nil || navigation else { return .headingMissing }
+        return nil
+    }
+
+    var titleArea: CGRect {
+        let region = CGRect(
+            x: geometry.viewport.minX + 68, y: visible.minY,
+            width: geometry.viewport.width - 76, height: 92
+        )
+        return visible.intersection(region)
+    }
+}
+
+private enum DetailProof {
+    case verified(FfiVaultItem)
+    case pending(FfiVaultItem, MountedDetail)
+}
+
 private func headingEvidence(
     expected: String, titles: Set<String>, header: String?, aligned: Bool
 ) -> VaultIssue? {
@@ -102,6 +170,41 @@ private func headingEvidence(
     if let header { return header == expected ? nil : .headingMismatch }
     guard titles.contains(expected) else { return .headingMissing }
     return aligned ? nil : .extentMismatch
+}
+
+private func visionRegion(_ area: CGRect, in image: CGRect) -> CGRect {
+    CGRect(
+        x: (area.minX - image.minX) / image.width, y: (image.maxY - area.maxY) / image.height,
+        width: area.width / image.width, height: area.height / image.height
+    )
+}
+
+private func renderedFrame(_ box: CGRect, in image: CGRect) -> CGRect {
+    CGRect(
+        x: image.minX + box.minX * image.width, y: image.maxY - box.maxY * image.height,
+        width: image.width * box.width, height: image.height * box.height
+    )
+}
+
+private struct TitleLine {
+    let text: String
+    let rect: CGRect
+}
+
+private func exactTitle(_ lines: [TitleLine], expected: String, in area: CGRect) -> Result<CGRect, VaultIssue> {
+    guard !lines.isEmpty else { return .failure(.emptyReading) }
+    guard lines.count <= 2 else { return .failure(.ambiguousReading) }
+    let ordered = lines.sorted { $0.rect.minY < $1.rect.minY }
+    var bounds = CGRect.null
+    var parts: [String] = []
+    for line in ordered {
+        guard !line.rect.isEmpty, area.contains(line.rect) else { return .failure(.headingClipped) }
+        guard !line.text.isEmpty, !bounds.intersects(line.rect) else { return .failure(.ambiguousReading) }
+        bounds = bounds.union(line.rect)
+        parts.append(line.text)
+    }
+    guard parts.joined(separator: " ") == expected else { return .failure(.incorrectReading) }
+    return .success(bounds)
 }
 
 private func verifySplitGeometry() throws {
@@ -128,12 +231,49 @@ private func verifySplitGeometry() throws {
     try expectLayout(misplaced.issue(beside: sidebar) == .visibleWidth)
     try expectLayout(clipped.issue(beside: sidebar) == .visibleHeight)
     try expectLayout(thin.issue(beside: sidebar) == .bodyWidth)
+    let underlay = DetailGeometry(frame: full, safe: pane, adjusted: full, content: full)
+    let title = CGRect(x: 464, y: 96, width: 180, height: 32)
+    func mounted(_ safe: CGRect, _ margins: CGRect, column: CGRect = .null, aligned: Bool = true) -> MountedDetail {
+        MountedDetail(
+            geometry: underlay, list: sidebar, visible: body, bodySafe: safe, margins: margins,
+            columnMargins: column, aligned: aligned
+        )
+    }
+    try expectLayout(mounted(pane, full).issue(heading: nil, navigation: true) == nil)
+    try expectLayout(mounted(full, pane.insetBy(dx: 8, dy: 8)).issue(heading: nil, navigation: true) == nil)
+    try expectLayout(mounted(pane, full).issue(heading: nil) == .headingMissing)
+    try expectLayout(mounted(full, full).issue(heading: title) == nil)
+    try expectLayout(mounted(full, full).issue(heading: nil) == .inset)
+    try expectLayout(mounted(full, full, column: pane).issue(heading: nil, navigation: true) == nil)
+    try expectLayout(mounted(full, full, column: pane).issue(heading: nil) == .inset)
+    try expectLayout(mounted(full, full, column: full).issue(heading: nil, navigation: true) == .inset)
+    let unrelated = mounted(full, full, column: pane, aligned: false)
+    try expectLayout(unrelated.issue(heading: nil, navigation: true) == .extentMismatch)
+    try expectLayout(mounted(full, full, aligned: false).issue(heading: title) == .inset)
+    try expectLayout(mounted(pane, full, aligned: false).issue(heading: nil) == .extentMismatch)
+    try expectLayout(mounted(pane, full).issue(heading: title.offsetBy(dx: -120, dy: 0)) == .headingClipped)
+    try expectLayout(mounted(full, pane.insetBy(dx: 164, dy: 0)).issue(heading: nil) == .inset)
     try expectLayout(headingEvidence(expected: "A", titles: ["A"], header: nil, aligned: true) == nil)
     try expectLayout(headingEvidence(expected: "A", titles: [], header: "A", aligned: false) == nil)
     try expectLayout(headingEvidence(expected: "A", titles: [], header: nil, aligned: true) == .headingMissing)
     try expectLayout(headingEvidence(expected: "A", titles: ["A"], header: "B", aligned: true) == .headingMismatch)
     try expectLayout(headingEvidence(expected: "A", titles: ["B"], header: "A", aligned: true) == .headingMismatch)
     try expectLayout(headingEvidence(expected: "A", titles: ["A"], header: nil, aligned: false) == .extentMismatch)
+    let image = CGRect(x: 0, y: 32, width: 1024, height: 1024)
+    let region = CGRect(x: 512, y: 96, width: 448, height: 64)
+    let normalized = CGRect(x: 0.5, y: 0.875, width: 0.4375, height: 0.0625)
+    try expectLayout(visionRegion(region, in: image) == normalized)
+    try expectLayout(renderedFrame(normalized, in: image) == region)
+    let first = TitleLine(text: "First", rect: title)
+    let second = TitleLine(text: "Second", rect: title.offsetBy(dx: 0, dy: 36))
+    let outside = TitleLine(text: "First", rect: title.offsetBy(dx: -100, dy: 0))
+    try expectLayout(exactTitle([first], expected: "First", in: body) == .success(title))
+    let wrapped = exactTitle([second, first], expected: "First Second", in: body)
+    try expectLayout(wrapped == .success(first.rect.union(second.rect)))
+    try expectLayout(exactTitle([], expected: "First", in: body) == .failure(.emptyReading))
+    try expectLayout(exactTitle([first], expected: "Second", in: body) == .failure(.incorrectReading))
+    try expectLayout(exactTitle([first, first], expected: "First", in: body) == .failure(.ambiguousReading))
+    try expectLayout(exactTitle([outside], expected: "First", in: body) == .failure(.headingClipped))
 }
 
 @MainActor
@@ -223,6 +363,8 @@ private final class LayoutFixture {
     let auth = AuthViewModel()
     let items = LayoutFixture.examples()
     private(set) var images: [String: Data] = [:]
+    private var detailProof: DetailProof?
+    private var observations = Set<DetailObservation>()
     private var phase: StaticString?
     private var variant = "none"
 
@@ -263,6 +405,9 @@ private final class LayoutFixture {
 
     func reportPosition() {
         guard let phase else { return }
+        for evidence in observations.map(\.rawValue).sorted() {
+            XCTFail("Layout evidence: \(evidence)")
+        }
         let appearance = style == .light ? "light" : "dark"
         XCTFail("Layout position: \(appearance) \(phase) \(variant)")
     }
@@ -484,6 +629,8 @@ private final class LayoutFixture {
         var ready = false
         for _ in 0..<40 {
             window.layoutIfNeeded()
+            observations.removeAll()
+            detailProof = nil
             let issues = vaultIssues(root, model: model, selected: selected)
             if !issues.isEmpty {
                 pending = issues
@@ -564,7 +711,7 @@ private final class LayoutFixture {
                 continue
             }
             if let sidebar {
-                let issues = bodyIssues(in: scroll, frame: frame, sidebar: sidebar, item: selected)
+                let issues = bodyIssues(in: scroll, pane: detail, frame: frame, sidebar: sidebar, item: selected)
                 if !issues.isEmpty {
                     rejected.formUnion(issues)
                     continue
@@ -573,7 +720,10 @@ private final class LayoutFixture {
             matches += 1
         }
         if matches > 1 { rejected.insert(.ambiguous) }
-        if matches == 1 && rejected.isDisjoint(with: [.headingMismatch, .ambiguous]) { return [] }
+        if case .pending(_, _)? = detailProof, !observations.isDisjoint(with: [.navigation, .header]) {
+            rejected.insert(.ambiguous)
+        }
+        if matches == 1 && rejected.isDisjoint(with: [.headingMismatch, .headingClipped, .ambiguous]) { return [] }
         return rejected.isEmpty ? [.scroll] : rejected
     }
 
@@ -587,35 +737,78 @@ private final class LayoutFixture {
     }
 
     private func bodyIssues(
-        in scroll: UIScrollView, frame: CGRect, sidebar: CGRect, item: FfiVaultItem
+        in scroll: UIScrollView, pane: UIView, frame: CGRect, sidebar: CGRect, item: FfiVaultItem
     ) -> Set<VaultIssue> {
         let safe = safeFrame(scroll)
         let adjusted = scroll.convert(scroll.bounds.inset(by: scroll.adjustedContentInset), to: window)
         let titles = navigationTitles(for: scroll)
+        if !titles.isEmpty { observations.insert(.navigation) }
         var issues = Set<VaultIssue>()
+        var pending: MountedDetail?
         var bodies = scroll.subviews
         while let body = bodies.popLast() {
             guard body.window === window, !body.isHidden, body.alpha > 0, !(body is UIScrollView) else { continue }
+            bodies.append(contentsOf: body.subviews)
             let bounds = body.convert(body.bounds, to: window)
             let geometry = DetailGeometry(frame: frame, safe: safe, adjusted: adjusted, content: bounds)
-            if let issue = geometry.issue(beside: sidebar) {
-                issues.insert(issue)
-            } else {
-                let visible = geometry.visible.intersection(safeFrame(body))
-                if visible.height <= 120 {
-                    issues.insert(.clippedHeight)
-                } else if visible.width <= 320 {
-                    issues.insert(.clippedWidth)
-                } else if let issue = headingIssue(
-                    in: body, visible: visible, item: item, titles: titles, height: scroll.contentSize.height
-                ) {
-                    issues.insert(issue)
-                    if issue == .headingMismatch || issue == .ambiguous { return issues }
-                } else {
-                    return []
-                }
+            let original = geometry.issue(beside: sidebar)
+            if let original, original != .inset {
+                issues.insert(original)
+                continue
             }
-            bodies.append(contentsOf: body.subviews)
+            let mounted = MountedDetail(
+                geometry: geometry, list: sidebar, visible: geometry.visible.intersection(safeFrame(body)),
+                bodySafe: body.convert(body.safeAreaLayoutGuide.layoutFrame, to: window),
+                margins: body.convert(body.layoutMarginsGuide.layoutFrame, to: window),
+                columnMargins: pane.convert(pane.layoutMarginsGuide.layoutFrame, to: window),
+                aligned: abs(body.bounds.height - scroll.contentSize.height) <= 1 / destination.scale
+            )
+            observations.insert(original == .inset ? .underlay : .backing)
+            observations.insert(mounted.aligned ? .aligned : .unaligned)
+            if mounted.separated(mounted.bodySafe) { observations.insert(.bodySafe) }
+            if mounted.separated(mounted.margins) { observations.insert(.bodyMargins) }
+            if mounted.columnIsSeparated { observations.insert(.columnMargins) }
+            var heading: CGRect?
+            var failure = headingIssue(in: body, mounted: mounted, item: item, titles: titles, heading: &heading)
+            let named = titles == [item.name]
+            let needsPosition = failure == nil && mounted.issue(heading: heading, navigation: named) == .inset
+            if heading == nil && (failure == .headingMissing || failure == .extentMismatch || needsPosition) {
+                failure = headingIssue(in: pane, mounted: mounted, item: item, titles: titles, heading: &heading)
+            }
+            if let failure {
+                issues.insert(failure)
+                if failure == .headingMismatch || failure == .headingClipped || failure == .ambiguous { return issues }
+            }
+            if let issue = mounted.visibleIssue {
+                issues.insert(issue)
+                continue
+            }
+            if let failure {
+                if failure == .extentMismatch { continue }
+                guard failure == .headingMissing, titles.isEmpty, heading == nil else { return issues }
+                observations.insert(.noTitle)
+                guard mounted.aligned || mounted.guided else {
+                    issues.insert(.extentMismatch)
+                    continue
+                }
+                if let pending, pending.titleArea != mounted.titleArea {
+                    issues.insert(.ambiguous)
+                    return issues
+                }
+                pending = mounted
+                continue
+            }
+            if let rejection = mounted.issue(heading: heading, navigation: named) {
+                issues.insert(rejection)
+                continue
+            }
+            detailProof = .verified(item)
+            return []
+        }
+        if let pending {
+            observations.insert(.pendingReading)
+            detailProof = .pending(item, pending)
+            return []
         }
         return issues.isEmpty ? [.missingBody] : issues
     }
@@ -631,11 +824,13 @@ private final class LayoutFixture {
                 let stack: [UIViewController?] = [controller, navigation?.visibleViewController, navigation?.topViewController]
                 for active in stack {
                     guard let active, let view = active.viewIfLoaded, scroll.isDescendant(of: view) else { continue }
-                    candidates.append(active.title)
                     candidates.append(active.navigationItem.title)
+                    if let title = active.title, items.contains(where: { $0.name == title }) { titles.insert(title) }
                 }
                 for title in candidates {
-                    if let title, items.contains(where: { $0.name == title }) { titles.insert(title) }
+                    if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        titles.insert(title)
+                    }
                 }
             }
             responder = current.next
@@ -644,8 +839,9 @@ private final class LayoutFixture {
     }
 
     private func headingIssue(
-        in body: UIView, visible: CGRect, item: FfiVaultItem, titles: Set<String>, height: CGFloat
+        in body: UIView, mounted: MountedDetail, item: FfiVaultItem, titles: Set<String>, heading frame: inout CGRect?
     ) -> VaultIssue? {
+        let visible = mounted.visible
         var nodes: [NSObject] = [body]
         var visited = Set<ObjectIdentifier>()
         var header: String?
@@ -654,15 +850,18 @@ private final class LayoutFixture {
             guard visited.count <= 256 else { return .ambiguous }
             if let view = node as? UIView {
                 guard view.isDescendant(of: body), view.window === window, !view.isHidden,
-                      view.alpha > 0, !view.accessibilityElementsHidden else { continue }
+                      view.alpha > 0, !view.accessibilityElementsHidden, !(view is UINavigationBar) else { continue }
                 for child in view.subviews { nodes.append(child) }
             }
             if let (title, rect) = heading(in: node) {
+                observations.insert(.header)
                 guard !rect.isEmpty, visible.contains(rect), rect.minY < visible.minY + 120 else {
                     return .headingClipped
                 }
                 guard title == item.name else { return .headingMismatch }
+                if let frame, !frame.intersects(rect) { return .ambiguous }
                 header = title
+                frame = rect
             }
             if let children = node.accessibilityElements, !children.isEmpty {
                 guard children.count <= 128 else { return .ambiguous }
@@ -680,8 +879,7 @@ private final class LayoutFixture {
                 }
             }
         }
-        let aligned = abs(body.bounds.height - height) <= 1 / destination.scale
-        return headingEvidence(expected: item.name, titles: titles, header: header, aligned: aligned)
+        return headingEvidence(expected: item.name, titles: titles, header: header, aligned: mounted.aligned)
     }
 
     private func heading(in node: NSObject) -> (String, CGRect)? {
@@ -693,6 +891,66 @@ private final class LayoutFixture {
         guard node.accessibilityTraits.contains(.header), let title = node.accessibilityLabel,
               items.contains(where: { $0.name == title }) else { return nil }
         return (title, window.convert(node.accessibilityFrame, from: nil as UIWindow?))
+    }
+
+    private func checkRenderedTitle(
+        _ png: Data, in image: CGRect, expected: String, mounted: MountedDetail
+    ) throws {
+        let area = mounted.titleArea
+        guard image.contains(area), area.width > 240, area.height == 92,
+              area.minX >= 300, area.minX >= mounted.list.maxX else {
+            XCTFail("Layout stage: titleRegion")
+            throw CancellationError()
+        }
+        let lines: [TitleLine]
+        do {
+            lines = try recognizeTitle(png, in: image, area: area)
+        } catch let issue as VaultIssue {
+            XCTFail("Layout stage: \(issue.rawValue)")
+            throw CancellationError()
+        } catch {
+            XCTFail("Layout stage: recognition")
+            throw CancellationError()
+        }
+        switch exactTitle(lines, expected: expected, in: area) {
+        case .failure(let issue):
+            XCTFail("Layout stage: \(issue.rawValue)")
+            throw CancellationError()
+        case .success(let heading):
+            observations.insert(.readTitle)
+            if let rejection = mounted.issue(heading: heading) {
+                XCTFail("Layout stage: \(rejection.rawValue)")
+                throw CancellationError()
+            }
+        }
+    }
+
+    private func recognizeTitle(_ png: Data, in image: CGRect, area: CGRect) throws -> [TitleLine] {
+        let request = VNRecognizeTextRequest()
+        request.regionOfInterest = visionRegion(area, in: image)
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        request.recognitionLevel = .accurate
+        request.minimumTextHeight = 0.01
+        for (stage, devices) in try request.supportedComputeStageDevices {
+            for case .cpu(let cpu) in devices {
+                request.setComputeDevice(.cpu(cpu), for: stage)
+                break
+            }
+        }
+        try VNImageRequestHandler(data: png, options: [:]).perform([request])
+        var lines: [TitleLine] = []
+        for observation in request.results ?? [] {
+            let rect = renderedFrame(observation.boundingBox, in: image)
+            guard rect.height >= 16 else { continue }
+            let choices = observation.topCandidates(2)
+            guard let first = choices.first, first.confidence >= 0.5,
+                  choices.dropFirst().allSatisfy({ $0.confidence < first.confidence }) else {
+                throw VaultIssue.ambiguousReading
+            }
+            lines.append(TitleLine(text: first.string, rect: rect))
+        }
+        return lines
     }
 
     private func rowIssue(
@@ -924,7 +1182,7 @@ private final class LayoutFixture {
         let appearance = style == .light ? "light" : "dark"
         let name = "\(destination.form)-\(appearance)-\(screen)"
         try expectLayout(images[name] == nil)
-        images[name] = try autoreleasepool {
+        let candidate = try autoreleasepool {
             let format = UIGraphicsImageRendererFormat()
             format.scale = destination.scale
             format.preferredRange = .standard
@@ -936,6 +1194,23 @@ private final class LayoutFixture {
             try expectLayout(complete && !png.isEmpty && png.count <= 4_000_000, stage: "render")
             return png
         }
+        if !destination.phone && screen.hasPrefix("detail-") {
+            let proof = try XCTUnwrap(detailProof)
+            let vault = try XCTUnwrap(root as? UIHostingController<iOSVaultListView>)
+            let model = vault.rootView.splitViewModel
+            let current = try XCTUnwrap(model.selectedItem(in: store))
+            try expectLayout(screen == "detail-" + current.id && model.openVaultItemId == current.id, stage: "selection")
+            switch proof {
+            case .verified(let item):
+                try expectLayout(current == item, stage: "selection")
+            case .pending(let item, let mounted):
+                try expectLayout(current == item, stage: "selection")
+                let imageRect = view.convert(bounds, to: window)
+                try checkRenderedTitle(candidate, in: imageRect, expected: item.name, mounted: mounted)
+            }
+            detailProof = nil
+        }
+        images[name] = candidate
     }
 }
 #endif

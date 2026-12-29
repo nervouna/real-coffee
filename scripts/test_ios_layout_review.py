@@ -137,9 +137,22 @@ class LayoutEvidenceTests(unittest.TestCase):
             "bodyHeight", "visibleHeight", "visibleWidth", "headingMissing", "headingMismatch",
             "headingClipped", "extentMismatch", "ambiguous", "frameWidth", "frameHeight",
             "transformedHeight", "viewportHeight", "viewportWidth", "clippedHeight", "clippedWidth",
+            "titleRegion", "recognition", "emptyReading", "ambiguousReading", "incorrectReading",
         )
         lines = ["Layout stage: " + category for category in categories]
         extras = ["Layout stage: rawHeight extra", "Layout stage: heading: arbitrary", "Layout stage: 384"]
+        output = io.StringIO()
+        with patch("sys.stdout", output):
+            review.diagnose("\n".join([*lines, *extras, *reversed(lines)]).encode())
+        self.assertEqual(output.getvalue().splitlines(), sorted(lines))
+
+    def test_detail_evidence_reports_only_fixed_observation_categories(self):
+        observations = (
+            "backing", "bodySafe", "bodyMargins", "columnMargins", "underlay", "aligned", "unaligned",
+            "header", "navigation", "noTitle", "pendingReading", "readTitle",
+        )
+        lines = ["Layout evidence: " + category for category in observations]
+        extras = ["Layout evidence: underlay 384", "Layout evidence: unknown", "Layout evidence: header content"]
         output = io.StringIO()
         with patch("sys.stdout", output):
             review.diagnose("\n".join([*lines, *extras, *reversed(lines)]).encode())
