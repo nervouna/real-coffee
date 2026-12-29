@@ -246,10 +246,12 @@ struct ItemDetailHeader: View {
 }
 
 private struct RevealedItemDetailView: View {
+    @Environment(\.vaultDetailAccess) private var access
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
     let deletion: PermanentDeletion
+    @State private var environmentNote: EnvironmentNote?
 
     private var isInTrash: Bool {
         item.deletedDate != nil
@@ -296,7 +298,20 @@ private struct RevealedItemDetailView: View {
                     customFieldsSection
                 }
 
-                if let notes = item.notes, !notes.isEmpty {
+                switch ItemNotesContent.make(
+                    for: access, store: store, model: splitViewModel, retaining: environmentNote
+                ) {
+                case .environment(let note):
+                    EnvironmentNoteSection(note: note)
+                        .id(ObjectIdentifier(note))
+                        .onAppear { environmentNote = note }
+                        .onDisappear {
+                            note.invalidate()
+                            if environmentNote === note {
+                                environmentNote = nil
+                            }
+                        }
+                case .plain(let notes):
                     GroupBox("Notes") {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(notes)
@@ -312,6 +327,8 @@ private struct RevealedItemDetailView: View {
                         }
                         .padding(6)
                     }
+                case nil:
+                    EmptyView()
                 }
 
                 if !item.passwordHistory.isEmpty {

@@ -25,6 +25,13 @@ WINDOW_CASES = {
     "QuickAccessViewModelTests/focusMovedOffTheSearchFieldIsNotTakenBack()",
     "AutomaticBiometricUnlockTests/lockingWhileActiveStartsNoAttempt()",
 }
+ENVIRONMENT_STAGES = {
+    "EnvironmentNoteTests/orderedOccurrencesKeepExactCopyFormsWithoutRevealing()": {"bytes", "decode", "text"},
+    "EnvironmentNoteTests/hostedDetailMasksTheOnlyBodyUntilSourceIsRequested()": {
+        "layout", "rows", "mask", "labels", "button", "press", "source",
+        "value", "return", "remask", "clipboard", "empty", "multiple",
+    },
+}
 CAPTURES = {
     "filter-bar-rest": {"iOSFilterBarEdgeTests/testFirstChipRestsInsetFromTheListCardLikeBefore()"},
     "filter-bar-scrolled": {
@@ -300,6 +307,18 @@ def report_ui_cases(cases, expected, console):
             report(summary)
 
 
+def report_environment_failure(case):
+    allowed = ENVIRONMENT_STAGES.get(case.get("nodeIdentifier"))
+    if not allowed:
+        return
+    stages = set()
+    for node in walk([case]):
+        if node["nodeType"] == "Failure Message":
+            markers = re.findall(r"\[environment:([a-z]+)\]", node.get("name", ""))
+            stages.update(allowed.intersection(markers))
+    report("Environment check failed at " + (",".join(sorted(stages)) or "unknown"))
+
+
 def check_results(scheme, nodes, console=""):
     for target in BUNDLES[scheme]:
         bundles = [
@@ -323,6 +342,8 @@ def check_results(scheme, nodes, console=""):
                 status = case.get("result")
                 if re.fullmatch(r"[\w./]+\([\w:]*\)", name) and status in ("Passed", "Skipped", "Failed"):
                     print(f"{target} {name} {status}")
+                    if target == "RealCoffeeAppTests" and status == "Failed":
+                        report_environment_failure(case)
             if scheme == "RealCoffeeKit":
                 require_kit_success(nodes, bundles[0], skipped)
             else:
