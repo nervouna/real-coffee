@@ -93,16 +93,21 @@ jobs:
               stage = (
                   r"launch|new-item|native-menus|new-card|editor-(?:open|close)|favorite-(?:command|write)|first-row|"
                   r"(?:cancel|confirm)-(?:selection|command|open|button|close)|trash-write|settings-(?:open|close)|"
-                  r"screen-(?:enter|exit)|folder-(?:open|close)|lock"
+                  r"screen-(?:enter|exit)(?:-(?:window|view|target|command))?|folder-(?:open|close)|lock"
               )
               wait = re.search(
-                  rf"\bMenu wait ({stage}) (pending|missing|hidden|ambiguous|disabled) "
+                  rf"\bMenu wait ({stage}) "
+                  r"(pending|missing|hidden|ambiguous|disabled|inactive|unsupported|wrongAction|wrongTarget|wrongTitle|"
+                  r"enter|exit|notification|unchanged|focus|style) "
                   r"(main|editor|trash|folder|settings|outside|missing) "
                   r"(initial|favorite|ready|trashed|locked|other|missing) (windowed|entered|exited|missing)\b",
                   output,
               )
               if wait:
                   print("Menu wait", *wait.groups())
+              failure = re.search(r"\bMenu input (screen-enter|screen-exit) (window|edge|view|target|command)\b", output)
+              if failure:
+                  print("Menu input", *failure.groups())
               sys.exit(status)
           if missing:
               sys.exit("Missing native menu checks")

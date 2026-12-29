@@ -114,7 +114,10 @@ private struct MenuControls {
         }
     }
 
-    private func uniqueControl(_ query: XCUIElementQuery, stage: String) async throws -> XCUIElement {
+    private func uniqueControl(
+        _ query: XCUIElementQuery, stage: String,
+        exposed: (XCUIElement) -> Bool = { _ in true }
+    ) async throws -> XCUIElement {
         var choice: XCUIElement?
         var detail = "missing"
         try await wait(stage, detail: { detail }) {
@@ -127,6 +130,10 @@ private struct MenuControls {
             }
             guard element.isEnabled else {
                 detail = "disabled"
+                return false
+            }
+            guard exposed(element) else {
+                detail = "hidden"
                 return false
             }
             choice = element
@@ -185,6 +192,68 @@ private struct MenuControls {
         }
     }
 
+    private func revealMenuBar(matching ready: (MenuEvidence.Focus) -> Bool) throws {
+        let frame = window.frame
+        let edge = window.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0))
+        let point = edge.screenPoint
+        guard !frame.isEmpty, frame.origin == .zero, frame.contains(point), point.y == frame.minY,
+              window.isHittable, window.frame == frame, edge.screenPoint == point,
+              hasFocus(.main, matching: { ready($0) && $0.fullScreenBounds == frame })
+        else { throw Failure.unsafe }
+        edge.hover()
+    }
+
+    private func chooseScreenCommand(entering: Bool) async throws {
+        let stage = entering ? "screen-enter" : "screen-exit"
+        let command: MenuEvidence.ScreenCommand = entering ? .enter : .exit
+        let title = entering ? MenuEvidence.ScreenCommand.enterTitle : MenuEvidence.ScreenCommand.exitTitle
+        let previous: MenuEvidence.Screen = entering ? .windowed : .entered
+        let ready: (MenuEvidence.Focus) -> Bool = {
+            $0.screen == previous && $0.fullScreen == !entering
+                && $0.screenCommand != .inactive && $0.screenCommand != .unsupported
+                && $0.items == .trashed && $0.trashPrompts == 2 && $0.trashCalls == 1
+        }
+        let authorized: (MenuEvidence.Focus) -> Bool = { ready($0) && $0.screenCommand == command }
+        let detail = { (try? run.focus().screenCommand.rawValue) ?? "missing" }
+        var step = "window"
+        do {
+            try await wait("\(stage)-window", detail: detail) { hasFocus(.main, matching: ready) }
+            let viewMenus = app.menuBars.menuBarItems.matching(identifier: "View")
+            if !entering {
+                let menu = viewMenus.firstMatch
+                let visible = try run.focus().menuBarVisible
+                if !visible || !menu.exists || menu.frame.minY < 0 || !menu.isHittable {
+                    step = "edge"
+                    try revealMenuBar(matching: ready)
+                }
+            }
+            step = "view"
+            let view = try await uniqueControl(viewMenus, stage: "\(stage)-view") { element in
+                let frame = element.frame
+                return !frame.isEmpty && frame.minY >= 0
+            }
+            try click(view, matching: ready)
+            step = "target"
+            try await wait("\(stage)-target", detail: detail) { hasFocus(.main, matching: authorized) }
+            step = "command"
+            try await choose(title, stage: "\(stage)-command", in: view, matching: authorized)
+        } catch Failure.timeout {
+            throw Failure.timeout
+        } catch {
+            XCTFail("Menu input \(stage) \(step)")
+            throw error
+        }
+    }
+
+    private func transitionStatus(entering: Bool) -> String {
+        guard let receipt = try? run.focus() else { return "missing" }
+        let destination: MenuEvidence.Screen = entering ? .entered : .exited
+        if receipt.screen != destination {
+            return receipt.fullScreen == entering ? "notification" : "unchanged"
+        }
+        return receipt.fullScreen == entering ? "focus" : "style"
+    }
+
     func exercise() async throws {
         try await wait("launch") { run.reached("fixture-ready") && hasFocus(.main) }
         run.mark("focused")
@@ -240,15 +309,19 @@ private struct MenuControls {
 
         let entered: (MenuEvidence.Focus) -> Bool = { $0.screen == .entered && $0.fullScreen }
         let exited: (MenuEvidence.Focus) -> Bool = { $0.screen == .exited && !$0.fullScreen }
-        try press("f", [.command, .control], in: .main) { $0.screen == .windowed && !$0.fullScreen }
-        try await wait("screen-enter") { hasFocus(.main, matching: entered) }
+        try await chooseScreenCommand(entering: true)
+        try await wait("screen-enter", detail: { transitionStatus(entering: true) }) {
+            hasFocus(.main, matching: entered)
+        }
         guard !run.reached("folder-requested") else { throw Failure.unsafe }
         try press("n", [.command, .shift], in: .main, matching: entered)
         try await wait("folder-open") { hasFocus(.folder, matching: entered) && run.reached("folder-requested") }
         try click(app.sheets.buttons["Cancel"], in: .folder, matching: entered)
         try await wait("folder-close") { hasFocus(.main, matching: entered) && !app.sheets.firstMatch.exists }
-        try press("f", [.command, .control], in: .main, matching: entered)
-        try await wait("screen-exit") { hasFocus(.main, matching: exited) }
+        try await chooseScreenCommand(entering: false)
+        try await wait("screen-exit", detail: { transitionStatus(entering: false) }) {
+            hasFocus(.main, matching: exited)
+        }
         run.mark("full-screen")
 
         try press("l", .command, in: .main, matching: exited)

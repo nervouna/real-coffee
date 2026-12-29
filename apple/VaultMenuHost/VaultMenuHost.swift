@@ -114,7 +114,8 @@ private final class FixtureDelegate: NSObject, NSApplicationDelegate {
             NSApplication.didUpdateNotification, NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
             NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
             NSWindow.didEndSheetNotification, NSWindow.didEnterFullScreenNotification,
-            NSWindow.didExitFullScreenNotification, NSMenu.didEndTrackingNotification,
+            NSWindow.didExitFullScreenNotification, NSMenu.didBeginTrackingNotification,
+            NSMenu.didEndTrackingNotification, NSMenu.didChangeItemNotification,
         ] {
             NotificationCenter.default.addObserver(self, selector: #selector(updateFocus(_:)), name: name, object: nil)
         }
@@ -178,18 +179,61 @@ private final class FixtureDelegate: NSObject, NSApplicationDelegate {
         return view.subviews.contains { hasTrashTitle(in: $0) }
     }
 
+    private func screenCommand(front: MenuEvidence.Front) -> MenuEvidence.ScreenCommand {
+        guard front == .main, let window = main.window, window === NSApp.mainWindow,
+              window.isVisible, window.isOnActiveSpace, window.screen != nil else { return .inactive }
+        guard !window.collectionBehavior.contains(.fullScreenNone) else { return .unsupported }
+        let menus = NSApp.mainMenu?.items.filter { !$0.isHidden && $0.submenu?.title == "View" } ?? []
+        guard menus.count == 1, let view = menus.first?.submenu else {
+            return menus.isEmpty ? .missing : .ambiguous
+        }
+        let action = #selector(NSWindow.toggleFullScreen(_:))
+        let commands = view.items.filter { item in
+            !item.isHidden && (item.action == action || item.title == MenuEvidence.ScreenCommand.enterTitle
+                || item.title == MenuEvidence.ScreenCommand.exitTitle)
+        }
+        guard commands.count == 1, let command = commands.first else {
+            return commands.isEmpty ? .missing : .ambiguous
+        }
+        guard command.action == action else { return .wrongAction }
+        let target = NSApp.target(forAction: action, to: command.target, from: command)
+        guard let recipient = target as? NSWindow, recipient === window else { return .wrongTarget }
+        guard command.isEnabled else { return .disabled }
+        switch command.title {
+        case MenuEvidence.ScreenCommand.enterTitle: return .enter
+        case MenuEvidence.ScreenCommand.exitTitle: return .exit
+        default: return .wrongTitle
+        }
+    }
+
+    private var fullScreenBounds: CGRect? {
+        guard screen == .entered, let window = main.window, window.styleMask.contains(.fullScreen),
+              window.isVisible, window.isOnActiveSpace, let display = window.screen,
+              display === NSScreen.screens.first, display.frame.origin == .zero, window.frame == display.frame
+        else { return nil }
+        return display.frame
+    }
+
     @objc func updateFocus(_ notification: Notification? = nil) {
+        if notification?.name == NSMenu.didChangeItemNotification {
+            guard let menu = notification?.object as? NSMenu, menu.title == "View",
+                  menu.supermenu === NSApp.mainMenu else { return }
+        }
         if let window = notification?.object as? NSWindow, window === main.window {
             if notification?.name == NSWindow.didEnterFullScreenNotification { screen = .entered }
             if notification?.name == NSWindow.didExitFullScreenNotification { screen = .exited }
         }
         let front = frontWindow()
+        let currentItems = items
         let next = MenuEvidence.Focus(
             process: ProcessInfo.processInfo.processIdentifier,
             front: front,
-            items: items,
+            items: currentItems,
             screen: screen,
             fullScreen: main.window?.styleMask.contains(.fullScreen) == true,
+            screenCommand: currentItems == .trashed ? screenCommand(front: front) : .inactive,
+            fullScreenBounds: fullScreenBounds,
+            menuBarVisible: NSMenu.menuBarVisible(),
             trashPrompts: trashPrompts,
             trashCalls: trashGate.enteredCount
         )

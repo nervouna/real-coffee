@@ -14,12 +14,22 @@ struct MenuEvidence {
         case windowed, entered, exited
     }
 
+    enum ScreenCommand: String, Codable {
+        case inactive, unsupported, missing, ambiguous, disabled, wrongAction, wrongTarget, wrongTitle, enter, exit
+
+        static let enterTitle = "Enter Full Screen"
+        static let exitTitle = "Exit Full Screen"
+    }
+
     struct Focus: Codable, Equatable {
         let process: Int32
         let front: Front
         let items: Items
         let screen: Screen
         let fullScreen: Bool
+        let screenCommand: ScreenCommand
+        let fullScreenBounds: CGRect?
+        let menuBarVisible: Bool
         let trashPrompts: Int
         let trashCalls: Int
     }
