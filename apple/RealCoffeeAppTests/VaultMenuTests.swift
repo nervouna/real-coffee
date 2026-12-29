@@ -1,0 +1,980 @@
+import AppKit
+import RealCoffeeKit
+import SwiftUI
+import Testing
+@testable import RealCoffee
+
+@Suite
+@MainActor
+struct VaultMenuTests {
+    @Test
+    func fileKeepsItsSystemItemAndCloseWhenRenamedOrRebuilt() {
+        let root = NSMenu()
+        let other = NSMenu(title: "Other")
+        let unrelated = root.addItem(withTitle: "Other", action: nil, keyEquivalent: "")
+        unrelated.submenu = other
+        other.addItem(withTitle: "Other", action: nil, keyEquivalent: "n")
+        let file = NSMenu(title: "Ablage")
+        let original = root.addItem(withTitle: "Ablage", action: nil, keyEquivalent: "")
+        original.submenu = file
+        file.addItem(withTitle: "New Item", action: nil, keyEquivalent: "n")
+        let folder = file.addItem(withTitle: "New Folder", action: nil, keyEquivalent: "N")
+        folder.keyEquivalentModifierMask = [.command, .shift]
+        let close = file.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        for _ in 0..<2 {
+            file.title = "Ablage"
+            VaultMenuTitle.apply(to: root)
+            #expect(original.submenu === file)
+            #expect(file.title == "Vault")
+            #expect(other.title == "Other")
+            #expect(file.items.last === close)
+            #expect(root.items.count == 2)
+        }
+    }
+
+    @Test
+    func newItemFollowsTheCategoryAndEveryOtherSectionDefaultsToLogin() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let choices: [(VaultSidebarSection, String)] = [
+            (.logins, "create-login"),
+            (.apiCredentials, "create-api-credential"),
+            (.cards, "create-card"),
+            (.identities, "create-identity"),
+            (.secureNotes, "create-secureNote"),
+            (.sshKeys, "create-sshKey"),
+            (.allItems, "create-login"),
+            (.favorites, "create-login"),
+            (.watchtower, "create-login"),
+            (.trash, "create-login"),
+            (.folder(id: "work"), "create-login"),
+        ]
+        #expect(VaultItemKind.allCases.count == 6)
+        for (section, id) in choices {
+            fixture.model.selectedSection = section
+            menu.create()
+            #expect(fixture.model.presentedEditorMode?.id == id)
+            fixture.model.presentedEditorMode = nil
+        }
+        for kind in VaultItemKind.allCases {
+            menu.create(kind)
+            #expect(fixture.model.presentedEditorMode?.id == kind.mode.id)
+            fixture.model.presentedEditorMode = nil
+        }
+    }
+
+    @Test
+    func mainScopeRejectsSheetsFocusLossAndAnOldWindowAfterLock() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        #expect(menu.target(id: nil) == nil)
+        model.selectedSection = .cards
+        menu.create()
+        #expect(model.presentedEditorMode?.id == "create-card")
+        menu.newFolder()
+        #expect(!model.isNewFolderSheetPresented)
+        model.presentedEditorMode = nil
+        menu.newFolder()
+        #expect(model.isNewFolderSheetPresented)
+        menu.create(.identity)
+        #expect(model.presentedEditorMode == nil)
+        model.isNewFolderSheetPresented = false
+        model.isGeneratorPresented = true
+        #expect(!menu.isAvailable)
+        model.isGeneratorPresented = false
+        fixture.focused = false
+        menu.create(.sshKey)
+        #expect(model.presentedEditorMode == nil)
+        #expect(!menu.isAvailable)
+        fixture.focused = true
+        try await fixture.store.lock()
+        #expect(!menu.isAvailable)
+        #expect(menu.target(id: "one") == nil)
+        try await fixture.unlock()
+        menu.create()
+        #expect(model.presentedEditorMode == nil)
+        #expect(fixture.menu.isAvailable)
+    }
+
+    @Test
+    func websiteIconToggleSharesTheSettingsPreferenceAndChangesRowTargets() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let toggle = fixture.menu.showWebsiteIconsBinding
+        let item = try #require(store.publishedItem(for: "one"))
+        let original = try #require(store.websiteIconTarget(for: item))
+        #expect(toggle.wrappedValue)
+        toggle.wrappedValue = false
+        #expect(!store.showWebsiteIcons)
+        #expect(store.websiteIconTarget(for: item) == nil)
+        store.showWebsiteIcons = true
+        #expect(toggle.wrappedValue)
+        store.showWebsiteIcons = false
+        #expect(!toggle.wrappedValue)
+        toggle.wrappedValue = true
+        let replacement = try #require(store.websiteIconTarget(for: item))
+        #expect(replacement != original)
+    }
+
+    @Test
+    func websiteIconToggleRejectsFocusLossSheetsAndExpiredSessions() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let toggle = fixture.menu.showWebsiteIconsBinding
+        toggle.wrappedValue = false
+        fixture.focused = false
+        toggle.wrappedValue = true
+        #expect(!store.showWebsiteIcons)
+        fixture.focused = true
+        fixture.model.isNewFolderSheetPresented = true
+        toggle.wrappedValue = true
+        #expect(!store.showWebsiteIcons)
+        fixture.model.isNewFolderSheetPresented = false
+        try await store.lock()
+        toggle.wrappedValue = true
+        #expect(!store.showWebsiteIcons)
+        try await fixture.unlock()
+        toggle.wrappedValue = true
+        #expect(!store.showWebsiteIcons)
+        fixture.menu.showWebsiteIconsBinding.wrappedValue = true
+        #expect(store.showWebsiteIcons)
+    }
+
+    @Test
+    func sortClipboardAndSyncOnlyApplyToTheActiveVault() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        menu.sort(by: .name)
+        #expect(fixture.model.itemListSort == VaultItemSort(key: .name, ascending: true))
+        menu.sort(ascending: false)
+        #expect(!fixture.model.itemListSort.ascending)
+        menu.hideEmpty(false)
+        #expect(!fixture.model.hidesEmptyCategories)
+        _ = fixture.store.copySensitive("synthetic")
+        let count = fixture.harness.engine.syncCallCount
+        fixture.focused = false
+        menu.sort(by: .mostUsed)
+        menu.sort(ascending: true)
+        menu.hideEmpty(true)
+        menu.clearClipboard()
+        await menu.sync()
+        #expect(fixture.model.itemListSort == VaultItemSort(key: .name, ascending: false))
+        #expect(!fixture.model.hidesEmptyCategories)
+        #expect(fixture.harness.pasteboard.string(forType: .string) != nil)
+        #expect(fixture.harness.engine.syncCallCount == count)
+        fixture.focused = true
+        menu.clearClipboard()
+        await menu.sync()
+        #expect(fixture.harness.pasteboard.string(forType: .string) == nil)
+        #expect(fixture.harness.engine.syncCallCount == count + 1)
+    }
+
+    @Test
+    func clickedRowHasItsOwnActionTargetAndCannotRetargetAnOldCommand() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        model.selectedItemId = "one"
+        let other = try #require(menu.target(id: "two"))
+        #expect(other.id == "two")
+        menu.perform(.edit, on: other)
+        #expect(model.presentedEditorMode?.id == "edit-two")
+        model.presentedEditorMode = nil
+        model.selectedItemId = "two"
+        model.selectedItemId = "one"
+        menu.perform(.edit, on: other)
+        #expect(model.presentedEditorMode == nil)
+        let selected = try #require(menu.target(id: "one"))
+        model.searchQuery = "No such result"
+        #expect(menu.target(id: "one") == nil)
+        menu.perform(.largeType, on: selected)
+        #expect(model.presentedLargeType(store: fixture.store) == nil)
+        model.searchQuery = ""
+        model.selectedSection = .watchtower
+        #expect(menu.target(id: "one") == nil)
+        model.selectedSection = .cards
+        #expect(menu.target(id: "one") == nil)
+    }
+
+    @Test
+    func largeTypeSelectsOnlyTheValidatedClickedRow() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        fixture.model.selectedItemId = "one"
+        let target = try #require(menu.target(id: "two"))
+        menu.perform(.largeType, on: target)
+        #expect(fixture.model.selectedItemId == "two")
+        #expect(fixture.model.presentedLargeType(store: fixture.store) != nil)
+        fixture.model.selectedItemId = "one"
+        menu.perform(.largeType, on: target)
+        #expect(fixture.model.selectedItemId == "one")
+        #expect(fixture.model.presentedLargeType(store: fixture.store) == nil)
+    }
+
+    @Test
+    func aProtectedItemNeedsCurrentAuthorizationForDetailCommands() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        model.selectedItemId = "protected"
+        let before = try #require(menu.target(id: "protected"))
+        #expect(!before.permits(.edit))
+        #expect(!before.permits(.website))
+        #expect(!before.permits(.largeType))
+        #expect(!before.permits(.move("work")))
+        menu.perform(.edit, on: before)
+        #expect(model.presentedEditorMode == nil)
+        model.repromptPassword = fixture.harness.engine.expectedMasterPassword
+        let item = try #require(model.selectedItem(in: fixture.store))
+        #expect(await model.submitRepromptPassword(for: item, store: fixture.store))
+        let after = try #require(menu.target(id: item.id))
+        #expect(!menu.canUse(before))
+        #expect(menu.canUse(after))
+        #expect(after.permits(.edit))
+        #expect(after.permits(.website))
+        #expect(after.permits(.largeType))
+        menu.perform(.largeType, on: after)
+        #expect(model.presentedLargeType(store: fixture.store) != nil)
+        model.endDetailReveal()
+        menu.perform(.largeType, on: after)
+        #expect(model.presentedLargeType(store: fixture.store) == nil)
+        var opened = false
+        menu.perform(.website, on: after) { _ in opened = true }
+        #expect(!opened)
+    }
+
+    @Test
+    func currentWebsiteUsesOnlyWebLinksWithoutEmbeddedCredentials() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let target = try #require(menu.target(id: "one"))
+        var opened: URL?
+        menu.perform(.website, on: target) { opened = $0 }
+        #expect(opened?.host == "one.example")
+        for value in ["file:///tmp/path", "https://alice@example.com", "mailto:a@example.com", "https:///"] {
+            let item = TestFixtures.login(id: "url", name: "URL", uri: value)
+            #expect(VaultMenuTarget.website(for: item) == nil)
+        }
+    }
+
+    @Test
+    func staleAndConcurrentUpdatesCannotChangeTheWrongItem() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        fixture.model.selectedItemId = "one"
+        let original = try #require(menu.target(id: "two"))
+        let pending = menu.perform(.favorite, on: original)
+        #expect(!menu.isAvailable)
+        #expect(menu.canLock)
+        fixture.focused = false
+        await pending?.value
+        fixture.focused = true
+        let hasFavorite = fixture.harness.engine.storedItems.contains(where: \.favorite)
+        #expect(!hasFavorite)
+        fixture.harness.engine.storedItems[1].revisionDate = "2026-12-23T11:00:00Z"
+        _ = try await fixture.store.sync()
+        menu.perform(.edit, on: original)
+        #expect(fixture.model.presentedEditorMode == nil)
+        let current = try #require(menu.target(id: "two"))
+        await menu.perform(.favorite, on: current)?.value
+        #expect(fixture.store.items.first { $0.id == "two" }?.favorite == true)
+        #expect(fixture.store.items.first { $0.id == "one" }?.favorite == false)
+        let favorite = try #require(menu.target(id: "two"))
+        await menu.perform(.move("work"), on: favorite)?.value
+        #expect(fixture.store.items.first { $0.id == "two" }?.folderId == "work")
+        let moved = try #require(menu.target(id: "two"))
+        await menu.perform(.move("gone"), on: moved)?.value
+        #expect(fixture.store.items.first { $0.id == "two" }?.folderId == "work")
+        await menu.perform(.move(nil), on: moved)?.value
+        #expect(fixture.store.items.first { $0.id == "two" }?.folderId == nil)
+    }
+
+    @Test
+    func queuedMetadataWritesCannotOverwriteNewContent() async throws {
+        for action in [VaultItemCommand.favorite, .move("work")] {
+            let fixture = try await Fixture()
+            defer { fixture.cleanup() }
+            let menu = fixture.menu
+            let target = try #require(menu.target(id: "one"))
+            let task = try #require(menu.perform(action, on: target))
+            fixture.harness.engine.storedItems[0].name = "Updated"
+            try fixture.store.reloadItemsFromSharedStorage()
+            await task.value
+            #expect(menu.isAvailable)
+            #expect(!menu.canUse(target))
+            let current = try #require(fixture.store.publishedItem(for: "one"))
+            #expect(current.name == "Updated")
+            #expect(!current.favorite)
+            #expect(current.folderId == nil)
+        }
+    }
+
+    @Test
+    func trashRequestsAreCancellableBoundToTheRowAndConsumedOnce() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        fixture.model.selectedItemId = "one"
+        let target = try #require(menu.target(id: "two"))
+        menu.perform(.trash, on: target)
+        let canceled = try #require(menu.state.pending)
+        menu.cancel(canceled)
+        menu.perform(.trash, on: target)
+        let confirmed = try #require(menu.state.pending)
+        menu.cancel(canceled)
+        #expect(menu.confirm(canceled) == nil)
+        #expect(fixture.store.items.contains { $0.id == "two" })
+        let task = try #require(menu.confirm(confirmed))
+        #expect(menu.confirm(confirmed) == nil)
+        await task.value
+        #expect(fixture.store.deletedItems.contains { $0.id == "two" })
+        #expect(fixture.model.selectedItemId == "one")
+        menu.go(to: .trash)
+        let trashed = try #require(menu.target(id: "two"))
+        #expect(!trashed.permits(.edit))
+        #expect(!trashed.permits(.favorite))
+        #expect(!trashed.permits(.trash))
+        #expect(trashed.permits(.restore))
+        #expect(trashed.permits(.delete))
+        menu.perform(.delete, on: trashed)
+        let deletion = try #require(menu.state.pending)
+        menu.cancel(deletion)
+        #expect(menu.confirm(deletion) == nil)
+        await menu.perform(.restore, on: trashed)?.value
+        #expect(fixture.store.items.contains { $0.id == "two" })
+    }
+
+    @Test
+    func cancellingBeforeTheSheetDetachesRefreshesTheSameItemCommandsOnFocusReturn() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let gate = TrashMoveGate()
+        gate.open()
+        fixture.harness.engine.trashMoveGate = gate
+        let menu = fixture.menu
+        fixture.model.selectedItemId = "one"
+        menu.refreshCommandFocus()
+        let commands = try #require(menu.focusedCommands)
+        let target = try #require(commands.target(id: fixture.model.selectedItemId))
+        commands.perform(.trash, on: target)
+        let canceled = try #require(menu.state.pending)
+        #expect(menu.focusedCommands == nil)
+        fixture.focused = false
+        menu.refreshCommandFocus()
+        menu.cancel(canceled)
+
+        let changed = ChangeFlag()
+        let enabled = withObservationTracking {
+            commands.canUse(target)
+        } onChange: {
+            changed.fire()
+        }
+        #expect(!enabled)
+        #expect(menu.focusedCommands == nil)
+        menu.refreshCommandFocus()
+        #expect(!changed.isSet)
+        fixture.focused = true
+        let regained = menu.refreshCommandFocus()
+        #expect(regained)
+        #expect(changed.isSet)
+        #expect(commands.canUse(target))
+        #expect(menu.confirm(canceled) == nil)
+        #expect(menu.resumeConfirmation() == nil)
+        #expect(gate.enteredCount == 0)
+
+        let returned = try #require(menu.focusedCommands)
+        returned.perform(.trash, on: target)
+        let confirmed = try #require(menu.state.pending)
+        #expect(confirmed != canceled)
+        fixture.focused = false
+        menu.refreshCommandFocus()
+        #expect(menu.confirm(confirmed) == nil)
+        #expect(menu.resumeConfirmation() == nil)
+        fixture.focused = true
+        let restored = menu.refreshCommandFocus()
+        #expect(restored)
+        let task = try #require(menu.resumeConfirmation())
+        #expect(!menu.refreshCommandFocus())
+        #expect(menu.resumeConfirmation() == nil)
+        await task.value
+        #expect(gate.enteredCount == 1)
+        #expect(fixture.store.deletedItems.contains { $0.id == "one" })
+    }
+
+    @Test
+    func publishedMenuFocusCannotOverrideLiveFocusOrRestoreStaleConsent() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        fixture.model.selectedItemId = "one"
+        menu.refreshCommandFocus()
+        let commands = try #require(menu.focusedCommands)
+        let target = try #require(commands.target(id: "one"))
+        fixture.focused = false
+        #expect(!commands.canUse(target))
+        #expect(!commands.canLock)
+        commands.perform(.trash, on: target)
+        #expect(menu.state.pending == nil)
+        fixture.focused = true
+        commands.perform(.trash, on: target)
+        let prompt = try #require(menu.state.pending)
+        fixture.focused = false
+        menu.refreshCommandFocus()
+        #expect(menu.confirm(prompt) == nil)
+        fixture.model.selectedItemId = "two"
+        fixture.model.selectedItemId = "one"
+        fixture.focused = true
+        menu.refreshCommandFocus()
+        #expect(menu.resumeConfirmation() == nil)
+        #expect(menu.state.pending == nil)
+        #expect(!commands.canUse(target))
+        #expect(fixture.store.items.contains { $0.id == "one" })
+        fixture.model.isNewFolderSheetPresented = true
+        #expect(menu.focusedCommands == nil)
+        fixture.model.isNewFolderSheetPresented = false
+        #expect(menu.focusedCommands != nil)
+        try await fixture.store.lock()
+        try await fixture.unlock()
+        menu.refreshCommandFocus()
+        #expect(menu.focusedCommands == nil)
+        #expect(!commands.canLock)
+    }
+
+    @Test
+    func anApprovedRequestWaitsForItsOwnWindowAndDispatchesExactlyOnce() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let gate = TrashMoveGate()
+        gate.open()
+        fixture.harness.engine.trashMoveGate = gate
+        let menu = fixture.menu
+        fixture.model.selectedItemId = "one"
+        let target = try #require(menu.target(id: "one"))
+        menu.perform(.trash, on: target)
+        let prompt = try #require(menu.state.pending)
+        fixture.focused = false
+        #expect(menu.confirm(prompt) == nil)
+        #expect(menu.resumeConfirmation() == nil)
+        #expect(gate.enteredCount == 0)
+        fixture.focused = true
+        let task = try #require(menu.resumeConfirmation())
+        #expect(menu.confirm(prompt) == nil)
+        #expect(menu.resumeConfirmation() == nil)
+        await task.value
+        #expect(gate.enteredCount == 1)
+        #expect(fixture.store.deletedItems.contains { $0.id == "one" })
+    }
+
+    @Test
+    func aDismissalOrSelectionChangeInvalidatesDeferredConsent() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        fixture.model.selectedItemId = "one"
+        let target = try #require(menu.target(id: "one"))
+        menu.perform(.trash, on: target)
+        let canceled = try #require(menu.state.pending)
+        fixture.focused = false
+        #expect(menu.confirm(canceled) == nil)
+        menu.cancel(canceled)
+        fixture.focused = true
+        menu.perform(.trash, on: target)
+        let replacement = try #require(menu.state.pending)
+        #expect(menu.resumeConfirmation() == nil)
+        fixture.focused = false
+        #expect(menu.confirm(replacement) == nil)
+        fixture.model.selectedItemId = "two"
+        fixture.focused = true
+        #expect(menu.resumeConfirmation() == nil)
+        #expect(menu.state.pending == nil)
+        #expect(fixture.store.items.contains { $0.id == "one" })
+    }
+
+    @Test
+    func unchangedOrAbsentRevisionCannotRetargetAnOldMenu() async throws {
+        for revision in [String?.none, "2026-12-24T09:00:00Z"] {
+            let fixture = try await Fixture()
+            defer { fixture.cleanup() }
+            fixture.model.selectedItemId = "one"
+            fixture.harness.engine.storedItems[0].revisionDate = revision
+            _ = try await fixture.store.sync()
+            let menu = fixture.menu
+            let target = try #require(menu.target(id: "one"))
+            let original = fixture.harness.engine.storedItems[0]
+            let session = fixture.store.sessionEpoch
+            menu.perform(.trash, on: target)
+            let request = try #require(menu.state.pending)
+            #expect(menu.title(for: request) != nil)
+
+            var replacement = TestFixtures.login(id: "one", name: "Replacement", uri: "https://other.example")
+            replacement.login?.password = UUID().uuidString
+            replacement.revisionDate = revision
+            fixture.harness.engine.storedItems[0] = replacement
+            _ = try await fixture.store.sync()
+            #expect(fixture.store.sessionEpoch == session)
+            #expect(menu.state.pending == nil)
+            #expect(menu.title(for: request) == nil)
+            #expect(menu.confirm(request) == nil)
+            var opened = false
+            menu.perform(.website, on: target) { _ in opened = true }
+            menu.perform(.edit, on: target)
+            menu.perform(.largeType, on: target)
+            await menu.perform(.favorite, on: target)?.value
+            #expect(!opened)
+            #expect(fixture.model.presentedEditorMode == nil)
+            #expect(fixture.model.presentedLargeType(store: fixture.store) == nil)
+            #expect(fixture.store.items.first { $0.id == "one" }?.favorite == false)
+
+            let current = try #require(menu.target(id: "one"))
+            menu.perform(.website, on: current) { _ in opened = true }
+            #expect(opened)
+            fixture.harness.engine.storedItems[0] = original
+            _ = try await fixture.store.sync()
+            menu.perform(.trash, on: target)
+            #expect(menu.state.pending == nil)
+        }
+    }
+
+    @Test
+    func aTrashOnlyRefreshVoidsAnApprovedDeletionBeforeFocusReturns() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        fixture.model.selectedSection = .trash
+        let target = try #require(menu.target(id: "discarded"))
+        menu.perform(.delete, on: target)
+        let request = try #require(menu.state.pending)
+        fixture.focused = false
+        #expect(menu.confirm(request) == nil)
+        fixture.harness.engine.storedItems[3].name = "Replacement"
+        _ = try await fixture.store.sync()
+        fixture.focused = true
+        #expect(menu.resumeConfirmation() == nil)
+        #expect(menu.title(for: request) == nil)
+        #expect(menu.state.pending == nil)
+        menu.perform(.delete, on: target)
+        #expect(menu.state.pending == nil)
+        let current = try #require(menu.target(id: "discarded"))
+        menu.perform(.delete, on: current)
+        let next = try #require(menu.state.pending)
+        #expect(menu.confirm(request) == nil)
+        #expect(menu.state.pending == next)
+        menu.cancel(next)
+        #expect(fixture.store.deletedItems.contains { $0.id == "discarded" })
+    }
+
+    @Test
+    func anAuthorizedMenuCannotGrantAccessToAReplacementWithTheSameRevision() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        model.selectedItemId = "protected"
+        let item = try #require(model.selectedItem(in: fixture.store))
+        model.repromptPassword = fixture.harness.engine.expectedMasterPassword
+        #expect(await model.submitRepromptPassword(for: item, store: fixture.store))
+        let prior = try #require(menu.target(id: "protected"))
+        #expect(prior.permits(.website))
+        menu.perform(.largeType, on: prior)
+        #expect(model.presentedLargeType(store: fixture.store) != nil)
+        fixture.harness.engine.storedItems[2].login?.password = UUID().uuidString
+        _ = try await fixture.store.sync()
+        #expect(model.presentedLargeType(store: fixture.store) == nil)
+        let replacement = try #require(model.selectedItem(in: fixture.store))
+        #expect(!model.isRevealed(replacement, store: fixture.store))
+        let current = try #require(menu.target(id: replacement.id))
+        #expect(!current.permits(.edit))
+        #expect(!current.permits(.website))
+        menu.perform(.largeType, on: prior)
+        #expect(model.presentedLargeType(store: fixture.store) == nil)
+        model.repromptPassword = fixture.harness.engine.expectedMasterPassword
+        #expect(await model.submitRepromptPassword(for: replacement, store: fixture.store))
+        menu.perform(.edit, on: prior)
+        #expect(model.presentedEditorMode == nil)
+        let authorized = try #require(menu.target(id: replacement.id))
+        #expect(authorized.permits(.edit))
+    }
+
+    @Test
+    func unrelatedReorderingKeepsTheTargetButMetadataChangesRetireOnlyTheOldActions() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        let store = fixture.store
+        model.selectedItemId = "protected"
+        try await fixture.verifySelected()
+        let original = try #require(menu.target(id: "protected"))
+        let approval = try #require(store.repromptVersion(for: original.id))
+        menu.perform(.largeType, on: original)
+        menu.perform(.trash, on: original)
+        let request = try #require(menu.state.pending)
+
+        fixture.harness.engine.storedItems[1].name = "Unrelated"
+        fixture.harness.engine.storedItems.swapAt(0, 2)
+        try store.reloadItemsFromSharedStorage()
+        #expect(menu.target(id: original.id) == original)
+        #expect(menu.state.pending == request)
+        #expect(menu.title(for: request) != nil)
+        #expect(model.presentedLargeType(store: store) != nil)
+
+        fixture.harness.engine.storedItems[0].favorite.toggle()
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.repromptVersion(for: original.id) == approval)
+        #expect(menu.state.pending == nil)
+        #expect(menu.confirm(request) == nil)
+        #expect(model.presentedLargeType(store: store) == nil)
+        let starred = try #require(menu.target(id: original.id))
+        #expect(starred.permits(.edit))
+        await menu.perform(.move("work"), on: original)?.value
+        #expect(store.publishedItem(for: original.id)?.folderId == nil)
+        await menu.perform(.move("work"), on: starred)?.value
+        #expect(store.publishedItem(for: original.id)?.folderId == "work")
+        #expect(store.repromptVersion(for: original.id) == approval)
+        menu.perform(.edit, on: starred)
+        #expect(model.presentedEditorMode == nil)
+
+        fixture.harness.engine.storedItems[0].favorite.toggle()
+        fixture.harness.engine.storedItems[0].folderId = nil
+        try store.reloadItemsFromSharedStorage()
+        #expect(store.repromptVersion(for: original.id) == approval)
+        var launches = 0
+        menu.perform(.website, on: original) { _ in launches += 1 }
+        #expect(launches == 0)
+        let current = try #require(menu.target(id: original.id))
+        menu.perform(.website, on: current) { _ in launches += 1 }
+        #expect(launches == 1)
+    }
+
+    @Test
+    func aSecondContentChangeAfterFreshApprovalCannotRestoreEarlierCommands() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        let store = fixture.store
+        model.selectedItemId = "protected"
+        try await fixture.verifySelected()
+        let first = try #require(menu.target(id: "protected"))
+        let original = fixture.harness.engine.storedItems[2]
+        fixture.harness.engine.storedItems[2].login?.password = UUID().uuidString
+        try store.reloadItemsFromSharedStorage()
+        try await fixture.verifySelected()
+        let second = try #require(menu.target(id: first.id))
+        #expect(second.permits(.largeType))
+        menu.perform(.largeType, on: first)
+        #expect(model.presentedLargeType(store: store) == nil)
+        menu.perform(.largeType, on: second)
+        #expect(model.presentedLargeType(store: store) != nil)
+
+        fixture.harness.engine.storedItems[0].name = "Other"
+        try store.reloadItemsFromSharedStorage()
+        #expect(menu.target(id: first.id) == second)
+        #expect(model.presentedLargeType(store: store) != nil)
+        fixture.harness.engine.storedItems[2] = original
+        try store.reloadItemsFromSharedStorage()
+        #expect(model.presentedLargeType(store: store) == nil)
+        #expect(menu.target(id: first.id)?.permits(.edit) == false)
+        try await fixture.verifySelected()
+        for retired in [first, second] {
+            menu.perform(.edit, on: retired)
+            menu.perform(.largeType, on: retired)
+            menu.perform(.trash, on: retired)
+            #expect(model.presentedEditorMode == nil)
+            #expect(model.presentedLargeType(store: store) == nil)
+            #expect(menu.state.pending == nil)
+        }
+        let latest = try #require(menu.target(id: first.id))
+        menu.perform(.edit, on: latest)
+        let editor = try #require(model.presentedEditorMode)
+        #expect(editor.access?.target.version == store.itemVersion(for: first.id))
+        #expect(editor.draft.state(for: editor.access, in: store) == .current)
+    }
+
+    @Test
+    func editingTheClickedRowUsesItsSelectionAndExpiresWithTheSession() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        let menu = fixture.menu
+        model.selectedItemId = "one"
+        let clicked = try #require(menu.target(id: "two"))
+        menu.perform(.edit, on: clicked)
+        let editor = try #require(model.presentedEditorMode)
+        #expect(model.selectedItemId == "two")
+        #expect(editor.access?.target.version == store.itemVersion(for: "two"))
+        #expect(editor.draft.state(for: editor.access, in: store) == .current)
+        model.openItemFromQuickAccess(id: "one", in: store)
+        model.openItemFromQuickAccess(id: "two", in: store)
+        #expect(editor.draft.state(for: editor.access, in: store) == .unavailable)
+        model.presentedEditorMode = nil
+        #expect(editor.draft.state(for: editor.access, in: store) == .expired)
+        menu.perform(.edit, on: clicked)
+        #expect(model.presentedEditorMode == nil)
+
+        menu.create(.secureNote)
+        let unsaved = try #require(model.presentedEditorMode)
+        try await store.lock()
+        try await fixture.unlock()
+        #expect(unsaved.draft.state(for: unsaved.access, in: store) == .expired)
+    }
+
+    @Test
+    func returningToTheSameVersionAfterQuickAccessStillRequiresFreshActions() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let menu = fixture.menu
+        model.selectedItemId = "protected"
+        try await fixture.verifySelected()
+        let old = try #require(menu.target(id: "protected"))
+        menu.perform(.trash, on: old)
+        let request = try #require(menu.state.pending)
+        fixture.focused = false
+        #expect(menu.confirm(request) == nil)
+        model.openItemFromQuickAccess(id: "two", in: fixture.store)
+        model.openItemFromQuickAccess(id: "protected", in: fixture.store)
+        try await fixture.verifySelected()
+        fixture.focused = true
+        #expect(menu.resumeConfirmation() == nil)
+        #expect(menu.state.pending == nil)
+        let current = try #require(menu.target(id: "protected"))
+        #expect(old.version == current.version)
+        #expect(!menu.canUse(old))
+        #expect(menu.canUse(current))
+        menu.perform(.largeType, on: old)
+        #expect(model.presentedLargeType(store: fixture.store) == nil)
+        menu.perform(.largeType, on: current)
+        #expect(model.presentedLargeType(store: fixture.store) != nil)
+    }
+
+    @Test
+    func aNewRequestRetiresEvenAnAlreadyQueuedConfirmation() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let gate = TrashMoveGate()
+        gate.open()
+        fixture.harness.engine.trashMoveGate = gate
+        let menu = fixture.menu
+        let target = try #require(menu.target(id: "one"))
+        menu.perform(.trash, on: target)
+        let first = try #require(menu.state.pending)
+        let removal = try #require(menu.confirm(first))
+        menu.requestSignOut()
+        let second = try #require(menu.state.pending)
+        let signOut = try #require(menu.confirm(second))
+        menu.perform(.trash, on: target)
+        let latest = try #require(menu.state.pending)
+        menu.cancel(latest)
+        await removal.value
+        await signOut.value
+        #expect(gate.enteredCount == 0)
+        #expect(fixture.store.status == .unlocked)
+        #expect(menu.canUse(target))
+    }
+
+    @Test
+    func anAlreadyQueuedRemovalCannotOutliveAnIdenticalRecreation() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let gate = TrashMoveGate()
+        gate.open()
+        fixture.harness.engine.trashMoveGate = gate
+        let menu = fixture.menu
+        let target = try #require(menu.target(id: "one"))
+        menu.perform(.trash, on: target)
+        let pending = try #require(menu.state.pending)
+        let task = try #require(menu.confirm(pending))
+        let item = fixture.harness.engine.storedItems.removeFirst()
+        try fixture.store.reloadItemsFromSharedStorage()
+        fixture.harness.engine.storedItems.insert(item, at: 0)
+        try fixture.store.reloadItemsFromSharedStorage()
+        await task.value
+        #expect(gate.enteredCount == 0)
+        #expect(fixture.store.items.contains { $0.id == "one" })
+        #expect(menu.target(id: "one") != target)
+    }
+
+    @Test
+    func permanentDeletionRequiresASettledTrashPublication() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let gate = TrashMoveGate()
+        defer { gate.open() }
+        fixture.harness.engine.trashMoveGate = gate
+        let menu = fixture.menu
+        fixture.model.selectedSection = .trash
+        let before = try #require(menu.target(id: "discarded"))
+        menu.perform(.delete, on: before)
+        let pending = try #require(menu.state.pending)
+        let moving = Task { try await fixture.store.softDeleteItem(id: "discarded") }
+        try await gate.waitUntilEntered()
+        let held = try #require(menu.target(id: "discarded"))
+        #expect(!held.permits(.delete))
+        #expect(menu.confirm(pending) == nil)
+        menu.perform(.delete, on: held)
+        #expect(menu.state.pending == nil)
+        gate.open()
+        try await moving.value
+        let final = try #require(menu.target(id: "discarded"))
+        #expect(final.permits(.delete))
+        menu.perform(.delete, on: held)
+        #expect(menu.state.pending == nil)
+        #expect(gate.enteredCount == 1)
+    }
+
+    @Test
+    func nonItemStateKeepsTargetsAndARefreshDoesNotCancelAccountConsent() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let target = try #require(menu.target(id: "one"))
+        menu.sort(by: .name)
+        menu.hideEmpty(false)
+        fixture.store.recordUserActivity()
+        menu.perform(.edit, on: target)
+        #expect(fixture.model.presentedEditorMode?.id == "edit-one")
+        fixture.model.presentedEditorMode = nil
+        menu.requestSignOut()
+        let signOut = try #require(menu.state.pending)
+        fixture.harness.engine.storedItems[1].name = "Replacement"
+        _ = try await fixture.store.sync()
+        #expect(menu.title(for: signOut) != nil)
+        menu.cancel(signOut)
+    }
+
+    @Test
+    func aTargetCannotBeUsedByAnotherStoreWithEquivalentItems() async throws {
+        let first = try await Fixture()
+        defer { first.cleanup() }
+        let second = try await Fixture()
+        defer { second.cleanup() }
+        let target = try #require(first.menu.target(id: "one"))
+        second.menu.perform(.edit, on: target)
+        #expect(second.model.presentedEditorMode == nil)
+    }
+
+    @Test
+    func pendingDeletionCannotCrossSessionsSelectionOrRevisions() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        fixture.model.selectedSection = .trash
+        let old = try #require(menu.target(id: "discarded"))
+        menu.perform(.delete, on: old)
+        let stale = try #require(menu.state.pending)
+        fixture.model.selectedItemId = "discarded"
+        #expect(menu.confirm(stale) == nil)
+        let current = try #require(menu.target(id: "discarded"))
+        menu.perform(.delete, on: current)
+        let changed = try #require(menu.state.pending)
+        fixture.harness.engine.storedItems[3].revisionDate = "2026-12-23T12:00:00Z"
+        _ = try await fixture.store.sync()
+        #expect(menu.confirm(changed) == nil)
+        let next = try #require(menu.target(id: "discarded"))
+        menu.perform(.delete, on: next)
+        let queued = try #require(menu.state.pending)
+        try await fixture.store.lock()
+        try await fixture.unlock()
+        #expect(menu.confirm(queued) == nil)
+        #expect(fixture.store.deletedItems.contains { $0.id == "discarded" })
+        let fresh = fixture.menu
+        let target = try #require(fresh.target(id: "discarded"))
+        fresh.perform(.delete, on: target)
+        let deleteOnce = try #require(fresh.state.pending)
+        await fresh.confirm(deleteOnce)?.value
+        #expect(!fixture.store.deletedItems.contains { $0.id == "discarded" })
+    }
+
+    @Test
+    func goToFindAndSignOutUseTheCurrentWindowAndStore() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        model.selectedItemId = "one"
+        model.searchQuery = "First"
+        menu.go(to: .folder(id: "gone"))
+        #expect(model.selectedItemId == "one")
+        menu.go(to: .folder(id: "work"))
+        #expect(model.selectedSection == .folder(id: "work"))
+        #expect(model.selectedItemId == nil)
+        #expect(model.searchQuery.isEmpty)
+        menu.find()
+        #expect(model.searchFocusRequestToken == 1)
+        menu.requestSignOut()
+        let first = try #require(menu.state.pending)
+        menu.cancel(first)
+        #expect(fixture.store.status == .unlocked)
+        menu.requestSignOut()
+        let second = try #require(menu.state.pending)
+        await menu.confirm(second)?.value
+        #expect(fixture.store.status == .signedOut)
+    }
+
+    @MainActor
+    private final class Fixture {
+        let harness = TestStoreHarness.make()
+        let model: VaultSplitViewModel
+        let suite: String
+        var focused = true
+        var store: VaultStore { harness.store }
+
+        var menu: VaultMenuContext {
+            VaultMenuContext(store: store, model: model, state: VaultMenuState()) { [weak self] in
+                self?.focused == true
+            }
+        }
+
+        init() async throws {
+            let suiteName = "VaultMenuTests.\(UUID().uuidString)"
+            suite = suiteName
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            model = VaultSplitViewModel(userDefaults: defaults)
+            var gated = TestFixtures.login(id: "protected", name: "Protected", uri: "https://example.com")
+            gated.reprompt = 1
+            harness.engine.storedItems = [
+                TestFixtures.login(id: "one", name: "First", uri: "https://one.example"),
+                TestFixtures.login(id: "two", name: "Second"),
+                gated,
+                TestFixtures.login(id: "discarded", name: "Discarded", deletedDate: "2026-12-20T00:00:00Z"),
+            ]
+            harness.engine.storedFolders = [
+                FfiVaultFolder(id: "work", name: "Work", creationDate: nil, revisionDate: nil),
+            ]
+            _ = try await store.signIn(
+                baseUrl: "https://vault.invalid",
+                email: "test@example.invalid",
+                masterPassword: harness.engine.expectedMasterPassword
+            )
+        }
+
+        func verifySelected() async throws {
+            let item = try #require(model.selectedItem(in: store))
+            model.repromptPassword = harness.engine.expectedMasterPassword
+            let verified = await model.submitRepromptPassword(for: item, store: store)
+            try #require(verified)
+        }
+
+        func unlock() async throws {
+            try await store.unlockWithPassword(harness.engine.expectedMasterPassword)
+        }
+
+        func cleanup() {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            harness.cleanup()
+        }
+    }
+}
