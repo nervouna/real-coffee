@@ -191,7 +191,27 @@ def encode(name, width, height, pixels):
     return PNG + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def reencode(decoder, name, data):
+def verify_column(name, width, height, pixels, seen):
+    form, style, screen = name.split("-", 2)
+    if form != "ipad" or not (screen == "vault" or screen.startswith("detail-")):
+        return
+    stride = width * 4
+    region = b"".join(
+        pixels[y * stride + width // 2 * 4 + 1:(y + 1) * stride:4]
+        for y in range(height // 20, height // 4)
+    )
+    if style == "light":
+        foreground = bytes(value < 165 for value in region)
+    else:
+        foreground = bytes(value > 100 for value in region)
+    if screen != "vault":
+        require(sum(foreground) >= 40)
+    signature = style, hashlib.sha256(foreground).digest()
+    require(signature not in seen)
+    seen.add(signature)
+
+
+def reencode(decoder, name, data, columns):
     require(0 < len(data) <= MAX_BYTES)
     require(data.startswith(PNG + b"\0\0\0\rIHDR") and data.endswith(chunk(b"IEND", b"")))
     width, height = struct.unpack(">II", data[16:24])
@@ -200,6 +220,7 @@ def reencode(decoder, name, data):
         [decoder, str(width), str(height)], input=data, check=True, capture_output=True, timeout=20,
     ).stdout
     image = encode(name, width, height, pixels)
+    verify_column(name, width, height, pixels, columns)
     require(0 < len(image) <= MAX_BYTES)
     print(f"Verified {name} {width}x{height}")
     return image
@@ -271,11 +292,19 @@ def diagnose(output):
         if marker in output:
             print("Layout stage: " + category)
     stages = re.findall(
-        rb"Layout stage: (test|fixture|host|bundle|context|session|destination|scene|state|geometry|render)\r?$",
+        rb"Layout stage: (test|fixture|host|bundle|context|session|destination|scene|state|geometry|render|"
+        rb"transition|list|selection|detail|viewport|content|overlap|inset|unstable)\r?$",
         output, re.MULTILINE,
     )
     for stage in sorted(set(stages)):
         print("Layout stage: " + stage.decode("ascii"))
+    positions = re.findall(
+        rb"Layout position: ((?:light|dark) (?:vault|(?:close-)?(?:detail|large-type|editor)|watchtower|settings) "
+        rb"(?:none|login|api|note|card|identity|ssh|checking|enabled|disabled|unavailable))\r?$",
+        output, re.MULTILINE,
+    )
+    for position in sorted(set(positions))[:4]:
+        print("Layout position: " + position.decode("ascii"))
     locations = re.findall(rb"(iOSLayoutReviewTests|LayoutReviewHost)\.swift:(\d{1,5}):", output)
     for source, line in sorted(set(locations))[:12]:
         print(f"Layout diagnostic at {source.decode('ascii')}.swift:{int(line)}")
@@ -356,9 +385,10 @@ def run():
                 finally:
                     require(destinations() == devices)
                 images = collect(result, device, context, form)
+                columns = set()
                 for name in sorted(images):
                     try:
-                        png = reencode(decoder, name, images[name])
+                        png = reencode(decoder, name, images[name], columns)
                     except EVIDENCE_ERRORS:
                         print(f"Rejected image for {name}")
                         raise
@@ -366,6 +396,7 @@ def run():
                     with (staging / filename).open("xb") as target:
                         target.write(png)
                     receipts[filename] = hashlib.sha256(png).digest()
+                require(len(columns) == (14 if form == "ipad" else 0))
             hosted.report(f"{CASE} passed 1/1 on {form}, light and dark, {len(images)} images, simulator shut down")
         require(integration() == initial)
         verify_output(staging, receipts)

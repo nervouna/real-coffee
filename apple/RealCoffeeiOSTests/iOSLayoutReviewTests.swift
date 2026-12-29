@@ -10,6 +10,7 @@ final class iOSLayoutReviewTests: XCTestCase {
     func testSyntheticLayouts() async throws {
         try verifyRun()
         let destination = try await LayoutDestination()
+        try verifySplitGeometry()
         var images: [String: Data] = [:]
         for style in [UIUserInterfaceStyle.light, .dark] {
             try verifyRun()
@@ -17,6 +18,7 @@ final class iOSLayoutReviewTests: XCTestCase {
             do {
                 try await fixture.collect()
             } catch {
+                fixture.reportPosition()
                 await fixture.close()
                 throw error
             }
@@ -58,6 +60,51 @@ private func expectLayout(
         XCTFail("Layout stage: \(stage)", file: file, line: line)
         throw CancellationError()
     }
+}
+
+private enum VaultIssue: String {
+    case transition, selection, list, detail, viewport, content, overlap, inset, unstable
+}
+
+private struct DetailGeometry {
+    let frame: CGRect
+    let safe: CGRect
+    let adjusted: CGRect
+    let content: CGRect
+
+    func issue(beside list: CGRect?) -> VaultIssue? {
+        guard frame.height > 400, frame.width > 320 else { return .detail }
+        guard content.height > 120 else { return .content }
+        guard let list else { return nil }
+        let viewport = frame.intersection(safe).intersection(adjusted)
+        guard viewport.height > 400, viewport.width > 320 else { return .viewport }
+        let visible = content.intersection(viewport)
+        guard visible.height > 120, visible.width > 320 else { return .content }
+        guard list.minX < 100, list.width >= 300, list.height > 400 else { return .list }
+        guard safe.minX >= 300, viewport.minX >= 300, list.maxX <= viewport.minX else { return .overlap }
+        guard max(content.minX, adjusted.minX) >= list.maxX else { return .inset }
+        return nil
+    }
+}
+
+private func verifySplitGeometry() throws {
+    let sidebar = CGRect(x: 0, y: 80, width: 384, height: 1200)
+    let pane = CGRect(x: 384, y: 80, width: 648, height: 1200)
+    let full = sidebar.union(pane)
+    let body = CGRect(x: 384, y: 80, width: 648, height: 240)
+    let tiled = DetailGeometry(frame: pane, safe: pane, adjusted: pane, content: body)
+    let extended = DetailGeometry(frame: full, safe: pane, adjusted: pane, content: body)
+    let background = DetailGeometry(frame: full, safe: pane, adjusted: full, content: full)
+    let covered = DetailGeometry(frame: full, safe: full, adjusted: pane, content: body)
+    let narrow = DetailGeometry(frame: full, safe: pane.insetBy(dx: 164, dy: 0), adjusted: pane, content: body)
+    let short = DetailGeometry(frame: full, safe: pane, adjusted: pane, content: body.insetBy(dx: 0, dy: 60))
+    let offscreen = DetailGeometry(frame: full, safe: pane, adjusted: pane, content: body.offsetBy(dx: 0, dy: 1200))
+    try expectLayout(tiled.issue(beside: sidebar) == nil && extended.issue(beside: sidebar) == nil)
+    try expectLayout(extended.issue(beside: .null) == .list)
+    try expectLayout(extended.issue(beside: sidebar.offsetBy(dx: 10, dy: 0)) == .overlap)
+    try expectLayout(background.issue(beside: sidebar) == .inset && covered.issue(beside: sidebar) == .overlap)
+    try expectLayout(narrow.issue(beside: sidebar) == .viewport && short.issue(beside: sidebar) == .content)
+    try expectLayout(offscreen.issue(beside: sidebar) == .content)
 }
 
 @MainActor
@@ -147,6 +194,8 @@ private final class LayoutFixture {
     let auth = AuthViewModel()
     let items = LayoutFixture.examples()
     private(set) var images: [String: Data] = [:]
+    private var phase: StaticString?
+    private var variant = "none"
 
     init(destination: LayoutDestination, style: UIUserInterfaceStyle) throws {
         self.destination = destination
@@ -183,9 +232,31 @@ private final class LayoutFixture {
         }
     }
 
+    func reportPosition() {
+        guard let phase else { return }
+        let appearance = style == .light ? "light" : "dark"
+        XCTFail("Layout position: \(appearance) \(phase) \(variant)")
+    }
+
+    private func kind(of item: FfiVaultItem) throws -> String {
+        switch item.cipherType {
+        case .login: return item.isApiCredential ? "api" : "login"
+        case .card: return "card"
+        case .identity: return "identity"
+        case .secureNote: return "note"
+        case .sshKey: return "ssh"
+        case .other: throw CancellationError()
+        }
+    }
+
     func close() async {
         window.isHidden = true
         window.rootViewController = nil
+        if !destination.phone {
+            let host = destination.scene.delegate as? LayoutReviewScene
+            host?.window?.makeKey()
+            if host?.window?.isKeyWindow != true { XCTFail("Layout stage: scene") }
+        }
         if store.status == .unlocked {
             do {
                 try await store.lock()
@@ -276,7 +347,10 @@ private final class LayoutFixture {
         engine.currentStatus = .unlocked
         try await store.bootstrap()
         try expectLayout(store.status == .unlocked && store.items.count == items.count)
+        phase = "vault"
         try await vault()
+        phase = "watchtower"
+        variant = "none"
         let watchtower = try await mount(iOSWatchtowerView(
             store: store, splitViewModel: VaultSplitViewModel(userDefaults: defaults), clipboardBanner: banner
         ))
@@ -285,6 +359,8 @@ private final class LayoutFixture {
         try expectLayout(rowCounts(in: summary).first == 6 && visibleRowCounts(in: summary).first == 6)
         try record("watchtower", root: watchtower, title: "Watchtower")
         for state in ["checking", "enabled", "disabled", "unavailable"] {
+            phase = "settings"
+            variant = state
             try await settings(state: state, lifecycle: lifecycle)
         }
         try expectLayout(images.count == (destination.phone ? 25 : 24))
@@ -292,44 +368,57 @@ private final class LayoutFixture {
 
     private func vault() async throws {
         let model = VaultSplitViewModel(userDefaults: defaults)
-        let root = try await mount(iOSVaultListView(store: store, splitViewModel: model, clipboardBanner: banner))
+        let root = try await mount(
+            iOSVaultListView(store: store, splitViewModel: model, clipboardBanner: banner),
+            makeKey: !destination.phone
+        )
+        try await waitForVault(root, model: model)
         let list = try form(in: root)
         try expectLayout(model.filteredItems(in: store).count == items.count && model.openVaultItemId == nil)
         try expectLayout(rowCounts(in: list) == [1, items.count] && list.visibleCells.count >= items.count)
         try expectLayout(visibleRowCounts(in: list) == [1, items.count])
         try expectLayout(destination.phone ? list.bounds.width > 390 : (320...490).contains(list.bounds.width))
         try record("vault", root: root, title: "Vault")
-        let editorRows = [
-            "login": [5, 3, 2, 2, 1], "api": [4, 5, 2, 1], "note": [5, 2, 1],
-            "card": [5, 5, 2, 1], "identity": [5, 6, 9, 3, 2, 1], "ssh": [5, 2, 2, 1],
-        ]
         for item in items {
+            phase = "detail"
+            variant = try kind(of: item)
+            try expectLayout(variant == item.id)
             model.openVaultItemId = item.id
             try await settlePresentation()
+            try await waitForVault(root, model: model, selected: item)
             let access = try XCTUnwrap(iOSDetailAccess(store: store, splitViewModel: model, item: item, showsVaultItem: true))
             try expectLayout(access.canReadFields && access.item?.id == item.id)
-            let scrolls = views(UIScrollView.self, in: root.view)
-            let detail = scrolls.contains { scroll in
-                let frame = scroll.convert(scroll.bounds, to: window).intersection(window.bounds)
-                return !(scroll is UICollectionView) && frame.height > 400 && frame.width > 320
-                    && scroll.contentSize.height > 120 && (destination.phone || frame.minX >= 300)
-            }
-            try expectLayout(detail)
+            let other = try XCTUnwrap(items.first { $0.id != item.id })
+            let unrelated = iOSDetailAccess(store: store, splitViewModel: model, item: other, showsVaultItem: true)
+            try expectLayout(unrelated == nil, stage: "selection")
             try record("detail-" + item.id, root: root)
             if item.cipherType == .secureNote {
+                phase = "large-type"
                 let present = try XCTUnwrap(access.largeTypeAction("field-0"))
                 present()
                 try await settlePresentation()
                 let masked = LargeTypeValue(label: "Example", value: "••••••••")
                 try expectLayout(access.canReadFields && model.presentedLargeType(store: store) == masked)
                 try record("large-type", root: root, title: masked.label)
+                phase = "close-large-type"
                 model.dismissLargeType()
                 try await settlePresentation()
                 try expectLayout(root.presentedViewController == nil)
+                try await waitForVault(root, model: model, selected: item)
             }
+            phase = "close-detail"
             model.closeVaultItem(store: store)
             try await settlePresentation()
+            try await waitForVault(root, model: model)
+        }
 
+        let editorRows = [
+            "login": [5, 3, 2, 2, 1], "api": [4, 5, 2, 1], "note": [5, 2, 1],
+            "card": [5, 5, 2, 1], "identity": [5, 6, 9, 3, 2, 1], "ssh": [5, 2, 2, 1],
+        ]
+        for item in items {
+            phase = "editor"
+            variant = try kind(of: item)
             let mode = item.isApiCredential ? ItemEditorMode.createApiCredential : .create(item.cipherType)
             let blankDraft = mode.draft.editFingerprint
             model.presentedEditorMode = mode
@@ -351,10 +440,127 @@ private final class LayoutFixture {
             try expectLayout(mode.draft.cardNumber.isEmpty && mode.draft.cardCode.isEmpty && mode.draft.sshMaterial == nil)
             let title = item.isApiCredential ? "New API Credential" : "New Item"
             try record("editor-" + item.id, root: root, title: title)
+            phase = "close-editor"
             model.presentedEditorMode = nil
             try await settlePresentation()
             try expectLayout(root.presentedViewController == nil)
+            try await waitForVault(root, model: model)
         }
+    }
+
+    private func waitForVault(
+        _ root: UIHostingController<iOSVaultListView>, model: VaultSplitViewModel, selected: FfiVaultItem? = nil
+    ) async throws {
+        var pending = VaultIssue.unstable
+        var ready = false
+        for _ in 0..<40 {
+            window.layoutIfNeeded()
+            if let issue = vaultIssue(root, model: model, selected: selected) {
+                pending = issue
+                ready = false
+            } else if ready {
+                return
+            } else {
+                pending = .unstable
+                ready = true
+            }
+            try await Task.sleep(for: .milliseconds(75))
+        }
+        XCTFail("Layout stage: \(pending.rawValue)")
+        throw CancellationError()
+    }
+
+    private func vaultIssue(
+        _ root: UIHostingController<iOSVaultListView>, model: VaultSplitViewModel, selected: FfiVaultItem?
+    ) -> VaultIssue? {
+        guard window.rootViewController === root, root.viewIfLoaded?.window === window,
+              destination.phone || destination.scene.keyWindow === window,
+              root.presentedViewController == nil, !transitioning(root),
+              model.presentedEditorMode == nil, model.presentedLargeType(store: store) == nil
+        else { return .transition }
+        guard root.rootView.store === store, root.rootView.splitViewModel === model,
+              model.openVaultItemId == selected?.id, model.selectedItemId == selected?.id,
+              model.selectedItem(in: store) == selected
+        else { return .selection }
+        var sidebar: CGRect?
+        if selected == nil || !destination.phone {
+            let forms = views(UICollectionView.self, in: root.view).filter { $0.bounds.height > 300 }
+            guard forms.count == 1, let list = forms.first, !list.isDecelerating,
+                  rowCounts(in: list) == [1, items.count], visibleRowCounts(in: list) == [1, items.count]
+            else { return .list }
+            if !destination.phone {
+                let visible = safeFrame(list)
+                guard (320...490).contains(list.bounds.width), visible.width >= 300,
+                      visible.height > 400, visible.minX < 100 else { return .list }
+                sidebar = visible
+                if let selected, let issue = rowIssue(selected, in: list, visible: visible, model: model) {
+                    return issue
+                }
+            }
+        }
+        guard let selected else { return nil }
+        guard let access = iOSDetailAccess(store: store, splitViewModel: model, item: selected, showsVaultItem: true),
+              access.canReadFields, access.item == selected else { return .selection }
+        var pending = VaultIssue.detail
+        var matches = 0
+        for scroll in views(UIScrollView.self, in: root.view) where !(scroll is UICollectionView) {
+            let frame = scroll.convert(scroll.bounds, to: window).intersection(window.bounds)
+            guard frame.height > 400, frame.width > 320 else { continue }
+            guard scroll.contentSize.height > 120 else {
+                pending = .content
+                continue
+            }
+            let adjusted = scroll.bounds.inset(by: scroll.adjustedContentInset)
+            let content = CGRect(origin: .zero, size: scroll.contentSize)
+            let geometry = DetailGeometry(
+                frame: frame, safe: safeFrame(scroll), adjusted: scroll.convert(adjusted, to: window),
+                content: scroll.convert(content, to: window)
+            )
+            if let issue = geometry.issue(beside: sidebar) {
+                pending = issue
+            } else {
+                matches += 1
+            }
+        }
+        if matches > 1 { return .unstable }
+        return matches == 1 ? nil : pending
+    }
+
+    private func rowIssue(
+        _ item: FfiVaultItem, in list: UICollectionView, visible: CGRect, model: VaultSplitViewModel
+    ) -> VaultIssue? {
+        let sections = 0..<list.numberOfSections
+        guard let row = model.filteredItems(in: store).firstIndex(of: item),
+              let section = sections.first(where: { list.numberOfItems(inSection: $0) == items.count })
+        else { return .selection }
+        let path = IndexPath(item: row, section: section)
+        guard let cell = list.cellForItem(at: path),
+              visible.intersects(cell.convert(cell.bounds, to: window))
+        else { return .list }
+        if let paths = list.indexPathsForSelectedItems, !paths.isEmpty, paths != [path] {
+            return .selection
+        }
+        return nil
+    }
+
+    private func transitioning(_ controller: UIViewController) -> Bool {
+        if controller.transitionCoordinator != nil { return true }
+        for child in controller.children where child.viewIfLoaded?.window === window {
+            if transitioning(child) { return true }
+        }
+        return false
+    }
+
+    private func safeFrame(_ view: UIView) -> CGRect {
+        var area = view.convert(view.safeAreaLayoutGuide.layoutFrame, to: window)
+        var ancestor = view.superview
+        while let parent = ancestor {
+            if parent.clipsToBounds || parent.safeAreaInsets.left > 0 || parent.safeAreaInsets.right > 0 {
+                area = area.intersection(parent.convert(parent.safeAreaLayoutGuide.layoutFrame, to: window))
+            }
+            ancestor = parent.superview
+        }
+        return area.intersection(window.safeAreaLayoutGuide.layoutFrame)
     }
 
     private func settings(state: String, lifecycle: iOSAppLifecycleCoordinator) async throws {
@@ -400,6 +606,9 @@ private final class LayoutFixture {
             let bottom = form.contentSize.height - form.bounds.height + form.adjustedContentInset.bottom
             form.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
             try await settlePresentation()
+        } else if let last = paths.last, !visibleRows().contains(last) {
+            form.scrollToItem(at: last, at: .bottom, animated: false)
+            try await settlePresentation()
         }
         covered.formUnion(visibleRows())
         try expectLayout(Set(paths.suffix(autoFillRows + 1)).isSubset(of: covered))
@@ -407,10 +616,16 @@ private final class LayoutFixture {
         try record("settings-" + state, root: root, title: "Settings")
     }
 
-    private func mount<Content: View>(_ content: Content) async throws -> UIViewController {
+    private func mount<Content: View>(
+        _ content: Content, makeKey: Bool = false
+    ) async throws -> UIHostingController<Content> {
         let root = UIHostingController(rootView: content)
         window.rootViewController = root
-        window.isHidden = false
+        if makeKey {
+            window.makeKeyAndVisible()
+        } else {
+            window.isHidden = false
+        }
         try await settlePresentation()
         return root
     }
@@ -426,6 +641,7 @@ private final class LayoutFixture {
             }
             try await Task.sleep(for: .milliseconds(100))
         }
+        XCTFail("Layout stage: transition")
         throw CancellationError()
     }
 

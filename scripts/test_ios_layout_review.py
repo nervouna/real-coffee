@@ -121,9 +121,12 @@ class LayoutEvidenceTests(unittest.TestCase):
         with patch("sys.stdout", output):
             review.diagnose(b"/private/path/iOSLayoutReviewTests.swift:74: error: Layout stage: context\n"
                             b"Other.swift:18: private details\nLayout stage: unknown\n** TEST FAILED **\n"
+                            b"Layout stage: viewport\nLayout position: light detail api\n"
+                            b"Layout position: light detail api extra\nLayout position: light detail unlisted\n"
                             b"LayoutReviewHost.swift:12: error: private details\n")
         self.assertEqual(set(output.getvalue().splitlines()), {
             "Layout stage: context", "Layout stage: test-failed",
+            "Layout stage: viewport", "Layout position: light detail api",
             "Layout diagnostic at iOSLayoutReviewTests.swift:74",
             "Layout diagnostic at LayoutReviewHost.swift:12",
         })
@@ -327,6 +330,35 @@ class LayoutEvidenceTests(unittest.TestCase):
         mixed = left[:-80] + black[:80]
         self.assertTrue(review.encode("ipad-light-detail-card", width, height, mixed * height))
 
+    def test_ipad_detail_content_must_change_independently_of_the_sidebar(self):
+        width, height = 160, 200
+        light = b"\xff\xff\xff\xff"
+        dark = b"\0\0\0\xff"
+        for style, background, ink in (("light", light, dark), ("dark", dark, light)):
+            seen = set()
+            prefix = "ipad-" + style + "-"
+            side = ink * 20 + background * 60
+            other = background * 30 + ink * 20 + background * 30
+            empty = background * 80
+            title = ink * 20 + background * 60
+            alternate = background * 40 + ink * 20 + background * 20
+            first = (side + title) * height
+            repeated = (other + title) * height
+            review.verify_column(prefix + "detail-login", width, height, first, seen)
+            self.assertTrue(review.encode(prefix + "detail-api", width, height, repeated))
+            with self.assertRaises(ValueError):
+                review.verify_column(prefix + "detail-api", width, height, repeated, seen)
+            review.verify_column(prefix + "detail-api", width, height, (other + alternate) * height, seen)
+            with self.assertRaises(ValueError):
+                review.verify_column(prefix + "vault", width, height, first, seen)
+            blank = (side + empty) * 100 + (side + title) * 100
+            with self.assertRaises(ValueError):
+                review.verify_column(prefix + "detail-ssh", width, height, blank, seen)
+            review.verify_column(prefix + "vault", width, height, blank, seen)
+            with self.assertRaises(ValueError):
+                review.encode(prefix + "detail-card", width, height, (empty + title) * height)
+            self.assertEqual(len(seen), 3)
+
     def test_malformed_or_oversized_inputs_never_reach_the_decoder(self):
         with patch.object(review.subprocess, "run") as decoder:
             for invalid in (
@@ -336,7 +368,7 @@ class LayoutEvidenceTests(unittest.TestCase):
                 review.PNG + b"\0\0\0\rIHDR" + bytes(8) + review.chunk(b"IEND", b""),
             ):
                 with self.assertRaises(ValueError):
-                    review.reencode("decoder", "ipad-light-vault", invalid)
+                    review.reencode("decoder", "ipad-light-vault", invalid, set())
             decoder.assert_not_called()
 
     def test_cleanup_follows_even_failed_boot_or_build(self):
