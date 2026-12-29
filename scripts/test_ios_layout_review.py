@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import struct
@@ -76,12 +77,64 @@ class LayoutEvidenceTests(unittest.TestCase):
                 with patch.dict(tablet, {key: value}), self.assertRaises(ValueError):
                     review.destinations()
 
+    def test_only_a_matching_debug_host_and_session_can_request_layouts(self):
+        phone = "11111111-1111-1111-1111-111111111111"
+        nonce = "22222222-2222-4222-8222-222222222222"
+        tree = "d" * 40
+        initial = "/".join([
+            "ios-layout-review", "733-ios-layout-review", "main", "a" * 40, "b" * 40, "c" * 40, "23", "2", tree,
+        ])
+        context = f"{initial}/iphone/{phone}/{nonce}"
+        result = self.root / "review.xcresult"
+        derived = self.root / "DerivedData"
+        with patch.dict(os.environ, {"TEST_RUNNER_OTHER": "extra"}):
+            with patch.object(review.ios, "selected_developer", return_value=self.root):
+                command, env = review.layout_invocation(phone, result, context, derived)
+                self.assertEqual(command[command.index("-project") + 1], "apple/LayoutReview.xcodeproj")
+                self.assertEqual(command[command.index("-scheme") + 1], "LayoutReview")
+                self.assertEqual(command[command.index("-configuration") + 1], "Debug")
+                self.assertEqual(command[command.index("-destination") + 1], "id=" + phone)
+                self.assertIn("-only-testing:LayoutReviewTests/iOSLayoutReviewTests/testSyntheticLayouts", command)
+                stamp = hashlib.sha256(context.encode()).hexdigest()
+                self.assertIn("RC_LAYOUT_CONTEXT_SHA256=" + stamp, command)
+                self.assertEqual(env["TEST_RUNNER_RC_LAYOUT_CONTEXT"], context)
+                self.assertNotIn("TEST_RUNNER_OTHER", env)
+                self.assertNotIn("XCTestConfigurationFilePath", env)
+                self.assertNotIn("RealCoffeeiOS", command)
+                next_context = context.replace("/2/", "/3/")
+                rerun, rerun_env = review.layout_invocation(phone, result, next_context, derived)
+                self.assertNotIn("RC_LAYOUT_CONTEXT_SHA256=" + stamp, rerun)
+                self.assertEqual(rerun_env["TEST_RUNNER_RC_LAYOUT_CONTEXT"], next_context)
+                with patch.object(review.ios, "app_command", return_value=command):
+                    with self.assertRaises(ValueError):
+                        review.layout_invocation(phone, result, context, derived)
+                for old, new in (
+                    (phone, nonce), (nonce, phone), (nonce, ""), (nonce, nonce + "/extra"),
+                    ("iphone", "unknown"), ("733-ios-layout-review", "main"), ("main", "other"),
+                    ("/23/", "/0/"), ("/2/", "/02/"), (tree, tree.upper()),
+                ):
+                    with self.subTest(old=old), self.assertRaises(ValueError):
+                        review.layout_invocation(phone, result, context.replace(old, new), derived)
+
+    def test_layout_diagnostics_only_report_fixed_stages_and_source_locations(self):
+        output = io.StringIO()
+        with patch("sys.stdout", output):
+            review.diagnose(b"/private/path/iOSLayoutReviewTests.swift:74: error: Layout stage: context\n"
+                            b"Other.swift:18: private details\nLayout stage: unknown\n** TEST FAILED **\n"
+                            b"LayoutReviewHost.swift:12: error: private details\n")
+        self.assertEqual(set(output.getvalue().splitlines()), {
+            "Layout stage: context", "Layout stage: test-failed",
+            "Layout diagnostic at iOSLayoutReviewTests.swift:74",
+            "Layout diagnostic at LayoutReviewHost.swift:12",
+        })
+
     def test_one_pass_from_the_layout_unit_bundle_is_required(self):
         test = {"nodeType": "Test Case", "nodeIdentifier": review.CASE, "result": "Passed"}
         bundle = {"nodeType": "Unit test bundle", "name": review.TARGET, "children": [test]}
         review.verify_case([bundle])
         for source, key, value in (
             (bundle, "nodeType", "UI test bundle"), (bundle, "name", "Other"),
+            (bundle, "name", "RealCoffeeiOSTests"),
             (bundle, "children", []), (bundle, "children", [test, test]),
             (test, "nodeIdentifier", "Other/testSyntheticLayouts()"), (test, "result", "Skipped"),
             (test, "children", [{"nodeType": "Failure Message"}]),
@@ -229,6 +282,17 @@ class LayoutEvidenceTests(unittest.TestCase):
         for screen in ("generator", "other", "settings-secret"):
             with self.assertRaises(ValueError):
                 review.check_size("iphone-light-" + screen, 1206, 2334)
+
+    def test_full_screen_large_type_and_two_step_sheet_cannot_be_substituted(self):
+        for form, large, sheet in (
+            ("iphone", (1206, 2334), (1122, 1980)), ("ipad", (2064, 2664), (1080, 1240)),
+        ):
+            review.check_size(form + "-dark-large-type", *large)
+            review.check_size(form + "-light-two-step", *sheet)
+            with self.assertRaises(ValueError):
+                review.check_size(form + "-dark-large-type", *sheet)
+        with self.assertRaises(ValueError):
+            review.check_size("ipad-light-two-step", 2064, 2664)
 
     def test_opaque_content_is_reencoded_without_metadata(self):
         width, height = 160, 200

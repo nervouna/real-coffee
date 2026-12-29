@@ -8,9 +8,11 @@ import XCTest
 final class iOSLayoutReviewTests: XCTestCase {
     @MainActor
     func testSyntheticLayouts() async throws {
+        try verifyRun()
         let destination = try await LayoutDestination()
         var images: [String: Data] = [:]
         for style in [UIUserInterfaceStyle.light, .dark] {
+            try verifyRun()
             let fixture = try LayoutFixture(destination: destination, style: style)
             do {
                 try await fixture.collect()
@@ -24,6 +26,7 @@ final class iOSLayoutReviewTests: XCTestCase {
                 images[name] = image
             }
         }
+        try verifyRun()
         var digest = SHA256()
         digest.update(data: Data((destination.context + "\n").utf8))
         for name in images.keys.sorted() {
@@ -38,11 +41,21 @@ final class iOSLayoutReviewTests: XCTestCase {
         let receipt = digest.finalize().map { String(format: "%02x", $0) }.joined()
         XCTContext.runActivity(named: "Synthetic layouts \(receipt)") { _ in }
     }
+
+    @MainActor
+    private func verifyRun() throws {
+        let run = try XCTUnwrap(testRun, "Layout stage: test")
+        try expectLayout(run.test === self, stage: "test")
+        try expectLayout(run.startDate != nil && run.stopDate == nil, stage: "test")
+        try expectLayout(run.totalFailureCount == 0 && !run.hasBeenSkipped, stage: "test")
+    }
 }
 
-private func expectLayout(_ condition: Bool, file: StaticString = #filePath, line: UInt = #line) throws {
+private func expectLayout(
+    _ condition: Bool, stage: StaticString = "state", file: StaticString = #filePath, line: UInt = #line
+) throws {
     guard condition else {
-        XCTFail("Unexpected synthetic layout state", file: file, line: line)
+        XCTFail("Layout stage: \(stage)", file: file, line: line)
         throw CancellationError()
     }
 }
@@ -57,32 +70,64 @@ private struct LayoutDestination {
     var size: CGSize { phone ? CGSize(width: 402, height: 874) : CGSize(width: 1032, height: 1376) }
 
     init() async throws {
+        try expectLayout(!iOSUITestFixture.isActive, stage: "fixture")
+        try expectLayout(UIApplication.shared.delegate is LayoutReviewHost, stage: "host")
+        try expectLayout(Bundle.main.bundleIdentifier == "io.damao.realcoffee.layout", stage: "host")
+        try expectLayout(Bundle.main.bundleURL.lastPathComponent == "LayoutReviewHost.app", stage: "host")
+        let bundle = Bundle(for: iOSLayoutReviewTests.self)
+        try expectLayout(bundle.bundleIdentifier == "io.damao.realcoffee.layout.tests", stage: "bundle")
+        try expectLayout(bundle.bundleURL.lastPathComponent == "LayoutReviewTests.xctest", stage: "bundle")
+
         let env = ProcessInfo.processInfo.environment
-        try expectLayout(env["XCTestConfigurationFilePath"]?.isEmpty == false && !iOSUITestFixture.isActive)
-        try expectLayout(Bundle.main.bundleIdentifier == "io.damao.realcoffee.ios")
-        try expectLayout(Bundle(for: iOSLayoutReviewTests.self).bundleIdentifier == "io.damao.realcoffee.ios.tests")
-        context = try XCTUnwrap(env["RC_LAYOUT_CONTEXT"])
+        context = env["RC_LAYOUT_CONTEXT"] ?? ""
         let parts = context.components(separatedBy: "/")
-        try expectLayout(parts.count == 12)
-        try expectLayout(parts.prefix(3).elementsEqual(["ios-layout-review", "733-ios-layout-review", "main"]))
+        try expectLayout(parts.count == 12, stage: "context")
+        let prefix = ["ios-layout-review", "733-ios-layout-review", "main"]
+        try expectLayout(parts.prefix(3).elementsEqual(prefix), stage: "context")
         for index in [3, 4, 5, 8] {
-            try expectLayout(parts[index].count == 40 && parts[index].allSatisfy(\.isHexDigit))
+            let hash = parts[index]
+            let hexadecimal = hash.allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
+            try expectLayout(hash.count == 40 && hexadecimal, stage: "context")
         }
-        try expectLayout((UInt64(parts[6]) ?? 0) > 0 && (UInt64(parts[7]) ?? 0) > 0)
-        try expectLayout(UUID(uuidString: parts[10]) != nil && UUID(uuidString: parts[11]) != nil)
-        try expectLayout(env["SIMULATOR_UDID"]?.lowercased() == parts[10].lowercased())
-        try expectLayout(UIDevice.current.systemVersion == "26.5")
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        try expectLayout(scenes.count == 1)
-        scene = try XCTUnwrap(scenes.first)
-        phone = UIDevice.current.userInterfaceIdiom == .phone
+        for index in [6, 7] {
+            let number = parts[index]
+            try expectLayout((UInt64(number) ?? 0) > 0 && number.first != "0", stage: "context")
+            try expectLayout(number.allSatisfy { $0.isASCII && $0.isNumber }, stage: "context")
+        }
+        let stamp = SHA256.hash(data: Data(context.utf8)).map { String(format: "%02x", $0) }.joined()
+        let expectedStamp = Bundle.main.object(forInfoDictionaryKey: "RCLayoutContextSHA256") as? String
+        try expectLayout(stamp == expectedStamp, stage: "session")
+        let device = try XCTUnwrap(UUID(uuidString: parts[10]), "Layout stage: destination")
+        let session = try XCTUnwrap(UUID(uuidString: parts[11]), "Layout stage: session")
+        try expectLayout(session != device && session.uuidString.lowercased() == parts[11], stage: "session")
+        try expectLayout(session.uuid.6 >> 4 == 4 && session.uuid.8 >> 6 == 2, stage: "session")
+        try expectLayout(env["SIMULATOR_UDID"]?.lowercased() == parts[10].lowercased(), stage: "destination")
+        try expectLayout(UIDevice.current.systemVersion == "26.5", stage: "destination")
+        let idiom = UIDevice.current.userInterfaceIdiom
+        try expectLayout(idiom == .phone || idiom == .pad, stage: "destination")
+        phone = idiom == .phone
+        let model = phone ? "iPhone 17" : "iPad Pro 13-inch (M5)"
+        try expectLayout(env["SIMULATOR_DEVICE_NAME"] == model, stage: "destination")
         for _ in 0..<50 {
-            if scene.activationState == .foregroundActive { break }
+            let scenes = UIApplication.shared.connectedScenes
+            try expectLayout(scenes.count <= 1, stage: "scene")
+            if let candidate = scenes.first as? UIWindowScene,
+               candidate.activationState == .foregroundActive, candidate.keyWindow != nil {
+                break
+            }
             try await Task.sleep(for: .milliseconds(100))
         }
-        try expectLayout(parts[9] == form && scene.activationState == .foregroundActive)
-        try expectLayout(env["SIMULATOR_DEVICE_NAME"] == (phone ? "iPhone 17" : "iPad Pro 13-inch (M5)"))
-        try expectLayout(scene.screen.bounds.size == size && scene.screen.scale == scale)
+        let scenes = UIApplication.shared.connectedScenes
+        try expectLayout(scenes.count == 1, stage: "scene")
+        scene = try XCTUnwrap(scenes.first as? UIWindowScene, "Layout stage: scene")
+        try expectLayout(parts[9] == form, stage: "destination")
+        try expectLayout(scene.session.role == .windowApplication, stage: "scene")
+        try expectLayout(scene.activationState == .foregroundActive, stage: "scene")
+        let host = try XCTUnwrap(scene.delegate as? LayoutReviewScene, "Layout stage: scene")
+        try expectLayout(host.window?.windowScene === scene && host.window === scene.keyWindow, stage: "scene")
+        try expectLayout(scene.screen.bounds.size == size && scene.screen.scale == scale, stage: "scene")
+        try expectLayout(host.window?.bounds.size == size, stage: "scene")
+        try expectLayout(scene.effectiveGeometry.interfaceOrientation == .portrait, stage: "scene")
     }
 }
 
@@ -112,7 +157,8 @@ private final class LayoutFixture {
         let domain = "io.damao.realcoffee.layout.\(UUID().uuidString)"
         suite = domain
         defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
-        try expectLayout(defaults !== UserDefaults.standard)
+        try expectLayout(defaults !== UserDefaults.standard, stage: "fixture")
+        try expectLayout(defaults.persistentDomain(forName: domain)?.isEmpty != false, stage: "fixture")
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         board = UIPasteboard.withUniqueName()
@@ -150,7 +196,11 @@ private final class LayoutFixture {
         }
         UIPasteboard.remove(withName: board.name)
         defaults.removePersistentDomain(forName: suite)
-        XCTAssertNoThrow(try FileManager.default.removeItem(at: directory))
+        do {
+            try FileManager.default.removeItem(at: directory)
+        } catch {
+            XCTFail("Layout stage: fixture")
+        }
     }
 
     private static func examples() -> [FfiVaultItem] {
@@ -232,6 +282,7 @@ private final class LayoutFixture {
         ))
         let summary = try form(in: watchtower)
         try expectLayout(summary.visibleCells.count >= 6 && summary.numberOfSections >= 6)
+        try expectLayout(rowCounts(in: summary).first == 6 && visibleRowCounts(in: summary).first == 6)
         try record("watchtower", root: watchtower, title: "Watchtower")
         for state in ["checking", "enabled", "disabled", "unavailable"] {
             try await settings(state: state, lifecycle: lifecycle)
@@ -245,6 +296,7 @@ private final class LayoutFixture {
         let list = try form(in: root)
         try expectLayout(model.filteredItems(in: store).count == items.count && model.openVaultItemId == nil)
         try expectLayout(rowCounts(in: list) == [1, items.count] && list.visibleCells.count >= items.count)
+        try expectLayout(visibleRowCounts(in: list) == [1, items.count])
         try expectLayout(destination.phone ? list.bounds.width > 390 : (320...490).contains(list.bounds.width))
         try record("vault", root: root, title: "Vault")
         let editorRows = [
@@ -279,6 +331,7 @@ private final class LayoutFixture {
             try await settlePresentation()
 
             let mode = item.isApiCredential ? ItemEditorMode.createApiCredential : .create(item.cipherType)
+            let blankDraft = mode.draft.editFingerprint
             model.presentedEditorMode = mode
             try await settlePresentation()
             try expectLayout(model.openVaultItemId == nil && model.presentedEditorMode?.draft === mode.draft)
@@ -288,7 +341,13 @@ private final class LayoutFixture {
             let fields = try form(in: editor)
             let rows = try XCTUnwrap(editorRows[item.id])
             try expectLayout(fields.visibleCells.count >= 5 && rowCounts(in: fields) == rows)
+            try expectLayout(mode.draft.editFingerprint == blankDraft)
+            try expectLayout(mode.draft.name.isEmpty && mode.draft.notes.isEmpty && mode.draft.customFields.isEmpty)
+            try expectLayout(mode.draft.loginUsername.isEmpty && mode.draft.loginUris.allSatisfy { $0.uri.isEmpty })
             try expectLayout(mode.draft.loginPassword.isEmpty && mode.draft.loginTotp.isEmpty)
+            try expectLayout(mode.draft.sshPrivateKey.isEmpty && mode.draft.expiry == nil)
+            try expectLayout(mode.draft.identitySsn.isEmpty && mode.draft.identityPassportNumber.isEmpty)
+            try expectLayout(mode.draft.identityLicenseNumber.isEmpty && mode.draft.identityEmail.isEmpty)
             try expectLayout(mode.draft.cardNumber.isEmpty && mode.draft.cardCode.isEmpty && mode.draft.sshMaterial == nil)
             let title = item.isApiCredential ? "New API Credential" : "New Item"
             try record("editor-" + item.id, root: root, title: title)
@@ -390,6 +449,14 @@ private final class LayoutFixture {
         (0..<form.numberOfSections).map { form.numberOfItems(inSection: $0) }.filter { $0 > 0 }
     }
 
+    private func visibleRowCounts(in form: UICollectionView) -> [Int] {
+        let visible = form.indexPathsForVisibleItems
+        return (0..<form.numberOfSections).compactMap { section in
+            guard form.numberOfItems(inSection: section) > 0 else { return nil }
+            return visible.filter { $0.section == section }.count
+        }
+    }
+
     private func owns(_ root: UIViewController, screen: String) -> Bool {
         switch root {
         case is UIHostingController<iOSStartupFailureView>:
@@ -418,13 +485,15 @@ private final class LayoutFixture {
 
     private func record(_ screen: String, root: UIViewController, title: String? = nil) throws {
         try expectLayout(owns(root, screen: screen) && window.rootViewController === root)
-        try expectLayout(window.windowScene === destination.scene)
+        try expectLayout(window.windowScene === destination.scene && !window.isUserInteractionEnabled, stage: "scene")
+        try expectLayout(UIApplication.shared.connectedScenes.count == 1, stage: "scene")
         try expectLayout(destination.scene.activationState == .foregroundActive && !window.isHidden)
         try expectLayout(window.bounds.size == destination.size && window.traitCollection.displayScale == destination.scale)
         try expectLayout(window.traitCollection.userInterfaceIdiom == (destination.phone ? .phone : .pad))
         try expectLayout(window.traitCollection.horizontalSizeClass == (destination.phone ? .compact : .regular))
         try expectLayout(window.traitCollection.userInterfaceStyle == style)
-        let presented = screen.hasPrefix("editor-") || screen == "two-step" || screen == "large-type"
+        let sheet = screen.hasPrefix("editor-") || screen == "two-step"
+        let presented = sheet || screen == "large-type"
         try expectLayout((root.presentedViewController != nil) == presented)
         let controller = root.presentedViewController ?? root
         let view = try XCTUnwrap(controller.viewIfLoaded)
@@ -435,7 +504,15 @@ private final class LayoutFixture {
             let bars = views(UINavigationBar.self, in: view)
             try expectLayout(bars.contains { $0.topItem?.title == title })
         }
-        try expectLayout(views(UITextField.self, in: view).allSatisfy { ($0.text ?? "").isEmpty })
+        let fields = views(UITextField.self, in: view)
+        try expectLayout(fields.allSatisfy { ($0.text ?? "").isEmpty })
+        if screen == "sign-in" {
+            try expectLayout(fields.count >= 3 && fields.contains { $0.isSecureTextEntry })
+        } else if screen == "lock" {
+            try expectLayout(fields.contains { $0.isSecureTextEntry })
+        } else if screen == "two-step" {
+            try expectLayout(fields.contains { $0.textContentType == .oneTimeCode })
+        }
         try expectLayout(auth.email.isEmpty && auth.serverUrl.isEmpty && auth.masterPassword.isEmpty)
         try expectLayout(auth.unlockPassword.isEmpty && auth.twoFactorCode.isEmpty)
         try expectLayout(engine.expectedMasterPassword.isEmpty && engine.storedUserKey.isEmpty)
@@ -449,9 +526,16 @@ private final class LayoutFixture {
             try expectLayout(store.items.isEmpty)
         }
         let safe = window.safeAreaLayoutGuide.layoutFrame
-        try expectLayout(safe.minY > 0 && safe.maxY < window.bounds.maxY)
+        try expectLayout(safe.minY > 0 && safe.maxY < window.bounds.maxY, stage: "geometry")
         let bounds = view.convert(safe, from: window).intersection(view.bounds)
-        try expectLayout(bounds.width >= 320 && bounds.height >= 450 && view.bounds.contains(bounds))
+        try expectLayout(view.bounds.contains(bounds) && bounds.height > bounds.width, stage: "geometry")
+        if sheet {
+            let minimum = destination.phone ? CGSize(width: 350, height: 550) : CGSize(width: 450, height: 500)
+            try expectLayout(bounds.width >= minimum.width && bounds.height >= minimum.height, stage: "geometry")
+        } else {
+            try expectLayout(bounds.size == safe.size && bounds.width == destination.size.width, stage: "geometry")
+            try expectLayout(bounds.height >= 450, stage: "geometry")
+        }
         let appearance = style == .light ? "light" : "dark"
         let name = "\(destination.form)-\(appearance)-\(screen)"
         try expectLayout(images[name] == nil)
@@ -464,7 +548,7 @@ private final class LayoutFixture {
             let png = UIGraphicsImageRenderer(bounds: bounds, format: format).pngData { _ in
                 complete = view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
             }
-            try expectLayout(complete && !png.isEmpty && png.count <= 4_000_000)
+            try expectLayout(complete && !png.isEmpty && png.count <= 4_000_000, stage: "render")
             return png
         }
     }

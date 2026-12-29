@@ -10,7 +10,7 @@ import tempfile
 import zlib
 from contextlib import contextmanager
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import generator_widths as ios
 import hosted
@@ -22,7 +22,7 @@ from website_icons import EVIDENCE_ERRORS
 REPOSITORY = "nervouna/real-coffee"
 BRANCH = "733-ios-layout-review"
 JOB = "ios-layout-review"
-TARGET = "RealCoffeeiOSTests"
+TARGET = "LayoutReviewTests"
 CASE = "iOSLayoutReviewTests/testSyntheticLayouts()"
 PNG = b"\x89PNG\r\n\x1a\n"
 MAX_BYTES = 4_000_000
@@ -236,15 +236,53 @@ def booted(identifier):
         ios.simctl("shutdown", identifier, timeout=60)
 
 
-def exercise(identifier, result, context, derived):
+def layout_invocation(identifier, result, context, derived):
+    ios.validate_phone(identifier)
+    job, branch, base, head_sha, base_sha, merge_sha, run_id, attempt, tree, form, device, nonce = context.split("/")
+    require((job, branch, base) == (JOB, BRANCH, "main"))
+    require(all(re.fullmatch("[a-f0-9]{40}", value) for value in (head_sha, base_sha, merge_sha, tree)))
+    require(all(re.fullmatch("[1-9][0-9]{0,19}", value) for value in (run_id, attempt)))
+    require(form in ("iphone", "ipad") and device == identifier)
+    session = UUID(nonce)
+    require(session.version == 4 and str(session) == nonce and session != UUID(identifier))
+    stamp = hashlib.sha256(context.encode()).hexdigest()
     command = ios.app_command("test", identifier, derived)
+    require(command.count("-project") == command.count("-scheme") == 1)
+    require(not any(str(arg).startswith(("-only-testing", "-skip-testing")) for arg in command))
+    command[command.index("-project") + 1] = "apple/LayoutReview.xcodeproj"
+    command[command.index("-scheme") + 1] = "LayoutReview"
     command.extend([
         "-configuration", "Debug", "-only-testing:" + TARGET + "/" + CASE.removesuffix("()"),
-        "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG IOS_LAYOUT_REVIEW",
-        "CODE_SIGNING_ALLOWED=NO", "-resultBundlePath", result,
+        "RC_LAYOUT_CONTEXT_SHA256=" + stamp, "CODE_SIGNING_ALLOWED=NO", "-resultBundlePath", result,
     ])
     env = ios.identity_environment(ios.selected_developer())
     env["TEST_RUNNER_RC_LAYOUT_CONTEXT"] = context
+    return command, env
+
+
+def diagnose(output):
+    for marker, category in (
+        (b"xcodebuild: error:", "xcodebuild"),
+        (b"** BUILD FAILED **", "build"),
+        (b"** TEST BUILD FAILED **", "test-build"),
+        (b"** TEST FAILED **", "test-failed"),
+        (b"Test Suite 'iOSLayoutReviewTests' started", "fixture-started"),
+    ):
+        if marker in output:
+            print("Layout stage: " + category)
+    stages = re.findall(
+        rb"Layout stage: (test|fixture|host|bundle|context|session|destination|scene|state|geometry|render)\r?$",
+        output, re.MULTILINE,
+    )
+    for stage in sorted(set(stages)):
+        print("Layout stage: " + stage.decode("ascii"))
+    locations = re.findall(rb"(iOSLayoutReviewTests|LayoutReviewHost)\.swift:(\d{1,5}):", output)
+    for source, line in sorted(set(locations))[:12]:
+        print(f"Layout diagnostic at {source.decode('ascii')}.swift:{int(line)}")
+
+
+def exercise(identifier, result, context, derived):
+    command, env = layout_invocation(identifier, result, context, derived)
     with tempfile.TemporaryFile(dir=result.parent) as console, booted(identifier):
         with subprocess.Popen(
             ["scripts/deadline", "1080", "--", *command], env=env, stdin=subprocess.DEVNULL,
@@ -257,10 +295,8 @@ def exercise(identifier, result, context, derived):
                     process.terminate()
                     process.wait(timeout=30)
         if code:
-            console.seek(0)
-            lines = re.findall(rb"iOSLayoutReviewTests\.swift:(\d{1,5}):", console.read(16_000_000))
-            for line in sorted(set(lines))[:12]:
-                print(f"Layout diagnostic at iOSLayoutReviewTests.swift:{int(line)}")
+            console.seek(max(0, console.tell() - 16_000_000))
+            diagnose(console.read(16_000_000))
             raise ValueError("Layout test failed")
 
 
@@ -353,5 +389,10 @@ if __name__ == "__main__":
             run()
         else:
             raise ValueError("Unknown action")
-    except EVIDENCE_ERRORS:
+    except EVIDENCE_ERRORS as error:
+        frame = error.__traceback__
+        while frame:
+            if frame.tb_frame.f_code.co_filename == __file__:
+                print(f"Layout diagnostic at ios_layout_review.py:{frame.tb_lineno}")
+            frame = frame.tb_next
         sys.exit("Layout fixture, isolation or evidence check failed")

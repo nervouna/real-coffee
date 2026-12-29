@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - .github/workflows/ios-layout-review.yml
+      - apple/ios-layout-review.yml
+      - apple/LayoutReviewHost/LayoutReviewHost.swift
+      - apple/LayoutReviewHost/Info.plist
       - apple/RealCoffeeiOSTests/iOSLayoutReviewTests.swift
       - scripts/ios_layout_review.py
       - scripts/test_ios_layout_review.py
@@ -57,7 +60,7 @@ jobs:
           ./scripts/deadline 300 -- xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
           ./scripts/deadline 300 -- brew install xcodegen
           ./scripts/deadline 1800 -- nice -n 15 ./scripts/build-apple-rust.sh --ios
-          ./scripts/deadline 120 -- xcodegen generate --spec apple/project.yml
+          ./scripts/deadline 120 -- xcodegen generate --spec apple/ios-layout-review.yml
       - name: Verify synthetic iPhone and iPad views in sequence
         id: layouts
         timeout-minutes: 45
