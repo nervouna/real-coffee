@@ -90,6 +90,19 @@ jobs:
               errors = re.findall(rf"\b{sources}\.swift:([0-9]+)(?::[0-9]+)?: error:", output)
               for file, line in sorted(set(errors))[:12]:
                   print(f"Menu diagnostic {file}.swift:{line}")
+              stage = (
+                  r"launch|new-item|native-menus|new-card|editor-(?:open|close)|favorite-(?:command|write)|first-row|"
+                  r"(?:cancel|confirm)-(?:selection|command|open|button|close)|trash-write|settings-(?:open|close)|"
+                  r"screen-(?:enter|exit)|folder-(?:open|close)|lock"
+              )
+              wait = re.search(
+                  rf"\bMenu wait ({stage}) (pending|missing|hidden|ambiguous|disabled) "
+                  r"(main|editor|trash|folder|settings|outside|missing) "
+                  r"(initial|favorite|ready|trashed|locked|other|missing) (windowed|entered|exited|missing)\b",
+                  output,
+              )
+              if wait:
+                  print("Menu wait", *wait.groups())
               sys.exit(status)
           if missing:
               sys.exit("Missing native menu checks")

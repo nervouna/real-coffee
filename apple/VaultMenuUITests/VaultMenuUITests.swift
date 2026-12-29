@@ -50,9 +50,12 @@ private struct MenuControls {
     let app: XCUIApplication
     let window: XCUIElement
 
-    private func hasFocus(_ expected: MenuEvidence.Front) -> Bool {
+    private func hasFocus(
+        _ expected: MenuEvidence.Front,
+        matching check: (MenuEvidence.Focus) -> Bool = { _ in true }
+    ) -> Bool {
         guard window.exists, window.title == run.title, app.state == .runningForeground,
-              let receipt = try? run.focus(), receipt.front == expected,
+              let receipt = try? run.focus(), receipt.front == expected, check(receipt),
               let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier == receipt.process,
               front.bundleIdentifier == "io.damao.realcoffee.dev.vault-menu"
@@ -60,29 +63,47 @@ private struct MenuControls {
         return true
     }
 
-    private func wait(for condition: () -> Bool) async throws {
+    private func wait(
+        _ stage: String,
+        line: UInt = #line,
+        detail: () -> String = { "pending" },
+        for condition: () -> Bool
+    ) async throws {
         let deadline = ContinuousClock.now + .seconds(8)
         while !condition() {
-            guard ContinuousClock.now < deadline else { throw Failure.timeout }
+            guard ContinuousClock.now < deadline else {
+                let receipt = try? run.focus()
+                let front = receipt?.front.rawValue ?? "missing"
+                let items = receipt?.items.rawValue ?? "missing"
+                let screen = receipt?.screen.rawValue ?? "missing"
+                XCTFail("Menu wait \(stage) \(detail()) \(front) \(items) \(screen)", line: line)
+                throw Failure.timeout
+            }
             try await Task.sleep(for: .milliseconds(50))
         }
     }
 
-    private func press(_ key: String, _ modifiers: XCUIElement.KeyModifierFlags, in scope: MenuEvidence.Front) throws {
-        guard hasFocus(scope) else { throw Failure.focus }
+    private func press(
+        _ key: String, _ modifiers: XCUIElement.KeyModifierFlags,
+        in scope: MenuEvidence.Front,
+        matching check: (MenuEvidence.Focus) -> Bool = { _ in true }
+    ) throws {
+        guard hasFocus(scope, matching: check) else { throw Failure.focus }
         app.typeKey(key, modifierFlags: modifiers)
     }
 
     private func click(
         _ element: XCUIElement,
         in scope: MenuEvidence.Front = .main,
-        secondary: Bool = false
+        secondary: Bool = false,
+        matching check: (MenuEvidence.Focus) -> Bool = { _ in true }
     ) throws {
         guard element.waitForExistence(timeout: 5), element.isEnabled, element.isHittable else {
             throw Failure.unsafe
         }
         let frame = element.frame
-        guard !frame.isEmpty, hasFocus(scope), element.frame == frame, element.isHittable else {
+        guard !frame.isEmpty, element.frame == frame, element.isEnabled, element.isHittable,
+              hasFocus(scope, matching: check) else {
             throw Failure.focus
         }
         if secondary {
@@ -93,98 +114,154 @@ private struct MenuControls {
         }
     }
 
-    private func choose(_ title: String) async throws {
-        let match = NSPredicate(format: "title == %@ OR label == %@", title, title)
-        let query = app.descendants(matching: .menuItem).matching(match)
+    private func uniqueControl(_ query: XCUIElementQuery, stage: String) async throws -> XCUIElement {
         var choice: XCUIElement?
-        try await wait {
-            let visible = query.allElementsBoundByAccessibilityElement.filter { $0.isEnabled && $0.isHittable }
-            if visible.count == 1 { choice = visible.first }
-            return choice != nil
+        var detail = "missing"
+        try await wait(stage, detail: { detail }) {
+            let matches = query.allElementsBoundByAccessibilityElement
+            let visible = matches.filter(\.isHittable)
+            guard visible.count == 1, let element = visible.first else {
+                detail = matches.isEmpty ? "missing" : "hidden"
+                if visible.count > 1 { detail = "ambiguous" }
+                return false
+            }
+            guard element.isEnabled else {
+                detail = "disabled"
+                return false
+            }
+            choice = element
+            return true
         }
         guard let choice else { throw Failure.ambiguous }
-        try click(choice)
+        return choice
+    }
+
+    private func choose(
+        _ title: String, stage: String,
+        in owner: XCUIElement? = nil,
+        matching check: (MenuEvidence.Focus) -> Bool = { _ in true }
+    ) async throws {
+        let match = NSPredicate(format: "title == %@ OR label == %@", title, title)
+        let query = (owner ?? app).descendants(matching: .menuItem).matching(match)
+        let choice = try await uniqueControl(query, stage: stage)
+        try click(choice, matching: check)
     }
 
     private func cancelSheet(_ kind: String) async throws {
-        try await wait { hasFocus(.sheet) && run.reached(kind) }
-        try press("n", [.command, .shift], in: .sheet)
+        try await wait("editor-open") { hasFocus(.editor) && run.reached(kind) }
+        try press("n", [.command, .shift], in: .editor)
         guard !run.reached("folder-requested") else { throw Failure.unsafe }
-        try click(app.sheets.buttons["Cancel"], in: .sheet)
-        try await wait { hasFocus(.main) && !app.sheets.firstMatch.exists }
+        try click(app.sheets.buttons["Cancel"], in: .editor)
+        try await wait("editor-close") { hasFocus(.main) && !app.sheets.firstMatch.exists }
         guard !run.reached("folder-requested") else { throw Failure.unsafe }
     }
 
-    private func trashFromMenu(_ button: String) async throws {
-        try click(app.menuBars.firstMatch.menuBarItems["Item"])
-        try await choose("Move to Trash…")
-        try await wait { hasFocus(.sheet) }
-        try click(app.sheets.buttons[button], in: .sheet)
-        try await wait { hasFocus(.main) && !app.sheets.firstMatch.exists }
+    private func descendants(of owner: XCUIElement, types: [XCUIElement.ElementType]) -> XCUIElementQuery {
+        let predicate = NSPredicate(format: "elementType IN %@", types.map(\.rawValue) as NSArray)
+        return owner.descendants(matching: .any).matching(predicate)
+    }
+
+    private func trashFromMenu(confirm: Bool) async throws {
+        let prior = confirm ? 1 : 0
+        let stage = confirm ? "confirm" : "cancel"
+        let ready: (MenuEvidence.Focus) -> Bool = {
+            $0.items == .ready && $0.trashPrompts == prior && $0.trashCalls == 0
+        }
+        try await wait("\(stage)-selection") { hasFocus(.main, matching: ready) }
+        let item = app.menuBars.firstMatch.menuBarItems["Item"]
+        try click(item, matching: ready)
+        try await choose("Move to Trash…", stage: "\(stage)-command", in: item, matching: ready)
+        let presented: (MenuEvidence.Focus) -> Bool = {
+            $0.items == .ready && $0.trashPrompts == prior + 1 && $0.trashCalls == 0
+        }
+        try await wait("\(stage)-open") { hasFocus(.trash, matching: presented) }
+        let button = confirm ? "Move to Trash" : "Cancel"
+        let panels = descendants(of: app, types: [.sheet, .alert, .dialog])
+        let match = NSPredicate(format: "title == %@ OR label == %@", button, button)
+        let choice = try await uniqueControl(panels.buttons.matching(match), stage: "\(stage)-button")
+        try click(choice, in: .trash, matching: presented)
+        try await wait("\(stage)-close") {
+            hasFocus(.main) && !app.sheets.firstMatch.exists && !panels.firstMatch.exists
+        }
     }
 
     func exercise() async throws {
-        try await wait { run.reached("fixture-ready") && hasFocus(.main) }
+        try await wait("launch") { run.reached("fixture-ready") && hasFocus(.main) }
         run.mark("focused")
         let bar = app.menuBars.firstMatch
         try click(bar.menuBarItems["Vault"])
-        try await choose("New Item")
+        try await choose("New Item", stage: "new-item")
         try await cancelSheet("contextual-note")
         run.mark("menu-click")
-        try await wait { run.reached("menu-order") && run.reached("native-keys") }
+        try await wait("native-menus") { run.reached("menu-order") && run.reached("native-keys") }
 
         let new = window.descendants(matching: .any).matching(identifier: "VaultNewItem").firstMatch
         try click(new)
-        try await choose("Card")
+        try await choose("Card", stage: "new-card")
         try await cancelSheet("toolbar-card")
         run.mark("toolbar-click")
 
         let match = NSPredicate(format: "value == %@ OR label == %@ OR title == %@", "Berry", "Berry", "Berry")
         let row = window.staticTexts.matching(match)
         guard row.count == 1, run.reached("first-selected") else { throw Failure.ambiguous }
-        try click(row.element, secondary: true)
-        try await choose("Add to Favorites")
-        try await wait { run.reached("favorite-on-second-only") }
+        try click(row.element, secondary: true) { $0.items == .initial }
+        try await choose("Add to Favorites", stage: "favorite-command")
+        try await wait("favorite-write") {
+            run.reached("favorite-on-second-only") && hasFocus(.main) { $0.items == .ready || $0.items == .favorite }
+        }
         run.mark("secondary-click")
 
         let first = NSPredicate(format: "value == %@ OR label == %@ OR title == %@", "Apricot", "Apricot", "Apricot")
-        let rows = window.staticTexts.matching(first).allElementsBoundByAccessibilityElement
-        guard let firstRow = rows.filter(\.isHittable).min(by: { $0.frame.minX < $1.frame.minX }) else {
+        let rows = descendants(of: window, types: [.tableRow, .outlineRow])
+        let firstRow = try await uniqueControl(rows.staticTexts.matching(first), stage: "first-row")
+        guard window.frame.contains(firstRow.frame) else { throw Failure.unsafe }
+        try click(firstRow) { $0.items == .ready || $0.items == .favorite }
+        try await trashFromMenu(confirm: false)
+        let cancelled = try run.focus()
+        guard cancelled.items == .ready, cancelled.trashPrompts == 1, cancelled.trashCalls == 0 else {
             throw Failure.unsafe
         }
-        try click(firstRow)
-        try await trashFromMenu("Cancel")
-        guard try run.focus().trashCalls == 0 else { throw Failure.unsafe }
         run.mark("trash-cancelled")
-        try await trashFromMenu("Move to Trash")
-        try await wait { run.reached("first-trashed") && (try? run.focus().trashCalls) == 1 }
+        try await trashFromMenu(confirm: true)
+        try await wait("trash-write") {
+            run.reached("first-trashed") && hasFocus(.main) {
+                $0.items == .trashed && $0.trashPrompts == 2 && $0.trashCalls == 1
+            }
+        }
         run.mark("trash-confirmed")
 
         try press(",", .command, in: .main)
-        try await wait { hasFocus(.settings) }
+        try await wait("settings-open") { hasFocus(.settings) }
         try press("n", [.command, .shift], in: .settings)
         try press("w", .command, in: .settings)
-        try await wait { hasFocus(.main) }
+        try await wait("settings-close") { hasFocus(.main) }
         guard !run.reached("folder-requested") else { throw Failure.unsafe }
         run.mark("settings-focus")
 
-        try press("f", [.command, .control], in: .main)
-        try await wait { hasFocus(.main) && (try? run.focus().fullScreen) == true }
-        try press("n", [.command, .shift], in: .main)
-        try await wait { hasFocus(.sheet) && run.reached("folder-requested") }
-        try click(app.sheets.buttons["Cancel"], in: .sheet)
-        try await wait { hasFocus(.main) && !app.sheets.firstMatch.exists }
-        try press("f", [.command, .control], in: .main)
-        try await wait { hasFocus(.main) && (try? run.focus().fullScreen) == false }
+        let entered: (MenuEvidence.Focus) -> Bool = { $0.screen == .entered && $0.fullScreen }
+        let exited: (MenuEvidence.Focus) -> Bool = { $0.screen == .exited && !$0.fullScreen }
+        try press("f", [.command, .control], in: .main) { $0.screen == .windowed && !$0.fullScreen }
+        try await wait("screen-enter") { hasFocus(.main, matching: entered) }
+        guard !run.reached("folder-requested") else { throw Failure.unsafe }
+        try press("n", [.command, .shift], in: .main, matching: entered)
+        try await wait("folder-open") { hasFocus(.folder, matching: entered) && run.reached("folder-requested") }
+        try click(app.sheets.buttons["Cancel"], in: .folder, matching: entered)
+        try await wait("folder-close") { hasFocus(.main, matching: entered) && !app.sheets.firstMatch.exists }
+        try press("f", [.command, .control], in: .main, matching: entered)
+        try await wait("screen-exit") { hasFocus(.main, matching: exited) }
         run.mark("full-screen")
 
-        try press("l", .command, in: .main)
-        try await wait { hasFocus(.main) && run.reached("locked") }
-        try click(bar.menuBarItems["Vault"])
+        try press("l", .command, in: .main, matching: exited)
+        let locked: (MenuEvidence.Focus) -> Bool = {
+            exited($0) && $0.items == .locked && $0.trashPrompts == 2 && $0.trashCalls == 1
+        }
+        try await wait("lock") { hasFocus(.main, matching: locked) && run.reached("locked") }
+        try click(bar.menuBarItems["Vault"], matching: locked)
         let disabled = bar.menuBarItems["Vault"].menuItems["New Item"]
-        guard disabled.waitForExistence(timeout: 5), !disabled.isEnabled, hasFocus(.main) else { throw Failure.unsafe }
+        guard disabled.waitForExistence(timeout: 5), !disabled.frame.isEmpty, !disabled.isEnabled,
+              hasFocus(.main, matching: locked) else { throw Failure.unsafe }
         app.typeKey(.escape, modifierFlags: [])
-        guard try run.focus().trashCalls == 1 else { throw Failure.unsafe }
+        guard hasFocus(.main, matching: locked), try run.focus().trashCalls == 1 else { throw Failure.unsafe }
         run.mark("locked-commands")
     }
 }

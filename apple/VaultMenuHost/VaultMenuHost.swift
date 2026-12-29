@@ -35,12 +35,13 @@ struct VaultMenuHost: App {
                 if items.filter(\.favorite).map(\.id) == ["second"] {
                     fixture.run.mark("favorite-on-second-only")
                 }
+                fixture.updateFocus()
             }
-            .onChange(of: fixture.store.deletedItems) { _, items in
-                if items.map(\.id) == ["first"] { fixture.run.mark("first-trashed") }
-            }
+            .onChange(of: fixture.model.selectedItemId) { _, _ in fixture.updateFocus() }
+            .onChange(of: fixture.items) { _, _ in fixture.updateFocus() }
             .onChange(of: fixture.store.status) { _, status in
                 if status == .locked { fixture.run.mark("locked") }
+                fixture.updateFocus()
             }
             .task { await fixture.prepare() }
         }
@@ -70,6 +71,9 @@ private final class FixtureDelegate: NSObject, NSApplicationDelegate {
     private let trashGate: TrashMoveGate
     private var prepared = false
     private var lastFocus: MenuEvidence.Focus?
+    private var screen = MenuEvidence.Screen.windowed
+    private weak var lastPrompt: NSWindow?
+    private var trashPrompts = 0
 
     override init() {
         guard let executable = Bundle.main.executableURL,
@@ -136,32 +140,63 @@ private final class FixtureDelegate: NSObject, NSApplicationDelegate {
         run.mark("fixture-ready")
     }
 
-    @objc func updateFocus(_ notification: Notification? = nil) {
-        let front: MenuEvidence.Front
-        if !NSApp.isActive || NSApp.keyWindow == nil {
-            front = .outside
-        } else if settings.window === NSApp.keyWindow {
-            front = .settings
-        } else if let window = main.window, window.title == run.title {
-            if let sheet = window.attachedSheet, sheet === NSApp.keyWindow {
-                front = .sheet
-            } else if window === NSApp.keyWindow, window.attachedSheet == nil {
-                front = .main
-            } else {
-                front = .outside
-            }
-        } else {
-            front = .outside
+    var items: MenuEvidence.Items {
+        if store.status == .locked { return .locked }
+        guard store.status == .unlocked, model.selectedSection == .secureNotes else { return .other }
+        let favorites = store.items.filter(\.favorite).map(\.id)
+        if store.deletedItems.map(\.id) == ["first"], store.items.map(\.id) == ["second"],
+           favorites == ["second"], let first = store.deletedItems.first,
+           store.confirmedTrashGeneration(for: first) != nil {
+            return .trashed
         }
+        guard store.deletedItems.isEmpty, store.items.map(\.id).sorted() == ["first", "second"] else { return .other }
+        if favorites.isEmpty, model.selectedItemId == "first" { return .initial }
+        guard favorites == ["second"] else { return .other }
+        return model.selectedItemId == "first" ? .ready : .favorite
+    }
+
+    private func frontWindow() -> MenuEvidence.Front {
+        guard NSApp.isActive, let key = NSApp.keyWindow, key.isKeyWindow,
+              let window = main.window, window.title == run.title else { return .outside }
+        if key === settings.window, key.attachedSheet == nil { return .settings }
+        guard let sheet = window.attachedSheet else {
+            return key === window && NSApp.modalWindow == nil ? .main : .outside
+        }
+        guard key === sheet, sheet.sheetParent === window, sheet.attachedSheet == nil else { return .outside }
+        if model.presentedEditorMode != nil { return .editor }
+        if model.isNewFolderSheetPresented { return .folder }
+        guard items == .ready, let content = sheet.contentView, hasTrashTitle(in: content) else { return .outside }
+        if lastPrompt !== sheet {
+            lastPrompt = sheet
+            trashPrompts += 1
+        }
+        return .trash
+    }
+
+    private func hasTrashTitle(in view: NSView) -> Bool {
+        if let field = view as? NSTextField, field.stringValue == "Move \"Apricot\" to Trash?" { return true }
+        return view.subviews.contains { hasTrashTitle(in: $0) }
+    }
+
+    @objc func updateFocus(_ notification: Notification? = nil) {
+        if let window = notification?.object as? NSWindow, window === main.window {
+            if notification?.name == NSWindow.didEnterFullScreenNotification { screen = .entered }
+            if notification?.name == NSWindow.didExitFullScreenNotification { screen = .exited }
+        }
+        let front = frontWindow()
         let next = MenuEvidence.Focus(
             process: ProcessInfo.processInfo.processIdentifier,
             front: front,
+            items: items,
+            screen: screen,
             fullScreen: main.window?.styleMask.contains(.fullScreen) == true,
+            trashPrompts: trashPrompts,
             trashCalls: trashGate.enteredCount
         )
         if lastFocus != next {
             run.store(next)
             lastFocus = next
+            if next.items == .trashed, next.trashCalls == 1 { run.mark("first-trashed") }
         }
         if front == .main, !run.reached("native-keys") {
             inspectMenus()

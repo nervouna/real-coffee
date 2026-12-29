@@ -3,13 +3,24 @@ import Foundation
 
 struct MenuEvidence {
     enum Front: String, Codable {
-        case main, sheet, settings, outside
+        case main, editor, trash, folder, settings, outside
+    }
+
+    enum Items: String, Codable {
+        case initial, favorite, ready, trashed, locked, other
+    }
+
+    enum Screen: String, Codable {
+        case windowed, entered, exited
     }
 
     struct Focus: Codable, Equatable {
         let process: Int32
         let front: Front
+        let items: Items
+        let screen: Screen
         let fullScreen: Bool
+        let trashPrompts: Int
         let trashCalls: Int
     }
 

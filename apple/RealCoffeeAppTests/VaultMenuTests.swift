@@ -280,7 +280,8 @@ struct VaultMenuTests {
         fixture.focused = false
         await pending?.value
         fixture.focused = true
-        #expect(!fixture.harness.engine.storedItems.contains(where: \.favorite))
+        let hasFavorite = fixture.harness.engine.storedItems.contains(where: \.favorite)
+        #expect(!hasFavorite)
         fixture.harness.engine.storedItems[1].revisionDate = "2026-12-23T11:00:00Z"
         _ = try await fixture.store.sync()
         menu.perform(.edit, on: original)
