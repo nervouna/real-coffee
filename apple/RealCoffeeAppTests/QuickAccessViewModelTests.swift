@@ -207,7 +207,15 @@ struct QuickAccessViewModelTests {
         var dismissCount = 0
         var openedItemIds: [String] = []
         vm.onDismiss = { dismissCount += 1 }
-        vm.onOpenInMainWindow = { openedItemIds.append($0) }
+        let main = VaultSplitViewModel()
+        vm.mainModel = main
+        defer { withExtendedLifetime(main) {} }
+        vm.onCommand = { [weak vm] command, target in
+            guard command == .openInMainWindow, let id = target.source.version?.itemId else { return false }
+            vm?.dismiss()
+            openedItemIds.append(id)
+            return true
+        }
 
         await vm.prepareForPresentation(store: harness.store)
         vm.updateSearchQuery("github", in: harness.store)
@@ -228,7 +236,11 @@ struct QuickAccessViewModelTests {
         #expect(harness.pasteboard.string(forType: .string) == "263420")
         #expect(dismissCount == 3)
 
-        #expect(vm.openSelectedInMainWindow(store: harness.store))
+        #expect(vm.commandTarget(in: harness.store) == nil)
+        await vm.prepareForPresentation(store: harness.store)
+        vm.updateSearchQuery("github", in: harness.store)
+        let selectedTarget = try #require(vm.commandTarget(in: harness.store))
+        #expect(vm.perform(.openInMainWindow, target: selectedTarget, store: harness.store))
         #expect(openedItemIds == ["totp-login"])
         #expect(dismissCount == 4)
 

@@ -567,7 +567,13 @@ struct RepromptSyncTests {
         let store = harness.store
         let vm = QuickAccessViewModel()
         var opens = 0
-        vm.onOpenInMainWindow = { _ in opens += 1 }
+        let main = VaultSplitViewModel()
+        vm.mainModel = main
+        defer { withExtendedLifetime(main) {} }
+        vm.onCommand = { _, _ in
+            opens += 1
+            return true
+        }
         vm.onOpenMainWindow = { opens += 1 }
         harness.engine.storedItems = []
         try store.reloadItemsFromSharedStorage()
@@ -578,6 +584,8 @@ struct RepromptSyncTests {
         try store.reloadItemsFromSharedStorage()
         let initial = try #require(vm.selectedItem(in: store))
         let target = try #require(vm.rowTarget(for: initial.id, store: store))
+        let command = try #require(vm.commandTarget(in: store))
+        #expect(vm.canPerform(.openInMainWindow, target: command, store: store))
         let other = TestFixtures.login(id: "other", name: "Alpha", totp: String(repeating: "B", count: 16))
         harness.engine.storedItems.insert(other, at: 0)
         try store.reloadItemsFromSharedStorage()
@@ -590,7 +598,9 @@ struct RepromptSyncTests {
         #expect(!vm.copyPrimarySecret(store: store, target: target))
         #expect(!vm.copyTotp(store: store, target: target))
         #expect(!vm.performPrimaryAction(store: store, target: target))
-        #expect(!vm.openSelectedInMainWindow(store: store, target: target))
+        #expect(!vm.perform(.openInMainWindow, target: command, store: store))
+        #expect(!vm.perform(.edit, target: command, store: store))
+        #expect(!vm.perform(.website, target: command, store: store))
         #expect(opens == 0)
         let empty = harness.pasteboard.string(forType: .string) == nil
         #expect(empty)

@@ -115,6 +115,8 @@ struct QuickAccessView: View {
 
     private var unlockedContent: some View {
         let items = viewModel.searchResults(in: store)
+        let selected = viewModel.selectedItem(in: store, matching: items)
+        let target = selected.flatMap { viewModel.rowTarget(for: $0.id, store: store) }
         return VStack(spacing: 0) {
             if let reprompt = viewModel.pendingReprompt {
                 repromptBar(reprompt)
@@ -144,7 +146,7 @@ struct QuickAccessView: View {
                                 let target = viewModel.rowTarget(for: item.id, store: store)
                                 QuickAccessResultRow(
                                     item: item,
-                                    isSelected: item.id == viewModel.selectedItemId,
+                                    isSelected: item.id == selected?.id,
                                     hasTotp: viewModel.hasTotp(item)
                                 )
                                 .id(item.id)
@@ -172,6 +174,9 @@ struct QuickAccessView: View {
                                                 viewModel.present(action, target: target, store: store, clickedRow: true)
                                             }
                                             .help("\(action.title()) (\(action.keys))")
+                                        }
+                                        if let commandTarget = viewModel.commandTarget(in: store, row: target) {
+                                            rowCommands(commandTarget)
                                         }
                                     }
                                 }
@@ -206,15 +211,21 @@ struct QuickAccessView: View {
 
             Divider()
 
-            let selected = viewModel.selectedItem(in: store, matching: items)
-            let target = selected.flatMap { viewModel.rowTarget(for: $0.id, store: store) }
             VStack(spacing: 6) {
-                shortcutFooter(selectedItem: selected, target: target)
+                if viewModel.pendingReprompt == nil {
+                    shortcutFooter(selectedItem: selected, target: target)
+                    commandFooter(row: target)
+                }
                 presentationFooter(target)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
             .background(Color(nsColor: .windowBackgroundColor))
+        }
+        .onChange(of: focusedField == .search ? target?.version : nil, initial: true) { _, version in
+            if version != nil, let target {
+                viewModel.selectImplicitResult(target, store: store)
+            }
         }
     }
 
@@ -290,6 +301,48 @@ struct QuickAccessView: View {
         .padding(.vertical, 10)
     }
 
+    private func rowCommands(_ target: QuickAccessViewModel.CommandTarget) -> some View {
+        let website = viewModel.websiteAction(for: target, store: store)
+        return ForEach([VaultWindowCommand.edit, .website, .openInMainWindow], id: \.self) { command in
+            if viewModel.canPerform(command, target: target, store: store, clickedRow: true) {
+                let title = command == .website ? website?.rawValue ?? command.title : command.title
+                Button(title) {
+                    viewModel.perform(command, target: target, store: store, clickedRow: true)
+                }
+                .help("\(title) (\(command.keys))")
+                .accessibilityHint(command.accessibleKeys)
+            }
+        }
+    }
+
+    private func commandFooter(row: QuickAccessViewModel.RowTarget?) -> some View {
+        let target = viewModel.commandTarget(in: store, row: row)
+        let website = target.flatMap { viewModel.websiteAction(for: $0, store: store) }
+        return HStack(spacing: 8) {
+            commandHint(.website, label: website?.label ?? "Website", target: target, title: website?.rawValue)
+            commandHint(.edit, label: "Edit", target: target)
+            commandHint(.create, label: "New", target: target)
+            commandHint(.generator, label: "Generator", target: target)
+            Spacer()
+            commandHint(.openInMainWindow, label: "Main Window", target: target)
+        }
+    }
+
+    private func commandHint(
+        _ command: VaultWindowCommand, label: String, target: QuickAccessViewModel.CommandTarget?, title: String? = nil
+    ) -> some View {
+        let title = title ?? command.title
+        let enabled = target.map { viewModel.canPerform(command, target: $0, store: store) } ?? false
+        return ShortcutHintButton(keys: command.keys, label: label) {
+            guard let target else { return }
+            viewModel.perform(command, target: target, store: store)
+        }
+        .disabled(!enabled)
+        .help("\(title) (\(command.keys))")
+        .accessibilityLabel(title)
+        .accessibilityHint(command.accessibleKeys)
+    }
+
     private func presentationFooter(_ target: QuickAccessViewModel.RowTarget?) -> some View {
         let session = store.sessionEpoch
         let request = viewModel.repromptGeneration
@@ -305,6 +358,12 @@ struct QuickAccessView: View {
                 }
             }
             Spacer()
+            if viewModel.pendingReprompt != nil {
+                ShortcutHintButton(keys: "⎋", label: "Cancel") {
+                    guard viewModel.isPresented(in: store), viewModel.repromptGeneration == request else { return }
+                    viewModel.cancel()
+                }
+            }
             ShortcutHintButton(keys: "⌘L", label: "Lock Vault") {
                 guard viewModel.isPresented(in: store), store.sessionEpoch == session,
                       viewModel.repromptGeneration == request, store.status == .unlocked else { return }
@@ -327,6 +386,8 @@ struct QuickAccessView: View {
             }
             .disabled(!available || primary == nil)
             .help(primary.map { "\($0.command) and Close" } ?? "No primary field")
+            .accessibilityLabel(primary?.command ?? "Copy Primary Field")
+            .accessibilityHint("Return, then close Quick Access")
 
             ForEach(fields, id: \.self) { field in
                 ShortcutHintButton(keys: field.shortcut.keys, label: field.label) {
@@ -339,18 +400,6 @@ struct QuickAccessView: View {
             }
 
             Spacer()
-
-            ShortcutHintButton(keys: "⌘O", label: "Open") {
-                guard viewModel.isPresented(in: store), selection == viewModel.selectionGeneration,
-                      request == viewModel.repromptGeneration, !viewModel.hasInvalidatedReprompt
-                else { return }
-                guard let target else {
-                    viewModel.openMainWindowOnly()
-                    return
-                }
-                _ = viewModel.openSelectedInMainWindow(store: store, target: target)
-            }
-            .disabled(viewModel.pendingReprompt != nil)
 
             ShortcutHintButton(keys: "⎋", label: "Close") {
                 guard viewModel.isPresented(in: store), selection == viewModel.selectionGeneration,
@@ -434,9 +483,7 @@ struct QuickAccessView: View {
             Divider()
 
             HStack {
-                ShortcutHintButton(keys: "⌘O", label: "Open Main Window") {
-                    viewModel.openMainWindowOnly()
-                }
+                commandHint(.openInMainWindow, label: "Open Main Window", target: viewModel.commandTarget(in: store))
                 Spacer()
                 ShortcutHintButton(keys: "⎋", label: "Close") {
                     viewModel.dismiss()
@@ -460,10 +507,15 @@ struct QuickAccessView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 340)
-            Button("Open Real Coffee") {
-                viewModel.openMainWindowOnly()
+            let target = viewModel.commandTarget(in: store)
+            Button("Open Real Coffee (\(VaultWindowCommand.openInMainWindow.keys))") {
+                guard let target else { return }
+                viewModel.perform(.openInMainWindow, target: target, store: store)
             }
             .buttonStyle(.borderedProminent)
+            .disabled(target == nil)
+            .accessibilityLabel("Open Real Coffee")
+            .accessibilityHint(VaultWindowCommand.openInMainWindow.accessibleKeys)
             Spacer()
             Divider()
             HStack {
@@ -555,5 +607,7 @@ private struct ShortcutHintButton: View {
             }
         }
         .buttonStyle(.borderless)
+        .accessibilityLabel(label)
+        .accessibilityHint(keys)
     }
 }

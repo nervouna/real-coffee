@@ -4,7 +4,7 @@ import Carbon
 enum QuickAccessKeyAction: Equatable {
     case dismiss
     case submitReprompt
-    case openInMainWindow
+    case window(VaultWindowCommand)
     case copy(VaultCopyShortcut)
     case present(VaultPresentationAction)
     case lock
@@ -39,8 +39,12 @@ enum QuickAccessKeyMap {
         if isUnlocked, let action = VaultPresentationAction.matching(key, modifiers: mods) {
             return .present(action)
         }
-        if mods == [.command], key == "o" {
-            return .openInMainWindow
+        if isReturn, mods == .shift {
+            return .window(.openInMainWindow)
+        }
+        if isUnlocked, mods == .command, let key, let command = VaultWindowCommand(rawValue: key),
+           command != .openInMainWindow {
+            return .window(command)
         }
         if isUnlocked, key == "c", let shortcut = VaultCopyShortcut.allCases.first(where: { $0.modifiers == mods }) {
             return .copy(shortcut)

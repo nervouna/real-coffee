@@ -4,6 +4,7 @@ import SwiftUI
 struct MainVaultView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
+    @Environment(\.openURL) private var openURL
     @FocusState private var isSearchFocused: Bool
     @State private var menuState = VaultMenuState()
     @State private var editor: ItemEditorSession?
@@ -24,7 +25,10 @@ struct MainVaultView: View {
     }
 
     private var menu: VaultMenuContext {
-        VaultMenuContext(store: store, model: splitViewModel, state: menuState) { [weak menuState] in
+        VaultMenuContext(
+            store: store, model: splitViewModel, state: menuState,
+            openWebsite: { [openURL] url in openURL(url) }
+        ) { [weak menuState] in
             menuState?.mainWindowFocused == true
         }
     }

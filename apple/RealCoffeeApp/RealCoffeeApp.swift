@@ -7,6 +7,7 @@ import SwiftUI
 struct RealCoffeeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openURL) private var openURL
     @State private var store: VaultStore
     @State private var startupFailure: String?
     @State private var authViewModel = AuthViewModel()
@@ -76,6 +77,9 @@ struct RealCoffeeApp: App {
                 }
             }
             .frame(minWidth: 780, minHeight: 520)
+            .onDisappear {
+                splitViewModel.mainWindowClosed()
+            }
             .task {
                 guard startupFailure == nil else {
                     return
@@ -97,10 +101,8 @@ struct RealCoffeeApp: App {
                         openWindow(id: "main")
                         NSApp.activate()
                     }
-                    quickAccessViewModel.onOpenInMainWindow = { itemId in
-                        splitViewModel.openItemFromQuickAccess(id: itemId, in: store)
-                        openWindow(id: "main")
-                        NSApp.activate()
+                    quickAccessViewModel.onOpenWebsite = { url in
+                        openURL(url)
                     }
                     let controller = QuickAccessPanelController(
                         store: store,
@@ -119,7 +121,8 @@ struct RealCoffeeApp: App {
                 LaunchManifestMigration.run(policy: StorageFallbackPolicy.bundleDefault) {
                     BundledNativeMessagingHost.migrateInstalledManifests()
                 }
-                try? await store.bootstrap()
+                await splitViewModel.bootstrapMainWindow(in: store)
+                guard !Task.isCancelled else { return }
                 authViewModel.syncFromStore(store)
                 await appDelegate.lifecycleCoordinator?.startAutomaticBiometricUnlock()
             }
@@ -135,9 +138,15 @@ struct RealCoffeeApp: App {
 
             VaultCommands(
                 quickAccessShortcut: hotkeyManager.configuration.displayString,
-                showQuickAccess: quickAccessAction
+                showQuickAccess: quickAccessAction,
+                showKeyboardShortcuts: { openWindow(id: "keyboard-shortcuts") }
             )
         }
+
+        Window("Keyboard Shortcuts", id: "keyboard-shortcuts") {
+            KeyboardShortcutsView(quickAccessShortcut: hotkeyManager.configuration.displayString)
+        }
+        .defaultSize(width: 480, height: 620)
 
         Settings {
             if let startupFailure {

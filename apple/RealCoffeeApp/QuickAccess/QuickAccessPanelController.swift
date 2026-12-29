@@ -71,6 +71,9 @@ final class QuickAccessPanelController {
         self.viewModel = viewModel
         self.largeTypeController = largeTypeController
         viewModel.mainModel = mainModel
+        viewModel.onCommand = { [weak self] command, target in
+            self?.transfer(command, target: target) == true
+        }
         viewModel.onPresentation = { [weak self] action, target in
             self?.transfer(action, target: target) == true
         }
@@ -191,9 +194,42 @@ final class QuickAccessPanelController {
         }
     }
 
+    private var ownsFocus: Bool {
+        guard case .showing = presentation, NSApp.modalWindow == nil, panel?.attachedSheet == nil else { return false }
+        return panel == nil || panel?.isKeyWindow == true
+    }
+
+    private func transfer(_ command: VaultWindowCommand, target: QuickAccessViewModel.CommandTarget) -> Bool {
+        guard ownsFocus, let model = viewModel.mainModel,
+              viewModel.canPerform(command, target: target, store: store) else { return false }
+        let source = target.source
+        dismiss(restoreFocus: false)
+        guard presentation == nil, !viewModel.isPresented, viewModel.selectionGeneration == target.selection,
+              viewModel.mainModel === model, source.isCurrent(in: store, model: model),
+              NSApp.modalWindow == nil else { return false }
+        if store.status == .unlocked {
+            guard model.acceptsPresentation(in: store) else { return false }
+            if command == .website, let id = source.version?.itemId,
+               let item = store.publishedItem(for: id), model.isRevealed(item, store: store) {
+                guard let address = VaultMenuTarget.website(for: item), let open = viewModel.onOpenWebsite else {
+                    return false
+                }
+                store.recordUserActivity()
+                open(address)
+                return true
+            }
+            model.presentation.handoff = .init(destination: .window(command, source))
+        }
+        guard let open = viewModel.onOpenMainWindow else {
+            model.presentation.handoff = nil
+            return false
+        }
+        open()
+        return true
+    }
+
     private func transfer(_ action: VaultPresentationAction, target: QuickAccessViewModel.RowTarget) -> Bool {
-        guard case .showing = presentation, NSApp.modalWindow == nil, panel?.attachedSheet == nil,
-              panel == nil || panel?.isKeyWindow == true, let model = viewModel.mainModel,
+        guard ownsFocus, let model = viewModel.mainModel,
               viewModel.presentationActions(for: target, store: store).contains(action)
         else { return false }
         dismiss(restoreFocus: false)
@@ -213,8 +249,8 @@ final class QuickAccessPanelController {
             return true
         }
         guard let open = viewModel.onOpenMainWindow else { return false }
-        model.presentation.handoff = VaultPresentationState.Handoff(
-            target: access.target, action: action, requiresVerification: !access.canReadFields
+        model.presentation.handoff = .init(
+            destination: .detail(action.command, access.target, requiresVerification: !access.canReadFields)
         )
         open()
         return true
@@ -293,7 +329,8 @@ final class QuickAccessPanelController {
         created.contentView = hostingView
 
         created.onCancelOperation = { [weak self] in
-            self?.dismiss()
+            guard let self, self.ownsFocus else { return }
+            self.viewModel.cancel()
         }
 
         let token = NotificationCenter.default.addObserver(
@@ -342,11 +379,12 @@ final class QuickAccessPanelController {
     }
 
     private func routeCopy(_ shortcut: VaultCopyShortcut, event: NSEvent, responder: NSResponder?) -> NSEvent? {
+        let isFieldEditor = (responder as? NSTextView)?.isFieldEditor == true
         guard viewModel.isPresented(in: store), viewModel.inputTarget(.search, in: store) != nil,
+              viewModel.isSearchFocused == isFieldEditor,
               VaultCopyFocus.allows(responder, quickSearch: viewModel.isSearchFocused),
-              let id = viewModel.selectedItemId,
-              let target = viewModel.rowTarget(for: id, store: store),
-              viewModel.selectedItem(in: store, target: target) != nil
+              viewModel.selectedItemId != nil || !(responder is any NSTextInputClient),
+              let target = viewModel.selectedRow(in: store)
         else { return event }
         if !event.isARepeat {
             viewModel.copy(shortcut, store: store, target: target)
@@ -355,10 +393,16 @@ final class QuickAccessPanelController {
     }
 
     func routeKeyDown(_ event: NSEvent, responder: NSResponder?) -> NSEvent? {
-        guard case .showing = presentation, viewModel.isPresented(in: store) else { return event }
+        guard event.type == .keyDown, ownsFocus, viewModel.isPresented(in: store) else { return event }
         guard !viewModel.hasInvalidatedReprompt else {
             dismiss()
             return nil
+        }
+        let isReturn = event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter)
+        if isReturn, viewModel.pendingReprompt != nil,
+           !event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty { return nil }
+        if let text = responder as? NSTextView, text.hasMarkedText(), !event.modifierFlags.contains(.command) {
+            return event
         }
         guard let action = QuickAccessKeyMap.action(
             keyCode: event.keyCode,
@@ -372,7 +416,7 @@ final class QuickAccessPanelController {
 
         switch action {
         case .dismiss:
-            dismiss()
+            if !event.isARepeat { viewModel.cancel() }
         case .submitReprompt:
             guard !event.isARepeat else { return nil }
             let activeStore = store
@@ -381,14 +425,18 @@ final class QuickAccessPanelController {
                 guard generation == viewModel.repromptGeneration else { return }
                 _ = await viewModel.submitRepromptPassword(store: activeStore)
             }
-        case .openInMainWindow:
-            _ = viewModel.openSelectedInMainWindow(store: store)
+        case .window(let command):
+            if store.status == .unlocked, !VaultCopyFocus.allows(responder, quickSearch: viewModel.isSearchFocused) {
+                return event
+            }
+            guard !event.isARepeat, let target = viewModel.commandTarget(in: store) else { return nil }
+            viewModel.perform(command, target: target, store: store)
         case .copy(let shortcut):
             return routeCopy(shortcut, event: event, responder: responder)
         case .present(let action):
             guard viewModel.inputTarget(.search, in: store) != nil,
                   VaultCopyFocus.allows(responder, quickSearch: viewModel.isSearchFocused),
-                  let id = viewModel.selectedItemId, let target = viewModel.rowTarget(for: id, store: store)
+                  let target = viewModel.selectedRow(in: store)
             else { return event }
             if !event.isARepeat {
                 viewModel.present(action, target: target, store: store)
@@ -402,9 +450,9 @@ final class QuickAccessPanelController {
         case .moveSelectionDown:
             viewModel.moveSelectionDown(in: store)
         case .performPrimaryAction:
-            if !event.isARepeat {
-                _ = viewModel.performPrimaryAction(store: store)
-            }
+            guard VaultCopyFocus.allows(responder, quickSearch: viewModel.isSearchFocused) else { return event }
+            guard !event.isARepeat, let target = viewModel.selectedRow(in: store) else { return nil }
+            viewModel.performPrimaryAction(store: store, target: target)
         }
         return nil
     }

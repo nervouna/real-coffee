@@ -168,6 +168,7 @@ struct VaultCommands: Commands {
     @FocusedValue(\.vaultEditor) private var editor
     let quickAccessShortcut: String
     let showQuickAccess: (@MainActor () -> Void)?
+    var showKeyboardShortcuts: (@MainActor () -> Void)? = nil
 
     private var available: Bool { menu?.isAvailable == true }
 
@@ -175,7 +176,7 @@ struct VaultCommands: Commands {
         let activeEditor = editor
         CommandGroup(replacing: .newItem) {
             Button("New Item") { menu?.create() }
-                .keyboardShortcut("n", modifiers: .command)
+                .keyboardShortcut(VaultWindowCommand.create.shortcut)
                 .disabled(!available)
             Menu("New") {
                 NewVaultItems(menu: menu)
@@ -269,13 +270,17 @@ struct VaultCommands: Commands {
                     menu?.openGenerator()
                 }
             }
-            .keyboardShortcut("g", modifiers: .command)
+            .keyboardShortcut(VaultWindowCommand.generator.shortcut)
             .disabled(!(activeEditor?.permits(.generator) ?? available))
             Button("Watchtower") { menu?.go(to: .watchtower) }
                 .disabled(!available)
         }
 
         CommandGroup(replacing: .help) {
+            if let showKeyboardShortcuts {
+                Button("Keyboard Shortcuts") { showKeyboardShortcuts() }
+                Divider()
+            }
             if let repository = URL(string: "https://github.com/nervouna/real-coffee") {
                 Link("Real Coffee on GitHub", destination: repository)
                 Link("Release Notes", destination: repository.appending(path: "releases"))
@@ -378,6 +383,13 @@ private extension VaultCopyShortcut {
     }
 }
 
+extension VaultWindowCommand {
+    var shortcut: KeyboardShortcut {
+        if self == .openInMainWindow { return KeyboardShortcut(.return, modifiers: .shift) }
+        return KeyboardShortcut(KeyEquivalent(Character(rawValue)), modifiers: .command)
+    }
+}
+
 extension VaultPresentationAction {
     var shortcut: KeyboardShortcut {
         switch self {
@@ -399,7 +411,7 @@ struct VaultItemActions: View {
 
     @ViewBuilder
     private var actions: some View {
-        button("Edit Item…", .edit, key: KeyboardShortcut("e", modifiers: .command))
+        button("Edit Item…", .edit, key: VaultWindowCommand.edit.shortcut)
         if let menu, let target, !target.copyFields.isEmpty {
             Divider()
             ForEach(target.copyFields, id: \.self) { field in
@@ -414,7 +426,7 @@ struct VaultItemActions: View {
         }
         presentation(.reveal)
         presentation(.largeType)
-        button("Open Website", .website, key: KeyboardShortcut("o", modifiers: .command))
+        button("Open Website", .website, key: VaultWindowCommand.website.shortcut)
         Divider()
         button(target?.favorite == true ? "Remove from Favorites" : "Add to Favorites", .favorite)
         Menu("Move to Folder") {
@@ -451,7 +463,7 @@ struct VaultItemActions: View {
         Button(title) {
             guard let menu, let target else { return }
             if shortcuts, menu.editingText, NSApp.currentEvent?.type == .keyDown { return }
-            menu.perform(action, on: target) { url in openURL(url) }
+            menu.perform(action, on: target, event: shortcuts ? NSApp.currentEvent : nil) { url in openURL(url) }
         }
         .keyboardShortcut(shortcuts && menu?.editingText != true ? key : nil)
         .disabled(menu?.isAvailable != true || target?.permits(action) != true)

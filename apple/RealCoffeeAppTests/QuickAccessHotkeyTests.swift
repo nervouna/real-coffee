@@ -136,6 +136,11 @@ struct QuickAccessHotkeyTests {
         #expect(manager.registrationError == nil)
         #expect(registrar.tokens.first?.invalidateCallCount == 1)
         #expect(registrar.registeredConfigurations.last == custom)
+        registrar.activeHandlers[0]()
+        #expect(triggerCount == 1)
+        registrar.triggerLatest()
+        #expect(triggerCount == 2)
+        #expect(manager.configuration.displayString == "⇧⌘K")
 
         let reloadedManager = GlobalHotkeyManager(userDefaults: defaults, registrar: MockGlobalHotkeyRegistrar())
         #expect(reloadedManager.configuration == custom)
@@ -143,6 +148,11 @@ struct QuickAccessHotkeyTests {
         manager.resetToDefault()
         #expect(manager.configuration == .default)
         #expect(registrar.registeredConfigurations.last == .default)
+        registrar.activeHandlers[1]()
+        #expect(triggerCount == 2)
+        registrar.triggerLatest()
+        #expect(triggerCount == 3)
+        #expect(manager.configuration.displayString == "⌥Space")
 
         manager.stop()
         #expect(!manager.isRegistered)
