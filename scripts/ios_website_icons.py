@@ -102,6 +102,8 @@ def diagnose_client(output):
         (b"** TEST BUILD FAILED **", "test-build-failed"),
         (b"** TEST FAILED **", "test-failed"),
         (b"Test Suite 'iOSWebsiteIconTests' started", "fixture-started"),
+        (b"Website icon fixture phase 1", "missing-lookup-started"),
+        (b"Website icon fixture phase 2", "missing-lookup-verified"),
         (b"Missing disposable icon server", "fixture-configuration"),
         (b"Unexpected icon request", "unexpected-request"),
         (b"Missing live response", "missing-response"),

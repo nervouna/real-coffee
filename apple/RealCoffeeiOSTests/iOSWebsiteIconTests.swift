@@ -16,6 +16,15 @@ final class iOSWebsiteIconTests: XCTestCase {
     }
 
     @MainActor
+    func testListLoadsTheLoginIconAfterTheMissingIconRequestFinishes() async throws {
+        let fixture = try WebsiteIconFixture()
+        defer { fixture.close() }
+        try await fixture.signIn()
+        try await fixture.loadMissingIcon()
+        _ = try await fixture.exercise()
+    }
+
+    @MainActor
     func testAnOffOnPairBeforeTheNextFrameCannotReviveAnIcon() async throws {
         let fixture = try WebsiteIconFixture()
         defer { fixture.close() }
@@ -142,6 +151,9 @@ final class iOSWebsiteIconTests: XCTestCase {
         let fixture = try WebsiteIconFixture(port: port, digest: digest)
         defer { fixture.close() }
         try await fixture.signIn()
+        print("Website icon fixture phase 1")
+        try await fixture.loadMissingIcon()
+        print("Website icon fixture phase 2")
         let images = try await fixture.exercise()
         for (name, image) in [("list", images.list), ("detail", images.detail)] {
             let data = try XCTUnwrap(image.pngData())
@@ -176,6 +188,7 @@ private final class WebsiteIconFixture {
     private var hits = 0
     private var misses = 0
     private var inFlight = 0
+    private var verifiedLiveFallback = false
 
     init(port: UInt16? = nil, digest: String? = nil) throws {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -232,6 +245,7 @@ private final class WebsiteIconFixture {
                 XCTFail("Unexpected icon response")
                 return nil
             }
+            if !hit { verifiedLiveFallback = true }
             return data
         }
         #endif
@@ -242,6 +256,16 @@ private final class WebsiteIconFixture {
         return UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).pngData { context in
             UIColor.orange.setFill()
             context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+    }
+
+    func loadMissingIcon() async throws {
+        let version = try XCTUnwrap(store.itemVersion(matching: missing))
+        let icon = await store.websiteIcon(for: version)
+        guard icon == nil, hits == 0, misses == 1, inFlight == 0,
+              digest == nil || verifiedLiveFallback else {
+            XCTFail("Expected the missing icon request to finish before opening the list")
+            throw CancellationError()
         }
     }
 
