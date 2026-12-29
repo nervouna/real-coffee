@@ -318,6 +318,24 @@ impl VaultwardenClient {
         decode_json_response(response, false).await
     }
 
+    pub(crate) async fn get_folder(
+        &self,
+        access_token: &SecretString,
+        folder_id: &str,
+    ) -> Result<Folder, CoreError> {
+        let token = validate_access_token(access_token)?;
+        let id = validate_non_empty(folder_id, "folder_id")?;
+        let url = self.base_url.endpoint(&["api", "folders", id])?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(map_transport_error)?;
+        decode_json_response(response, false).await
+    }
+
     pub async fn update_folder(
         &self,
         access_token: &SecretString,
