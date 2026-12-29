@@ -337,7 +337,27 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         return result
     }
 
+    private(set) var editedFieldSources: [UInt32?]?
+    private(set) var editedUriSources: [UInt32?]?
+
+    func updateEditedItem(
+        item: FfiVaultItem,
+        fieldSources: [UInt32?],
+        uriSources: [UInt32?],
+        expectedEpoch: UInt64?
+    ) throws -> FfiVaultItem {
+        try storeUpdate(item, fieldSources: fieldSources, uriSources: uriSources)
+    }
+
     func updateItem(item: FfiVaultItem, expectedEpoch: UInt64?) throws -> FfiVaultItem {
+        try storeUpdate(item)
+    }
+
+    private func storeUpdate(
+        _ item: FfiVaultItem,
+        fieldSources: [UInt32?]? = nil,
+        uriSources: [UInt32?]? = nil
+    ) throws -> FfiVaultItem {
         try withLock {
             try requireUnlocked()
             guard let index = storedItems.firstIndex(where: { $0.id == item.id }) else {
@@ -345,6 +365,8 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
             }
             let derived = Self.derivingApiCredential(item)
             storedItems[index] = derived
+            editedFieldSources = fieldSources
+            editedUriSources = uriSources
             return derived
         }
     }

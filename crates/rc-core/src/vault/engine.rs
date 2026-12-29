@@ -21,8 +21,9 @@ use crate::passkey::{
 use crate::secret::{SecretBytes, SecretString};
 use crate::storage::{AccountRecord, CipherWrite, StorageVersion, VaultStorage};
 use crate::vault::codec::{
-    build_user_key_verifier, decrypt_cipher, decrypt_folder, encrypt_folder_request,
-    encrypt_new_item, encrypt_update_item, profile_to_domain, verify_user_key_against_verifier,
+    ItemEditSources, build_user_key_verifier, decrypt_cipher, decrypt_folder,
+    encrypt_folder_request, encrypt_new_item, encrypt_update_item_with_sources, profile_to_domain,
+    verify_user_key_against_verifier,
 };
 use crate::vault::now_utc_iso8601;
 use base64::Engine;
@@ -938,6 +939,31 @@ impl VaultEngine {
         item: &VaultItem,
         expected_epoch: Option<SessionEpoch>,
     ) -> Result<VaultItem, CoreError> {
+        self.update_item_with_sources(item, None, expected_epoch)
+            .await
+    }
+
+    pub async fn update_edited_item(
+        &self,
+        item: &VaultItem,
+        field_sources: &[Option<u32>],
+        uri_sources: &[Option<u32>],
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<VaultItem, CoreError> {
+        let sources = ItemEditSources {
+            fields: field_sources,
+            uris: uri_sources,
+        };
+        self.update_item_with_sources(item, Some(sources), expected_epoch)
+            .await
+    }
+
+    async fn update_item_with_sources(
+        &self,
+        item: &VaultItem,
+        sources: Option<ItemEditSources<'_>>,
+        expected_epoch: Option<SessionEpoch>,
+    ) -> Result<VaultItem, CoreError> {
         let (write, request) = {
             let guard = self.read_state()?;
             let user_key = unlocked_key_expecting(&guard, expected_epoch)?;
@@ -951,7 +977,13 @@ impl VaultEngine {
                 ));
             }
 
-            let mut req: CipherRequest = encrypt_update_item(existing, item, user_key)?;
+            let mut req: CipherRequest = encrypt_update_item_with_sources(
+                existing,
+                item,
+                user_key,
+                &now_utc_iso8601(),
+                sources,
+            )?;
             if req.encrypted_for.is_none() {
                 req.encrypted_for = unlocked_user_id(&guard);
             }

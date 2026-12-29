@@ -6,11 +6,20 @@ struct EditableLoginUri: Identifiable, Equatable {
     let id: UUID
     var uri: String
     var matchType: UInt8?
+    fileprivate let sourceIndex: Int?
 
     init(id: UUID = UUID(), uri: String = "", matchType: UInt8? = nil) {
         self.id = id
         self.uri = uri
         self.matchType = matchType
+        sourceIndex = nil
+    }
+
+    fileprivate init(entry: FfiVaultLoginUri, index: Int) {
+        id = UUID()
+        uri = entry.uri ?? ""
+        matchType = entry.matchType
+        sourceIndex = index
     }
 }
 
@@ -20,6 +29,7 @@ struct EditableCustomField: Identifiable, Equatable {
     var fieldType: FfiFieldType
     var value: String
     var linkedId: UInt32?
+    fileprivate let sourceIndex: Int?
 
     init(
         id: UUID = UUID(),
@@ -33,6 +43,36 @@ struct EditableCustomField: Identifiable, Equatable {
         self.fieldType = fieldType
         self.value = value
         self.linkedId = linkedId
+        sourceIndex = nil
+    }
+
+    fileprivate init(field: FfiVaultField, index: Int) {
+        id = UUID()
+        name = field.name ?? ""
+        fieldType = field.fieldType
+        value = field.value ?? ""
+        linkedId = field.linkedId
+        sourceIndex = index
+    }
+
+    fileprivate func unchangedField(in item: FfiVaultItem?) -> FfiVaultField? {
+        guard let sourceIndex, let item, item.fields.indices.contains(sourceIndex) else { return nil }
+        let original = item.fields[sourceIndex]
+        guard fieldType == original.fieldType, linkedId == original.linkedId,
+              name.utf8.elementsEqual((original.name ?? "").utf8),
+              value.utf8.elementsEqual((original.value ?? "").utf8)
+        else { return nil }
+        return original
+    }
+}
+
+private struct EditedRow<Value> {
+    let value: Value
+    let source: UInt32?
+
+    init(_ value: Value, sourceIndex: Int?) {
+        self.value = value
+        source = sourceIndex.map { UInt32($0) }
     }
 }
 
@@ -176,7 +216,7 @@ final class ItemEditorViewModel {
         self.initialExpiry = item.isApiCredential && managesExpiry ? item.apiCredentialExpiry : nil
         self.expiry = self.initialExpiry
         var hidden: [HiddenField] = []
-        var shown: [FfiVaultField] = []
+        var shown: [Int] = []
         var expiresIndex: Int?
         if item.isApiCredential {
             let expiresSource = managesExpiry ? item.fields.firstIndex(where: Self.isExpiresField) : nil
@@ -187,11 +227,11 @@ final class ItemEditorViewModel {
                     expiresIndex = hidden.count
                     hidden.append(HiddenField(index: index, field: field))
                 } else {
-                    shown.append(field)
+                    shown.append(index)
                 }
             }
         } else {
-            shown = item.fields
+            shown = Array(item.fields.indices)
         }
         self.hiddenFields = hidden
         self.expiresHiddenIndex = expiresIndex
@@ -201,21 +241,14 @@ final class ItemEditorViewModel {
         self.favorite = item.favorite
         self.reprompt = (item.reprompt ?? 0) != 0
         self.notes = item.notes ?? ""
-        self.customFields = shown.map {
-            EditableCustomField(
-                name: $0.name ?? "",
-                fieldType: $0.fieldType,
-                value: $0.value ?? "",
-                linkedId: $0.linkedId
-            )
-        }
+        self.customFields = shown.map { EditableCustomField(field: item.fields[$0], index: $0) }
 
         if let login = item.login {
             self.loginUsername = login.username ?? ""
             self.loginPassword = login.password ?? ""
             self.loginTotp = login.totp ?? ""
-            self.loginUris = login.uris.map {
-                EditableLoginUri(uri: $0.uri ?? "", matchType: $0.matchType)
+            self.loginUris = login.uris.enumerated().map { index, entry in
+                EditableLoginUri(entry: entry, index: index)
             }
         }
 
@@ -372,6 +405,7 @@ final class ItemEditorViewModel {
         guard !isClosed else { return }
         isClosed = true
         invalidatePendingSave()
+        notes = ""
         clearSshKey()
     }
 
@@ -525,12 +559,21 @@ final class ItemEditorViewModel {
                     errorMessage = "Expiry must be a YYYY-MM-DD date."
                     return nil
                 }
-                let updated = buildUpdatedItem(from: existingItem, trimmedName: trimmedName)
+                let fields = buildUpdatedFields()
+                let uris = buildLoginUris()
+                let updated = buildUpdatedItem(
+                    from: existingItem,
+                    trimmedName: trimmedName,
+                    fields: fields.map(\.value),
+                    uris: uris.map(\.value)
+                )
                 guard !addsSecondExpiresField(updated.fields) else {
                     errorMessage = Self.duplicateExpiresMessage
                     return nil
                 }
-                return try await store.updateItemWithVersion(updated)
+                return try await store.updateEditedItem(
+                    updated, fieldSources: fields.map(\.source), uriSources: uris.map(\.source)
+                )
             }
             let created = try buildNewItem(trimmedName: trimmedName)
             guard !addsSecondExpiresField(created.fields) else {
@@ -546,35 +589,58 @@ final class ItemEditorViewModel {
         }
     }
 
+    private var storedNotes: String? {
+        if cipherType == .secureNote, isEditing || !notes.isEmpty { return notes }
+        return normalizedOptional(notes)
+    }
+
     private func normalizedOptional(_ value: String) -> String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : value
     }
 
-    private func buildCustomFields() -> [FfiVaultField] {
+    private func buildCustomFields() -> [EditedRow<FfiVaultField>] {
         customFields.compactMap { field in
+            if let unchanged = field.unchangedField(in: existingItem) {
+                return EditedRow(unchanged, sourceIndex: field.sourceIndex)
+            }
             let trimmedName = field.name.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedName.isEmpty && field.value.isEmpty {
                 return nil
             }
-            return FfiVaultField(
+            let updated = FfiVaultField(
                 name: trimmedName.isEmpty ? nil : trimmedName,
                 fieldType: field.fieldType,
                 value: field.value.isEmpty ? nil : field.value,
                 linkedId: field.linkedId
             )
+            return EditedRow(updated, sourceIndex: field.sourceIndex)
         }
     }
 
-    private func buildLoginPayload(existing: FfiVaultLogin?) -> FfiVaultLogin {
-        let uris = loginUris.compactMap { entry -> FfiVaultLoginUri? in
-            let trimmed = entry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                return nil
+    private func buildLoginUris() -> [EditedRow<FfiVaultLoginUri>] {
+        let originals = existingItem?.login?.uris ?? []
+        if let existingItem, existingItem.cipherType != .login {
+            return originals.enumerated().map { index, entry in
+                EditedRow(entry, sourceIndex: index)
             }
-            return FfiVaultLoginUri(uri: trimmed, matchType: entry.matchType)
         }
-        return FfiVaultLogin(
+        return loginUris.compactMap { entry in
+            if let index = entry.sourceIndex, originals.indices.contains(index),
+               entry.uri.utf8.elementsEqual((originals[index].uri ?? "").utf8) {
+                var original = originals[index]
+                original.matchType = entry.matchType
+                return EditedRow(original, sourceIndex: index)
+            }
+            let trimmed = entry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let updated = FfiVaultLoginUri(uri: trimmed, matchType: entry.matchType)
+            return EditedRow(updated, sourceIndex: entry.sourceIndex)
+        }
+    }
+
+    private func buildLoginPayload(existing: FfiVaultLogin?, uris: [FfiVaultLoginUri]) -> FfiVaultLogin {
+        FfiVaultLogin(
             username: normalizedOptional(loginUsername),
             password: loginPassword.isEmpty ? nil : loginPassword,
             totp: normalizedOptional(loginTotp)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -666,12 +732,14 @@ final class ItemEditorViewModel {
     }
 
     private func buildNewItem(trimmedName: String) throws -> NewFfiVaultItem {
+        let fields = buildCustomFields().map(\.value)
+        let uris = buildLoginUris().map(\.value)
         if isApiCredential {
             var built = try newApiCredentialItem(
                 name: trimmedName,
-                login: buildLoginPayload(existing: nil),
+                login: buildLoginPayload(existing: nil, uris: uris),
                 expiry: expiry,
-                extraFields: buildCustomFields()
+                extraFields: fields
             )
             built.folderId = folderId
             built.notes = normalizedOptional(notes)
@@ -684,11 +752,11 @@ final class ItemEditorViewModel {
             folderId: folderId,
             cipherType: cipherType,
             name: trimmedName,
-            notes: normalizedOptional(notes),
+            notes: storedNotes,
             favorite: favorite,
             reprompt: reprompt ? 1 : nil,
-            fields: buildCustomFields(),
-            login: cipherType == .login ? buildLoginPayload(existing: nil) : nil,
+            fields: fields,
+            login: cipherType == .login ? buildLoginPayload(existing: nil, uris: uris) : nil,
             secureNote: cipherType == .secureNote ? FfiVaultSecureNote(noteType: 0) : nil,
             card: cipherType == .card ? buildCardPayload() : nil,
             identity: cipherType == .identity ? buildIdentityPayload() : nil,
@@ -696,61 +764,49 @@ final class ItemEditorViewModel {
         )
     }
 
-    private func buildUpdatedFields() -> [FfiVaultField] {
-        guard isApiCredential else {
-            return buildCustomFields()
-        }
-        var preserved = hiddenFields
-        var appended: [FfiVaultField] = []
-        if expiry != initialExpiry {
-            if let index = expiresHiddenIndex {
-                if let expiry {
-                    let old = preserved[index].field
-                    preserved[index] = HiddenField(
-                        index: preserved[index].index,
-                        field: FfiVaultField(
-                            name: old.name, fieldType: .text, value: expiry, linkedId: old.linkedId
-                        )
-                    )
-                } else {
-                    preserved.remove(at: index)
-                }
-            } else if let expiry {
-                appended.append(FfiVaultField(
-                    name: ApiCredentialPresentation.expiresFieldName,
-                    fieldType: .text,
-                    value: expiry,
-                    linkedId: nil
-                ))
+    private func buildUpdatedFields() -> [EditedRow<FfiVaultField>] {
+        var fields = buildCustomFields()
+        guard isApiCredential else { return fields }
+        for (index, hidden) in hiddenFields.enumerated() {
+            var field = hidden.field
+            if index == expiresHiddenIndex, expiry != initialExpiry {
+                guard let expiry else { continue }
+                field.value = expiry
             }
+            let row = EditedRow(field, sourceIndex: hidden.index)
+            fields.insert(row, at: min(hidden.index, fields.count))
         }
-        let slots = Dictionary(uniqueKeysWithValues: preserved.map { ($0.index, $0.field) })
-        var shown = buildCustomFields()[...]
-        var result: [FfiVaultField] = []
-        var position = 0
-        while !shown.isEmpty || slots.keys.contains(where: { $0 >= position }) {
-            if let hidden = slots[position] {
-                result.append(hidden)
-            } else if let next = shown.popFirst() {
-                result.append(next)
-            }
-            position += 1
+        if expiresHiddenIndex == nil, let expiry, expiry != initialExpiry {
+            let field = FfiVaultField(
+                name: ApiCredentialPresentation.expiresFieldName,
+                fieldType: .text,
+                value: expiry,
+                linkedId: nil
+            )
+            fields.append(EditedRow(field, sourceIndex: nil))
         }
-        return result + appended
+        return fields
     }
 
-    private func buildUpdatedItem(from existing: FfiVaultItem, trimmedName: String) -> FfiVaultItem {
-        FfiVaultItem(
+    private func buildUpdatedItem(
+        from existing: FfiVaultItem,
+        trimmedName: String,
+        fields: [FfiVaultField],
+        uris: [FfiVaultLoginUri]
+    ) -> FfiVaultItem {
+        let keepName = existing.cipherType == .secureNote && name.utf8.elementsEqual(existing.name.utf8)
+        let sameNotes = notes.utf8.elementsEqual((existing.notes ?? "").utf8)
+        return FfiVaultItem(
             id: existing.id,
             organizationId: existing.organizationId,
             folderId: folderId,
             cipherType: existing.cipherType,
-            name: trimmedName,
-            notes: normalizedOptional(notes),
+            name: keepName ? existing.name : trimmedName,
+            notes: sameNotes ? existing.notes : storedNotes,
             favorite: favorite,
             reprompt: reprompt == ((existing.reprompt ?? 0) != 0) ? existing.reprompt : (reprompt ? 1 : 0),
-            fields: buildUpdatedFields(),
-            login: existing.cipherType == .login ? buildLoginPayload(existing: existing.login) : existing.login,
+            fields: fields,
+            login: existing.cipherType == .login ? buildLoginPayload(existing: existing.login, uris: uris) : existing.login,
             secureNote: existing.cipherType == .secureNote ? (existing.secureNote ?? FfiVaultSecureNote(noteType: 0)) : existing.secureNote,
             card: existing.cipherType == .card ? buildCardPayload() : existing.card,
             identity: existing.cipherType == .identity ? buildIdentityPayload() : existing.identity,

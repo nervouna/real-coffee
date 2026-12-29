@@ -2,35 +2,52 @@ import RealCoffeeKit
 import SwiftUI
 
 struct ItemEditorSheet: View {
-    @Bindable var store: VaultStore
+    let session: ItemEditorSession
     @Bindable private var viewModel: ItemEditorViewModel
-    private let access: VaultDetailAccess?
-    @State private var isGeneratorPresented = false
-    var onSaved: ((FfiVaultItem) -> Void)?
-    @Environment(\.dismiss) private var dismiss
 
-    init(
-        store: VaultStore,
-        mode: ItemEditorMode,
-        initialFolderId: String? = nil,
-        onSaved: ((FfiVaultItem) -> Void)? = nil
-    ) {
-        self.store = store
-        access = mode.access
-        mode.draft.bind(to: store)
-        mode.draft.setInitialFolder(initialFolderId)
-        self.viewModel = mode.draft
-        self.onSaved = onSaved
+    init(session: ItemEditorSession) {
+        self.session = session
+        viewModel = session.draft
     }
 
-    private var draftState: DraftState {
-        viewModel.state(for: access, in: store)
+    static func presentation(_ editor: Binding<ItemEditorSession?>) -> Binding<ItemEditorSession?> {
+        let current = editor.wrappedValue
+        return Binding(
+            get: { editor.wrappedValue },
+            set: { next in
+                if next == nil, let current, current === editor.wrappedValue {
+                    current.requestDismissal()
+                }
+            }
+        )
     }
 
-    private func cancel() {
-        guard !viewModel.isClosed else { return }
-        viewModel.cancel()
-        dismiss()
+    private var store: VaultStore { session.store }
+    private var draftState: DraftState { session.draftState }
+
+    private var cancelButton: some View {
+        Button("Cancel", action: session.cancel)
+            .disabled(!session.permits(.cancel))
+    }
+
+    private var discardPrompt: Binding<Bool> {
+        let request = session.confirmation
+        return Binding(
+            get: { request != nil && request == session.confirmation && draftState != .expired },
+            set: { showing in
+                if !showing, let request { session.dismissPrompt(request) }
+            }
+        )
+    }
+
+    private var generator: Binding<ItemEditorSession.GeneratorRequest?> {
+        let request = session.generator
+        return Binding(
+            get: { session.generator },
+            set: { next in
+                if next == nil, let request { session.closeGenerator(request) }
+            }
+        )
     }
 
     var body: some View {
@@ -42,23 +59,49 @@ struct ItemEditorSheet: View {
                     if let warning = draftState.warning {
                         Text(warning)
                     }
-                    if draftState == .requiresVerification, let gate = access?.draftVerification {
+                    if draftState == .requiresVerification, let gate = session.access?.draftVerification {
                         RepromptForm(store: store, splitViewModel: gate.model)
                             .environment(\.vaultDetailAccess, gate.access)
                             .id(gate.access.target)
                     }
-                    Button("Cancel", role: .cancel, action: cancel)
+                    cancelButton
                 }
                 .padding(24)
             }
         }
         .frame(width: 560, height: 600)
-        .onChange(of: draftState, initial: true) { _, state in
-            if !state.showsDraft { isGeneratorPresented = false }
-            if state == .expired { cancel() }
+        .background {
+            VaultWindowMarker(marker: session.marker)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
-        .onDisappear {
-            if !isGeneratorPresented { viewModel.cancel() }
+        .focusedSceneValue(\.vaultEditor, session)
+        .interactiveDismissDisabled()
+        .onExitCommand(perform: session.cancel)
+        .onChange(of: draftState, initial: true) { session.stateChanged() }
+        .alert("Discard Changes?", isPresented: discardPrompt, presenting: session.confirmation) { request in
+            Button("Keep Editing", role: .cancel) { session.keepEditing(request) }
+                .keyboardShortcut(.defaultAction)
+            Button("Discard Changes", role: .destructive) { session.discard(request) }
+        } message: { _ in
+            Text("Your unsaved edits will be lost.")
+        }
+        .sheet(item: generator) { request in
+            if session.generator == request {
+                GeneratorView(
+                    store: store,
+                    insertTitle: viewModel.isApiCredential ? "Use Credential" : "Use Password",
+                    canUseValue: { session.canUse(request) }
+                ) { generated in
+                    session.insert(generated, from: request)
+                }
+                .background {
+                    VaultWindowMarker(marker: session.generatorMarker)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                .onDisappear { session.closeGenerator(request) }
+            }
         }
     }
 
@@ -121,12 +164,18 @@ struct ItemEditorSheet: View {
                 customFieldsSection
 
                 Section("Notes") {
-                    TextEditor(text: $viewModel.notes)
-                        .frame(minHeight: 80)
+                    if viewModel.cipherType == .secureNote {
+                        EnvironmentSourceEditor(session: session)
+                            .id(ObjectIdentifier(session))
+                            .frame(height: 168)
+                    } else {
+                        TextEditor(text: $viewModel.notes)
+                            .frame(minHeight: 80)
+                    }
                 }
             }
             .formStyle(.grouped)
-            .disabled(viewModel.isSaving)
+            .disabled(session.submitting || viewModel.isSaving)
 
             if let errorMessage = viewModel.errorMessage {
                 Text(errorMessage)
@@ -139,21 +188,16 @@ struct ItemEditorSheet: View {
             Divider()
 
             HStack {
-                Button("Cancel", role: .cancel, action: cancel)
+                cancelButton
                 Spacer()
                 Button("Save") {
-                    viewModel.submitSave(access: access, store: store, onSaved: onSaved) { dismiss() }
+                    session.save()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(draftState != .current || viewModel.isSaving || !viewModel.canSave)
+                .disabled(!session.permits(.save))
                 .keyboardShortcut(.defaultAction)
             }
             .padding(16)
-        }
-        .sheet(isPresented: $isGeneratorPresented) {
-            GeneratorView(store: store) { generated in
-                viewModel.loginPassword = generated
-            }
         }
     }
 
@@ -165,11 +209,12 @@ struct ItemEditorSheet: View {
                 SecureField("Password", text: $viewModel.loginPassword)
                     .romanOnlyInput()
                 Button {
-                    isGeneratorPresented = true
+                    session.openGenerator()
                 } label: {
                     Image(systemName: "wand.and.stars")
                 }
                 .help("Generate Password")
+                .disabled(!session.permits(.generator))
             }
             TextField(text: $viewModel.loginTotp) {
                 Text(verbatim: "TOTP Secret or otpauth:// URI")
@@ -192,9 +237,10 @@ struct ItemEditorSheet: View {
                     .buttonStyle(.borderless)
                 }
             }
-            Button("Add URI") {
-                viewModel.addLoginUri()
+            Button("Add Website") {
+                session.addWebsite()
             }
+            .disabled(!session.permits(.addWebsite))
         }
     }
 
@@ -205,11 +251,12 @@ struct ItemEditorSheet: View {
                 SecureField("Credential", text: $viewModel.loginPassword)
                     .romanOnlyInput()
                 Button {
-                    isGeneratorPresented = true
+                    session.openGenerator()
                 } label: {
                     Image(systemName: "wand.and.stars")
                 }
                 .help("Generate Credential")
+                .disabled(!session.permits(.generator))
             }
             TextField("Key ID", text: $viewModel.loginUsername)
             ForEach($viewModel.loginUris) { $entry in
@@ -226,8 +273,9 @@ struct ItemEditorSheet: View {
                 }
             }
             Button("Add Endpoint") {
-                viewModel.addLoginUri()
+                session.addWebsite()
             }
+            .disabled(!session.permits(.addWebsite))
             Toggle("Expires", isOn: expiryEnabled)
             if viewModel.expiry != nil {
                 DatePicker("Expiry Date", selection: expiryDate, displayedComponents: .date)
@@ -387,12 +435,13 @@ struct ItemEditorSheet: View {
             }
             HStack {
                 Button("Add Text Field") {
-                    viewModel.addCustomField(secret: false)
+                    session.addField(secret: false)
                 }
                 Button("Add Hidden Field") {
-                    viewModel.addCustomField(secret: true)
+                    session.addField(secret: true)
                 }
             }
+            .disabled(!session.permits(.addField))
         }
     }
 }

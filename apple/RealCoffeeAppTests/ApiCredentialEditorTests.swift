@@ -198,6 +198,40 @@ struct ApiCredentialEditorTests {
 
     @Test
     @MainActor
+    func editingTracksOriginalRowsThroughMarkerAndExpiryReinsertion() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let duplicate = FfiVaultField(name: nil, fieldType: .other(code: 211), value: nil, linkedId: nil)
+        let hidden = FfiVaultField(name: nil, fieldType: .hidden, value: nil, linkedId: nil)
+        let linked = FfiVaultField(name: nil, fieldType: .linked, value: nil, linkedId: 7)
+        let expiry = "2031-07-29"
+        let item = existing(
+            fields: [unknown, marker, duplicate, expires(expiry), duplicate, hidden, linked],
+            expiry: expiry
+        )
+        harness.engine.storedItems = [item]
+        try await signedIn(harness)
+        let editor = ItemEditorViewModel(editing: item)
+        editor.removeCustomField(id: editor.customFields[0].id)
+        editor.customFields.swapAt(0, 1)
+        editor.customFields.swapAt(1, 2)
+        editor.customFields[1].name = UUID().uuidString
+        editor.customFields.insert(EditableCustomField(name: UUID().uuidString), at: 2)
+        editor.customFields.insert(EditableCustomField(), at: 0)
+        editor.expiry = "2032-03-15"
+
+        let updated = try #require(await editor.save(store: harness.store))
+        let sources = try #require(harness.engine.editedFieldSources)
+        #expect(sources == [4, 1, 5, 3, nil, 2, 6])
+        try #require(updated.fields.count == sources.count)
+        let kept = updated.fields[0] == duplicate && updated.fields[1] == marker
+            && updated.fields[2].fieldType == .hidden && updated.fields[3].value == editor.expiry
+            && updated.fields[5] == duplicate && updated.fields[6] == linked
+        #expect(kept)
+    }
+
+    @Test
+    @MainActor
     func editingKeepsTheMarkerWhenTheUserRemovesEveryShownField() async throws {
         let harness = TestStoreHarness.make()
         defer { harness.cleanup() }

@@ -332,6 +332,23 @@ impl FfiVaultEngine {
         Ok(FfiVaultItem::from(&updated))
     }
 
+    pub fn update_edited_item(
+        &self,
+        item: FfiVaultItem,
+        field_sources: Vec<Option<u32>>,
+        uri_sources: Vec<Option<u32>>,
+        expected_epoch: Option<u64>,
+    ) -> Result<FfiVaultItem, FfiError> {
+        let core_item = VaultItem::from(item);
+        let updated = self.block_on(self.engine.update_edited_item(
+            &core_item,
+            &field_sources,
+            &uri_sources,
+            expected_epoch.map(SessionEpoch::from),
+        ))?;
+        Ok(FfiVaultItem::from(&updated))
+    }
+
     pub fn soft_delete_item(
         &self,
         id: String,
