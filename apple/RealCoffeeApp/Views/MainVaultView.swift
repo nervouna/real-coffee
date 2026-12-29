@@ -25,6 +25,9 @@ struct MainVaultView: View {
             VaultWindowMarker(marker: menuState.marker)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
+            VaultCopyBridge(menu: menu)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
         .focusedSceneValue(\.vaultMenu, menu.focusedCommands)
         .modifier(VaultMenuConfirmation(menu: menu))
@@ -250,7 +253,16 @@ struct MainVaultView: View {
 
             Spacer()
 
-            if let errorMessage = splitViewModel.errorMessage {
+            if let notice = menuState.copyNotice {
+                Text("Copied \(notice.field.label)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .task(id: notice.id) {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        guard !Task.isCancelled, menuState.copyNotice?.id == notice.id else { return }
+                        menuState.copyNotice = nil
+                    }
+            } else if let errorMessage = splitViewModel.errorMessage {
                 Text(errorMessage)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -272,6 +284,7 @@ struct MainVaultView: View {
                 splitViewModel: splitViewModel,
                 item: item
             )
+            .environment(\.vaultCopyContext, menu)
             .id(splitViewModel.detailRevealEpoch)
         } else {
             ContentUnavailableView(
@@ -330,8 +343,8 @@ struct VaultItemList: View {
                 .tag(item.id)
         }
         .contextMenu(forSelectionType: String.self) { ids in
-            if ids.count == 1, let menu, menu.store === store, menu.model === splitViewModel,
-               let target = menu.target(id: ids.first) {
+            if let menu, menu.store === store, menu.model === splitViewModel,
+               let target = menu.rowTarget(for: ids) {
                 VaultItemActions(menu: menu, target: target, shortcuts: false)
             }
         }

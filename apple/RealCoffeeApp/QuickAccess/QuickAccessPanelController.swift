@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Foundation
+import Observation
 import RealCoffeeKit
 import SwiftUI
 
@@ -43,12 +44,20 @@ final class QuickAccessPanel: NSPanel {
 final class QuickAccessPanelController {
     static let defaultPanelSize = CGSize(width: 620, height: 420)
 
+    private enum Presentation: Equatable {
+        case showing(UUID)
+        case retired(UUID)
+    }
+
     private let store: VaultStore
     private let viewModel: QuickAccessViewModel
     private var panel: QuickAccessPanel?
     private var previousFrontmostApp: NSRunningApplication?
+    private(set) var copyPanel: QuickAccessCopyPanel?
+    private var copyPanelTask: Task<Void, Never>?
     private let observerBag = PanelObserverBag()
     private var keyMonitor: Any?
+    private var presentation: Presentation?
     private var presentationTask: Task<Void, Never>?
 
     init(store: VaultStore, viewModel: QuickAccessViewModel) {
@@ -57,6 +66,36 @@ final class QuickAccessPanelController {
         self.viewModel.onDismiss = { [weak self] in
             self?.dismiss()
         }
+        viewModel.onCopyFeedback = { [weak self] in
+            self?.showCopyFeedback()
+        }
+    }
+
+    private func showCopyFeedback() {
+        guard presentation == nil, !viewModel.isPresented else { return }
+        let notice = withObservationTracking {
+            viewModel.copyNotice
+        } onChange: { [weak self] in
+            MainActor.assumeIsolated {
+                self?.hideCopyFeedback()
+            }
+        }
+        guard let notice else { return }
+        let feedback = QuickAccessCopyPanel(notice: notice, screen: panel?.screen)
+        copyPanel = feedback
+        copyPanelTask = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            viewModel.clearCopyNotice()
+        }
+        feedback.orderFrontRegardless()
+    }
+
+    private func hideCopyFeedback() {
+        copyPanelTask?.cancel()
+        copyPanelTask = nil
+        copyPanel?.orderOut(nil)
+        copyPanel = nil
     }
 
     var isVisible: Bool {
@@ -72,24 +111,55 @@ final class QuickAccessPanelController {
     }
 
     func show() {
+        let id = beginPresentation()
         let activePanel = ensurePanel()
         capturePreviousFrontmostApp()
 
         let frame = Self.centeredFrame(panelSize: Self.defaultPanelSize)
         activePanel.setFrame(frame, display: true)
         activePanel.makeKeyAndOrderFront(nil)
+        guard presentation == .showing(id) else { return }
         installKeyMonitor(for: activePanel)
 
-        presentationTask?.cancel()
         presentationTask = Task { @MainActor [weak self] in
-            guard let self else {
-                return
-            }
+            guard let self, self.presentation == .showing(id) else { return }
             await self.viewModel.prepareForPresentation(store: self.store)
         }
     }
 
+    @discardableResult
+    func beginPresentation() -> UUID {
+        viewModel.clearCopyNotice()
+        let id = UUID()
+        presentation = .showing(id)
+        presentationTask?.cancel()
+        viewModel.cancelPendingAutoCopyTotp()
+        if viewModel.isPresented {
+            viewModel.retireForFocusLoss()
+        }
+        return id
+    }
+
+    func retireForFocusLoss() -> (@MainActor () -> Void)? {
+        guard case .showing(let id) = presentation else { return nil }
+        presentation = .retired(id)
+        presentationTask?.cancel()
+        viewModel.retireForFocusLoss()
+        return { [weak self] in
+            guard let self, self.presentation == .retired(id) else { return }
+            self.dismiss()
+        }
+    }
+
     func dismiss() {
+        let appToRestore: NSRunningApplication?
+        if case .showing = presentation, panel?.isKeyWindow == true {
+            appToRestore = previousFrontmostApp
+        } else {
+            appToRestore = nil
+        }
+        presentation = nil
+        previousFrontmostApp = nil
         presentationTask?.cancel()
         presentationTask = nil
         removeKeyMonitor()
@@ -99,10 +169,10 @@ final class QuickAccessPanelController {
         }
         viewModel.handleDidDismiss()
 
-        if let previousFrontmostApp, !previousFrontmostApp.isTerminated {
-            previousFrontmostApp.activate()
+        if let appToRestore, !appToRestore.isTerminated,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == NSRunningApplication.current.processIdentifier {
+            appToRestore.activate()
         }
-        previousFrontmostApp = nil
     }
 
     static func centeredFrame(
@@ -186,8 +256,11 @@ final class QuickAccessPanelController {
             object: created,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.dismiss()
+            MainActor.assumeIsolated {
+                guard let finishRetirement = self?.retireForFocusLoss() else { return }
+                Task { @MainActor in
+                    finishRetirement()
+                }
             }
         }
         observerBag.add(token)
@@ -208,10 +281,11 @@ final class QuickAccessPanelController {
     private func installKeyMonitor(for targetPanel: QuickAccessPanel) {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak targetPanel] event in
-            guard let self, let targetPanel, event.window === targetPanel else {
+            guard let self, let targetPanel, event.window === targetPanel, targetPanel.isKeyWindow,
+                  targetPanel.attachedSheet == nil, NSApp.modalWindow == nil else {
                 return event
             }
-            return self.handleKeyDown(event)
+            return self.routeKeyDown(event, responder: targetPanel.firstResponder)
         }
     }
 
@@ -222,8 +296,21 @@ final class QuickAccessPanelController {
         }
     }
 
-    private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
-        guard viewModel.isPresented(in: store) else { return event }
+    private func routeCopy(_ shortcut: VaultCopyShortcut, event: NSEvent, responder: NSResponder?) -> NSEvent? {
+        guard viewModel.isPresented(in: store), viewModel.inputTarget(.search, in: store) != nil,
+              VaultCopyFocus.allows(responder, quickSearch: viewModel.isSearchFocused),
+              let id = viewModel.selectedItemId,
+              let target = viewModel.rowTarget(for: id, store: store),
+              viewModel.selectedItem(in: store, target: target) != nil
+        else { return event }
+        if !event.isARepeat {
+            viewModel.copy(shortcut, store: store, target: target)
+        }
+        return nil
+    }
+
+    func routeKeyDown(_ event: NSEvent, responder: NSResponder?) -> NSEvent? {
+        guard case .showing = presentation, viewModel.isPresented(in: store) else { return event }
         guard !viewModel.hasInvalidatedReprompt else {
             dismiss()
             return nil
@@ -242,6 +329,7 @@ final class QuickAccessPanelController {
         case .dismiss:
             dismiss()
         case .submitReprompt:
+            guard !event.isARepeat else { return nil }
             let activeStore = store
             let generation = viewModel.repromptGeneration
             Task { @MainActor [viewModel] in
@@ -250,18 +338,16 @@ final class QuickAccessPanelController {
             }
         case .openInMainWindow:
             _ = viewModel.openSelectedInMainWindow(store: store)
-        case .copyUsernameOrLabel:
-            _ = viewModel.copyUsernameOrLabel(store: store)
-        case .copyPrimarySecret:
-            _ = viewModel.copyPrimarySecret(store: store)
-        case .copyTotp:
-            _ = viewModel.copyTotp(store: store)
+        case .copy(let shortcut):
+            return routeCopy(shortcut, event: event, responder: responder)
         case .moveSelectionUp:
             viewModel.moveSelectionUp(in: store)
         case .moveSelectionDown:
             viewModel.moveSelectionDown(in: store)
         case .performPrimaryAction:
-            _ = viewModel.performPrimaryAction(store: store)
+            if !event.isARepeat {
+                _ = viewModel.performPrimaryAction(store: store)
+            }
         }
         return nil
     }

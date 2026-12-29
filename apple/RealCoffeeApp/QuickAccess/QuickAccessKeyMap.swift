@@ -5,9 +5,7 @@ enum QuickAccessKeyAction: Equatable {
     case dismiss
     case submitReprompt
     case openInMainWindow
-    case copyUsernameOrLabel
-    case copyPrimarySecret
-    case copyTotp
+    case copy(VaultCopyShortcut)
     case moveSelectionUp
     case moveSelectionDown
     case performPrimaryAction
@@ -34,18 +32,11 @@ enum QuickAccessKeyMap {
 
         let key = characters?.lowercased()
 
-        if mods == [.command] {
-            if key == "o" {
-                return .openInMainWindow
-            }
-            if isUnlocked {
-                switch key {
-                case "1": return .copyUsernameOrLabel
-                case "2": return .copyPrimarySecret
-                case "3": return .copyTotp
-                default: break
-                }
-            }
+        if mods == [.command], key == "o" {
+            return .openInMainWindow
+        }
+        if isUnlocked, key == "c", let shortcut = VaultCopyShortcut.allCases.first(where: { $0.modifiers == mods }) {
+            return .copy(shortcut)
         }
 
         if isUnlocked && mods == [.control] {
