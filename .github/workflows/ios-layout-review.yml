@@ -1,0 +1,82 @@
+name: Synthetic iOS layouts
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/ios-layout-review.yml
+      - apple/ios-layout-review.yml
+      - apple/LayoutReviewHost/LayoutReviewHost.swift
+      - apple/LayoutReviewHost/Info.plist
+      - apple/RealCoffeeiOSTests/iOSLayoutReviewTests.swift
+      - scripts/ios_layout_review.py
+      - scripts/test_ios_layout_review.py
+      - scripts/ios_layout_capture.swift
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-layout-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ios-layout-review:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository == 'nervouna/real-coffee' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.head_ref == '733-ios-layout-review' && github.base_ref == 'main'
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: 2
+      IOS_XCODE_APP: /Applications/Xcode_26.6.app
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      RC_LAYOUT_REQUEST: ${{ github.event.pull_request.head.sha }}/${{ github.event.pull_request.base.sha }}/${{ github.sha }}/${{ github.run_id }}/${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify the integration and exercise offline evidence checks
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ios_layout_review.py preflight
+          PYTHONPATH=scripts ./scripts/deadline 120 -- python3 -B -m unittest -v test_ios_layout_review.LayoutEvidenceTests
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: 'false'
+      - name: Build the iOS test dependencies
+        run: |
+          set -euo pipefail
+          umask 077
+          ./scripts/deadline 300 -- xcrun simctl runtime dyld_shared_cache update --all >/dev/null 2>&1
+          ./scripts/deadline 300 -- brew install xcodegen
+          ./scripts/deadline 1800 -- nice -n 15 ./scripts/build-apple-rust.sh --ios
+          ./scripts/deadline 120 -- xcodegen generate --spec apple/ios-layout-review.yml
+      - name: Verify synthetic iPhone and iPad views in sequence
+        id: layouts
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          exec nice -n 15 python3 -Bu scripts/ios_layout_review.py run
+      - name: Confirm the integration and clean checkout
+        if: always()
+        run: python3 -B scripts/ios_layout_review.py preflight
+      - name: Upload only verified, re-encoded test views
+        if: success() && steps.layouts.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ios-layout-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.layouts.outputs.files }}
+          retention-days: 3
+          if-no-files-found: error
