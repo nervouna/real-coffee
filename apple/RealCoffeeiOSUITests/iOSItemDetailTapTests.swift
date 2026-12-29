@@ -85,22 +85,55 @@ final class iOSItemDetailTapTests: XCTestCase {
         attachScreenshot("card")
     }
 
+    private func gestureTarget(_ buttons: [XCUIElement]) -> XCUIElement? {
+        guard let button = buttons.first else {
+            XCTFail("Missing gesture target")
+            return nil
+        }
+        guard buttons.count == 1 else {
+            XCTFail("Ambiguous gesture target")
+            return nil
+        }
+        guard button.exists, button.isEnabled, button.isHittable else {
+            XCTFail("Gesture target is unavailable")
+            return nil
+        }
+        let frame = button.frame
+        guard !frame.isEmpty, app.frame.contains(frame) else {
+            XCTFail("Gesture target is outside the app")
+            return nil
+        }
+        return button
+    }
+
     func testCardNumberIsGroupedAndBrandIsABadgeOnTheNumberRow() {
         openItem("Fixture Card")
         let number = app.buttons["Number"]
         XCTAssertTrue(number.waitForExistence(timeout: 10))
         let badge = app.staticTexts["card-brand-badge"]
         XCTAssertTrue(badge.exists)
-        XCTAssertEqual(badge.label, "Visa")
+        let expectedBrand = "Visa"
+        XCTAssertTrue(badge.label == expectedBrand)
         XCTAssertFalse(app.buttons["Brand"].exists)
         XCTAssertFalse(app.staticTexts["Brand"].exists)
-        XCTAssertGreaterThan(badge.frame.minX, number.frame.midX)
+        XCTAssertTrue(badge.frame.minX > number.frame.midX)
         attachScreenshot("card-number-hidden")
         XCTAssertFalse(app.staticTexts["4111 1111 1111 4242"].exists)
-        app.buttons["Reveal"].firstMatch.tap()
+        let numberFrame = number.frame
+        let badgeFrame = badge.frame
+        let top = max(numberFrame.minY, badgeFrame.minY)
+        let bottom = min(numberFrame.maxY, badgeFrame.maxY)
+        let trailingEdge = max(numberFrame.maxX, badgeFrame.maxX)
+        let buttons = app.buttons.matching(identifier: "Reveal").allElementsBoundByAccessibilityElement
+        let rowButtons = buttons.filter { button in
+            let frame = button.frame
+            return frame.minX >= trailingEdge && frame.midY > top && frame.midY < bottom
+        }
+        guard let reveal = gestureTarget(rowButtons) else { return }
+        reveal.tap()
         XCTAssertTrue(app.staticTexts["4111 1111 1111 4242"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["4111111111114242"].exists)
-        XCTAssertEqual(badge.label, "Visa")
+        XCTAssertTrue(badge.label == expectedBrand)
         attachScreenshot("card-number-revealed")
     }
 
@@ -320,12 +353,16 @@ extension iOSItemDetailTapTests {
 
     func testPasswordTapAndLongPressKeepTheValueMaskedOutsideLargeType() {
         openItem("Fixture Login")
-        let password = app.buttons["Password"]
+        let passwords = app.buttons.matching(identifier: "Password")
+        let password = passwords.element
         XCTAssertTrue(password.waitForExistence(timeout: 10))
         password.tap()
         XCTAssertTrue(app.staticTexts["Password copied"].waitForExistence(timeout: 5))
-        XCTAssertEqual(password.value as? String, "hidden")
-        password.press(forDuration: 1)
+        let rows = passwords.allElementsBoundByAccessibilityElement
+        guard let row = gestureTarget(rows) else { return }
+        let maskedAfterCopy = row.value as? String == "hidden"
+        XCTAssertTrue(maskedAfterCopy)
+        row.press(forDuration: 1)
         let show = app.buttons["Show in Large Type"]
         XCTAssertTrue(show.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Copy"].exists)
@@ -334,7 +371,8 @@ extension iOSItemDetailTapTests {
         XCTAssertTrue(largeType.waitForExistence(timeout: 5))
         largeType.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["Reveal"].waitForExistence(timeout: 5))
-        XCTAssertEqual(password.value as? String, "hidden")
+        let maskedAfterDismissal = password.value as? String == "hidden"
+        XCTAssertTrue(maskedAfterDismissal)
     }
 
     private func assertProtectedFieldsAreAbsent() {
