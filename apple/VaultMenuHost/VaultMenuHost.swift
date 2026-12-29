@@ -261,10 +261,14 @@ private final class FixtureDelegate: NSObject, NSApplicationDelegate {
             (1, "r", .command), (1, "l", .command),
             (2, "z", .command), (2, "x", .command), (2, "c", .command),
             (2, "v", .command), (2, "a", .command), (2, "f", .command),
-            (4, "e", .command), (4, "o", .command), (4, "l", [.command, .option]),
+            (4, "e", .command), (4, "o", .command),
+            (4, "p", .command), (4, "p", [.command, .shift]),
             (5, "g", .command), (5, "m", .command),
         ]
         let commands = menus.flatMap(\.items)
+        guard !commands.contains(where: {
+            $0.keyEquivalent.lowercased() == "l" && $0.keyEquivalentModifierMask == [.command, .option]
+        }) else { return }
         for (index, key, mask) in keys {
             let matches = commands.filter { item in
                 var flags = item.keyEquivalentModifierMask

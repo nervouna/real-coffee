@@ -115,7 +115,7 @@ struct LargeTypeSelectionTests {
     }
 
     @Test
-    func missingPrimaryUsesFirstUsableFieldWithoutChangingThePasswordOnlyMenu() async throws {
+    func missingPrimaryUsesFirstUsableFieldEvenWithoutAPassword() async throws {
         let login = TestFixtures.login(id: "login", name: "Login", password: nil, totp: "!")
         var card = TestFixtures.card(id: "card", name: "Card")
         card.card = FfiVaultCard(
@@ -128,10 +128,22 @@ struct LargeTypeSelectionTests {
         model.selectedItemId = login.id
         #expect(!model.canShowSelectedPasswordInLargeType(store: store))
         #expect(model.canShowSelectedItemInLargeType(store: store))
+        let menu = VaultMenuContext(store: store, model: model, state: VaultMenuState()) { true }
+        let loginTarget = try #require(menu.target(id: login.id))
+        #expect(!loginTarget.permits(.reveal))
+        #expect(loginTarget.permits(.largeType))
+        menu.perform(.largeType, on: loginTarget)
+        #expect(model.activeLargeTypeSelection(store: store)?.current == .username)
+        model.dismissLargeType()
         model.showSelectedItemInLargeType(store: store)
         #expect(model.activeLargeTypeSelection(store: store)?.orderedFields.map(\.label) == ["Username"])
         #expect(model.presentedLargeType(store: store)?.label == "Username")
         model.selectedItemId = card.id
+        let cardTarget = try #require(menu.target(id: card.id))
+        #expect(!cardTarget.permits(.reveal))
+        menu.perform(.largeType, on: cardTarget)
+        #expect(model.activeLargeTypeSelection(store: store)?.current == .expiration)
+        model.dismissLargeType()
         model.showSelectedItemInLargeType(store: store)
         let expiryMatches = model.presentedLargeType(store: store) == LargeTypeValue(label: "Expiration", value: "2029")
         #expect(expiryMatches)

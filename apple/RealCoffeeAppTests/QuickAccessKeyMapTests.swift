@@ -84,7 +84,27 @@ struct QuickAccessKeyMapTests {
     }
 
     @Test
-    func repromptOnlyAcceptsPlainReturnAndEscape() {
+    func presentationShortcutsUseExactModifiersAndNeverClaimTheReservedLockChord() {
+        let chords: [NSEvent.ModifierFlags] = [.command, [.command, .shift]]
+        for key in ["p", "P"] {
+            #expect(action(kVK_ANSI_P, key, .command) == .present(.reveal))
+            #expect(action(kVK_ANSI_P, key, [.command, .shift]) == .present(.largeType))
+            #expect(action(kVK_ANSI_P, key, [.command, .option]) == nil)
+            #expect(action(kVK_ANSI_P, key, [.command, .control, .shift]) == nil)
+            for flags in chords {
+                #expect(action(kVK_ANSI_P, key, flags, unlocked: false) == nil)
+                #expect(action(kVK_ANSI_P, key, flags, reprompt: true) == nil)
+            }
+        }
+        #expect(action(kVK_ANSI_L, "l", .command) == .lock)
+        #expect(action(kVK_ANSI_L, "l", .command, reprompt: true) == .lock)
+        #expect(action(kVK_ANSI_L, "l", .command, unlocked: false) == nil)
+        #expect(action(kVK_ANSI_L, "l", [.command, .option]) == nil)
+        #expect(action(kVK_ANSI_L, "l", [.command, .option], reprompt: true) == nil)
+    }
+
+    @Test
+    func repromptOnlyAcceptsPlainReturnEscapeAndLock() {
         #expect(action(kVK_Return, reprompt: true) == .submitReprompt)
         #expect(action(kVK_ANSI_KeypadEnter, reprompt: true) == .submitReprompt)
         #expect(action(kVK_Return, nil, .shift, reprompt: true) == nil)

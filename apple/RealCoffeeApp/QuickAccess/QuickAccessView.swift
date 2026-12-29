@@ -167,6 +167,12 @@ struct QuickAccessView: View {
                                             }
                                             .help(field.hint)
                                         }
+                                        ForEach(viewModel.presentationActions(for: target, store: store), id: \.self) { action in
+                                            Button(action.title()) {
+                                                viewModel.present(action, target: target, store: store, clickedRow: true)
+                                            }
+                                            .help("\(action.title()) (\(action.keys))")
+                                        }
                                     }
                                 }
                             }
@@ -200,7 +206,15 @@ struct QuickAccessView: View {
 
             Divider()
 
-            shortcutFooter(selectedItem: viewModel.selectedItem(in: store, matching: items))
+            let selected = viewModel.selectedItem(in: store, matching: items)
+            let target = selected.flatMap { viewModel.rowTarget(for: $0.id, store: store) }
+            VStack(spacing: 6) {
+                shortcutFooter(selectedItem: selected, target: target)
+                presentationFooter(target)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(Color(nsColor: .windowBackgroundColor))
         }
     }
 
@@ -276,10 +290,33 @@ struct QuickAccessView: View {
         .padding(.vertical, 10)
     }
 
-    private func shortcutFooter(selectedItem: FfiVaultItem?) -> some View {
+    private func presentationFooter(_ target: QuickAccessViewModel.RowTarget?) -> some View {
+        let session = store.sessionEpoch
+        let request = viewModel.repromptGeneration
+        return HStack(spacing: 8) {
+            if let target {
+                ForEach(viewModel.presentationActions(for: target, store: store), id: \.self) { action in
+                    ShortcutHintButton(keys: action.keys, label: action.title()) {
+                        viewModel.present(action, target: target, store: store)
+                    }
+                    .help("\(action.title()) (\(action.keys))")
+                    .accessibilityLabel(action.title())
+                    .accessibilityHint(action.keys)
+                }
+            }
+            Spacer()
+            ShortcutHintButton(keys: "⌘L", label: "Lock Vault") {
+                guard viewModel.isPresented(in: store), store.sessionEpoch == session,
+                      viewModel.repromptGeneration == request, store.status == .unlocked else { return }
+                store.lockFromPanel()
+                viewModel.dismiss()
+            }
+        }
+    }
+
+    private func shortcutFooter(selectedItem: FfiVaultItem?, target: QuickAccessViewModel.RowTarget?) -> some View {
         let selection = viewModel.selectionGeneration
         let request = viewModel.repromptGeneration
-        let target = selectedItem.flatMap { viewModel.rowTarget(for: $0.id, store: store) }
         let available = target != nil && viewModel.pendingReprompt == nil
         let fields = selectedItem.map { VaultCopyField.quickAccessFields(for: $0) } ?? []
         let primary = fields.first { $0.shortcut == .primary }
@@ -322,9 +359,6 @@ struct QuickAccessView: View {
                 viewModel.dismiss()
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var lockedContent: some View {

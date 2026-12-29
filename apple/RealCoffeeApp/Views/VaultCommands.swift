@@ -221,6 +221,8 @@ struct VaultCommands: Commands {
                 .disabled(!available)
         }
 
+        CommandGroup(replacing: .printItem) {}
+
         SidebarCommands()
         ToolbarCommands()
         CommandGroup(after: .sidebar) {
@@ -376,6 +378,15 @@ private extension VaultCopyShortcut {
     }
 }
 
+extension VaultPresentationAction {
+    var shortcut: KeyboardShortcut {
+        switch self {
+        case .reveal: KeyboardShortcut("p", modifiers: .command)
+        case .largeType: KeyboardShortcut("p", modifiers: [.command, .shift])
+        }
+    }
+}
+
 struct VaultItemActions: View {
     let menu: VaultMenuContext?
     let target: VaultMenuTarget?
@@ -401,7 +412,8 @@ struct VaultItemActions: View {
             }
             Divider()
         }
-        button("Show in Large Type", .largeType, key: KeyboardShortcut("l", modifiers: [.command, .option]))
+        presentation(.reveal)
+        presentation(.largeType)
         button("Open Website", .website, key: KeyboardShortcut("o", modifiers: .command))
         Divider()
         button(target?.favorite == true ? "Remove from Favorites" : "Add to Favorites", .favorite)
@@ -424,6 +436,17 @@ struct VaultItemActions: View {
         }
     }
 
+    private func presentation(_ action: VaultPresentationAction) -> some View {
+        let visible = menu?.primaryVisible(on: target) == true
+        return Button(action.title(visible: visible)) {
+            guard let menu, let target else { return }
+            if action == .reveal, menu.primaryVisible(on: target) != visible { return }
+            menu.perform(action.command, on: target, event: shortcuts ? NSApp.currentEvent : nil)
+        }
+        .keyboardShortcut(shortcuts ? action.shortcut : nil)
+        .disabled(menu?.isAvailable != true || target?.permits(action.command) != true)
+    }
+
     private func button(_ title: String, _ action: VaultItemCommand, key: KeyboardShortcut? = nil) -> some View {
         Button(title) {
             guard let menu, let target else { return }
@@ -432,6 +455,54 @@ struct VaultItemActions: View {
         }
         .keyboardShortcut(shortcuts && menu?.editingText != true ? key : nil)
         .disabled(menu?.isAvailable != true || target?.permits(action) != true)
+    }
+}
+
+struct VaultPresentationFocus: ViewModifier {
+    let menu: VaultMenuContext
+
+    func body(content: Content) -> some View {
+        let center = NotificationCenter.default
+        let handoff = menu.model.presentation.handoff
+        return content
+            .onAppear {
+                menu.model.presentation.menuState = menu.state
+            }
+            .task(id: handoff) {
+                guard let handoff else { return }
+                await Task.yield()
+                if !Task.isCancelled { menu.finishHandoff(handoff) }
+            }
+            .onChange(of: menu.obsoletePresentation, initial: true) { _, target in
+                if let target { menu.discardObsoletePresentation(target) }
+            }
+            .onReceive(center.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+                guard let window = menu.state.marker.window, let key = notification.object as? NSWindow else { return }
+                if key === window {
+                    resume()
+                } else {
+                    menu.otherWindowFocused(key)
+                }
+            }
+            .onReceive(center.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                resume()
+            }
+            .onReceive(center.publisher(for: NSWindow.didResignKeyNotification)) { notification in
+                guard let window = notification.object as? NSWindow, window === menu.state.marker.window else { return }
+                menu.mainWindowResigned()
+            }
+            .onReceive(center.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                menu.retirePresentation()
+            }
+            .onDisappear {
+                guard menu.model.presentation.menuState === menu.state else { return }
+                menu.retirePresentation()
+                menu.model.presentation.menuState = nil
+            }
+    }
+
+    private func resume() {
+        if let request = menu.model.presentation.handoff { menu.finishHandoff(request) }
     }
 }
 

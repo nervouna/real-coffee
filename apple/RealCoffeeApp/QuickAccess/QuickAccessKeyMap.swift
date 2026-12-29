@@ -6,6 +6,8 @@ enum QuickAccessKeyAction: Equatable {
     case submitReprompt
     case openInMainWindow
     case copy(VaultCopyShortcut)
+    case present(VaultPresentationAction)
+    case lock
     case moveSelectionUp
     case moveSelectionDown
     case performPrimaryAction
@@ -26,12 +28,17 @@ enum QuickAccessKeyMap {
             return .dismiss
         }
 
+        let key = characters?.lowercased()
+        if isUnlocked, mods == [.command], key == "l" {
+            return .lock
+        }
         if repromptPending && isUnlocked {
             return isReturn && mods.isEmpty ? .submitReprompt : nil
         }
 
-        let key = characters?.lowercased()
-
+        if isUnlocked, let action = VaultPresentationAction.matching(key, modifiers: mods) {
+            return .present(action)
+        }
         if mods == [.command], key == "o" {
             return .openInMainWindow
         }

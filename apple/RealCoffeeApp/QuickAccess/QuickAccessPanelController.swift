@@ -51,6 +51,7 @@ final class QuickAccessPanelController {
 
     private let store: VaultStore
     private let viewModel: QuickAccessViewModel
+    private weak var largeTypeController: LargeTypeWindowController?
     private var panel: QuickAccessPanel?
     private var previousFrontmostApp: NSRunningApplication?
     private(set) var copyPanel: QuickAccessCopyPanel?
@@ -60,9 +61,19 @@ final class QuickAccessPanelController {
     private var presentation: Presentation?
     private var presentationTask: Task<Void, Never>?
 
-    init(store: VaultStore, viewModel: QuickAccessViewModel) {
+    init(
+        store: VaultStore,
+        viewModel: QuickAccessViewModel,
+        mainModel: VaultSplitViewModel? = nil,
+        largeTypeController: LargeTypeWindowController? = nil
+    ) {
         self.store = store
         self.viewModel = viewModel
+        self.largeTypeController = largeTypeController
+        viewModel.mainModel = mainModel
+        viewModel.onPresentation = { [weak self] action, target in
+            self?.transfer(action, target: target) == true
+        }
         self.viewModel.onDismiss = { [weak self] in
             self?.dismiss()
         }
@@ -134,6 +145,7 @@ final class QuickAccessPanelController {
         presentation = .showing(id)
         presentationTask?.cancel()
         viewModel.cancelPendingAutoCopyTotp()
+        viewModel.mainModel?.retirePresentation()
         if viewModel.isPresented {
             viewModel.retireForFocusLoss()
         }
@@ -151,9 +163,9 @@ final class QuickAccessPanelController {
         }
     }
 
-    func dismiss() {
+    func dismiss(restoreFocus: Bool = true) {
         let appToRestore: NSRunningApplication?
-        if case .showing = presentation, panel?.isKeyWindow == true {
+        if restoreFocus, case .showing = presentation, panel?.isKeyWindow == true {
             appToRestore = previousFrontmostApp
         } else {
             appToRestore = nil
@@ -167,12 +179,45 @@ final class QuickAccessPanelController {
         if let panel, panel.isVisible {
             panel.orderOut(nil)
         }
-        viewModel.handleDidDismiss()
+        if restoreFocus {
+            viewModel.handleDidDismiss()
+        } else {
+            viewModel.retireForFocusLoss()
+        }
 
         if let appToRestore, !appToRestore.isTerminated,
            NSWorkspace.shared.frontmostApplication?.processIdentifier == NSRunningApplication.current.processIdentifier {
             appToRestore.activate()
         }
+    }
+
+    private func transfer(_ action: VaultPresentationAction, target: QuickAccessViewModel.RowTarget) -> Bool {
+        guard case .showing = presentation, NSApp.modalWindow == nil, panel?.attachedSheet == nil,
+              panel == nil || panel?.isKeyWindow == true, let model = viewModel.mainModel,
+              viewModel.presentationActions(for: target, store: store).contains(action)
+        else { return false }
+        dismiss(restoreFocus: false)
+        let id = target.version.itemId
+        guard presentation == nil, !viewModel.isPresented, viewModel.selectionGeneration == target.selection,
+              viewModel.mainModel === model, model.presentationAuthority == target.authority,
+              model.acceptsPresentation(in: store),
+              store.itemVersion(for: id) == target.version, NSApp.modalWindow == nil else { return false }
+        model.openItemFromQuickAccess(id: id, in: store)
+        guard let access = VaultDetailAccess(store: store, model: model, id: id),
+              access.target.version == target.version else { return false }
+        if action == .largeType, access.canReadFields {
+            guard let largeTypeController else { return false }
+            model.showSelectedItemInLargeType(store: store)
+            guard let page = model.largeTypePage(store: store) else { return false }
+            largeTypeController.presentFromQuickAccess(page)
+            return true
+        }
+        guard let open = viewModel.onOpenMainWindow else { return false }
+        model.presentation.handoff = VaultPresentationState.Handoff(
+            target: access.target, action: action, requiresVerification: !access.canReadFields
+        )
+        open()
+        return true
     }
 
     static func centeredFrame(
@@ -340,6 +385,18 @@ final class QuickAccessPanelController {
             _ = viewModel.openSelectedInMainWindow(store: store)
         case .copy(let shortcut):
             return routeCopy(shortcut, event: event, responder: responder)
+        case .present(let action):
+            guard viewModel.inputTarget(.search, in: store) != nil,
+                  VaultCopyFocus.allows(responder, quickSearch: viewModel.isSearchFocused),
+                  let id = viewModel.selectedItemId, let target = viewModel.rowTarget(for: id, store: store)
+            else { return event }
+            if !event.isARepeat {
+                viewModel.present(action, target: target, store: store)
+            }
+        case .lock:
+            guard !event.isARepeat else { return nil }
+            store.lockFromPanel()
+            dismiss()
         case .moveSelectionUp:
             viewModel.moveSelectionUp(in: store)
         case .moveSelectionDown:

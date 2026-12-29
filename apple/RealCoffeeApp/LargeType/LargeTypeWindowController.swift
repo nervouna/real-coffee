@@ -4,11 +4,22 @@ import Observation
 import RealCoffeeKit
 import SwiftUI
 
+extension VaultStore {
+    func lockFromPanel() {
+        let session = sessionEpoch
+        Task {
+            guard status == .unlocked, sessionEpoch == session else { return }
+            try? await lock()
+        }
+    }
+}
+
 final class LargeTypePanel: NSPanel {
     enum Command {
         case previous
         case next
         case copy
+        case lock
     }
 
     var onCancelOperation: (() -> Void)?
@@ -34,8 +45,17 @@ final class LargeTypePanel: NSPanel {
             }
             return event
         case .keyDown:
-            guard event.windowNumber == windowNumber, let onCommand else { return event }
+            guard event.windowNumber == windowNumber, attachedSheet == nil, NSApp.modalWindow == nil,
+                  let onCommand else { return event }
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if let action = VaultPresentationAction.matching(event.charactersIgnoringModifiers, modifiers: flags) {
+                if action == .largeType, !event.isARepeat { cancelOperation(nil) }
+                return nil
+            }
+            if flags == [.command], event.charactersIgnoringModifiers?.lowercased() == "l" {
+                if !event.isARepeat { onCommand(.lock) }
+                return nil
+            }
             if flags == [.command], event.charactersIgnoringModifiers?.lowercased() == "c" {
                 onCommand(.copy)
                 return nil
@@ -118,7 +138,18 @@ final class LargeTypeWindowController: NSObject {
         openPanel(for: page)
     }
 
-    private func openPanel(for page: VaultSplitViewModel.LargeTypePage) {
+    func presentFromQuickAccess(_ page: VaultSplitViewModel.LargeTypePage) {
+        guard viewModel.largeTypePage(store: store) == page, presentedId != page.presentationId else { return }
+        closePanel()
+        openPanel(for: page, quickAccess: true)
+    }
+
+    private func openPanel(for page: VaultSplitViewModel.LargeTypePage, quickAccess: Bool = false) {
+        if !quickAccess, let state = viewModel.presentation.menuState,
+           !state.mainWindowFocused || state.blocksPresentation {
+            viewModel.dismissLargeType()
+            return
+        }
         guard let content = viewModel.largeTypeContent(on: page, store: store, timestampSecs: now()) else {
             viewModel.dismissLargeType()
             return
@@ -141,7 +172,7 @@ final class LargeTypeWindowController: NSObject {
         )
         let created = LargeTypePanel(
             contentRect: frame,
-            styleMask: [.borderless],
+            styleMask: quickAccess ? [.borderless, .nonactivatingPanel] : [.borderless],
             backing: .buffered,
             defer: false
         )
@@ -154,6 +185,7 @@ final class LargeTypeWindowController: NSObject {
         created.backgroundColor = .clear
         created.hasShadow = true
         created.collectionBehavior = [.fullScreenAuxiliary, .transient]
+        if quickAccess { created.collectionBehavior.insert(.canJoinAllSpaces) }
         let id = page.presentationId
         let hosting = NSHostingView(rootView: LargeTypeView(
             store: store, model: viewModel, presentationId: id, width: size.width, now: now
@@ -169,6 +201,10 @@ final class LargeTypeWindowController: NSObject {
                   let current = self.viewModel.largeTypePage(store: self.store), current.presentationId == id
             else { return }
             switch command {
+            case .lock:
+                self.viewModel.retirePresentation()
+                self.store.lockFromPanel()
+                self.dismiss()
             case .copy:
                 self.viewModel.copyLargeType(on: current, store: self.store, timestampSecs: self.now())
             case .previous, .next:
@@ -176,6 +212,7 @@ final class LargeTypeWindowController: NSObject {
             }
         }
         panel = created
+        viewModel.presentation.largeTypePanel = created
         presentedId = id
         let center = NotificationCenter.default
         for name in [NSWindow.didResignKeyNotification, NSWindow.willCloseNotification] {
@@ -184,6 +221,10 @@ final class LargeTypeWindowController: NSObject {
         created.setFrame(frame, display: true)
         show(created)
         guard panel === created, created.isVisible else { return }
+        if quickAccess, !created.isKeyWindow {
+            dismiss()
+            return
+        }
         center.addObserver(
             self, selector: #selector(endPresentation(_:)), name: NSApplication.didResignActiveNotification, object: NSApp
         )
@@ -209,6 +250,9 @@ final class LargeTypeWindowController: NSObject {
     private func closePanel() {
         guard let panel else { return }
         self.panel = nil
+        if viewModel.presentation.largeTypePanel === panel {
+            viewModel.presentation.largeTypePanel = nil
+        }
         presentedId = nil
         NotificationCenter.default.removeObserver(self)
         monitor = nil

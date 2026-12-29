@@ -52,6 +52,11 @@ enum LargeTypeField: Equatable, Identifiable {
     fileprivate var isPrimary: Bool {
         self == .password || self == .credential || self == .cardNumber
     }
+
+    @MainActor
+    func isAvailable(for item: FfiVaultItem, store: VaultStore) -> Bool {
+        self != .totp || (try? store.totpCode(for: item)) != nil
+    }
 }
 
 struct LargeTypeValue: Equatable {
@@ -67,12 +72,13 @@ struct LargeTypePresentation: Equatable {
         orderedFields[selectedIndex]
     }
 
+    #if os(macOS)
+    var startsAtPrimary: Bool { current.isPrimary }
+    #endif
+
     @MainActor
     init?(item: FfiVaultItem, startingAt fieldId: String?, store: VaultStore) {
-        var candidates = Self.candidates(of: item)
-        if let index = candidates.firstIndex(of: .totp), (try? store.totpCode(for: item)) == nil {
-            candidates.remove(at: index)
-        }
+        let candidates = Self.candidates(of: item).filter { $0.isAvailable(for: item, store: store) }
         guard !candidates.isEmpty else { return nil }
         orderedFields = candidates
         if let fieldId {

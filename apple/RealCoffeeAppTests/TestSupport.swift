@@ -191,6 +191,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var nextFolderNumber = 100
     var trashMoveGate: TrashMoveGate?
     var repromptGate: TrashMoveGate?
+    var sshPrivateKeyGate: TrashMoveGate?
     var sessionTransitionGate: TrashMoveGate?
     private var editorSnapshotGate: TrashMoveGate?
     var trashMoveFailure: FfiError?
@@ -461,7 +462,8 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func sshPrivateKey(id: String, expectedEpoch: UInt64?) throws -> String? {
-        try withLock {
+        sshPrivateKeyGate?.pass()
+        return try withLock {
             sshPrivateKeyCallCount += 1
             try requireUnlocked()
             return storedSshPrivateKeys[id]

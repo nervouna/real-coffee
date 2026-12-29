@@ -82,6 +82,17 @@ struct VaultDetailAccess {
         return model.isRevealed(target, store: store)
     }
 
+    var canToggleInline: Bool {
+        guard canReadFields else { return false }
+        #if os(macOS)
+        guard let model, let store else { return false }
+        if let state = model.presentation.menuState {
+            return state.mainWindowFocused && model.acceptsPresentation(in: store)
+        }
+        #endif
+        return true
+    }
+
     var canDeletePermanently: Bool {
         guard let store, isCurrent else { return false }
         return store.confirmedTrashGeneration(for: target.version) != nil
@@ -126,9 +137,64 @@ struct VaultDetailAccess {
     }
 }
 
+#if os(macOS)
+extension VaultDetailAccess {
+    var defaultPresentation: LargeTypePresentation? {
+        guard let store, let model, canReadFields, let item = model.selectedItem(in: store) else { return nil }
+        return LargeTypePresentation(item: item, startingAt: nil, store: store)
+    }
+
+    var primaryVisible: Bool {
+        guard let model, model.presentation.primary == target else { return false }
+        return canReadFields
+    }
+
+    func togglePrimary() {
+        guard let model, canToggleInline, defaultPresentation?.startsAtPrimary == true else { return }
+        model.presentation.primary = primaryVisible ? nil : target
+    }
+
+    struct InlineReveal {
+        fileprivate let target: VaultSplitViewModel.DetailTarget
+        fileprivate let session: UUID
+    }
+
+    func secondaryVisible(_ reveal: InlineReveal?) -> Bool {
+        guard let reveal, reveal.target == target, reveal.session == model?.inlineRevealSession else { return false }
+        return canReadFields
+    }
+
+    func toggleSecondary(_ reveal: inout InlineReveal?) {
+        guard let model, canToggleInline else { return }
+        reveal = secondaryVisible(reveal) ? nil : InlineReveal(target: target, session: model.inlineRevealSession)
+    }
+}
+#endif
+
 @MainActor
 @Observable
 final class VaultSplitViewModel {
+    #if os(macOS)
+    let presentation = VaultPresentationState()
+
+    struct PresentationAuthority: Equatable {
+        fileprivate let model: ObjectIdentifier
+        fileprivate let detailEpoch: Int
+        fileprivate let approval: VaultStore.ItemVersion?
+    }
+
+    var presentationAuthority: PresentationAuthority {
+        PresentationAuthority(model: ObjectIdentifier(self), detailEpoch: detailRevealEpoch, approval: repromptVerification)
+    }
+
+    func acceptsPresentation(in store: VaultStore) -> Bool {
+        (detailStore == nil || detailStore === store) && store.status == .unlocked
+            && presentedEditorMode == nil && !isNewFolderSheetPresented && !isGeneratorPresented
+            && pendingTrash == nil && !isVerifyingReprompt && presentation.menuState?.blocksPresentation != true
+            && largeTypePage(store: store) == nil
+    }
+    #endif
+
     var selectedSection: VaultSidebarSection = .allItems {
         didSet { usageSnapshot = nil }
     }
@@ -152,6 +218,7 @@ final class VaultSplitViewModel {
         }
     }
     private(set) var detailRevealEpoch: Int = 0
+    private(set) var inlineRevealSession = UUID()
     var searchQuery: String = ""
     var searchFocusRequestToken: Int = 0
     var isNewFolderSheetPresented: Bool = false
@@ -331,7 +398,7 @@ final class VaultSplitViewModel {
 
     func largeTypeAction(_ fieldId: String, target: DetailTarget, store: VaultStore) -> (() -> Void)? {
         guard isRevealed(target, store: store), let item = selectedItem(in: store),
-              largeTypeField(id: fieldId, of: item) != nil
+              let field = largeTypeField(id: fieldId, of: item), field.isAvailable(for: item, store: store)
         else { return nil }
         return { [weak self, weak store] in
             guard let self, let store, isRevealed(target, store: store),
@@ -542,10 +609,11 @@ final class VaultSplitViewModel {
 
     @discardableResult
     func revealSshPrivateKey(of item: FfiVaultItem, store: VaultStore) async -> Bool {
+        let session = inlineRevealSession
         guard let (key, context) = await fetchSshPrivateKey(of: item, store: store) else {
             return false
         }
-        guard !Task.isCancelled, isRevealed(context, store: store) else { return false }
+        guard !Task.isCancelled, session == inlineRevealSession, isRevealed(context, store: store) else { return false }
         revealedSshKey = RevealedSshKey(context: context, key: key)
         return true
     }
@@ -705,10 +773,18 @@ final class VaultSplitViewModel {
         clearReprompt()
     }
 
-    private func clearReprompt() {
-        repromptVerification = nil
+    func retirePresentation() {
+        #if os(macOS)
+        presentation.reset()
+        #endif
+        inlineRevealSession = UUID()
         revealedSshKey = nil
         largeType = nil
+    }
+
+    private func clearReprompt() {
+        retirePresentation()
+        repromptVerification = nil
         repromptPassword = ""
         repromptErrorMessage = nil
     }

@@ -104,7 +104,9 @@ struct RealCoffeeApp: App {
                     }
                     let controller = QuickAccessPanelController(
                         store: store,
-                        viewModel: quickAccessViewModel
+                        viewModel: quickAccessViewModel,
+                        mainModel: splitViewModel,
+                        largeTypeController: largeTypeController
                     )
                     quickAccessController = controller
                     hotkeyManager.start { [weak controller] in

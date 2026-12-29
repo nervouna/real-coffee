@@ -56,6 +56,7 @@ final class QuickAccessViewModel {
         let presentation: UUID
         let selection: UInt64
         let request: UInt64
+        let authority: VaultSplitViewModel.PresentationAuthority?
     }
 
     enum InputField: Hashable {
@@ -124,6 +125,8 @@ final class QuickAccessViewModel {
     var onDismiss: (@MainActor () -> Void)?
     var onOpenInMainWindow: (@MainActor (String) -> Void)?
     var onOpenMainWindow: (@MainActor () -> Void)?
+    @ObservationIgnored weak var mainModel: VaultSplitViewModel?
+    var onPresentation: (@MainActor (VaultPresentationAction, RowTarget) -> Bool)?
 
     private var totpAutoCopyTask: Task<Void, Never>?
     private(set) var repromptGeneration: UInt64 = 0
@@ -164,7 +167,8 @@ final class QuickAccessViewModel {
             version: version,
             presentation: presentation,
             selection: selectionGeneration,
-            request: repromptGeneration
+            request: repromptGeneration,
+            authority: mainModel?.presentationAuthority
         )
     }
 
@@ -181,6 +185,42 @@ final class QuickAccessViewModel {
         guard isCurrent(target, store: store), pendingCopy == nil,
               let item = store.publishedItem(for: target.version.itemId), item.deletedDate == nil else { return [] }
         return VaultCopyField.quickAccessFields(for: item)
+    }
+
+    func presentationActions(for target: RowTarget, store: VaultStore) -> [VaultPresentationAction] {
+        guard isCurrent(target, store: store), pendingCopy == nil, !isVerifyingReprompt,
+              let mainModel, target.authority == mainModel.presentationAuthority,
+              mainModel.acceptsPresentation(in: store),
+              let item = store.publishedItem(for: target.version.itemId), item.deletedDate == nil else { return [] }
+        if mainModel.isRevealed(item, store: store) {
+            return VaultPresentationAction.available(for: item, store: store)
+        }
+        switch item.cipherType {
+        case .login, .card: return [.reveal, .largeType]
+        case .identity, .secureNote: return [.largeType]
+        case .sshKey, .other: return []
+        }
+    }
+
+    @discardableResult
+    func present(
+        _ action: VaultPresentationAction,
+        target: RowTarget,
+        store: VaultStore,
+        clickedRow: Bool = false
+    ) -> Bool {
+        guard presentationActions(for: target, store: store).contains(action) else { return false }
+        let selected: RowTarget
+        if clickedRow {
+            guard let row = select(target, store: store) else { return false }
+            selected = row
+        } else {
+            selected = target
+        }
+        guard selectedItemId?.utf8.elementsEqual(selected.version.itemId.utf8) == true,
+              selectedItem(in: store, target: selected) != nil else { return false }
+        cancelPendingAutoCopyTotp()
+        return onPresentation?(action, selected) == true
     }
 
     private func select(_ target: RowTarget, store: VaultStore) -> RowTarget? {

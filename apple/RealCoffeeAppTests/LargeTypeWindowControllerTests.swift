@@ -298,7 +298,7 @@ struct LargeTypeWindowControllerTests {
 
     @Test
     @MainActor
-    func theVaultMenuActionFollowsTheSelectedItemsPasswordAndTheLockState() async throws {
+    func theItemMenuUsesTheFirstEligibleFieldWhenThereIsNoPasswordAndExpiresOnLock() async throws {
         let harness = try await Self.signedInHarness(items: [
             TestFixtures.login(id: "login", name: "Bank", password: "bank-password-123"),
             TestFixtures.login(id: "bare", name: "Bare", password: nil),
@@ -307,22 +307,32 @@ struct LargeTypeWindowControllerTests {
         let store = harness.store
         let viewModel = VaultSplitViewModel()
 
+        let menu = VaultMenuContext(store: store, model: viewModel, state: VaultMenuState()) { true }
+        #expect(menu.target(id: viewModel.selectedItemId) == nil)
         #expect(!viewModel.canShowSelectedPasswordInLargeType(store: store))
         viewModel.selectedItemId = "bare"
         #expect(!viewModel.canShowSelectedPasswordInLargeType(store: store))
+        let fallback = try #require(menu.target(id: "bare"))
+        #expect(fallback.permits(.largeType))
+        #expect(!fallback.permits(.reveal))
         viewModel.selectedItemId = "login"
         #expect(viewModel.canShowSelectedPasswordInLargeType(store: store))
+        let login = try #require(menu.target(id: "login"))
+        #expect(login.permits(.largeType))
+        #expect(login.permits(.reveal))
 
         viewModel.showSelectedPasswordInLargeType(store: store)
         #expect(viewModel.presentedLargeType(store: store) == LargeTypeValue(label: "Password", value: "bank-password-123"))
 
         try await store.lock()
         #expect(!viewModel.canShowSelectedPasswordInLargeType(store: store))
+        #expect(!menu.canUse(login))
+        #expect(menu.target(id: login.id) == nil)
     }
 
     @Test
     @MainActor
-    func theVaultMenuActionIsDisabledUntilARepromptItemIsVerified() async throws {
+    func theItemMenuActionsAreDisabledUntilARepromptItemIsVerified() async throws {
         var item = TestFixtures.login(id: "login", name: "Bank", password: "bank-password-123")
         item.reprompt = 1
         let harness = try await Self.signedInHarness(items: [item])
@@ -331,6 +341,10 @@ struct LargeTypeWindowControllerTests {
         let viewModel = VaultSplitViewModel()
         viewModel.selectedItemId = "login"
 
+        let menu = VaultMenuContext(store: store, model: viewModel, state: VaultMenuState()) { true }
+        let pending = try #require(menu.target(id: "login"))
+        #expect(!pending.permits(.largeType))
+        #expect(!pending.permits(.reveal))
         #expect(!viewModel.canShowSelectedPasswordInLargeType(store: store))
         viewModel.showSelectedPasswordInLargeType(store: store)
         #expect(viewModel.presentedLargeType(store: store) == nil)
@@ -338,6 +352,10 @@ struct LargeTypeWindowControllerTests {
         viewModel.repromptPassword = Self.masterPassword
         _ = await viewModel.submitRepromptPassword(for: try #require(store.items.first), store: store)
         #expect(viewModel.canShowSelectedPasswordInLargeType(store: store))
+        #expect(!menu.canUse(pending))
+        let approved = try #require(menu.target(id: "login"))
+        #expect(approved.permits(.largeType))
+        #expect(approved.permits(.reveal))
     }
 
     @Test

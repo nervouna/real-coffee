@@ -45,8 +45,72 @@ enum VaultItemKind: String, CaseIterable {
     }
 }
 
+enum VaultPresentationAction: Hashable, Sendable {
+    case reveal, largeType
+
+    var keys: String { self == .reveal ? "⌘P" : "⇧⌘P" }
+    var command: VaultItemCommand { self == .reveal ? .reveal : .largeType }
+
+    func title(visible: Bool = false) -> String {
+        switch self {
+        case .reveal: visible ? "Hide" : "Reveal"
+        case .largeType: "Show in Large Type"
+        }
+    }
+
+    static func matching(_ characters: String?, modifiers: NSEvent.ModifierFlags) -> Self? {
+        guard characters?.lowercased() == "p" else { return nil }
+        let flags = modifiers.intersection([.command, .control, .option, .shift])
+        if flags == .command { return .reveal }
+        if flags == [.command, .shift] { return .largeType }
+        return nil
+    }
+
+    @MainActor
+    static func binding(for title: String, in mainMenu: NSMenu?) -> (key: Character, flags: NSEvent.ModifierFlags)? {
+        guard let mainMenu,
+              let command = mainMenu.items.lazy.compactMap({ $0.submenu?.item(withTitle: title) }).first,
+              command.isEnabled, !command.isHiddenOrHasHiddenAncestor,
+              command.keyEquivalent.count == 1, let key = command.keyEquivalent.first,
+              key.isLetter || key.isNumber
+        else { return nil }
+        var flags = command.keyEquivalentModifierMask
+        guard flags.isSubset(of: [.control, .option, .shift, .command]),
+              key.lowercased() != "l" || !flags.contains(.command) else { return nil }
+        if key.isUppercase { flags.insert(.shift) }
+        return (key, flags)
+    }
+
+    @MainActor
+    static func available(for item: FfiVaultItem, store: VaultStore) -> [Self] {
+        guard let selection = LargeTypePresentation(item: item, startingAt: nil, store: store) else { return [] }
+        return selection.startsAtPrimary ? [.reveal, .largeType] : [.largeType]
+    }
+}
+
+@MainActor
+@Observable
+final class VaultPresentationState {
+    struct Handoff: Equatable {
+        let id = UUID()
+        let target: VaultSplitViewModel.DetailTarget
+        let action: VaultPresentationAction
+        let requiresVerification: Bool
+    }
+
+    @ObservationIgnored weak var menuState: VaultMenuState?
+    @ObservationIgnored weak var largeTypePanel: NSWindow?
+    var primary: VaultSplitViewModel.DetailTarget?
+    var handoff: Handoff?
+
+    func reset() {
+        primary = nil
+        handoff = nil
+    }
+}
+
 enum VaultItemCommand: Equatable {
-    case edit, favorite, website, largeType, trash, restore, delete
+    case edit, favorite, website, reveal, largeType, trash, restore, delete
     case move(String?)
 }
 
@@ -61,7 +125,7 @@ struct VaultMenuTarget: Equatable {
     let folderID: String?
     let authorized: Bool
     let hasWebsite: Bool
-    let hasPassword: Bool
+    let presentations: [VaultPresentationAction]
     let copyFields: [VaultCopyField]
 
     var id: String { version.itemId }
@@ -80,7 +144,8 @@ struct VaultMenuTarget: Equatable {
         case .favorite, .trash: !inTrash
         case .move(let id): !inTrash && authorized && folderID != id
         case .website: authorized && hasWebsite
-        case .largeType: authorized && hasPassword
+        case .reveal: authorized && presentations.contains(.reveal)
+        case .largeType: authorized && presentations.contains(.largeType)
         case .restore: inTrash
         case .delete: canDeletePermanently
         }
@@ -160,6 +225,10 @@ final class VaultMenuState {
         return NSApp.isActive && NSApp.keyWindow === window && window.isKeyWindow
             && window.attachedSheet == nil && NSApp.modalWindow == nil
     }
+
+    var blocksPresentation: Bool {
+        writing || pending != nil || marker.window?.attachedSheet != nil
+    }
 }
 
 @MainActor
@@ -222,7 +291,82 @@ struct VaultMenuContext {
 
     func lock() async {
         guard canLock else { return }
+        retirePresentation()
         try? await store.lock()
+    }
+
+    func retirePresentation() {
+        model.retirePresentation()
+    }
+
+    func mainWindowResigned() {
+        if model.presentation.largeTypePanel != nil, model.largeTypePage(store: store) != nil { return }
+        retirePresentation()
+    }
+
+    func otherWindowFocused(_ window: NSWindow) {
+        if window !== model.presentation.largeTypePanel { retirePresentation() }
+    }
+
+    func primaryVisible(on target: VaultMenuTarget?) -> Bool {
+        guard let target, target.authorized, target.isCurrent(in: store, model: model),
+              let primary = model.presentation.primary,
+              primary.version == target.version, primary.detailRevealEpoch == target.detailEpoch else { return false }
+        return model.isRevealed(primary, store: store)
+    }
+
+    var obsoletePresentation: VaultSplitViewModel.DetailTarget? {
+        guard let target = model.presentation.primary ?? model.presentation.handoff?.target else { return nil }
+        guard model.isCurrent(target, store: store), visibleItem(for: target.version) != nil else { return target }
+        return nil
+    }
+
+    func discardObsoletePresentation(_ target: VaultSplitViewModel.DetailTarget) {
+        guard obsoletePresentation == target else { return }
+        if model.presentation.primary == target { model.presentation.primary = nil }
+        if model.presentation.handoff?.target == target { model.presentation.handoff = nil }
+    }
+
+    func cancelHandoff(_ request: VaultPresentationState.Handoff) {
+        guard request.requiresVerification, model.presentation.handoff == request,
+              model.isCurrent(request.target, store: store) else { return }
+        model.presentation.handoff = nil
+        if model.isVerifyingReprompt { model.endDetailReveal() }
+    }
+
+    func finishHandoff(_ request: VaultPresentationState.Handoff, verified: Bool? = nil) {
+        guard model.presentation.handoff == request else { return }
+        if verified == nil, current, model.isCurrent(request.target, store: store), !hasFocus() { return }
+        guard isAvailable, model.isCurrent(request.target, store: store),
+              let target = target(id: request.target.version.itemId), target.version == request.target.version,
+              model.largeTypePage(store: store) == nil
+        else {
+            model.presentation.handoff = nil
+            return
+        }
+        if request.requiresVerification, verified == nil { return }
+        model.presentation.handoff = nil
+        guard !request.requiresVerification || verified == true, target.authorized else { return }
+        if editingText, state.marker.window?.makeFirstResponder(nil) != true { return }
+        perform(request.action.command, on: target)
+    }
+
+    private func acceptsPresentationKey(_ event: NSEvent, on target: VaultMenuTarget, action: VaultItemCommand) -> Bool {
+        let window = state.marker.window
+        guard !event.isARepeat, window == nil || event.windowNumber == 0 || event.windowNumber == window?.windowNumber,
+              model.selectedItemId?.utf8.elementsEqual(target.id.utf8) == true,
+              VaultCopyFocus.allows(window?.firstResponder)
+        else { return false }
+        let key = event.charactersIgnoringModifiers
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if flags.isEmpty { return key == "\r" || key == "\u{3}" || key == " " }
+        if let shortcut = VaultPresentationAction.matching(key, modifiers: flags) {
+            return shortcut.command == action
+        }
+        let presentation: VaultPresentationAction = action == .reveal ? .reveal : .largeType
+        let title = presentation.title(visible: primaryVisible(on: target))
+        guard let binding = VaultPresentationAction.binding(for: title, in: NSApp.mainMenu) else { return false }
+        return binding.key.lowercased() == key?.lowercased() && flags == binding.flags
     }
 
     func openGenerator() {
@@ -319,7 +463,7 @@ struct VaultMenuContext {
             folderID: item.folderId,
             authorized: authorized,
             hasWebsite: authorized && VaultMenuTarget.website(for: item) != nil,
-            hasPassword: authorized && model.largeTypeField(id: "password", of: item) != nil,
+            presentations: authorized ? VaultPresentationAction.available(for: item, store: store) : [],
             copyFields: authorized || item.cipherType == .sshKey ? VaultCopyField.fields(for: item) : []
         )
     }
@@ -384,6 +528,7 @@ struct VaultMenuContext {
     func perform(
         _ action: VaultItemCommand,
         on target: VaultMenuTarget,
+        event: NSEvent? = nil,
         open: (@MainActor (URL) -> Void)? = nil
     ) -> Task<Void, Never>? {
         guard isAvailable, target.permits(action), let item = resolve(target) else { return nil }
@@ -397,11 +542,22 @@ struct VaultMenuContext {
             if let url = VaultMenuTarget.website(for: item) {
                 open?(url)
             }
-        case .largeType:
+        case .reveal, .largeType:
+            if let event, event.type == .keyDown, !acceptsPresentationKey(event, on: target, action: action) { return nil }
+            if model.largeTypePage(store: store) != nil {
+                if action == .largeType, model.selectedItemId == item.id {
+                    model.dismissLargeType()
+                }
+                return nil
+            }
             model.selectedItemId = item.id
             guard let access = VaultDetailAccess(store: store, model: model, id: item.id),
-                  access.target.version == target.version else { return nil }
-            access.largeTypeAction("password")?()
+                  access.target.version == target.version, access.canReadFields else { return nil }
+            if action == .reveal {
+                access.togglePrimary()
+            } else {
+                model.showSelectedItemInLargeType(store: store)
+            }
         case .trash:
             request(.trash(target))
         case .delete:
@@ -495,7 +651,7 @@ struct VaultMenuContext {
             case .move(let id):
                 if let id, !store.folders.contains(where: { $0.id.utf8.elementsEqual(id.utf8) }) { return }
                 item.folderId = id
-            case .website, .largeType, .edit, .trash, .delete:
+            case .website, .reveal, .largeType, .edit, .trash, .delete:
                 return
             }
             do {

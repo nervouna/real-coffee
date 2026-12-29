@@ -426,6 +426,8 @@ struct ContextualCopyTests {
         let before = harness.pasteboard.changeCount
         let chooser = try #require(LargeTypePresentation(item: item, startingAt: nil, store: store))
         #expect(!chooser.orderedFields.contains(.totp))
+        #expect(LargeTypeRowMenu("totp", access: access) == nil)
+        #expect(LargeTypeRowMenu("password", access: access) != nil)
         #expect(target.copyFields == [.password, .username])
         #expect(menu.rowTarget(for: [item.id])?.copyFields == target.copyFields)
         #expect(!menu.canCopy(.totp, on: target))

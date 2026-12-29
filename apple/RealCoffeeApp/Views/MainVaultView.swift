@@ -47,6 +47,7 @@ struct MainVaultView: View {
         }
         .focusedSceneValue(\.vaultMenu, menu.focusedCommands)
         .focusedSceneValue(\.vaultEditor, editor)
+        .modifier(VaultPresentationFocus(menu: menu))
         .modifier(VaultMenuConfirmation(menu: menu))
         .onAppear {
             splitViewModel.refreshUsageSnapshot(in: store)
@@ -85,7 +86,7 @@ struct MainVaultView: View {
                 } label: {
                     Label("Lock", systemImage: "lock.fill")
                 }
-                .help("Lock Vault")
+                .help("Lock Vault (⌘L)")
             }
         }
         .sheet(isPresented: $splitViewModel.isNewFolderSheetPresented) {
