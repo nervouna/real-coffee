@@ -117,30 +117,54 @@ def diagnose_client(output):
         print(f"Icon diagnostic at iOSWebsiteIconTests.swift:{line}")
 
 
-def run_case(server, device, result, digest):
-    print("Icon phase client")
-    require(not server.stopping())
+def fixture_command(action, device):
+    require(action in ("build-for-testing", "test-without-building"))
     command = ios.app_command("test", device, ios.DERIVED_DATA)
+    require(command[:2] == ["xcodebuild", "test"])
+    require(not any(str(arg).startswith(("-only-testing", "-skip-testing")) for arg in command))
+    command[1] = action
     command.extend([
         "-configuration", "Debug", "-only-testing:" + TARGET + "/" + CASE.removesuffix("()"),
         "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG WEBSITE_ICON_REVIEW",
-        "CODE_SIGNING_ALLOWED=NO", "-resultBundlePath", result,
+        "CODE_SIGNING_ALLOWED=NO",
     ])
-    env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "DEVELOPER_DIR")}
-    env.update(TEST_RUNNER_RC_ICON_PORT=str(server.server_address[1]), TEST_RUNNER_RC_ICON_DIGEST=digest)
-    with tempfile.TemporaryFile(dir=result.parent) as output:
+    return command
+
+
+def xcode_environment():
+    return {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "DEVELOPER_DIR")}
+
+
+def run_xcode(command, root, env, *, pass_fds, failed):
+    phase = "build" if command[1] == "build-for-testing" else "client"
+    print(f"Icon phase {phase}")
+    with tempfile.TemporaryFile(dir=root) as output:
         with subprocess.Popen(
-            command, env=env, pass_fds=(server.fileno(),), start_new_session=True,
+            command, env=env, pass_fds=pass_fds, start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
         ) as process:
-            code = apple_live.wait_client(process, server.failed)
-        print(f"Icon client exit {process.returncode} status {code}")
+            code = apple_live.wait_client(process, failed)
+        print(f"Icon {phase} exit {process.returncode} status {code}")
         if code:
             try:
                 diagnose_client(output)
             except OSError:
                 print("Icon diagnostic output-unavailable")
             raise SystemExit(code)
+
+
+def build_fixture(device, root):
+    command = fixture_command("build-for-testing", device)
+    run_xcode(command, root, xcode_environment(), pass_fds=(), failed=None)
+
+
+def run_case(server, device, result, digest):
+    require(not server.stopping())
+    command = fixture_command("test-without-building", device)
+    command.extend(["-resultBundlePath", result])
+    env = xcode_environment()
+    env.update(TEST_RUNNER_RC_ICON_PORT=str(server.server_address[1]), TEST_RUNNER_RC_ICON_DIGEST=digest)
+    run_xcode(command, result.parent, env, pass_fds=(server.fileno(),), failed=server.failed)
     require(not server.stopping())
 
 
@@ -157,6 +181,25 @@ def icon_server(binary, root):
             print(f"Icon gateway failure {server.failure_phase or 'shutdown'}")
 
 
+@contextlib.contextmanager
+def fixture_server(binary, root, icon):
+    with icon_server(binary, root) as server, socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as reservation:
+        print("Icon phase fixture-setup")
+        host, port = server.server_address
+        require(host == apple_live.HOST and 1024 <= port <= 65535)
+        addresses = {entry[4][0] for entry in socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM)}
+        require(host in addresses and addresses <= {host, "::1"})
+        reservation.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        reservation.bind(("::1", port))
+        cache = server.data / "icon_cache"
+        cache.mkdir(mode=0o700, exist_ok=True)
+        require(not cache.is_symlink() and cache.is_dir())
+        with (cache / "hit.invalid.png").open("xb") as target:
+            target.write(icon)
+        require(not (cache / "miss.invalid.png").exists())
+        yield server
+
+
 def exercise(binary, device, output, icon):
     identifier = device["udid"]
     model = device["name"]
@@ -164,22 +207,14 @@ def exercise(binary, device, output, icon):
     with tempfile.TemporaryDirectory(dir=binary.parent) as temp:
         root = Path(temp)
         result = root / "icons.xcresult"
-        with icon_server(binary, root) as server, socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as reservation:
-            print("Icon phase fixture-setup")
-            host, port = server.server_address
-            require(host == apple_live.HOST and 1024 <= port <= 65535)
-            addresses = {entry[4][0] for entry in socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM)}
-            require(host in addresses and addresses <= {host, "::1"})
-            reservation.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-            reservation.bind(("::1", port))
-            cache = server.data / "icon_cache"
-            cache.mkdir(mode=0o700, exist_ok=True)
-            require(not cache.is_symlink() and cache.is_dir())
-            with (cache / "hit.invalid.png").open("xb") as target:
-                target.write(icon)
-            require(not (cache / "miss.invalid.png").exists())
+        with contextlib.ExitStack() as services:
             try:
                 ios.simctl("bootstatus", identifier, "-b", timeout=ios.BOOT_TIMEOUT)
+                if model == ios.PRIMARY_MODEL:
+                    build_fixture(identifier, root)
+                if apple_live.cancel_signal is not None:
+                    raise SystemExit(128 + apple_live.cancel_signal)
+                server = services.enter_context(fixture_server(binary, root, icon))
                 run_case(server, identifier, result, hashlib.sha256(icon).hexdigest())
                 print("Icon phase gateway-health")
                 apple_live.health(server)

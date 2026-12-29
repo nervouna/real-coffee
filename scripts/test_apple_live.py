@@ -1,5 +1,6 @@
 import contextlib
 import fcntl
+import hashlib
 import http.client
 import io
 import os
@@ -656,6 +657,26 @@ class IconDiagnosticsTests(unittest.TestCase):
         with mock.patch("apple_live.socketserver.ThreadingTCPServer.__init__", return_value=None):
             return live.Gateway((live.HOST, 0))
 
+    def test_one_established_snapshot_classifies_each_rejected_proof(self):
+        expected = f"{live.HOST}:12345->{live.HOST}:12346"
+        for result, label, error in (
+            ([], "connection-empty", live.IsolationError),
+            (["private"], "connection-unmatched", live.IsolationError),
+            ([expected, expected], "connection-duplicate", live.IsolationError),
+            (live.IsolationError("private"), "connection-inspection", live.IsolationError),
+            (subprocess.TimeoutExpired("private", 5), "connection-timeout", subprocess.TimeoutExpired),
+        ):
+            server = self.gateway()
+            server.endpoint = (live.HOST, 12345)
+            with (
+                self.subTest(label=label),
+                mock.patch("apple_live.sockets", side_effect=[result]) as lookup,
+            ):
+                with self.assertRaises(error):
+                    live.verify_connection(server, (live.HOST, 12346))
+                lookup.assert_called_once_with(server.child, "ESTABLISHED")
+                self.assertEqual(server.admission_phase, label)
+
     def test_ownership_failure_is_not_relabelled_by_the_handler(self):
         server = self.gateway()
         server.endpoint = (live.HOST, 12345)
@@ -742,6 +763,106 @@ class IconDiagnosticsTests(unittest.TestCase):
             "Icon diagnostic missing-response",
             "Icon diagnostic at iOSWebsiteIconTests.swift:228",
         ])
+
+
+class IconFixtureTests(unittest.TestCase):
+    def test_build_and_test_reject_an_unexpected_base_command_or_selector(self):
+        for base in (
+            ["other", "test"],
+            ["xcodebuild", "build"],
+            ["xcodebuild", "test", "-only-testing:other"],
+            ["xcodebuild", "test", "-skip-testing:other"],
+        ):
+            with mock.patch("ios_website_icons.ios.app_command", return_value=base):
+                for action in ("build-for-testing", "test-without-building"):
+                    with self.assertRaises(live.IsolationError):
+                        icons.fixture_command(action, "private")
+
+    def test_one_build_precedes_two_short_lived_servers_and_shutdown_precedes_release(self):
+        events = []
+        servers = []
+        commands = []
+        environment = dict.fromkeys(("HOME", "PATH", "TMPDIR", "DEVELOPER_DIR"), "private")
+
+        @contextlib.contextmanager
+        def serve(binary, root, icon):
+            server = mock.Mock()
+            server.stopping.return_value = False
+            server.server_address = (live.HOST, 12345 + len(servers))
+            servers.append(server)
+            events.append("open")
+            yield server
+            events.append("close")
+
+        def invoke(command, root, env, *, pass_fds, failed):
+            commands.append(command)
+            events.append(command[1])
+            if command[1] == "build-for-testing":
+                self.assertEqual(env, environment)
+                self.assertEqual(pass_fds, ())
+                self.assertIsNone(failed)
+                return
+            server = servers[-1]
+            self.assertEqual(pass_fds, (server.fileno(),))
+            self.assertIs(failed, server.failed)
+            self.assertEqual(env["TEST_RUNNER_RC_ICON_PORT"], str(server.server_address[1]))
+            self.assertEqual(env["TEST_RUNNER_RC_ICON_DIGEST"], hashlib.sha256(b"icon").hexdigest())
+            self.assertIn("-resultBundlePath", command)
+
+        def simulator(action, *args, **kwargs):
+            events.append(action)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(os.environ, environment),
+            mock.patch("ios_website_icons.ios.simctl", simulator),
+            mock.patch("ios_website_icons.fixture_server", serve),
+            mock.patch("ios_website_icons.run_xcode", invoke),
+            mock.patch("ios_website_icons.hosted.report"),
+            mock.patch("apple_live.health") as health,
+            mock.patch("ios_website_icons.export") as export,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            for model in (icons.ios.PRIMARY_MODEL, icons.TABLET):
+                device = {"name": model, "udid": model}
+                icons.exercise(Path(directory) / "private", device, None, b"icon")
+        self.assertEqual(events, [
+            "bootstatus", "build-for-testing", "open", "test-without-building", "shutdown", "close",
+            "bootstatus", "open", "test-without-building", "shutdown", "close",
+        ])
+        self.assertEqual(health.call_count, 2)
+        self.assertEqual(export.call_count, 2)
+        models = (icons.ios.PRIMARY_MODEL, icons.ios.PRIMARY_MODEL, icons.TABLET)
+        for command, model in zip(commands, models, strict=True):
+            self.assertEqual(command[command.index("-destination") + 1], f"id={model}")
+            self.assertEqual(command[command.index("-derivedDataPath") + 1], icons.ios.DERIVED_DATA)
+            self.assertIn("CODE_SIGNING_ALLOWED=NO", command)
+            self.assertIn("SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG WEBSITE_ICON_REVIEW", command)
+            selected = [arg for arg in command if str(arg).startswith("-only-testing")]
+            self.assertEqual(selected, [f"-only-testing:{icons.TARGET}/{icons.CASE.removesuffix('()')}"])
+
+    def test_failed_build_shuts_down_without_starting_a_server_or_exporting(self):
+        device = {"name": icons.ios.PRIMARY_MODEL, "udid": "private"}
+        environment = dict.fromkeys(("HOME", "PATH", "TMPDIR", "DEVELOPER_DIR"), "private")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(os.environ, environment),
+            mock.patch("ios_website_icons.ios.simctl") as simulator,
+            mock.patch("ios_website_icons.fixture_server") as serve,
+            mock.patch("ios_website_icons.hosted.report"),
+            mock.patch("ios_website_icons.export") as export,
+            mock.patch("ios_website_icons.subprocess.Popen") as launch,
+            mock.patch("apple_live.wait_client", return_value=65),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(SystemExit) as exit_status,
+        ):
+            launch.return_value.__enter__.return_value.returncode = 65
+            icons.exercise(Path(directory) / "private", device, None, b"icon")
+        self.assertEqual(exit_status.exception.code, 65)
+        self.assertEqual([call.args[0] for call in simulator.call_args_list], ["bootstatus", "shutdown"])
+        launch.assert_called_once()
+        serve.assert_not_called()
+        export.assert_not_called()
 
 
 class LiveResultsTests(unittest.TestCase):

@@ -102,7 +102,25 @@ def listener(child, timeout):
 def verify_connection(server, client):
     server.require_open()
     expected = f"{HOST}:{server.endpoint[1]}->{HOST}:{client[1]}"
-    if client[0] != HOST or sockets(server.child, "ESTABLISHED").count(expected) != 1:
+    if client[0] != HOST:
+        server.admission_phase = "connection-client"
+        raise IsolationError
+    try:
+        names = sockets(server.child, "ESTABLISHED")
+    except subprocess.TimeoutExpired:
+        server.admission_phase = "connection-timeout"
+        raise
+    except (IsolationError, OSError, subprocess.SubprocessError):
+        server.admission_phase = "connection-inspection"
+        raise
+    matches = names.count(expected)
+    if matches != 1:
+        if not names:
+            server.admission_phase = "connection-empty"
+        elif matches == 0:
+            server.admission_phase = "connection-unmatched"
+        else:
+            server.admission_phase = "connection-duplicate"
         raise IsolationError
 
 
