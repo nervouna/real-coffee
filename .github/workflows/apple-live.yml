@@ -12,8 +12,12 @@ on:
       - "scripts/apple_live.py"
       - "scripts/test_apple_live.py"
       - "scripts/ios_website_icons.py"
+      - "scripts/mac_website_icons.py"
+      - "scripts/website_icons.py"
+      - "scripts/test_website_icons.py"
       - "scripts/website_icon_capture.swift"
       - "apple/RealCoffeeiOSTests/iOSWebsiteIconTests.swift"
+      - "apple/RealCoffeeAppTests/MacWebsiteIconTests.swift"
       - "scripts/build-apple-rust.sh"
       - "scripts/deadline"
       - "scripts/hosted.py"
@@ -49,6 +53,7 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       SERVER_REVISION: 6ed6921cc2b0e03b4d74189574d2a5e71c512e97
       IOS_ICON_REVIEW: ${{ github.event_name == 'pull_request' && github.repository == 'nervouna/real-coffee' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '546-ios-website-icons' && github.base_ref == 'main' && 'enabled' || 'disabled' }}
+      MAC_ICON_REVIEW: ${{ github.event_name == 'pull_request' && github.repository == 'nervouna/real-coffee' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '547-mac-website-icons' && github.base_ref == 'main' && 'enabled' || 'disabled' }}
     steps:
       - uses: actions/checkout@v4
         id: source
@@ -68,6 +73,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build pinned native SQLite server and exercise Apple live suites
+        id: live
         shell: bash
         run: |
           set -euo pipefail
@@ -115,6 +121,28 @@ jobs:
             xcodegen generate --spec apple/project.yml
             ./scripts/deadline 2400 -- nice -n 15 python3 -Bu scripts/ios_website_icons.py
           fi
+          if [[ "$MAC_ICON_REVIEW" == enabled ]]; then
+            mac_root="$(mktemp -d "$RUNNER_TEMP/rc-live.XXXXXXXX")"
+            mv "$root/vaultwarden" "$mac_root/vaultwarden"
+            printf 'mac_root=%s\n' "${mac_root##*/}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify synthetic macOS list and detail icons against native Vaultwarden
+        if: success() && env.MAC_ICON_REVIEW == 'enabled'
+        shell: bash
+        env:
+          MAC_ROOT: ${{ steps.live.outputs.mac_root }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          [[ "$MAC_ROOT" =~ ^rc-live\.[A-Za-z0-9]{8}$ ]]
+          export RC_APPLE_LIVE_ROOT="$RUNNER_TEMP/$MAC_ROOT"
+          trap 'rm -rf -- "$RC_APPLE_LIVE_ROOT" && [[ ! -e "$RC_APPLE_LIVE_ROOT" ]] || exit 1' EXIT
+          trap 'exit 130' INT TERM HUP
+          ./scripts/deadline 120 -- python3 -B -m unittest discover -s scripts -p test_website_icons.py -v
+          brew install xcodegen
+          xcodegen generate --spec apple/project.yml
+          ./scripts/deadline 1800 -- nice -n 15 python3 -Bu scripts/mac_website_icons.py
       - name: Confirm current integration and checkout
         if: always() && steps.source.outcome == 'success'
         run: |
@@ -132,3 +160,13 @@ jobs:
             ${{ runner.temp }}/ios-website-icons/iphone-detail.png
             ${{ runner.temp }}/ios-website-icons/ipad-list.png
             ${{ runner.temp }}/ios-website-icons/ipad-detail.png
+      - name: Upload the two synthetic macOS website icon crops
+        if: success() && env.MAC_ICON_REVIEW == 'enabled'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mac-website-icons-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/mac-website-icons/mac-list.png
+            ${{ runner.temp }}/mac-website-icons/mac-detail.png
