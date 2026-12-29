@@ -120,9 +120,10 @@ private final class CommandTrial {
         NSPredicate(format: "title == %@ OR label == %@ OR value == %@", title, title, title)
     }
 
+    @discardableResult
     private func click(
         _ query: XCUIElementQuery, at step: CommandStep, menu: String? = nil
-    ) async throws {
+    ) async throws -> XCUIElement {
         try await check(step, menu: menu)
         guard query.element.waitForExistence(timeout: 5) else { throw TrialFailure.control }
         let matches = query.allElementsBoundByAccessibilityElement
@@ -139,6 +140,7 @@ private final class CommandTrial {
         }
         try await check(step, menu: menu)
         element.click()
+        return element
     }
 
     private func choose(_ menu: String, _ item: String, at step: CommandStep) async throws {
@@ -152,6 +154,35 @@ private final class CommandTrial {
             throw TrialFailure.control
         }
         try await click(app.sheets.buttons.matching(text(title)), at: step)
+    }
+
+    private func trashButton(confirm: Bool) async throws {
+        let step: CommandStep = confirm ? .confirmedTarget : .trashConfirmation
+        try await check(step)
+        let kinds: [XCUIElement.ElementType] = [.sheet, .alert, .dialog]
+        let panel = NSPredicate(format: "elementType IN %@", kinds.map(\.rawValue) as NSArray)
+        let prompts = app.descendants(matching: .any).matching(panel).containing(
+            .staticText, identifier: "Move \"w\" to Trash?"
+        )
+        let title = confirm ? "Move to Trash" : "Cancel"
+        let buttons = prompts.buttons.matching(NSPredicate(format: "title == %@ OR label == %@", title, title))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            let visible = buttons.allElementsBoundByAccessibilityElement.filter(\.isHittable)
+            guard visible.count <= 1 else { throw TrialFailure.control }
+            guard let choice = visible.first else {
+                try await Task.sleep(for: .milliseconds(30))
+                continue
+            }
+            let frame = choice.frame
+            guard !frame.isEmpty, window.frame.contains(frame), choice.isEnabled,
+                  buttons.allElementsBoundByAccessibilityElement.filter(\.isHittable).count == 1,
+                  choice.frame == frame, choice.isHittable else { throw TrialFailure.control }
+            try await check(step)
+            choice.click()
+            return
+        }
+        throw TrialFailure.timeout
     }
 
     private func mask(_ visible: Bool, at step: CommandStep) async throws {
@@ -173,12 +204,14 @@ private final class CommandTrial {
         let name = NSPredicate(format: "label IN %@ OR placeholderValue == %@ OR identifier == %@",
                                ["Name", "Name:"] as NSArray, "Name", "Name")
         let names = app.sheets.textFields.matching(name)
-        try await click(names, at: .folderLogin)
-        guard names.count == 1, names.element.isEnabled, names.element.isHittable else { throw TrialFailure.control }
+        let field = try await click(names, at: .folderLogin)
+        guard app.sheets.count == 1, names.count == 1, field.isEnabled, field.isHittable,
+              names.element.frame == field.frame else { throw TrialFailure.control }
         try await check(.nameFocused)
-        names.element.typeKey("w", modifierFlags: [])
+        field.typeKey("w", modifierFlags: [])
         try await key("s", .command, at: .draftNamed)
         try await choose("Vault", "Rename Folder…", at: .saved)
+        try await key(XCUIKeyboardKey.rightArrow.rawValue, [], at: .renameFolder)
         try await key("a", .command, at: .renameFolder)
         try await key("y", [], at: .renameSelected)
         try await button("Rename", at: .renameTyped)
@@ -186,9 +219,9 @@ private final class CommandTrial {
         try await button("Cancel", at: .duplicate)
 
         try await choose("Item", "Move to Trash…", at: .duplicateCancelled)
-        try await button("Cancel", at: .trashConfirmation)
+        try await trashButton(confirm: false)
         try await choose("Item", "Move to Trash…", at: .trashCancelled)
-        try await button("Move to Trash", at: .confirmedTarget)
+        try await trashButton(confirm: true)
         try await click(window.staticTexts.matching(text("Trash")), at: .trashed)
         try await click(window.staticTexts.matching(text("w")), at: .trashOpened)
         try await key("[", .command, at: .trashSelected)

@@ -42,7 +42,7 @@ extension CommandFixture {
         case .ready, .cancelled:
             return model.selectedSection == .secureNotes && selected == note.id
         case .contextualNote, .folderLogin, .nameFocused, .draftNamed, .duplicate:
-            return main.attachedSheet === key && editorMatches(step, in: key)
+            return main.attachedSheet === key && key.sheetParent === main && editorMatches(step, in: key)
         case .newFolder, .folderNamed, .renameFolder, .renameSelected, .renameTyped:
             guard main.attachedSheet === key, let form = menu.folderForm, form.marker.window === key,
                   form.scope.isCurrent(in: store, model: model) else { return false }
@@ -53,6 +53,10 @@ extension CommandFixture {
             case .rename(let target):
                 guard model.selectedSection == folder, target.choice.id == "folder-101",
                       target.isCurrent(in: store, model: model), selected == saved?.id else { return false }
+                if step == .renameFolder, current == .renameFolder {
+                    guard let editor = key.firstResponder as? NSTextView,
+                          editor.selectedRange() == NSRange(location: 1, length: 0) else { return false }
+                }
                 return editing(key, text: step == .renameTyped ? "y" : "x", selected: step == .renameSelected)
             case .move, .moveSelection:
                 return false
@@ -62,12 +66,21 @@ extension CommandFixture {
         case .saved, .renamed, .duplicateCancelled, .trashCancelled:
             return model.selectedSection == folder && selected == saved?.id && menu.pending == nil
         case .trashConfirmation, .confirmedTarget:
-            guard main.attachedSheet === key, let prompt = menu.pending, prompt.isCurrent,
+            guard main.attachedSheet === key, key.sheetParent === main, key.attachedSheet == nil,
+                  model.selectedSection == folder,
+                  model.presentedEditorMode == nil, !model.isNewFolderSheetPresented,
+                  let content = key.contentView, hasTrashTitle(in: content),
+                  let prompt = menu.pending, prompt.isCurrent,
                   case .trash(let target) = prompt.action, !target.inTrash, target.id == saved?.id,
                   selected == target.id, target.version == store.itemVersion(for: target.id)
             else { return false }
-            if step == .trashConfirmation { promptID = prompt.id }
-            return step == .trashConfirmation || (promptID != nil && prompt.id != promptID)
+            if current == step { return promptID == prompt.id && promptWindow === key }
+            if step == .confirmedTarget {
+                guard promptID != nil, promptID != prompt.id, promptWindow !== key else { return false }
+            }
+            promptID = prompt.id
+            promptWindow = key
+            return true
         case .trashed:
             return model.selectedSection == folder && selected == nil && model.filteredItems(in: store).isEmpty
         case .trashOpened, .trashSelected, .trashReopened, .trashReselected:
@@ -89,8 +102,13 @@ extension CommandFixture {
                   quick.isSearchFocused, quick.inputTarget(.search, in: store) != nil,
                   quick.searchQuery == query, editing(key, text: query), !model.presentation.showsDetails
             else { return false }
-            return step == .quickSearch || (quick.searchResults(in: store).map(\.id) == [login.id]
-                && quick.selectedItemId == login.id)
+            if step == .quickSearch { return true }
+            guard let editor = key.firstResponder as? NSTextView, editor.selectedRange().length == 0,
+                  VaultCopyFocus.allows(editor, quickSearch: quick.isSearchFocused),
+                  quick.searchResults(in: store).map(\.id) == [login.id], quick.selectedItemId == login.id,
+                  let version = store.itemVersion(matching: login), let target = quick.commandTarget(in: store),
+                  target.source.version == version else { return false }
+            return quick.canPerform(.openInMainWindow, target: target, store: store)
         case .handoff, .itemCopied, .revealed, .masked, .dismissed:
             return model.searchQuery.isEmpty && VaultCopyFocus.allows(key.firstResponder)
                 && model.largeTypePresentationId == nil && model.presentation.largeTypePanel == nil
@@ -116,6 +134,12 @@ extension CommandFixture {
         }
     }
 
+    private func hasTrashTitle(in view: NSView) -> Bool {
+        guard !view.isHidden else { return false }
+        if let field = view as? NSTextField, field.stringValue == "Move \"w\" to Trash?" { return true }
+        return view.subviews.contains { hasTrashTitle(in: $0) }
+    }
+
     private func editorMatches(_ step: CommandStep, in key: NSWindow) -> Bool {
         guard let mode = model.presentedEditorMode, !mode.draft.isEditing,
               mode.draft.state(for: mode.access, in: store) == .current else { return false }
@@ -128,13 +152,25 @@ extension CommandFixture {
             return draft.isDuplicate && draft.name == "w" && draft.duplicateSource(in: store) == saved
         }
         let name = step == .draftNamed ? "w" : ""
-        return mode.id == "create-login" && !draft.isDuplicate && draft.name == name
-            && (step == .folderLogin || editing(key, text: name))
+        guard mode.id == "create-login", !draft.isDuplicate, draft.name == name else { return false }
+        if step == .folderLogin { return true }
+        guard editing(key, text: name), let editor = key.firstResponder as? NSTextView,
+              let field = (editor as NSText).delegate as? NSTextField, field.window === key,
+              field.currentEditor() === editor, field.isEnabled, field.isEditable, !field.isHiddenOrHasHiddenAncestor
+        else { return false }
+        if step == .nameFocused, let click = nameClick {
+            guard click.window === key, field.visibleRect.contains(field.convert(click.point, from: nil)) else {
+                return false
+            }
+            nameField = field
+            nameClick = nil
+        }
+        return nameField === field
     }
 
     func editing(_ key: NSWindow, text: String, selected: Bool = false) -> Bool {
         guard let editor = key.firstResponder as? NSTextView, editor.isEditable, editor.isFieldEditor,
-              editor.window === key, !(editor.delegate is NSSecureTextField), !editor.hasMarkedText(),
+              editor.window === key, !((editor as NSText).delegate is NSSecureTextField), !editor.hasMarkedText(),
               editor.string == text, editor.selectedRanges.count == 1 else { return false }
         return !selected || editor.selectedRange() == NSRange(location: 0, length: text.utf16.count)
     }
@@ -162,6 +198,7 @@ extension CommandFixture {
         guard original == saved else { return false }
         if step.reached(.trashed) && !step.reached(.restored) {
             return trash.enteredCount == 1 && active.count == 2 && deleted == [item] && item.deletedDate != nil
+                && store.confirmedTrashGeneration(for: item) != nil
         }
         return trash.enteredCount == (step.reached(.restored) ? 2 : 0) && active.count == 3 && deleted.isEmpty
     }

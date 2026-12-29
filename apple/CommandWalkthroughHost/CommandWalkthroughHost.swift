@@ -63,12 +63,16 @@ final class CommandFixture: NSObject, NSApplicationDelegate {
     private var tracking = Set<ObjectIdentifier>()
     private var monitor: Any?
     private var lastRequest: UUID?
-    private var current: CommandStep?
+    private(set) var current: CommandStep?
     private var remaining = CommandStep.allCases[...]
     private(set) var selectedTextKeys = 0
     var boardGeneration: Int
     var saved: FfiVaultItem?
+    private var sawNameClick = false
+    var nameClick: (window: NSWindow, point: NSPoint)?
+    weak var nameField: NSTextField?
     var promptID: UUID?
+    weak var promptWindow: NSWindow?
     var panelID: UUID?
 
     override init() {
@@ -135,8 +139,22 @@ final class CommandFixture: NSObject, NSApplicationDelegate {
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(track(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
         center.addObserver(self, selector: #selector(track(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if let self, self.current == .selectAll, let main = self.anchor.window, main.isKeyWindow,
+        center.addObserver(
+            self, selector: #selector(editingEnded(_:)), name: NSControl.textDidEndEditingNotification, object: nil
+        )
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .leftMouseDown {
+                guard self.current == .folderLogin else { return event }
+                self.nameClick = nil
+                guard !self.sawNameClick else { return event }
+                self.sawNameClick = true
+                if let sheet = self.anchor.window?.attachedSheet, sheet === event.window, sheet.isKeyWindow {
+                    self.nameClick = (sheet, event.locationInWindow)
+                }
+                return event
+            }
+            if self.current == .selectAll, let main = self.anchor.window, main.isKeyWindow,
                event.window === main, self.editing(main, text: "z", selected: true),
                event.charactersIgnoringModifiers == "p", !event.isARepeat,
                event.modifierFlags.intersection([.command, .control, .shift, .option]) == .command {
@@ -150,6 +168,10 @@ final class CommandFixture: NSObject, NSApplicationDelegate {
         RunLoop.main.add(timer, forMode: .eventTracking)
         RunLoop.main.add(timer, forMode: .modalPanel)
         NSApp.activate()
+    }
+
+    @objc private func editingEnded(_ notification: Notification) {
+        if let field = notification.object as? NSTextField, nameField === field { nameField = nil }
     }
 
     @objc private func track(_ notification: Notification) {
