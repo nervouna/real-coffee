@@ -99,11 +99,69 @@ def listener(child, timeout):
         time.sleep(0.1)
 
 
-def verify_connection(server, client):
+def verify_local_connection(stream, endpoint):
+    fd = stream.fileno()
+    if fd < 3 or stream.family != socket.AF_INET or stream.type != socket.SOCK_STREAM:
+        raise IsolationError
+    client = stream.getsockname()
+    if client[0] != HOST or not 1024 <= client[1] <= 65535:
+        raise IsolationError
+    if endpoint[0] != HOST or not 1 <= endpoint[1] <= 65535 or endpoint == client:
+        raise IsolationError
+    pid = os.getpid()
+    result = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-d", str(fd),
+         "-i4TCP", "-sTCP:ESTABLISHED", "-FpftPnT", "-Ts"],
+        capture_output=True, text=True, timeout=5,
+    )
+    fields = result.stdout.splitlines()
+    if result.returncode or result.stderr or fields[:2] != [f"p{pid}", f"f{fd}"]:
+        raise IsolationError
+    name = f"n{HOST}:{client[1]}->{HOST}:{endpoint[1]}"
+    if sorted(fields[2:]) != sorted(["tIPv4", "PTCP", name, "TST=ESTABLISHED"]):
+        raise IsolationError
+    if stream.fileno() != fd or stream.getsockname() != client or stream.getpeername() != endpoint:
+        raise IsolationError
+    return client
+
+
+def verify_child_connection(server, client):
     server.require_open()
     expected = f"{HOST}:{server.endpoint[1]}->{HOST}:{client[1]}"
-    if client[0] != HOST or sockets(server.child, "ESTABLISHED").count(expected) != 1:
+    if client[0] != HOST:
+        server.admission_phase = "connection-client"
         raise IsolationError
+    try:
+        names = sockets(server.child, "ESTABLISHED")
+    except subprocess.TimeoutExpired:
+        server.admission_phase = "connection-timeout"
+        raise
+    except (IsolationError, OSError, subprocess.SubprocessError):
+        server.admission_phase = "connection-inspection"
+        raise
+    matches = names.count(expected)
+    if matches != 1:
+        if not names:
+            server.admission_phase = "connection-empty"
+        elif matches == 0:
+            server.admission_phase = "connection-unmatched"
+        else:
+            server.admission_phase = "connection-duplicate"
+        raise IsolationError
+
+
+def verify_connection(server, stream):
+    server.require_open()
+    if server.child.poll() is not None:
+        server.admission_phase = "connection-exited"
+        raise IsolationError
+    server.admission_phase = "gateway-descriptor"
+    endpoint = server.endpoint
+    client = verify_local_connection(stream, endpoint)
+    if server.endpoint != endpoint:
+        raise IsolationError
+    server.admission_phase = "connection-proof"
+    verify_child_connection(server, client)
 
 
 @contextlib.contextmanager
@@ -117,14 +175,18 @@ def connect_backend(port):
 @contextlib.contextmanager
 def verified_stream(server):
     server.require_open()
+    server.admission_phase = "listener-proof"
     endpoint = listener(server.child, 0)
     if endpoint != server.endpoint:
         raise IsolationError
     server.require_open()
+    server.admission_phase = "backend-connect"
     with connect_backend(endpoint[1]) as stream:
+        server.admission_phase = "peer-proof"
         if stream.getpeername() != endpoint or server.endpoint != endpoint:
             raise IsolationError
-        verify_connection(server, stream.getsockname())
+        server.admission_phase = "connection-proof"
+        verify_connection(server, stream)
         yield stream
 
 
@@ -158,14 +220,20 @@ class Relay(socketserver.BaseRequestHandler):
 class Gateway(socketserver.ThreadingTCPServer):
     def __init__(self, address):
         self.failed = threading.Event()
+        self.failure_phase = None
+        self.admission_phase = "admission"
         self.closing = threading.Event()
         self.streams = set()
         self.guard = threading.Lock()
         self.admission = threading.Lock()
         self.child = None
+        self.on_demand_binary = None
+        self.admitted = threading.Event()
         super().__init__(address, Relay)
 
     def stopping(self):
+        if self.on_demand_binary is not None and cancel_signal is not None:
+            self.closing.set()
         return self.closing.is_set() or self.failed.is_set()
 
     def require_open(self):
@@ -178,10 +246,18 @@ class Gateway(socketserver.ThreadingTCPServer):
             with self.admission:
                 self.require_open()
                 try:
+                    if self.on_demand_binary is not None and self.child is None:
+                        self.admission_phase = "backend-launch"
+                        start_backend(self, self.on_demand_binary)
+                        self.require_open()
                     stream = lifetime.enter_context(verified_stream(self))
+                    if self.on_demand_binary is not None:
+                        self.require_open()
+                        self.admitted.set()
                 except RelayClosed:
                     raise
                 except Exception:
+                    self.failure_phase = self.admission_phase
                     self.failed.set()
                     raise
             yield stream
@@ -210,6 +286,12 @@ class Gateway(socketserver.ThreadingTCPServer):
 
     def handle_error(self, request, client_address):
         with self.admission:
+            if not self.failed.is_set():
+                self.failure_phase = {
+                    ConnectionResetError: "relay-reset",
+                    BrokenPipeError: "relay-broken-pipe",
+                    TimeoutError: "relay-timeout",
+                }.get(type(sys.exc_info()[1]), "relay")
             self.failed.set()
 
 
@@ -240,12 +322,11 @@ def stop(child):
 
 
 @contextlib.contextmanager
-def accepting(server):
+def serving(server):
     server.socket.setblocking(False)
     thread = threading.Thread(target=server.serve_forever, args=(0.1,))
     thread.start()
     try:
-        health(server)
         yield
     finally:
         server.shutdown()
@@ -253,7 +334,22 @@ def accepting(server):
 
 
 @contextlib.contextmanager
-def instance(binary, root, port=0):
+def accepting(server):
+    with serving(server):
+        health(server)
+        yield
+
+
+def start_backend(server, binary):
+    server.child = subprocess.Popen(
+        [binary], cwd=server.data, env=server_environment(server.data, server.server_address[1]),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    server.endpoint = listener(server.child, 60)
+
+
+@contextlib.contextmanager
+def instance(binary, root, port=0, *, on_demand=False):
     require_hosted()
     with tempfile.TemporaryDirectory(dir=root) as temp:
         server = Gateway((HOST, port))
@@ -261,13 +357,15 @@ def instance(binary, root, port=0):
         try:
             with server:
                 server.data = Path(temp)
-                server.child = subprocess.Popen(
-                    [binary], cwd=temp, env=server_environment(server.data, server.server_address[1]),
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-                server.endpoint = listener(server.child, 60)
-                with accepting(server):
+                if on_demand:
+                    server.on_demand_binary = binary
                     yield server
+                    if server.child is None or not server.admitted.is_set():
+                        raise IsolationError
+                else:
+                    start_backend(server, binary)
+                    with accepting(server):
+                        yield server
             completed = True
         finally:
             if server.child is not None:

@@ -96,6 +96,7 @@ struct iOSSettingsView: View {
 
                 Section("Vault List") {
                     Toggle("Hide empty categories", isOn: $splitViewModel.hidesEmptyCategories)
+                    Toggle("Show website icons", isOn: $store.showWebsiteIcons)
                 }
 
                 Section("Clipboard & TOTP") {

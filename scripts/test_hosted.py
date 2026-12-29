@@ -155,15 +155,21 @@ WRITE_SKIP = "Live write configuration unavailable"
 
 
 class MacKitTests(unittest.TestCase):
-    def collect(self, output):
+    def collect(self, output, stderr="", *, command=None):
+        if command is None:
+            command = ["swift", "test"]
         with (
             patch("hosted.subprocess.run") as run,
             patch("hosted.report") as report,
-            patch("sys.stdout", new_callable=io.StringIO),
+            patch("sys.stdout", new_callable=io.StringIO) as self.log,
         ):
             run.return_value.returncode = 0
             run.return_value.stdout = output
-            self.assertEqual(hosted.run_suite("kit", ["swift", "test"]), 0)
+            run.return_value.stderr = stderr
+            self.assertEqual(hosted.run_suite("kit", command), 0)
+            run.assert_called_once_with(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+            )
         return report
 
     def result(self, live=LIVE_CASES, passed=("sample()",)):
@@ -179,6 +185,102 @@ class MacKitTests(unittest.TestCase):
         self.collect(self.result()).assert_called_once_with("swift test passed 1, skipped 5")
         report = self.collect(self.result(passed=("one()", "two(_:)")))
         report.assert_called_once_with("swift test passed 2, skipped 5")
+
+    def test_mac_kit_hosted_command_reports_the_package_and_counts_only_methods(self):
+        command = ["swift", "test", "--package-path", "apple/Packages/RealCoffeeKit"]
+        output = self.result(passed=("sample(_:) with 2 test cases",))
+        output = output.replace("✔ Test run with", "✔ Suite Sample passed after 0.001 seconds.\n✔ Test run with")
+        report = self.collect(output, command=command)
+        report.assert_called_once_with("swift test --package-path apple/Packages/RealCoffeeKit passed 1, skipped 5")
+        with self.assertRaises(ValueError):
+            self.collect(output.replace("6 tests", "7 tests"), command=command)
+
+    def test_mac_kit_does_not_report_unknown_arguments(self):
+        for command in (
+            ["swift", "test", "--package-path", "/private/other"],
+            ["swift", "test", "--package-path", "apple/Packages/RealCoffeeKit", "--filter", "private"],
+        ):
+            with self.subTest(command=command):
+                report = self.collect(self.result(), command=command)
+                report.assert_called_once_with("swift test passed 1, skipped 5")
+                self.assertNotIn("private", self.log.getvalue())
+
+    def test_mac_kit_keeps_complete_records_from_both_streams_separate(self):
+        lines = self.result().splitlines()
+        for first, second in ((lines[:3], lines[3:]), (lines[3:], lines[:3])):
+            report = self.collect("\n".join(first), "\n".join(second))
+            report.assert_called_once_with("swift test passed 1, skipped 5")
+        for extra in (lines[1], lines[-1], "Test sample() failed after 1 second.", "✘ private"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.collect(self.result(), extra)
+        before, after = self.result().split("Seeded")
+        with self.assertRaises(ValueError):
+            self.collect(before + "See", "ded" + after)
+
+    def test_mac_kit_suite_skips_never_replace_missing_methods(self):
+        suite = f'➜ Suite VaultStoreLiveTests skipped: "{READ_SKIP}"'
+        self.collect(self.result(), suite)
+        for total in ("4", "6"):
+            output = self.result(LIVE_CASES[2:]).replace("4 tests", f"{total} tests")
+            with self.subTest(total=total), self.assertRaisesRegex(ValueError, "read=0 write=3 read-suite=1"):
+                self.collect(output, suite)
+        for extra in (suite + "\n" + suite, suite.replace(READ_SKIP, WRITE_SKIP), "➜ Suite Other skipped."):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.collect(self.result(), extra)
+
+    def test_mac_kit_counts_methods_with_parameters_and_repeated_names(self):
+        output = self.result(passed=("sample()", "sample()", "one(_:) with 1 test case", "two(a:b:) with 2 test cases"))
+        start = "◇ Test case passing 1 argument value → private to one(_:) started."
+        report = self.collect(start, output.replace("✔", "\x1b[92m􀁛\x1b[0m"))
+        report.assert_called_once_with("swift test passed 4, skipped 5")
+        self.assertEqual(self.log.getvalue().count("RealCoffeeKit sample() passed"), 2)
+        self.assertIn("RealCoffeeKit one(_:) passed", self.log.getvalue())
+        self.assertIn("RealCoffeeKit two(a:b:) passed", self.log.getvalue())
+        self.assertNotIn("private", self.log.getvalue())
+
+    def test_mac_kit_rejects_live_passes_with_case_counts_and_contradictory_events(self):
+        for case in LIVE_CASES:
+            method = case.split("/")[-1]
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                self.collect(self.result(passed=(f"{method} with 2 test cases",)))
+        for extra in (
+            "Test sample() was cancelled after 1 second.",
+            "◇ Test signsInSyncsAndListsTheSeededLogin() started.",
+            "Test sample() recorded a warning at private.swift:1.",
+            "Test sample() recorded a known issue at private.swift:1.",
+            "Suite VaultStoreLiveTests passed after 1 second.",
+            "Test run with 0 tests in 0 suites passed after 1 second.",
+            "Test run with 6 tests in 3 suites passed",
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.collect(self.result(), extra)
+
+    def test_mac_kit_rejects_combined_results_even_when_the_reported_total_matches(self):
+        output = self.result()
+        for extra in (
+            "✔ Test other() passed after 1 second. ",
+            "➜ Test other() skipped. ",
+            "✔ Test run with 6 tests in 3 suites passed after 1 second. ",
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.collect(extra + output)
+
+    def test_mac_kit_preserves_failure_status_and_redacts_diagnostics(self):
+        private = "error: /private/location.swift:12 private\nTest private() passed after 1 second."
+        with (
+            patch("hosted.subprocess.run") as run,
+            patch("hosted.report") as report,
+            patch("sys.stdout", new_callable=io.StringIO) as log,
+        ):
+            run.return_value.returncode = 124
+            run.return_value.stdout = self.result()
+            run.return_value.stderr = private
+            self.assertEqual(hosted.run_suite("kit", ["swift", "test"]), 124)
+            report.assert_called_once_with("swift test failed with exit 124")
+            self.assertNotIn("private", log.getvalue())
+        with self.assertRaises(ValueError) as rejection:
+            self.collect(self.result(), private)
+        self.assertNotIn("private", str(rejection.exception) + self.log.getvalue())
 
     def test_mac_kit_accepts_only_matching_explicit_live_reasons(self):
         output = self.result()

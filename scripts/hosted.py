@@ -6,6 +6,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+KIT_COMMAND = "swift test --package-path apple/Packages/RealCoffeeKit"
 KIT_SKIP_REASONS = {
     "VaultStoreLiveTests": "Live vault configuration unavailable",
     "VaultStoreLiveWriteTests": "Live write configuration unavailable",
@@ -17,6 +18,17 @@ KIT_LIVE_CASES = {
     "VaultStoreLiveWriteTests/createdItemReachesTheServer()",
     "VaultStoreLiveWriteTests/signOutClearsTheStoreAndTheKeychain()",
 }
+KIT_PREFIX = r"[ \t]*(?:[^\w\s]\ufe0f?[ \t]+)?"
+KIT_PASSED = r" passed after <?\d+(?:\.\d+)? seconds?\."
+KIT_CONTRADICTION = re.compile(
+    r"[✘✖]|\b(?:Test|Suite) .+ (?:failed|was cancelled|recorded (?:an issue|a known issue|a warning))\b"
+)
+KIT_METHOD_RESULT = re.compile(
+    rf"{KIT_PREFIX}Test (\w+\((?:\w+:)*\))(?: with [1-9]\d* test cases?)?{KIT_PASSED}"
+)
+KIT_SUITE_RESULT = re.compile(rf"{KIT_PREFIX}Suite (\w+){KIT_PASSED}")
+KIT_RUN_RESULT = re.compile(rf"{KIT_PREFIX}Test run with ([1-9]\d*) tests in [1-9]\d* suites{KIT_PASSED}")
+KIT_SKIP = re.compile(rf"{KIT_PREFIX}(Test|Suite) (\w+(?:\(\))?) skipped\b(.*)")
 
 
 def report(message):
@@ -129,9 +141,6 @@ def log_cases(kind, output):
         for result, title in re.findall(r"^([✔✖﹣]) (.+) \([\d.]+ms\)", output, re.M):
             if title in titles:
                 print(f"Extension {result} {title}")
-    elif kind == "kit":
-        for name, result in re.findall(r"Test (\w+\([\w:]*\)) (passed|skipped|failed)", output):
-            print(f"RealCoffeeKit {name} {result}")
     elif kind in ("python", "signatures"):
         for name, result in re.findall(r"^(test_\w+) \([\w.]+\) \.\.\. (\w+)", output, re.M):
             print(f"Python {name} {result}")
@@ -154,30 +163,75 @@ def require_rust_suites(output, workspace):
 
 
 def require_kit_report(output, passed, skipped):
-    totals = re.findall(r"\bTest run with ([1-9]\d*) tests in [1-9]\d* suites passed\b", output)
-    if totals != [str(passed + skipped)]:
-        raise ValueError("Inconsistent RealCoffeeKit Swift Testing total")
     expected = {}
     for case in KIT_LIVE_CASES:
         suite, method = case.split("/")
-        expected[method] = KIT_SKIP_REASONS[suite]
-    omitted = re.findall(r"\bTest (.+?) skipped\b(.*)$", output, re.M)
-    names = Counter(method for method, _ in omitted)
-    if skipped != len(expected) or names != Counter(expected.keys()):
-        raise ValueError("Unexpected RealCoffeeKit live skips")
-    for method, suffix in omitted:
-        if suffix not in (".", f': "{expected[method]}"'):
-            raise ValueError("Unexpected RealCoffeeKit skip reason")
-    successes = re.findall(r"\bTest (?!run with )(.+?) passed after ", output)
-    if expected.keys() & set(successes) or re.search(r"✘|\b(?:Test|Suite) .+ (?:failed|recorded an issue)\b", output):
+        expected[method] = suite
+    started = re.findall(r"\bTest (\w+\(\)) started\.", output)
+    if KIT_CONTRADICTION.search(output) or expected.keys() & set(started):
         raise ValueError("Contradictory RealCoffeeKit results")
+    successes = []
+    omitted = []
+    skipped_suites = set()
+    totals = []
+    for line in output.split("\n"):
+        if result := KIT_METHOD_RESULT.fullmatch(line):
+            if result[1] in expected:
+                raise ValueError("Contradictory RealCoffeeKit results")
+            successes.append(result[1])
+        elif result := KIT_RUN_RESULT.fullmatch(line):
+            totals.append(result[1])
+        elif result := KIT_SUITE_RESULT.fullmatch(line):
+            if result[1] in KIT_SKIP_REASONS:
+                raise ValueError("Contradictory RealCoffeeKit results")
+        elif result := KIT_SKIP.fullmatch(line):
+            kind, name, suffix = result.groups()
+            if kind == "Test":
+                if name not in expected:
+                    raise ValueError("Unexpected RealCoffeeKit live skip")
+                suite = expected[name]
+                omitted.append(name)
+            else:
+                if name not in KIT_SKIP_REASONS or name in skipped_suites:
+                    raise ValueError("Unexpected RealCoffeeKit suite skip")
+                suite = name
+                skipped_suites.add(name)
+            if suffix not in (".", f': "{KIT_SKIP_REASONS[suite]}"'):
+                raise ValueError("Unexpected RealCoffeeKit skip reason")
+        elif re.search(r"\bTest run with\b|\b(?:Test|Suite) .+ (?:skipped|passed after)\b", line):
+            raise ValueError("Ambiguous RealCoffeeKit Swift Testing record")
+    if skipped != len(expected) or Counter(omitted) != Counter(expected.keys()):
+        by_suite = Counter(expected[name] for name in omitted)
+        read = by_suite["VaultStoreLiveTests"]
+        write = by_suite["VaultStoreLiveWriteTests"]
+        read_suite = int("VaultStoreLiveTests" in skipped_suites)
+        write_suite = int("VaultStoreLiveWriteTests" in skipped_suites)
+        raise ValueError(
+            f"Unexpected RealCoffeeKit live skips (read={read} write={write} "
+            f"read-suite={read_suite} write-suite={write_suite})"
+        )
+    if len(successes) != passed or totals != [str(passed + skipped)]:
+        raise ValueError("Inconsistent RealCoffeeKit Swift Testing total")
+    for method in successes:
+        print(f"RealCoffeeKit {method} passed")
+    for method in omitted:
+        print(f"RealCoffeeKit {method} skipped")
 
 
 def run_suite(kind, command):
-    label = " ".join(command)
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
-    log_cases(kind, output)
+    if kind == "kit":
+        label = KIT_COMMAND if command == KIT_COMMAND.split() else "swift test"
+        stderr = subprocess.PIPE
+    else:
+        label = " ".join(command)
+        stderr = subprocess.STDOUT
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=stderr, text=True, errors="replace")
+    output = result.stdout
+    if kind == "kit":
+        output += "\n" + result.stderr
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    if kind != "kit":
+        log_cases(kind, output)
     if result.returncode:
         report(f"{label} failed with exit {result.returncode}")
         return result.returncode
