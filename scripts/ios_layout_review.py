@@ -293,7 +293,10 @@ def diagnose(output):
             print("Layout stage: " + category)
     stages = re.findall(
         rb"Layout stage: (test|fixture|host|bundle|context|session|destination|scene|state|geometry|render|"
-        rb"transition|list|selection|detail|viewport|content|overlap|inset|unstable)\r?$",
+        rb"transition|list|selection|detail|viewport|content|overlap|inset|unstable|split|collapsed|column|scroll|"
+        rb"frameWidth|frameHeight|rawHeight|missingBody|bodyWidth|bodyHeight|visibleHeight|visibleWidth|"
+        rb"transformedHeight|viewportHeight|viewportWidth|clippedHeight|clippedWidth|"
+        rb"headingMissing|headingMismatch|headingClipped|extentMismatch|ambiguous)\r?$",
         output, re.MULTILINE,
     )
     for stage in sorted(set(stages)):

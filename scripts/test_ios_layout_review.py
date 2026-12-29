@@ -131,6 +131,20 @@ class LayoutEvidenceTests(unittest.TestCase):
             "Layout diagnostic at LayoutReviewHost.swift:12",
         })
 
+    def test_split_diagnostics_keep_distinct_rejections_and_drop_observed_values(self):
+        categories = (
+            "split", "collapsed", "column", "scroll", "rawHeight", "missingBody", "bodyWidth",
+            "bodyHeight", "visibleHeight", "visibleWidth", "headingMissing", "headingMismatch",
+            "headingClipped", "extentMismatch", "ambiguous", "frameWidth", "frameHeight",
+            "transformedHeight", "viewportHeight", "viewportWidth", "clippedHeight", "clippedWidth",
+        )
+        lines = ["Layout stage: " + category for category in categories]
+        extras = ["Layout stage: rawHeight extra", "Layout stage: heading: arbitrary", "Layout stage: 384"]
+        output = io.StringIO()
+        with patch("sys.stdout", output):
+            review.diagnose("\n".join([*lines, *extras, *reversed(lines)]).encode())
+        self.assertEqual(output.getvalue().splitlines(), sorted(lines))
+
     def test_one_pass_from_the_layout_unit_bundle_is_required(self):
         test = {"nodeType": "Test Case", "nodeIdentifier": review.CASE, "result": "Passed"}
         bundle = {"nodeType": "Unit test bundle", "name": review.TARGET, "children": [test]}

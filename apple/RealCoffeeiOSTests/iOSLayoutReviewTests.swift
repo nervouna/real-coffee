@@ -63,7 +63,11 @@ private func expectLayout(
 }
 
 private enum VaultIssue: String {
-    case transition, selection, list, detail, viewport, content, overlap, inset, unstable
+    case transition, selection, list, overlap, inset, unstable
+    case transformedHeight, viewportWidth, viewportHeight, clippedWidth, clippedHeight
+    case split, collapsed, column, scroll, frameWidth, frameHeight, rawHeight
+    case missingBody, bodyWidth, bodyHeight, visibleHeight, visibleWidth, extentMismatch
+    case headingMissing, headingMismatch, headingClipped, ambiguous
 }
 
 private struct DetailGeometry {
@@ -72,19 +76,32 @@ private struct DetailGeometry {
     let adjusted: CGRect
     let content: CGRect
 
-    func issue(beside list: CGRect?) -> VaultIssue? {
-        guard frame.height > 400, frame.width > 320 else { return .detail }
-        guard content.height > 120 else { return .content }
-        guard let list else { return nil }
-        let viewport = frame.intersection(safe).intersection(adjusted)
-        guard viewport.height > 400, viewport.width > 320 else { return .viewport }
-        let visible = content.intersection(viewport)
-        guard visible.height > 120, visible.width > 320 else { return .content }
+    var viewport: CGRect { frame.intersection(safe).intersection(adjusted) }
+    var visible: CGRect { content.intersection(viewport) }
+
+    func issue(beside list: CGRect) -> VaultIssue? {
+        guard frame.height > 400 else { return .frameHeight }
+        guard frame.width > 320 else { return .frameWidth }
+        guard content.height > 120 else { return .bodyHeight }
+        guard content.width > 320 else { return .bodyWidth }
+        guard viewport.height > 400 else { return .viewportHeight }
+        guard viewport.width > 320 else { return .viewportWidth }
+        guard visible.height > 120 else { return .visibleHeight }
+        guard visible.width > 320 else { return .visibleWidth }
         guard list.minX < 100, list.width >= 300, list.height > 400 else { return .list }
         guard safe.minX >= 300, viewport.minX >= 300, list.maxX <= viewport.minX else { return .overlap }
         guard max(content.minX, adjusted.minX) >= list.maxX else { return .inset }
         return nil
     }
+}
+
+private func headingEvidence(
+    expected: String, titles: Set<String>, header: String?, aligned: Bool
+) -> VaultIssue? {
+    if !titles.isEmpty && titles != [expected] { return .headingMismatch }
+    if let header { return header == expected ? nil : .headingMismatch }
+    guard titles.contains(expected) else { return .headingMissing }
+    return aligned ? nil : .extentMismatch
 }
 
 private func verifySplitGeometry() throws {
@@ -103,8 +120,20 @@ private func verifySplitGeometry() throws {
     try expectLayout(extended.issue(beside: .null) == .list)
     try expectLayout(extended.issue(beside: sidebar.offsetBy(dx: 10, dy: 0)) == .overlap)
     try expectLayout(background.issue(beside: sidebar) == .inset && covered.issue(beside: sidebar) == .overlap)
-    try expectLayout(narrow.issue(beside: sidebar) == .viewport && short.issue(beside: sidebar) == .content)
-    try expectLayout(offscreen.issue(beside: sidebar) == .content)
+    try expectLayout(narrow.issue(beside: sidebar) == .viewportWidth && short.issue(beside: sidebar) == .bodyHeight)
+    try expectLayout(offscreen.issue(beside: sidebar) == .visibleHeight)
+    let misplaced = DetailGeometry(frame: full, safe: pane, adjusted: pane, content: body.offsetBy(dx: -384, dy: 0))
+    let clipped = DetailGeometry(frame: full, safe: pane, adjusted: pane, content: body.offsetBy(dx: 0, dy: -120))
+    let thin = DetailGeometry(frame: full, safe: pane, adjusted: pane, content: body.insetBy(dx: 164, dy: 0))
+    try expectLayout(misplaced.issue(beside: sidebar) == .visibleWidth)
+    try expectLayout(clipped.issue(beside: sidebar) == .visibleHeight)
+    try expectLayout(thin.issue(beside: sidebar) == .bodyWidth)
+    try expectLayout(headingEvidence(expected: "A", titles: ["A"], header: nil, aligned: true) == nil)
+    try expectLayout(headingEvidence(expected: "A", titles: [], header: "A", aligned: false) == nil)
+    try expectLayout(headingEvidence(expected: "A", titles: [], header: nil, aligned: true) == .headingMissing)
+    try expectLayout(headingEvidence(expected: "A", titles: ["A"], header: "B", aligned: true) == .headingMismatch)
+    try expectLayout(headingEvidence(expected: "A", titles: ["B"], header: "A", aligned: true) == .headingMismatch)
+    try expectLayout(headingEvidence(expected: "A", titles: ["A"], header: nil, aligned: false) == .extentMismatch)
 }
 
 @MainActor
@@ -451,79 +480,219 @@ private final class LayoutFixture {
     private func waitForVault(
         _ root: UIHostingController<iOSVaultListView>, model: VaultSplitViewModel, selected: FfiVaultItem? = nil
     ) async throws {
-        var pending = VaultIssue.unstable
+        var pending: Set<VaultIssue> = [.unstable]
         var ready = false
         for _ in 0..<40 {
             window.layoutIfNeeded()
-            if let issue = vaultIssue(root, model: model, selected: selected) {
-                pending = issue
+            let issues = vaultIssues(root, model: model, selected: selected)
+            if !issues.isEmpty {
+                pending = issues
                 ready = false
             } else if ready {
                 return
             } else {
-                pending = .unstable
+                pending = [.unstable]
                 ready = true
             }
             try await Task.sleep(for: .milliseconds(75))
         }
-        XCTFail("Layout stage: \(pending.rawValue)")
+        for stage in pending.map(\.rawValue).sorted() {
+            XCTFail("Layout stage: \(stage)")
+        }
         throw CancellationError()
     }
 
-    private func vaultIssue(
+    private func vaultIssues(
         _ root: UIHostingController<iOSVaultListView>, model: VaultSplitViewModel, selected: FfiVaultItem?
-    ) -> VaultIssue? {
-        guard window.rootViewController === root, root.viewIfLoaded?.window === window,
+    ) -> Set<VaultIssue> {
+        guard window.rootViewController === root, let loaded = root.viewIfLoaded, loaded.window === window,
               destination.phone || destination.scene.keyWindow === window,
               root.presentedViewController == nil, !transitioning(root),
               model.presentedEditorMode == nil, model.presentedLargeType(store: store) == nil
-        else { return .transition }
+        else { return [.transition] }
         guard root.rootView.store === store, root.rootView.splitViewModel === model,
               model.openVaultItemId == selected?.id, model.selectedItemId == selected?.id,
               model.selectedItem(in: store) == selected
-        else { return .selection }
+        else { return [.selection] }
         var sidebar: CGRect?
+        var detail = loaded
         if selected == nil || !destination.phone {
             let forms = views(UICollectionView.self, in: root.view).filter { $0.bounds.height > 300 }
             guard forms.count == 1, let list = forms.first, !list.isDecelerating,
                   rowCounts(in: list) == [1, items.count], visibleRowCounts(in: list) == [1, items.count]
-            else { return .list }
+            else { return [.list] }
             if !destination.phone {
                 let visible = safeFrame(list)
                 guard (320...490).contains(list.bounds.width), visible.width >= 300,
-                      visible.height > 400, visible.minX < 100 else { return .list }
+                      visible.height > 400, visible.minX < 100 else { return [.list] }
                 sidebar = visible
                 if let selected, let issue = rowIssue(selected, in: list, visible: visible, model: model) {
-                    return issue
+                    return [issue]
+                }
+                guard let split = splitContaining(list, in: root) else { return [.split] }
+                guard !split.isCollapsed else { return [.collapsed] }
+                let column = split.style == .unspecified ? split.viewControllers.last : split.viewController(for: .secondary)
+                guard let pane = column?.viewIfLoaded, pane.window === window, !pane.isHidden, pane.alpha > 0,
+                      !list.isDescendant(of: pane) else { return [.column] }
+                detail = pane
+            }
+        }
+        guard let selected else { return [] }
+        guard let access = iOSDetailAccess(store: store, splitViewModel: model, item: selected, showsVaultItem: true),
+              access.canReadFields, access.item == selected else { return [.selection] }
+        var rejected = Set<VaultIssue>()
+        var matches = 0
+        for scroll in views(UIScrollView.self, in: root.view) where !(scroll is UICollectionView) {
+            guard scroll.isDescendant(of: detail) else { continue }
+            let frame = scroll.convert(scroll.bounds, to: window).intersection(window.bounds)
+            guard frame.height > 400 else {
+                rejected.insert(.frameHeight)
+                continue
+            }
+            guard frame.width > 320 else {
+                rejected.insert(.frameWidth)
+                continue
+            }
+            guard scroll.contentSize.height > 120 else {
+                rejected.insert(.rawHeight)
+                continue
+            }
+            let origin = scroll.bounds.origin
+            let end = CGPoint(x: origin.x, y: origin.y + scroll.contentSize.height)
+            guard scroll.convert(end, to: window).y - scroll.convert(origin, to: window).y > 120 else {
+                rejected.insert(.transformedHeight)
+                continue
+            }
+            if let sidebar {
+                let issues = bodyIssues(in: scroll, frame: frame, sidebar: sidebar, item: selected)
+                if !issues.isEmpty {
+                    rejected.formUnion(issues)
+                    continue
+                }
+            }
+            matches += 1
+        }
+        if matches > 1 { rejected.insert(.ambiguous) }
+        if matches == 1 && rejected.isDisjoint(with: [.headingMismatch, .ambiguous]) { return [] }
+        return rejected.isEmpty ? [.scroll] : rejected
+    }
+
+    private func splitContaining(_ list: UIView, in controller: UIViewController) -> UISplitViewController? {
+        if let split = controller as? UISplitViewController { return split }
+        for child in controller.children {
+            guard let view = child.viewIfLoaded, list.isDescendant(of: view) else { continue }
+            if let split = splitContaining(list, in: child) { return split }
+        }
+        return nil
+    }
+
+    private func bodyIssues(
+        in scroll: UIScrollView, frame: CGRect, sidebar: CGRect, item: FfiVaultItem
+    ) -> Set<VaultIssue> {
+        let safe = safeFrame(scroll)
+        let adjusted = scroll.convert(scroll.bounds.inset(by: scroll.adjustedContentInset), to: window)
+        let titles = navigationTitles(for: scroll)
+        var issues = Set<VaultIssue>()
+        var bodies = scroll.subviews
+        while let body = bodies.popLast() {
+            guard body.window === window, !body.isHidden, body.alpha > 0, !(body is UIScrollView) else { continue }
+            let bounds = body.convert(body.bounds, to: window)
+            let geometry = DetailGeometry(frame: frame, safe: safe, adjusted: adjusted, content: bounds)
+            if let issue = geometry.issue(beside: sidebar) {
+                issues.insert(issue)
+            } else {
+                let visible = geometry.visible.intersection(safeFrame(body))
+                if visible.height <= 120 {
+                    issues.insert(.clippedHeight)
+                } else if visible.width <= 320 {
+                    issues.insert(.clippedWidth)
+                } else if let issue = headingIssue(
+                    in: body, visible: visible, item: item, titles: titles, height: scroll.contentSize.height
+                ) {
+                    issues.insert(issue)
+                    if issue == .headingMismatch || issue == .ambiguous { return issues }
+                } else {
+                    return []
+                }
+            }
+            bodies.append(contentsOf: body.subviews)
+        }
+        return issues.isEmpty ? [.missingBody] : issues
+    }
+
+    private func navigationTitles(for scroll: UIScrollView) -> Set<String> {
+        var titles = Set<String>()
+        var responder: UIResponder? = scroll
+        while let current = responder, !(current is UISplitViewController) {
+            if let controller = current as? UIViewController {
+                let navigation = (controller as? UINavigationController) ?? controller.navigationController
+                let top = navigation?.navigationBar.topItem
+                var candidates = [top?.title, (top?.titleView as? UILabel)?.text]
+                let stack: [UIViewController?] = [controller, navigation?.visibleViewController, navigation?.topViewController]
+                for active in stack {
+                    guard let active, let view = active.viewIfLoaded, scroll.isDescendant(of: view) else { continue }
+                    candidates.append(active.title)
+                    candidates.append(active.navigationItem.title)
+                }
+                for title in candidates {
+                    if let title, items.contains(where: { $0.name == title }) { titles.insert(title) }
+                }
+            }
+            responder = current.next
+        }
+        return titles
+    }
+
+    private func headingIssue(
+        in body: UIView, visible: CGRect, item: FfiVaultItem, titles: Set<String>, height: CGFloat
+    ) -> VaultIssue? {
+        var nodes: [NSObject] = [body]
+        var visited = Set<ObjectIdentifier>()
+        var header: String?
+        while let node = nodes.popLast() {
+            guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
+            guard visited.count <= 256 else { return .ambiguous }
+            if let view = node as? UIView {
+                guard view.isDescendant(of: body), view.window === window, !view.isHidden,
+                      view.alpha > 0, !view.accessibilityElementsHidden else { continue }
+                for child in view.subviews { nodes.append(child) }
+            }
+            if let (title, rect) = heading(in: node) {
+                guard !rect.isEmpty, visible.contains(rect), rect.minY < visible.minY + 120 else {
+                    return .headingClipped
+                }
+                guard title == item.name else { return .headingMismatch }
+                header = title
+            }
+            if let children = node.accessibilityElements, !children.isEmpty {
+                guard children.count <= 128 else { return .ambiguous }
+                nodes.append(contentsOf: children.compactMap { $0 as? NSObject })
+            } else if let children = node.automationElements, !children.isEmpty {
+                guard children.count <= 128 else { return .ambiguous }
+                nodes.append(contentsOf: children.compactMap { $0 as? NSObject })
+            } else {
+                let count = node.accessibilityElementCount()
+                if count > 0 && count != NSNotFound {
+                    guard count <= 128 else { return .ambiguous }
+                    for index in 0..<count {
+                        if let child = node.accessibilityElement(at: index) as? NSObject { nodes.append(child) }
+                    }
                 }
             }
         }
-        guard let selected else { return nil }
-        guard let access = iOSDetailAccess(store: store, splitViewModel: model, item: selected, showsVaultItem: true),
-              access.canReadFields, access.item == selected else { return .selection }
-        var pending = VaultIssue.detail
-        var matches = 0
-        for scroll in views(UIScrollView.self, in: root.view) where !(scroll is UICollectionView) {
-            let frame = scroll.convert(scroll.bounds, to: window).intersection(window.bounds)
-            guard frame.height > 400, frame.width > 320 else { continue }
-            guard scroll.contentSize.height > 120 else {
-                pending = .content
-                continue
-            }
-            let adjusted = scroll.bounds.inset(by: scroll.adjustedContentInset)
-            let content = CGRect(origin: .zero, size: scroll.contentSize)
-            let geometry = DetailGeometry(
-                frame: frame, safe: safeFrame(scroll), adjusted: scroll.convert(adjusted, to: window),
-                content: scroll.convert(content, to: window)
-            )
-            if let issue = geometry.issue(beside: sidebar) {
-                pending = issue
-            } else {
-                matches += 1
-            }
+        let aligned = abs(body.bounds.height - height) <= 1 / destination.scale
+        return headingEvidence(expected: item.name, titles: titles, header: header, aligned: aligned)
+    }
+
+    private func heading(in node: NSObject) -> (String, CGRect)? {
+        if let label = node as? UILabel, let title = label.text,
+           label.font.pointSize >= UIFont.preferredFont(forTextStyle: .title1).pointSize,
+           items.contains(where: { $0.name == title }) {
+            return (title, label.convert(label.bounds, to: window))
         }
-        if matches > 1 { return .unstable }
-        return matches == 1 ? nil : pending
+        guard node.accessibilityTraits.contains(.header), let title = node.accessibilityLabel,
+              items.contains(where: { $0.name == title }) else { return nil }
+        return (title, window.convert(node.accessibilityFrame, from: nil as UIWindow?))
     }
 
     private func rowIssue(
