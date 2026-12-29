@@ -23,6 +23,7 @@ ICON_CASE = "test_internal_icon_hit_and_fallback_with_downloads_disabled"
 CORE = (
     "pbkdf2_2fa_remember_refresh_crud_and_sync_contract",
     "argon2id_registration_sign_in_and_sync_roundtrip",
+    "folder_changes_preserve_items_on_independent_readback",
 )
 INTEROP = (
     "rc_core_writes_are_read_by_official_cli",

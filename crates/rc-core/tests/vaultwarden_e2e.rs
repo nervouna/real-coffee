@@ -790,3 +790,101 @@ async fn argon2id_registration_sign_in_and_sync_roundtrip() -> TestResult {
     assert_eq!(engine.list_all_items()?, Vec::new());
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires live local Vaultwarden container; run ./scripts/test-e2e.sh --core"]
+async fn folder_changes_preserve_items_on_independent_readback() -> TestResult {
+    let base = server_url()?;
+    if !base.is_loopback_http() {
+        return Err("folder check requires the disposable loopback server".into());
+    }
+    let email = unique_email("e2e-folder");
+    let password = SecretString::new(format!("F-{}!", unique_email("temporary")));
+    register_user(
+        &base,
+        &reqwest::Client::new(),
+        &email,
+        "Folder Fixture",
+        &password,
+        KdfConfig::Pbkdf2 {
+            iterations: 600_000,
+        },
+        None,
+    )
+    .await?;
+    let writer = VaultEngine::new(
+        VaultStorage::open_in_memory()?,
+        VaultwardenClient::new(base.clone())?,
+    )?;
+    let reader = VaultEngine::new(
+        VaultStorage::open_in_memory()?,
+        VaultwardenClient::new(base)?,
+    )?;
+    assert_eq!(
+        writer
+            .sign_in(&email, &password, &test_device("folder-writer"), None)
+            .await?,
+        SignInOutcome::Unlocked
+    );
+    let session = Some(writer.session_epoch()?);
+    let target = writer.create_folder("Shared name", session).await?;
+    let other = writer.create_folder("Shared name", session).await?;
+    assert_ne!(target.id, other.id);
+    let active = writer
+        .create_item(&build_sample_secure_note(Some(target.id.clone())), session)
+        .await?;
+    let trashed = writer
+        .create_item(&build_sample_secure_note(Some(target.id.clone())), session)
+        .await?;
+    writer.soft_delete_item(&trashed.id, session).await?;
+    let separate = writer
+        .create_item(&build_sample_secure_note(Some(other.id.clone())), session)
+        .await?;
+    let renamed = writer
+        .rename_folder(&target, "Renamed folder", session)
+        .await?;
+    assert_eq!(renamed.id, target.id);
+    assert_eq!(
+        reader
+            .sign_in(&email, &password, &test_device("folder-reader"), None)
+            .await?,
+        SignInOutcome::Unlocked
+    );
+    reader.sync().await?;
+    assert_eq!(reader.get_folder(&target.id)?.name, "Renamed folder");
+    assert_eq!(reader.get_folder(&other.id)?.name, "Shared name");
+    let mut expected = reader.storage().list_ciphers()?;
+    assert_eq!(expected.len(), 3);
+    for id in [active.id.as_str(), trashed.id.as_str()] {
+        let cipher = expected
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or("missing test item")?;
+        assert_eq!(cipher.folder_id.as_ref(), Some(&target.id));
+        assert_eq!(cipher.deleted_date.is_some(), id == trashed.id);
+        cipher.folder_id = None;
+    }
+    assert_eq!(
+        reader.get_item(&separate.id)?.folder_id.as_ref(),
+        Some(&other.id)
+    );
+    writer.delete_folder(&renamed, session).await?;
+    reader.sync().await?;
+    assert_eq!(reader.list_folders()?.len(), 1);
+    assert_eq!(reader.get_folder(&other.id)?.name, "Shared name");
+    assert!(matches!(
+        reader.get_folder(&target.id),
+        Err(CoreError::NotFound(_))
+    ));
+    assert_eq!(reader.list_items()?.len(), 2);
+    assert_eq!(reader.list_deleted_items()?.len(), 1);
+    let saved = reader.storage().list_ciphers()?;
+    assert_eq!(saved.len(), expected.len());
+    for item in expected {
+        assert!(
+            saved.contains(&item),
+            "item changed beyond its folder association"
+        );
+    }
+    Ok(())
+}

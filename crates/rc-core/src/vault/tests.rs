@@ -21,6 +21,8 @@ use std::time::Instant;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+mod folders;
+
 static VAULT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempVaultDir {

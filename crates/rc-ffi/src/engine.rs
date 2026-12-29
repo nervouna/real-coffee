@@ -374,6 +374,31 @@ impl FfiVaultEngine {
         Ok(FfiVaultFolder::from(&created))
     }
 
+    pub fn rename_folder(
+        &self,
+        folder: FfiVaultFolder,
+        name: String,
+        expected_epoch: Option<u64>,
+    ) -> Result<FfiVaultFolder, FfiError> {
+        let renamed = self.block_on(self.engine.rename_folder(
+            &folder.into(),
+            &name,
+            expected_epoch.map(SessionEpoch::from),
+        ))?;
+        Ok(FfiVaultFolder::from(&renamed))
+    }
+
+    pub fn delete_folder(
+        &self,
+        folder: FfiVaultFolder,
+        expected_epoch: Option<u64>,
+    ) -> Result<(), FfiError> {
+        self.block_on(
+            self.engine
+                .delete_folder(&folder.into(), expected_epoch.map(SessionEpoch::from)),
+        )
+    }
+
     pub fn attach_session(&self, tokens: FfiSessionTokens) -> Result<(), FfiError> {
         if tokens.access_token.trim().is_empty() {
             return Err(FfiError::InvalidInput {
