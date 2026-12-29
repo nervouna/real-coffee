@@ -18,7 +18,8 @@ from pathlib import Path
 from unittest import mock
 
 import apple_live as live
-import ios_website_icons as icons
+import ios_website_icons
+import website_icons as icons
 
 
 class AdmissionProbe:
@@ -914,8 +915,8 @@ class OnDemandGatewayTests(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, environment),
             mock.patch.object(self.server, "fileno", return_value=83),
-            mock.patch("ios_website_icons.tempfile.TemporaryFile", return_value=io.BytesIO()),
-            mock.patch("ios_website_icons.subprocess.Popen") as launch,
+            mock.patch("website_icons.tempfile.TemporaryFile", return_value=io.BytesIO()),
+            mock.patch("website_icons.subprocess.Popen") as launch,
             mock.patch("apple_live.serving", side_effect=serving) as serve,
             mock.patch("apple_live.wait_client", return_value=0) as wait,
             mock.patch("apple_live.health") as health,
@@ -923,7 +924,7 @@ class OnDemandGatewayTests(unittest.TestCase):
             self.assertRaises(live.IsolationError),
         ):
             launch.return_value.__enter__.return_value.returncode = 0
-            icons.run_case(self.server, "private", Path("private"), "private")
+            icons.run_case(icons.IOS, self.server, Path("private"), b"private", ["xcodebuild", "test"])
         serve.assert_called_once_with(self.server)
         wait.assert_called_once_with(launch.return_value.__enter__.return_value, self.server.failed)
         health.assert_not_called()
@@ -934,8 +935,8 @@ class OnDemandGatewayTests(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, environment),
             mock.patch.object(self.server, "fileno", return_value=83),
-            mock.patch("ios_website_icons.tempfile.TemporaryFile", return_value=io.BytesIO()),
-            mock.patch("ios_website_icons.subprocess.Popen") as launch,
+            mock.patch("website_icons.tempfile.TemporaryFile", return_value=io.BytesIO()),
+            mock.patch("website_icons.subprocess.Popen") as launch,
             mock.patch("apple_live.serving", side_effect=OSError("private")),
             mock.patch("apple_live.drain_client") as drain,
             mock.patch("apple_live.wait_client") as wait,
@@ -943,7 +944,7 @@ class OnDemandGatewayTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
             self.assertRaises(OSError),
         ):
-            icons.run_case(self.server, "private", Path("private"), "private")
+            icons.run_case(icons.IOS, self.server, Path("private"), b"private", ["xcodebuild", "test"])
         launch.assert_called_once()
         drain.assert_called_once_with(launch.return_value.__enter__.return_value)
         wait.assert_not_called()
@@ -1013,20 +1014,20 @@ class IconDiagnosticsTests(unittest.TestCase):
     def test_an_unrelated_assertion_does_not_classify_a_build_error(self):
         output = io.BytesIO(b"iOSWebsiteIconTests.swift:12:34: error: private\nprivate XCTest XCTAssertTrue\n")
         with contextlib.redirect_stdout(io.StringIO()) as console:
-            icons.diagnose_client(output)
+            icons.diagnose_client(icons.IOS, output)
         self.assertEqual(console.getvalue().splitlines(), ["Icon diagnostic at iOSWebsiteIconTests.swift:12"])
 
     def test_attachment_export_failure_reports_only_the_phases_reached(self):
-        case = {"nodeType": "Test Case", "nodeIdentifier": icons.CASE, "result": "Passed"}
-        bundle = {"nodeType": "Unit test bundle", "name": icons.TARGET, "children": [case]}
+        case = {"nodeType": "Test Case", "nodeIdentifier": icons.IOS.case, "result": "Passed"}
+        bundle = {"nodeType": "Unit test bundle", "name": icons.IOS.target, "children": [case]}
         error = subprocess.CalledProcessError(1, "private", stderr=b"private")
         with (
             mock.patch("ios_website_icons.ios.verified_tests", return_value=[bundle]),
-            mock.patch("ios_website_icons.subprocess.run", side_effect=error),
+            mock.patch("website_icons.subprocess.run", side_effect=error),
             contextlib.redirect_stdout(io.StringIO()) as console,
             self.assertRaises(subprocess.CalledProcessError),
         ):
-            icons.export(Path("private"), None, "private", "private")
+            ios_website_icons.export(Path("private"), None, "private", "private")
         self.assertEqual(console.getvalue().splitlines(), [
             "Icon phase xcresult-destination",
             "Icon phase xcresult-case",
@@ -1034,34 +1035,40 @@ class IconDiagnosticsTests(unittest.TestCase):
         ])
 
     def test_icon_client_failure_reports_only_bounded_tail_diagnostics_and_preserves_status(self):
+        for review, message in ((icons.IOS, "Missing live response"), (icons.MAC, "Missing live icon response")):
+            with self.subTest(suite=review.suite):
+                self.assert_client_failure(review, message)
+
+    def assert_client_failure(self, review, message):
         server = mock.Mock()
         server.stopping.return_value = False
         server.server_address = (live.HOST, 12345)
-        output = io.BytesIO(
-            b"private" * 100 + b"\n/private/iOSWebsiteIconTests.swift:228: error: XCTFail - Missing live response\n"
-            b"iOSWebsiteIconTests.swift:12345: error: private\n"
-        )
         client = mock.MagicMock()
         client.__enter__.return_value.returncode = -signal.SIGTERM
         environment = dict.fromkeys(("HOME", "PATH", "TMPDIR", "DEVELOPER_DIR"), "private")
+        output = io.BytesIO(
+            b"** BUILD FAILED **" + b"private" * 100
+            + f"\n/private/{review.suite}.swift:228: error: XCTFail - {message}\n".encode()
+            + f"{review.suite}.swift:12345: error: private\n".encode()
+        )
         with (
             mock.patch.dict(os.environ, environment),
             mock.patch.object(icons, "DIAGNOSTIC_LIMIT", 192),
-            mock.patch("ios_website_icons.tempfile.TemporaryFile", return_value=output),
-            mock.patch("ios_website_icons.subprocess.Popen", return_value=client),
+            mock.patch("website_icons.tempfile.TemporaryFile", return_value=output),
+            mock.patch("website_icons.subprocess.Popen", return_value=client),
             mock.patch("apple_live.wait_client", return_value=1),
             mock.patch("apple_live.serving", return_value=contextlib.nullcontext()),
             contextlib.redirect_stdout(io.StringIO()) as console,
             self.assertRaises(SystemExit) as exit_status,
         ):
-            icons.run_case(server, "private", Path("private"), "private")
+            icons.run_case(review, server, Path("private"), b"private", ["xcodebuild", "test"])
         self.assertEqual(exit_status.exception.code, 1)
         self.assertEqual(console.getvalue().splitlines(), [
             "Icon phase client",
             "Icon client exit -15 status 1",
             "Icon diagnostic fixture-assertion",
             "Icon diagnostic missing-response",
-            "Icon diagnostic at iOSWebsiteIconTests.swift:228",
+            f"Icon diagnostic at {review.suite}.swift:228",
         ])
 
 
@@ -1073,10 +1080,10 @@ class IconFixtureTests(unittest.TestCase):
             ["xcodebuild", "test", "-only-testing:other"],
             ["xcodebuild", "test", "-skip-testing:other"],
         ):
-            with mock.patch("ios_website_icons.ios.app_command", return_value=base):
+            for review in (icons.IOS, icons.MAC):
                 for action in ("build-for-testing", "test-without-building"):
                     with self.assertRaises(live.IsolationError):
-                        icons.fixture_command(action, "private")
+                        icons.fixture_command(review, action, base)
 
     def test_one_build_precedes_two_short_lived_servers_and_shutdown_precedes_release(self):
         events = []
@@ -1094,7 +1101,8 @@ class IconFixtureTests(unittest.TestCase):
             yield server
             events.append("close")
 
-        def invoke(command, root, env, *, pass_fds, failed, on_launch=None):
+        def invoke(review, command, root, env, *, pass_fds, failed, on_launch=None):
+            self.assertEqual(review, icons.IOS)
             commands.append(command)
             events.append(command[1])
             if command[1] == "build-for-testing":
@@ -1119,17 +1127,17 @@ class IconFixtureTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             mock.patch.dict(os.environ, environment),
             mock.patch("ios_website_icons.ios.simctl", simulator),
-            mock.patch("ios_website_icons.fixture_server", serve),
-            mock.patch("ios_website_icons.run_xcode", invoke),
+            mock.patch("website_icons.seeded_server", serve),
+            mock.patch("website_icons.run_xcode", invoke),
             mock.patch("apple_live.serving", side_effect=lambda server: contextlib.nullcontext()) as serving,
             mock.patch("ios_website_icons.hosted.report"),
             mock.patch("apple_live.health") as health,
             mock.patch("ios_website_icons.export") as export,
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            for model in (icons.ios.PRIMARY_MODEL, icons.TABLET):
+            for model in (icons.ios.PRIMARY_MODEL, ios_website_icons.TABLET):
                 device = {"name": model, "udid": model}
-                icons.exercise(Path(directory) / "private", device, None, b"icon")
+                ios_website_icons.exercise(Path(directory) / "private", device, None, b"icon")
         self.assertEqual(events, [
             "bootstatus", "build-for-testing", "open", "test-without-building", "shutdown", "close",
             "bootstatus", "open", "test-without-building", "shutdown", "close",
@@ -1137,14 +1145,14 @@ class IconFixtureTests(unittest.TestCase):
         self.assertEqual(health.call_count, 2)
         self.assertEqual(serving.call_count, 2)
         self.assertEqual(export.call_count, 2)
-        models = (icons.ios.PRIMARY_MODEL, icons.ios.PRIMARY_MODEL, icons.TABLET)
+        models = (icons.ios.PRIMARY_MODEL, icons.ios.PRIMARY_MODEL, ios_website_icons.TABLET)
         for command, model in zip(commands, models, strict=True):
             self.assertEqual(command[command.index("-destination") + 1], f"id={model}")
             self.assertEqual(command[command.index("-derivedDataPath") + 1], icons.ios.DERIVED_DATA)
             self.assertIn("CODE_SIGNING_ALLOWED=NO", command)
             self.assertIn("SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG WEBSITE_ICON_REVIEW", command)
             selected = [arg for arg in command if str(arg).startswith("-only-testing")]
-            self.assertEqual(selected, [f"-only-testing:{icons.TARGET}/{icons.CASE.removesuffix('()')}"])
+            self.assertEqual(selected, [f"-only-testing:{icons.IOS.target}/{icons.IOS.case.removesuffix('()')}"])
 
     def test_failed_build_shuts_down_without_starting_a_server_or_exporting(self):
         device = {"name": icons.ios.PRIMARY_MODEL, "udid": "private"}
@@ -1153,16 +1161,16 @@ class IconFixtureTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             mock.patch.dict(os.environ, environment),
             mock.patch("ios_website_icons.ios.simctl") as simulator,
-            mock.patch("ios_website_icons.fixture_server") as serve,
+            mock.patch("website_icons.seeded_server") as serve,
             mock.patch("ios_website_icons.hosted.report"),
             mock.patch("ios_website_icons.export") as export,
-            mock.patch("ios_website_icons.subprocess.Popen") as launch,
+            mock.patch("website_icons.subprocess.Popen") as launch,
             mock.patch("apple_live.wait_client", return_value=65),
             contextlib.redirect_stdout(io.StringIO()),
             self.assertRaises(SystemExit) as exit_status,
         ):
             launch.return_value.__enter__.return_value.returncode = 65
-            icons.exercise(Path(directory) / "private", device, None, b"icon")
+            ios_website_icons.exercise(Path(directory) / "private", device, None, b"icon")
         self.assertEqual(exit_status.exception.code, 65)
         self.assertEqual([call.args[0] for call in simulator.call_args_list], ["bootstatus", "shutdown"])
         launch.assert_called_once()

@@ -69,6 +69,7 @@ struct SettingsView: View {
     private var generalTab: some View {
         Form {
             Toggle("Hide empty categories", isOn: $splitViewModel.hidesEmptyCategories)
+            Toggle("Show website icons", isOn: $store.showWebsiteIcons)
             Picker("Clear concealed clipboard after", selection: $store.clipboardClearTimeoutSeconds) {
                 Text("15 seconds").tag(TimeInterval(15))
                 Text("30 seconds").tag(TimeInterval(30))

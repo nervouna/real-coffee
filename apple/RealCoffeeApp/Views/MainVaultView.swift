@@ -229,14 +229,7 @@ struct MainVaultView: View {
                     )
                 )
             } else {
-                List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { item in
-                    VaultItemRow(item: item)
-                    .tag(item.id)
-                }
-                .listStyle(.inset)
-                .onChange(of: splitViewModel.selectedItemId) { _, _ in
-                    store.recordUserActivity()
-                }
+                VaultItemList(store: store, splitViewModel: splitViewModel, displayed: displayed)
             }
 
             Divider()
@@ -363,12 +356,30 @@ struct ContentColumnPlaceholder: View {
     }
 }
 
+struct VaultItemList: View {
+    let store: VaultStore
+    @Bindable var splitViewModel: VaultSplitViewModel
+    let displayed: [FfiVaultItem]
+
+    var body: some View {
+        List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { item in
+            VaultItemRow(store: store, item: item)
+                .tag(item.id)
+        }
+        .listStyle(.inset)
+        .onChange(of: splitViewModel.selectedItemId) { _, _ in
+            store.recordUserActivity()
+        }
+    }
+}
+
 private struct VaultItemRow: View {
+    let store: VaultStore
     let item: FfiVaultItem
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: iconName)
+            VaultItemIcon(store: store, item: item)
                 .font(.title3)
                 .foregroundStyle(.tint)
                 .frame(width: 24)
@@ -394,10 +405,6 @@ private struct VaultItemRow: View {
             return false
         }
         return !totp.isEmpty
-    }
-
-    private var iconName: String {
-        ApiCredentialPresentation.systemImage(of: item)
     }
 
     private var subtitle: String? {
