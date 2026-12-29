@@ -170,6 +170,7 @@ class AppleLiveTests(unittest.TestCase):
                 mock.patch("apple_live.listener", wraps=live.listener) as lookup,
                 mock.patch("apple_live.connect_backend", side_effect=pause_before_connect) as dial,
                 mock.patch("apple_live.verify_connection", wraps=live.verify_connection) as verify,
+                mock.patch("apple_live.verify_local_connection", wraps=live.verify_local_connection) as local,
                 mock.patch.object(live.Relay, "forward", autospec=True, side_effect=live.Relay.forward) as forward,
             ):
                 try:
@@ -197,6 +198,7 @@ class AppleLiveTests(unittest.TestCase):
                 lookup.assert_called_once_with(server.child, 0)
                 dial.assert_called_once_with(server.endpoint[1])
                 verify.assert_called_once()
+                local.assert_not_called()
                 forward.assert_not_called()
                 verified.set()
             return 0, passing_output()
@@ -265,11 +267,11 @@ class AppleLiveTests(unittest.TestCase):
                     mock.patch("apple_live.time", wraps=time) as clock,
                 ):
                     with self.assertRaises(live.IsolationError):
-                        live.verify_connection(server, (live.HOST, 12345))
+                        live.verify_child_connection(server, (live.HOST, 12345))
                     lookup.assert_called_once_with(server.child, "ESTABLISHED")
                     clock.sleep.assert_not_called()
             with mock.patch("apple_live.sockets", return_value=[other, expected]):
-                live.verify_connection(server, (live.HOST, 12345))
+                live.verify_child_connection(server, (live.HOST, 12345))
             live.health(server)
 
     def test_missing_proof_closes_the_stream_before_releasing_admission(self):
@@ -652,6 +654,131 @@ def passing_output():
     return "\n".join(lines)
 
 
+class GatewayDescriptorTests(unittest.TestCase):
+    def setUp(self):
+        with mock.patch("apple_live.socketserver.ThreadingTCPServer.__init__", return_value=None):
+            self.server = live.Gateway((live.HOST, 0))
+        self.server.child = mock.Mock()
+        self.server.child.poll.return_value = None
+        self.server.endpoint = (live.HOST, 12345)
+        self.stream = mock.Mock(spec=socket.socket)
+        self.stream.family = socket.AF_INET
+        self.stream.type = socket.SOCK_STREAM
+        self.stream.fileno.return_value = 83
+        self.stream.getsockname.return_value = (live.HOST, 12346)
+        self.stream.getpeername.return_value = self.server.endpoint
+        self.local = f"{live.HOST}:12346->{live.HOST}:12345"
+        self.remote = f"{live.HOST}:12345->{live.HOST}:12346"
+        self.record = f"p{os.getpid()}\nf83\ntIPv4\nPTCP\nn{self.local}\nTST=ESTABLISHED\n"
+
+    def test_both_exact_legs_are_required_in_order_before_admission(self):
+        def established(child, state):
+            inspect.assert_called_once_with(
+                ["/usr/sbin/lsof", "-nP", "-a", "-p", str(os.getpid()), "-d", "83",
+                 "-i4TCP", "-sTCP:ESTABLISHED", "-FpftPnT", "-Ts"],
+                capture_output=True, text=True, timeout=5,
+            )
+            return [self.remote]
+
+        result = subprocess.CompletedProcess([], 0, self.record, "")
+        with (
+            mock.patch("apple_live.listener", return_value=self.server.endpoint) as listener,
+            mock.patch("apple_live.connect_backend", return_value=contextlib.closing(self.stream)) as dial,
+            mock.patch("apple_live.subprocess.run", return_value=result) as inspect,
+            mock.patch("apple_live.sockets", side_effect=established) as child_proof,
+            self.server.admit() as stream,
+        ):
+            self.assertIs(stream, self.stream)
+            listener.assert_called_once_with(self.server.child, 0)
+            dial.assert_called_once_with(self.server.endpoint[1])
+            child_proof.assert_called_once_with(self.server.child, "ESTABLISHED")
+            stream.sendall.assert_not_called()
+        self.stream.close.assert_called_once()
+        self.assertFalse(self.server.failed.is_set())
+
+    def test_incomplete_ambiguous_or_reversed_local_descriptors_are_rejected(self):
+        pid = os.getpid()
+        for index, record in enumerate((
+            "", self.record * 2, self.record + "f84\n", self.record + f"p{pid}\n",
+            self.record.replace(f"p{pid}", f"p{pid + 1}"),
+            self.record.replace("f83", "f84"),
+            self.record.replace("tIPv4", "tIPv6"),
+            self.record.replace("PTCP", "PUDP"),
+            self.record.replace(self.local, self.remote),
+            self.record.replace("12345", "12347"),
+            self.record.replace("12346", "12347"),
+            self.record.replace(live.HOST, "127.0.0.2"),
+            self.record.replace("ESTABLISHED", "LISTEN"),
+            self.record.replace("TST=ESTABLISHED\n", ""),
+            self.record + f"n{self.local}\n",
+        )):
+            result = subprocess.CompletedProcess([], 0, record, "")
+            with self.subTest(index=index), mock.patch("apple_live.subprocess.run", return_value=result) as inspect:
+                with self.assertRaises(live.IsolationError):
+                    live.verify_local_connection(self.stream, self.server.endpoint)
+                inspect.assert_called_once()
+
+    def test_changed_descriptor_invalidates_an_otherwise_exact_snapshot(self):
+        self.stream.fileno.side_effect = [83, 84]
+        result = subprocess.CompletedProcess([], 0, self.record, "")
+        with (
+            mock.patch("apple_live.subprocess.run", return_value=result) as inspect,
+            mock.patch("apple_live.sockets") as child_proof,
+            self.assertRaises(live.IsolationError),
+        ):
+            live.verify_connection(self.server, self.stream)
+        inspect.assert_called_once()
+        child_proof.assert_not_called()
+        self.stream.sendall.assert_not_called()
+
+    def test_wrong_socket_kind_and_unowned_descriptors_never_trigger_inspection(self):
+        for family, kind, fd in (
+            (socket.AF_INET6, socket.SOCK_STREAM, 83),
+            (socket.AF_INET, socket.SOCK_DGRAM, 83),
+            (socket.AF_INET, socket.SOCK_STREAM, 2),
+            (socket.AF_INET, socket.SOCK_STREAM, -1),
+        ):
+            self.stream.family = family
+            self.stream.type = kind
+            self.stream.fileno.return_value = fd
+            with mock.patch("apple_live.subprocess.run") as inspect:
+                with self.assertRaises(live.IsolationError):
+                    live.verify_local_connection(self.stream, self.server.endpoint)
+                inspect.assert_not_called()
+
+    def test_unavailable_local_proof_closes_before_unlock_without_child_lookup_or_forwarding(self):
+        probe = AdmissionProbe(self.server)
+        failure = subprocess.CompletedProcess([], 1, self.record, "private")
+        with (
+            mock.patch.object(self.server, "admission", probe),
+            mock.patch("apple_live.listener", return_value=self.server.endpoint),
+            mock.patch("apple_live.connect_backend", return_value=contextlib.closing(self.stream)) as dial,
+            mock.patch("apple_live.subprocess.run", return_value=failure) as inspect,
+            mock.patch("apple_live.sockets") as child_proof,
+            mock.patch.object(live.Relay, "forward") as forward,
+            self.assertRaises(live.IsolationError),
+        ):
+            self.stream.close.side_effect = lambda: self.assertTrue(probe.lock.locked())
+            live.Relay(mock.Mock(), None, self.server)
+        dial.assert_called_once_with(self.server.endpoint[1])
+        inspect.assert_called_once()
+        self.stream.close.assert_called_once()
+        self.stream.sendall.assert_not_called()
+        forward.assert_not_called()
+        child_proof.assert_not_called()
+        self.assertEqual(probe.releases, [True])
+        self.assertEqual(self.server.failure_phase, "gateway-descriptor")
+
+    def test_child_exit_during_local_proof_stops_before_any_child_inspection(self):
+        self.server.child.poll.side_effect = [None, 0]
+        result = subprocess.CompletedProcess([], 0, self.record, "")
+        with mock.patch("apple_live.subprocess.run", return_value=result) as inspect:
+            with self.assertRaises(live.IsolationError):
+                live.verify_connection(self.server, self.stream)
+            inspect.assert_called_once()
+        self.stream.sendall.assert_not_called()
+
+
 class IconDiagnosticsTests(unittest.TestCase):
     def gateway(self):
         with mock.patch("apple_live.socketserver.ThreadingTCPServer.__init__", return_value=None):
@@ -673,7 +800,7 @@ class IconDiagnosticsTests(unittest.TestCase):
                 mock.patch("apple_live.sockets", side_effect=[result]) as lookup,
             ):
                 with self.assertRaises(error):
-                    live.verify_connection(server, (live.HOST, 12346))
+                    live.verify_child_connection(server, (live.HOST, 12346))
                 lookup.assert_called_once_with(server.child, "ESTABLISHED")
                 self.assertEqual(server.admission_phase, label)
 

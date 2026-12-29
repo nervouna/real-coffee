@@ -99,7 +99,33 @@ def listener(child, timeout):
         time.sleep(0.1)
 
 
-def verify_connection(server, client):
+def verify_local_connection(stream, endpoint):
+    fd = stream.fileno()
+    if fd < 3 or stream.family != socket.AF_INET or stream.type != socket.SOCK_STREAM:
+        raise IsolationError
+    client = stream.getsockname()
+    if client[0] != HOST or not 1024 <= client[1] <= 65535:
+        raise IsolationError
+    if endpoint[0] != HOST or not 1 <= endpoint[1] <= 65535 or endpoint == client:
+        raise IsolationError
+    pid = os.getpid()
+    result = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-d", str(fd),
+         "-i4TCP", "-sTCP:ESTABLISHED", "-FpftPnT", "-Ts"],
+        capture_output=True, text=True, timeout=5,
+    )
+    fields = result.stdout.splitlines()
+    if result.returncode or result.stderr or fields[:2] != [f"p{pid}", f"f{fd}"]:
+        raise IsolationError
+    name = f"n{HOST}:{client[1]}->{HOST}:{endpoint[1]}"
+    if sorted(fields[2:]) != sorted(["tIPv4", "PTCP", name, "TST=ESTABLISHED"]):
+        raise IsolationError
+    if stream.fileno() != fd or stream.getsockname() != client or stream.getpeername() != endpoint:
+        raise IsolationError
+    return client
+
+
+def verify_child_connection(server, client):
     server.require_open()
     expected = f"{HOST}:{server.endpoint[1]}->{HOST}:{client[1]}"
     if client[0] != HOST:
@@ -124,6 +150,20 @@ def verify_connection(server, client):
         raise IsolationError
 
 
+def verify_connection(server, stream):
+    server.require_open()
+    if server.child.poll() is not None:
+        server.admission_phase = "connection-exited"
+        raise IsolationError
+    server.admission_phase = "gateway-descriptor"
+    endpoint = server.endpoint
+    client = verify_local_connection(stream, endpoint)
+    if server.endpoint != endpoint:
+        raise IsolationError
+    server.admission_phase = "connection-proof"
+    verify_child_connection(server, client)
+
+
 @contextlib.contextmanager
 def connect_backend(port):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as stream:
@@ -146,7 +186,7 @@ def verified_stream(server):
         if stream.getpeername() != endpoint or server.endpoint != endpoint:
             raise IsolationError
         server.admission_phase = "connection-proof"
-        verify_connection(server, stream.getsockname())
+        verify_connection(server, stream)
         yield stream
 
 
