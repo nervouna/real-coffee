@@ -1,0 +1,66 @@
+include: project.yml
+name: VaultMenu
+targets:
+  VaultMenuHost:
+    type: application
+    platform: macOS
+    sources:
+      - path: VaultMenuHost
+      - path: RealCoffeeAppTests/TestSupport.swift
+      - path: RealCoffeeApp/ViewModels/ApiCredentialPresentation.swift
+      - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
+      - path: RealCoffeeApp/ViewModels/EnvironmentNote.swift
+      - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift
+      - path: RealCoffeeApp/ViewModels/ItemEditorViewModel.swift
+      - path: RealCoffeeApp/ViewModels/LargeTypeField.swift
+      - path: RealCoffeeApp/ViewModels/VaultMenuContext.swift
+      - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
+      - path: RealCoffeeApp/Views/EnvironmentNoteSection.swift
+      - path: RealCoffeeApp/Views/GeneratorView.swift
+      - path: RealCoffeeApp/Views/ItemDetailView.swift
+      - path: RealCoffeeApp/Views/ItemEditorSheet.swift
+      - path: RealCoffeeApp/Views/MainVaultView.swift
+      - path: RealCoffeeApp/Views/MoveToTrashConfirmation.swift
+      - path: RealCoffeeApp/Views/RomanOnlyInput.swift
+      - path: RealCoffeeApp/Views/VaultCommands.swift
+      - path: RealCoffeeApp/Views/VaultItemIcon.swift
+      - path: RealCoffeeApp/Views/VaultRowLabel.swift
+      - path: RealCoffeeApp/Views/WatchtowerView.swift
+    dependencies:
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT).vault-menu
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Real Coffee
+  VaultMenuUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources:
+      - path: VaultMenuUITests
+      - path: VaultMenuHost/MenuEvidence.swift
+    dependencies:
+      - target: VaultMenuHost
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RC_MACOS_BUNDLE_ID_ROOT).vault-menu.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  VaultMenu:
+    build:
+      targets:
+        VaultMenuHost: all
+        VaultMenuUITests: [test]
+    test:
+      targets:
+        - VaultMenuUITests
+      environmentVariables:
+        GITHUB_ACTIONS: "${GITHUB_ACTIONS}"
+        GITHUB_REPOSITORY: "${GITHUB_REPOSITORY}"
+        GITHUB_JOB: "${GITHUB_JOB}"
+        GITHUB_HEAD_REF: "${GITHUB_HEAD_REF}"
+        RUNNER_ENVIRONMENT: "${RUNNER_ENVIRONMENT}"
+        RUNNER_TEMP: "${RUNNER_TEMP}"
+        RUNNER_OS: "${RUNNER_OS}"
+        RC_VAULT_MENU_INPUT: "${RC_VAULT_MENU_INPUT}"
+        RC_VAULT_MENU_DIRECTORY: "${RC_VAULT_MENU_DIRECTORY}"

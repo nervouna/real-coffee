@@ -5,6 +5,13 @@ struct MainVaultView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     @FocusState private var isSearchFocused: Bool
+    @State private var menuState = VaultMenuState()
+
+    private var menu: VaultMenuContext {
+        VaultMenuContext(store: store, model: splitViewModel, state: menuState) { [weak menuState] in
+            menuState?.mainWindowFocused == true
+        }
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -14,6 +21,13 @@ struct MainVaultView: View {
         } detail: {
             detailColumn
         }
+        .background {
+            VaultWindowMarker(marker: menuState.marker)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .focusedSceneValue(\.vaultMenu, menu)
+        .modifier(VaultMenuConfirmation(menu: menu))
         .onAppear {
             splitViewModel.refreshUsageSnapshot(in: store)
         }
@@ -23,57 +37,22 @@ struct MainVaultView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
-                    Button {
-                        splitViewModel.presentedEditorMode = .create(.login)
-                    } label: {
-                        Label("Login", systemImage: "person.badge.key")
-                        .labelStyle(.titleAndIcon)
-                    }
-                    Button {
-                        splitViewModel.presentedEditorMode = .createApiCredential
-                    } label: {
-                        Label("API Credential", systemImage: "key.horizontal")
-                        .labelStyle(.titleAndIcon)
-                    }
-                    Button {
-                        splitViewModel.presentedEditorMode = .create(.card)
-                    } label: {
-                        Label("Card", systemImage: "creditcard")
-                        .labelStyle(.titleAndIcon)
-                    }
-                    Button {
-                        splitViewModel.presentedEditorMode = .create(.identity)
-                    } label: {
-                        Label("Identity", systemImage: "person.text.rectangle")
-                        .labelStyle(.titleAndIcon)
-                    }
-                    Button {
-                        splitViewModel.presentedEditorMode = .create(.secureNote)
-                    } label: {
-                        Label("Secure Note", systemImage: "note.text")
-                        .labelStyle(.titleAndIcon)
-                    }
-                    Button {
-                        splitViewModel.presentedEditorMode = .create(.sshKey)
-                    } label: {
-                        Label("SSH Key", systemImage: "terminal.fill")
-                        .labelStyle(.titleAndIcon)
-                    }
+                    NewVaultItems(menu: menu)
                 } label: {
                     Label("New Item", systemImage: "plus")
                 }
+                .accessibilityIdentifier("VaultNewItem")
 
                 Button {
-                    splitViewModel.isGeneratorPresented = true
+                    menu.openGenerator()
                 } label: {
                     Label("Generator", systemImage: "wand.and.stars")
                 }
                 .help("Open Password & Passphrase Generator")
 
                 Button {
-                    Task {
-                        await splitViewModel.sync(store: store)
-                    }
+                    let context = menu
+                    Task { await context.sync() }
                 } label: {
                     Label("Sync", systemImage: "arrow.triangle.2.circlepath")
                 }
@@ -81,9 +60,8 @@ struct MainVaultView: View {
                 .help("Sync Vault")
 
                 Button {
-                    Task {
-                        try? await store.lock()
-                    }
+                    let context = menu
+                    Task { await context.lock() }
                 } label: {
                     Label("Lock", systemImage: "lock.fill")
                 }
@@ -102,6 +80,8 @@ struct MainVaultView: View {
                 mode: mode,
                 initialFolderId: activeFolderId
             ) { saved in
+                guard splitViewModel.presentedEditorMode?.draft === mode.draft,
+                      store.itemVersion(matching: saved) != nil else { return }
                 splitViewModel.selectedItemId = saved.id
             }
         }
@@ -117,14 +97,9 @@ struct MainVaultView: View {
     private var sidebar: some View {
         List(selection: $splitViewModel.selectedSection) {
             Section("Vault") {
-                sidebarRow(.allItems, title: "All Items", systemImage: "tray.full")
-                sidebarRow(.favorites, title: "Favorites", systemImage: "star")
-                sidebarRow(.logins, title: "Logins", systemImage: "person.badge.key")
-                sidebarRow(.apiCredentials, title: "API Credentials", systemImage: "key.horizontal")
-                sidebarRow(.cards, title: "Cards", systemImage: "creditcard")
-                sidebarRow(.identities, title: "Identities", systemImage: "person.text.rectangle")
-                sidebarRow(.secureNotes, title: "Secure Notes", systemImage: "note.text")
-                sidebarRow(.sshKeys, title: "SSH Keys", systemImage: "terminal.fill")
+                ForEach(VaultDestination.categories) { destination in
+                    sidebarRow(destination.id, title: destination.title, systemImage: destination.symbol)
+                }
             }
 
             Section("Security") {
@@ -140,8 +115,7 @@ struct MainVaultView: View {
                     Text("Folders")
                     Spacer()
                     Button {
-                        splitViewModel.newFolderName = ""
-                        splitViewModel.isNewFolderSheetPresented = true
+                        menu.newFolder()
                     } label: {
                         Image(systemName: "plus")
                     }
@@ -229,7 +203,7 @@ struct MainVaultView: View {
                     )
                 )
             } else {
-                VaultItemList(store: store, splitViewModel: splitViewModel, displayed: displayed)
+                VaultItemList(store: store, splitViewModel: splitViewModel, displayed: displayed, menu: menu)
             }
 
             Divider()
@@ -246,19 +220,7 @@ struct MainVaultView: View {
 
     private var sortMenu: some View {
         Menu {
-            Picker("Sort By", selection: $splitViewModel.sortKeySelection) {
-                Text("Most Used").tag(VaultItemSort.Key.mostUsed)
-                Text("Name").tag(VaultItemSort.Key.name)
-                Text("Date Modified").tag(VaultItemSort.Key.modified)
-                Text("Date Created").tag(VaultItemSort.Key.created)
-            }
-            .pickerStyle(.inline)
-            Divider()
-            Picker("Order", selection: $splitViewModel.itemListSort.ascending) {
-                Text("Ascending").tag(true)
-                Text("Descending").tag(false)
-            }
-            .pickerStyle(.inline)
+            VaultSortOptions(menu: menu)
         } label: {
             Label("Sort", systemImage: "arrow.up.arrow.down")
         }
@@ -360,11 +322,18 @@ struct VaultItemList: View {
     let store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let displayed: [FfiVaultItem]
+    var menu: VaultMenuContext? = nil
 
     var body: some View {
         List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { item in
             VaultItemRow(store: store, item: item)
                 .tag(item.id)
+        }
+        .contextMenu(forSelectionType: String.self) { ids in
+            if ids.count == 1, let menu, menu.store === store, menu.model === splitViewModel,
+               let target = menu.target(id: ids.first) {
+                VaultItemActions(menu: menu, target: target, shortcuts: false)
+            }
         }
         .listStyle(.inset)
         .onChange(of: splitViewModel.selectedItemId) { _, _ in
