@@ -1,6 +1,7 @@
 #if DEBUG && IOS_LAYOUT_REVIEW && targetEnvironment(simulator)
 import CoreML
 import CryptoKit
+import ImageIO
 import SwiftUI
 import Vision
 import XCTest
@@ -11,18 +12,21 @@ final class iOSLayoutReviewTests: XCTestCase {
     @MainActor
     func testSyntheticLayouts() async throws {
         try verifyRun()
+        checkpoint("destination")
         let destination = try await LayoutDestination()
         try verifySplitGeometry()
         var images: [String: Data] = [:]
         for style in [UIUserInterfaceStyle.light, .dark] {
             try verifyRun()
+            checkpoint("fixture")
             let fixture = try LayoutFixture(destination: destination, style: style)
             do {
                 try await fixture.collect()
             } catch {
+                if let issue = error as? VaultIssue { XCTFail("Layout stage: \(issue.rawValue)") }
                 fixture.reportPosition()
                 await fixture.close()
-                throw error
+                throw CancellationError()
             }
             await fixture.close()
             for (name, image) in fixture.images {
@@ -31,6 +35,7 @@ final class iOSLayoutReviewTests: XCTestCase {
             }
         }
         try verifyRun()
+        checkpoint("attachments")
         var digest = SHA256()
         digest.update(data: Data((destination.context + "\n").utf8))
         for name in images.keys.sorted() {
@@ -43,6 +48,7 @@ final class iOSLayoutReviewTests: XCTestCase {
             add(attachment)
         }
         let receipt = digest.finalize().map { String(format: "%02x", $0) }.joined()
+        checkpoint("receipt")
         XCTContext.runActivity(named: "Synthetic layouts \(receipt)") { _ in }
     }
 
@@ -55,6 +61,10 @@ final class iOSLayoutReviewTests: XCTestCase {
     }
 }
 
+private func checkpoint(_ step: StaticString, at position: String = "run") {
+    FileHandle.standardError.write(Data("Layout checkpoint: \(position) \(step)\n".utf8))
+}
+
 private func expectLayout(
     _ condition: Bool, stage: StaticString = "state", file: StaticString = #filePath, line: UInt = #line
 ) throws {
@@ -65,6 +75,7 @@ private func expectLayout(
 }
 
 private enum VaultIssue: String, Error {
+    case hierarchy, responders, accessibility, crop, compute
     case transition, selection, list, overlap, inset, unstable
     case transformedHeight, viewportWidth, viewportHeight, clippedWidth, clippedHeight
     case split, collapsed, column, scroll, frameWidth, frameHeight, rawHeight
@@ -186,6 +197,14 @@ private func renderedFrame(_ box: CGRect, in image: CGRect) -> CGRect {
     )
 }
 
+private func titlePixels(_ area: CGRect, in image: CGRect, scale: CGFloat) -> CGRect {
+    let pixels = CGRect(x: 0, y: 0, width: image.width * scale, height: image.height * scale)
+    let region = renderedFrame(visionRegion(area, in: image), in: pixels)
+    let x = region.minX.rounded(.up)
+    let y = region.minY.rounded(.up)
+    return CGRect(x: x, y: y, width: region.maxX.rounded(.down) - x, height: region.maxY.rounded(.down) - y)
+}
+
 private struct TitleLine {
     let text: String
     let rect: CGRect
@@ -205,6 +224,63 @@ private func exactTitle(_ lines: [TitleLine], expected: String, in area: CGRect)
     }
     guard parts.joined(separator: " ") == expected else { return .failure(.incorrectReading) }
     return .success(bounds)
+}
+
+@concurrent
+private func readTitle(
+    _ png: Data, in image: CGRect, area: CGRect, scale: CGFloat, expected: String, position: String
+) async throws -> CGRect {
+    try Task.checkCancellation()
+    return try autoreleasepool {
+        checkpoint("crop", at: position)
+        let pixels = titlePixels(area, in: image, scale: scale)
+        let bounds = CGRect(
+            x: image.minX + pixels.minX / scale, y: image.minY + pixels.minY / scale,
+            width: pixels.width / scale, height: pixels.height / scale
+        )
+        guard area.contains(bounds), !bounds.isEmpty,
+              let source = CGImageSourceCreateWithData(png as CFData, nil),
+              CGImageSourceGetCount(source) == 1,
+              let full = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              CGFloat(full.width) == image.width * scale, CGFloat(full.height) == image.height * scale,
+              let crop = full.cropping(to: pixels),
+              CGFloat(crop.width) == pixels.width, CGFloat(crop.height) == pixels.height else { throw VaultIssue.crop }
+        checkpoint("compute", at: position)
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        request.recognitionLevel = .accurate
+        request.minimumTextHeight = 0.01 * Float(image.height / bounds.height)
+        do {
+            for (stage, devices) in try request.supportedComputeStageDevices {
+                for case .cpu(let cpu) in devices {
+                    request.setComputeDevice(.cpu(cpu), for: stage)
+                    break
+                }
+            }
+        } catch {
+            throw VaultIssue.compute
+        }
+        checkpoint("recognize", at: position)
+        do {
+            try VNImageRequestHandler(cgImage: crop, options: [:]).perform([request])
+        } catch {
+            throw VaultIssue.recognition
+        }
+        checkpoint("reading", at: position)
+        var lines: [TitleLine] = []
+        for observation in request.results ?? [] {
+            let rect = renderedFrame(observation.boundingBox, in: bounds)
+            guard rect.height >= 16 else { continue }
+            let choices = observation.topCandidates(2)
+            guard let first = choices.first, first.confidence >= 0.5,
+                  choices.dropFirst().allSatisfy({ $0.confidence < first.confidence }) else {
+                throw VaultIssue.ambiguousReading
+            }
+            lines.append(TitleLine(text: first.string, rect: rect))
+        }
+        return try exactTitle(lines, expected: expected, in: bounds).get()
+    }
 }
 
 private func verifySplitGeometry() throws {
@@ -264,6 +340,10 @@ private func verifySplitGeometry() throws {
     let normalized = CGRect(x: 0.5, y: 0.875, width: 0.4375, height: 0.0625)
     try expectLayout(visionRegion(region, in: image) == normalized)
     try expectLayout(renderedFrame(normalized, in: image) == region)
+    let pixels = CGRect(x: 1024, y: 128, width: 896, height: 128)
+    try expectLayout(titlePixels(region, in: image, scale: 2) == pixels)
+    let fractional = region.insetBy(dx: 0.25, dy: 0.25)
+    try expectLayout(titlePixels(fractional, in: image, scale: 2) == pixels.insetBy(dx: 1, dy: 1))
     let first = TitleLine(text: "First", rect: title)
     let second = TitleLine(text: "Second", rect: title.offsetBy(dx: 0, dy: 36))
     let outside = TitleLine(text: "First", rect: title.offsetBy(dx: -100, dy: 0))
@@ -365,8 +445,7 @@ private final class LayoutFixture {
     private(set) var images: [String: Data] = [:]
     private var detailProof: DetailProof?
     private var observations = Set<DetailObservation>()
-    private var phase: StaticString?
-    private var variant = "none"
+    private var position = "run"
 
     init(destination: LayoutDestination, style: UIUserInterfaceStyle) throws {
         self.destination = destination
@@ -403,13 +482,18 @@ private final class LayoutFixture {
         }
     }
 
+    private func begin(_ phase: StaticString, variant: String = "none") {
+        let appearance = style == .light ? "light" : "dark"
+        position = "\(appearance) \(phase) \(variant)"
+        observations.removeAll()
+        checkpoint("present", at: position)
+    }
+
     func reportPosition() {
-        guard let phase else { return }
         for evidence in observations.map(\.rawValue).sorted() {
             XCTFail("Layout evidence: \(evidence)")
         }
-        let appearance = style == .light ? "light" : "dark"
-        XCTFail("Layout position: \(appearance) \(phase) \(variant)")
+        XCTFail("Layout position: \(position)")
     }
 
     private func kind(of item: FfiVaultItem) throws -> String {
@@ -424,6 +508,7 @@ private final class LayoutFixture {
     }
 
     func close() async {
+        checkpoint("teardown", at: position)
         window.isHidden = true
         window.rootViewController = nil
         if !destination.phone {
@@ -490,51 +575,55 @@ private final class LayoutFixture {
     }
 
     func collect() async throws {
+        begin("startup")
         try expectLayout(store.status == .signedOut)
         let startup = try await mount(iOSStartupFailureView(message: "Setup unavailable."))
-        try record("startup", root: startup)
+        try await record("startup", root: startup)
+        begin("privacy")
         let privacy = try await mount(PrivacyCoverView())
-        try record("privacy", root: privacy)
+        try await record("privacy", root: privacy)
+        begin("sign-in")
         let signIn = try await mount(iOSSignInView(store: store, authViewModel: auth, userDefaults: defaults))
-        try record("sign-in", root: signIn, title: "Sign In")
+        try await record("sign-in", root: signIn, title: "Sign In")
+        begin("two-step")
         auth.twoFactorChallenge = FfiTwoFactorChallenge(
             providers: [.authenticator, .email], providerDataJson: "{}", error: "", errorDescription: ""
         )
         auth.isTwoFactorSheetPresented = true
         try await settlePresentation()
-        try record("two-step", root: signIn, title: "Two-Step")
+        try await record("two-step", root: signIn, title: "Two-Step")
+        begin("close-two-step")
         auth.cancelTwoFactor()
         try await settlePresentation()
         try expectLayout(signIn.presentedViewController == nil)
         window.rootViewController = nil
 
+        begin("lock")
         let lifecycle = iOSAppLifecycleCoordinator(store: store, userDefaults: defaults)
         engine.currentStatus = .locked
         try await store.bootstrap()
         try expectLayout(store.status == .locked && !store.canUnlockWithBiometrics)
         let lock = try await mount(iOSLockView(store: store, authViewModel: auth, lifecycleCoordinator: lifecycle))
-        try record("lock", root: lock, title: "Locked")
+        try await record("lock", root: lock, title: "Locked")
         window.rootViewController = nil
 
+        begin("vault")
         engine.storedItems = items
         engine.storedLastSyncAtMs = 1_765_000_000_000
         engine.currentStatus = .unlocked
         try await store.bootstrap()
         try expectLayout(store.status == .unlocked && store.items.count == items.count)
-        phase = "vault"
         try await vault()
-        phase = "watchtower"
-        variant = "none"
+        begin("watchtower")
         let watchtower = try await mount(iOSWatchtowerView(
             store: store, splitViewModel: VaultSplitViewModel(userDefaults: defaults), clipboardBanner: banner
         ))
         let summary = try form(in: watchtower)
         try expectLayout(summary.visibleCells.count >= 6 && summary.numberOfSections >= 6)
         try expectLayout(rowCounts(in: summary).first == 6 && visibleRowCounts(in: summary).first == 6)
-        try record("watchtower", root: watchtower, title: "Watchtower")
+        try await record("watchtower", root: watchtower, title: "Watchtower")
         for state in ["checking", "enabled", "disabled", "unavailable"] {
-            phase = "settings"
-            variant = state
+            begin("settings", variant: state)
             try await settings(state: state, lifecycle: lifecycle)
         }
         try expectLayout(images.count == (destination.phone ? 25 : 24))
@@ -552,10 +641,10 @@ private final class LayoutFixture {
         try expectLayout(rowCounts(in: list) == [1, items.count] && list.visibleCells.count >= items.count)
         try expectLayout(visibleRowCounts(in: list) == [1, items.count])
         try expectLayout(destination.phone ? list.bounds.width > 390 : (320...490).contains(list.bounds.width))
-        try record("vault", root: root, title: "Vault")
+        try await record("vault", root: root, title: "Vault")
         for item in items {
-            phase = "detail"
-            variant = try kind(of: item)
+            let variant = try kind(of: item)
+            begin("detail", variant: variant)
             try expectLayout(variant == item.id)
             model.openVaultItemId = item.id
             try await settlePresentation()
@@ -565,22 +654,22 @@ private final class LayoutFixture {
             let other = try XCTUnwrap(items.first { $0.id != item.id })
             let unrelated = iOSDetailAccess(store: store, splitViewModel: model, item: other, showsVaultItem: true)
             try expectLayout(unrelated == nil, stage: "selection")
-            try record("detail-" + item.id, root: root)
+            try await record("detail-" + item.id, root: root)
             if item.cipherType == .secureNote {
-                phase = "large-type"
+                begin("large-type", variant: variant)
                 let present = try XCTUnwrap(access.largeTypeAction("field-0"))
                 present()
                 try await settlePresentation()
                 let masked = LargeTypeValue(label: "Example", value: "••••••••")
                 try expectLayout(access.canReadFields && model.presentedLargeType(store: store) == masked)
-                try record("large-type", root: root, title: masked.label)
-                phase = "close-large-type"
+                try await record("large-type", root: root, title: masked.label)
+                begin("close-large-type", variant: variant)
                 model.dismissLargeType()
                 try await settlePresentation()
                 try expectLayout(root.presentedViewController == nil)
                 try await waitForVault(root, model: model, selected: item)
             }
-            phase = "close-detail"
+            begin("close-detail", variant: variant)
             model.closeVaultItem(store: store)
             try await settlePresentation()
             try await waitForVault(root, model: model)
@@ -591,8 +680,9 @@ private final class LayoutFixture {
             "card": [5, 5, 2, 1], "identity": [5, 6, 9, 3, 2, 1], "ssh": [5, 2, 2, 1],
         ]
         for item in items {
-            phase = "editor"
-            variant = try kind(of: item)
+            let variant = try kind(of: item)
+            begin("editor", variant: variant)
+            try expectLayout(variant == item.id)
             let mode = item.isApiCredential ? ItemEditorMode.createApiCredential : .create(item.cipherType)
             let blankDraft = mode.draft.editFingerprint
             model.presentedEditorMode = mode
@@ -613,8 +703,8 @@ private final class LayoutFixture {
             try expectLayout(mode.draft.identityLicenseNumber.isEmpty && mode.draft.identityEmail.isEmpty)
             try expectLayout(mode.draft.cardNumber.isEmpty && mode.draft.cardCode.isEmpty && mode.draft.sshMaterial == nil)
             let title = item.isApiCredential ? "New API Credential" : "New Item"
-            try record("editor-" + item.id, root: root, title: title)
-            phase = "close-editor"
+            try await record("editor-" + item.id, root: root, title: title)
+            begin("close-editor", variant: variant)
             model.presentedEditorMode = nil
             try await settlePresentation()
             try expectLayout(root.presentedViewController == nil)
@@ -628,10 +718,13 @@ private final class LayoutFixture {
         var pending: Set<VaultIssue> = [.unstable]
         var ready = false
         for _ in 0..<40 {
+            checkpoint("sample", at: position)
             window.layoutIfNeeded()
             observations.removeAll()
             detailProof = nil
-            let issues = vaultIssues(root, model: model, selected: selected)
+            let issues = try autoreleasepool {
+                try vaultIssues(root, model: model, selected: selected)
+            }
             if !issues.isEmpty {
                 pending = issues
                 ready = false
@@ -651,32 +744,39 @@ private final class LayoutFixture {
 
     private func vaultIssues(
         _ root: UIHostingController<iOSVaultListView>, model: VaultSplitViewModel, selected: FfiVaultItem?
-    ) -> Set<VaultIssue> {
+    ) throws -> Set<VaultIssue> {
         guard window.rootViewController === root, let loaded = root.viewIfLoaded, loaded.window === window,
               destination.phone || destination.scene.keyWindow === window,
-              root.presentedViewController == nil, !transitioning(root),
+              root.presentedViewController == nil,
               model.presentedEditorMode == nil, model.presentedLargeType(store: store) == nil
         else { return [.transition] }
+        let controllers = try mountedControllers(in: root)
+        guard controllers.allSatisfy({ $0.transitionCoordinator == nil }) else { return [.transition] }
         guard root.rootView.store === store, root.rootView.splitViewModel === model,
               model.openVaultItemId == selected?.id, model.selectedItemId == selected?.id,
               model.selectedItem(in: store) == selected
         else { return [.selection] }
         var sidebar: CGRect?
         var detail = loaded
+        let views = try visibleViews(in: loaded)
         if selected == nil || !destination.phone {
-            let forms = views(UICollectionView.self, in: root.view).filter { $0.bounds.height > 300 }
+            let forms = views.compactMap { $0 as? UICollectionView }.filter { $0.bounds.height > 300 }
             guard forms.count == 1, let list = forms.first, !list.isDecelerating,
                   rowCounts(in: list) == [1, items.count], visibleRowCounts(in: list) == [1, items.count]
             else { return [.list] }
             if !destination.phone {
-                let visible = safeFrame(list)
+                let visible = try safeFrame(list)
                 guard (320...490).contains(list.bounds.width), visible.width >= 300,
                       visible.height > 400, visible.minX < 100 else { return [.list] }
                 sidebar = visible
                 if let selected, let issue = rowIssue(selected, in: list, visible: visible, model: model) {
                     return [issue]
                 }
-                guard let split = splitContaining(list, in: root) else { return [.split] }
+                let splits = controllers.compactMap { $0 as? UISplitViewController }
+                guard let split = splits.first(where: { controller in
+                    guard let view = controller.viewIfLoaded else { return false }
+                    return list.isDescendant(of: view)
+                }) else { return [.split] }
                 guard !split.isCollapsed else { return [.collapsed] }
                 let column = split.style == .unspecified ? split.viewControllers.last : split.viewController(for: .secondary)
                 guard let pane = column?.viewIfLoaded, pane.window === window, !pane.isHidden, pane.alpha > 0,
@@ -688,8 +788,9 @@ private final class LayoutFixture {
         guard let access = iOSDetailAccess(store: store, splitViewModel: model, item: selected, showsVaultItem: true),
               access.canReadFields, access.item == selected else { return [.selection] }
         var rejected = Set<VaultIssue>()
+        var headings: [TitleLine]?
         var matches = 0
-        for scroll in views(UIScrollView.self, in: root.view) where !(scroll is UICollectionView) {
+        for case let scroll as UIScrollView in views where !(scroll is UICollectionView) {
             guard scroll.isDescendant(of: detail) else { continue }
             let frame = scroll.convert(scroll.bounds, to: window).intersection(window.bounds)
             guard frame.height > 400 else {
@@ -711,7 +812,9 @@ private final class LayoutFixture {
                 continue
             }
             if let sidebar {
-                let issues = bodyIssues(in: scroll, pane: detail, frame: frame, sidebar: sidebar, item: selected)
+                let issues = try bodyIssues(
+                    in: scroll, pane: detail, frame: frame, sidebar: sidebar, item: selected, headings: &headings
+                )
                 if !issues.isEmpty {
                     rejected.formUnion(issues)
                     continue
@@ -727,28 +830,20 @@ private final class LayoutFixture {
         return rejected.isEmpty ? [.scroll] : rejected
     }
 
-    private func splitContaining(_ list: UIView, in controller: UIViewController) -> UISplitViewController? {
-        if let split = controller as? UISplitViewController { return split }
-        for child in controller.children {
-            guard let view = child.viewIfLoaded, list.isDescendant(of: view) else { continue }
-            if let split = splitContaining(list, in: child) { return split }
-        }
-        return nil
-    }
-
     private func bodyIssues(
-        in scroll: UIScrollView, pane: UIView, frame: CGRect, sidebar: CGRect, item: FfiVaultItem
-    ) -> Set<VaultIssue> {
-        let safe = safeFrame(scroll)
+        in scroll: UIScrollView, pane: UIView, frame: CGRect, sidebar: CGRect, item: FfiVaultItem,
+        headings: inout [TitleLine]?
+    ) throws -> Set<VaultIssue> {
+        let safe = try safeFrame(scroll)
         let adjusted = scroll.convert(scroll.bounds.inset(by: scroll.adjustedContentInset), to: window)
-        let titles = navigationTitles(for: scroll)
+        checkpoint("navigation", at: position)
+        let titles = try navigationTitles(for: scroll)
         if !titles.isEmpty { observations.insert(.navigation) }
+        checkpoint("body", at: position)
         var issues = Set<VaultIssue>()
         var pending: MountedDetail?
-        var bodies = scroll.subviews
-        while let body = bodies.popLast() {
-            guard body.window === window, !body.isHidden, body.alpha > 0, !(body is UIScrollView) else { continue }
-            bodies.append(contentsOf: body.subviews)
+        let bodies = try visibleViews(in: scroll, stopAtNestedScroll: true)
+        for body in bodies.dropFirst() {
             let bounds = body.convert(body.bounds, to: window)
             let geometry = DetailGeometry(frame: frame, safe: safe, adjusted: adjusted, content: bounds)
             let original = geometry.issue(beside: sidebar)
@@ -757,7 +852,7 @@ private final class LayoutFixture {
                 continue
             }
             let mounted = MountedDetail(
-                geometry: geometry, list: sidebar, visible: geometry.visible.intersection(safeFrame(body)),
+                geometry: geometry, list: sidebar, visible: geometry.visible.intersection(try safeFrame(body)),
                 bodySafe: body.convert(body.safeAreaLayoutGuide.layoutFrame, to: window),
                 margins: body.convert(body.layoutMarginsGuide.layoutFrame, to: window),
                 columnMargins: pane.convert(pane.layoutMarginsGuide.layoutFrame, to: window),
@@ -768,13 +863,14 @@ private final class LayoutFixture {
             if mounted.separated(mounted.bodySafe) { observations.insert(.bodySafe) }
             if mounted.separated(mounted.margins) { observations.insert(.bodyMargins) }
             if mounted.columnIsSeparated { observations.insert(.columnMargins) }
-            var heading: CGRect?
-            var failure = headingIssue(in: body, mounted: mounted, item: item, titles: titles, heading: &heading)
-            let named = titles == [item.name]
-            let needsPosition = failure == nil && mounted.issue(heading: heading, navigation: named) == .inset
-            if heading == nil && (failure == .headingMissing || failure == .extentMismatch || needsPosition) {
-                failure = headingIssue(in: pane, mounted: mounted, item: item, titles: titles, heading: &heading)
+            if headings == nil {
+                checkpoint("accessibility", at: position)
+                headings = try detailHeadings(in: pane)
+                checkpoint("body", at: position)
             }
+            guard let headings else { throw VaultIssue.accessibility }
+            let heading = headings.last?.rect
+            let failure = headingIssue(headings, mounted: mounted, item: item, titles: titles)
             if let failure {
                 issues.insert(failure)
                 if failure == .headingMismatch || failure == .headingClipped || failure == .ambiguous { return issues }
@@ -798,7 +894,7 @@ private final class LayoutFixture {
                 pending = mounted
                 continue
             }
-            if let rejection = mounted.issue(heading: heading, navigation: named) {
+            if let rejection = mounted.issue(heading: heading, navigation: titles == [item.name]) {
                 issues.insert(rejection)
                 continue
             }
@@ -813,10 +909,14 @@ private final class LayoutFixture {
         return issues.isEmpty ? [.missingBody] : issues
     }
 
-    private func navigationTitles(for scroll: UIScrollView) -> Set<String> {
+    private func navigationTitles(for scroll: UIScrollView) throws -> Set<String> {
         var titles = Set<String>()
         var responder: UIResponder? = scroll
+        var visited = Set<ObjectIdentifier>()
         while let current = responder, !(current is UISplitViewController) {
+            guard visited.count < 128, visited.insert(ObjectIdentifier(current)).inserted else {
+                throw VaultIssue.responders
+            }
             if let controller = current as? UIViewController {
                 let navigation = (controller as? UINavigationController) ?? controller.navigationController
                 let top = navigation?.navigationBar.topItem
@@ -839,47 +939,58 @@ private final class LayoutFixture {
     }
 
     private func headingIssue(
-        in body: UIView, mounted: MountedDetail, item: FfiVaultItem, titles: Set<String>, heading frame: inout CGRect?
+        _ headings: [TitleLine], mounted: MountedDetail, item: FfiVaultItem, titles: Set<String>
     ) -> VaultIssue? {
         let visible = mounted.visible
-        var nodes: [NSObject] = [body]
-        var visited = Set<ObjectIdentifier>()
-        var header: String?
-        while let node = nodes.popLast() {
-            guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
-            guard visited.count <= 256 else { return .ambiguous }
+        var shared = visible
+        for heading in headings {
+            let rect = heading.rect
+            guard !rect.isEmpty, visible.contains(rect), rect.minY < visible.minY + 120 else { return .headingClipped }
+            guard heading.text == item.name else { return .headingMismatch }
+            shared = shared.intersection(rect)
+            if shared.isEmpty { return .ambiguous }
+        }
+        return headingEvidence(expected: item.name, titles: titles, header: headings.last?.text, aligned: mounted.aligned)
+    }
+
+    private func detailHeadings(in pane: UIView) throws -> [TitleLine] {
+        var nodes: [NSObject] = [pane]
+        var queued = Set([ObjectIdentifier(pane)])
+        func enqueue(_ child: Any?) throws {
+            guard let child = child as? NSObject else { throw VaultIssue.accessibility }
+            guard queued.insert(ObjectIdentifier(child)).inserted else { return }
+            guard nodes.count < 256 else { throw VaultIssue.accessibility }
+            nodes.append(child)
+        }
+        var headings: [TitleLine] = []
+        var cursor = 0
+        while cursor < nodes.count {
+            let node = nodes[cursor]
+            cursor += 1
             if let view = node as? UIView {
-                guard view.isDescendant(of: body), view.window === window, !view.isHidden,
+                guard view.isDescendant(of: pane), view.window === window, !view.isHidden,
                       view.alpha > 0, !view.accessibilityElementsHidden, !(view is UINavigationBar) else { continue }
-                for child in view.subviews { nodes.append(child) }
+                for child in view.subviews { try enqueue(child) }
             }
             if let (title, rect) = heading(in: node) {
                 observations.insert(.header)
-                guard !rect.isEmpty, visible.contains(rect), rect.minY < visible.minY + 120 else {
-                    return .headingClipped
-                }
-                guard title == item.name else { return .headingMismatch }
-                if let frame, !frame.intersects(rect) { return .ambiguous }
-                header = title
-                frame = rect
+                headings.append(TitleLine(text: title, rect: rect))
             }
+            guard !node.isAccessibilityElement else { continue }
             if let children = node.accessibilityElements, !children.isEmpty {
-                guard children.count <= 128 else { return .ambiguous }
-                nodes.append(contentsOf: children.compactMap { $0 as? NSObject })
+                guard children.count <= 128 else { throw VaultIssue.accessibility }
+                for child in children { try enqueue(child) }
             } else if let children = node.automationElements, !children.isEmpty {
-                guard children.count <= 128 else { return .ambiguous }
-                nodes.append(contentsOf: children.compactMap { $0 as? NSObject })
+                guard children.count <= 128 else { throw VaultIssue.accessibility }
+                for child in children { try enqueue(child) }
             } else {
                 let count = node.accessibilityElementCount()
-                if count > 0 && count != NSNotFound {
-                    guard count <= 128 else { return .ambiguous }
-                    for index in 0..<count {
-                        if let child = node.accessibilityElement(at: index) as? NSObject { nodes.append(child) }
-                    }
-                }
+                if count == NSNotFound { continue }
+                guard (0...128).contains(count) else { throw VaultIssue.accessibility }
+                for index in 0..<count { try enqueue(node.accessibilityElement(at: index)) }
             }
         }
-        return headingEvidence(expected: item.name, titles: titles, header: header, aligned: mounted.aligned)
+        return headings
     }
 
     private func heading(in node: NSObject) -> (String, CGRect)? {
@@ -895,62 +1006,16 @@ private final class LayoutFixture {
 
     private func checkRenderedTitle(
         _ png: Data, in image: CGRect, expected: String, mounted: MountedDetail
-    ) throws {
+    ) async throws {
         let area = mounted.titleArea
         guard image.contains(area), area.width > 240, area.height == 92,
-              area.minX >= 300, area.minX >= mounted.list.maxX else {
-            XCTFail("Layout stage: titleRegion")
-            throw CancellationError()
-        }
-        let lines: [TitleLine]
-        do {
-            lines = try recognizeTitle(png, in: image, area: area)
-        } catch let issue as VaultIssue {
-            XCTFail("Layout stage: \(issue.rawValue)")
-            throw CancellationError()
-        } catch {
-            XCTFail("Layout stage: recognition")
-            throw CancellationError()
-        }
-        switch exactTitle(lines, expected: expected, in: area) {
-        case .failure(let issue):
-            XCTFail("Layout stage: \(issue.rawValue)")
-            throw CancellationError()
-        case .success(let heading):
-            observations.insert(.readTitle)
-            if let rejection = mounted.issue(heading: heading) {
-                XCTFail("Layout stage: \(rejection.rawValue)")
-                throw CancellationError()
-            }
-        }
-    }
-
-    private func recognizeTitle(_ png: Data, in image: CGRect, area: CGRect) throws -> [TitleLine] {
-        let request = VNRecognizeTextRequest()
-        request.regionOfInterest = visionRegion(area, in: image)
-        request.recognitionLanguages = ["en-US"]
-        request.usesLanguageCorrection = false
-        request.recognitionLevel = .accurate
-        request.minimumTextHeight = 0.01
-        for (stage, devices) in try request.supportedComputeStageDevices {
-            for case .cpu(let cpu) in devices {
-                request.setComputeDevice(.cpu(cpu), for: stage)
-                break
-            }
-        }
-        try VNImageRequestHandler(data: png, options: [:]).perform([request])
-        var lines: [TitleLine] = []
-        for observation in request.results ?? [] {
-            let rect = renderedFrame(observation.boundingBox, in: image)
-            guard rect.height >= 16 else { continue }
-            let choices = observation.topCandidates(2)
-            guard let first = choices.first, first.confidence >= 0.5,
-                  choices.dropFirst().allSatisfy({ $0.confidence < first.confidence }) else {
-                throw VaultIssue.ambiguousReading
-            }
-            lines.append(TitleLine(text: first.string, rect: rect))
-        }
-        return lines
+              area.minX >= 300, area.minX >= mounted.list.maxX else { throw VaultIssue.titleRegion }
+        let heading = try await readTitle(
+            png, in: image, area: area, scale: destination.scale, expected: expected, position: position
+        )
+        try Task.checkCancellation()
+        observations.insert(.readTitle)
+        if let rejection = mounted.issue(heading: heading) { throw rejection }
     }
 
     private func rowIssue(
@@ -970,24 +1035,30 @@ private final class LayoutFixture {
         return nil
     }
 
-    private func transitioning(_ controller: UIViewController) -> Bool {
-        if controller.transitionCoordinator != nil { return true }
-        for child in controller.children where child.viewIfLoaded?.window === window {
-            if transitioning(child) { return true }
+    private func mountedControllers(in root: UIViewController) throws -> [UIViewController] {
+        var stack = [root]
+        var mounted: [UIViewController] = []
+        while let controller = stack.popLast() {
+            guard mounted.count < 256 else { throw VaultIssue.hierarchy }
+            mounted.append(controller)
+            for child in controller.children where child.viewIfLoaded?.window === window {
+                stack.append(child)
+            }
         }
-        return false
+        return mounted
     }
 
-    private func safeFrame(_ view: UIView) -> CGRect {
+    private func safeFrame(_ view: UIView) throws -> CGRect {
         var area = view.convert(view.safeAreaLayoutGuide.layoutFrame, to: window)
         var ancestor = view.superview
-        while let parent = ancestor {
+        for _ in 0..<128 {
+            guard let parent = ancestor else { return area.intersection(window.safeAreaLayoutGuide.layoutFrame) }
             if parent.clipsToBounds || parent.safeAreaInsets.left > 0 || parent.safeAreaInsets.right > 0 {
                 area = area.intersection(parent.convert(parent.safeAreaLayoutGuide.layoutFrame, to: window))
             }
             ancestor = parent.superview
         }
-        return area.intersection(window.safeAreaLayoutGuide.layoutFrame)
+        throw VaultIssue.hierarchy
     }
 
     private func settings(state: String, lifecycle: iOSAppLifecycleCoordinator) async throws {
@@ -1028,7 +1099,7 @@ private final class LayoutFixture {
         if destination.phone {
             if state == "disabled" {
                 covered = visibleRows()
-                try record("settings-top", root: root, title: "Settings")
+                try await record("settings-top", root: root, title: "Settings")
             }
             let bottom = form.contentSize.height - form.bounds.height + form.adjustedContentInset.bottom
             form.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
@@ -1040,7 +1111,7 @@ private final class LayoutFixture {
         covered.formUnion(visibleRows())
         try expectLayout(Set(paths.suffix(autoFillRows + 1)).isSubset(of: covered))
         if state == "disabled" { try expectLayout(covered == Set(paths)) }
-        try record("settings-" + state, root: root, title: "Settings")
+        try await record("settings-" + state, root: root, title: "Settings")
     }
 
     private func mount<Content: View>(
@@ -1072,18 +1143,22 @@ private final class LayoutFixture {
         throw CancellationError()
     }
 
-    private func views<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
-        guard !view.isHidden, view.alpha > 0, view.window === window else { return [] }
-        var result: [T] = []
-        if let match = view as? T { result.append(match) }
-        for child in view.subviews {
-            result.append(contentsOf: views(type, in: child))
+    private func visibleViews(in root: UIView, stopAtNestedScroll: Bool = false) throws -> [UIView] {
+        var stack = [root]
+        var result: [UIView] = []
+        while let view = stack.popLast() {
+            guard !view.isHidden, view.alpha > 0, view.window === window else { continue }
+            if stopAtNestedScroll && view !== root && view is UIScrollView { continue }
+            guard result.count < 4096 else { throw VaultIssue.hierarchy }
+            result.append(view)
+            stack.append(contentsOf: view.subviews)
         }
         return result
     }
 
     private func form(in controller: UIViewController) throws -> UICollectionView {
-        let forms = views(UICollectionView.self, in: controller.view).filter { $0.bounds.height > 300 }
+        let views = try visibleViews(in: controller.view)
+        let forms = views.compactMap { $0 as? UICollectionView }.filter { $0.bounds.height > 300 }
         try expectLayout(forms.count == 1)
         return try XCTUnwrap(forms.first)
     }
@@ -1126,7 +1201,8 @@ private final class LayoutFixture {
         }
     }
 
-    private func record(_ screen: String, root: UIViewController, title: String? = nil) throws {
+    private func record(_ screen: String, root: UIViewController, title: String? = nil) async throws {
+        checkpoint("validate", at: position)
         try expectLayout(owns(root, screen: screen) && window.rootViewController === root)
         try expectLayout(window.windowScene === destination.scene && !window.isUserInteractionEnabled, stage: "scene")
         try expectLayout(UIApplication.shared.connectedScenes.count == 1, stage: "scene")
@@ -1143,11 +1219,12 @@ private final class LayoutFixture {
         try expectLayout(controller.presentedViewController == nil && controller.transitionCoordinator == nil)
         try expectLayout(view.window === window && !view.isHidden && view.alpha == 1)
         try expectLayout(view.traitCollection.userInterfaceStyle == style && !(controller is UIAlertController))
+        let views = try visibleViews(in: view)
         if let title {
-            let bars = views(UINavigationBar.self, in: view)
+            let bars = views.compactMap { $0 as? UINavigationBar }
             try expectLayout(bars.contains { $0.topItem?.title == title })
         }
-        let fields = views(UITextField.self, in: view)
+        let fields = views.compactMap { $0 as? UITextField }
         try expectLayout(fields.allSatisfy { ($0.text ?? "").isEmpty })
         if screen == "sign-in" {
             try expectLayout(fields.count >= 3 && fields.contains { $0.isSecureTextEntry })
@@ -1182,6 +1259,7 @@ private final class LayoutFixture {
         let appearance = style == .light ? "light" : "dark"
         let name = "\(destination.form)-\(appearance)-\(screen)"
         try expectLayout(images[name] == nil)
+        checkpoint("render", at: position)
         let candidate = try autoreleasepool {
             let format = UIGraphicsImageRendererFormat()
             format.scale = destination.scale
@@ -1206,11 +1284,20 @@ private final class LayoutFixture {
             case .pending(let item, let mounted):
                 try expectLayout(current == item, stage: "selection")
                 let imageRect = view.convert(bounds, to: window)
-                try checkRenderedTitle(candidate, in: imageRect, expected: item.name, mounted: mounted)
+                try await checkRenderedTitle(candidate, in: imageRect, expected: item.name, mounted: mounted)
+                try expectLayout(window.rootViewController === vault && destination.scene.keyWindow === window,
+                                 stage: "scene")
+                try expectLayout(destination.scene.activationState == .foregroundActive && !window.isHidden,
+                                 stage: "scene")
+                try expectLayout(view.window === window && view.traitCollection.userInterfaceStyle == style)
+                try expectLayout(vault.presentedViewController == nil && vault.transitionCoordinator == nil)
+                try expectLayout(model.selectedItem(in: store) == item && model.openVaultItemId == item.id,
+                                 stage: "selection")
             }
             detailProof = nil
         }
         images[name] = candidate
+        checkpoint("recorded", at: position)
     }
 }
 #endif

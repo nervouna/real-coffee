@@ -26,6 +26,16 @@ TARGET = "LayoutReviewTests"
 CASE = "iOSLayoutReviewTests/testSyntheticLayouts()"
 PNG = b"\x89PNG\r\n\x1a\n"
 MAX_BYTES = 4_000_000
+POSITION = (
+    rb"(?:light|dark) (?:(?:startup|privacy|sign-in|(?:close-)?two-step|lock|vault|watchtower) none|"
+    rb"(?:close-)?(?:detail|editor) (?:login|api|note|card|identity|ssh)|(?:close-)?large-type note|"
+    rb"settings (?:checking|enabled|disabled|unavailable))"
+)
+CHECKPOINT = re.compile(
+    rb"Layout checkpoint: (run (?:destination|fixture|attachments|receipt)|" + POSITION +
+    rb" (?:present|sample|navigation|body|accessibility|validate|render|crop|compute|recognize|reading|recorded|teardown))\r?$",
+    re.MULTILINE,
+)
 
 
 def require(condition):
@@ -281,6 +291,54 @@ def layout_invocation(identifier, result, context, derived):
     return command, env
 
 
+def failure_messages(result):
+    if result.is_symlink() or not result.is_dir():
+        return b""
+    try:
+        data = subprocess.check_output([
+            "xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result,
+        ], stderr=subprocess.PIPE, timeout=10)
+        require(len(data) <= MAX_BYTES)
+        report = json.loads(data, object_pairs_hook=ios.unique_fields)
+        messages = [node["name"] for node in ios.walk(report["testNodes"]) if node["nodeType"] == "Failure Message"]
+        return "\n".join(messages).encode()
+    except InterruptedError:
+        raise
+    except EVIDENCE_ERRORS:
+        return b""
+
+
+def failure_kind(details):
+    for pattern, kind in (
+        (rb"\b(execution time allowance|timed out|time limit exceeded|exceeded (the )?time limit)\b", "timeout"),
+        (rb"\b(crashed|uncaught exception|fatal error|segmentation fault|SIGABRT|SIGSEGV|SIGTRAP|SIGBUS|SIGILL|"
+         rb"EXC_BAD_ACCESS|EXC_BAD_INSTRUCTION|EXC_BREAKPOINT|EXC_CRASH)\b", "crash"),
+        (rb"\b(killed by|terminated by signal|SIGKILL|SIGTERM|terminated due to memory)\b", "terminated"),
+        (rb"\b(XCTAssert\w*|XCTFail|XCTUnwrap|assertion failed|Layout stage: \w+)\b", "assertion"),
+        (rb"\b(unexpected exit|exited unexpectedly|runner exited|lost connection|disconnected|connection interrupted)\b",
+         "interrupted"),
+    ):
+        if re.search(pattern, details, re.IGNORECASE):
+            return kind
+    return None
+
+
+def diagnose_exit(code, output, result):
+    if code is None:
+        print("Layout process: interrupted")
+    elif code == 124:
+        print("Layout process: deadline")
+    elif code < 0 or any(code in (128 + sig, 256 - sig) for sig in signal.valid_signals()):
+        print("Layout process: signal")
+    else:
+        print("Layout process: failed")
+        details = output.rpartition(b"Test Suite 'iOSLayoutReviewTests' started")[2]
+        kind = failure_kind(details)
+        if kind in (None, "interrupted"):
+            kind = failure_kind(failure_messages(result)) or kind
+        print("Layout failure: " + (kind or "unknown"))
+
+
 def diagnose(output):
     for marker, category in (
         (b"xcodebuild: error:", "xcodebuild"),
@@ -297,7 +355,7 @@ def diagnose(output):
         rb"frameWidth|frameHeight|rawHeight|missingBody|bodyWidth|bodyHeight|visibleHeight|visibleWidth|"
         rb"transformedHeight|viewportHeight|viewportWidth|clippedHeight|clippedWidth|"
         rb"headingMissing|headingMismatch|headingClipped|extentMismatch|ambiguous|titleRegion|recognition|"
-        rb"emptyReading|ambiguousReading|incorrectReading)\r?$",
+        rb"emptyReading|ambiguousReading|incorrectReading|hierarchy|responders|accessibility|crop|compute)\r?$",
         output, re.MULTILINE,
     )
     for stage in sorted(set(stages)):
@@ -309,13 +367,12 @@ def diagnose(output):
     )
     for observation in sorted(set(evidence)):
         print("Layout evidence: " + observation.decode("ascii"))
-    positions = re.findall(
-        rb"Layout position: ((?:light|dark) (?:vault|(?:close-)?(?:detail|large-type|editor)|watchtower|settings) "
-        rb"(?:none|login|api|note|card|identity|ssh|checking|enabled|disabled|unavailable))\r?$",
-        output, re.MULTILINE,
-    )
+    positions = re.findall(rb"Layout position: (" + POSITION + rb")\r?$", output, re.MULTILINE)
     for position in sorted(set(positions))[:4]:
         print("Layout position: " + position.decode("ascii"))
+    checkpoints = CHECKPOINT.findall(output)
+    if checkpoints:
+        print("Layout checkpoint: " + checkpoints[-1].decode("ascii"))
     locations = re.findall(rb"(iOSLayoutReviewTests|LayoutReviewHost)\.swift:(\d{1,5}):", output)
     for source, line in sorted(set(locations))[:12]:
         print(f"Layout diagnostic at {source.decode('ascii')}.swift:{int(line)}")
@@ -328,15 +385,19 @@ def exercise(identifier, result, context, derived):
             ["scripts/deadline", "1080", "--", *command], env=env, stdin=subprocess.DEVNULL,
             stdout=console, stderr=subprocess.STDOUT,
         ) as process:
+            code = None
             try:
                 code = process.wait()
             finally:
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=30)
+                if code != 0:
+                    console.seek(max(0, console.tell() - 16_000_000))
+                    output = console.read(16_000_000)
+                    diagnose(output)
+                    diagnose_exit(code, output, result)
         if code:
-            console.seek(max(0, console.tell() - 16_000_000))
-            diagnose(console.read(16_000_000))
             raise ValueError("Layout test failed")
 
 

@@ -138,6 +138,7 @@ class LayoutEvidenceTests(unittest.TestCase):
             "headingClipped", "extentMismatch", "ambiguous", "frameWidth", "frameHeight",
             "transformedHeight", "viewportHeight", "viewportWidth", "clippedHeight", "clippedWidth",
             "titleRegion", "recognition", "emptyReading", "ambiguousReading", "incorrectReading",
+            "hierarchy", "responders", "accessibility", "crop", "compute",
         )
         lines = ["Layout stage: " + category for category in categories]
         extras = ["Layout stage: rawHeight extra", "Layout stage: heading: arbitrary", "Layout stage: 384"]
@@ -157,6 +158,95 @@ class LayoutEvidenceTests(unittest.TestCase):
         with patch("sys.stdout", output):
             review.diagnose("\n".join([*lines, *extras, *reversed(lines)]).encode())
         self.assertEqual(output.getvalue().splitlines(), sorted(lines))
+
+    def test_only_the_last_allowlisted_checkpoint_survives_a_missing_assertion(self):
+        for step in (
+            "run destination", "run fixture", "light startup none present", "dark two-step none validate",
+            "dark vault none sample", "light detail login navigation", "light detail login body",
+            "light detail login accessibility", "dark detail note render", "dark detail card crop",
+            "dark detail ssh compute", "light detail api recognize", "dark detail identity reading",
+            "dark close-large-type note recorded", "light settings unavailable teardown", "run attachments", "run receipt",
+        ):
+            output = io.StringIO()
+            with self.subTest(step=step), patch("sys.stdout", output):
+                review.diagnose(
+                    b"Layout checkpoint: light privacy none present\n"
+                    b"/private/path: Layout checkpoint: " + step.encode() + b"\r\n"
+                    b"Layout checkpoint: light detail unknown sample\nLayout checkpoint: dark editor login private\n"
+                    b"Layout checkpoint: dark settings api validate\nLayout checkpoint: light detail api body extra\n"
+                    b"Layout checkpoint: run attachments /private/path\nLayout checkpoint: run compute\n"
+                )
+            self.assertEqual(output.getvalue(), "Layout checkpoint: " + step + "\n")
+
+    def test_process_deadline_and_signals_do_not_imply_a_test_timeout(self):
+        for code, kind in ((None, "interrupted"), (124, "deadline"), (-9, "signal"), (143, "signal"), (250, "signal")):
+            output = io.StringIO()
+            with self.subTest(code=code), patch("sys.stdout", output), patch.object(review, "failure_messages") as reader:
+                review.diagnose_exit(code, b"** TEST FAILED **", self.root)
+                reader.assert_not_called()
+            self.assertEqual(output.getvalue(), "Layout process: " + kind + "\n")
+
+    def test_test_failure_categories_require_observed_evidence(self):
+        for message, kind in (
+            (b"** TEST FAILED **", "unknown"),
+            (b"Restarting after unexpected exit, crash, or test timeout", "interrupted"),
+            (b"Test exceeded execution time allowance of 120 seconds", "timeout"),
+            (b"Test timed out while waiting for a private value", "timeout"),
+            (b"Terminating app due to uncaught exception with private reason", "crash"),
+            (b"EXC_BAD_ACCESS at private location", "crash"),
+            (b"Application terminated by signal SIGKILL", "terminated"),
+            (b"XCTUnwrap failed: private data", "assertion"),
+        ):
+            output = io.StringIO()
+            console = b"build timed out\nTest Suite 'iOSLayoutReviewTests' started\n" + message
+            with self.subTest(kind=kind), patch("sys.stdout", output):
+                review.diagnose_exit(65, console, self.root / "missing")
+            self.assertEqual(output.getvalue(), "Layout process: failed\nLayout failure: " + kind + "\n")
+
+    def test_failed_exercise_reads_only_failure_categories_and_shuts_down(self):
+        identifier = "11111111-1111-1111-1111-111111111111"
+        result = self.root / "review.xcresult"
+        result.mkdir()
+        failure = {"nodeType": "Failure Message", "name": "Runner crashed: SIGABRT private details"}
+        case = {"nodeType": "Test Case", "name": "timed out", "children": [failure]}
+        data = json.dumps({"testNodes": [case]}).encode()
+        output = io.StringIO()
+        with (
+            patch.object(review, "layout_invocation", return_value=(["xcodebuild"], {})),
+            patch.object(review.ios, "simctl") as simctl,
+            patch.object(review.subprocess, "Popen") as launch,
+            patch.object(review.subprocess, "check_output", return_value=data) as reader,
+            patch("sys.stdout", output),
+        ):
+            def finish():
+                console = launch.call_args.kwargs["stdout"]
+                console.write(b"Layout checkpoint: dark detail card compute\nprivate details\n** TEST FAILED **\n")
+                return 65
+
+            launch.return_value.__enter__.return_value.wait.side_effect = finish
+            with self.assertRaisesRegex(ValueError, "Layout test failed"):
+                review.exercise(identifier, result, self.context, self.root)
+            self.assertEqual(simctl.call_args.args, ("shutdown", identifier))
+            self.assertEqual(simctl.call_count, 2)
+            self.assertEqual(launch.call_count, 1)
+            reader.assert_called_once_with(
+                ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", result],
+                stderr=subprocess.PIPE, timeout=10,
+            )
+        self.assertEqual(output.getvalue().splitlines(), [
+            "Layout stage: test-failed", "Layout checkpoint: dark detail card compute",
+            "Layout process: failed", "Layout failure: crash",
+        ])
+
+    def test_unavailable_or_malformed_failure_details_remain_unknown(self):
+        for data in (b"private", b'{"testNodes": [], "testNodes": []}', b'{"testNodes": [null]}', b'{"testNodes": []}'):
+            output = io.StringIO()
+            with patch.object(review.subprocess, "check_output", return_value=data), patch("sys.stdout", output):
+                review.diagnose_exit(65, b"** TEST FAILED **", self.root)
+            self.assertEqual(output.getvalue(), "Layout process: failed\nLayout failure: unknown\n")
+        error = subprocess.TimeoutExpired("private", 10)
+        with patch.object(review.subprocess, "check_output", side_effect=error):
+            self.assertEqual(review.failure_messages(self.root), b"")
 
     def test_one_pass_from_the_layout_unit_bundle_is_required(self):
         test = {"nodeType": "Test Case", "nodeIdentifier": review.CASE, "result": "Passed"}
