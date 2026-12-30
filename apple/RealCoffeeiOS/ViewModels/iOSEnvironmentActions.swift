@@ -1,4 +1,5 @@
 import Foundation
+import RealCoffeeKit
 
 @MainActor
 struct iOSEnvironmentActions {
@@ -8,6 +9,13 @@ struct iOSEnvironmentActions {
 
     var isAvailable: Bool {
         access.canReadFields && isBound(to: access.scope)
+    }
+
+    var canExport: Bool {
+        guard isAvailable, let item = access.item, item.cipherType == .secureNote, item.deletedDate == nil else {
+            return false
+        }
+        return access.splitViewModel.presentedEditorMode == nil && access.splitViewModel.pendingTrash == nil
     }
 
     private func isBound(to candidate: VaultDetailAccess) -> Bool {

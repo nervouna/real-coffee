@@ -141,6 +141,16 @@ struct iOSEnvironmentImportTests {
         }
         #expect(note.rows.count == 3)
         #expect(note.rows.allSatisfy { $0.value == nil })
+        let actions = iOSEnvironmentActions(note: note, access: detail, clipboardBanner: ClipboardBannerController())
+        let export = iOSEnvironmentExport()
+        let warning = try #require(export.stage(actions))
+        export.confirm(warning)
+        let transfer = try #require(export.document)
+        let matchesImport = try transfer.contents() == bytes
+        #expect(matchesImport)
+        export.cancel(warning)
+        #expect(export.request == nil)
+        #expect(harness.pasteboard.string == nil)
     }
 
     @Test(arguments: [false, true])

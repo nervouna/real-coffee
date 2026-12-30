@@ -104,6 +104,31 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         assertMasked()
     }
 
+    func testExportWarnsAboutAllVariablesAndCancelsWithoutUnmasking() {
+        app.launch()
+        row("Workspace").tap()
+        let find = app.textFields["Find Variable"]
+        XCTAssertTrue(find.waitForExistence(timeout: 10))
+        find.tap()
+        find.typeText("empty")
+        XCTAssertTrue(app.buttons["REGION, line 2"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["EMPTY"].exists)
+        app.navigationBars["Workspace"].buttons["More"].tap()
+        let export = app.buttons["Export .env"]
+        XCTAssertTrue(export.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Copy All"].exists)
+        export.tap()
+        let warning = app.alerts["Export .env?"]
+        XCTAssertTrue(warning.waitForExistence(timeout: 5))
+        let plaintext = NSPredicate(format: "label CONTAINS %@", "All variables will be saved in plaintext")
+        XCTAssertTrue(warning.staticTexts.matching(plaintext).firstMatch.exists)
+        XCTAssertTrue(warning.buttons["Continue to Files"].exists)
+        warning.buttons["Cancel"].tap()
+        XCTAssertTrue(warning.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Configuration copied"].exists)
+        assertMasked()
+    }
+
     func testProtectedConfigurationDoesNotOfferVariablesOrCopyAllBeforeVerification() {
         app.launchArguments.append("-rcEnvironmentReprompt")
         app.launch()
@@ -118,6 +143,7 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         app.navigationBars["Workspace"].buttons["More"].tap()
         XCTAssertTrue(app.buttons["Move to Trash"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["Copy All"].exists)
+        XCTAssertFalse(app.buttons["Export .env"].exists)
         assertMasked()
     }
 
