@@ -145,8 +145,11 @@ struct ItemEditorSheet: View {
                     TextField("Name", text: $viewModel.name)
                     Picker("Folder", selection: $viewModel.folderId) {
                         Text("No Folder").tag(String?.none)
-                        ForEach(store.folders, id: \.id) { folder in
-                            Text(folder.name).tag(String?.some(folder.id))
+                        if let id = viewModel.folderId, store.folderChoice(id: id) == nil {
+                            Text("Folder unavailable").tag(String?.some(id)).disabled(true)
+                        }
+                        ForEach(store.folderChoices) { folder in
+                            Text(folder.title).tag(String?.some(folder.id))
                         }
                     }
                     Toggle("Favorite", isOn: $viewModel.favorite)

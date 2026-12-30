@@ -178,7 +178,7 @@ struct ItemDetailHeader: View {
         guard let folderId = item.folderId else {
             return nil
         }
-        return store.folders.first(where: { $0.id == folderId })?.name
+        return store.folderChoice(id: folderId)?.title
     }
 
     var body: some View {

@@ -200,8 +200,12 @@ final class VaultSplitViewModel {
         PresentationAuthority(model: ObjectIdentifier(self), detailEpoch: detailRevealEpoch, approval: repromptVerification)
     }
 
-    func acceptsPresentation(in store: VaultStore) -> Bool {
+    func acceptsStore(_ store: VaultStore) -> Bool {
         (detailStore == nil || detailStore === store) && store.status == .unlocked
+    }
+
+    func acceptsPresentation(in store: VaultStore) -> Bool {
+        acceptsStore(store)
             && presentedEditorMode == nil && !isNewFolderSheetPresented && !isGeneratorPresented
             && pendingTrash == nil && !isVerifyingReprompt && presentation.menuState?.blocksPresentation != true
             && largeTypePage(store: store) == nil

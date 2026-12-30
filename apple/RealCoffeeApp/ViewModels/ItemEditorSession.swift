@@ -87,11 +87,17 @@ final class ItemEditorSession: Identifiable {
         !submitting && !draft.isSaving && confirmation == nil && generator == nil
     }
 
+    private var canSave: Bool {
+        guard draft.canSave else { return false }
+        guard let folder = draft.selectedDestination else { return true }
+        return !store.syncInProgress && store.folderChoice(id: folder) != nil
+    }
+
     func permits(_ action: Action) -> Bool {
         switch action {
         case .lock: draftState != .expired
         case .cancel: idle && draftState != .expired
-        case .save: idle && draftState == .current && draft.canSave
+        case .save: idle && draftState == .current && canSave
         case .generator, .addWebsite: idle && draftState == .current && draft.cipherType == .login
         case .addField: idle && draftState == .current
         }
@@ -120,7 +126,7 @@ final class ItemEditorSession: Identifiable {
         return Task {
             defer { submitting = false }
             guard !Task.isCancelled, focused(marker), selection == model.detailRevealEpoch,
-                  draftState == .current, draft.canSave, sourceEditor?.hasMarkedText() != true else { return }
+                  draftState == .current, canSave, sourceEditor?.hasMarkedText() != true else { return }
             let result = await draft.saveIfCurrent(
                 access: access,
                 store: store,

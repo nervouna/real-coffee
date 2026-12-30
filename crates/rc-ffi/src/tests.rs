@@ -901,6 +901,21 @@ async fn mount_mock_mutation_endpoints(server: &MockServer, user_key: &UserKey) 
         .await;
 }
 
+fn verify_folder_membership(engine: &FfiVaultEngine, empty_folder: &FfiVaultFolder, epoch: u64) {
+    let members = engine
+        .folder_member_versions("folder-1".to_owned(), epoch)
+        .unwrap();
+    assert_eq!(members.len(), 1);
+    assert!(matches!(
+        engine.delete_folder_if_unchanged(empty_folder.clone(), members, epoch),
+        Err(FfiError::Conflict { .. })
+    ));
+    let empty = engine
+        .folder_member_versions(empty_folder.id.clone(), epoch)
+        .unwrap();
+    assert!(empty.is_empty());
+}
+
 fn verify_crud_lifecycle(engine: &Arc<FfiVaultEngine>) {
     let items = engine.list_items().unwrap();
     assert_eq!(items.len(), 1);
@@ -935,6 +950,7 @@ fn verify_crud_lifecycle(engine: &Arc<FfiVaultEngine>) {
         engine.delete_folder(created_folder, Some(epoch)),
         Err(FfiError::Conflict { .. })
     ));
+    verify_folder_membership(engine, &renamed, epoch);
     engine.delete_folder(renamed, Some(epoch)).unwrap();
     assert_eq!(engine.list_folders().unwrap().len(), 1);
     assert_eq!(engine.list_folders().unwrap()[0].id, "folder-1");

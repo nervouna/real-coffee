@@ -3,6 +3,7 @@ use crate::error::CoreError;
 use crate::model::{Cipher, Collection, Folder, Profile, SyncResponse};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -766,15 +767,30 @@ impl VaultStorage {
         Ok(None)
     }
 
+    pub(crate) fn folder_member_versions(
+        &self,
+        account: &AccountRecord,
+        id: &str,
+    ) -> Result<Vec<Vec<u8>>, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_sqlite()?;
+        require_account(&tx, account)?;
+        let members = read_folder_members(&tx, id)?;
+        tx.commit().map_sqlite()?;
+        Ok(members)
+    }
+
     pub(crate) fn folder_for_write(
         &self,
         account: &AccountRecord,
         id: &str,
+        expected_members: Option<&[Vec<u8>]>,
     ) -> Result<Folder, CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_sqlite()?;
         require_account(&tx, account)?;
         let folder = Self::read_folder(&tx, id)?;
+        require_folder_members(&tx, id, expected_members)?;
         tx.commit().map_sqlite()?;
         folder.ok_or_else(|| CoreError::NotFound("folder not found".to_owned()))
     }
@@ -784,6 +800,7 @@ impl VaultStorage {
         account: &AccountRecord,
         original: &Folder,
         renamed: Option<&Folder>,
+        expected_members: Option<&[Vec<u8>]>,
     ) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -795,6 +812,7 @@ impl VaultStorage {
                 "folder changed locally; sync again".to_owned(),
             ));
         }
+        require_folder_members(&tx, &original.id, expected_members)?;
 
         let changed = if let Some(folder) = renamed {
             let payload = serde_json::to_string(folder).map_json()?;
@@ -860,6 +878,40 @@ fn detach_removed_folder(
         return Ok(true);
     }
     Ok(false)
+}
+
+fn read_folder_members(conn: &Connection, id: &str) -> Result<Vec<Vec<u8>>, CoreError> {
+    let mut statement = conn
+        .prepare("SELECT id, payload_json FROM ciphers WHERE folder_id = ?1 ORDER BY id")
+        .map_sqlite()?;
+    statement
+        .query_map(params![id], |row| {
+            let member: String = row.get(0)?;
+            let encrypted: String = row.get(1)?;
+            let mut version = Sha256::new();
+            version.update(member.len().to_be_bytes());
+            version.update(member.as_bytes());
+            version.update(encrypted.as_bytes());
+            Ok(version.finalize().to_vec())
+        })
+        .map_sqlite()?
+        .collect::<Result<_, _>>()
+        .map_sqlite()
+}
+
+fn require_folder_members(
+    conn: &Connection,
+    id: &str,
+    expected: Option<&[Vec<u8>]>,
+) -> Result<(), CoreError> {
+    if let Some(expected) = expected
+        && read_folder_members(conn, id)? != expected
+    {
+        return Err(CoreError::Conflict(
+            "folder items changed; sync again".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn folder_exists(conn: &Connection, id: &str) -> Result<bool, CoreError> {

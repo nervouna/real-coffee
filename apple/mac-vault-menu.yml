@@ -17,6 +17,7 @@ targets:
       - path: RealCoffeeApp/ViewModels/ItemEditorViewModel.swift
       - path: RealCoffeeApp/ViewModels/LargeTypeField.swift
       - path: RealCoffeeApp/ViewModels/VaultCopy.swift
+      - path: RealCoffeeApp/ViewModels/VaultFolderCommands.swift
       - path: RealCoffeeApp/ViewModels/VaultMenuContext.swift
       - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
       - path: RealCoffeeApp/Views/EnvironmentNoteSection.swift

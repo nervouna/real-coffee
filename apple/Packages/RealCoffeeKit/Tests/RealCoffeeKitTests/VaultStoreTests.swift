@@ -1985,6 +1985,9 @@ struct VaultStoreTests {
         } else {
             try keychain.saveAccountMetadata(replacement)
             await #expect(throws: FfiError.SignedOut) {
+                _ = try await store.createFolder(name: "Wrong")
+            }
+            await #expect(throws: FfiError.SignedOut) {
                 try await store.deleteFolder(folder)
             }
             #expect(engine.storedFolders == [folder])
@@ -2096,6 +2099,9 @@ struct VaultStoreTests {
             )
         }
         try await gate.waitUntilEntered()
+        #expect(!store.canChangeFolders)
+        await #expect(throws: FfiError.VaultLocked) { _ = try await store.createFolder(name: "Wrong") }
+        await #expect(throws: FfiError.VaultLocked) { _ = try await store.renameFolder(folder, name: "Wrong") }
         await #expect(throws: FfiError.VaultLocked) { try await store.deleteFolder(folder) }
         #expect(engine.storedFolders == [folder])
         gate.open()

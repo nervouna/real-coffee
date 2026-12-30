@@ -416,6 +416,29 @@ impl FfiVaultEngine {
         )
     }
 
+    pub fn folder_member_versions(
+        &self,
+        folder_id: String,
+        expected_epoch: u64,
+    ) -> Result<Vec<Vec<u8>>, FfiError> {
+        Ok(self
+            .engine
+            .folder_member_versions(&folder_id, expected_epoch.into())?)
+    }
+
+    pub fn delete_folder_if_unchanged(
+        &self,
+        folder: FfiVaultFolder,
+        members: Vec<Vec<u8>>,
+        expected_epoch: u64,
+    ) -> Result<(), FfiError> {
+        self.block_on(self.engine.delete_folder_if_unchanged(
+            &folder.into(),
+            &members,
+            expected_epoch.into(),
+        ))
+    }
+
     pub fn attach_session(&self, tokens: FfiSessionTokens) -> Result<(), FfiError> {
         if tokens.access_token.trim().is_empty() {
             return Err(FfiError::InvalidInput {

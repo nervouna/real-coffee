@@ -178,6 +178,8 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var storedItems: [FfiVaultItem] = [] {
         didSet { localChanges &+= 1 }
     }
+    var unreadableItemIDs = Set<String>()
+    var folderMembershipUnavailable = false
     private(set) var createdNewItems: [NewFfiVaultItem] = []
     var storedSshPrivateKeys: [String: String] = [:]
     var storedFolders: [FfiVaultFolder] = [] {
@@ -453,7 +455,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func listAllItems() throws -> [FfiVaultItem] {
         try withLock {
             try requireUnlocked()
-            return storedItems
+            return storedItems.filter { !unreadableItemIDs.contains($0.id) }
         }
     }
 
@@ -620,16 +622,43 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    private func memberVersions(_ folderId: String) throws -> [Data] {
+        guard !folderMembershipUnavailable else { throw FfiError.Storage(message: "membership unavailable") }
+        let members = storedItems.filter { $0.folderId == folderId }.sorted { $0.id < $1.id }
+        return members.map { Data("\($0.id)\0\($0.revisionDate ?? "")\0\($0.deletedDate ?? "")".utf8) }
+    }
+
+    func folderMemberVersions(folderId: String, expectedEpoch: UInt64) throws -> [Data] {
+        try withLock {
+            try requireUnlocked()
+            return try memberVersions(folderId)
+        }
+    }
+
+    func deleteFolderIfUnchanged(folder: FfiVaultFolder, members: [Data], expectedEpoch: UInt64) throws {
+        try withLock {
+            try requireUnlocked()
+            guard try memberVersions(folder.id) == members else {
+                throw FfiError.Conflict(message: "folder items changed")
+            }
+            try removeFolder(folder)
+        }
+    }
+
     func deleteFolder(folder: FfiVaultFolder, expectedEpoch: UInt64?) throws {
         try withLock {
             try requireUnlocked()
-            guard let index = storedFolders.firstIndex(of: folder) else {
-                throw FfiError.Conflict(message: "stale folder")
-            }
-            storedFolders.remove(at: index)
-            for index in storedItems.indices where storedItems[index].folderId == folder.id {
-                storedItems[index].folderId = nil
-            }
+            try removeFolder(folder)
+        }
+    }
+
+    private func removeFolder(_ folder: FfiVaultFolder) throws {
+        guard let index = storedFolders.firstIndex(of: folder) else {
+            throw FfiError.Conflict(message: "stale folder")
+        }
+        storedFolders.remove(at: index)
+        for index in storedItems.indices where storedItems[index].folderId == folder.id {
+            storedItems[index].folderId = nil
         }
     }
 

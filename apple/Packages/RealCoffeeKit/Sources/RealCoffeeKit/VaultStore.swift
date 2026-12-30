@@ -16,6 +16,14 @@ public extension FfiVaultEngineProtocol {
 
     func peerDataVersion() -> Int64? { nil }
     func localChangeCount() -> UInt64? { nil }
+
+    func folderMemberVersions(folderId: String, expectedEpoch: UInt64) throws -> [Data] {
+        throw FfiError.Conflict(message: "folder membership unavailable")
+    }
+
+    func deleteFolderIfUnchanged(folder: FfiVaultFolder, members: [Data], expectedEpoch: UInt64) throws {
+        throw FfiError.Conflict(message: "folder membership unavailable")
+    }
 }
 
 @MainActor
@@ -57,6 +65,13 @@ private struct StoredFrecencyEntry: Codable {
 private struct CapturedEngine: Sendable {
     let engine: any FfiVaultEngineProtocol
     let engineSessionEpoch: UInt64
+
+    func requireDestination(_ id: String?) throws {
+        guard let id else { return }
+        guard let stored = try? engine.getFolder(id: id), stored.id.utf8.elementsEqual(id.utf8) else {
+            throw FfiError.Conflict(message: "Folder unavailable. Sync the vault and choose a destination.")
+        }
+    }
 }
 
 private struct PendingTrashMove {
@@ -346,6 +361,23 @@ public final class VaultStore {
         fileprivate let storeId: UUID
         fileprivate let session: UInt64
         fileprivate let generation: UInt64
+    }
+
+    public struct FolderMembership: Equatable, Sendable {
+        fileprivate let storeId: UUID
+        fileprivate let session: UInt64
+        fileprivate let engineEpoch: UInt64
+        fileprivate let folderId: Data
+        fileprivate let witness: ItemReadWitness?
+        fileprivate let stored: [Data]
+        fileprivate let published: Set<ItemVersion>
+
+        public var count: Int { stored.count }
+    }
+
+    private enum FolderMutation: Sendable {
+        case create
+        case existing(FfiVaultFolder)
     }
 
     public struct EnvironmentMembership: Equatable, Sendable {
@@ -1581,19 +1613,22 @@ public final class VaultStore {
         try await updateItemWithVersion(item).item
     }
 
-    public func updateItemWithVersion(_ item: FfiVaultItem) async throws -> ItemWrite {
+    public func updateItemWithVersion(_ item: FfiVaultItem, verifyDestination: Bool = false) async throws -> ItemWrite {
         try await writeItem(expectedId: item.id) {
-            try $0.engine.updateItem(item: item, expectedEpoch: $0.engineSessionEpoch)
+            if verifyDestination { try $0.requireDestination(item.folderId) }
+            return try $0.engine.updateItem(item: item, expectedEpoch: $0.engineSessionEpoch)
         }
     }
 
     public func updateEditedItem(
         _ item: FfiVaultItem,
         fieldSources: [UInt32?],
-        uriSources: [UInt32?]
+        uriSources: [UInt32?],
+        verifyDestination: Bool = false
     ) async throws -> ItemWrite {
         try await writeItem(expectedId: item.id) {
-            try $0.engine.updateEditedItem(
+            if verifyDestination { try $0.requireDestination(item.folderId) }
+            return try $0.engine.updateEditedItem(
                 item: item,
                 fieldSources: fieldSources,
                 uriSources: uriSources,
@@ -1687,9 +1722,45 @@ public final class VaultStore {
         }
     }
 
+    public var canChangeFolders: Bool {
+        status == .unlocked && replacingSession != sessionEpoch
+    }
+
+    private func publishedMembers(ofFolder id: String) -> Set<ItemVersion>? {
+        var published = Set<ItemVersion>()
+        for collection in [items, deletedItems] {
+            for item in collection where item.folderId == id {
+                guard item.folderId?.utf8.elementsEqual(id.utf8) == true,
+                      let version = itemVersion(for: item.id), published.insert(version).inserted else { return nil }
+            }
+        }
+        return published
+    }
+
+    public func members(ofFolder id: String) -> FolderMembership? {
+        guard canChangeFolders, let engine, let epoch = try? engine.sessionEpoch(),
+              let published = publishedMembers(ofFolder: id) else { return nil }
+        let witness = ItemReadWitness(engine: engine)
+        guard let stored = try? engine.folderMemberVersions(folderId: id, expectedEpoch: epoch),
+              published.count <= stored.count else { return nil }
+        return FolderMembership(
+            storeId: storeId, session: sessionEpoch, engineEpoch: epoch, folderId: Data(id.utf8),
+            witness: witness, stored: stored, published: published
+        )
+    }
+
+    public func hasCurrentMembers(_ members: FolderMembership, ofFolder id: String) -> Bool {
+        guard canChangeFolders, let engine, members.storeId == storeId, members.session == sessionEpoch,
+              members.folderId.elementsEqual(id.utf8), members.published == publishedMembers(ofFolder: id)
+        else { return false }
+        if let witness = members.witness, witness == ItemReadWitness(engine: engine) { return true }
+        let current = try? engine.folderMemberVersions(folderId: id, expectedEpoch: members.engineEpoch)
+        return current == members.stored
+    }
+
     @discardableResult
     public func createFolder(name: String) async throws -> FfiVaultFolder {
-        try await mutateVault(publication: { _ in .localWrite(itemId: nil) }) {
+        try await mutateVault(folderMutation: .create, publication: { _ in .localWrite(itemId: nil) }) {
             try $0.engine.createFolder(name: name, expectedEpoch: $0.engineSessionEpoch)
         }
     }
@@ -1697,7 +1768,7 @@ public final class VaultStore {
     @discardableResult
     public func renameFolder(_ folder: FfiVaultFolder, name: String) async throws -> FfiVaultFolder {
         try await mutateVault(
-            forFolder: folder,
+            folderMutation: .existing(folder),
             publication: { renamed in
                 guard renamed.id.utf8.elementsEqual(folder.id.utf8) else { return .refresh }
                 return .localWrite(itemId: nil)
@@ -1707,9 +1778,18 @@ public final class VaultStore {
         }
     }
 
-    public func deleteFolder(_ folder: FfiVaultFolder) async throws {
-        try await mutateVault(forFolder: folder, publication: { _ in .refresh }) {
-            try $0.engine.deleteFolder(folder: folder, expectedEpoch: $0.engineSessionEpoch)
+    public func deleteFolder(_ folder: FfiVaultFolder, confirming membership: FolderMembership? = nil) async throws {
+        if let membership, !hasCurrentMembers(membership, ofFolder: folder.id) {
+            throw FfiError.Conflict(message: "folder items changed; sync again")
+        }
+        try await mutateVault(folderMutation: .existing(folder), publication: { _ in .refresh }) {
+            if let membership {
+                try $0.engine.deleteFolderIfUnchanged(
+                    folder: folder, members: membership.stored, expectedEpoch: membership.engineEpoch
+                )
+            } else {
+                try $0.engine.deleteFolder(folder: folder, expectedEpoch: $0.engineSessionEpoch)
+            }
         }
     }
 
@@ -1901,7 +1981,7 @@ public final class VaultStore {
     private func mutateVault<T: Sendable>(
         recordsUserActivity: Bool = true,
         settlingTrashMove trashMoveToken: UInt64? = nil,
-        forFolder folder: FfiVaultFolder? = nil,
+        folderMutation: FolderMutation? = nil,
         didPublish: (T) -> Void = { _ in },
         publication: (T) -> ItemPublication,
         _ operation: @escaping @Sendable (CapturedEngine) throws -> T
@@ -1923,13 +2003,15 @@ public final class VaultStore {
         let keychain = keychainStore
         let lock = userKeyLock
 
-        if let folder {
+        if folderMutation != nil {
             guard replacingSession != epoch else {
                 throw FfiError.VaultLocked
             }
             guard let account, activeEngineBaseUrl == account.baseUrl else {
                 throw FfiError.SignedOut
             }
+        }
+        if case .existing(let folder) = folderMutation {
             guard !folder.id.isEmpty,
                   let current = folders.first(where: { $0.id.utf8.elementsEqual(folder.id.utf8) }),
                   current == folder, current.name.utf8.elementsEqual(folder.name.utf8) else {
@@ -1937,7 +2019,7 @@ public final class VaultStore {
             }
         }
         let result = try await runSessionBound { () -> (value: T, snapshot: UnlockedSnapshot) in
-            if folder != nil {
+            if folderMutation != nil {
                 try lock.withLock {
                     guard let account, try keychain.loadAccountMetadata() == account else {
                         throw FfiError.SignedOut
@@ -1952,7 +2034,7 @@ public final class VaultStore {
                 try operation(captured)
             }
             let snapshot = try Self.loadUnlockedSnapshot(from: activeEngine)
-            if folder != nil, try keychain.loadAccountMetadata() != account {
+            if folderMutation != nil, try keychain.loadAccountMetadata() != account {
                 throw FfiError.SignedOut
             }
             return (value, snapshot)
@@ -1975,7 +2057,7 @@ public final class VaultStore {
                 recordUserActivity()
             }
         }
-        if folder != nil, epoch != sessionEpoch || status != .unlocked {
+        if folderMutation != nil, epoch != sessionEpoch || status != .unlocked {
             throw status == .signedOut ? FfiError.SignedOut : FfiError.VaultLocked
         }
         return result.value

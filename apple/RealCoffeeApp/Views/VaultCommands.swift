@@ -176,6 +176,7 @@ struct VaultCommands: Commands {
 
     var body: some Commands {
         let activeEditor = editor
+        let selectedFolder = menu?.selectedFolder
         CommandGroup(replacing: .newItem) {
             Button("New Item") { menu?.create() }
                 .keyboardShortcut(VaultWindowCommand.create.shortcut)
@@ -186,7 +187,7 @@ struct VaultCommands: Commands {
             .disabled(!available)
             Button("New Folder…") { menu?.newFolder() }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
-                .disabled(!available)
+                .disabled(menu?.canManageFolders != true)
             if let activeEditor {
                 Divider()
                 Button("Save") { activeEditor.save() }
@@ -196,6 +197,8 @@ struct VaultCommands: Commands {
                     .keyboardShortcut(activeEditor.permits(.cancel) ? .cancelAction : nil)
                     .disabled(!activeEditor.permits(.cancel))
             }
+            Divider()
+            VaultFolderActions(menu: menu, target: selectedFolder)
             Divider()
             Button("Sync Now") {
                 guard let menu else { return }
@@ -296,6 +299,22 @@ struct VaultCommands: Commands {
     }
 }
 
+struct VaultFolderActions: View {
+    let menu: VaultMenuContext?
+    let target: VaultFolderTarget?
+
+    var body: some View {
+        Button("Rename Folder…") {
+            if let target { menu?.renameFolder(target) }
+        }
+        .disabled(target == nil || menu?.canManageFolders != true)
+        Button("Delete Folder…") {
+            if let target { menu?.requestFolderDeletion(target) }
+        }
+        .disabled(target == nil || menu?.canManageFolders != true)
+    }
+}
+
 struct NewVaultItems: View {
     let menu: VaultMenuContext?
 
@@ -365,10 +384,13 @@ private struct VaultDestinations: View {
             }
         }
         Button("Watchtower") { menu?.go(to: .watchtower) }
-        if let menu, menu.isAvailable, !menu.store.folders.isEmpty {
+        if let menu, menu.canManageFolders, !menu.store.folders.isEmpty {
             Divider()
-            ForEach(menu.store.folders, id: \.id) { folder in
-                Button(folder.name) { menu.go(to: .folder(id: folder.id)) }
+            ForEach(menu.folderDestinations, id: \.choice.id) { target in
+                Button(target.choice.title) {
+                    guard target.isCurrent(in: menu.store, model: menu.model) else { return }
+                    menu.go(to: .folder(id: target.choice.id))
+                }
             }
         }
         Divider()
@@ -436,14 +458,24 @@ struct VaultItemActions: View {
         button(target?.favorite == true ? "Remove from Favorites" : "Add to Favorites", .favorite)
         Menu("Move to Folder") {
             button("No Folder", .move(nil))
-            if let menu, menu.isAvailable {
-                ForEach(menu.store.folders, id: \.id) { folder in
-                    button(folder.name, .move(folder.id))
+            if let menu, menu.canManageFolders, let target, target.canMove {
+                let destinations = menu.folderDestinations
+                if !destinations.isEmpty {
+                    Divider()
+                    ForEach(destinations, id: \.choice.id) { destination in
+                        Button {
+                            menu.move(target, to: destination)
+                        } label: {
+                            Label(destination.choice.title, systemImage: "folder")
+                        }
+                        .disabled(!target.permits(.move(destination.choice.id)))
+                    }
                 }
+                Divider()
+                Button("New Folder…") { menu.newFolder(moving: target) }
             }
         }
-        .disabled(menu?.isAvailable != true || target?.authorized != true || target?.inTrash == true
-            || (menu?.store.folders.isEmpty == true && target?.folderID == nil))
+        .disabled(menu?.canManageFolders != true || target?.canMove != true)
         Divider()
         if target?.inTrash != true {
             button("Move to Trash…", .trash, key: KeyboardShortcut(.delete, modifiers: .command))
@@ -614,11 +646,12 @@ struct VaultMenuConfirmation: ViewModifier {
     }
 }
 
-private extension VaultMenuPrompt {
+extension VaultMenuPrompt {
     var command: String {
         switch action {
         case .trash: "Move to Trash"
         case .delete: "Delete Permanently"
+        case .deleteFolder: "Delete Folder"
         case .signOut: "Sign Out"
         }
     }
@@ -627,6 +660,10 @@ private extension VaultMenuPrompt {
         switch action {
         case .trash: "You can restore it from Trash."
         case .delete: "This item will be permanently removed and cannot be recovered."
+        case .deleteFolder(_, let members):
+            members.count == 1
+                ? "1 item will be kept. Only the folder will be removed."
+                : "\(members.count) items will be kept, including any in Trash. Only the folder will be removed."
         case .signOut: "Local encrypted vault data and saved biometric keys on this Mac will be cleared."
         }
     }
