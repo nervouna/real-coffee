@@ -1,6 +1,7 @@
 import Foundation
 import RealCoffeeKit
 import Testing
+import UniformTypeIdentifiers
 @testable import RealCoffeeiOS
 
 @Suite
@@ -99,8 +100,20 @@ struct iOSEnvironmentNoteTests {
         let last = try #require(mode.last)
         let empty = try #require(detail.rows(matching: "EMPTY").first)
         func check(_ expected: String, label: String) {
-            let same = harness.pasteboard.string?.utf8.elementsEqual(expected.utf8) == true
-            #expect(same)
+            let expectedBytes = Data(expected.utf8)
+            let bytes = harness.pasteboard.data(forPasteboardType: UTType.utf8PlainText.identifier)
+            let exactBytes = bytes == expectedBytes
+            #expect(exactBytes)
+            let exact = bytes.map { String(decoding: $0, as: UTF8.self).utf8.elementsEqual(expected.utf8) } == true
+            #expect(exact)
+            let reference = NSString(data: expectedBytes, encoding: String.Encoding.utf8.rawValue) as String?
+            let text = harness.pasteboard.string
+            let exactText = if let reference, let text {
+                text.utf8.elementsEqual(reference.utf8)
+            } else {
+                false
+            }
+            #expect(exactText)
             #expect(banner.copiedLabel == label)
             #expect(banner.isVisible)
             #expect(detail.rows().allSatisfy { $0.value == nil })
