@@ -2,6 +2,7 @@ import AppKit
 import RealCoffeeKit
 import SwiftUI
 import Testing
+import Vision
 @testable import RealCoffee
 
 @Suite
@@ -435,8 +436,10 @@ struct EnvironmentNoteTests {
                 }
             }
             pending.append(contentsOf: element.accessibilityChildren() ?? [])
-            for child in element.accessibilityChildrenInNavigationOrder() ?? [] {
-                pending.append(child)
+            if let children = element.accessibilityChildrenInNavigationOrder() as NSArray? {
+                for child in children {
+                    pending.append(child)
+                }
             }
         }
         return elements
@@ -452,6 +455,106 @@ struct EnvironmentNoteTests {
             ].compactMap { $0 })
         }
         return text.joined(separator: "\n")
+    }
+
+    private enum EmptyTitle: String, Sendable {
+        case environments = "Environments"
+        case selection = "Select an Item"
+    }
+
+    private func environmentCell(
+        in host: NSView, elements: [any NSAccessibilityProtocol], section: VaultSidebarSection
+    ) -> NSView? {
+        for case let table as NSTableView in elements {
+            guard table.isDescendant(of: host), !table.isHiddenOrHasHiddenAncestor,
+                  !table.visibleRect.isEmpty, table.convert(table.visibleRect, to: host).midX < host.bounds.width / 4,
+                  table.selectedRow >= 0, table.numberOfColumns > 0 else { continue }
+            let row = table.selectedRow + (section == .secureNotes ? 1 : 0)
+            guard row < table.numberOfRows,
+                  let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false),
+                  !cell.isHiddenOrHasHiddenAncestor, !cell.visibleRect.isEmpty else { continue }
+            return cell
+        }
+        return nil
+    }
+
+    private func emptyTitleImage(
+        _ title: EmptyTitle, in host: NSView, elements: [any NSAccessibilityProtocol], section: VaultSidebarSection
+    ) -> CGImage? {
+        host.displayIfNeeded()
+        let view: NSView
+        let bitmap: NSBitmapImageRep?
+        switch title {
+        case .environments:
+            guard let cell = environmentCell(in: host, elements: elements, section: section) else { return nil }
+            view = cell
+            bitmap = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(cell.bounds.width * 3), pixelsHigh: Int(cell.bounds.height * 3),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            )
+            bitmap?.size = cell.bounds.size
+        case .selection:
+            view = host
+            bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)
+        }
+        guard let bitmap else { return nil }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let image = bitmap.cgImage,
+              let context = CGContext(
+                  data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+        let area = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(area)
+        context.draw(image, in: area)
+        return context.makeImage()
+    }
+
+    @concurrent
+    private static func recognizes(_ title: EmptyTitle, in image: CGImage) async throws -> Bool {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .fast
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        for (stage, devices) in try request.supportedComputeStageDevices {
+            for case .cpu(let cpu) in devices {
+                request.setComputeDevice(.cpu(cpu), for: stage)
+                break
+            }
+        }
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        return request.results?.contains { observation in
+            if title == .selection && observation.boundingBox.midX <= 0.4 { return false }
+            return observation.topCandidates(1).first?.string.contains(title.rawValue) == true
+        } == true
+    }
+
+    private func waitForEmptyTitle(
+        _ title: EmptyTitle, in host: NSView, fixture: Fixture,
+        until deadline: ContinuousClock.Instant = ContinuousClock.now + .seconds(5)
+    ) async throws {
+        let model = fixture.model
+        while true {
+            let inTime = ContinuousClock.now < deadline
+            try #require(inTime, "The hosted view did not show \(title.rawValue)")
+            host.layoutSubtreeIfNeeded()
+            let empty = (model.selectedSection == .secureNotes || model.selectedSection == .environments)
+                && model.selectedItemId == nil && model.selectedItem(in: fixture.store) == nil
+                && model.presentedEditorMode == nil && host.window != nil && host.window?.attachedSheet == nil
+            try #require(empty, "Expected an empty detail before checking the sidebar")
+            let elements = accessibleElements(in: host)
+            let hasDetail = elements.contains {
+                $0.accessibilityRole() == .button && $0.accessibilityIdentifier() == "environmentSourceToggle"
+            }
+            if !hasDetail {
+                if accessibleText(in: elements).contains(title.rawValue) { return }
+                if let image = emptyTitleImage(title, in: host, elements: elements, section: model.selectedSection),
+                   try await Self.recognizes(title, in: image) { return }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
     }
 
     private func showsMaskedFields(_ fields: [NSTextField], variable: String, sensitive: [String]) -> Bool {
@@ -545,8 +648,8 @@ struct EnvironmentNoteTests {
         for section in [VaultSidebarSection.secureNotes, .environments] {
             menu.go(to: section)
             #expect(model.selectedSection == section)
-            try await waitForContent("Environments", in: controller.view)
-            try await waitForContent("Select an Item", in: controller.view)
+            try await waitForEmptyTitle(.environments, in: controller.view, fixture: fixture)
+            try await waitForEmptyTitle(.selection, in: controller.view, fixture: fixture)
             let rows = model.filteredItems(in: store)
             try #require(rows.map(\.id) == [fixture.original.id])
             model.selectedItemId = rows.first?.id
