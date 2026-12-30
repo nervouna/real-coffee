@@ -5,9 +5,10 @@ public enum EnvironmentImportPolicy {
 
     public static func source(from bytes: Data) -> String? {
         guard !bytes.isEmpty, bytes.count <= maximumUTF8Bytes,
-              !bytes.contains(where: isBinaryControl),
-              let text = String(validating: bytes, as: UTF8.self), text.utf8.elementsEqual(bytes)
+              !bytes.contains(where: isBinaryControl)
         else { return nil }
+        let text = String(decoding: bytes, as: UTF8.self)
+        guard text.utf8.elementsEqual(bytes) else { return nil }
         return text
     }
 
