@@ -58,6 +58,16 @@ enum iOSUITestFixture {
             engine.storedFolders = [
                 FfiVaultFolder(id: "personal", name: "Personal", creationDate: nil, revisionDate: nil)
             ]
+        } else if CommandLine.arguments.contains("-rcEnvironmentNote"),
+                  let ordinary = items().first(where: { $0.cipherType == .secureNote }),
+                  let login = items().first(where: { $0.cipherType == .login }) {
+            var environment = ordinary
+            environment.id = "fixture-environment"
+            environment.name = "Workspace"
+            environment.notes = "# private-marker\nREGION=mountain-value\nEMPTY=\nREGION='delta-value'"
+            environment.fields = [FfiVaultField(name: "Team", fieldType: .text, value: "Example", linkedId: nil)]
+            environment.reprompt = CommandLine.arguments.contains("-rcEnvironmentReprompt") ? 1 : nil
+            engine.storedItems = [environment, ordinary, login]
         } else {
             engine.storedItems = isLong ? items() + filler() : items()
         }

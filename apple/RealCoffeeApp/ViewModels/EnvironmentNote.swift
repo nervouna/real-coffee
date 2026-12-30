@@ -99,7 +99,7 @@ final class EnvironmentNote {
         self.duplicateLines = duplicates
     }
 
-    fileprivate func matches(_ candidate: VaultDetailAccess, model: VaultSplitViewModel) -> Bool {
+    func matches(_ candidate: VaultDetailAccess, model: VaultSplitViewModel) -> Bool {
         self.model === model && access?.target == candidate.target && revealSession == model.inlineRevealSession
     }
 
@@ -167,11 +167,12 @@ final class EnvironmentNote {
     }
 
     @discardableResult
-    func toggle(_ line: UInt64) -> Bool {
+    func toggle(_ line: UInt64, ifRevealed expected: Bool? = nil) -> Bool {
         guard !showsSource, access?.canToggleInline == true, currentItem != nil,
               occurrences.contains(where: { $0.line == line }) else {
             return false
         }
+        if let expected, revealed.contains(line) != expected { return false }
         if !revealed.insert(line).inserted {
             revealed.remove(line)
         }

@@ -17,8 +17,12 @@ final class ClipboardBannerController {
         store: VaultStore,
         now: Date = .now
     ) {
-        dismissTask?.cancel()
         _ = store.copySensitive(value, forItemId: itemId)
+        showSensitiveCopy(label: label, store: store, now: now)
+    }
+
+    func showSensitiveCopy(label: String, store: VaultStore, now: Date) {
+        dismissTask?.cancel()
         copiedLabel = label
         isVisible = true
 

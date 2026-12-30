@@ -32,6 +32,7 @@ targets:
           - iOSRootView.swift
           - iOSMainTabView.swift
       - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
+      - path: RealCoffeeApp/ViewModels/EnvironmentNote.swift
       - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
       - path: RealCoffeeApp/ViewModels/LargeTypeField.swift
       - path: RealCoffeeApp/ViewModels/LargeTypeLayout.swift

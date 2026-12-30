@@ -1,0 +1,156 @@
+import XCTest
+
+final class iOSEnvironmentNoteUITests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func setUp() {
+        continueAfterFailure = false
+        app = XCUIApplication()
+        app.launchArguments = ["-rcUITestFixture", "-rcEnvironmentNote"]
+    }
+
+    private func row(_ name: String) -> XCUIElement {
+        let result = app.cells.containing(.staticText, identifier: name).element
+        XCTAssertTrue(result.waitForExistence(timeout: 20))
+        return result
+    }
+
+    private func assertMasked() {
+        let markers = ["mountain-value", "delta-value", "private-marker", "REGION="]
+        let predicates = markers.map {
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", $0, $0)
+        }
+        let predicate = NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
+        let matches = app.descendants(matching: .any).matching(predicate)
+        XCTAssertFalse(matches.firstMatch.exists)
+        XCTAssertFalse(app.buttons["Notes"].exists)
+        XCTAssertFalse(app.staticTexts["Notes"].exists)
+    }
+
+    func testVariableCopyActionsLeaveTheBodyMasked() {
+        app.launch()
+        row("Workspace").tap()
+        let firstIdentifier = "REGION, line 2"
+        let first = app.buttons[firstIdentifier]
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Secure Note"].exists)
+        XCTAssertTrue(app.buttons["Team"].exists)
+        let maskedBeforeCopy = first.value as? String == "Hidden value"
+        XCTAssertTrue(maskedBeforeCopy)
+        assertMasked()
+        first.tap()
+        XCTAssertTrue(app.staticTexts["Value copied"].waitForExistence(timeout: 5))
+        let matches = app.buttons.matching(identifier: firstIdentifier).allElementsBoundByAccessibilityElement
+        guard matches.count == 1, let target = matches.first else {
+            XCTFail("Expected exactly one variable row after copying")
+            return
+        }
+        guard target.exists, target.isEnabled, target.isHittable else {
+            XCTFail("The variable row is not actionable after copying")
+            return
+        }
+        let frame = target.frame
+        guard !frame.isEmpty, app.frame.contains(frame) else {
+            XCTFail("The variable row is not fully visible after copying")
+            return
+        }
+        let maskedAfterCopy = target.value as? String == "Hidden value"
+        XCTAssertTrue(maskedAfterCopy)
+        target.press(forDuration: 1)
+        let assignment = app.buttons["Copy KEY=VALUE"]
+        XCTAssertTrue(assignment.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Copy Value"].exists)
+        XCTAssertTrue(app.buttons["Reveal"].exists)
+        assertMasked()
+        assignment.tap()
+        XCTAssertTrue(app.staticTexts["Assignment copied"].waitForExistence(timeout: 5))
+        app.buttons["Actions for REGION, line 2"].tap()
+        XCTAssertTrue(assignment.waitForExistence(timeout: 5))
+        app.buttons["Copy Value"].tap()
+        XCTAssertTrue(app.staticTexts["Value copied"].waitForExistence(timeout: 5))
+        app.navigationBars["Workspace"].buttons["More"].tap()
+        let copyAll = app.buttons["Copy All"]
+        XCTAssertTrue(copyAll.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Move to Trash"].exists)
+        copyAll.tap()
+        XCTAssertTrue(app.staticTexts["Configuration copied"].waitForExistence(timeout: 5))
+        assertMasked()
+    }
+
+    func testEyeAndNameFilterTargetOneOccurrenceAndKeepTheOtherHidden() {
+        app.launch()
+        row("Workspace").tap()
+        let reveal = app.buttons["Reveal REGION, line 4"]
+        XCTAssertTrue(reveal.waitForExistence(timeout: 10))
+        reveal.tap()
+        XCTAssertTrue(app.buttons["Hide REGION, line 4"].waitForExistence(timeout: 5))
+        let selectedValueRevealed = app.buttons["REGION, line 4"].value as? String == "delta-value"
+        XCTAssertTrue(selectedValueRevealed)
+        let firstValueMasked = app.buttons["REGION, line 2"].value as? String == "Hidden value"
+        XCTAssertTrue(firstValueMasked)
+        XCTAssertFalse(app.staticTexts["Value copied"].exists)
+        app.buttons["Hide REGION, line 4"].tap()
+        let find = app.textFields["Find Variable"]
+        find.tap()
+        find.typeText("reg")
+        XCTAssertTrue(app.buttons["REGION, line 2"].exists)
+        XCTAssertTrue(app.buttons["REGION, line 4"].exists)
+        XCTAssertFalse(app.buttons["EMPTY"].exists)
+        app.buttons["Clear variable search"].tap()
+        find.tap()
+        find.typeText("mountain")
+        XCTAssertTrue(app.staticTexts["No matching variables"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["REGION, line 2"].exists)
+        assertMasked()
+    }
+
+    func testProtectedConfigurationDoesNotOfferVariablesOrCopyAllBeforeVerification() {
+        app.launchArguments.append("-rcEnvironmentReprompt")
+        app.launch()
+        let workspace = row("Workspace")
+        XCTAssertFalse(workspace.staticTexts["3 variables"].exists)
+        workspace.tap()
+        XCTAssertTrue(app.secureTextFields["Master Password"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.textFields["Find Variable"].exists)
+        XCTAssertFalse(app.buttons["REGION, line 2"].exists)
+        XCTAssertFalse(app.buttons["Team"].exists)
+        XCTAssertFalse(app.staticTexts["Variables"].exists)
+        app.navigationBars["Workspace"].buttons["More"].tap()
+        XCTAssertTrue(app.buttons["Move to Trash"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Copy All"].exists)
+        assertMasked()
+    }
+
+    private func assertNoConfigurationSwipeCopy() throws {
+        let workspace = row("Workspace")
+        let middle = workspace.frame.midY
+        workspace.swipeLeft()
+        let targets = app.buttons.matching(identifier: "Trash").allElementsBoundByAccessibilityElement
+        let trash = try XCTUnwrap(targets.first { $0.frame.minY <= middle && $0.frame.maxY >= middle })
+        XCTAssertTrue(trash.isHittable)
+        XCTAssertFalse(app.buttons["Copy"].exists)
+    }
+
+    func testConfigurationHasNoSwipeCopyInAllOrNotes() throws {
+        app.launch()
+        try assertNoConfigurationSwipeCopy()
+        app.terminate()
+        app.launch()
+        let login = row("Fixture Login")
+        let filters = app.scrollViews["categoryFilterBar"]
+        XCTAssertTrue(filters.waitForExistence(timeout: 20))
+        let notes = filters.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Notes'")).element
+        notes.tap()
+        XCTAssertFalse(login.exists)
+        try assertNoConfigurationSwipeCopy()
+    }
+
+    func testOrdinaryNoteStillOffersSwipeCopy() {
+        app.launch()
+        row("Fixture Note").swipeLeft()
+        let copy = app.buttons["Copy"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 5))
+        copy.tap()
+        XCTAssertTrue(app.staticTexts["Notes copied"].waitForExistence(timeout: 5))
+    }
+}

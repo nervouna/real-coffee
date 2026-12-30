@@ -38,6 +38,14 @@ struct iOSDetailAccess {
         isCurrent && scope.canReadFields
     }
 
+    func notesContent(retaining previous: EnvironmentNote? = nil) -> ItemNotesContent? {
+        guard canReadFields else {
+            previous?.invalidate()
+            return nil
+        }
+        return ItemNotesContent.make(for: scope, store: store, model: splitViewModel, retaining: previous)
+    }
+
     func largeTypeAction(_ fieldId: String) -> (() -> Void)? {
         guard canReadFields else { return nil }
         return scope.largeTypeAction(fieldId)

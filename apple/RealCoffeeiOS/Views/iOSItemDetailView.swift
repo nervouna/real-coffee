@@ -113,6 +113,7 @@ struct iOSItemDetailView: View {
     @State private var showsBarTitle = false
     @State private var trashRequest: DetailTrashConfirmation?
     @State private var deletion = PermanentDeletion()
+    @State private var environmentNote: EnvironmentNote?
 
     private var store: VaultStore { access.store }
     private var splitViewModel: VaultSplitViewModel { access.splitViewModel }
@@ -204,6 +205,14 @@ struct iOSItemDetailView: View {
 
     private var moreMenu: some View {
         Menu {
+            if let environmentNote {
+                let actions = variableActions(environmentNote)
+                if actions.isAvailable {
+                    Button("Copy All", systemImage: "doc.on.doc") {
+                        actions.copy(.all)
+                    }
+                }
+            }
             if isInTrash {
                 Button("Restore Item", systemImage: "arrow.uturn.backward") {
                     Task {
@@ -227,6 +236,10 @@ struct iOSItemDetailView: View {
             Image(systemName: "ellipsis")
         }
         .accessibilityLabel("More")
+    }
+
+    private func variableActions(_ note: EnvironmentNote) -> iOSEnvironmentActions {
+        iOSEnvironmentActions(note: note, access: access, clipboardBanner: clipboardBanner)
     }
 
     private var heading: some View {
@@ -349,7 +362,18 @@ struct iOSItemDetailView: View {
             }
         }
 
-        if let notes = item.notes, !notes.isEmpty {
+        switch access.notesContent(retaining: environmentNote) {
+        case .environment(let note):
+            iOSEnvironmentNoteSection(actions: variableActions(note))
+                .id(ObjectIdentifier(note))
+                .onAppear { environmentNote = note }
+                .onDisappear {
+                    note.invalidate()
+                    if environmentNote === note {
+                        environmentNote = nil
+                    }
+                }
+        case .plain(let notes):
             iOSDetailGroup("Notes") {
                 let copyNotes = {
                     clipboardBanner.copySensitive(
@@ -374,6 +398,8 @@ struct iOSItemDetailView: View {
                 )
                 .detailRow()
             }
+        case nil:
+            EmptyView()
         }
 
         if !item.passwordHistory.isEmpty {
@@ -414,7 +440,7 @@ private enum iOSDetailInsets {
     static let field: CGFloat = 19
 }
 
-private struct iOSDetailGroup<Content: View>: View {
+struct iOSDetailGroup<Content: View>: View {
     let title: String?
     let content: Content
     @Environment(\.displayScale) private var scale
@@ -459,7 +485,9 @@ private extension View {
             }
         }
     }
+}
 
+extension View {
     func detailRow() -> some View {
         frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .padding(.vertical, 11)
@@ -1017,12 +1045,14 @@ private struct iOSSshPrivateKeyRow: View {
 
 private let hiddenValueMask = "••••••••••••"
 
-private struct iOSRevealButton: View {
+struct iOSRevealButton: View {
     @Environment(\.detailAccess) private var access
     let isRevealed: Bool
+    var target: String?
     let action: () -> Void
 
     var body: some View {
+        let title = isRevealed ? "Hide" : "Reveal"
         Button {
             guard access?.canReadFields == true else { return }
             action()
@@ -1034,7 +1064,7 @@ private struct iOSRevealButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
-        .accessibilityLabel(isRevealed ? "Hide" : "Reveal")
+        .accessibilityLabel(target.map { "\(title) \($0)" } ?? title)
     }
 }
 

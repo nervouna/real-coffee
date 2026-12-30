@@ -6,12 +6,23 @@ extension iOSDetailRowMenu {
         guard access?.canReadFields == true, !isSecret || isRevealed else { return nil }
         return displayed()
     }
+
+    @MainActor
+    func buttons(perform: @escaping (Action) -> Void) -> some View {
+        ForEach(actions, id: \.self) { action in
+            Button(action.title, systemImage: action.systemImage) {
+                perform(action)
+            }
+        }
+    }
 }
 
 struct iOSDetailRowMenuHandlers {
     var copy: () -> Void
     var toggleReveal: (() -> Void)?
     var showInLargeType: (() -> Void)?
+    var copyAssignment: (() -> Void)?
+    var isBoundTo: (@MainActor (VaultDetailAccess) -> Bool)?
 
     @MainActor
     func perform(
@@ -20,14 +31,17 @@ struct iOSDetailRowMenuHandlers {
         access: VaultDetailAccess?,
         openURL: (URL) -> Void
     ) {
-        guard access?.canReadFields == true, menu.action(action) != nil else { return }
+        guard let access, access.canReadFields, menu.action(action) != nil else { return }
+        if let isBoundTo, !isBoundTo(access) { return }
         switch action {
         case .open:
             if let url = menu.openURL {
                 openURL(url)
             }
-        case .copy:
+        case .copy, .copyValue:
             copy()
+        case .copyAssignment:
+            copyAssignment?()
         case .reveal, .hide:
             toggleReveal?()
         case .showInLargeType:
@@ -43,19 +57,32 @@ private struct iOSDetailRowMenuModifier: ViewModifier {
     @Environment(\.openURL) private var openURL
 
     func body(content: Content) -> some View {
-        content
+        menuTarget(content)
             .accessibilityHidden(access?.canReadFields != true)
-            .contextMenu {
-                ForEach(menu.actions, id: \.self) { action in
-                    Button(action.title, systemImage: action.systemImage) {
-                        perform(action)
-                    }
-                }
-            }
             .accessibilityMenuAction(menu.action(.open)) { perform(.open) }
             .accessibilityMenuAction(menu.action(.copy)) { perform(.copy) }
+            .accessibilityMenuAction(menu.action(.copyValue)) { perform(.copyValue) }
+            .accessibilityMenuAction(menu.action(.copyAssignment)) { perform(.copyAssignment) }
             .accessibilityMenuAction(menu.revealToggle) { perform(menu.revealToggle ?? .reveal) }
             .accessibilityMenuAction(menu.action(.showInLargeType)) { perform(.showInLargeType) }
+    }
+
+    @ViewBuilder
+    private func menuTarget(_ content: Content) -> some View {
+        if menu.kind == .variable {
+            content.contextMenu {
+                if access?.canReadFields == true {
+                    menu.buttons(perform: perform)
+                }
+            } preview: {
+                Label("Hidden value", systemImage: "eye.slash")
+                    .padding()
+            }
+        } else {
+            content.contextMenu {
+                menu.buttons(perform: perform)
+            }
+        }
     }
 
     private func perform(_ action: iOSDetailRowMenu.Action) {

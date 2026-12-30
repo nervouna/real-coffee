@@ -20,6 +20,140 @@ struct iOSRepromptSyncTests {
         return harness
     }
 
+    private func noteAccess(in store: VaultStore, model: VaultSplitViewModel) throws -> iOSDetailAccess {
+        let access = iOSDetailAccess(store: store, splitViewModel: model, itemId: "note", showsVaultItem: true)
+        return try #require(access)
+    }
+
+    private func verify(_ access: iOSDetailAccess, in harness: iOSTestStoreHarness) async throws {
+        let item = try #require(access.item)
+        access.splitViewModel.repromptPassword = harness.engine.expectedMasterPassword
+        let verified = await access.splitViewModel.submitRepromptPassword(for: item, store: harness.store)
+        try #require(verified)
+    }
+
+    enum NoteChange: CaseIterable, Equatable, Sendable {
+        case lock, signOut, splitSelection, navigation, leaveDetail, hideDetail
+        case replacement, removeAndRecreate, favorite, folder
+    }
+
+    private func apply(
+        _ change: NoteChange,
+        to actions: iOSEnvironmentActions,
+        in harness: iOSTestStoreHarness
+    ) async throws {
+        let store = harness.store
+        let model = actions.access.splitViewModel
+        let id = actions.access.scope.target.version.itemId
+        switch change {
+        case .lock:
+            try await store.lock()
+            #expect(actions.rows().isEmpty)
+            #expect(!actions.copy(.all))
+            try await store.unlockWithPassword(harness.engine.expectedMasterPassword)
+        case .signOut:
+            let items = harness.engine.storedItems
+            try await store.signOut()
+            #expect(actions.rows().isEmpty)
+            #expect(!actions.copy(.all))
+            harness.engine.storedItems = items
+            _ = try await store.signIn(
+                baseUrl: "https://vault.example", email: "other@example.invalid", masterPassword: UUID().uuidString
+            )
+        case .splitSelection:
+            model.openVaultItemId = "other"
+            #expect(actions.rows().isEmpty)
+            model.openItemDetail(id: "other")
+            model.openVaultItemId = id
+            model.openItemDetail(id: id)
+        case .navigation:
+            model.openVaultItemId = "other"
+            model.openVaultItemId = id
+        case .leaveDetail:
+            model.leaveItemDetail(id: id, store: store)
+            model.openItemDetail(id: id)
+        case .hideDetail:
+            model.hideItemDetail(id: id, store: store)
+        case .replacement:
+            harness.engine.storedItems[0].notes = "HOST=replaced\nHOST=next"
+            _ = try await store.sync()
+        case .removeAndRecreate:
+            let removed = harness.engine.storedItems.removeFirst()
+            try store.reloadItemsFromSharedStorage()
+            harness.engine.storedItems.insert(removed, at: 0)
+            try store.reloadItemsFromSharedStorage()
+        case .favorite:
+            harness.engine.storedItems[0].favorite.toggle()
+            try store.reloadItemsFromSharedStorage()
+        case .folder:
+            harness.engine.storedItems[0].folderId = "folder"
+            try store.reloadItemsFromSharedStorage()
+        }
+    }
+
+    @Test(arguments: NoteChange.allCases)
+    func retainedVariableControlsCannotActAfterTheNoteChanges(_ change: NoteChange) async throws {
+        var item = iOSTestFixtures.secureNote(id: "note", name: "Project", notes: "HOST=first\nHOST=second")
+        item.revisionDate = "2026-12-27T00:00:00Z"
+        let harness = try await signedIn(item)
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel()
+        let banner = ClipboardBannerController()
+        model.openVaultItemId = item.id
+        model.openItemDetail(id: item.id)
+        let original = try noteAccess(in: store, model: model)
+        let protected = try #require(original.item)
+        #expect(original.notesContent() == nil)
+        #expect(iOSVaultRowAppearance.subtitle(of: protected) == nil)
+        let suppressed = iOSVaultRowAppearance.quickSecret(for: protected) == nil
+        #expect(suppressed)
+        model.searchQuery = "HOST"
+        #expect(model.filteredItems(in: store).isEmpty)
+        try await verify(original, in: harness)
+        guard case .environment(let note) = original.notesContent() else {
+            Issue.record("Expected a verified environment")
+            return
+        }
+        let actions = iOSEnvironmentActions(note: note, access: original, clipboardBanner: banner)
+        let row = try #require(actions.rows().last)
+        let handlers = actions.handlers(for: row)
+        let menu = iOSDetailRowMenu(variableIsRevealed: false)
+        handlers.perform(.reveal, menu: menu, access: original.scope) { _ in Issue.record("Unexpected URL") }
+        let oneRevealed = actions.rows().map(\.value) == [nil, "second"]
+        #expect(oneRevealed)
+        try await apply(change, to: actions, in: harness)
+        let current = try noteAccess(in: store, model: model)
+        if change == .favorite || change == .folder {
+            #expect(current.canReadFields)
+        } else {
+            #expect(!current.canReadFields)
+            #expect(current.notesContent() == nil)
+            try await verify(current, in: harness)
+        }
+        guard case .environment(let fresh) = current.notesContent() else {
+            Issue.record("Expected a new environment after verification")
+            return
+        }
+        let count = harness.pasteboard.changeCount
+        #expect(!actions.isAvailable)
+        #expect(actions.rows(matching: "host").isEmpty)
+        #expect(!actions.copy(.all))
+        for action in menu.actions {
+            handlers.perform(action, menu: menu, access: current.scope) { _ in Issue.record("Unexpected URL") }
+        }
+        #expect(original.notesContent() == nil)
+        #expect(note.rows.isEmpty)
+        #expect(!banner.isVisible)
+        #expect(harness.pasteboard.changeCount == count)
+        #expect(fresh.rows.count == 2)
+        #expect(fresh.rows.allSatisfy { $0.value == nil })
+        let available = iOSEnvironmentActions(note: fresh, access: current, clipboardBanner: banner)
+        #expect(available.copy(.value(1)))
+        let latest = harness.pasteboard.string == (change == .replacement ? "replaced" : "first")
+        #expect(latest)
+    }
+
     @Test
     func metadataPreservesApprovalButExpiresRowsMenusAndConfirmations() async throws {
         let harness = try await signedIn(iOSTestFixtures.login(id: "one", name: "First"))
