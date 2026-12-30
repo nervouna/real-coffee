@@ -415,6 +415,9 @@ private struct VaultItemRow: View {
         if VaultSplitViewModel.requiresReprompt(item), item.cipherType != .login {
             return nil
         }
+        if item.cipherType == .secureNote {
+            return store.publishedNoteSubtitle(for: item.id)
+        }
         return VaultItemSubtitle.text(for: item)
     }
 }

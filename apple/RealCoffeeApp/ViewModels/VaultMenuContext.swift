@@ -15,7 +15,7 @@ enum VaultItemKind: String, CaseIterable {
         case .apiCredentials: self = .apiCredential
         case .cards: self = .card
         case .identities: self = .identity
-        case .secureNotes: self = .secureNote
+        case .secureNotes, .environments: self = .secureNote
         case .sshKeys: self = .sshKey
         case .logins, .allItems, .favorites, .watchtower, .folder, .trash: self = .login
         }

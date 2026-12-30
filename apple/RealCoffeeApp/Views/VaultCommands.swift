@@ -350,6 +350,7 @@ struct VaultDestination: Identifiable {
         VaultDestination(id: .cards, title: "Cards", symbol: "creditcard"),
         VaultDestination(id: .identities, title: "Identities", symbol: "person.text.rectangle"),
         VaultDestination(id: .secureNotes, title: "Secure Notes", symbol: "note.text"),
+        VaultDestination(id: .environments, title: "Environments", symbol: "chevron.left.forwardslash.chevron.right"),
         VaultDestination(id: .sshKeys, title: "SSH Keys", symbol: "terminal.fill"),
     ]
 }

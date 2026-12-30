@@ -194,6 +194,36 @@ struct EnvironmentExportTests {
     }
 
     @Test
+    func bothCategoriesExportTheSameSavedBytesWithoutWritingTheVault() async throws {
+        let item = note(source)
+        let fixture = try await Fixture(items: [item])
+        defer { fixture.cleanup() }
+        let folder = try directory(fixture)
+        let version = try #require(fixture.store.itemVersion(for: item.id))
+        let changes = fixture.harness.engine.localChangeCount()
+        let copies = fixture.board.changeCount
+        for section in [VaultSidebarSection.secureNotes, .environments] {
+            fixture.menu.go(to: section)
+            #expect(fixture.model.selectedSection == section)
+            let ids = fixture.model.filteredItems(in: fixture.store).map(\.id)
+            try #require(ids == [item.id])
+            fixture.model.selectedItemId = ids.first
+            let detail = try #require(open(fixture))
+            #expect(detail.rows.allSatisfy { $0.value == nil })
+            let name = section == .environments ? ".env" : ".env.notes"
+            let output = folder.appendingPathComponent(name, isDirectory: false)
+            let request = try choose(detail, output)
+            let saved = try await request.finish(.OK, url: output)
+            try #require(saved)
+            let exact = try Data(contentsOf: output).elementsEqual(source.utf8)
+            #expect(exact)
+            #expect(fixture.store.itemVersion(for: item.id) == version)
+        }
+        #expect(fixture.board.changeCount == copies)
+        #expect(fixture.harness.engine.localChangeCount() == changes)
+    }
+
+    @Test
     func onlyCompleteActiveSecureNotesOfferExportAfterCorrection() async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanup() }

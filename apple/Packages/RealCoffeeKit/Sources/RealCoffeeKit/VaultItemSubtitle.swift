@@ -5,7 +5,36 @@ public enum VaultItemSubtitle {
     private static let markerValue = apiCredentialMarkerValue()
     private static let expiresName = apiCredentialExpiresName().lowercased()
 
+    enum NoteSummary: Equatable {
+        case ordinary
+        case invalid
+        case environment(Int?)
+
+        init(_ item: FfiVaultItem) {
+            guard item.cipherType == .secureNote, let source = item.notes else {
+                self = .ordinary
+                return
+            }
+            let analysis = analyzeDotenv(source: source)
+            switch analysis.kind {
+            case .ordinary: self = .ordinary
+            case .invalid: self = .invalid
+            case .complete:
+                let count = analysis.occurrences.count
+                guard count > 0 else {
+                    self = .invalid
+                    return
+                }
+                self = .environment((item.reprompt ?? 0) == 0 ? count : nil)
+            }
+        }
+    }
+
     public static func text(for item: FfiVaultItem) -> String? {
+        text(for: item, summary: nil)
+    }
+
+    static func text(for item: FfiVaultItem, summary: NoteSummary?) -> String? {
         if case .other = item.cipherType {
             return nil
         }
@@ -13,17 +42,13 @@ public enum VaultItemSubtitle {
         if (item.reprompt ?? 0) != 0 {
             return first(ownValues)
         }
-        if item.cipherType == .secureNote, let notes = item.notes {
-            let analysis = analyzeDotenv(source: notes)
-            switch analysis.kind {
-            case .ordinary:
-                break
-            case .invalid:
-                return nil
-            case .complete:
-                let count = analysis.occurrences.count
-                return count == 1 ? "1 variable" : "\(count) variables"
-            }
+        switch summary ?? NoteSummary(item) {
+        case .ordinary:
+            break
+        case .invalid, .environment(nil):
+            return nil
+        case .environment(let count?):
+            return count == 1 ? "1 variable" : "\(count) variables"
         }
         return first(ownValues + [firstNotesLine(of: item), firstTextField(of: item)])
     }

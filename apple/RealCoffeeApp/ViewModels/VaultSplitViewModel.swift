@@ -10,6 +10,7 @@ enum VaultSidebarSection: Hashable, Sendable, Identifiable {
     case cards
     case identities
     case secureNotes
+    case environments
     case sshKeys
     case watchtower
     case folder(id: String)
@@ -122,7 +123,7 @@ struct VaultDetailAccess {
 
     func canCompleteSave(of id: String, in store: VaultStore) -> Bool {
         guard self.store === store, let model, model.detailStore === store,
-              store.isCurrentSession(of: target.version), let selection = model.selectedItemId
+              store.isCurrentSession(of: target.version), let selection = model.requestedItemId
         else { return false }
         return model.detailRevealEpoch == target.detailRevealEpoch
             && selection.utf8.elementsEqual(target.version.itemId.utf8)
@@ -203,7 +204,12 @@ final class VaultSplitViewModel {
             case (.folder(let previous), .folder(let current)): !previous.utf8.elementsEqual(current.utf8)
             default: oldValue != selectedSection
             }
-            if changed { sidebarSelectionGeneration &+= 1 }
+            if changed {
+                sidebarSelectionGeneration &+= 1
+                if oldValue == .environments || selectedSection == .environments {
+                    selectedItemId = nil
+                }
+            }
         }
     }
     var selectedFolderId: String? {
@@ -211,16 +217,32 @@ final class VaultSplitViewModel {
             usageSnapshot = nil
             if oldValue != selectedFolderId || !(oldValue ?? "").utf8.elementsEqual((selectedFolderId ?? "").utf8) {
                 sidebarSelectionGeneration &+= 1
+                if selectedSection == .environments { selectedItemId = nil }
             }
         }
     }
     @ObservationIgnored private var usageSnapshot: [String: Int]?
     private var usageSnapshotRevision: Int = 0
+    fileprivate private(set) var requestedItemId: String?
+    private var selectedEnvironment: VaultStore.EnvironmentMembership?
     var selectedItemId: String? {
-        didSet {
-            if oldValue != selectedItemId || !(oldValue ?? "").utf8.elementsEqual((selectedItemId ?? "").utf8) {
-                endDetailReveal()
+        get {
+            guard selectedSection == .environments else { return requestedItemId }
+            guard let requestedItemId, let detailStore, let selectedEnvironment,
+                  detailStore.environmentMembership(for: requestedItemId, folderId: selectedFolderId) == selectedEnvironment
+            else { return nil }
+            return requestedItemId
+        }
+        set {
+            var membership: VaultStore.EnvironmentMembership?
+            if selectedSection == .environments, let newValue {
+                membership = detailStore?.environmentMembership(for: newValue, folderId: selectedFolderId)
             }
+            let sameId = requestedItemId == newValue && (requestedItemId ?? "").utf8.elementsEqual((newValue ?? "").utf8)
+            guard !sameId || selectedEnvironment != membership else { return }
+            requestedItemId = newValue
+            selectedEnvironment = membership
+            endDetailReveal()
         }
     }
     var openVaultItemId: String? {
@@ -362,8 +384,14 @@ final class VaultSplitViewModel {
 
     private func bindDetailStore(_ store: VaultStore) {
         guard detailStore !== store else { return }
+        let initialBinding = detailStoreEpoch == 0
         detailStoreEpoch &+= 1
         presentedEditorMode?.draft.bind(to: store)
+        if selectedSection == .environments, let requestedItemId {
+            selectedEnvironment = initialBinding
+                ? store.environmentMembership(for: requestedItemId, folderId: selectedFolderId)
+                : nil
+        }
         if detailStore != nil {
             endDetailReveal()
             cancelTrash()
@@ -828,6 +856,7 @@ final class VaultSplitViewModel {
     }
 
     func filteredItems(in store: VaultStore) -> [FfiVaultItem] {
+        if selectedSection == .environments { bindDetailStore(store) }
         _ = usageSnapshotRevision
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedQuery.isEmpty {
@@ -871,6 +900,9 @@ final class VaultSplitViewModel {
             return item.deletedDate == nil && item.cipherType == .identity
         case .secureNotes:
             return item.deletedDate == nil && item.cipherType == .secureNote
+        case .environments:
+            return item.deletedDate == nil && item.cipherType == .secureNote
+                && store.environmentMembership(for: item.id, folderId: selectedFolderId) != nil
         case .sshKeys:
             return item.deletedDate == nil && item.cipherType == .sshKey
         case .watchtower:
@@ -898,7 +930,7 @@ final class VaultSplitViewModel {
             return true
         }
         switch section {
-        case .favorites, .logins, .apiCredentials, .cards, .identities, .secureNotes, .sshKeys:
+        case .favorites, .logins, .apiCredentials, .cards, .identities, .secureNotes, .environments, .sshKeys:
             return count(for: section, in: store) > 0
         case .allItems, .watchtower, .folder, .trash:
             return true

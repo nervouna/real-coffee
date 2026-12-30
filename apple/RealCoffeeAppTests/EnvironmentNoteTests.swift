@@ -466,6 +466,18 @@ struct EnvironmentNoteTests {
     }
 
     private func waitForContent(
+        _ marker: String, in host: NSView, until deadline: ContinuousClock.Instant = ContinuousClock.now + .seconds(5)
+    ) async throws {
+        while ContinuousClock.now < deadline {
+            host.layoutSubtreeIfNeeded()
+            let elements = accessibleElements(in: host)
+            if accessibleText(in: elements).contains(marker) { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        Issue.record("The expected environment presentation did not appear")
+    }
+
+    private func waitForContent(
         _ markers: [String],
         in host: NSView,
         failure: Comment
@@ -504,6 +516,50 @@ struct EnvironmentNoteTests {
         try #require(visible && button.isEnabled && button.isAccessibilityElement(), "[environment:button]")
         let pressed = button.accessibilityPerformPress()
         try #require(pressed, "[environment:press]")
+    }
+
+    @Test
+    func hostedSidebarOpensTheSameMaskedNoteFromBothCategories() async throws {
+        let value = UUID().uuidString
+        let fixture = try await Fixture("SAMPLE_VARIABLE=\(value)")
+        defer { fixture.harness.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        let menu = VaultMenuContext(store: store, model: model, state: VaultMenuState()) { true }
+        let before = fixture.harness.engine.localChangeCount()
+        let size = CGSize(width: 1280, height: 760)
+        let view = MainVaultView(store: store, splitViewModel: model)
+            .frame(width: size.width, height: size.height)
+        let controller = NSHostingController(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .resizable], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.sharingType = .none
+        window.ignoresMouseEvents = true
+        window.contentViewController = controller
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+
+        for section in [VaultSidebarSection.secureNotes, .environments] {
+            menu.go(to: section)
+            #expect(model.selectedSection == section)
+            try await waitForContent("Environments", in: controller.view)
+            try await waitForContent("Select an Item", in: controller.view)
+            let rows = model.filteredItems(in: store)
+            try #require(rows.map(\.id) == [fixture.original.id])
+            model.selectedItemId = rows.first?.id
+            try await waitForContent("SAMPLE_VARIABLE", in: controller.view)
+            let elements = accessibleElements(in: controller.view)
+            let text = accessibleText(in: elements)
+            let masked = text.contains("Hidden value") && !text.contains(value)
+            let exportAvailable = text.contains("Export .env")
+            #expect(masked)
+            #expect(exportAvailable)
+            #expect(fixture.open()?.canExport == true)
+        }
+        #expect(fixture.harness.engine.localChangeCount() == before)
     }
 
     @Test
