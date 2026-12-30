@@ -83,6 +83,7 @@ private struct RepromptGateView: View {
 
 struct RepromptForm: View {
     @Environment(\.vaultDetailAccess) private var access
+    @Environment(\.vaultCopyContext) private var menu
     @State private var password = ""
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
@@ -102,6 +103,15 @@ struct RepromptForm: View {
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(splitViewModel.isVerifyingReprompt || password.isEmpty)
+                    if let menu, let request = splitViewModel.presentation.handoff,
+                       request.target == access?.target, request.requiresVerification {
+                        Button("Cancel") {
+                            guard splitViewModel.presentation.handoff == request else { return }
+                            password = ""
+                            menu.cancelHandoff(request)
+                        }
+                        .keyboardShortcut(.cancelAction)
+                    }
                 }
                 if store.canVerifyWithBiometrics {
                     Button("Use Touch ID", systemImage: "touchid", action: submitBiometrics)
@@ -118,23 +128,37 @@ struct RepromptForm: View {
         .onAppear {
             isPasswordFocused = true
         }
+        .onChange(of: splitViewModel.presentation.handoff) { _, request in
+            if let request, request.target == access?.target, request.requiresVerification {
+                isPasswordFocused = true
+            }
+        }
     }
 
     private func submit() {
+        let request = splitViewModel.presentation.handoff
+        guard request == nil || request?.target == access?.target else { return }
         Task {
             guard access?.isCurrent == true, !splitViewModel.isVerifyingReprompt,
+                  request == splitViewModel.presentation.handoff,
                   let item = splitViewModel.selectedItem(in: store)
             else { return }
             splitViewModel.repromptPassword = password
             password = ""
-            await splitViewModel.submitRepromptPassword(for: item, store: store)
+            let verified = await splitViewModel.submitRepromptPassword(for: item, store: store)
+            if let request { menu?.finishHandoff(request, verified: verified) }
         }
     }
 
     private func submitBiometrics() {
+        let request = splitViewModel.presentation.handoff
+        guard request == nil || request?.target == access?.target else { return }
         Task {
-            guard access?.isCurrent == true, let item = splitViewModel.selectedItem(in: store) else { return }
-            await splitViewModel.submitRepromptBiometrics(for: item, store: store)
+            guard access?.isCurrent == true, !splitViewModel.isVerifyingReprompt,
+                  request == splitViewModel.presentation.handoff,
+                  let item = splitViewModel.selectedItem(in: store) else { return }
+            let verified = await splitViewModel.submitRepromptBiometrics(for: item, store: store)
+            if let request { menu?.finishHandoff(request, verified: verified) }
         }
     }
 }
@@ -813,12 +837,13 @@ private struct SshPrivateKeyRow: View {
             Spacer()
 
             Button {
-                guard access?.canReadFields == true else { return }
+                guard let access, access.canToggleInline else { return }
                 if revealed != nil {
                     splitViewModel.hideSshPrivateKey()
                 } else {
+                    let session = splitViewModel.inlineRevealSession
                     Task {
-                        guard access?.canReadFields == true else { return }
+                        guard session == splitViewModel.inlineRevealSession, access.canToggleInline else { return }
                         await splitViewModel.revealSshPrivateKey(of: item, store: store)
                     }
                 }
@@ -885,13 +910,13 @@ private struct TotpCodeView: View {
                         splitViewModel.copyTotp(of: item, store: store, timestampSecs: timestamp)
                     }
                 }
+                .modifier(DetailFieldMenu(command: command, field: .totp))
             } else {
                 Text("Invalid TOTP secret")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
         }
-        .modifier(DetailFieldMenu(command: command, field: .totp))
     }
 
     private func formatTotp(_ code: String) -> String {
@@ -966,13 +991,15 @@ private struct FieldMenuOverlay: NSViewRepresentable {
 
 @MainActor
 struct LargeTypeRowMenu {
-    static let title = "Show in Large Type"
+    static let title = VaultPresentationAction.largeType.title()
     private let fieldId: String
+    private let access: VaultDetailAccess
     let perform: () -> Void
 
     init?(_ fieldId: String?, access: VaultDetailAccess?) {
-        guard let fieldId, let action = access?.largeTypeAction(fieldId) else { return nil }
+        guard let fieldId, let access, let action = access.largeTypeAction(fieldId) else { return nil }
         self.fieldId = fieldId
+        self.access = access
         perform = action
     }
 
@@ -986,20 +1013,18 @@ struct LargeTypeRowMenu {
     }
 
     func tooltip(in mainMenu: NSMenu?) -> String {
-        guard fieldId == "password", let mainMenu,
-              let command = mainMenu.items.lazy.compactMap({ $0.submenu?.item(withTitle: Self.title) }).first,
-              command.isEnabled, !command.isHiddenOrHasHiddenAncestor,
-              command.keyEquivalent.count == 1, let key = command.keyEquivalent.first,
-              key.isLetter || key.isNumber
-        else { return Self.title }
-        let flags = command.keyEquivalentModifierMask
-        guard flags.isSubset(of: [.control, .option, .shift, .command]) else { return Self.title }
+        guard access.defaultPresentation?.current.id == fieldId else { return Self.title }
+        return Self.tooltip(for: Self.title, in: mainMenu)
+    }
+
+    static func tooltip(for title: String, in mainMenu: NSMenu?) -> String {
+        guard let (key, flags) = VaultPresentationAction.binding(for: title, in: mainMenu) else { return title }
         var shortcut = ""
         if flags.contains(.control) { shortcut += "⌃" }
         if flags.contains(.option) { shortcut += "⌥" }
-        if flags.contains(.shift) || key.isUppercase { shortcut += "⇧" }
+        if flags.contains(.shift) { shortcut += "⇧" }
         if flags.contains(.command) { shortcut += "⌘" }
-        return "\(Self.title) (\(shortcut)\(key.uppercased()))"
+        return "\(title) (\(shortcut)\(key.uppercased()))"
     }
 
     final class Target: NSView {
@@ -1061,7 +1086,15 @@ private struct DetailFieldRow: View {
     var largeTypeFieldId: String?
     var copyField: VaultCopyField?
     let onCopy: (String) -> Void
-    @State private var isRevealed = false
+    @State private var secondaryReveal: VaultDetailAccess.InlineReveal?
+
+    private var isPrimary: Bool {
+        copyField == .password || copyField == .credential || copyField == .cardNumber
+    }
+
+    private var isRevealed: Bool {
+        isPrimary ? access?.primaryVisible == true : access?.secondaryVisible(secondaryReveal) == true
+    }
 
     var body: some View {
         let command = LargeTypeRowMenu(largeTypeFieldId, access: access)
@@ -1080,14 +1113,20 @@ private struct DetailFieldRow: View {
             command?.button
 
             if isSecret {
+                let title = VaultPresentationAction.reveal.title(visible: isRevealed)
                 Button {
-                    guard access?.canReadFields == true else { return }
-                    isRevealed.toggle()
+                    guard let access else { return }
+                    if isPrimary {
+                        access.togglePrimary()
+                    } else {
+                        access.toggleSecondary(&secondaryReveal)
+                    }
                 } label: {
                     Image(systemName: isRevealed ? "eye.slash" : "eye")
                 }
                 .buttonStyle(.borderless)
-                .help(isRevealed ? "Hide" : "Reveal")
+                .accessibilityLabel(isPrimary ? "\(title) \(label)" : title)
+                .help(isPrimary ? LargeTypeRowMenu.tooltip(for: title, in: NSApp.mainMenu) : title)
             }
 
             CopyButton(field: copyField == .name ? nil : copyField) {
@@ -1098,7 +1137,7 @@ private struct DetailFieldRow: View {
     }
 
     private var displayValue: String {
-        if access?.isCurrent == true, !isSecret || isRevealed {
+        if access?.isCurrent == true, !isSecret || (isRevealed && access?.canReadFields == true) {
             return value
         }
         return "••••••••••••"

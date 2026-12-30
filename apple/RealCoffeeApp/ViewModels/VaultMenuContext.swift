@@ -45,8 +45,163 @@ enum VaultItemKind: String, CaseIterable {
     }
 }
 
+enum VaultPresentationAction: Hashable, Sendable {
+    case reveal, largeType
+
+    var keys: String { self == .reveal ? "⌘P" : "⇧⌘P" }
+    var command: VaultItemCommand { self == .reveal ? .reveal : .largeType }
+
+    func title(visible: Bool = false) -> String {
+        switch self {
+        case .reveal: visible ? "Hide" : "Reveal"
+        case .largeType: "Show in Large Type"
+        }
+    }
+
+    static func matching(_ characters: String?, modifiers: NSEvent.ModifierFlags) -> Self? {
+        guard characters?.lowercased() == "p" else { return nil }
+        let flags = modifiers.intersection([.command, .control, .option, .shift])
+        if flags == .command { return .reveal }
+        if flags == [.command, .shift] { return .largeType }
+        return nil
+    }
+
+    @MainActor
+    static func binding(for title: String, in mainMenu: NSMenu?) -> (key: Character, flags: NSEvent.ModifierFlags)? {
+        guard let mainMenu,
+              let command = mainMenu.items.lazy.compactMap({ $0.submenu?.item(withTitle: title) }).first,
+              command.isEnabled, !command.isHiddenOrHasHiddenAncestor,
+              command.keyEquivalent.count == 1, let key = command.keyEquivalent.first,
+              key.isLetter || key.isNumber
+        else { return nil }
+        var flags = command.keyEquivalentModifierMask
+        guard flags.isSubset(of: [.control, .option, .shift, .command]),
+              key.lowercased() != "l" || !flags.contains(.command) else { return nil }
+        if key.isUppercase { flags.insert(.shift) }
+        return (key, flags)
+    }
+
+    @MainActor
+    static func available(for item: FfiVaultItem, store: VaultStore) -> [Self] {
+        guard let selection = LargeTypePresentation(item: item, startingAt: nil, store: store) else { return [] }
+        return selection.startsAtPrimary ? [.reveal, .largeType] : [.largeType]
+    }
+}
+
+enum VaultWindowCommand: String, CaseIterable, Sendable {
+    case website = "o"
+    case edit = "e"
+    case create = "n"
+    case generator = "g"
+    case openInMainWindow = "\r"
+
+    var keys: String {
+        self == .openInMainWindow ? "⇧↩" : "⌘" + rawValue.uppercased()
+    }
+
+    var accessibleKeys: String {
+        self == .openInMainWindow ? "Shift-Return" : "Command-" + rawValue.uppercased()
+    }
+
+    var title: String {
+        switch self {
+        case .website: "Open Website"
+        case .edit: "Edit Item"
+        case .create: "New Item"
+        case .generator: "Password Generator"
+        case .openInMainWindow: "Open in Main Window"
+        }
+    }
+}
+
+@MainActor
+struct VaultWindowTarget {
+    weak var store: VaultStore?
+    let session: UInt64
+    let status: VaultStatus
+    let version: VaultStore.ItemVersion?
+    let authority: VaultSplitViewModel.PresentationAuthority
+    let section: VaultSidebarSection
+
+    init(store: VaultStore, model: VaultSplitViewModel, version: VaultStore.ItemVersion?) {
+        self.store = store
+        session = store.sessionEpoch
+        status = store.status
+        self.version = version
+        authority = model.presentationAuthority
+        section = model.selectedSection
+    }
+
+    func isCurrent(in store: VaultStore, model: VaultSplitViewModel) -> Bool {
+        guard self.store === store, store.sessionEpoch == session, store.status == status,
+              model.presentationAuthority == authority, model.selectedSection == section else { return false }
+        guard let version else { return true }
+        return store.itemVersion(for: version.itemId) == version
+    }
+}
+
+@MainActor
+@Observable
+final class VaultPresentationState {
+    enum WindowPhase: Equatable {
+        case closed, bootstrapping(UUID), ready
+    }
+
+    struct Handoff: Equatable {
+        enum Destination {
+            case window(VaultWindowCommand, VaultWindowTarget)
+            case detail(VaultItemCommand, VaultSplitViewModel.DetailTarget, requiresVerification: Bool)
+        }
+
+        let id = UUID()
+        let destination: Destination
+
+        var target: VaultSplitViewModel.DetailTarget? {
+            guard case .detail(_, let target, _) = destination else { return nil }
+            return target
+        }
+
+        var requiresVerification: Bool {
+            guard case .detail(_, _, let required) = destination else { return false }
+            return required
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id
+        }
+    }
+
+    fileprivate(set) var windowPhase: WindowPhase = .ready
+
+    @ObservationIgnored weak var menuState: VaultMenuState?
+    @ObservationIgnored weak var largeTypePanel: NSWindow?
+    var primary: VaultSplitViewModel.DetailTarget?
+    var handoff: Handoff?
+
+    func reset() {
+        primary = nil
+        handoff = nil
+    }
+}
+
+extension VaultSplitViewModel {
+    func mainWindowClosed() {
+        presentation.windowPhase = .closed
+        endDetailReveal()
+    }
+
+    func bootstrapMainWindow(in store: VaultStore) async {
+        let id = UUID()
+        presentation.windowPhase = .bootstrapping(id)
+        endDetailReveal()
+        try? await store.bootstrap()
+        guard !Task.isCancelled, presentation.windowPhase == .bootstrapping(id) else { return }
+        presentation.windowPhase = .ready
+    }
+}
+
 enum VaultItemCommand: Equatable {
-    case edit, favorite, website, largeType, trash, restore, delete
+    case edit, favorite, website, reveal, largeType, trash, restore, delete
     case move(String?)
 }
 
@@ -61,7 +216,7 @@ struct VaultMenuTarget: Equatable {
     let folderID: String?
     let authorized: Bool
     let hasWebsite: Bool
-    let hasPassword: Bool
+    let presentations: [VaultPresentationAction]
     let copyFields: [VaultCopyField]
 
     var id: String { version.itemId }
@@ -80,7 +235,8 @@ struct VaultMenuTarget: Equatable {
         case .favorite, .trash: !inTrash
         case .move(let id): !inTrash && authorized && folderID != id
         case .website: authorized && hasWebsite
-        case .largeType: authorized && hasPassword
+        case .reveal: authorized && presentations.contains(.reveal)
+        case .largeType: authorized && presentations.contains(.largeType)
         case .restore: inTrash
         case .delete: canDeletePermanently
         }
@@ -160,6 +316,10 @@ final class VaultMenuState {
         return NSApp.isActive && NSApp.keyWindow === window && window.isKeyWindow
             && window.attachedSheet == nil && NSApp.modalWindow == nil
     }
+
+    var blocksPresentation: Bool {
+        writing || pending != nil || marker.window?.attachedSheet != nil
+    }
 }
 
 @MainActor
@@ -168,18 +328,21 @@ struct VaultMenuContext {
     let model: VaultSplitViewModel
     let state: VaultMenuState
     private let session: UInt64
+    private let openWebsite: (@MainActor (URL) -> Void)?
     private let hasFocus: @MainActor () -> Bool
 
     init(
         store: VaultStore,
         model: VaultSplitViewModel,
         state: VaultMenuState,
+        openWebsite: (@MainActor (URL) -> Void)? = nil,
         hasFocus: @escaping @MainActor () -> Bool
     ) {
         self.store = store
         self.model = model
         self.state = state
         self.session = store.sessionEpoch
+        self.openWebsite = openWebsite
         self.hasFocus = hasFocus
     }
 
@@ -208,7 +371,7 @@ struct VaultMenuContext {
     var canLock: Bool { mainWindowReady }
 
     var isAvailable: Bool {
-        mainWindowReady && !state.writing && !model.isVerifyingReprompt
+        mainWindowReady && model.presentation.windowPhase == .ready && !state.writing && !model.isVerifyingReprompt
     }
 
     var editingText: Bool {
@@ -222,7 +385,120 @@ struct VaultMenuContext {
 
     func lock() async {
         guard canLock else { return }
+        retirePresentation()
         try? await store.lock()
+    }
+
+    func retirePresentation() {
+        model.retirePresentation()
+    }
+
+    func mainWindowResigned() {
+        if model.presentation.largeTypePanel != nil, model.largeTypePage(store: store) != nil { return }
+        retirePresentation()
+    }
+
+    func otherWindowFocused(_ window: NSWindow) {
+        if window !== model.presentation.largeTypePanel { retirePresentation() }
+    }
+
+    func primaryVisible(on target: VaultMenuTarget?) -> Bool {
+        guard let target, target.authorized, target.isCurrent(in: store, model: model),
+              let primary = model.presentation.primary,
+              primary.version == target.version, primary.detailRevealEpoch == target.detailEpoch else { return false }
+        return model.isRevealed(primary, store: store)
+    }
+
+    var obsoletePresentation: VaultSplitViewModel.DetailTarget? {
+        guard let target = model.presentation.primary ?? model.presentation.handoff?.target else { return nil }
+        guard model.isCurrent(target, store: store), visibleItem(for: target.version) != nil else { return target }
+        return nil
+    }
+
+    func discardObsoletePresentation(_ target: VaultSplitViewModel.DetailTarget) {
+        guard obsoletePresentation == target else { return }
+        if model.presentation.primary == target { model.presentation.primary = nil }
+        if model.presentation.handoff?.target == target { model.presentation.handoff = nil }
+    }
+
+    func cancelHandoff(_ request: VaultPresentationState.Handoff) {
+        guard request.requiresVerification, model.presentation.handoff == request,
+              let target = request.target, model.isCurrent(target, store: store) else { return }
+        model.presentation.handoff = nil
+        if model.isVerifyingReprompt { model.endDetailReveal() }
+    }
+
+    func finishHandoff(_ request: VaultPresentationState.Handoff, verified: Bool? = nil) {
+        guard model.presentation.handoff == request, model.presentation.windowPhase == .ready else { return }
+        if let owner = model.presentation.menuState, owner !== state { return }
+        switch request.destination {
+        case .window(let command, let source):
+            guard verified == nil else { return }
+            guard current, source.isCurrent(in: store, model: model),
+                  model.acceptsPresentation(in: store), !state.blocksPresentation else {
+                model.presentation.handoff = nil
+                return
+            }
+            guard hasFocus() else { return }
+            model.presentation.handoff = nil
+            finishWindowCommand(command, source: source)
+        case .detail(let action, let detail, let requiresVerification):
+            if verified == nil, current, model.isCurrent(detail, store: store), !hasFocus() { return }
+            guard isAvailable, model.isCurrent(detail, store: store),
+                  let target = target(id: detail.version.itemId), target.version == detail.version,
+                  model.largeTypePage(store: store) == nil
+            else {
+                model.presentation.handoff = nil
+                return
+            }
+            if requiresVerification, verified == nil { return }
+            model.presentation.handoff = nil
+            guard !requiresVerification || verified == true, target.authorized else { return }
+            if editingText, state.marker.window?.makeFirstResponder(nil) != true { return }
+            perform(action, on: target, open: openWebsite)
+        }
+    }
+
+    private func finishWindowCommand(_ command: VaultWindowCommand, source: VaultWindowTarget) {
+        if editingText, state.marker.window?.makeFirstResponder(nil) != true { return }
+        guard isAvailable, source.isCurrent(in: store, model: model) else { return }
+        switch command {
+        case .create:
+            create()
+        case .generator:
+            openGenerator()
+        case .openInMainWindow, .edit, .website:
+            guard let version = source.version, let item = store.publishedItem(for: version.itemId),
+                  item.deletedDate == nil else { return }
+            model.openItemFromQuickAccess(id: version.itemId, in: store)
+            guard command != .openInMainWindow, let target = target(id: version.itemId),
+                  target.version == version, let detail = model.detailTarget(for: version.itemId, store: store),
+                  detail.version == version else { return }
+            let action: VaultItemCommand = command == .edit ? .edit : .website
+            if target.authorized {
+                perform(action, on: target, open: openWebsite)
+            } else {
+                model.presentation.handoff = .init(destination: .detail(action, detail, requiresVerification: true))
+            }
+        }
+    }
+
+    private func acceptsPresentationKey(_ event: NSEvent, on target: VaultMenuTarget, action: VaultItemCommand) -> Bool {
+        let window = state.marker.window
+        guard !event.isARepeat, window == nil || event.windowNumber == 0 || event.windowNumber == window?.windowNumber,
+              model.selectedItemId?.utf8.elementsEqual(target.id.utf8) == true,
+              VaultCopyFocus.allows(window?.firstResponder)
+        else { return false }
+        let key = event.charactersIgnoringModifiers
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if flags.isEmpty { return key == "\r" || key == "\u{3}" || key == " " }
+        if let shortcut = VaultPresentationAction.matching(key, modifiers: flags) {
+            return shortcut.command == action
+        }
+        let presentation: VaultPresentationAction = action == .reveal ? .reveal : .largeType
+        let title = presentation.title(visible: primaryVisible(on: target))
+        guard let binding = VaultPresentationAction.binding(for: title, in: NSApp.mainMenu) else { return false }
+        return binding.key.lowercased() == key?.lowercased() && flags == binding.flags
     }
 
     func openGenerator() {
@@ -319,7 +595,7 @@ struct VaultMenuContext {
             folderID: item.folderId,
             authorized: authorized,
             hasWebsite: authorized && VaultMenuTarget.website(for: item) != nil,
-            hasPassword: authorized && model.largeTypeField(id: "password", of: item) != nil,
+            presentations: authorized ? VaultPresentationAction.available(for: item, store: store) : [],
             copyFields: authorized || item.cipherType == .sshKey ? VaultCopyField.fields(for: item) : []
         )
     }
@@ -384,9 +660,16 @@ struct VaultMenuContext {
     func perform(
         _ action: VaultItemCommand,
         on target: VaultMenuTarget,
+        event: NSEvent? = nil,
         open: (@MainActor (URL) -> Void)? = nil
     ) -> Task<Void, Never>? {
         guard isAvailable, target.permits(action), let item = resolve(target) else { return nil }
+        if let event, event.type == .keyDown, action == .edit || action == .website {
+            let window = state.marker.window
+            guard !event.isARepeat, window == nil || event.windowNumber == 0 || event.windowNumber == window?.windowNumber,
+                  model.selectedItemId?.utf8.elementsEqual(target.id.utf8) == true,
+                  VaultCopyFocus.allows(window?.firstResponder) else { return nil }
+        }
         switch action {
         case .edit:
             model.selectedItemId = item.id
@@ -397,11 +680,22 @@ struct VaultMenuContext {
             if let url = VaultMenuTarget.website(for: item) {
                 open?(url)
             }
-        case .largeType:
+        case .reveal, .largeType:
+            if let event, event.type == .keyDown, !acceptsPresentationKey(event, on: target, action: action) { return nil }
+            if model.largeTypePage(store: store) != nil {
+                if action == .largeType, model.selectedItemId == item.id {
+                    model.dismissLargeType()
+                }
+                return nil
+            }
             model.selectedItemId = item.id
             guard let access = VaultDetailAccess(store: store, model: model, id: item.id),
-                  access.target.version == target.version else { return nil }
-            access.largeTypeAction("password")?()
+                  access.target.version == target.version, access.canReadFields else { return nil }
+            if action == .reveal {
+                access.togglePrimary()
+            } else {
+                model.showSelectedItemInLargeType(store: store)
+            }
         case .trash:
             request(.trash(target))
         case .delete:
@@ -495,7 +789,7 @@ struct VaultMenuContext {
             case .move(let id):
                 if let id, !store.folders.contains(where: { $0.id.utf8.elementsEqual(id.utf8) }) { return }
                 item.folderId = id
-            case .website, .largeType, .edit, .trash, .delete:
+            case .website, .reveal, .largeType, .edit, .trash, .delete:
                 return
             }
             do {

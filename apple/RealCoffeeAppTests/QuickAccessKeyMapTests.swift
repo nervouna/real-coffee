@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import SwiftUI
 import Testing
 @testable import RealCoffee
 
@@ -54,15 +55,49 @@ struct QuickAccessKeyMapTests {
         #expect(action(kVK_ANSI_KeypadEnter) == .performPrimaryAction)
         #expect(action(kVK_UpArrow) == .moveSelectionUp)
         #expect(action(kVK_DownArrow) == .moveSelectionDown)
-        #expect(action(kVK_ANSI_O, "o", .command) == .openInMainWindow)
-        #expect(action(kVK_ANSI_O, "o", .command, unlocked: false) == .openInMainWindow)
+        #expect(action(kVK_ANSI_O, "o", .command) == .window(.website))
+        #expect(action(kVK_ANSI_O, "o", .command, unlocked: false) == nil)
         #expect(action(kVK_ANSI_1, "1", .command) == nil)
         #expect(action(kVK_ANSI_2, "2", .command) == nil)
         #expect(action(kVK_ANSI_3, "3", .command) == nil)
         #expect(action(kVK_ANSI_1, "1", .command, unlocked: false) == nil)
-        #expect(action(kVK_Return, nil, .shift) == nil)
+        #expect(action(kVK_Return, nil, .shift) == .window(.openInMainWindow))
         #expect(action(kVK_UpArrow, nil, .shift) == nil)
         #expect(action(kVK_Return, unlocked: false) == nil)
+    }
+
+    @Test
+    func windowCommandsMatchTheMenuAndRespectPromptOwnership() {
+        let bindings: [(Int, String, VaultWindowCommand)] = [
+            (kVK_ANSI_O, "o", .website),
+            (kVK_ANSI_E, "e", .edit),
+            (kVK_ANSI_N, "n", .create),
+            (kVK_ANSI_G, "g", .generator),
+        ]
+        for (code, letter, command) in bindings {
+            #expect(action(code, letter, .command) == .window(command))
+            #expect(action(code, letter.uppercased(), [.capsLock, .command]) == .window(command))
+            #expect(action(code, letter, .command, unlocked: false) == nil)
+            #expect(action(code, letter, .command, reprompt: true) == nil)
+            #expect(action(code, letter, [.command, .shift]) == nil)
+            #expect(action(code, letter, [.command, .option]) == nil)
+            #expect(action(code, letter) == nil)
+            #expect(command.keys == "⌘" + letter.uppercased())
+            #expect(command.accessibleKeys == "Command-" + letter.uppercased())
+            #expect(String(command.shortcut.key.character) == letter)
+            #expect(command.shortcut.modifiers == .command)
+        }
+        for code in [kVK_Return, kVK_ANSI_KeypadEnter] {
+            #expect(action(code, nil, .shift) == .window(.openInMainWindow))
+            #expect(action(code, nil, .shift, unlocked: false) == .window(.openInMainWindow))
+            #expect(action(code, nil, .shift, reprompt: true) == nil)
+            #expect(action(code, nil, [.command, .shift]) == nil)
+            #expect(action(code, nil, .command) == nil)
+        }
+        #expect(VaultWindowCommand.openInMainWindow.keys == "⇧↩")
+        #expect(VaultWindowCommand.openInMainWindow.accessibleKeys == "Shift-Return")
+        #expect(VaultWindowCommand.openInMainWindow.shortcut.key == .return)
+        #expect(VaultWindowCommand.openInMainWindow.shortcut.modifiers == .shift)
     }
 
     @Test
@@ -84,7 +119,27 @@ struct QuickAccessKeyMapTests {
     }
 
     @Test
-    func repromptOnlyAcceptsPlainReturnAndEscape() {
+    func presentationShortcutsUseExactModifiersAndNeverClaimTheReservedLockChord() {
+        let chords: [NSEvent.ModifierFlags] = [.command, [.command, .shift]]
+        for key in ["p", "P"] {
+            #expect(action(kVK_ANSI_P, key, .command) == .present(.reveal))
+            #expect(action(kVK_ANSI_P, key, [.command, .shift]) == .present(.largeType))
+            #expect(action(kVK_ANSI_P, key, [.command, .option]) == nil)
+            #expect(action(kVK_ANSI_P, key, [.command, .control, .shift]) == nil)
+            for flags in chords {
+                #expect(action(kVK_ANSI_P, key, flags, unlocked: false) == nil)
+                #expect(action(kVK_ANSI_P, key, flags, reprompt: true) == nil)
+            }
+        }
+        #expect(action(kVK_ANSI_L, "l", .command) == .lock)
+        #expect(action(kVK_ANSI_L, "l", .command, reprompt: true) == .lock)
+        #expect(action(kVK_ANSI_L, "l", .command, unlocked: false) == nil)
+        #expect(action(kVK_ANSI_L, "l", [.command, .option]) == nil)
+        #expect(action(kVK_ANSI_L, "l", [.command, .option], reprompt: true) == nil)
+    }
+
+    @Test
+    func repromptOnlyAcceptsPlainReturnEscapeAndLock() {
         #expect(action(kVK_Return, reprompt: true) == .submitReprompt)
         #expect(action(kVK_ANSI_KeypadEnter, reprompt: true) == .submitReprompt)
         #expect(action(kVK_Return, nil, .shift, reprompt: true) == nil)

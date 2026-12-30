@@ -62,6 +62,7 @@ final class EnvironmentNote {
     @ObservationIgnored private weak var store: VaultStore?
     @ObservationIgnored private weak var model: VaultSplitViewModel?
     @ObservationIgnored private var access: VaultDetailAccess?
+    private let revealSession: UUID
     private let occurrences: [FfiDotenvOccurrence]
     private let duplicateLines: Set<UInt64>
     private var revealed = Set<UInt64>()
@@ -87,16 +88,17 @@ final class EnvironmentNote {
         self.access = access
         self.store = store
         self.model = model
+        self.revealSession = model.inlineRevealSession
         self.occurrences = analysis.occurrences
         self.duplicateLines = duplicates
     }
 
     fileprivate func matches(_ candidate: VaultDetailAccess, model: VaultSplitViewModel) -> Bool {
-        self.model === model && access?.target == candidate.target
+        self.model === model && access?.target == candidate.target && revealSession == model.inlineRevealSession
     }
 
     private var currentItem: FfiVaultItem? {
-        guard let access, access.canReadFields else { return nil }
+        guard let access, revealSession == model?.inlineRevealSession, access.canReadFields else { return nil }
         return store?.publishedItem(for: access.target.version.itemId)
     }
 
@@ -123,7 +125,8 @@ final class EnvironmentNote {
 
     @discardableResult
     func toggle(_ line: UInt64) -> Bool {
-        guard !showsSource, currentItem != nil, occurrences.contains(where: { $0.line == line }) else {
+        guard !showsSource, access?.canToggleInline == true, currentItem != nil,
+              occurrences.contains(where: { $0.line == line }) else {
             return false
         }
         if !revealed.insert(line).inserted {
@@ -134,7 +137,7 @@ final class EnvironmentNote {
 
     @discardableResult
     func toggleSource() -> Bool {
-        guard currentItem != nil else { return false }
+        guard access?.canToggleInline == true, currentItem != nil else { return false }
         revealed.removeAll()
         showsSource.toggle()
         return true

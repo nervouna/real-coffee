@@ -56,6 +56,28 @@ final class QuickAccessViewModel {
         let presentation: UUID
         let selection: UInt64
         let request: UInt64
+        let authority: VaultSplitViewModel.PresentationAuthority?
+    }
+
+    struct CommandTarget {
+        let presentation: UUID
+        let selection: UInt64
+        let request: UInt64
+        let source: VaultWindowTarget
+    }
+
+    enum WebsiteAction: String {
+        case verify = "Verify to Open"
+        case website = "Open Website"
+        case endpoint = "Open Endpoint"
+
+        var label: String {
+            switch self {
+            case .verify: "Verify to Open"
+            case .website: "Website"
+            case .endpoint: "Endpoint"
+            }
+        }
     }
 
     enum InputField: Hashable {
@@ -122,8 +144,11 @@ final class QuickAccessViewModel {
 
     @ObservationIgnored var onCopyFeedback: (@MainActor () -> Void)?
     var onDismiss: (@MainActor () -> Void)?
-    var onOpenInMainWindow: (@MainActor (String) -> Void)?
+    var onCommand: (@MainActor (VaultWindowCommand, CommandTarget) -> Bool)?
+    var onOpenWebsite: (@MainActor (URL) -> Void)?
     var onOpenMainWindow: (@MainActor () -> Void)?
+    @ObservationIgnored weak var mainModel: VaultSplitViewModel?
+    var onPresentation: (@MainActor (VaultPresentationAction, RowTarget) -> Bool)?
 
     private var totpAutoCopyTask: Task<Void, Never>?
     private(set) var repromptGeneration: UInt64 = 0
@@ -164,7 +189,8 @@ final class QuickAccessViewModel {
             version: version,
             presentation: presentation,
             selection: selectionGeneration,
-            request: repromptGeneration
+            request: repromptGeneration,
+            authority: mainModel?.presentationAuthority
         )
     }
 
@@ -181,6 +207,43 @@ final class QuickAccessViewModel {
         guard isCurrent(target, store: store), pendingCopy == nil,
               let item = store.publishedItem(for: target.version.itemId), item.deletedDate == nil else { return [] }
         return VaultCopyField.quickAccessFields(for: item)
+    }
+
+    func presentationActions(for target: RowTarget, store: VaultStore) -> [VaultPresentationAction] {
+        guard isCurrent(target, store: store), pendingCopy == nil, !isVerifyingReprompt,
+              let mainModel, target.authority == mainModel.presentationAuthority,
+              mainModel.acceptsPresentation(in: store),
+              let item = store.publishedItem(for: target.version.itemId), item.deletedDate == nil else { return [] }
+        if mainModel.isRevealed(item, store: store) {
+            return VaultPresentationAction.available(for: item, store: store)
+        }
+        switch item.cipherType {
+        case .login, .card: return [.reveal, .largeType]
+        case .identity, .secureNote: return [.largeType]
+        case .sshKey, .other: return []
+        }
+    }
+
+    @discardableResult
+    func present(
+        _ action: VaultPresentationAction,
+        target: RowTarget,
+        store: VaultStore,
+        clickedRow: Bool = false
+    ) -> Bool {
+        guard presentationActions(for: target, store: store).contains(action) else { return false }
+        let selected: RowTarget
+        if clickedRow || selectedItemId == nil {
+            guard clickedRow || selectedItem(in: store, target: target) != nil,
+                  let row = select(target, store: store) else { return false }
+            selected = row
+        } else {
+            selected = target
+        }
+        guard selectedItemId?.utf8.elementsEqual(selected.version.itemId.utf8) == true,
+              selectedItem(in: store, target: selected) != nil else { return false }
+        cancelPendingAutoCopyTotp()
+        return onPresentation?(action, selected) == true
     }
 
     private func select(_ target: RowTarget, store: VaultStore) -> RowTarget? {
@@ -253,6 +316,16 @@ final class QuickAccessViewModel {
         errorMessage = nil
         hasAttemptedAutoBiometricUnlock = false
         resetReprompt()
+    }
+
+    func cancel() {
+        guard pendingReprompt != nil else {
+            dismiss()
+            return
+        }
+        resetReprompt()
+        errorMessage = nil
+        searchFocusRequestToken &+= 1
     }
 
     func dismiss() {
@@ -462,6 +535,16 @@ final class QuickAccessViewModel {
         return store.publishedItem(for: id)
     }
 
+    func selectedRow(in store: VaultStore) -> RowTarget? {
+        guard let item = selectedItem(in: store) else { return nil }
+        return rowTarget(for: item.id, store: store)
+    }
+
+    func selectImplicitResult(_ target: RowTarget, store: VaultStore) {
+        guard selectedItemId == nil, let item = selectedItem(in: store, target: target) else { return }
+        selectedItemId = item.id
+    }
+
     func moveSelectionUp(in store: VaultStore) {
         let results = searchResults(in: store)
         guard !results.isEmpty else {
@@ -484,7 +567,7 @@ final class QuickAccessViewModel {
             selectedItemId = nil
             return
         }
-        guard let currentId = selectedItemId,
+        guard let currentId = selectedItem(in: store, matching: results)?.id,
               let index = results.firstIndex(where: { $0.id == currentId })
         else {
             selectedItemId = results.first?.id
@@ -616,24 +699,74 @@ final class QuickAccessViewModel {
         return true
     }
 
-    @discardableResult
-    func openSelectedInMainWindow(store: VaultStore, target: RowTarget? = nil) -> Bool {
-        guard let item = selectedItem(in: store, target: target) else {
-            guard target == nil, !hasInvalidatedReprompt else { return false }
-            dismiss()
-            onOpenMainWindow?()
-            return false
+    func commandTarget(in store: VaultStore, row: RowTarget? = nil) -> CommandTarget? {
+        guard let presentation, activeStore === store, let mainModel,
+              !hasInvalidatedReprompt, pendingCopy == nil, !isVerifyingReprompt else { return nil }
+        if case .bootstrapping = mainModel.presentation.windowPhase { return nil }
+        if let row {
+            guard isCurrent(row, store: store), row.authority == mainModel.presentationAuthority else { return nil }
         }
-        store.recordUserActivity()
-        dismiss()
-        onOpenInMainWindow?(item.id)
-        return true
+        let version = row?.version ?? selectedRow(in: store)?.version
+        return CommandTarget(
+            presentation: presentation, selection: selectionGeneration, request: repromptGeneration,
+            source: VaultWindowTarget(store: store, model: mainModel, version: version)
+        )
     }
 
-    func openMainWindowOnly() {
-        guard !hasInvalidatedReprompt else { return }
-        dismiss()
-        onOpenMainWindow?()
+    private func commandModel(for target: CommandTarget, store: VaultStore) -> VaultSplitViewModel? {
+        guard let mainModel, activeStore === store, presentation == target.presentation,
+              selectionGeneration == target.selection, repromptGeneration == target.request,
+              !hasInvalidatedReprompt, pendingCopy == nil, !isVerifyingReprompt,
+              target.source.isCurrent(in: store, model: mainModel) else { return nil }
+        if case .bootstrapping = mainModel.presentation.windowPhase { return nil }
+        return mainModel
+    }
+
+    func websiteAction(for target: CommandTarget, store: VaultStore) -> WebsiteAction? {
+        guard let model = commandModel(for: target, store: store), model.acceptsPresentation(in: store),
+              let id = target.source.version?.itemId, let item = store.publishedItem(for: id),
+              item.deletedDate == nil, item.cipherType == .login else { return nil }
+        guard model.isRevealed(item, store: store) else { return .verify }
+        guard VaultMenuTarget.website(for: item) != nil else { return nil }
+        return item.isApiCredential ? .endpoint : .website
+    }
+
+    func canPerform(
+        _ command: VaultWindowCommand, target: CommandTarget, store: VaultStore, clickedRow: Bool = false
+    ) -> Bool {
+        guard let mainModel = commandModel(for: target, store: store) else { return false }
+        if store.status != .unlocked {
+            return command == .openInMainWindow && !clickedRow
+        }
+        guard mainModel.acceptsPresentation(in: store) else { return false }
+        if command == .create || command == .generator { return !clickedRow }
+        guard let id = target.source.version?.itemId, let item = store.publishedItem(for: id),
+              item.deletedDate == nil else { return false }
+        if !clickedRow {
+            let selected = selectedItemId ?? searchResults(in: store).first?.id
+            guard selected?.utf8.elementsEqual(id.utf8) == true else { return false }
+        }
+        return command != .website || websiteAction(for: target, store: store) != nil
+    }
+
+    @discardableResult
+    func perform(
+        _ command: VaultWindowCommand, target: CommandTarget, store: VaultStore, clickedRow: Bool = false
+    ) -> Bool {
+        guard canPerform(command, target: target, store: store, clickedRow: clickedRow) else { return false }
+        var current = target
+        if let version = target.source.version {
+            let id = version.itemId
+            guard searchResults(in: store).contains(where: { $0.id.utf8.elementsEqual(id.utf8) }) else { return false }
+            if clickedRow || selectedItemId == nil {
+                selectedItemId = id
+                guard let selected = commandTarget(in: store), selected.source.version == version,
+                      canPerform(command, target: selected, store: store) else { return false }
+                current = selected
+            }
+        }
+        cancelPendingAutoCopyTotp()
+        return onCommand?(command, current) == true
     }
 
     func hasTotp(_ item: FfiVaultItem) -> Bool {

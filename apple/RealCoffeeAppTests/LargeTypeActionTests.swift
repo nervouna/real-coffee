@@ -156,10 +156,15 @@ struct LargeTypeActionTests {
 
     @Test
     @MainActor
-    func onlyThePasswordAndCredentialAdvertiseTheActiveLargeTypeShortcut() async throws {
+    func onlyTheStartingRowAdvertisesTheActiveLargeTypeShortcut() async throws {
         let harness = try await Self.signedInHarness(items: [
             Self.richLogin(),
             TestFixtures.card(id: "card", name: "Visa"),
+            TestFixtures.login(id: "totp", name: "Code", username: nil, password: nil, totp: "JBSWY3DPEHPK3PXP"),
+            TestFixtures.secureNote(id: "note", name: "Note", notes: nil, fields: [
+                Self.field("Pin", "first", type: .hidden),
+                Self.field("Pin", "second", type: .hidden),
+            ]),
             TestFixtures.login(id: "api", name: "API", isApiCredential: true),
         ])
         defer { harness.cleanup() }
@@ -176,6 +181,8 @@ struct LargeTypeActionTests {
         let cases = [
             ("login", ["password", "totp", "field-1"]),
             ("card", ["card-number", "card-code"]),
+            ("totp", ["totp"]),
+            ("note", ["field-0", "field-1"]),
             ("api", ["password"]),
         ]
         for (id, fields) in cases {
@@ -183,13 +190,16 @@ struct LargeTypeActionTests {
             let access = try #require(VaultDetailAccess(store: harness.store, model: model, id: id))
             for field in fields {
                 let command = try #require(LargeTypeRowMenu(field, access: access))
-                let expected = field == "password" ? "Show in Large Type (⇧⌘P)" : "Show in Large Type"
+                let expected = field == fields.first ? "Show in Large Type (⇧⌘P)" : "Show in Large Type"
                 #expect(command.tooltip(in: menu) == expected)
             }
         }
 
         let access = try #require(VaultDetailAccess(store: harness.store, model: model, id: "api"))
         let credential = try #require(LargeTypeRowMenu("password", access: access))
+        item.keyEquivalent = "l"
+        item.keyEquivalentModifierMask = [.option, .command]
+        #expect(credential.tooltip(in: menu) == "Show in Large Type")
         item.keyEquivalent = "k"
         item.keyEquivalentModifierMask = [.control, .option, .command]
         #expect(credential.tooltip(in: menu) == "Show in Large Type (⌃⌥⌘K)")

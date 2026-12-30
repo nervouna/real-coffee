@@ -168,6 +168,7 @@ struct VaultCommands: Commands {
     @FocusedValue(\.vaultEditor) private var editor
     let quickAccessShortcut: String
     let showQuickAccess: (@MainActor () -> Void)?
+    var showKeyboardShortcuts: (@MainActor () -> Void)? = nil
 
     private var available: Bool { menu?.isAvailable == true }
 
@@ -175,7 +176,7 @@ struct VaultCommands: Commands {
         let activeEditor = editor
         CommandGroup(replacing: .newItem) {
             Button("New Item") { menu?.create() }
-                .keyboardShortcut("n", modifiers: .command)
+                .keyboardShortcut(VaultWindowCommand.create.shortcut)
                 .disabled(!available)
             Menu("New") {
                 NewVaultItems(menu: menu)
@@ -220,6 +221,8 @@ struct VaultCommands: Commands {
             Button("Clear Clipboard") { menu?.clearClipboard() }
                 .disabled(!available)
         }
+
+        CommandGroup(replacing: .printItem) {}
 
         SidebarCommands()
         ToolbarCommands()
@@ -267,13 +270,17 @@ struct VaultCommands: Commands {
                     menu?.openGenerator()
                 }
             }
-            .keyboardShortcut("g", modifiers: .command)
+            .keyboardShortcut(VaultWindowCommand.generator.shortcut)
             .disabled(!(activeEditor?.permits(.generator) ?? available))
             Button("Watchtower") { menu?.go(to: .watchtower) }
                 .disabled(!available)
         }
 
         CommandGroup(replacing: .help) {
+            if let showKeyboardShortcuts {
+                Button("Keyboard Shortcuts") { showKeyboardShortcuts() }
+                Divider()
+            }
             if let repository = URL(string: "https://github.com/nervouna/real-coffee") {
                 Link("Real Coffee on GitHub", destination: repository)
                 Link("Release Notes", destination: repository.appending(path: "releases"))
@@ -376,6 +383,22 @@ private extension VaultCopyShortcut {
     }
 }
 
+extension VaultWindowCommand {
+    var shortcut: KeyboardShortcut {
+        if self == .openInMainWindow { return KeyboardShortcut(.return, modifiers: .shift) }
+        return KeyboardShortcut(KeyEquivalent(Character(rawValue)), modifiers: .command)
+    }
+}
+
+extension VaultPresentationAction {
+    var shortcut: KeyboardShortcut {
+        switch self {
+        case .reveal: KeyboardShortcut("p", modifiers: .command)
+        case .largeType: KeyboardShortcut("p", modifiers: [.command, .shift])
+        }
+    }
+}
+
 struct VaultItemActions: View {
     let menu: VaultMenuContext?
     let target: VaultMenuTarget?
@@ -388,7 +411,7 @@ struct VaultItemActions: View {
 
     @ViewBuilder
     private var actions: some View {
-        button("Edit Item…", .edit, key: KeyboardShortcut("e", modifiers: .command))
+        button("Edit Item…", .edit, key: VaultWindowCommand.edit.shortcut)
         if let menu, let target, !target.copyFields.isEmpty {
             Divider()
             ForEach(target.copyFields, id: \.self) { field in
@@ -401,8 +424,9 @@ struct VaultItemActions: View {
             }
             Divider()
         }
-        button("Show in Large Type", .largeType, key: KeyboardShortcut("l", modifiers: [.command, .option]))
-        button("Open Website", .website, key: KeyboardShortcut("o", modifiers: .command))
+        presentation(.reveal)
+        presentation(.largeType)
+        button("Open Website", .website, key: VaultWindowCommand.website.shortcut)
         Divider()
         button(target?.favorite == true ? "Remove from Favorites" : "Add to Favorites", .favorite)
         Menu("Move to Folder") {
@@ -424,14 +448,73 @@ struct VaultItemActions: View {
         }
     }
 
+    private func presentation(_ action: VaultPresentationAction) -> some View {
+        let visible = menu?.primaryVisible(on: target) == true
+        return Button(action.title(visible: visible)) {
+            guard let menu, let target else { return }
+            if action == .reveal, menu.primaryVisible(on: target) != visible { return }
+            menu.perform(action.command, on: target, event: shortcuts ? NSApp.currentEvent : nil)
+        }
+        .keyboardShortcut(shortcuts ? action.shortcut : nil)
+        .disabled(menu?.isAvailable != true || target?.permits(action.command) != true)
+    }
+
     private func button(_ title: String, _ action: VaultItemCommand, key: KeyboardShortcut? = nil) -> some View {
         Button(title) {
             guard let menu, let target else { return }
             if shortcuts, menu.editingText, NSApp.currentEvent?.type == .keyDown { return }
-            menu.perform(action, on: target) { url in openURL(url) }
+            menu.perform(action, on: target, event: shortcuts ? NSApp.currentEvent : nil) { url in openURL(url) }
         }
         .keyboardShortcut(shortcuts && menu?.editingText != true ? key : nil)
         .disabled(menu?.isAvailable != true || target?.permits(action) != true)
+    }
+}
+
+struct VaultPresentationFocus: ViewModifier {
+    let menu: VaultMenuContext
+
+    func body(content: Content) -> some View {
+        let center = NotificationCenter.default
+        let handoff = menu.model.presentation.handoff
+        return content
+            .onAppear {
+                menu.model.presentation.menuState = menu.state
+            }
+            .task(id: handoff) {
+                guard let handoff else { return }
+                await Task.yield()
+                if !Task.isCancelled { menu.finishHandoff(handoff) }
+            }
+            .onChange(of: menu.obsoletePresentation, initial: true) { _, target in
+                if let target { menu.discardObsoletePresentation(target) }
+            }
+            .onReceive(center.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+                guard let window = menu.state.marker.window, let key = notification.object as? NSWindow else { return }
+                if key === window {
+                    resume()
+                } else {
+                    menu.otherWindowFocused(key)
+                }
+            }
+            .onReceive(center.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                resume()
+            }
+            .onReceive(center.publisher(for: NSWindow.didResignKeyNotification)) { notification in
+                guard let window = notification.object as? NSWindow, window === menu.state.marker.window else { return }
+                menu.mainWindowResigned()
+            }
+            .onReceive(center.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                menu.retirePresentation()
+            }
+            .onDisappear {
+                guard menu.model.presentation.menuState === menu.state else { return }
+                menu.retirePresentation()
+                menu.model.presentation.menuState = nil
+            }
+    }
+
+    private func resume() {
+        if let request = menu.model.presentation.handoff { menu.finishHandoff(request) }
     }
 }
 
