@@ -101,12 +101,9 @@ final class iOSEnvironmentTextView: UITextView, UITextViewDelegate {
     private(set) var highlighting: Task<Void, Never>?
     private(set) var numbers: [Int: UILabel] = [:]
     private var starts: [Int] = []
-    private let history = UndoManager()
     private weak var owner: iOSEnvironmentSource?
     private var composing = false
     private var expanded = false
-
-    override var undoManager: UndoManager? { history }
 
     private var active: iOSEnvironmentSource? {
         guard let owner, owner.input === self else { return nil }
@@ -178,10 +175,19 @@ final class iOSEnvironmentTextView: UITextView, UITextViewDelegate {
         guard markedTextRange == nil, !composing else { return }
         if !text.utf8.elementsEqual(body.utf8) {
             text = body
-            history.removeAllActions()
+            clearUndoHistory()
             schedule()
         } else if highlighting == nil {
             schedule()
+        }
+    }
+
+    private func clearUndoHistory() {
+        guard let undoManager else { return }
+        if undoManager === next?.undoManager {
+            undoManager.removeAllActions(withTarget: self)
+        } else {
+            undoManager.removeAllActions()
         }
     }
 
@@ -195,7 +201,7 @@ final class iOSEnvironmentTextView: UITextView, UITextViewDelegate {
         isEditable = false
         isSelectable = false
         text = ""
-        history.removeAllActions()
+        clearUndoHistory()
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
