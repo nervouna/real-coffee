@@ -182,18 +182,20 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         XCTAssertEqual(titles.count, 1)
         let title = try XCTUnwrap(titles.first)
         XCTAssertTrue(!title.isEmpty && title.minY >= row.minY && title.maxY <= row.maxY)
-        let matches = buttons.indices.filter { index in
-            let frame = buttons[index].frame
+        let matches = buttons.filter { button in
+            let frame = button.frame
             let center = CGPoint(x: frame.midX, y: frame.midY)
             return frame.minY <= row.midY && frame.maxY >= row.midY && row.contains(center)
         }
         XCTAssertEqual(matches.count, 1)
-        let index = try XCTUnwrap(matches.first)
-        let expected = buttons[index]
+        let expected = try XCTUnwrap(matches.first)
         XCTAssertTrue(expected.isEnabled && !expected.frame.isEmpty)
         let targets = app.buttons.matching(identifier: "Trash")
         XCTAssertEqual(targets.count, buttons.count)
-        let trash = targets.element(boundBy: index)
+        let actionFrame = NSPredicate(format: "frame == %@", NSValue(cgRect: expected.frame))
+        let actions = targets.matching(actionFrame)
+        XCTAssertEqual(actions.count, 1)
+        let trash = actions.element
         XCTAssertTrue(trash.isHittable)
         let current = try XCTUnwrap(try? trash.snapshot())
         XCTAssertTrue(current.identifier == expected.identifier && current.label == expected.label)
