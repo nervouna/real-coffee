@@ -182,6 +182,7 @@ struct iOSVaultListView: View {
                     splitViewModel.selectedItemId = saved.id
                 }
             }
+            .id(ObjectIdentifier(mode.draft))
         }
     }
 

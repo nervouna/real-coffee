@@ -4,11 +4,14 @@ struct iOSDetailRowMenu: Equatable {
     enum Kind: Equatable {
         case field
         case link
+        case variable
     }
 
     enum Action: Equatable {
         case open
         case copy
+        case copyValue
+        case copyAssignment
         case reveal
         case hide
         case showInLargeType
@@ -17,6 +20,8 @@ struct iOSDetailRowMenu: Equatable {
             switch self {
             case .open: "Open"
             case .copy: "Copy"
+            case .copyValue: "Copy Value"
+            case .copyAssignment: "Copy KEY=VALUE"
             case .reveal: "Reveal"
             case .hide: "Hide"
             case .showInLargeType: "Show in Large Type"
@@ -26,7 +31,8 @@ struct iOSDetailRowMenu: Equatable {
         var systemImage: String {
             switch self {
             case .open: "arrow.up.right.square"
-            case .copy: "doc.on.doc"
+            case .copy, .copyValue: "doc.on.doc"
+            case .copyAssignment: "equal.square"
             case .reveal: "eye"
             case .hide: "eye.slash"
             case .showInLargeType: "textformat.size"
@@ -54,6 +60,10 @@ struct iOSDetailRowMenu: Equatable {
         self.offersLargeType = offersLargeType
     }
 
+    init(variableIsRevealed: Bool) {
+        self.init(kind: .variable, value: "", isSecret: true, isRevealed: variableIsRevealed)
+    }
+
     var openURL: URL? {
         guard kind == .link,
               let url = URL(string: value),
@@ -66,13 +76,14 @@ struct iOSDetailRowMenu: Equatable {
     }
 
     var revealToggle: Action? {
-        guard isSecret, !value.isEmpty else {
+        guard isSecret, kind == .variable || !value.isEmpty else {
             return nil
         }
         return isRevealed ? .hide : .reveal
     }
 
     var tapAction: Action? {
+        if kind == .variable { return .copyValue }
         guard !value.isEmpty else {
             return nil
         }
@@ -84,6 +95,9 @@ struct iOSDetailRowMenu: Equatable {
     }
 
     var actions: [Action] {
+        if kind == .variable {
+            return [.copyValue, .copyAssignment, isRevealed ? .hide : .reveal]
+        }
         guard !value.isEmpty else {
             return []
         }

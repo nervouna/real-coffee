@@ -66,6 +66,9 @@ enum iOSVaultRowAppearance {
             return ("Card Number", number)
         }
         if let notes = item.notes, !notes.isEmpty {
+            if item.cipherType == .secureNote, analyzeDotenv(source: notes).kind != .ordinary {
+                return nil
+            }
             return ("Notes", notes)
         }
         return nil

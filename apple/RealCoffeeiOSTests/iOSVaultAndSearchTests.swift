@@ -7,6 +7,68 @@ import Testing
 struct iOSVaultAndSearchTests {
     @Test
     @MainActor
+    func onlyOrdinaryNotesOfferWholeNoteSwipeAcrossListsAndSearch() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let configuration = iOSTestFixtures.secureNote(
+            id: "config", name: "Project", notes: "# heading\nexport REGION=north\nREGION=south", favorite: true
+        )
+        let ordinary = iOSTestFixtures.secureNote(
+            id: "ordinary", name: "Checklist", notes: "Read the handbook", favorite: true
+        )
+        let malformed = iOSTestFixtures.secureNote(
+            id: "incomplete", name: "Draft", notes: "REGION='missing", favorite: true
+        )
+        var gated = configuration
+        gated.id = "protected"
+        gated.reprompt = 1
+        harness.engine.storedItems = [configuration, ordinary, malformed, gated]
+        _ = try await store.signIn(
+            baseUrl: "https://vault.example", email: "test@example.invalid", masterPassword: UUID().uuidString
+        )
+        let model = VaultSplitViewModel()
+        for section in [VaultSidebarSection.allItems, .secureNotes, .favorites] {
+            model.selectedSection = section
+            model.searchQuery = ""
+            let items = model.filteredItems(in: store)
+            #expect(items.count == 4)
+            let swipeIDs = items.filter { iOSVaultRowAppearance.quickSecret(for: $0) != nil }.map(\.id)
+            #expect(swipeIDs == [ordinary.id])
+            model.searchQuery = "region"
+            let matches = model.filteredItems(in: store)
+            #expect(matches.map(\.id) == [configuration.id])
+            let noSwipe = matches.allSatisfy { iOSVaultRowAppearance.quickSecret(for: $0) == nil }
+            #expect(noSwipe)
+            for query in ["north", "heading", "missing"] {
+                model.searchQuery = query
+                let absent = model.filteredItems(in: store).isEmpty
+                #expect(absent)
+            }
+        }
+        #expect(iOSVaultRowAppearance.subtitle(of: configuration) == "2 variables")
+        #expect(iOSVaultRowAppearance.subtitle(of: gated) == nil)
+        #expect(iOSVaultRowAppearance.subtitle(of: malformed) == nil)
+        let copy = try #require(iOSVaultRowAppearance.quickSecret(for: ordinary))
+        #expect(copy.label == "Notes")
+        let exact = copy.value == ordinary.notes
+        #expect(exact)
+        for item in [ordinary, malformed] {
+            model.openItemDetail(id: item.id)
+            let access = try #require(iOSDetailAccess(
+                store: store, splitViewModel: model, item: item, showsVaultItem: false
+            ))
+            guard case .plain(let text) = access.notesContent() else {
+                Issue.record("Expected a plain Notes section")
+                continue
+            }
+            let original = text == item.notes
+            #expect(original)
+        }
+    }
+
+    @Test
+    @MainActor
     func categoryFolderAndSearchFrecencyFilteringWorkTogether() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }

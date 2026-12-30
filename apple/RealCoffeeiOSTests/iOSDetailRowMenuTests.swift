@@ -5,6 +5,21 @@ import Testing
 @Suite
 struct iOSDetailRowMenuTests {
     @Test
+    func variableActionsDoNotRequireTheValueOrExposeALink() {
+        let hidden = iOSDetailRowMenu(variableIsRevealed: false)
+        let visible = iOSDetailRowMenu(variableIsRevealed: true)
+        #expect(hidden.value.isEmpty)
+        #expect(visible.value.isEmpty)
+        #expect(hidden.openURL == nil)
+        #expect(hidden.tapAction == .copyValue)
+        #expect(visible.tapAction == .copyValue)
+        #expect(hidden.actions == [.copyValue, .copyAssignment, .reveal])
+        #expect(visible.actions == [.copyValue, .copyAssignment, .hide])
+        #expect(hidden.actions.map(\.title) == ["Copy Value", "Copy KEY=VALUE", "Reveal"])
+        #expect(visible.action(.showInLargeType) == nil)
+    }
+
+    @Test
     func aPlainValueOffersCopy() {
         let menu = iOSDetailRowMenu(value: "alice")
         #expect(menu.actions == [.copy])

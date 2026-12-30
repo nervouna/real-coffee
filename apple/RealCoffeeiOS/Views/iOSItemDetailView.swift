@@ -11,6 +11,7 @@ struct iOSItemDetailContainerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var isVisible = false
     @State private var editorMode: ItemEditorMode?
+    @State private var source: iOSEnvironmentSource?
 
     private var editorBinding: Binding<ItemEditorMode?> {
         Binding(
@@ -41,7 +42,8 @@ struct iOSItemDetailContainerView: View {
                     access: access,
                     clipboardBanner: clipboardBanner,
                     item: item,
-                    editorMode: editorBinding
+                    editorMode: editorBinding,
+                    source: $source
                 )
                 .environment(\.vaultDetailAccess, access.scope)
                 .id(access.scope.target)
@@ -55,6 +57,10 @@ struct iOSItemDetailContainerView: View {
         }
         .sheet(item: editorBinding, onDismiss: closeIfMissing) { mode in
             iOSItemEditorSheet(store: store, mode: mode)
+                .id(ObjectIdentifier(mode.draft))
+        }
+        .fullScreenCover(item: $source, onDismiss: closeIfMissing) { document in
+            iOSEnvironmentSourceSheet(source: document)
         }
         .onAppear {
             isVisible = true
@@ -68,7 +74,7 @@ struct iOSItemDetailContainerView: View {
         }
         .onDisappear {
             isVisible = false
-            guard editorMode == nil else { return }
+            guard editorMode == nil, source == nil else { return }
             if showsVaultItem {
                 splitViewModel.hideItemDetail(id: itemId, store: store)
             } else {
@@ -87,7 +93,7 @@ struct iOSItemDetailContainerView: View {
     }
 
     private func closeIfMissing() {
-        guard editorMode == nil, currentItem == nil else { return }
+        guard editorMode == nil, source == nil, currentItem == nil else { return }
         if showsVaultItem {
             guard splitViewModel.openVaultItemId?.utf8.elementsEqual(itemId.utf8) == true else { return }
             splitViewModel.closeVaultItem(store: store)
@@ -110,9 +116,11 @@ struct iOSItemDetailView: View {
     let clipboardBanner: ClipboardBannerController
     let item: FfiVaultItem
     @Binding var editorMode: ItemEditorMode?
+    @Binding var source: iOSEnvironmentSource?
     @State private var showsBarTitle = false
     @State private var trashRequest: DetailTrashConfirmation?
     @State private var deletion = PermanentDeletion()
+    @State private var environmentNote: EnvironmentNote?
 
     private var store: VaultStore { access.store }
     private var splitViewModel: VaultSplitViewModel { access.splitViewModel }
@@ -160,8 +168,12 @@ struct iOSItemDetailView: View {
                     favoriteButton
                     if access.canReadFields {
                         Button {
-                            guard access.canReadFields else { return }
-                            editorMode = .edit(item, access: access.scope)
+                            guard access.canReadFields, editorMode == nil, source == nil else { return }
+                            if let document = iOSEnvironmentSource(detail: access, editing: true) {
+                                source = document
+                            } else {
+                                editorMode = .edit(item, access: access.scope)
+                            }
                         } label: {
                             Image(systemName: "pencil")
                         }
@@ -204,6 +216,18 @@ struct iOSItemDetailView: View {
 
     private var moreMenu: some View {
         Menu {
+            if let environmentNote {
+                let actions = variableActions(environmentNote)
+                if actions.isAvailable {
+                    Button("View Source", systemImage: "doc.text.magnifyingglass") {
+                        guard actions.isAvailable, editorMode == nil, source == nil else { return }
+                        source = iOSEnvironmentSource(detail: access, editing: false)
+                    }
+                    Button("Copy All", systemImage: "doc.on.doc") {
+                        actions.copy(.all)
+                    }
+                }
+            }
             if isInTrash {
                 Button("Restore Item", systemImage: "arrow.uturn.backward") {
                     Task {
@@ -227,6 +251,10 @@ struct iOSItemDetailView: View {
             Image(systemName: "ellipsis")
         }
         .accessibilityLabel("More")
+    }
+
+    private func variableActions(_ note: EnvironmentNote) -> iOSEnvironmentActions {
+        iOSEnvironmentActions(note: note, access: access, clipboardBanner: clipboardBanner)
     }
 
     private var heading: some View {
@@ -349,7 +377,18 @@ struct iOSItemDetailView: View {
             }
         }
 
-        if let notes = item.notes, !notes.isEmpty {
+        switch access.notesContent(retaining: environmentNote) {
+        case .environment(let note):
+            iOSEnvironmentNoteSection(actions: variableActions(note))
+                .id(ObjectIdentifier(note))
+                .onAppear { environmentNote = note }
+                .onDisappear {
+                    note.invalidate()
+                    if environmentNote === note {
+                        environmentNote = nil
+                    }
+                }
+        case .plain(let notes):
             iOSDetailGroup("Notes") {
                 let copyNotes = {
                     clipboardBanner.copySensitive(
@@ -374,6 +413,8 @@ struct iOSItemDetailView: View {
                 )
                 .detailRow()
             }
+        case nil:
+            EmptyView()
         }
 
         if !item.passwordHistory.isEmpty {
@@ -414,7 +455,7 @@ private enum iOSDetailInsets {
     static let field: CGFloat = 19
 }
 
-private struct iOSDetailGroup<Content: View>: View {
+struct iOSDetailGroup<Content: View>: View {
     let title: String?
     let content: Content
     @Environment(\.displayScale) private var scale
@@ -459,7 +500,9 @@ private extension View {
             }
         }
     }
+}
 
+extension View {
     func detailRow() -> some View {
         frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .padding(.vertical, 11)
@@ -1017,12 +1060,14 @@ private struct iOSSshPrivateKeyRow: View {
 
 private let hiddenValueMask = "••••••••••••"
 
-private struct iOSRevealButton: View {
+struct iOSRevealButton: View {
     @Environment(\.detailAccess) private var access
     let isRevealed: Bool
+    var target: String?
     let action: () -> Void
 
     var body: some View {
+        let title = isRevealed ? "Hide" : "Reveal"
         Button {
             guard access?.canReadFields == true else { return }
             action()
@@ -1034,7 +1079,7 @@ private struct iOSRevealButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
-        .accessibilityLabel(isRevealed ? "Hide" : "Reveal")
+        .accessibilityLabel(target.map { "\(title) \($0)" } ?? title)
     }
 }
 
