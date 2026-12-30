@@ -20,8 +20,57 @@ struct iOSVaultListView: View {
     @State private var filterBarSectionMargin: CGFloat?
     @State private var listAppearances = 0
     @State private var deletion = iOSListDeletion()
+    @State private var environmentImport: iOSEnvironmentImport?
+
+    private var currentImport: iOSEnvironmentImport? {
+        guard let environmentImport, environmentImport.belongs(to: store, model: splitViewModel),
+              environmentImport.isCurrent else { return nil }
+        return environmentImport
+    }
+
+    private var editorPresentation: Binding<ItemEditorMode?> {
+        guard iOSEnvironmentImport.isImport(splitViewModel.presentedEditorMode) else {
+            return $splitViewModel.presentedEditorMode
+        }
+        return currentImport?.presentation ?? .constant(nil)
+    }
 
     var body: some View {
+        navigation
+            .sheet(item: editorPresentation) { mode in
+                Group {
+                    if iOSEnvironmentImport.isImport(mode) {
+                        if let currentImport, currentImport.mode.draft === mode.draft {
+                            iOSEnvironmentImportSheet(session: currentImport, onSaved: selectSavedItem)
+                        }
+                    } else {
+                        iOSItemEditorSheet(
+                            store: store,
+                            mode: mode,
+                            initialFolderId: splitViewModel.selectedFolderId,
+                            onSaved: selectSavedItem
+                        )
+                    }
+                }
+                .id(ObjectIdentifier(mode.draft))
+            }
+            .onChange(of: currentImport == nil) {
+                guard currentImport == nil else { return }
+                environmentImport?.close()
+                environmentImport = nil
+            }
+    }
+
+    private func selectSavedItem(_ saved: FfiVaultItem) {
+        if horizontalSizeClass == .regular {
+            splitViewModel.openVaultItemId = saved.id
+        } else {
+            splitViewModel.selectedItemId = saved.id
+        }
+    }
+
+    @ViewBuilder
+    private var navigation: some View {
         if horizontalSizeClass == .regular {
             NavigationSplitView(columnVisibility: $columnVisibility) {
                 vaultList(selection: $splitViewModel.openVaultItemId)
@@ -169,20 +218,6 @@ struct iOSVaultListView: View {
                     }
                 }
             }
-        }
-        .sheet(item: $splitViewModel.presentedEditorMode) { mode in
-            iOSItemEditorSheet(
-                store: store,
-                mode: mode,
-                initialFolderId: splitViewModel.selectedFolderId
-            ) { saved in
-                if horizontalSizeClass == .regular {
-                    splitViewModel.openVaultItemId = saved.id
-                } else {
-                    splitViewModel.selectedItemId = saved.id
-                }
-            }
-            .id(ObjectIdentifier(mode.draft))
         }
     }
 
@@ -367,6 +402,14 @@ struct iOSVaultListView: View {
                 splitViewModel.presentedEditorMode = .create(.sshKey)
             } label: {
                 Label("New SSH Key", systemImage: "terminal")
+            }
+            Divider()
+            Button {
+                if let session = iOSEnvironmentImport(store: store, model: splitViewModel) {
+                    environmentImport = session
+                }
+            } label: {
+                Label("Import .env", systemImage: "square.and.arrow.down")
             }
             Divider()
             Button {
