@@ -192,8 +192,20 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         XCTAssertTrue(expected.isEnabled && !expected.frame.isEmpty)
         let targets = app.buttons.matching(identifier: "Trash")
         XCTAssertEqual(targets.count, buttons.count)
-        let actionFrame = NSPredicate(format: "frame == %@", NSValue(cgRect: expected.frame))
-        let actions = targets.matching(actionFrame)
+        let sameIdentity = buttons.filter {
+            $0.identifier == expected.identifier && $0.label == expected.label
+        }
+        let actions: XCUIElementQuery
+        if sameIdentity.count == 1 {
+            let identity = NSPredicate(
+                format: "identifier == %@ AND label == %@", expected.identifier, expected.label
+            )
+            actions = targets.matching(identity)
+        } else {
+            let rows = app.cells.containing(.staticText, identifier: "Workspace")
+            XCTAssertEqual(rows.count, 1)
+            actions = rows.element.buttons.matching(identifier: "Trash")
+        }
         XCTAssertEqual(actions.count, 1)
         let trash = actions.element
         XCTAssertTrue(trash.isHittable)
