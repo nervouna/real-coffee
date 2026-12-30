@@ -403,6 +403,7 @@ extension VaultPresentationAction {
 }
 
 struct VaultItemActions: View {
+    static let duplicateShortcut = KeyboardShortcut("d", modifiers: .command)
     let menu: VaultMenuContext?
     let target: VaultMenuTarget?
     let shortcuts: Bool
@@ -415,6 +416,7 @@ struct VaultItemActions: View {
     @ViewBuilder
     private var actions: some View {
         button("Edit Item…", .edit, key: VaultWindowCommand.edit.shortcut)
+        button("Duplicate", .duplicate, key: Self.duplicateShortcut)
         if let menu, let target, !target.copyFields.isEmpty {
             Divider()
             ForEach(target.copyFields, id: \.self) { field in

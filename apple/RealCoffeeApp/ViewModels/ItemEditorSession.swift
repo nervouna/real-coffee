@@ -56,13 +56,13 @@ final class ItemEditorSession: Identifiable {
     }
 
     var draftState: DraftState {
-        guard presented else { return .expired }
+        guard presented, access?.belongs(to: model) != false else { return .expired }
         return draft.state(for: access, in: store)
     }
 
     var hasChanges: Bool {
         let initial: ItemEditorViewModel
-        if let item = draft.existingItem {
+        if let item = draft.existingItem ?? draft.duplicateSource(in: store) {
             initial = ItemEditorViewModel(editing: item)
         } else if draft.isApiCredential {
             initial = ItemEditorViewModel(creatingApiCredential: initialFolder)
@@ -130,6 +130,10 @@ final class ItemEditorSession: Identifiable {
                 },
                 dismiss: { [self] in close() }
             )
+            if draft.isDuplicate, draft.isClosed, presented {
+                if access?.isCurrent == true { model.endDetailReveal() }
+                close()
+            }
             if result == nil, draftState == .current, draft.errorMessage == nil {
                 draft.errorMessage = "Save could not be confirmed. Check the vault before trying again."
             }

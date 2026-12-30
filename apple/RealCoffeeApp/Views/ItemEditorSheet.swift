@@ -108,8 +108,17 @@ struct ItemEditorSheet: View {
     private var editor: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(viewModel.isEditing ? "Edit Item" : "New Item")
-                    .font(.title2.weight(.semibold))
+                if viewModel.isDuplicate {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Duplicate Item")
+                            .font(.title2.weight(.semibold))
+                        Text("Save creates a new item and leaves the original unchanged.")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(viewModel.isEditing ? "Edit Item" : "New Item")
+                        .font(.title2.weight(.semibold))
+                }
                 Spacer()
             }
             .padding(20)
@@ -124,7 +133,7 @@ struct ItemEditorSheet: View {
 
             Form {
                 Section("General") {
-                    if !viewModel.isEditing && !viewModel.isApiCredential {
+                    if !viewModel.isEditing && !viewModel.isDuplicate && !viewModel.isApiCredential {
                         Picker("Type", selection: $viewModel.cipherType) {
                             Text("Login").tag(FfiCipherType.login)
                             Text("Card").tag(FfiCipherType.card)
@@ -142,6 +151,7 @@ struct ItemEditorSheet: View {
                     }
                     Toggle("Favorite", isOn: $viewModel.favorite)
                     Toggle("Master password reprompt", isOn: $viewModel.reprompt)
+                        .disabled(viewModel.requiresDuplicateReprompt)
                 }
 
                 switch viewModel.cipherType {

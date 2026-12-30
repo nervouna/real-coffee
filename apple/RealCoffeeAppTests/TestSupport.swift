@@ -194,6 +194,8 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var sshPrivateKeyGate: TrashMoveGate?
     var sessionTransitionGate: TrashMoveGate?
     private var editorSnapshotGate: TrashMoveGate?
+    var nextCreateResponseFailure: FfiError?
+    var nextEditorSnapshotFailure: FfiError?
     var trashMoveFailure: FfiError?
 
     private(set) var lastRememberFlag: Bool?
@@ -405,6 +407,10 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 throw FfiError.SignedOut
             }
             defer { editorSnapshotGate = nil }
+            if let failure = nextEditorSnapshotFailure {
+                nextEditorSnapshotFailure = nil
+                throw failure
+            }
             return (storedLastSyncAtMs, editorSnapshotGate)
         }
         gate?.pass()
@@ -515,6 +521,10 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
             )
             let derived = Self.derivingApiCredential(created)
             storedItems.append(derived)
+            if let failure = nextCreateResponseFailure {
+                nextCreateResponseFailure = nil
+                throw failure
+            }
             return derived
         }
     }
