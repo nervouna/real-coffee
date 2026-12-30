@@ -172,7 +172,7 @@ async fn confirmed_deletion_tracks_every_member_including_unreadable_trash() {
         .delete_folder_if_unchanged(&target, &current, epoch)
         .await
         .unwrap();
-    assert!(members().is_empty());
+    assert_eq!(members().len(), 0);
     for mut expected in [active, trash, replacement] {
         expected.folder_id = None;
         assert_eq!(

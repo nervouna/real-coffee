@@ -913,7 +913,7 @@ fn verify_folder_membership(engine: &FfiVaultEngine, empty_folder: &FfiVaultFold
     let empty = engine
         .folder_member_versions(empty_folder.id.clone(), epoch)
         .unwrap();
-    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
 }
 
 fn verify_crud_lifecycle(engine: &Arc<FfiVaultEngine>) {
