@@ -299,7 +299,7 @@ final class VaultMenuState {
     }
 
     var copyNotice: CopyNotice?
-    let marker = NSView(frame: .zero)
+    let marker = VaultImportMarker(frame: .zero)
     fileprivate var staged: VaultMenuPrompt?
     fileprivate var latest: UUID?
     fileprivate var approved: UUID?
@@ -527,13 +527,22 @@ struct VaultMenuContext {
     }
 
     func create(_ kind: VaultItemKind? = nil) {
+        create(kind ?? VaultItemKind(section: model.selectedSection), notes: "")
+    }
+
+    func createEnvironmentNote(_ source: String) {
+        create(.secureNote, notes: source)
+    }
+
+    private func create(_ kind: VaultItemKind, notes: String) {
         guard isAvailable else { return }
         var initialFolder: String?
         if case .folder(let id) = model.selectedSection {
             guard store.folders.contains(where: { $0.id.utf8.elementsEqual(id.utf8) }) else { return }
             initialFolder = id
         }
-        let mode = (kind ?? VaultItemKind(section: model.selectedSection)).mode
+        let mode = kind.mode
+        mode.draft.notes = notes
         mode.draft.bind(to: store)
         mode.draft.setInitialFolder(initialFolder)
         model.presentedEditorMode = mode

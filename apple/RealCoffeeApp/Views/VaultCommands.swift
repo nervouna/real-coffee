@@ -51,10 +51,12 @@ final class VaultCopyResponder: NSResponder, NSMenuItemValidation {
 
     func attach(to newWindow: NSWindow?) {
         guard newWindow !== attachedWindow else { return }
-        if let window = attachedWindow, window.nextResponder === self {
-            window.nextResponder = nextResponder
+        attachedWindow?.unlinkVaultResponder(self)
+        var candidate = newWindow?.nextResponder
+        while let importer = candidate as? VaultImportResponder {
+            candidate = importer.nextResponder
         }
-        if let existing = newWindow?.nextResponder as? VaultCopyResponder {
+        if let existing = candidate as? VaultCopyResponder {
             existing.attach(to: nil)
         }
         attachedWindow = newWindow

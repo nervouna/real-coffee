@@ -195,11 +195,24 @@ final class VaultSplitViewModel {
     }
     #endif
 
+    @ObservationIgnored private(set) var sidebarSelectionGeneration: UInt64 = 0
     var selectedSection: VaultSidebarSection = .allItems {
-        didSet { usageSnapshot = nil }
+        didSet {
+            usageSnapshot = nil
+            let changed = switch (oldValue, selectedSection) {
+            case (.folder(let previous), .folder(let current)): !previous.utf8.elementsEqual(current.utf8)
+            default: oldValue != selectedSection
+            }
+            if changed { sidebarSelectionGeneration &+= 1 }
+        }
     }
     var selectedFolderId: String? {
-        didSet { usageSnapshot = nil }
+        didSet {
+            usageSnapshot = nil
+            if oldValue != selectedFolderId || !(oldValue ?? "").utf8.elementsEqual((selectedFolderId ?? "").utf8) {
+                sidebarSelectionGeneration &+= 1
+            }
+        }
     }
     @ObservationIgnored private var usageSnapshot: [String: Int]?
     private var usageSnapshotRevision: Int = 0
@@ -224,9 +237,11 @@ final class VaultSplitViewModel {
     var isNewFolderSheetPresented: Bool = false
     var newFolderName: String = ""
     var isGeneratorPresented: Bool = false
+    @ObservationIgnored private(set) var editorGeneration: UInt64 = 0
     var presentedEditorMode: ItemEditorMode? {
         didSet {
             if oldValue?.draft !== presentedEditorMode?.draft {
+                editorGeneration &+= 1
                 oldValue?.draft.cancel()
             }
         }

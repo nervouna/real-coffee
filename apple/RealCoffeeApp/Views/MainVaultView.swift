@@ -1,5 +1,6 @@
 import RealCoffeeKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MainVaultView: View {
     @Bindable var store: VaultStore
@@ -42,13 +43,15 @@ struct MainVaultView: View {
             detailColumn
         }
         .background {
-            VaultWindowMarker(marker: menuState.marker)
+            VaultImportBridge(menu: menu)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             VaultCopyBridge(menu: menu)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
+        .onDrop(of: [.fileURL], delegate: VaultEnvironmentDrop(menu: menu))
+        .onDisappear { menuState.marker.importer?.invalidate() }
         .focusedSceneValue(\.vaultMenu, menu.focusedCommands)
         .focusedSceneValue(\.vaultEditor, editor)
         .modifier(VaultPresentationFocus(menu: menu))

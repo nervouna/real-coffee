@@ -9,6 +9,7 @@ targets:
       - path: RealCoffeeAppTests/TestSupport.swift
       - path: RealCoffeeApp/ViewModels/ApiCredentialPresentation.swift
       - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
+      - path: RealCoffeeApp/ViewModels/EnvironmentImport.swift
       - path: RealCoffeeApp/ViewModels/EnvironmentNote.swift
       - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift
       - path: RealCoffeeApp/ViewModels/ItemEditorSession.swift
@@ -26,6 +27,7 @@ targets:
       - path: RealCoffeeApp/Views/MoveToTrashConfirmation.swift
       - path: RealCoffeeApp/Views/RomanOnlyInput.swift
       - path: RealCoffeeApp/Views/VaultCommands.swift
+      - path: RealCoffeeApp/Views/VaultImportBridge.swift
       - path: RealCoffeeApp/Views/VaultItemIcon.swift
       - path: RealCoffeeApp/Views/VaultRowLabel.swift
       - path: RealCoffeeApp/Views/WatchtowerView.swift
