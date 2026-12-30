@@ -35,6 +35,16 @@ struct EnvironmentNoteSection: View {
                         copy(.all)
                     }
                     .help("Copy the original source")
+                    if note.canExport {
+                        EnvironmentButton(title: "Export .env…", action: export)
+                            .disabled(note.exportState.exporting)
+                            .help("Save the original source as a plaintext file")
+                    }
+                }
+                if let exportError = note.exportState.error {
+                    Text(exportError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
                 }
                 if let source {
                     Divider()
@@ -100,6 +110,34 @@ struct EnvironmentNoteSection: View {
         }
         .buttonStyle(.borderless)
         .accessibilityElement(children: .contain)
+    }
+
+    private func export() {
+        let state = note.exportState
+        guard !state.exporting, let window = NSApp.keyWindow, let request = note.beginExport() else { return }
+        state.exporting = true
+        state.error = nil
+        Task {
+            defer { state.exporting = false }
+            do {
+                try await request.present(in: window)
+            } catch let failure as EnvironmentExport.Failure {
+                switch failure {
+                case .cleanup, .recovery, .verification:
+                    let alert = NSAlert()
+                    alert.alertStyle = .critical
+                    alert.messageText = "Check the export folder"
+                    alert.informativeText = failure.localizedDescription
+                    alert.beginSheetModal(for: window, completionHandler: nil)
+                case .destination, .write, .panel:
+                    if request.isAuthorized { state.error = failure.localizedDescription }
+                }
+            } catch {
+                if request.isAuthorized && !Task.isCancelled {
+                    state.error = EnvironmentExport.Failure.write.localizedDescription
+                }
+            }
+        }
     }
 
     private func copy(_ target: EnvironmentNote.Copy) {

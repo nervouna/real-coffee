@@ -1,6 +1,8 @@
+import AppKit
 import Foundation
 import RealCoffeeKit
 import Testing
+import UniformTypeIdentifiers
 @testable import RealCoffee
 
 final class ChangeFlag: @unchecked Sendable {
@@ -285,6 +287,454 @@ struct VaultSplitViewModelTests {
 
         vm.selectedSection = .trash
         #expect(vm.filteredItems(in: harness.store).map(\.id) == ["trash-1"])
+    }
+
+    private typealias EnvironmentFixture = EnvironmentImportTests.Fixture
+
+    @MainActor
+    private func saveEnvironmentDraft(_ fixture: EnvironmentFixture, named name: String) async throws -> String {
+        let session = try fixture.session()
+        session.draft.name = name
+        let task = try #require(session.save())
+        await task.value
+        try #require(fixture.model.presentedEditorMode == nil)
+        return try #require(fixture.model.selectedItemId)
+    }
+
+    @MainActor
+    private func openEnvironment(_ fixture: EnvironmentFixture) -> EnvironmentNote? {
+        let model = fixture.model
+        let store = fixture.store
+        guard let item = model.selectedItem(in: store) else { return nil }
+        let access = VaultDetailAccess(store: store, model: model, item: item)
+        let content = ItemNotesContent.make(for: access, store: store, model: model)
+        guard case .environment(let note) = content else { return nil }
+        return note
+    }
+
+    @Test
+    @MainActor
+    func environmentsGroupExistingSavedImportedAndSyncedNotesWithoutWrites() async throws {
+        let old = TestFixtures.secureNote(
+            id: "old", name: "Journal", notes: "MODE=one\nMODE=two", folderId: "home", favorite: true
+        )
+        var trashed = TestFixtures.secureNote(id: "trashed", name: "Trash", notes: "MODE=old")
+        trashed.deletedDate = "2026-12-01T00:00:00Z"
+        let bodies: [(String, String?)] = [
+            ("missing", nil), ("empty", ""), ("blank", " \n"), ("comment", "# ONLY=comment"),
+            ("ordinary", "prose"), ("mixed", "A=one\nprose"), ("broken", "A='open"),
+        ]
+        let ordinary = bodies.map { id, body in
+            TestFixtures.secureNote(
+                id: id, name: ".env", notes: body,
+                fields: [FfiVaultField(name: "MODE", fieldType: .text, value: "KEY=one", linkedId: nil)]
+            )
+        }
+        var others = [
+            TestFixtures.login(id: "login", name: ".env"),
+            TestFixtures.login(id: "api", name: ".env", isApiCredential: true),
+            TestFixtures.sshKey(id: "ssh", name: ".env"),
+            TestFixtures.identity(id: "identity", name: ".env"),
+            TestFixtures.card(id: "card", name: ".env"),
+        ]
+        for index in others.indices { others[index].notes = "MODE=other" }
+        let fixture = try await EnvironmentFixture(items: [old, trashed] + ordinary + others)
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        let engine = fixture.harness.engine
+        #expect(model.count(for: .environments, in: store) == 1)
+        #expect(store.publishedNoteSubtitle(for: old.id) == "2 variables")
+        #expect(store.publishedNoteSubtitle(for: "ordinary") == "prose")
+        #expect(store.publishedNoteSubtitle(for: "mixed") == nil)
+
+        fixture.menu.create(.secureNote)
+        let draft = try #require(model.presentedEditorMode?.draft)
+        draft.notes = "EMPTY="
+        #expect(model.count(for: .environments, in: store) == 1)
+        let manual = try await saveEnvironmentDraft(fixture, named: "Manual")
+        #expect(store.publishedNoteSubtitle(for: manual) == "1 variable")
+        try fixture.put("export HOST='example.invalid'")
+        try #require(fixture.window.makeFirstResponder(nil))
+        fixture.responder.paste(nil)
+        let pasted = try await saveEnvironmentDraft(fixture, named: "Paste")
+        let url = try fixture.directory().appendingPathComponent(".env.sample", isDirectory: false)
+        try Data("URL=\"https://${HOST}/?id=1\"".utf8).write(to: url)
+        let provider = NSItemProvider(item: url as NSURL, typeIdentifier: UTType.fileURL.identifier)
+        try #require(VaultEnvironmentDrop(menu: fixture.menu).accept([provider]))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.presentedEditorMode == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let dropped = try await saveEnvironmentDraft(fixture, named: "Drop")
+        #expect(engine.createdNewItems.count == 3)
+        #expect(model.count(for: .environments, in: store) == 4)
+
+        let synced = TestFixtures.secureNote(id: "synced", name: "Other client", notes: "SYNCED=yes")
+        engine.storedItems.append(synced)
+        try await store.sync()
+        let before = engine.localChangeCount()
+        let originals = engine.storedItems
+        let environments = [old.id, manual, pasted, dropped, synced.id]
+        let notes = environments + ordinary.map(\.id)
+        let expected: [(VaultSidebarSection, [String])] = [
+            (.environments, environments), (.secureNotes, notes), (.allItems, notes + others.map(\.id)),
+            (.folder(id: "work"), [manual, pasted, dropped]), (.folder(id: "home"), [old.id]),
+            (.favorites, [old.id]), (.trash, [trashed.id]),
+        ]
+        for (section, ids) in expected {
+            fixture.menu.go(to: section)
+            #expect(model.selectedSection == section)
+            #expect(model.count(for: section, in: store) == ids.count)
+            #expect(model.filteredItems(in: store).map(\.id).sorted() == ids.sorted())
+        }
+        let unchanged = originals == engine.storedItems
+        #expect(unchanged)
+        #expect(engine.localChangeCount() == before)
+    }
+
+    @Test
+    @MainActor
+    func environmentFiltersRespectSearchSortFoldersAndTheSelectedEmptyException() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = harness.store
+        let model = VaultSplitViewModel(userDefaults: defaults)
+        harness.engine.storedItems = [
+            TestFixtures.secureNote(id: "é", name: "Alpha", notes: "ONE=first", folderId: "work"),
+            TestFixtures.secureNote(id: "two", name: "Beta", notes: "TWO=second", folderId: "work"),
+            TestFixtures.secureNote(id: "three", name: "Gamma", notes: "TWO=third", folderId: "home"),
+        ]
+        _ = try await store.signIn(
+            baseUrl: "https://vault.invalid", email: "fixture@example.invalid", masterPassword: UUID().uuidString
+        )
+        let menu = VaultMenuContext(store: store, model: model, state: VaultMenuState()) { true }
+        let categories = VaultDestination.categories
+        let index = try #require(categories.firstIndex { $0.id == .secureNotes })
+        let next = try #require(categories.dropFirst(index + 1).first)
+        #expect(next.id == .environments)
+        #expect(next.title == "Environments")
+        menu.go(to: .environments)
+        model.itemListSort = VaultItemSort(key: .name, ascending: false)
+        #expect(model.filteredItems(in: store).map(\.id) == ["three", "two", "é"])
+        #expect(menu.target(id: "e\u{301}") == nil)
+        #expect(store.environmentMembership(for: "e\u{301}") == nil)
+        model.selectedFolderId = "work"
+        #expect(model.filteredItems(in: store).map(\.id) == ["two", "é"])
+        model.searchQuery = "TWO"
+        #expect(model.filteredItems(in: store).map(\.id) == ["two"])
+        #expect(model.count(for: .environments, in: store) == 2)
+        model.searchQuery = "second"
+        #expect(model.filteredItems(in: store).isEmpty)
+        model.selectedFolderId = "empty"
+        #expect(model.count(for: .environments, in: store) == 0)
+        #expect(model.isSidebarSectionVisible(.environments, in: store))
+        model.selectedSection = .allItems
+        #expect(!model.isSidebarSectionVisible(.environments, in: store))
+        menu.go(to: .environments)
+        #expect(model.selectedSection == .allItems)
+        menu.hideEmpty(false)
+        #expect(model.isSidebarSectionVisible(.environments, in: store))
+        menu.go(to: .environments)
+        #expect(model.selectedFolderId == nil)
+        #expect(model.searchQuery.isEmpty)
+        #expect(model.count(for: .environments, in: store) == 3)
+        menu.create()
+        #expect(model.presentedEditorMode?.draft.folderId == nil)
+        #expect(model.presentedEditorMode?.draft.cipherType == .secureNote)
+    }
+
+    @Test
+    @MainActor
+    func environmentEditsSyncTrashAndRestoreFollowTheSavedBody() async throws {
+        let original = TestFixtures.secureNote(id: "note", name: "Journal", notes: "Ordinary text")
+        let fixture = try await EnvironmentFixture(items: [original])
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        fixture.menu.go(to: .secureNotes)
+        model.selectedItemId = original.id
+        try #require(model.beginEditing(original, store: store))
+        model.presentedEditorMode?.draft.notes = "KEY=one"
+        #expect(model.count(for: .environments, in: store) == 0)
+        let id = try await saveEnvironmentDraft(fixture, named: original.name)
+        #expect(id == original.id)
+        fixture.menu.go(to: .environments)
+        #expect(model.filteredItems(in: store).map(\.id) == [id])
+        model.selectedItemId = id
+        let detail = try #require(openEnvironment(fixture))
+        #expect(detail.toggle(1))
+        let change = ChangeFlag()
+        let count = withObservationTracking {
+            model.count(for: .environments, in: store)
+        } onChange: {
+            change.fire()
+        }
+        #expect(count == 1)
+        fixture.harness.engine.storedItems[0].notes = "KEY=one\nBROKEN='open"
+        try await store.sync()
+        #expect(change.isSet)
+        #expect(model.selectedItemId == nil)
+        #expect(model.selectedItem(in: store) == nil)
+        #expect(store.publishedNoteSubtitle(for: id) == nil)
+        #expect(detail.rows.isEmpty)
+        #expect(!detail.copy(.all))
+        #expect(detail.beginExport() == nil)
+        #expect(model.count(for: .environments, in: store) == 0)
+        #expect(model.filteredItems(in: store).isEmpty)
+        #expect(model.isSidebarSectionVisible(.environments, in: store))
+
+        fixture.harness.engine.storedItems[0].notes = "NEW=two"
+        try await store.sync()
+        #expect(model.selectedItemId == nil)
+        #expect(model.filteredItems(in: store).map(\.id) == [id])
+        model.selectedItemId = id
+        let updated = try #require(openEnvironment(fixture))
+        #expect(updated.rows.map(\.name) == ["NEW"])
+        #expect(updated.rows.allSatisfy { $0.value == nil })
+        await model.softDelete(id: id, store: store)
+        #expect(model.selectedItemId == nil)
+        #expect(updated.rows.isEmpty)
+        #expect(model.count(for: .environments, in: store) == 0)
+        #expect(model.count(for: .trash, in: store) == 1)
+        fixture.menu.go(to: .trash)
+        await model.restore(id: id, store: store)
+        fixture.menu.go(to: .environments)
+        #expect(model.count(for: .environments, in: store) == 1)
+        #expect(model.filteredItems(in: store).map(\.id) == [id])
+        model.selectedItemId = id
+        let restored = try #require(model.selectedItem(in: store))
+        try #require(model.beginEditing(restored, store: store))
+        let editor = try fixture.session()
+        editor.draft.notes = "Ordinary again"
+        #expect(model.count(for: .environments, in: store) == 1)
+        let task = try #require(editor.save())
+        await task.value
+        #expect(model.presentedEditorMode == nil)
+        #expect(model.selectedItemId == nil)
+        #expect(model.selectedItem(in: store) == nil)
+        #expect(model.count(for: .environments, in: store) == 0)
+        #expect(model.count(for: .secureNotes, in: store) == 1)
+    }
+
+    @Test
+    @MainActor
+    func leavingAndReturningToTheFilteredFolderDoesNotReopenAnApprovedEnvironment() async throws {
+        var item = TestFixtures.secureNote(id: "note", name: "Journal", notes: "MODE=one", folderId: "work")
+        item.reprompt = 1
+        let fixture = try await EnvironmentFixture(items: [item])
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let model = fixture.model
+        fixture.menu.go(to: .environments)
+        model.selectedFolderId = "work"
+        model.selectedItemId = item.id
+        model.repromptPassword = fixture.harness.engine.expectedMasterPassword
+        let approved = await model.submitRepromptPassword(for: item, store: store)
+        try #require(approved)
+        item.favorite = true
+        try await store.updateItem(item)
+        let note = try #require(openEnvironment(fixture))
+        #expect(note.toggle(1))
+        item.folderId = "home"
+        try await store.updateItem(item)
+        #expect(model.count(for: .environments, in: store) == 0)
+        item.folderId = "work"
+        try await store.updateItem(item)
+        #expect(model.filteredItems(in: store).map(\.id) == [item.id])
+        #expect(model.selectedItemId == nil)
+        #expect(note.rows.isEmpty)
+        model.selectedItemId = item.id
+        #expect(openEnvironment(fixture) == nil)
+    }
+
+    enum EnvironmentInterruption: CaseIterable, Sendable {
+        case edit, undo, trash, restore, lock, unlock, signOut, replace
+    }
+
+    @Test(arguments: EnvironmentInterruption.allCases)
+    @MainActor
+    func delayedEnvironmentRefreshCannotReviveRowsSelectionsOrActions(_ change: EnvironmentInterruption) async throws {
+        let item = TestFixtures.secureNote(id: "item", name: "Original", notes: "FIRST=one")
+        let fixture = try await EnvironmentFixture(items: [item])
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let model = fixture.model
+        let engine = fixture.harness.engine
+        fixture.menu.go(to: .environments)
+        model.selectedItemId = item.id
+        let note = try #require(openEnvironment(fixture))
+        let target = try #require(fixture.menu.target(id: item.id))
+        #expect(note.toggle(1))
+        let before = fixture.board.changeCount
+        let gate = TrashMoveGate()
+        defer { gate.open() }
+        engine.holdNextEditorSnapshot(at: gate)
+        let refresh = Task { @MainActor in try await store.sync() }
+        try await gate.waitUntilEntered()
+        var expected: [String] = []
+        switch change {
+        case .edit, .undo:
+            var invalid = item
+            invalid.notes = "Ordinary"
+            try await store.updateItem(invalid)
+            if change == .undo {
+                try await store.updateItem(item)
+                expected = [item.id]
+            }
+        case .trash, .restore:
+            try await store.softDeleteItem(id: item.id)
+            if change == .restore {
+                try await store.restoreItem(id: item.id)
+                expected = [item.id]
+            }
+        case .lock, .unlock:
+            try await store.lock()
+            if change == .unlock {
+                try await store.unlockWithPassword(engine.expectedMasterPassword)
+                expected = [item.id]
+            }
+        case .signOut:
+            try await store.signOut()
+        case .replace:
+            engine.storedItems = [TestFixtures.secureNote(id: item.id, name: "Other", notes: "NEXT=two\nNEXT=three")]
+            let transition = TrashMoveGate()
+            defer { transition.open() }
+            engine.sessionTransitionGate = transition
+            let signIn = Task { @MainActor in
+                _ = try await store.signIn(
+                    baseUrl: "https://vault.invalid", email: "other@example.invalid", masterPassword: UUID().uuidString
+                )
+            }
+            try await transition.waitUntilEntered()
+            #expect(model.count(for: .environments, in: store) == 0)
+            #expect(model.filteredItems(in: store).isEmpty)
+            #expect(model.selectedItemId == nil)
+            #expect(store.publishedNoteSubtitle(for: item.id) == nil)
+            #expect(note.rows.isEmpty)
+            transition.open()
+            try await signIn.value
+            expected = [item.id]
+        }
+        gate.open()
+        _ = try await refresh.value
+        #expect(model.filteredItems(in: store).map(\.id) == expected)
+        #expect(model.count(for: .environments, in: store) == expected.count)
+        #expect(model.selectedItemId == nil)
+        #expect(model.selectedItem(in: store) == nil)
+        #expect(!fixture.menu.canUse(target))
+        #expect(note.rows.isEmpty)
+        #expect(!note.toggleSource())
+        #expect(!note.copy(.all))
+        #expect(note.beginExport() == nil)
+        #expect(fixture.board.changeCount == before)
+        if change == .replace {
+            #expect(store.publishedNoteSubtitle(for: item.id) == "2 variables")
+        }
+        if !expected.isEmpty {
+            model.selectedItemId = item.id
+            let current = try #require(openEnvironment(fixture))
+            #expect(current.rows.allSatisfy { $0.value == nil })
+            #expect(note.rows.isEmpty)
+        }
+    }
+
+    @Test
+    @MainActor
+    func protectedEnvironmentsKeepOnlyApprovalAcrossVerifiedMetadataChanges() async throws {
+        var item = TestFixtures.secureNote(
+            id: "protected", name: "Journal", notes: "# syntheticcomment\nPRIVATE_NAME=syntheticvalue", folderId: "work"
+        )
+        item.reprompt = 1
+        let fixture = try await EnvironmentFixture(items: [item])
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        fixture.menu.go(to: .environments)
+        #expect(model.count(for: .environments, in: store) == 1)
+        for query in ["PRIVATE_NAME", "syntheticvalue", "syntheticcomment"] {
+            model.searchQuery = query
+            #expect(model.filteredItems(in: store).isEmpty)
+        }
+        model.searchQuery = "Journal"
+        #expect(model.filteredItems(in: store).map(\.id) == [item.id])
+        #expect(store.publishedNoteSubtitle(for: item.id) == nil)
+        model.selectedItemId = item.id
+        let before = fixture.board.changeCount
+        #expect(!model.canEdit(item, store: store))
+        #expect(!model.copySecret("denied", of: item, store: store))
+        #expect(openEnvironment(fixture)?.beginExport() == nil)
+        #expect(openEnvironment(fixture) == nil)
+        #expect(fixture.board.changeCount == before)
+
+        model.repromptPassword = fixture.harness.engine.expectedMasterPassword
+        let accepted = await model.submitRepromptPassword(for: item, store: store)
+        try #require(accepted)
+        for command in [VaultItemCommand.favorite, .move("home")] {
+            let previous = try #require(openEnvironment(fixture))
+            let target = try #require(fixture.menu.target(id: item.id))
+            #expect(previous.canExport)
+            let export = try #require(previous.beginExport())
+            #expect(previous.rows.map(\.name) == ["PRIVATE_NAME"])
+            #expect(previous.rows.allSatisfy { $0.value == nil })
+            #expect(previous.toggle(2))
+            let task = try #require(fixture.menu.perform(command, on: target))
+            await task.value
+            #expect(!fixture.menu.canUse(target))
+            #expect(previous.rows.isEmpty)
+            #expect(!previous.copy(.value(2)))
+            #expect(previous.beginExport() == nil)
+            let published = try await export.finish(.OK, url: nil)
+            #expect(!published)
+            #expect(model.selectedItemId == item.id)
+            #expect(store.publishedNoteSubtitle(for: item.id) == nil)
+        }
+        let latest = try #require(openEnvironment(fixture))
+        #expect(latest.rows.allSatisfy { $0.value == nil })
+        #expect(latest.beginExport() != nil)
+        #expect(fixture.board.changeCount == before)
+        #expect(latest.copy(.value(2)))
+        #expect(fixture.harness.engine.verifyMasterPasswordCallCount == 1)
+        model.searchQuery = "PRIVATE_NAME"
+        #expect(model.filteredItems(in: store).isEmpty)
+        model.searchQuery = ""
+        fixture.harness.engine.storedItems[0].notes = "OTHER=value"
+        try await store.sync()
+        #expect(model.selectedItemId == item.id)
+        #expect(model.count(for: .environments, in: store) == 1)
+        #expect(openEnvironment(fixture) == nil)
+        #expect(!latest.copy(.all))
+        #expect(!latest.canExport)
+    }
+
+    @Test
+    @MainActor
+    func anEnvironmentCannotInheritAnInFlightRepromptAfterTheBodyChanges() async throws {
+        var item = TestFixtures.secureNote(id: "item", name: "Protected", notes: "MODE=one")
+        item.reprompt = 1
+        let fixture = try await EnvironmentFixture(items: [item])
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        fixture.menu.go(to: .environments)
+        model.selectedItemId = item.id
+        model.repromptPassword = fixture.harness.engine.expectedMasterPassword
+        let gate = TrashMoveGate()
+        defer { gate.open() }
+        fixture.harness.engine.repromptGate = gate
+        let pending = Task { @MainActor in await model.submitRepromptPassword(for: item, store: store) }
+        try await gate.waitUntilEntered()
+        fixture.harness.engine.storedItems[0].notes = "MODE=two"
+        try store.reloadItemsFromSharedStorage()
+        gate.open()
+        let accepted = await pending.value
+        #expect(!accepted)
+        #expect(model.filteredItems(in: store).map(\.id) == [item.id])
+        #expect(model.count(for: .environments, in: store) == 1)
+        #expect(store.publishedNoteSubtitle(for: item.id) == nil)
+        #expect(openEnvironment(fixture) == nil)
     }
 
     @Test
@@ -869,7 +1319,7 @@ struct VaultSplitViewModelTests {
     }
 
     private static let emptyTypeSections: [VaultSidebarSection] = [
-        .apiCredentials, .identities, .secureNotes, .sshKeys, .favorites,
+        .apiCredentials, .identities, .secureNotes, .environments, .sshKeys, .favorites,
     ]
 
     private static let alwaysVisibleSections: [VaultSidebarSection] = [

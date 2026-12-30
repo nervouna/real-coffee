@@ -23,13 +23,16 @@ enum ItemNotesContent {
         if let previous, previous.matches(access, model: model) {
             return .environment(previous)
         }
-        previous?.invalidate()
+        defer { previous?.invalidate() }
         guard item.cipherType == .secureNote else { return .plain(text) }
         let analysis = analyzeDotenv(source: text)
         guard analysis.kind == .complete else { return .plain(text) }
         guard let note = EnvironmentNote(text, analysis: analysis, access: access, store: store, model: model) else {
             return nil
         }
+        #if os(macOS)
+        note.takePendingExport(from: previous)
+        #endif
         return .environment(note)
     }
 }
@@ -62,6 +65,9 @@ final class EnvironmentNote {
     @ObservationIgnored private weak var store: VaultStore?
     @ObservationIgnored private weak var model: VaultSplitViewModel?
     @ObservationIgnored private var access: VaultDetailAccess?
+    #if os(macOS)
+    @ObservationIgnored private(set) var exportState = EnvironmentExport.State()
+    #endif
     private let revealSession: UUID
     private let occurrences: [FfiDotenvOccurrence]
     private let duplicateLines: Set<UInt64>
@@ -104,7 +110,44 @@ final class EnvironmentNote {
 
     func invalidate() {
         access = nil
+        #if os(macOS)
+        exportState.request?.cancel()
+        #endif
     }
+
+    #if os(macOS)
+    fileprivate func takePendingExport(from previous: EnvironmentNote?) {
+        guard let previous, let model, previous.model === model, previous.access?.target == access?.target,
+              let request = previous.exportState.request, request === model.presentation.environmentExport,
+              request.isAuthorized else { return }
+        exportState = previous.exportState
+        previous.exportState = EnvironmentExport.State()
+    }
+
+    var canExport: Bool {
+        guard let item = currentItem, let model, model.presentedEditorMode == nil,
+              store?.keyHandoffAccount != nil else { return false }
+        return item.cipherType == .secureNote && item.deletedDate == nil && item.notes != nil
+    }
+
+    func beginExport() -> EnvironmentExport? {
+        guard canExport, let access, let model, let store, let account = store.keyHandoffAccount else { return nil }
+        let sidebar = model.sidebarSelectionGeneration
+        let editor = model.editorGeneration
+        let request = EnvironmentExport { [weak model, weak store] in
+            guard let model, let store, access.canReadFields, model.sidebarSelectionGeneration == sidebar,
+                  model.editorGeneration == editor, model.presentedEditorMode == nil, store.keyHandoffAccount == account,
+                  let item = store.publishedItem(for: access.target.version.itemId),
+                  item.cipherType == .secureNote, item.deletedDate == nil,
+                  let text = item.notes, analyzeDotenv(source: text).kind == .complete else { return nil }
+            return text
+        }
+        model.presentation.environmentExport?.cancel()
+        model.presentation.environmentExport = request
+        exportState.request = request
+        return request
+    }
+    #endif
 
     var rows: [Row] {
         guard !showsSource, let text = currentItem?.notes else { return [] }

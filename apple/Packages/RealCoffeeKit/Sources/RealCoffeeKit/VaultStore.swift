@@ -84,8 +84,15 @@ private final class TrashMoveTail {
 }
 
 private struct PublishedItemIdentity: Equatable {
+    struct Environment: Equatable {
+        let generation: UInt64
+        let folderGeneration: UInt64
+    }
+
     let generation: UInt64
     let approval: UInt64
+    let noteSummary: VaultItemSubtitle.NoteSummary
+    let environment: Environment?
     var index: Int
     let inTrash: Bool
 }
@@ -341,6 +348,10 @@ public final class VaultStore {
         fileprivate let generation: UInt64
     }
 
+    public struct EnvironmentMembership: Equatable, Sendable {
+        fileprivate let origin: ItemVersion
+    }
+
     public struct ItemWrite: Sendable {
         public let item: FfiVaultItem
         public let version: ItemVersion?
@@ -389,6 +400,25 @@ public final class VaultStore {
 
     public func repromptVersion(for id: String) -> ItemVersion? {
         version(for: id, generation: itemIdentity(for: id)?.approval)
+    }
+
+    public func environmentMembership(for id: String, folderId: String? = nil) -> EnvironmentMembership? {
+        guard let membership = itemIdentity(for: id)?.environment else { return nil }
+        var generation = membership.generation
+        if let folderId {
+            guard let folder = publishedItem(for: id)?.folderId, folder.utf8.elementsEqual(folderId.utf8) else {
+                return nil
+            }
+            generation = membership.folderGeneration
+        }
+        guard let origin = version(for: id, generation: generation) else { return nil }
+        return EnvironmentMembership(origin: origin)
+    }
+
+    public func publishedNoteSubtitle(for id: String) -> String? {
+        guard let item = publishedItem(for: id), item.cipherType == .secureNote,
+              let identity = itemIdentity(for: id) else { return nil }
+        return VaultItemSubtitle.text(for: item, summary: identity.noteSummary)
     }
 
     public func isCurrentSession(of version: ItemVersion) -> Bool {
@@ -2288,6 +2318,9 @@ public final class VaultStore {
                     continue
                 }
                 var approval: UInt64?
+                var retainedSummary: VaultItemSubtitle.NoteSummary?
+                var environmentGeneration: UInt64?
+                var folderGeneration: UInt64?
                 if item.id != movingID, var old = itemIdentity(for: item.id), old.inTrash == isTrashed,
                    previous.indices.contains(old.index) {
                     let prior = previous[old.index]
@@ -2298,14 +2331,29 @@ public final class VaultStore {
                         continue
                     case .metadataOnly:
                         approval = old.approval
+                        retainedSummary = old.noteSummary
                     case .content:
                         break
                     }
+                    environmentGeneration = old.environment?.generation
+                    if let folder = prior.folderId, item.folderId?.utf8.elementsEqual(folder.utf8) == true {
+                        folderGeneration = old.environment?.folderGeneration
+                    }
                 }
                 lastItemGeneration &+= 1
+                let summary = retainedSummary ?? VaultItemSubtitle.NoteSummary(item)
+                var environment: PublishedItemIdentity.Environment?
+                if !isTrashed, case .environment = summary {
+                    environment = PublishedItemIdentity.Environment(
+                        generation: environmentGeneration ?? lastItemGeneration,
+                        folderGeneration: folderGeneration ?? lastItemGeneration
+                    )
+                }
                 next[item.id] = PublishedItemIdentity(
                     generation: lastItemGeneration,
                     approval: approval ?? lastItemGeneration,
+                    noteSummary: summary,
+                    environment: environment,
                     index: index,
                     inTrash: isTrashed
                 )

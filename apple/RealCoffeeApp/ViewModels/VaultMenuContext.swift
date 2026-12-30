@@ -15,7 +15,7 @@ enum VaultItemKind: String, CaseIterable {
         case .apiCredentials: self = .apiCredential
         case .cards: self = .card
         case .identities: self = .identity
-        case .secureNotes: self = .secureNote
+        case .secureNotes, .environments: self = .secureNote
         case .sshKeys: self = .sshKey
         case .logins, .allItems, .favorites, .watchtower, .folder, .trash: self = .login
         }
@@ -175,6 +175,7 @@ final class VaultPresentationState {
 
     @ObservationIgnored weak var menuState: VaultMenuState?
     @ObservationIgnored weak var largeTypePanel: NSWindow?
+    @ObservationIgnored weak var environmentExport: EnvironmentExport?
     var primary: VaultSplitViewModel.DetailTarget?
     var handoff: Handoff?
 
@@ -299,7 +300,7 @@ final class VaultMenuState {
     }
 
     var copyNotice: CopyNotice?
-    let marker = NSView(frame: .zero)
+    let marker = VaultImportMarker(frame: .zero)
     fileprivate var staged: VaultMenuPrompt?
     fileprivate var latest: UUID?
     fileprivate var approved: UUID?
@@ -394,11 +395,23 @@ struct VaultMenuContext {
     }
 
     func mainWindowResigned() {
+        if model.presentation.environmentExport?.panel != nil {
+            model.retireInlinePresentation()
+            return
+        }
         if model.presentation.largeTypePanel != nil, model.largeTypePage(store: store) != nil { return }
         retirePresentation()
     }
 
     func otherWindowFocused(_ window: NSWindow) {
+        if let panel = model.presentation.environmentExport?.panel {
+            if window === panel {
+                model.retireInlinePresentation()
+            } else {
+                retirePresentation()
+            }
+            return
+        }
         if window !== model.presentation.largeTypePanel { retirePresentation() }
     }
 
@@ -527,13 +540,22 @@ struct VaultMenuContext {
     }
 
     func create(_ kind: VaultItemKind? = nil) {
+        create(kind ?? VaultItemKind(section: model.selectedSection), notes: "")
+    }
+
+    func createEnvironmentNote(_ source: String) {
+        create(.secureNote, notes: source)
+    }
+
+    private func create(_ kind: VaultItemKind, notes: String) {
         guard isAvailable else { return }
         var initialFolder: String?
         if case .folder(let id) = model.selectedSection {
             guard store.folders.contains(where: { $0.id.utf8.elementsEqual(id.utf8) }) else { return }
             initialFolder = id
         }
-        let mode = (kind ?? VaultItemKind(section: model.selectedSection)).mode
+        let mode = kind.mode
+        mode.draft.notes = notes
         mode.draft.bind(to: store)
         mode.draft.setInitialFolder(initialFolder)
         model.presentedEditorMode = mode

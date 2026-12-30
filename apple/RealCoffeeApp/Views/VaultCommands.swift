@@ -51,10 +51,12 @@ final class VaultCopyResponder: NSResponder, NSMenuItemValidation {
 
     func attach(to newWindow: NSWindow?) {
         guard newWindow !== attachedWindow else { return }
-        if let window = attachedWindow, window.nextResponder === self {
-            window.nextResponder = nextResponder
+        attachedWindow?.unlinkVaultResponder(self)
+        var candidate = newWindow?.nextResponder
+        while let importer = candidate as? VaultImportResponder {
+            candidate = importer.nextResponder
         }
-        if let existing = newWindow?.nextResponder as? VaultCopyResponder {
+        if let existing = candidate as? VaultCopyResponder {
             existing.attach(to: nil)
         }
         attachedWindow = newWindow
@@ -348,6 +350,7 @@ struct VaultDestination: Identifiable {
         VaultDestination(id: .cards, title: "Cards", symbol: "creditcard"),
         VaultDestination(id: .identities, title: "Identities", symbol: "person.text.rectangle"),
         VaultDestination(id: .secureNotes, title: "Secure Notes", symbol: "note.text"),
+        VaultDestination(id: .environments, title: "Environments", symbol: "chevron.left.forwardslash.chevron.right"),
         VaultDestination(id: .sshKeys, title: "SSH Keys", symbol: "terminal.fill"),
     ]
 }

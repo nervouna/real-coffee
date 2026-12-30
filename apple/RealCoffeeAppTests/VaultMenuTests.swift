@@ -43,6 +43,7 @@ struct VaultMenuTests {
             (.cards, "create-card"),
             (.identities, "create-identity"),
             (.secureNotes, "create-secureNote"),
+            (.environments, "create-secureNote"),
             (.sshKeys, "create-sshKey"),
             (.allItems, "create-login"),
             (.favorites, "create-login"),
