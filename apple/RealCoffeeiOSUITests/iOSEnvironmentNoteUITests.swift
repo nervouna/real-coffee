@@ -104,6 +104,7 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         assertMasked()
     }
 
+    @MainActor
     func testExportWarnsAboutAllVariablesAndCancelsWithoutUnmasking() {
         app.launch()
         row("Workspace").tap()
