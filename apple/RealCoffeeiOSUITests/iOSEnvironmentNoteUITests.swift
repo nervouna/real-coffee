@@ -148,6 +148,7 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         assertMasked()
     }
 
+    @MainActor
     private func assertNoConfigurationSwipeCopy() throws {
         guard let row = boundVaultRow(named: "Workspace", in: app) else { return }
         let start = row.cell.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
@@ -159,18 +160,61 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         XCTAssertTrue(from.y == middle && to.y == middle)
         XCTAssertTrue(from.x > row.frame.midX && to.x < row.frame.midX)
         start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
-        let targets = app.buttons.matching(identifier: "Trash").allElementsBoundByAccessibilityElement
-        let matches = targets.filter { button in
-            let frame = button.frame
-            let center = CGPoint(x: frame.midX, y: frame.midY)
-            return frame.minY <= middle && frame.maxY >= middle && row.frame.contains(center)
-        }
-        XCTAssertEqual(matches.count, 1)
-        let trash = try XCTUnwrap(matches.first)
-        XCTAssertTrue(trash.isHittable)
+        try assertTrashAction(on: row.frame)
         XCTAssertFalse(app.buttons["Copy"].exists)
     }
 
+    @MainActor
+    private func assertTrashAction(on row: CGRect) throws {
+        let root = try XCTUnwrap(try? app.snapshot())
+        var pending = Array(root.children.reversed())
+        var titles = [CGRect]()
+        var buttons = [any XCUIElementSnapshot]()
+        while let element = pending.popLast() {
+            pending.append(contentsOf: element.children.reversed())
+            if element.elementType == .staticText, element.label == "Workspace" {
+                titles.append(element.frame)
+            }
+            if element.elementType == .button, element.identifier == "Trash" || element.label == "Trash" {
+                buttons.append(element)
+            }
+        }
+        XCTAssertEqual(titles.count, 1)
+        let title = try XCTUnwrap(titles.first)
+        XCTAssertTrue(!title.isEmpty && title.minY >= row.minY && title.maxY <= row.maxY)
+        let matches = buttons.filter { button in
+            let frame = button.frame
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            return frame.minY <= row.midY && frame.maxY >= row.midY && row.contains(center)
+        }
+        XCTAssertEqual(matches.count, 1)
+        let expected = try XCTUnwrap(matches.first)
+        XCTAssertTrue(expected.isEnabled && !expected.frame.isEmpty)
+        let targets = app.buttons.matching(identifier: "Trash")
+        XCTAssertEqual(targets.count, buttons.count)
+        let sameIdentity = buttons.filter {
+            $0.identifier == expected.identifier && $0.label == expected.label
+        }
+        let actions: XCUIElementQuery
+        if sameIdentity.count == 1 {
+            let identity = NSPredicate(
+                format: "identifier == %@ AND label == %@", expected.identifier, expected.label
+            )
+            actions = targets.matching(identity)
+        } else {
+            let rows = app.cells.containing(.staticText, identifier: "Workspace")
+            XCTAssertEqual(rows.count, 1)
+            actions = rows.element.buttons.matching(identifier: "Trash")
+        }
+        XCTAssertEqual(actions.count, 1)
+        let trash = actions.element
+        XCTAssertTrue(trash.isHittable)
+        let current = try XCTUnwrap(try? trash.snapshot())
+        XCTAssertTrue(current.identifier == expected.identifier && current.label == expected.label)
+        XCTAssertTrue(current.isEnabled && current.frame == expected.frame)
+    }
+
+    @MainActor
     func testConfigurationHasNoSwipeCopyInAllOrNotes() throws {
         app.launch()
         try assertNoConfigurationSwipeCopy()
@@ -185,6 +229,7 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         try assertNoConfigurationSwipeCopy()
     }
 
+    @MainActor
     func testProtectedEnvironmentHasNoCountOrSwipeCopyInEnvironments() throws {
         app.launchArguments.append("-rcEnvironmentReprompt")
         app.launch()
