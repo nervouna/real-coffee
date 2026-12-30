@@ -58,21 +58,29 @@ struct iOSEnvironmentSourceSheet: View {
 
 struct iOSEnvironmentInput: UIViewRepresentable {
     let source: iOSEnvironmentSource
-
-    func makeCoordinator() -> iOSEnvironmentTextView {
-        iOSEnvironmentTextView(frame: .zero, textContainer: nil)
-    }
+    var expanded = false
 
     func makeUIView(context: Context) -> UIStackView {
-        let input = context.coordinator
-        let stack = UIStackView(arrangedSubviews: [input, input.notices])
+        makeStack()
+    }
+
+    func makeStack() -> UIStackView {
+        let stack = UIStackView()
         stack.axis = .vertical
-        input.attach(to: source)
+        guard source.text != nil else {
+            source.input?.detach()
+            return stack
+        }
+        guard source.expandsNotes == expanded else { return stack }
+        let input = source.input ?? iOSEnvironmentTextView(frame: .zero, textContainer: nil)
+        if source.input == nil { input.attach(to: source) }
+        input.mount(in: stack, expanded: expanded)
         return stack
     }
 
     func updateUIView(_ view: UIStackView, context: Context) {
-        context.coordinator.synchronize(enabled: context.environment.isEnabled)
+        guard let input = source.input, input.superview === view, source.expandsNotes == expanded else { return }
+        input.synchronize(enabled: context.environment.isEnabled)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIStackView, context: Context) -> CGSize? {
@@ -82,8 +90,9 @@ struct iOSEnvironmentInput: UIViewRepresentable {
         return CGSize(width: width, height: height)
     }
 
-    static func dismantleUIView(_ view: UIStackView, coordinator: iOSEnvironmentTextView) {
-        coordinator.detach()
+    static func dismantleUIView(_ view: UIStackView, coordinator: ()) {
+        guard let input = view.arrangedSubviews.first as? iOSEnvironmentTextView, input.superview === view else { return }
+        input.unmount()
     }
 }
 
@@ -95,12 +104,28 @@ final class iOSEnvironmentTextView: UITextView, UITextViewDelegate {
     private let history = UndoManager()
     private weak var owner: iOSEnvironmentSource?
     private var composing = false
+    private var expanded = false
 
     override var undoManager: UndoManager? { history }
 
     private var active: iOSEnvironmentSource? {
         guard let owner, owner.input === self else { return nil }
         return owner
+    }
+
+    fileprivate func mount(in stack: UIStackView, expanded: Bool) {
+        self.expanded = expanded
+        stack.addArrangedSubview(self)
+        stack.addArrangedSubview(notices)
+    }
+
+    fileprivate func unmount() {
+        guard let source = active, source.text != nil, source.expandsNotes != expanded else {
+            detach()
+            return
+        }
+        removeFromSuperview()
+        notices.removeFromSuperview()
     }
 
     func attach(to source: iOSEnvironmentSource) {

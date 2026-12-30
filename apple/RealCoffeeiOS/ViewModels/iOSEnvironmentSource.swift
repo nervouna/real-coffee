@@ -78,7 +78,8 @@ final class iOSEnvironmentSource: Identifiable {
     private(set) var mode: ItemEditorMode?
     private(set) var isClosed = false
     private(set) var submitting = false
-    @ObservationIgnored weak var input: iOSEnvironmentTextView?
+    var expandsNotes = false
+    @ObservationIgnored var input: iOSEnvironmentTextView?
 
     init?(detail: iOSDetailAccess, editing: Bool) {
         guard detail.canReadFields, let item = detail.item, item.cipherType == .secureNote,

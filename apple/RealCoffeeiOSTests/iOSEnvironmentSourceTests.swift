@@ -184,6 +184,162 @@ struct iOSEnvironmentSourceTests {
         check("KEY=茶🧉", in: view, source: source)
     }
 
+    private func withInputWindow(_ body: @MainActor (UIView) async throws -> Void) async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        try await body(host.view)
+    }
+
+    private func mount(
+        _ source: iOSEnvironmentSource, in host: UIView, replacing old: UIStackView? = nil, dismantleFirst: Bool = false
+    ) -> UIStackView {
+        if let old, dismantleFirst { iOSEnvironmentInput.dismantleUIView(old, coordinator: ()) }
+        let stack = iOSEnvironmentInput(source: source, expanded: source.expandsNotes).makeStack()
+        stack.frame = host.bounds
+        host.addSubview(stack)
+        if let field = source.input, field.superview === stack { field.synchronize(enabled: true) }
+        stack.layoutIfNeeded()
+        if let old, !dismantleFirst { iOSEnvironmentInput.dismantleUIView(old, coordinator: ()) }
+        old?.removeFromSuperview()
+        return stack
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func nativeUndoAndSelectionSurviveExpandingAndReturning(creating: Bool, dismantleFirst: Bool) async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        let original = "Plain note"
+        let detail = try await open(harness, text: original)
+        let item = try #require(detail.item)
+        let mode = creating ? ItemEditorMode.create(.secureNote) : .edit(item, access: detail.scope)
+        if creating { mode.draft.notes = original }
+        let source = iOSEnvironmentSource(store: harness.store, mode: mode)
+        defer { source.close() }
+        try await withInputWindow { host in
+            let inline = mount(source, in: host)
+            let field = try #require(source.input)
+            let history = try #require(field.undoManager)
+            try #require(field.becomeFirstResponder())
+            field.selectedRange = NSRange(location: 1, length: 0)
+            let edited = "P茶lain note"
+            if creating {
+                field.insertText("茶")
+                await field.highlighting?.value
+                check(edited, in: field, source: source)
+                #expect(history.canUndo)
+            }
+            let firstSelection = field.selectedRange
+            source.expandsNotes = true
+            let full = mount(source, in: host, replacing: inline, dismantleFirst: dismantleFirst)
+            let stale = iOSEnvironmentInput(source: source).makeStack()
+            #expect(stale.arrangedSubviews.isEmpty)
+            let expanded = field.superview === full && source.input === field && field.undoManager === history
+            try #require(expanded)
+            try #require(field.becomeFirstResponder())
+            let expandedSelectionMatches = field.selectedRange == firstSelection
+            #expect(expandedSelectionMatches)
+            if creating {
+                history.undo()
+                await field.highlighting?.value
+                check(original, in: field, source: source)
+                #expect(history.canRedo)
+            } else {
+                field.insertText("茶")
+                await field.highlighting?.value
+                check(edited, in: field, source: source)
+                #expect(history.canUndo)
+            }
+            let secondSelection = field.selectedRange
+            source.expandsNotes = false
+            let returned = mount(source, in: host, replacing: full, dismantleFirst: dismantleFirst)
+            let restored = field.superview === returned && source.input === field && field.undoManager === history
+            try #require(restored)
+            try #require(field.becomeFirstResponder())
+            let returnedSelectionMatches = field.selectedRange == secondSelection
+            #expect(returnedSelectionMatches)
+            if !creating {
+                #expect(history.canUndo)
+                history.undo()
+                await field.highlighting?.value
+                check(original, in: field, source: source)
+            }
+            #expect(history.canRedo)
+            history.redo()
+            await field.highlighting?.value
+            check(edited, in: field, source: source)
+            iOSEnvironmentInput.dismantleUIView(returned, coordinator: ())
+            let released = source.input == nil && field.text.isEmpty && !history.canUndo && !history.canRedo
+            #expect(released)
+        }
+        #expect(detail.isCurrent)
+    }
+
+    enum TransferInterruption: CaseIterable, Sendable {
+        case cancel, typeChange, lock, session, revision, verification
+    }
+
+    @Test(arguments: TransferInterruption.allCases)
+    func interruptedTransferCannotReattachTextHistoryOrCallbacks(_ interruption: TransferInterruption) async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        let detail = try await open(harness, text: "Plain note", protected: interruption == .verification)
+        let item = try #require(detail.item)
+        let store = harness.store
+        let model = detail.splitViewModel
+        if interruption == .verification {
+            model.repromptPassword = harness.engine.expectedMasterPassword
+            let accepted = await model.submitRepromptPassword(for: item, store: store)
+            try #require(accepted)
+        }
+        let mode = interruption == .typeChange ? ItemEditorMode.create(.secureNote) : .edit(item, access: detail.scope)
+        let source = iOSEnvironmentSource(store: store, mode: mode)
+        defer { source.close() }
+        try await withInputWindow { host in
+            let inline = mount(source, in: host)
+            let field = try #require(source.input)
+            try #require(field.becomeFirstResponder())
+            field.insertText("a")
+            let history = try #require(field.undoManager)
+            let render = try #require(field.highlighting)
+            source.expandsNotes = true
+            iOSEnvironmentInput.dismantleUIView(inline, coordinator: ())
+            try #require(history.canUndo)
+            switch interruption {
+            case .cancel:
+                #expect(source.cancel())
+            case .typeChange:
+                mode.draft.cipherType = .login
+            case .lock, .session:
+                try await store.lock()
+                if interruption == .session { try await store.unlockWithPassword(harness.engine.expectedMasterPassword) }
+            case .revision:
+                harness.engine.storedItems[0].notes = "Changed"
+                try store.reloadItemsFromSharedStorage()
+            case .verification:
+                model.endDetailReveal()
+            }
+            let late = mount(source, in: host)
+            let retired = source.input == nil && field.delegate == nil && field.highlighting == nil
+            let cleared = field.text.isEmpty && !history.canUndo && !history.canRedo
+            #expect(retired)
+            #expect(cleared)
+            #expect(late.arrangedSubviews.isEmpty)
+            await render.value
+            field.textViewDidChange(field)
+            let stillEmpty = field.text.isEmpty && field.numbers.isEmpty && field.notices.isHidden
+            #expect(stillEmpty)
+        }
+    }
+
     @Test
     func replacingAnInputOrEditingAgainRetiresPendingSyntax() async throws {
         let harness = iOSTestStoreHarness.make()

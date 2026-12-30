@@ -7,7 +7,6 @@ struct iOSItemEditorSheet: View {
     private let access: VaultDetailAccess?
     @State private var isGeneratorPresented = false
     @State private var showsDetails = false
-    @State private var expandsNotes = false
     @State private var source: iOSEnvironmentSource
     private let startsWithSource: Bool
     var onSaved: ((FfiVaultItem) -> Void)?
@@ -70,20 +69,21 @@ struct iOSItemEditorSheet: View {
             }
         }
         .interactiveDismissDisabled(!source.canCancel)
+        .onChange(of: source.text == nil, initial: true) { _, unavailable in
+            guard unavailable else { return }
+            source.input?.detach()
+            source.expandsNotes = false
+        }
         .onChange(of: draftState, initial: true) { _, state in
             if !state.showsDraft { isGeneratorPresented = false }
-            if state != .current {
-                source.input?.detach()
-                showsDetails = false
-                expandsNotes = false
-            }
+            if state != .current { showsDetails = false }
             if state == .expired, !viewModel.isClosed {
                 source.close()
                 dismiss()
             }
         }
         .onDisappear {
-            if !isGeneratorPresented && !showsDetails && !expandsNotes { source.close() }
+            if !isGeneratorPresented && !showsDetails && !source.expandsNotes { source.close() }
         }
     }
 
@@ -149,15 +149,15 @@ struct iOSItemEditorSheet: View {
                     }
                 }
             }
-            .fullScreenCover(isPresented: $expandsNotes) {
+            .fullScreenCover(isPresented: $source.expandsNotes) {
                 NavigationStack {
                     if source.text != nil {
-                        iOSEnvironmentInput(source: source)
+                        iOSEnvironmentInput(source: source, expanded: true)
                             .navigationTitle("Edit Source")
                             .navigationBarTitleDisplayMode(.inline)
                             .toolbar {
                                 ToolbarItem(placement: .confirmationAction) {
-                                    Button("Done") { expandsNotes = false }
+                                    Button("Done") { source.expandsNotes = false }
                                 }
                             }
                     }
@@ -221,12 +221,12 @@ struct iOSItemEditorSheet: View {
             if !startsWithSource {
                 Section("Notes") {
                     if viewModel.cipherType == .secureNote {
-                        if !expandsNotes, source.text != nil {
+                        if !source.expandsNotes, source.text != nil {
                             iOSEnvironmentInput(source: source)
                                 .frame(minHeight: 172)
                             Button("Edit Source") {
                                 guard source.isEditable else { return }
-                                expandsNotes = true
+                                source.expandsNotes = true
                             }
                         }
                     } else {
