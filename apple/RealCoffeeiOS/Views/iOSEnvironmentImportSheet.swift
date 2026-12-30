@@ -22,9 +22,7 @@ struct iOSEnvironmentImportSheet: View {
                 }
             }
         }
-        .onDisappear {
-            if !session.isPicking, session.source == nil { session.close() }
-        }
+        .onDisappear(perform: session.chooserDisappeared)
     }
 
     private var chooser: some View {
@@ -43,7 +41,7 @@ struct iOSEnvironmentImportSheet: View {
                         }
                         .accessibilityHint("Opens the pasted text in a new Secure Note.")
                         Button {
-                            if session.chooseFile(request) { showsFiles = true }
+                            if session.owner != nil, session.chooseFile(request) { showsFiles = true }
                         } label: {
                             Label("Choose File", systemImage: "folder")
                         }

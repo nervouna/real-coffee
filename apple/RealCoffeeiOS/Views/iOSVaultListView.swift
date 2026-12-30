@@ -1,10 +1,13 @@
 import RealCoffeeKit
 import SwiftUI
+import UIKit
 
 struct iOSVaultListView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var clipboardBanner: ClipboardBannerController
+    @Bindable var lifecycleCoordinator: iOSAppLifecycleCoordinator
+    @Binding var selectedTab: iOSTab
 
     private var activeFolderName: String {
         guard let folderId = splitViewModel.selectedFolderId,
@@ -16,11 +19,26 @@ struct iOSVaultListView: View {
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var filterBarSectionMargin: CGFloat?
     @State private var listAppearances = 0
     @State private var deletion = iOSListDeletion()
     @State private var environmentImport: iOSEnvironmentImport?
+    @State private var variableSearch = iOSVariableSearch()
+    @State private var showsSearch = false
+    @State private var isDropTarget = false
+
+    private var isActive: Bool {
+        selectedTab == .vault && scenePhase == .active && !lifecycleCoordinator.isPrivacyCoverVisible
+            && deletion.pending == nil
+    }
+
+    private var input: iOSVaultInput {
+        iOSVaultInput(
+            store: store, model: splitViewModel, compact: horizontalSizeClass != .regular, search: variableSearch
+        )
+    }
 
     private var currentImport: iOSEnvironmentImport? {
         guard let environmentImport, environmentImport.belongs(to: store, model: splitViewModel),
@@ -37,6 +55,41 @@ struct iOSVaultListView: View {
 
     var body: some View {
         navigation
+            .environment(\.variableSearch, variableSearch)
+            .background {
+                if let environmentImport {
+                    iOSImportWindow(session: environmentImport)
+                        .id(ObjectIdentifier(environmentImport))
+                }
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    iOSVaultInteractions(
+                        input: input,
+                        isActive: { isActive },
+                        present: { environmentImport = $0 },
+                        showSearch: {
+                            if horizontalSizeClass == .regular { columnVisibility = .all }
+                            showsSearch = true
+                        },
+                        highlight: { if isDropTarget != $0 { isDropTarget = $0 } }
+                    )
+                }
+            }
+            .overlay {
+                if isDropTarget, isActive, input.isAvailable {
+                    Label("Drop one file to import .env", systemImage: "square.and.arrow.down")
+                        .font(.headline)
+                        .padding()
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.accentColor.opacity(0.1))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 16)
+                                .strokeBorder(.tint, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
+                        }
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
             .sheet(item: editorPresentation) { mode in
                 Group {
                     if iOSEnvironmentImport.isImport(mode) {
@@ -54,11 +107,33 @@ struct iOSVaultListView: View {
                 }
                 .id(ObjectIdentifier(mode.draft))
             }
-            .onChange(of: currentImport == nil) {
-                guard currentImport == nil else { return }
+            .onChange(of: environmentImport != nil && currentImport == nil) { _, expired in
+                guard expired else { return }
                 environmentImport?.close()
                 environmentImport = nil
             }
+            .onChange(of: horizontalSizeClass) {
+                guard selectedTab == .vault else { return }
+                cancelPendingInput()
+                if splitViewModel.presentedEditorMode == nil, let id = splitViewModel.openVaultItemId {
+                    splitViewModel.hideItemDetail(id: id, store: store)
+                }
+            }
+            .onChange(of: selectedTab) {
+                if selectedTab != .vault { cancelPendingInput() }
+            }
+            .onChange(of: scenePhase) {
+                if scenePhase == .background { cancelPendingInput() }
+            }
+            .onDisappear {
+                isDropTarget = false
+                environmentImport?.vaultDisappeared()
+            }
+    }
+
+    private func cancelPendingInput() {
+        isDropTarget = false
+        environmentImport?.leaveVault()
     }
 
     private func selectSavedItem(_ saved: FfiVaultItem) {
@@ -179,7 +254,7 @@ struct iOSVaultListView: View {
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .list)
         .modifier(PermanentDeletionDialog(deletion: deletion, store: store, splitViewModel: splitViewModel))
         .navigationTitle("Vault")
-        .searchable(text: $splitViewModel.searchQuery, prompt: "Search vault")
+        .searchable(text: $splitViewModel.searchQuery, isPresented: $showsSearch, prompt: "Search vault")
         .refreshable {
             await splitViewModel.sync(store: store)
         }
@@ -372,7 +447,8 @@ struct iOSVaultListView: View {
     }
 
     private var addMenu: some View {
-        Menu {
+        let target = input
+        return Menu {
             Button {
                 splitViewModel.presentedEditorMode = .create(.login)
             } label: {
@@ -405,12 +481,12 @@ struct iOSVaultListView: View {
             }
             Divider()
             Button {
-                if let session = iOSEnvironmentImport(store: store, model: splitViewModel) {
-                    environmentImport = session
-                }
+                guard isActive, let session = target.beginImport() else { return }
+                environmentImport = session
             } label: {
                 Label("Import .env", systemImage: "square.and.arrow.down")
             }
+            .disabled(!isActive || !target.isAvailable)
             Divider()
             Button {
                 splitViewModel.newFolderName = ""

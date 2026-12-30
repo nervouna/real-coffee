@@ -613,7 +613,7 @@ private final class LayoutFixture {
         engine.currentStatus = .unlocked
         try await store.bootstrap()
         try expectLayout(store.status == .unlocked && store.items.count == items.count)
-        try await vault()
+        try await vault(lifecycle: lifecycle)
         begin("watchtower")
         let watchtower = try await mount(iOSWatchtowerView(
             store: store, splitViewModel: VaultSplitViewModel(userDefaults: defaults), clipboardBanner: banner
@@ -629,10 +629,13 @@ private final class LayoutFixture {
         try expectLayout(images.count == (destination.phone ? 25 : 24))
     }
 
-    private func vault() async throws {
+    private func vault(lifecycle: iOSAppLifecycleCoordinator) async throws {
         let model = VaultSplitViewModel(userDefaults: defaults)
         let root = try await mount(
-            iOSVaultListView(store: store, splitViewModel: model, clipboardBanner: banner),
+            iOSVaultListView(
+                store: store, splitViewModel: model, clipboardBanner: banner,
+                lifecycleCoordinator: lifecycle, selectedTab: .constant(.vault)
+            ),
             makeKey: !destination.phone
         )
         try await waitForVault(root, model: model)
@@ -676,7 +679,7 @@ private final class LayoutFixture {
         }
 
         let editorRows = [
-            "login": [5, 3, 2, 2, 1], "api": [4, 5, 2, 1], "note": [5, 2, 1],
+            "login": [5, 3, 2, 2, 1], "api": [4, 5, 2, 1], "note": [5, 2, 2],
             "card": [5, 5, 2, 1], "identity": [5, 6, 9, 3, 2, 1], "ssh": [5, 2, 2, 1],
         ]
         for item in items {
@@ -704,6 +707,7 @@ private final class LayoutFixture {
             try expectLayout(mode.draft.cardNumber.isEmpty && mode.draft.cardCode.isEmpty && mode.draft.sshMaterial == nil)
             let title = item.isApiCredential ? "New API Credential" : "New Item"
             try await record("editor-" + item.id, root: root, title: title)
+            if item.cipherType == .secureNote { try await verifyNoteRows(in: fields) }
             begin("close-editor", variant: variant)
             model.presentedEditorMode = nil
             try await settlePresentation()
@@ -1059,6 +1063,22 @@ private final class LayoutFixture {
             ancestor = parent.superview
         }
         throw VaultIssue.hierarchy
+    }
+
+    private func verifyNoteRows(in form: UICollectionView) async throws {
+        let section = try XCTUnwrap((0..<form.numberOfSections).last { form.numberOfItems(inSection: $0) > 0 })
+        let sourcePath = IndexPath(item: 0, section: section)
+        let actionPath = IndexPath(item: 1, section: section)
+        form.scrollToItem(at: actionPath, at: .bottom, animated: false)
+        try await settlePresentation()
+        let source = try XCTUnwrap(form.cellForItem(at: sourcePath))
+        let action = try XCTUnwrap(form.cellForItem(at: actionPath))
+        let inputs = try visibleViews(in: source).compactMap { $0 as? iOSEnvironmentTextView }
+        try expectLayout(inputs.count == 1)
+        let input = try XCTUnwrap(inputs.first)
+        try expectLayout(input.accessibilityIdentifier == "environmentSource" && input.isEditable && input.text == "")
+        try expectLayout(action.isUserInteractionEnabled && !action.isHidden && action.frame.minY >= source.frame.maxY)
+        try expectLayout(form.indexPathsForVisibleItems.contains(actionPath) && action.frame.height > 0)
     }
 
     private func settings(state: String, lifecycle: iOSAppLifecycleCoordinator) async throws {

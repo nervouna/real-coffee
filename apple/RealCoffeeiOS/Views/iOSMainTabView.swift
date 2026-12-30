@@ -20,7 +20,9 @@ struct iOSMainTabView: View {
             iOSVaultListView(
                 store: store,
                 splitViewModel: splitViewModel,
-                clipboardBanner: clipboardBanner
+                clipboardBanner: clipboardBanner,
+                lifecycleCoordinator: lifecycleCoordinator,
+                selectedTab: $selectedTab
             )
             .tabItem {
                 Label("Vault", systemImage: "lock.rectangle.stack")
