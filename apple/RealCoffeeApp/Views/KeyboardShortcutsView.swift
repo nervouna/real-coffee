@@ -33,6 +33,7 @@ struct KeyboardShortcutsView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
                     heading("Main Window")
+                    entry("Duplicate", "⌘D")
                     entry("Find in Vault", "⌘F")
                     entry("New Folder", "⇧⌘N")
                     entry("Sync Now", "⌘R")

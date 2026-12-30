@@ -202,7 +202,7 @@ extension VaultSplitViewModel {
 }
 
 enum VaultItemCommand: Equatable {
-    case edit, favorite, website, reveal, largeType, trash, restore, delete
+    case edit, duplicate, favorite, website, reveal, largeType, trash, restore, delete
     case move(String?)
 }
 
@@ -211,6 +211,8 @@ struct VaultMenuTarget: Equatable {
     let modelID: ObjectIdentifier
     let section: VaultSidebarSection
     let detailEpoch: Int
+    let listRevision: UInt64
+    let canDuplicate: Bool
     let inTrash: Bool
     let canDeletePermanently: Bool
     let favorite: Bool
@@ -225,7 +227,7 @@ struct VaultMenuTarget: Equatable {
     @MainActor
     func isCurrent(in store: VaultStore, model: VaultSplitViewModel) -> Bool {
         guard modelID == ObjectIdentifier(model), detailEpoch == model.detailRevealEpoch,
-              section == model.selectedSection, store.itemVersion(for: id) == version
+              section == model.selectedSection, listRevision == model.listRevision, store.itemVersion(for: id) == version
         else { return false }
         return !canDeletePermanently || store.confirmedTrashGeneration(for: version) != nil
     }
@@ -233,6 +235,7 @@ struct VaultMenuTarget: Equatable {
     func permits(_ action: VaultItemCommand) -> Bool {
         switch action {
         case .edit: !inTrash && authorized
+        case .duplicate: !inTrash && authorized && canDuplicate
         case .favorite, .trash: !inTrash
         case .move(let id): !inTrash && authorized && folderID != id
         case .website: authorized && hasWebsite
@@ -611,6 +614,8 @@ struct VaultMenuContext {
             modelID: ObjectIdentifier(model),
             section: model.selectedSection,
             detailEpoch: model.detailRevealEpoch,
+            listRevision: model.listRevision,
+            canDuplicate: authorized && ItemEditorViewModel.supportsDuplicate(item, in: store),
             inTrash: item.deletedDate != nil,
             canDeletePermanently: store.confirmedTrashGeneration(for: version) != nil,
             favorite: item.favorite,
@@ -686,7 +691,7 @@ struct VaultMenuContext {
         open: (@MainActor (URL) -> Void)? = nil
     ) -> Task<Void, Never>? {
         guard isAvailable, target.permits(action), let item = resolve(target) else { return nil }
-        if let event, event.type == .keyDown, action == .edit || action == .website {
+        if let event, event.type == .keyDown, action == .edit || action == .duplicate || action == .website {
             let window = state.marker.window
             guard !event.isARepeat, window == nil || event.windowNumber == 0 || event.windowNumber == window?.windowNumber,
                   model.selectedItemId?.utf8.elementsEqual(target.id.utf8) == true,
@@ -698,6 +703,14 @@ struct VaultMenuContext {
             guard store.itemVersion(for: item.id) == target.version,
                   model.beginEditing(item, store: store) else { return nil }
             model.presentedEditorMode?.draft.bind(to: store)
+        case .duplicate:
+            guard model.acceptsPresentation(in: store) else { return nil }
+            if let owner = model.presentation.menuState, owner !== state { return nil }
+            model.selectedItemId = item.id
+            guard let access = VaultDetailAccess(store: store, model: model, item: item),
+                  access.target.version == target.version,
+                  let draft = ItemEditorViewModel(duplicating: access, store: store) else { return nil }
+            model.presentedEditorMode = ItemEditorMode(id: "duplicate-\(UUID())", draft: draft, access: access)
         case .website:
             if let url = VaultMenuTarget.website(for: item) {
                 open?(url)
@@ -811,7 +824,7 @@ struct VaultMenuContext {
             case .move(let id):
                 if let id, !store.folders.contains(where: { $0.id.utf8.elementsEqual(id.utf8) }) { return }
                 item.folderId = id
-            case .website, .reveal, .largeType, .edit, .trash, .delete:
+            case .website, .reveal, .largeType, .edit, .duplicate, .trash, .delete:
                 return
             }
             do {

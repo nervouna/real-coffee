@@ -106,6 +106,8 @@ enum DraftState: Equatable {
 @Observable
 final class ItemEditorViewModel {
     let existingItem: FfiVaultItem?
+    private let duplicateAccess: VaultDetailAccess?
+    private var duplicateSubmitted = false
     let isApiCredential: Bool
     var expiry: String?
     private let initialExpiry: String?
@@ -181,13 +183,14 @@ final class ItemEditorViewModel {
     }
 
     func setInitialFolder(_ id: String?) {
-        guard !isEditing, !didSetInitialFolder else { return }
+        guard !isEditing, !isDuplicate, !didSetInitialFolder else { return }
         didSetInitialFolder = true
         folderId = id
     }
 
     init(creating cipherType: FfiCipherType, folderId: String? = nil) {
         self.existingItem = nil
+        self.duplicateAccess = nil
         self.isApiCredential = false
         self.initialExpiry = nil
         self.hiddenFields = []
@@ -201,6 +204,7 @@ final class ItemEditorViewModel {
 
     init(creatingApiCredential folderId: String? = nil) {
         self.existingItem = nil
+        self.duplicateAccess = nil
         self.isApiCredential = true
         self.initialExpiry = nil
         self.hiddenFields = []
@@ -210,8 +214,19 @@ final class ItemEditorViewModel {
         self.loginUris = [EditableLoginUri()]
     }
 
-    init(editing item: FfiVaultItem, managesExpiry: Bool = true) {
-        self.existingItem = item
+    convenience init(editing item: FfiVaultItem, managesExpiry: Bool = true) {
+        self.init(item: item, managesExpiry: managesExpiry, duplicateAccess: nil)
+    }
+
+    convenience init?(duplicating access: VaultDetailAccess, store: VaultStore) {
+        guard let item = access.duplicateSource(in: store), Self.supportsDuplicate(item, in: store) else { return nil }
+        self.init(item: item, managesExpiry: true, duplicateAccess: access)
+        bind(to: store)
+    }
+
+    private init(item: FfiVaultItem, managesExpiry: Bool, duplicateAccess: VaultDetailAccess?) {
+        self.duplicateAccess = duplicateAccess
+        self.existingItem = duplicateAccess == nil ? item : nil
         self.isApiCredential = item.isApiCredential
         self.initialExpiry = item.isApiCredential && managesExpiry ? item.apiCredentialExpiry : nil
         self.expiry = self.initialExpiry
@@ -282,6 +297,65 @@ final class ItemEditorViewModel {
         }
     }
 
+    static func supportsDuplicate(_ item: FfiVaultItem, in store: VaultStore) -> Bool {
+        guard item.deletedDate == nil, item.organizationId == nil, item.collectionIds.isEmpty,
+              (item.reprompt ?? 0) <= 1, item.sshKey == nil, validFolder(item.folderId, in: store),
+              (item.cipherType == .login) == (item.login != nil),
+              (item.cipherType == .card) == (item.card != nil),
+              (item.cipherType == .identity) == (item.identity != nil),
+              (item.cipherType == .secureNote) == (item.secureNote != nil),
+              !item.isApiCredential || item.cipherType == .login,
+              transferableFields(item.fields, apiCredential: item.isApiCredential, expiry: item.apiCredentialExpiry)
+        else { return false }
+        switch item.cipherType {
+        case .login:
+            guard let login = item.login, login.fido2Credentials.isEmpty, login.totp?.isEmpty != false else {
+                return false
+            }
+            return login.uris.allSatisfy { entry in
+                entry.uri?.isEmpty == false && (entry.matchType ?? 0) <= 5
+            }
+        case .card, .identity:
+            return true
+        case .secureNote:
+            return item.secureNote?.noteType == 0
+        case .sshKey, .other:
+            return false
+        }
+    }
+
+    private static func validFolder(_ id: String?, in store: VaultStore) -> Bool {
+        guard let id else { return true }
+        let matches = store.folders.filter { $0.id == id }
+        return !id.isEmpty && matches.count == 1 && matches[0].id.utf8.elementsEqual(id.utf8)
+    }
+
+    private static func transferableFields(
+        _ fields: [FfiVaultField], apiCredential: Bool, expiry: String?
+    ) -> Bool {
+        var hasMarker = false
+        var hasExpiry = false
+        for field in fields {
+            guard field.linkedId == nil else { return false }
+            switch field.fieldType {
+            case .text, .hidden, .boolean: break
+            case .linked, .other: return false
+            }
+            let name = field.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name?.caseInsensitiveCompare(ApiCredentialPresentation.markerFieldName) == .orderedSame {
+                guard apiCredential, !hasMarker, isMarkerField(field), field.value == apiCredentialMarkerValue()
+                else { return false }
+                hasMarker = true
+            }
+            if apiCredential, name?.caseInsensitiveCompare(ApiCredentialPresentation.expiresFieldName) == .orderedSame {
+                guard !hasExpiry, isExpiresField(field), let expiry, field.value == expiry,
+                      expiryDate(from: expiry) != nil else { return false }
+                hasExpiry = true
+            }
+        }
+        return hasMarker == apiCredential && hasExpiry == (expiry != nil)
+    }
+
     private nonisolated static func isMarkerField(_ field: FfiVaultField) -> Bool {
         field.name == ApiCredentialPresentation.markerFieldName && field.fieldType == .text
     }
@@ -333,6 +407,17 @@ final class ItemEditorViewModel {
         existingItem != nil
     }
 
+    var isDuplicate: Bool { duplicateAccess != nil }
+
+    var requiresDuplicateReprompt: Bool { duplicateAccess?.wasProtected == true }
+
+    func duplicateSource(in store: VaultStore) -> FfiVaultItem? {
+        guard let duplicateAccess, isActive(in: store),
+              let item = duplicateAccess.duplicateSource(in: store, for: self), Self.validFolder(item.folderId, in: store)
+        else { return nil }
+        return item
+    }
+
     var sshPublicKey: String? {
         sshMaterial?.publicKey
     }
@@ -342,6 +427,11 @@ final class ItemEditorViewModel {
     }
 
     var canSave: Bool {
+        if isDuplicate {
+            guard !duplicateSubmitted, let store = draftStore, let source = duplicateSource(in: store) else { return false }
+            return cipherType == source.cipherType && (!requiresDuplicateReprompt || reprompt)
+                && Self.validFolder(folderId, in: store)
+        }
         guard !isEditing, cipherType == .sshKey else {
             return true
         }
@@ -487,6 +577,10 @@ final class ItemEditorViewModel {
 
     func state(for access: VaultDetailAccess?, in store: VaultStore) -> DraftState {
         guard isActive(in: store) else { return .expired }
+        if let duplicateAccess {
+            guard let access, duplicateAccess.matches(access), duplicateSource(in: store) != nil else { return .expired }
+            return .current
+        }
         guard let existingItem else { return .current }
         guard let access, access.target.version.itemId == existingItem.id else { return .expired }
         return access.draftState(in: store)
@@ -514,18 +608,34 @@ final class ItemEditorViewModel {
         dismiss: (() -> Void)? = nil
     ) async -> FfiVaultItem? {
         bind(to: store)
-        guard !isSaving, !Task.isCancelled, state(for: access, in: store) == .current else { return nil }
+        guard !duplicateSubmitted, !isSaving, !Task.isCancelled, state(for: access, in: store) == .current else {
+            return nil
+        }
         if let existingItem {
             guard let access, store.itemVersion(matching: existingItem) == access.target.version else { return nil }
         }
         saveGeneration &+= 1
         let generation = saveGeneration
+        var confirmed = false
+        defer {
+            if duplicateSubmitted, !confirmed, state(for: access, in: store) == .current {
+                errorMessage = "A copy may already exist. Close this draft, sync the vault, and check for the new item."
+            }
+        }
         guard let write = await saveWrite(store: store), let version = write.version,
               !Task.isCancelled, isActive(in: store), generation == saveGeneration,
               write.item.deletedDate == nil, store.itemVersion(for: write.item.id) == version
         else { return nil }
         let saved = write.item
-        if let access, !access.canCompleteSave(of: saved.id, in: store) { return nil }
+        if let duplicateAccess {
+            guard !saved.id.isEmpty, saved.id != duplicateAccess.target.version.itemId,
+                  saved.organizationId == nil, saved.collectionIds.isEmpty,
+                  saved.cipherType == cipherType, !requiresDuplicateReprompt || saved.reprompt == 1,
+                  state(for: access, in: store) == .current else { return nil }
+        } else if let access, !access.canCompleteSave(of: saved.id, in: store) {
+            return nil
+        }
+        confirmed = true
         onSaved?(saved)
         if isActive(in: store) {
             dismiss?()
@@ -535,7 +645,8 @@ final class ItemEditorViewModel {
 
     @discardableResult
     func save(store: VaultStore) async -> FfiVaultItem? {
-        await saveWrite(store: store)?.item
+        guard !isDuplicate else { return nil }
+        return await saveWrite(store: store)?.item
     }
 
     private func saveWrite(store: VaultStore) async -> VaultStore.ItemWrite? {
@@ -545,6 +656,7 @@ final class ItemEditorViewModel {
             return nil
         }
         guard canSave else {
+            if isDuplicate { return nil }
             errorMessage = sshKeyError ?? "Generate or paste an SSH private key."
             return nil
         }
@@ -575,33 +687,49 @@ final class ItemEditorViewModel {
                     updated, fieldSources: fields.map(\.source), uriSources: uris.map(\.source)
                 )
             }
-            let created = try buildNewItem(trimmedName: trimmedName)
+            let source = duplicateSource(in: store)
+            if isDuplicate, source == nil { return nil }
+            let created = try buildNewItem(trimmedName: trimmedName, duplicating: source)
+            if isDuplicate, !Self.transferableFields(created.fields, apiCredential: isApiCredential, expiry: expiry) {
+                errorMessage = "Check the custom fields before saving a duplicate."
+                return nil
+            }
             guard !addsSecondExpiresField(created.fields) else {
                 errorMessage = Self.duplicateExpiresMessage
                 return nil
             }
+            if isDuplicate { duplicateSubmitted = true }
             let write = try await store.createItemWithVersion(created)
             clearSshKey()
             return write
         } catch {
-            errorMessage = AuthViewModel.describeError(error)
+            if !duplicateSubmitted {
+                errorMessage = AuthViewModel.describeError(error)
+            } else if let failure = error as? FfiError {
+                switch failure {
+                case .VaultLocked, .SignedOut: cancel()
+                default: break
+                }
+            }
             return nil
         }
     }
 
-    private var storedNotes: String? {
-        if cipherType == .secureNote, isEditing || !notes.isEmpty { return notes }
+    private func storedNotes(preserving original: String?) -> String? {
+        if notes.utf8.elementsEqual((original ?? "").utf8) { return original }
+        if cipherType == .secureNote { return notes }
         return normalizedOptional(notes)
     }
 
-    private func normalizedOptional(_ value: String) -> String? {
+    private func normalizedOptional(_ value: String, preserving original: String? = nil) -> String? {
+        if let original, value.utf8.elementsEqual(original.utf8) { return original }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : value
     }
 
-    private func buildCustomFields() -> [EditedRow<FfiVaultField>] {
+    private func buildCustomFields(duplicating source: FfiVaultItem? = nil) -> [EditedRow<FfiVaultField>] {
         customFields.compactMap { field in
-            if let unchanged = field.unchangedField(in: existingItem) {
+            if let unchanged = field.unchangedField(in: existingItem ?? source) {
                 return EditedRow(unchanged, sourceIndex: field.sourceIndex)
             }
             let trimmedName = field.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -618,8 +746,8 @@ final class ItemEditorViewModel {
         }
     }
 
-    private func buildLoginUris() -> [EditedRow<FfiVaultLoginUri>] {
-        let originals = existingItem?.login?.uris ?? []
+    private func buildLoginUris(duplicating source: FfiVaultLogin? = nil) -> [EditedRow<FfiVaultLoginUri>] {
+        let originals = existingItem?.login?.uris ?? source?.uris ?? []
         if let existingItem, existingItem.cipherType != .login {
             return originals.enumerated().map { index, entry in
                 EditedRow(entry, sourceIndex: index)
@@ -632,17 +760,19 @@ final class ItemEditorViewModel {
                 original.matchType = entry.matchType
                 return EditedRow(original, sourceIndex: index)
             }
-            let trimmed = entry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            let updated = FfiVaultLoginUri(uri: trimmed, matchType: entry.matchType)
+            let uri = source == nil ? entry.uri.trimmingCharacters(in: .whitespacesAndNewlines) : entry.uri
+            guard !uri.isEmpty else { return nil }
+            let updated = FfiVaultLoginUri(uri: uri, matchType: entry.matchType)
             return EditedRow(updated, sourceIndex: entry.sourceIndex)
         }
     }
 
-    private func buildLoginPayload(existing: FfiVaultLogin?, uris: [FfiVaultLoginUri]) -> FfiVaultLogin {
+    private func buildLoginPayload(
+        existing: FfiVaultLogin?, uris: [FfiVaultLoginUri], duplicating source: FfiVaultLogin? = nil
+    ) -> FfiVaultLogin {
         FfiVaultLogin(
-            username: normalizedOptional(loginUsername),
-            password: loginPassword.isEmpty ? nil : loginPassword,
+            username: normalizedOptional(loginUsername, preserving: source?.username),
+            password: loginPassword.isEmpty && source?.password != "" ? nil : loginPassword,
             totp: normalizedOptional(loginTotp)?.trimmingCharacters(in: .whitespacesAndNewlines),
             uris: uris,
             passwordRevisionDate: existing?.passwordRevisionDate,
@@ -692,54 +822,53 @@ final class ItemEditorViewModel {
         Self.cardBrand(for: cardNumber)
     }
 
-    private func buildCardPayload() -> FfiVaultCard {
-        let original = existingItem?.card
+    private func buildCardPayload(duplicating source: FfiVaultCard? = nil) -> FfiVaultCard {
+        let original = existingItem?.card ?? source
         var brand = original?.brand
         if cardNumber != (original?.number ?? ""), let detectedCardBrand {
             brand = detectedCardBrand
         }
         return FfiVaultCard(
-            cardholderName: normalizedOptional(cardholderName),
+            cardholderName: normalizedOptional(cardholderName, preserving: source?.cardholderName),
             brand: brand,
-            number: normalizedOptional(cardNumber),
-            expMonth: normalizedOptional(cardExpMonth),
-            expYear: normalizedOptional(cardExpYear),
-            code: normalizedOptional(cardCode)
+            number: normalizedOptional(cardNumber, preserving: source?.number),
+            expMonth: normalizedOptional(cardExpMonth, preserving: source?.expMonth),
+            expYear: normalizedOptional(cardExpYear, preserving: source?.expYear),
+            code: normalizedOptional(cardCode, preserving: source?.code)
         )
     }
 
-    private func buildIdentityPayload() -> FfiVaultIdentity {
+    private func buildIdentityPayload(duplicating source: FfiVaultIdentity? = nil) -> FfiVaultIdentity {
         FfiVaultIdentity(
-            title: normalizedOptional(identityTitle),
-            firstName: normalizedOptional(identityFirstName),
-            middleName: normalizedOptional(identityMiddleName),
-            lastName: normalizedOptional(identityLastName),
-            address1: normalizedOptional(identityAddress1),
-            address2: normalizedOptional(identityAddress2),
-            address3: normalizedOptional(identityAddress3),
-            city: normalizedOptional(identityCity),
-            state: normalizedOptional(identityState),
-            postalCode: normalizedOptional(identityPostalCode),
-            country: normalizedOptional(identityCountry),
-            company: normalizedOptional(identityCompany),
-            email: normalizedOptional(identityEmail),
-            phone: normalizedOptional(identityPhone),
-            ssn: normalizedOptional(identitySsn),
-            username: normalizedOptional(identityUsername),
-            passportNumber: normalizedOptional(identityPassportNumber),
-            licenseNumber: normalizedOptional(identityLicenseNumber)
+            title: normalizedOptional(identityTitle, preserving: source?.title),
+            firstName: normalizedOptional(identityFirstName, preserving: source?.firstName),
+            middleName: normalizedOptional(identityMiddleName, preserving: source?.middleName),
+            lastName: normalizedOptional(identityLastName, preserving: source?.lastName),
+            address1: normalizedOptional(identityAddress1, preserving: source?.address1),
+            address2: normalizedOptional(identityAddress2, preserving: source?.address2),
+            address3: normalizedOptional(identityAddress3, preserving: source?.address3),
+            city: normalizedOptional(identityCity, preserving: source?.city),
+            state: normalizedOptional(identityState, preserving: source?.state),
+            postalCode: normalizedOptional(identityPostalCode, preserving: source?.postalCode),
+            country: normalizedOptional(identityCountry, preserving: source?.country),
+            company: normalizedOptional(identityCompany, preserving: source?.company),
+            email: normalizedOptional(identityEmail, preserving: source?.email),
+            phone: normalizedOptional(identityPhone, preserving: source?.phone),
+            ssn: normalizedOptional(identitySsn, preserving: source?.ssn),
+            username: normalizedOptional(identityUsername, preserving: source?.username),
+            passportNumber: normalizedOptional(identityPassportNumber, preserving: source?.passportNumber),
+            licenseNumber: normalizedOptional(identityLicenseNumber, preserving: source?.licenseNumber)
         )
     }
 
-    private func buildNewItem(trimmedName: String) throws -> NewFfiVaultItem {
-        let fields = buildCustomFields().map(\.value)
-        let uris = buildLoginUris().map(\.value)
-        if isApiCredential {
+    private func buildNewItem(trimmedName: String, duplicating source: FfiVaultItem?) throws -> NewFfiVaultItem {
+        let uris = buildLoginUris(duplicating: source?.login).map(\.value)
+        if isApiCredential, source == nil {
             var built = try newApiCredentialItem(
                 name: trimmedName,
                 login: buildLoginPayload(existing: nil, uris: uris),
                 expiry: expiry,
-                extraFields: fields
+                extraFields: buildCustomFields().map(\.value)
             )
             built.folderId = folderId
             built.notes = normalizedOptional(notes)
@@ -747,25 +876,26 @@ final class ItemEditorViewModel {
             built.reprompt = reprompt ? 1 : nil
             return built
         }
+        let sameName = source?.name.utf8.elementsEqual(name.utf8) == true
         return NewFfiVaultItem(
             organizationId: nil,
             folderId: folderId,
             cipherType: cipherType,
-            name: trimmedName,
-            notes: storedNotes,
+            name: sameName ? name : trimmedName,
+            notes: storedNotes(preserving: source?.notes),
             favorite: favorite,
-            reprompt: reprompt ? 1 : nil,
-            fields: fields,
-            login: cipherType == .login ? buildLoginPayload(existing: nil, uris: uris) : nil,
+            reprompt: reprompt ? 1 : source?.reprompt,
+            fields: buildUpdatedFields(duplicating: source).map(\.value),
+            login: cipherType == .login ? buildLoginPayload(existing: nil, uris: uris, duplicating: source?.login) : nil,
             secureNote: cipherType == .secureNote ? FfiVaultSecureNote(noteType: 0) : nil,
-            card: cipherType == .card ? buildCardPayload() : nil,
-            identity: cipherType == .identity ? buildIdentityPayload() : nil,
+            card: cipherType == .card ? buildCardPayload(duplicating: source?.card) : nil,
+            identity: cipherType == .identity ? buildIdentityPayload(duplicating: source?.identity) : nil,
             sshKey: cipherType == .sshKey ? sshMaterial : nil
         )
     }
 
-    private func buildUpdatedFields() -> [EditedRow<FfiVaultField>] {
-        var fields = buildCustomFields()
+    private func buildUpdatedFields(duplicating source: FfiVaultItem? = nil) -> [EditedRow<FfiVaultField>] {
+        var fields = buildCustomFields(duplicating: source)
         guard isApiCredential else { return fields }
         for (index, hidden) in hiddenFields.enumerated() {
             var field = hidden.field
@@ -795,14 +925,13 @@ final class ItemEditorViewModel {
         uris: [FfiVaultLoginUri]
     ) -> FfiVaultItem {
         let keepName = existing.cipherType == .secureNote && name.utf8.elementsEqual(existing.name.utf8)
-        let sameNotes = notes.utf8.elementsEqual((existing.notes ?? "").utf8)
         return FfiVaultItem(
             id: existing.id,
             organizationId: existing.organizationId,
             folderId: folderId,
             cipherType: existing.cipherType,
             name: keepName ? existing.name : trimmedName,
-            notes: sameNotes ? existing.notes : storedNotes,
+            notes: storedNotes(preserving: existing.notes),
             favorite: favorite,
             reprompt: reprompt == ((existing.reprompt ?? 0) != 0) ? existing.reprompt : (reprompt ? 1 : 0),
             fields: fields,

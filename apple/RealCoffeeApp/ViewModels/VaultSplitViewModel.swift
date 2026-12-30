@@ -55,7 +55,8 @@ struct PendingTrash: Equatable {
 struct VaultDetailAccess {
     private weak var store: VaultStore?
     private weak var model: VaultSplitViewModel?
-    private let wasProtected: Bool
+    let wasProtected: Bool
+    private let listRevision: UInt64
     let target: VaultSplitViewModel.DetailTarget
 
     init?(store: VaultStore, model: VaultSplitViewModel, item: FfiVaultItem) {
@@ -70,6 +71,7 @@ struct VaultDetailAccess {
         self.store = store
         self.model = model
         wasProtected = VaultSplitViewModel.requiresReprompt(item)
+        listRevision = model.listRevision
         self.target = target
     }
 
@@ -106,6 +108,16 @@ struct VaultDetailAccess {
     func largeTypeAction(_ fieldId: String) -> (() -> Void)? {
         guard let model, let store else { return nil }
         return model.largeTypeAction(fieldId, target: target, store: store)
+    }
+
+    func matches(_ other: VaultDetailAccess) -> Bool {
+        store === other.store && model === other.model && target == other.target && listRevision == other.listRevision
+    }
+
+    func duplicateSource(in store: VaultStore, for draft: ItemEditorViewModel? = nil) -> FfiVaultItem? {
+        guard self.store === store, let model, model.listRevision == listRevision, canReadFields else { return nil }
+        if let draft, model.presentedEditorMode?.draft !== draft { return nil }
+        return store.publishedItem(for: target.version.itemId)
     }
 
     func draftState(in store: VaultStore) -> DraftState {
@@ -196,6 +208,7 @@ final class VaultSplitViewModel {
     }
     #endif
 
+    private(set) var listRevision: UInt64 = 0
     @ObservationIgnored private(set) var sidebarSelectionGeneration: UInt64 = 0
     var selectedSection: VaultSidebarSection = .allItems {
         didSet {
@@ -206,6 +219,7 @@ final class VaultSplitViewModel {
             }
             if changed {
                 sidebarSelectionGeneration &+= 1
+                listRevision &+= 1
                 if oldValue == .environments || selectedSection == .environments {
                     selectedItemId = nil
                 }
@@ -217,6 +231,7 @@ final class VaultSplitViewModel {
             usageSnapshot = nil
             if oldValue != selectedFolderId || !(oldValue ?? "").utf8.elementsEqual((selectedFolderId ?? "").utf8) {
                 sidebarSelectionGeneration &+= 1
+                listRevision &+= 1
                 if selectedSection == .environments { selectedItemId = nil }
             }
         }
@@ -254,7 +269,11 @@ final class VaultSplitViewModel {
     }
     private(set) var detailRevealEpoch: Int = 0
     private(set) var inlineRevealSession = UUID()
-    var searchQuery: String = ""
+    var searchQuery: String = "" {
+        didSet {
+            if !oldValue.utf8.elementsEqual(searchQuery.utf8) { listRevision &+= 1 }
+        }
+    }
     var searchFocusRequestToken: Int = 0
     var isNewFolderSheetPresented: Bool = false
     var newFolderName: String = ""
@@ -265,6 +284,7 @@ final class VaultSplitViewModel {
             if oldValue?.draft !== presentedEditorMode?.draft {
                 editorGeneration &+= 1
                 oldValue?.draft.cancel()
+                if oldValue?.draft.isDuplicate == true { listRevision &+= 1 }
             }
         }
     }
