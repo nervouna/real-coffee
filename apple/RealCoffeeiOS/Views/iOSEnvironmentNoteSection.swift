@@ -3,7 +3,9 @@ import SwiftUI
 struct iOSEnvironmentNoteSection: View {
     let actions: iOSEnvironmentActions
     @Environment(\.displayScale) private var scale
+    @Environment(\.variableSearch) private var variableSearch
     @State private var query = ""
+    @FocusState private var focused: Bool
 
     var body: some View {
         if actions.isAvailable {
@@ -31,10 +33,19 @@ struct iOSEnvironmentNoteSection: View {
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             TextField("Find Variable", text: $query)
+                .focused($focused)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .submitLabel(.search)
                 .accessibilityLabel("Find Variable")
+                .onAppear {
+                    variableSearch?.install(actions) { [focus = $focused] in focus.wrappedValue = true }
+                }
+                .onDisappear {
+                    variableSearch?.remove(actions.note)
+                    focused = false
+                    query = ""
+                }
             if !query.isEmpty {
                 Button {
                     query = ""

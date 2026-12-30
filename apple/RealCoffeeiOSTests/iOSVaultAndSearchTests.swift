@@ -1,10 +1,124 @@
 import Foundation
 import RealCoffeeKit
+import SwiftUI
 import Testing
 @testable import RealCoffeeiOS
 
 @Suite
 struct iOSVaultAndSearchTests {
+    @Test
+    @MainActor
+    func environmentChipAndRowsUseSavedNotesAcrossCategoriesFoldersAndSearch() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        let old = iOSTestFixtures.secureNote(
+            id: "old", name: "Alpha", notes: "# marker\nREGION=west\nREGION=east", folderId: "work", favorite: true
+        )
+        var gated = iOSTestFixtures.secureNote(
+            id: "gated", name: "Project", notes: "# comment\nPRIVATE_NAME=privatevalue", folderId: "work"
+        )
+        gated.reprompt = 1
+        var trash = iOSTestFixtures.secureNote(id: "trash", name: "Removed", notes: "REGION=old")
+        trash.deletedDate = "2026-12-20T00:00:00Z"
+        let ordinary = iOSTestFixtures.secureNote(id: "plain", name: ".env", notes: "A checklist")
+        let invalid = iOSTestFixtures.secureNote(id: "invalid", name: ".env", notes: "REGION=hidden\nplain text")
+        let comment = iOSTestFixtures.secureNote(id: "comment", name: ".env", notes: "# REGION=ignored")
+        var other = [
+            iOSTestFixtures.login(id: "login", name: "Account"),
+            iOSTestFixtures.login(id: "api", name: "Service", isApiCredential: true),
+            iOSTestFixtures.card(id: "card", name: "Card"),
+            iOSTestFixtures.identity(id: "identity", name: "Contact"),
+            iOSTestFixtures.sshKey(id: "ssh", name: "Key"),
+        ]
+        for index in other.indices { other[index].notes = "REGION=other" }
+        harness.engine.storedItems = [old, gated, trash, ordinary, invalid, comment] + other
+        _ = try await store.signIn(
+            baseUrl: "https://vault.invalid", email: "test@example.invalid", masterPassword: UUID().uuidString
+        )
+        let chips = iOSVaultCategories.chips
+        let notes = try #require(chips.firstIndex { $0.section == .secureNotes })
+        let chip = try #require(chips.dropFirst(notes + 1).first)
+        #expect(chip.section == .environments)
+        #expect(chip.title == "Environments")
+        #expect(chip.systemImage == "chevron.left.forwardslash.chevron.right")
+        #expect(model.count(for: .environments, in: store) == 2)
+        let synced = iOSTestFixtures.secureNote(
+            id: "synced", name: "Zulu", notes: "REGION=", folderId: "home"
+        )
+        harness.engine.storedItems.append(synced)
+        try await store.sync()
+        let before = harness.engine.localChangeCount()
+        let matches = [old.id, gated.id, synced.id]
+        let noteIDs = matches + [ordinary.id, invalid.id, comment.id]
+        let categories: [(VaultSidebarSection, [String])] = [
+            (.allItems, noteIDs + other.map(\.id)), (.secureNotes, noteIDs), (.favorites, [old.id]),
+            (.folder(id: "work"), [old.id, gated.id]), (.trash, [trash.id]), (.environments, matches),
+        ]
+        for (section, ids) in categories {
+            model.selectedSection = section
+            #expect(model.filteredItems(in: store).map(\.id).sorted() == ids.sorted())
+            #expect(model.count(for: section, in: store) == ids.count)
+        }
+        for item in [old, gated, synced] {
+            let row = iOSVaultRowAppearance(item: item, store: store)
+            #expect(row.systemImage == chip.systemImage)
+            #expect(!row.offersCopy)
+            let suppressed = iOSVaultRowAppearance.quickSecret(for: item) == nil
+            #expect(suppressed)
+        }
+        #expect(iOSVaultRowAppearance(item: old, store: store).subtitle == "2 variables")
+        #expect(iOSVaultRowAppearance(item: synced, store: store).subtitle == "1 variable")
+        #expect(iOSVaultRowAppearance(item: gated, store: store).subtitle == nil)
+        #expect(iOSVaultRowAppearance(item: invalid, store: store).subtitle == nil)
+        #expect(!iOSVaultRowAppearance(item: invalid, store: store).offersCopy)
+        #expect(iOSVaultRowAppearance(item: ordinary, store: store).offersCopy)
+        for item in [invalid, ordinary, comment, trash] + other {
+            #expect(iOSVaultRowAppearance(item: item, store: store).systemImage != chip.systemImage)
+        }
+        model.itemListSort = VaultItemSort(key: .name, ascending: false)
+        #expect(model.filteredItems(in: store).map(\.id) == [synced.id, gated.id, old.id])
+        model.selectedFolderId = "work"
+        #expect(model.filteredItems(in: store).map(\.id) == [gated.id, old.id])
+        let prior = iOSVaultNavigation(store: store, model: model, displayed: model.filteredItems(in: store))
+        let target = try #require(store.itemVersion(for: gated.id))
+        model.searchQuery = "region"
+        #expect(model.filteredItems(in: store).map(\.id) == [old.id])
+        #expect(model.count(for: .environments, in: store) == 2)
+        prior.selection.wrappedValue = gated.id
+        prior.compactPath.wrappedValue = [gated.id]
+        #expect(model.openVaultItemId == nil)
+        let hiddenTarget = prior.currentItem(for: target) == nil
+        #expect(hiddenTarget)
+        for query in ["west", "marker", "private_name", "privatevalue", "comment"] {
+            model.searchQuery = query
+            let hidden = model.filteredItems(in: store).isEmpty
+            #expect(hidden)
+        }
+        model.searchQuery = "Project"
+        #expect(model.filteredItems(in: store).map(\.id) == [gated.id])
+        model.selectedFolderId = "empty"
+        #expect(model.count(for: .environments, in: store) == 0)
+        #expect(model.isSidebarSectionVisible(.environments, in: store))
+        let empty = iOSVaultInput(store: store, model: model, compact: false, search: iOSVariableSearch())
+        #expect(empty.isAvailable)
+        model.selectVaultSection(.allItems, store: store)
+        #expect(!model.isSidebarSectionVisible(.environments, in: store))
+        model.selectVaultSection(.environments, store: store)
+        #expect(model.selectedSection == .allItems)
+        model.hidesEmptyCategories = false
+        #expect(model.isSidebarSectionVisible(.environments, in: store))
+        model.selectVaultSection(.environments, store: store)
+        #expect(!empty.isAvailable)
+        model.selectSavedVaultItem(old, compact: false, store: store)
+        #expect(model.visibleVaultItemId == nil)
+        model.selectVaultFolder(nil, store: store)
+        model.selectSavedVaultItem(ordinary, compact: false, store: store)
+        #expect(model.visibleVaultItemId == nil)
+        #expect(harness.engine.localChangeCount() == before)
+    }
+
     @Test
     @MainActor
     func onlyOrdinaryNotesOfferWholeNoteSwipeAcrossListsAndSearch() async throws {

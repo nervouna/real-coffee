@@ -10,15 +10,22 @@ struct iOSEnvironmentFileReader: Sendable {
     @concurrent
     func read(_ url: URL) async throws -> Data {
         try Task.checkCancellation()
-        let path = url.path(percentEncoded: true).lowercased()
-        guard url.isFileURL, url.baseURL == nil, (url.host ?? "").isEmpty || url.host == "localhost",
-              url.user == nil, url.password == nil, url.port == nil, url.query == nil, url.fragment == nil,
-              path.hasPrefix("/"), !path.hasPrefix("//"), !path.contains("%00"), !path.contains("%2f"),
-              startAccess(url)
-        else { throw iOSEnvironmentImport.Failure.file }
+        guard Self.isLocalFile(url), startAccess(url) else { throw iOSEnvironmentImport.Failure.file }
         defer { stopAccess(url) }
         try Task.checkCancellation()
         return try await readData(url)
+    }
+
+    private static func isLocalFile(_ url: URL) -> Bool {
+        let path = url.path(percentEncoded: true).lowercased()
+        return url.isFileURL && url.baseURL == nil && ((url.host ?? "").isEmpty || url.host == "localhost")
+            && url.user == nil && url.password == nil && url.port == nil && url.query == nil && url.fragment == nil
+            && path.hasPrefix("/") && !path.hasPrefix("//") && !path.contains("%00") && !path.contains("%2f")
+    }
+
+    static func readCopy(_ url: URL) throws -> Data {
+        guard isLocalFile(url) else { throw iOSEnvironmentImport.Failure.file }
+        return try CoordinatedRead.contents(of: url)
     }
 
     private final class CoordinatedRead: @unchecked Sendable {
@@ -40,7 +47,7 @@ struct iOSEnvironmentFileReader: Sendable {
             }
         }
 
-        private static func contents(of file: URL) throws -> Data {
+        static func contents(of file: URL) throws -> Data {
             try Task.checkCancellation()
             let descriptor = file.withUnsafeFileSystemRepresentation { path -> Int32 in
                 guard let path else { return -1 }

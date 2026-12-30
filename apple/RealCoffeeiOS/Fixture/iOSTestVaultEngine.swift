@@ -24,6 +24,7 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var nextItemNumber = 100
     var nextFolderNumber = 100
     var beforeSoftDelete: (@Sendable () throws -> Void)?
+    private var snapshotGate: (@Sendable () throws -> Void)?
 
     private(set) var lastRememberFlag: Bool?
     private(set) var lastTwoFactorCode: String?
@@ -215,13 +216,20 @@ final class iOSTestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         .synced(summary: try sync())
     }
 
+    func holdNextSnapshot(_ gate: @escaping @Sendable () throws -> Void) {
+        withLock { snapshotGate = gate }
+    }
+
     func lastSyncAtMs() throws -> Int64? {
-        try withLock {
+        let (date, gate) = try withLock {
             guard currentStatus != .signedOut else {
                 throw FfiError.SignedOut
             }
-            return storedLastSyncAtMs
+            defer { snapshotGate = nil }
+            return (storedLastSyncAtMs, snapshotGate)
         }
+        try gate?()
+        return date
     }
 
     func profile() throws -> FfiVaultProfile? {

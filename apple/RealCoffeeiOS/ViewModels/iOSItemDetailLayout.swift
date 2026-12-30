@@ -37,7 +37,40 @@ struct iOSItemDetailLayout {
     }
 }
 
-enum iOSVaultRowAppearance {
+struct iOSVaultRowAppearance {
+    let version: VaultStore.ItemVersion?
+    let systemImage: String
+    let subtitle: String?
+    let offersCopy: Bool
+
+    @MainActor
+    init(item: FfiVaultItem, store: VaultStore) {
+        guard item.cipherType == .secureNote else {
+            version = store.itemVersion(for: item.id)
+            systemImage = Self.systemImage(of: item)
+            subtitle = Self.subtitle(of: item)
+            offersCopy = Self.quickSecret(for: item) != nil
+            return
+        }
+        version = store.itemVersion(matching: item)
+        guard version != nil else {
+            systemImage = Self.systemImage(of: item)
+            subtitle = nil
+            offersCopy = false
+            return
+        }
+        let environment = store.environmentMembership(for: item.id) != nil
+        systemImage = environment ? iOSVaultCategories.environmentSymbol : Self.systemImage(of: item)
+        let text = store.publishedNoteSubtitle(for: item.id)
+        subtitle = text
+        if item.deletedDate == nil, !environment, !VaultSplitViewModel.requiresReprompt(item),
+           let notes = item.notes, !notes.isEmpty {
+            offersCopy = text != nil || notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } else {
+            offersCopy = false
+        }
+    }
+
     static func systemImage(of item: FfiVaultItem) -> String {
         ApiCredentialPresentation.systemImage(of: item)
     }
@@ -59,6 +92,12 @@ enum iOSVaultRowAppearance {
         guard !VaultSplitViewModel.requiresReprompt(item) else {
             return nil
         }
+        if item.cipherType == .secureNote {
+            guard let notes = item.notes, !notes.isEmpty, analyzeDotenv(source: notes).kind == .ordinary else {
+                return nil
+            }
+            return ("Notes", notes)
+        }
         if let password = item.login?.password, !password.isEmpty {
             return ("Password", password)
         }
@@ -66,9 +105,6 @@ enum iOSVaultRowAppearance {
             return ("Card Number", number)
         }
         if let notes = item.notes, !notes.isEmpty {
-            if item.cipherType == .secureNote, analyzeDotenv(source: notes).kind != .ordinary {
-                return nil
-            }
             return ("Notes", notes)
         }
         return nil
@@ -109,12 +145,56 @@ extension VaultSplitViewModel {
         presentedEditorMode = nil
     }
 
+    func selectVaultSection(_ section: VaultSidebarSection, store: VaultStore) {
+        guard section != selectedSection, isSidebarSectionVisible(section, in: store) else { return }
+        if section == .environments || selectedSection == .environments {
+            if openVaultItemId == nil {
+                endDetailReveal()
+            } else {
+                closeVaultItem(store: store)
+            }
+        }
+        selectedSection = section
+    }
+
+    func selectVaultFolder(_ folderId: String?, store: VaultStore) {
+        selectedFolderId = folderId
+        closeExpiredVaultItem(store: store)
+    }
+
+    func selectSavedVaultItem(_ item: FfiVaultItem, compact: Bool, store: VaultStore) {
+        guard store.itemVersion(matching: item) != nil else { return }
+        if selectedSection == .environments {
+            guard store.environmentMembership(for: item.id, folderId: selectedFolderId) != nil else { return }
+        }
+        if compact || selectedSection == .environments { selectedItemId = item.id }
+        if !compact { openVaultItemId = item.id }
+    }
+
+    var visibleVaultItemId: String? {
+        guard let openVaultItemId else { return nil }
+        if selectedSection == .environments, selectedItemId?.utf8.elementsEqual(openVaultItemId.utf8) != true {
+            return nil
+        }
+        return openVaultItemId
+    }
+
+    func closeExpiredVaultItem(store: VaultStore) {
+        if openVaultItemId != nil, visibleVaultItemId == nil {
+            closeVaultItem(store: store)
+        }
+    }
+
     var compactVaultPath: [String] {
-        openVaultItemId.map { [$0] } ?? []
+        visibleVaultItemId.map { [$0] } ?? []
     }
 
     func setCompactVaultPath(_ path: [String], store: VaultStore) {
         if let id = path.last {
+            if selectedSection == .environments {
+                guard store.environmentMembership(for: id, folderId: selectedFolderId) != nil else { return }
+                selectedItemId = id
+            }
             openVaultItemId = id
         } else {
             closeVaultItem(store: store)
@@ -126,11 +206,19 @@ extension VaultSplitViewModel {
             return
         }
         openVaultItemId = nil
+        if selectedSection == .environments {
+            selectedItemId = nil
+            return
+        }
         leaveItemDetail(id: id, store: store)
     }
 
     func keepVaultItemDetailSelected(id: String, isVisible: Bool, store: VaultStore) {
-        guard openVaultItemId == id else {
+        guard openVaultItemId?.utf8.elementsEqual(id.utf8) == true else {
+            return
+        }
+        if selectedSection == .environments {
+            closeExpiredVaultItem(store: store)
             return
         }
         if isVisible, store.status == .unlocked, selectedItemId != nil {
@@ -161,12 +249,15 @@ struct iOSCategoryChip: Identifiable {
 }
 
 enum iOSVaultCategories {
+    static let environmentSymbol = "chevron.left.forwardslash.chevron.right"
+
     static let chips: [iOSCategoryChip] = [
         iOSCategoryChip(section: .allItems, title: "All", systemImage: "tray.full"),
         iOSCategoryChip(section: .favorites, title: "Favorites", systemImage: "star"),
         iOSCategoryChip(section: .logins, title: "Logins", systemImage: "person.badge.key"),
         iOSCategoryChip(section: .apiCredentials, title: "API Credentials", systemImage: "key.horizontal"),
         iOSCategoryChip(section: .secureNotes, title: "Notes", systemImage: "note.text"),
+        iOSCategoryChip(section: .environments, title: "Environments", systemImage: environmentSymbol),
         iOSCategoryChip(section: .cards, title: "Cards", systemImage: "creditcard"),
         iOSCategoryChip(section: .identities, title: "Identities", systemImage: "person.text.rectangle"),
         iOSCategoryChip(section: .sshKeys, title: "SSH Keys", systemImage: "terminal.fill"),

@@ -7,11 +7,27 @@ struct iOSItemDetailContainerView: View {
     @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var clipboardBanner: ClipboardBannerController
     let itemId: String
-    var showsVaultItem = false
+    let showsVaultItem: Bool
     @Environment(\.dismiss) private var dismiss
+    @State private var openingVersion: VaultStore.ItemVersion?
     @State private var isVisible = false
     @State private var editorMode: ItemEditorMode?
     @State private var source: iOSEnvironmentSource?
+
+    init(
+        store: VaultStore,
+        splitViewModel: VaultSplitViewModel,
+        clipboardBanner: ClipboardBannerController,
+        itemId: String,
+        showsVaultItem: Bool = false
+    ) {
+        self.store = store
+        self.splitViewModel = splitViewModel
+        self.clipboardBanner = clipboardBanner
+        self.itemId = itemId
+        self.showsVaultItem = showsVaultItem
+        _openingVersion = State(initialValue: store.itemVersion(for: itemId))
+    }
 
     private var editorBinding: Binding<ItemEditorMode?> {
         Binding(
@@ -26,7 +42,7 @@ struct iOSItemDetailContainerView: View {
     }
 
     private var currentItem: FfiVaultItem? {
-        store.publishedItem(for: itemId)
+        iOSDetailAccess.itemForDisplay(itemId, openedAt: openingVersion, store: store)
     }
 
     var body: some View {
@@ -64,8 +80,8 @@ struct iOSItemDetailContainerView: View {
         }
         .onAppear {
             isVisible = true
-            guard store.status == .unlocked,
-                  !showsVaultItem || splitViewModel.openVaultItemId?.utf8.elementsEqual(itemId.utf8) == true
+            guard currentItem != nil,
+                  !showsVaultItem || splitViewModel.visibleVaultItemId?.utf8.elementsEqual(itemId.utf8) == true
             else {
                 return
             }
@@ -103,6 +119,7 @@ struct iOSItemDetailContainerView: View {
     }
 
     private func keepSelected() {
+        guard currentItem != nil else { return }
         if showsVaultItem {
             splitViewModel.keepVaultItemDetailSelected(id: itemId, isVisible: isVisible, store: store)
         } else {

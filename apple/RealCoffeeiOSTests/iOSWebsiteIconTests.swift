@@ -306,7 +306,11 @@ private final class WebsiteIconFixture {
         let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
         model.selectedSection = .logins
         XCTAssertTrue(model.filteredItems(in: store).map(\.id) == [login.id, missing.id])
-        let list = iOSVaultListView(store: store, splitViewModel: model, clipboardBanner: ClipboardBannerController())
+        let list = iOSVaultListView(
+            store: store, splitViewModel: model, clipboardBanner: ClipboardBannerController(),
+            lifecycleCoordinator: iOSAppLifecycleCoordinator(store: store, userDefaults: harness.userDefaults),
+            selectedTab: .constant(.vault)
+        )
         window.rootViewController = UIHostingController(rootView: list)
         window.isHidden = false
     }

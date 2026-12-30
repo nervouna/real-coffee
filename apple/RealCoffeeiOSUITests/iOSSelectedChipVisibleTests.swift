@@ -3,10 +3,11 @@ import XCTest
 final class iOSSelectedChipVisibleTests: XCTestCase {
     private var app: XCUIApplication!
 
-    private func launchFixture(long: Bool = false) {
+    private func launchFixture(long: Bool = false, environment: Bool = false) {
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments = [long ? "-rcUITestLongFixture" : "-rcUITestFixture"]
+        if environment { app.launchArguments.append("-rcEnvironmentNote") }
         app.launch()
     }
 
@@ -80,6 +81,32 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         try selectChip("Cards")
         openItemAndGoBack("Fixture Card")
         try assertVisibleChip("Cards", waitForChip: true)
+    }
+
+    func testEnvironmentsAndNotesOpenTheSameMaskedItemAndKeepTheSelectedChipVisible() throws {
+        launchFixture(environment: true)
+        try selectChip("Environments")
+        let bar = try filterBar()
+        XCTAssertTrue(chip("Environments", in: bar).label.contains("1"))
+        XCTAssertTrue(chip("Notes", in: bar).label.contains("2"))
+        for title in ["Environments", "Notes"] {
+            let row = app.staticTexts["Workspace"]
+            requirePresence(row)
+            XCTAssertEqual(app.staticTexts["Fixture Note"].exists, title == "Notes")
+            row.tap()
+            let variable = app.buttons["REGION, line 2"]
+            requirePresence(variable)
+            XCTAssertEqual(variable.value as? String, "Hidden value")
+            XCTAssertEqual(app.buttons["REGION, line 4"].value as? String, "Hidden value")
+            app.navigationBars["Workspace"].buttons.firstMatch.tap()
+            requirePresence(app.navigationBars["Vault"])
+            try assertVisibleChip(title, waitForChip: true)
+            if title == "Environments" {
+                let returned = try filterBar()
+                returned.swipeRight()
+                chip("Notes", in: returned).tap()
+            }
+        }
     }
 
     func testReturningFromAnItemRevealsTheManuallyScrolledAwayLastChip() throws {

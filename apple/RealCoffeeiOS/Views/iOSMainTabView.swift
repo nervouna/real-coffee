@@ -1,26 +1,30 @@
 import RealCoffeeKit
 import SwiftUI
 
-enum iOSTab: Hashable {
-    case vault
-    case generator
-    case watchtower
-    case settings
-}
-
 struct iOSMainTabView: View {
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var lifecycleCoordinator: iOSAppLifecycleCoordinator
     @Bindable var clipboardBanner: ClipboardBannerController
     @State private var selectedTab: iOSTab = .vault
+    @State private var watchtower = VaultSplitViewModel()
+
+    private var tabSelection: Binding<iOSTab> {
+        Binding(get: { selectedTab }, set: { next in
+            guard selectedTab != next else { return }
+            selectedTab.leave(vault: splitViewModel, watchtower: watchtower)
+            selectedTab = next
+        })
+    }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: tabSelection) {
             iOSVaultListView(
                 store: store,
                 splitViewModel: splitViewModel,
-                clipboardBanner: clipboardBanner
+                clipboardBanner: clipboardBanner,
+                lifecycleCoordinator: lifecycleCoordinator,
+                selectedTab: $selectedTab
             )
             .tabItem {
                 Label("Vault", systemImage: "lock.rectangle.stack")
@@ -38,9 +42,10 @@ struct iOSMainTabView: View {
 
             iOSWatchtowerView(
                 store: store,
-                splitViewModel: splitViewModel,
+                splitViewModel: watchtower,
                 clipboardBanner: clipboardBanner
             )
+            .id(store.sessionEpoch)
             .tabItem {
                 Label("Watchtower", systemImage: "shield.lefthalf.filled")
             }
@@ -59,6 +64,9 @@ struct iOSMainTabView: View {
         }
         .onAppear {
             splitViewModel.refreshUsageSnapshot(in: store)
+        }
+        .onDisappear {
+            if store.status != .unlocked { watchtower.closeLockedVault() }
         }
         .safeAreaInset(edge: .bottom) {
             ClipboardCountdownBanner(store: store, controller: clipboardBanner)

@@ -445,8 +445,130 @@ struct iOSEnvironmentImportTests {
         #expect(harness.engine.storedItems.isEmpty)
     }
 
+    enum PickerInterruption: Sendable, CaseIterable {
+        case leaveVault, dismiss, cancel, hidden, disconnect, background, moveHost, removeHost, cancelThenDisconnect
+    }
+
+    @Test(arguments: PickerInterruption.allCases)
+    func obsoletePickerCannotReadInTheSameUnlockedSession(_ interruption: PickerInterruption) async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        try await signIn(harness)
+        let store = harness.store
+        let epoch = store.sessionEpoch
+        let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        let input = iOSVaultInput(store: store, model: model, compact: false, search: iOSVariableSearch())
+        let flow = try #require(input.beginImport())
+        defer { flow.close() }
+        let request = flow.request
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let center = interruption == .hidden ? NotificationCenter.default : NotificationCenter()
+        let host = iOSImportWindow.Marker()
+        defer { iOSImportWindow.dismantleUIView(host, coordinator: ()) }
+        host.session = flow
+        host.notificationCenter = center
+        window.addSubview(host)
+        try #require(flow.owner?.window === window)
+        try #require(flow.chooseFile(request))
+        host.removeFromSuperview()
+        try #require(flow.isPicking && flow.isCurrent)
+        switch interruption {
+        case .leaveVault:
+            flow.leaveVault()
+        case .dismiss:
+            flow.presentation.wrappedValue = nil
+        case .cancel:
+            flow.cancelPicker(request)
+            try #require(flow.chooseFile(flow.request))
+        case .cancelThenDisconnect:
+            flow.cancelPicker(request)
+            center.post(name: UIScene.didDisconnectNotification, object: scene)
+            #expect(!flow.chooseFile(flow.request))
+        case .hidden:
+            window.isHidden = true
+            window.isHidden = false
+        case .disconnect:
+            center.post(name: UIScene.didDisconnectNotification, object: scene)
+        case .background:
+            center.post(name: UIScene.didEnterBackgroundNotification, object: scene)
+        case .moveHost:
+            let other = UIWindow(windowScene: scene)
+            other.addSubview(host)
+        case .removeHost:
+            iOSImportWindow.dismantleUIView(host, coordinator: ())
+        }
+        let access = FileAccess()
+        let file = harness.tempDir.appendingPathComponent("unread")
+        let task = flow.receive(.success([file]), request: request, reader: access.reader())
+        await task?.value
+        #expect(task == nil)
+        #expect(access.calls.isEmpty)
+        #expect(store.status == .unlocked && store.sessionEpoch == epoch)
+        #expect(flow.source == nil)
+        #expect(flow.mode.draft.notes.isEmpty)
+        #expect(harness.engine.storedItems.isEmpty)
+        if interruption == .cancel {
+            #expect(flow.isPicking && flow.isCurrent)
+            #expect(model.presentedEditorMode?.draft === flow.mode.draft)
+        } else {
+            #expect(!flow.isCurrent)
+            #expect(model.presentedEditorMode == nil)
+        }
+    }
+
+    @Test
+    func pickerHandoffSurvivesTemporaryCoverAndKeepsTheEditableDraft() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        try await signIn(harness)
+        let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        let flow = try #require(iOSEnvironmentImport(store: harness.store, model: model))
+        defer { flow.close() }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let host = iOSImportWindow.Marker()
+        defer { iOSImportWindow.dismantleUIView(host, coordinator: ()) }
+        host.session = flow
+        window.addSubview(host)
+        try #require(flow.owner?.window === window)
+        let request = flow.request
+        try #require(flow.chooseFile(request))
+        host.removeFromSuperview()
+        flow.vaultDisappeared()
+        flow.chooserDisappeared()
+        let other = UIWindow(windowScene: scene)
+        other.rootViewController = UIViewController()
+        other.isHidden = false
+        other.isHidden = true
+        #expect(flow.isPicking && flow.isCurrent)
+        let file = harness.tempDir.appendingPathComponent("selected")
+        let bytes = Data(document.utf8)
+        let access = FileAccess()
+        var reader = access.reader()
+        reader.readData = { _ in bytes }
+        let task = try #require(flow.receive(.success([file]), request: request, reader: reader))
+        window.addSubview(host)
+        await task.value
+        #expect(access.calls == [true, false])
+        flow.leaveVault()
+        window.isHidden = true
+        let source = try #require(flow.source)
+        #expect(source.isEditable && flow.isCurrent)
+        let matches = source.text?.utf8.elementsEqual(bytes) == true
+        #expect(matches)
+        #expect(model.presentedEditorMode?.draft === flow.mode.draft)
+        #expect(harness.engine.storedItems.isEmpty)
+    }
+
     enum Interruption: Sendable, CaseIterable {
-        case cancel, dismiss, lockAndUnlock, signOut, replaceSession, newDraft, closedDraft, newerImport
+        case cancel, dismiss, leaveVault, lockAndUnlock, signOut, replaceSession, newDraft, closedDraft, newerImport
     }
 
     @Test(arguments: Interruption.allCases)
@@ -476,6 +598,8 @@ struct iOSEnvironmentImportTests {
             flow.close()
         case .dismiss:
             model.presentedEditorMode = nil
+        case .leaveVault:
+            flow.leaveVault()
         case .lockAndUnlock:
             try await store.lock()
             try await store.unlockWithPassword(harness.engine.expectedMasterPassword)
@@ -546,5 +670,473 @@ struct iOSEnvironmentImportTests {
         let unchanged = flow.source?.text?.utf8.elementsEqual(document.utf8) == true
         #expect(unchanged)
         #expect(harness.engine.storedItems.isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func onlyTheReadyVaultRoutesKeyboardPasteAndFind(compact: Bool) async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        try await signIn(harness)
+        let store = harness.store
+        let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        let input = iOSVaultInput(store: store, model: model, compact: compact, search: iOSVariableSearch())
+        var reads = 0
+        func clipboard() -> [NSItemProvider] {
+            reads += 1
+            return [provider(Data(document.utf8))]
+        }
+        func blocked(_ owner: iOSVaultInput.Owner) {
+            #expect(input.route(.paste, owner: owner) == nil)
+            #expect(input.route(.find, owner: owner) == nil)
+            #expect(input.paste(owner: owner, read: clipboard) == nil)
+        }
+        blocked(.inactive)
+        blocked(.textInput)
+        blocked(.modal)
+        model.isNewFolderSheetPresented = true
+        blocked(.vault)
+        model.isNewFolderSheetPresented = false
+        model.presentedEditorMode = .create(.login)
+        blocked(.vault)
+        model.presentedEditorMode = nil
+        #expect(input.route(.find, owner: .vault) == .searchVault)
+        #expect(input.route(.paste, owner: .vault) == .importText)
+        #expect(reads == 0)
+        let flow = try #require(input.paste(owner: .vault, read: clipboard))
+        defer { flow.close() }
+        let load = try #require(flow.operation)
+        blocked(.vault)
+        await load.value
+        let source = try #require(flow.source)
+        let draft = flow.mode.draft
+        for nextWidth in [!compact, compact] {
+            let next = iOSVaultInput(store: store, model: model, compact: nextWidth, search: iOSVariableSearch())
+            #expect(next.paste(owner: .vault, read: clipboard) == nil)
+            #expect(next.beginImport() == nil)
+            #expect(next.route(.find, owner: .vault) == nil)
+            #expect(model.presentedEditorMode?.draft === draft)
+            #expect(source.mode?.draft === draft)
+        }
+        let exact = source.text?.utf8.elementsEqual(document.utf8) == true
+        #expect(exact)
+        flow.close()
+        try await store.lock()
+        blocked(.vault)
+        try await store.unlockWithPassword(harness.engine.expectedMasterPassword)
+        blocked(.vault)
+        #expect(reads == 1)
+        #expect(harness.engine.storedItems.isEmpty)
+        #expect(harness.pasteboard.string == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func responderLeavesNativeInputsAloneAndCancelsOnWindowLoss(hidden: Bool) async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        try await signIn(harness)
+        let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        let input = iOSVaultInput(store: harness.store, model: model, compact: false, search: iOSVariableSearch())
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        let host = UIViewController()
+        let responder = iOSVaultResponder()
+        let paste = #selector(UIResponderStandardEditActions.paste(_:))
+        let find = #selector(UIResponderStandardEditActions.find(_:))
+        let synthetic = provider(Data(document.utf8))
+        var reads = 0
+        var searches = 0
+        var session: iOSEnvironmentImport?
+        defer { session?.close() }
+        responder.actions = iOSVaultInteractions(
+            input: input, isActive: { true }, present: { session = $0 }, showSearch: { searches += 1 },
+            highlight: { _ in }, readPasteboard: {
+                reads += 1
+                return [synthetic]
+            }
+        )
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        responder.frame = host.view.bounds
+        host.view.addSubview(responder)
+        try #require(responder.isFirstResponder)
+        #expect(responder.canPerformAction(paste, withSender: nil))
+        #expect(responder.canPerformAction(find, withSender: nil))
+        let shortcuts = try #require(responder.keyCommands)
+        #expect(shortcuts.contains { $0.input == "v" && $0.modifierFlags == .command && $0.action == paste })
+        #expect(shortcuts.contains { $0.input == "f" && $0.modifierFlags == .command && $0.action == find })
+        responder.find(nil)
+        #expect(searches == 1)
+        let fields: [UIView] = [UITextField(), UISearchTextField(), UITextView()]
+        for field in fields {
+            field.frame = CGRect(x: 0, y: 0, width: 180, height: 48)
+            host.view.addSubview(field)
+            try #require(field.becomeFirstResponder())
+            responder.updateFocus()
+            #expect(field.isFirstResponder)
+            #expect(responder.keyCommands == nil)
+            #expect(!responder.canPerformAction(paste, withSender: nil))
+            #expect(!responder.canPerformAction(find, withSender: nil))
+            responder.paste(nil)
+            responder.find(nil)
+            field.resignFirstResponder()
+            field.removeFromSuperview()
+            responder.updateFocus()
+        }
+        #expect(searches == 1)
+        #expect(reads == 0)
+        #expect(session == nil)
+        responder.paste(nil)
+        let flow = try #require(session)
+        let task = try #require(flow.operation)
+        #expect(responder.keyCommands == nil)
+        responder.paste(nil)
+        #expect(reads == 1)
+        if hidden {
+            window.isHidden = true
+        } else {
+            responder.removeFromSuperview()
+        }
+        #expect(!flow.isCurrent)
+        #expect(model.presentedEditorMode == nil)
+        await task.value
+        #expect(flow.source == nil)
+        #expect(harness.engine.storedItems.isEmpty)
+    }
+
+    private func fileProvider(_ file: URL?, type: UTType = .data) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.suggestedName = ".env.local"
+        provider.registerFileRepresentation(forTypeIdentifier: type.identifier, visibility: .all) { reply in
+            if let file {
+                reply(file, false, nil)
+            } else {
+                reply(nil, false, CocoaError(.fileReadNoPermission))
+            }
+            return nil
+        }
+        return provider
+    }
+
+    enum Origin: Sendable, CaseIterable {
+        case existing, paste, picker, drop
+    }
+
+    @Test(arguments: [true, false], Origin.allCases)
+    func bothVaultCategoriesRoundTripTheDesktopDocumentThroughTheMobileEditor(
+        compact: Bool, origin: Origin
+    ) async throws {
+        let text = "\u{FEFF}# header\r\n\r\nexport KEY = \"茶\r\n${HOST}\" # tail\r\nEMPTY=\r\nKEY='e\u{301}#='"
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        if origin == .existing {
+            harness.engine.storedItems = [iOSTestFixtures.secureNote(id: "old", name: "Project", notes: text)]
+        }
+        try await signIn(harness)
+        model.hidesEmptyCategories = false
+        model.selectVaultSection(.environments, store: store)
+        let bytes = Data(text.utf8)
+        let file = harness.tempDir.appendingPathComponent(".env.local")
+        if origin != .existing {
+            #expect(model.filteredItems(in: store).isEmpty)
+            let input = iOSVaultInput(store: store, model: model, compact: compact, search: iOSVariableSearch())
+            let session: iOSEnvironmentImport
+            if origin == .paste {
+                let pasted = provider(bytes)
+                session = try #require(input.paste(owner: .vault) { [pasted] })
+            } else {
+                try bytes.write(to: file)
+                if origin == .picker {
+                    session = try #require(input.beginImport())
+                    try #require(session.chooseFile(session.request))
+                    let reader = FileAccess().reader()
+                    try #require(session.receive(.success([file]), request: session.request, reader: reader) != nil)
+                } else {
+                    session = try #require(input.drop([fileProvider(file)], owner: .vault))
+                }
+            }
+            defer { session.close() }
+            let load = try #require(session.operation)
+            await load.value
+            let source = try #require(session.source)
+            session.mode.draft.name = "Project"
+            #expect(model.count(for: .environments, in: store) == 0)
+            let save = try #require(source.submit(onSaved: { saved in
+                session.close()
+                model.selectSavedVaultItem(saved, compact: compact, store: store)
+            }, dismiss: {}))
+            await save.value
+            #expect(model.selectedItemId == store.items.first?.id)
+            #expect(model.compactVaultPath.isEmpty == compact)
+        }
+        #expect(harness.engine.storedItems.count == 1)
+        let id = try #require(store.items.first?.id)
+        try await store.sync()
+
+        func open(_ section: VaultSidebarSection) throws -> iOSEnvironmentActions {
+            model.selectVaultSection(section, store: store)
+            let displayed = model.filteredItems(in: store)
+            #expect(displayed.map(\.id) == [id])
+            #expect(model.count(for: .secureNotes, in: store) == 1)
+            #expect(model.count(for: .environments, in: store) == 1)
+            let list = iOSVaultNavigation(store: store, model: model, displayed: displayed)
+            if compact {
+                list.compactPath.wrappedValue = [id]
+            } else {
+                list.selection.wrappedValue = id
+            }
+            model.keepVaultItemDetailSelected(id: id, isVisible: true, store: store)
+            let detail = try #require(iOSDetailAccess(
+                store: store, splitViewModel: model, itemId: id, showsVaultItem: true
+            ))
+            guard case .environment(let note) = detail.notesContent() else { throw POSIXError(.EINVAL) }
+            return iOSEnvironmentActions(note: note, access: detail, clipboardBanner: ClipboardBannerController())
+        }
+
+        func verify(_ expected: String, in section: VaultSidebarSection) throws -> iOSEnvironmentActions {
+            let before = harness.engine.localChangeCount()
+            let exact = store.publishedItem(for: id)?.notes?.utf8.elementsEqual(expected.utf8) == true
+            #expect(exact)
+            let actions = try open(section)
+            #expect(actions.rows().map(\.id) == [3, 5, 6])
+            #expect(actions.rows().allSatisfy { $0.value == nil })
+            let matches = actions.rows(matching: "key")
+            #expect(matches.map(\.id) == [3, 6])
+            let last = try #require(matches.last)
+            let menu = actions.handlers(for: last)
+            menu.toggleReveal?()
+            let revealed = actions.rows().filter { $0.value != nil }.map(\.id)
+            #expect(revealed == [6])
+            menu.copy()
+            let copied = harness.pasteboard.string == "e\u{301}#="
+            #expect(copied)
+            actions.clipboardBanner.clearClipboardNow(store: store)
+            let flow = iOSEnvironmentExport()
+            let request = try #require(flow.stage(actions))
+            flow.confirm(request)
+            let document = try #require(flow.document)
+            let transferred = try document.contents().elementsEqual(expected.utf8)
+            #expect(transferred)
+            flow.cancel(request)
+            #expect(harness.pasteboard.string == nil)
+            #expect(harness.engine.localChangeCount() == before)
+            return actions
+        }
+
+        let notes = try verify(text, in: .secureNotes)
+        let actions = try verify(text, in: .environments)
+        #expect(!notes.isAvailable)
+        let source = try #require(iOSEnvironmentSource(detail: actions.access, editing: true))
+        defer { source.close() }
+        let editor = iOSEnvironmentTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 400), textContainer: nil)
+        editor.attach(to: source)
+        await editor.highlighting?.value
+        editor.layoutIfNeeded()
+        #expect(editor.notices.text == "Line 6 repeats a variable name.")
+        let manager = try #require(editor.textLayoutManager)
+        let start = try #require(manager.textContentManager?.documentRange.location)
+        var highlighted = false
+        manager.enumerateRenderingAttributes(from: start, reverse: false) { _, attributes, _ in
+            if attributes[.foregroundColor] as? UIColor == .systemBlue { highlighted = true }
+            return true
+        }
+        #expect(highlighted)
+        let range = (text as NSString).range(of: "茶")
+        editor.textStorage.replaceCharacters(in: range, with: "changed")
+        editor.textViewDidChange(editor)
+        await editor.highlighting?.value
+        let save = try #require(source.submit(onSaved: nil, dismiss: {}))
+        await save.value
+        #expect(!actions.isAvailable)
+        try await store.sync()
+        let edited = text.replacingOccurrences(of: "茶", with: "changed")
+        _ = try verify(edited, in: .secureNotes)
+        _ = try verify(edited, in: .environments)
+        if origin == .picker || origin == .drop {
+            let unchanged = try Data(contentsOf: file) == bytes
+            #expect(unchanged)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func oneDroppedCopyOpensThePickerDraftWithoutChangingTheOriginal(compact: Bool) async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedFolders = [
+            FfiVaultFolder(id: "work", name: "Work", creationDate: nil, revisionDate: nil)
+        ]
+        try await signIn(harness)
+        let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        model.selectedFolderId = "work"
+        let store = harness.store
+        let input = iOSVaultInput(store: store, model: model, compact: compact, search: iOSVariableSearch())
+        let file = harness.tempDir.appendingPathComponent(".env.local")
+        let bytes = Data(document.utf8)
+        try bytes.write(to: file)
+        let chosen = try #require(input.beginImport())
+        try #require(chosen.chooseFile(chosen.request))
+        let reader = FileAccess().reader()
+        let pick = try #require(chosen.receive(.success([file]), request: chosen.request, reader: reader))
+        await pick.value
+        let picked = try #require(chosen.source?.text)
+        chosen.close()
+        let candidate = fileProvider(file, type: compact ? .plainText : .data)
+        let unsupported = fileProvider(file, type: .image)
+        let rejected: [[NSItemProvider]] = [
+            [], [unsupported], [candidate, candidate], [candidate, unsupported], [provider(bytes)],
+            [fileProvider(file, type: .fileURL)], [fileProvider(file, type: .folder)],
+        ]
+        for group in rejected {
+            #expect(!input.canDrop(group, owner: .vault))
+            #expect(input.drop(group, owner: .vault) == nil)
+        }
+        for owner: iOSVaultInput.Owner in [.modal, .inactive, .textInput] {
+            #expect(!input.canDrop([candidate], owner: owner))
+            #expect(input.drop([candidate], owner: owner) == nil)
+        }
+        #expect(model.presentedEditorMode == nil)
+        #expect(input.canDrop([candidate], owner: .vault))
+        let flow = try #require(input.drop([candidate], owner: .vault))
+        defer { flow.close() }
+        let load = try #require(flow.operation)
+        #expect(input.drop([candidate], owner: .vault) == nil)
+        await load.value
+        let draft = flow.mode.draft
+        let same = flow.source?.text?.utf8.elementsEqual(picked.utf8) == true
+        #expect(same)
+        let exact = draft.notes.utf8.elementsEqual(bytes)
+        #expect(exact)
+        #expect(draft.name == ".env")
+        #expect(draft.folderId == "work")
+        #expect(flow.source?.isEditable == true)
+        #expect(model.presentedEditorMode?.draft === draft)
+        #expect(harness.engine.storedItems.isEmpty)
+        let unchanged = try Data(contentsOf: file) == bytes
+        #expect(unchanged)
+    }
+
+    @Test
+    func dropReadsOnlyBoundedRegularUTF8Copies() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        try await signIn(harness)
+        let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        let input = iOSVaultInput(store: harness.store, model: model, compact: false, search: iOSVariableSearch())
+        let file = harness.tempDir.appendingPathComponent("generic.dat")
+        let limit = EnvironmentImportPolicy.maximumUTF8Bytes
+        let full = Data(("KEY=" + String(repeating: "X", count: limit - 4)).utf8)
+        let samples: [(Data?, iOSEnvironmentImport.Failure?)] = [
+            (nil, .file), (Data([0xFF]), .text), (Data("KEY=\0".utf8), .text),
+            (full + Data([10]), .size), (full, nil),
+        ]
+        for (bytes, expected) in samples {
+            if let bytes { try bytes.write(to: file) }
+            let provider = fileProvider(bytes == nil ? nil : file)
+            let flow = try #require(input.drop([provider], owner: .vault))
+            defer { flow.close() }
+            let task = try #require(flow.operation)
+            await task.value
+            #expect(flow.failure == expected)
+            if expected == nil {
+                let exact = flow.mode.draft.notes.utf8.elementsEqual(full)
+                #expect(exact)
+            } else {
+                #expect(flow.source == nil)
+                #expect(flow.mode.draft.notes.isEmpty)
+            }
+        }
+        #expect(throws: iOSEnvironmentImport.Failure.file) {
+            _ = try iOSEnvironmentFileReader.readCopy(harness.tempDir)
+        }
+        #expect(harness.engine.storedItems.isEmpty)
+    }
+
+    enum DropInterruption: CaseIterable, Sendable {
+        case stop, dismiss, leaveWindow, newerImport, lock, signOut, replaceAccount, selection, width, sameID
+    }
+
+    @Test(arguments: DropInterruption.allCases)
+    func delayedDropCannotCrossAWindowSelectionOrSession(_ interruption: DropInterruption) async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        let item = iOSTestFixtures.secureNote(id: "old", name: "Config", notes: "K=1\nK=2")
+        harness.engine.storedItems = [item]
+        try await signIn(harness)
+        let store = harness.store
+        let nextItemNumber = harness.engine.nextItemNumber
+        let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        model.openVaultItemId = item.id
+        model.openItemDetail(id: item.id)
+        let input = iOSVaultInput(store: store, model: model, compact: false, search: iOSVariableSearch())
+        let file = harness.tempDir.appendingPathComponent(".env")
+        try Data(document.utf8).write(to: file)
+        typealias Reply = @Sendable (URL?, Bool, (any Error)?) -> Void
+        let (replies, pending) = AsyncStream<Reply>.makeStream()
+        let delayed = NSItemProvider()
+        delayed.suggestedName = ".env"
+        delayed.registerFileRepresentation(forTypeIdentifier: UTType.data.identifier, visibility: .all) { reply in
+            pending.yield(reply)
+            pending.finish()
+            return Progress(totalUnitCount: 1)
+        }
+        let flow = try #require(input.drop([delayed], owner: .vault))
+        defer { flow.close() }
+        let task = try #require(flow.operation)
+        var iterator = replies.makeAsyncIterator()
+        let response = await iterator.next()
+        let reply = try #require(response)
+        #expect(flow.isLoading)
+        var replacement: iOSEnvironmentImport?
+        defer { replacement?.close() }
+        switch interruption {
+        case .stop:
+            flow.cancelLoad(flow.request)
+            flow.close()
+        case .dismiss:
+            flow.presentation.wrappedValue = nil
+        case .leaveWindow:
+            flow.leaveVault()
+        case .newerImport:
+            flow.close()
+            let other = try #require(input.paste(owner: .vault) { [provider(Data("NEW=untouched".utf8))] })
+            replacement = other
+            let newerLoad = try #require(other.operation)
+            await newerLoad.value
+        case .lock:
+            try await store.lock()
+            try await store.unlockWithPassword(harness.engine.expectedMasterPassword)
+        case .signOut:
+            try await store.signOut()
+        case .replaceAccount:
+            try await signIn(harness, email: "another@example.invalid")
+        case .selection:
+            model.openVaultItemId = nil
+            model.openVaultItemId = item.id
+        case .width:
+            model.hideItemDetail(id: item.id, store: store)
+        case .sameID:
+            harness.engine.storedItems[0].notes = "K=3\nK=4"
+            try store.reloadItemsFromSharedStorage()
+        }
+        reply(file, false, nil)
+        await task.value
+        #expect(flow.source == nil)
+        #expect(flow.mode.draft.notes.isEmpty)
+        #expect(!flow.isCurrent)
+        #expect(model.presentedEditorMode?.draft === replacement?.mode.draft)
+        if let replacement {
+            let untouched = replacement.source?.text == "NEW=untouched"
+            #expect(untouched)
+        }
+        #expect(harness.engine.nextItemNumber == nextItemNumber)
+        #expect(harness.engine.storedItems.map(\.id) == (interruption == .signOut ? [] : [item.id]))
+        #expect(harness.pasteboard.string == nil)
     }
 }

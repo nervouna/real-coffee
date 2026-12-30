@@ -30,12 +30,15 @@ final class iOSEnvironmentImport {
     let mode: ItemEditorMode
     private let store: VaultStore
     private let model: VaultSplitViewModel
+    private let selection: iOSVaultSelection
     private let initialFolderID: String?
     private var phase = Phase.idle
     private(set) var request = UUID()
     private(set) var failure: Failure?
     private(set) var source: iOSEnvironmentSource?
-    @ObservationIgnored private var operation: Task<Void, Never>?
+    @ObservationIgnored private(set) var operation: Task<Void, Never>?
+    @ObservationIgnored private var providerProgress: Progress?
+    @ObservationIgnored var owner: iOSImportWindow.Owner?
 
     init?(store: VaultStore, model: VaultSplitViewModel) {
         guard store.status == .unlocked, model.presentedEditorMode == nil, !model.isNewFolderSheetPresented else {
@@ -43,6 +46,7 @@ final class iOSEnvironmentImport {
         }
         self.store = store
         self.model = model
+        selection = iOSVaultSelection(store: store, model: model)
         initialFolderID = Self.currentFolderID(store: store, model: model)
         mode = ItemEditorMode(
             id: Self.editorPrefix + UUID().uuidString,
@@ -56,6 +60,7 @@ final class iOSEnvironmentImport {
 
     deinit {
         operation?.cancel()
+        providerProgress?.cancel()
     }
 
     static func isImport(_ mode: ItemEditorMode?) -> Bool {
@@ -87,6 +92,7 @@ final class iOSEnvironmentImport {
     var isCurrent: Bool {
         phase != .closed && model.presentedEditorMode?.draft === mode.draft && mode.draft.cipherType == .secureNote
             && mode.draft.state(for: mode.access, in: store) == .current
+            && (phase == .editing || (owner?.isCurrent != false && selection.isCurrent(store: store, model: model)))
     }
 
     var isLoading: Bool { phase == .loading }
@@ -144,25 +150,63 @@ final class iOSEnvironmentImport {
             reset(.paste)
             return nil
         }
-        return load(token) {
-            let (stream, response) = AsyncStream<Result<Data, Failure>>.makeStream(
-                bufferingPolicy: .bufferingOldest(1)
-            )
-            let progress = provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { bytes, error in
+        return loadProvider(token, failure: .paste) { response, task in
+            provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { bytes, error in
                 defer { response.finish() }
-                guard let bytes, error == nil else { return }
+                guard !task.isCancelled, let bytes, error == nil else { return }
                 guard bytes.count <= EnvironmentImportPolicy.maximumUTF8Bytes else {
                     response.yield(.failure(.size))
                     return
                 }
                 response.yield(.success(bytes))
             }
+        }
+    }
+
+    static func dropType(for providers: [NSItemProvider]) -> UTType? {
+        guard providers.count == 1, let provider = providers.first, provider.preferredPresentationStyle != .inline
+        else { return nil }
+        let types = provider.registeredContentTypes
+        guard !types.contains(where: { $0.conforms(to: .directory) }),
+              let type = types.first(where: { $0.conforms(to: .data) && !$0.conforms(to: .url) }),
+              type == .data || type.conforms(to: .text) || type.isDynamic
+        else { return nil }
+        if type == .data || type.isDynamic { return type }
+        let isFile = provider.suggestedName?.isEmpty == false || provider.preferredPresentationStyle == .attachment
+            || types.contains(.fileURL) || !provider.registeredTypeIdentifiers(fileOptions: .openInPlace).isEmpty
+        return isFile ? type : nil
+    }
+
+    func drop(_ providers: [NSItemProvider], request token: UUID) -> Task<Void, Never>? {
+        guard accepts(token, in: .idle), let type = Self.dropType(for: providers), let provider = providers.first
+        else { return nil }
+        return loadProvider(token, failure: .file) { response, task in
+            provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
+                defer { response.finish() }
+                guard !task.isCancelled, let url, error == nil else { return }
+                do {
+                    let bytes = try iOSEnvironmentFileReader.readCopy(url)
+                    response.yield(.success(bytes))
+                } catch {
+                    response.yield(.failure(error as? Failure ?? .file))
+                }
+            }
+        }
+    }
+
+    private func loadProvider(
+        _ token: UUID,
+        failure: Failure,
+        start: (AsyncStream<Result<Data, Failure>>.Continuation, Task<Void, Never>) -> Progress
+    ) -> Task<Void, Never> {
+        let (stream, response) = AsyncStream<Result<Data, Failure>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let task = load(token) {
             var iterator = stream.makeAsyncIterator()
-            let result = await iterator.next()
-            if Task.isCancelled { progress.cancel() }
-            guard let result else { throw Failure.paste }
+            guard let result = await iterator.next() else { throw failure }
             return try result.get()
         }
+        providerProgress = start(response, task)
+        return task
     }
 
     private func load(_ token: UUID, read: @escaping @MainActor () async throws -> Data) -> Task<Void, Never> {
@@ -204,16 +248,31 @@ final class iOSEnvironmentImport {
         source = iOSEnvironmentSource(store: store, mode: mode)
         phase = .editing
         operation = nil
+        providerProgress = nil
+    }
+
+    func leaveVault() {
+        if isPicking || isLoading { close() }
+    }
+
+    func vaultDisappeared() {
+        if isLoading { close() }
+    }
+
+    func chooserDisappeared() {
+        if !isPicking, source == nil { close() }
     }
 
     func cancelLoad(_ token: UUID) {
         guard accepts(token, in: .loading) else { return }
         operation?.cancel()
+        providerProgress?.cancel()
         reset()
     }
 
     private func reset(_ error: Failure? = nil) {
         operation = nil
+        providerProgress = nil
         request = UUID()
         failure = error
         phase = .idle
@@ -224,6 +283,8 @@ final class iOSEnvironmentImport {
         phase = .closed
         operation?.cancel()
         operation = nil
+        providerProgress?.cancel()
+        providerProgress = nil
         source?.close()
         source = nil
         if model.presentedEditorMode?.draft === mode.draft {
