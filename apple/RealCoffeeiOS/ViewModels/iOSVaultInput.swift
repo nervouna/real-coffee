@@ -6,12 +6,14 @@ import SwiftUI
 struct iOSVaultSelection {
     private let session: UInt64
     private let reveal: Int
+    private let environmentFilter: UInt64?
     private let version: VaultStore.ItemVersion?
     private let approval: VaultStore.ItemVersion?
 
     init(store: VaultStore, model: VaultSplitViewModel) {
         session = store.sessionEpoch
         reveal = model.detailRevealEpoch
+        environmentFilter = model.selectedSection == .environments ? model.sidebarSelectionGeneration : nil
         version = model.openVaultItemId.flatMap { store.itemVersion(for: $0) }
         approval = model.openVaultItemId.flatMap { store.repromptVersion(for: $0) }
     }
@@ -19,6 +21,9 @@ struct iOSVaultSelection {
     func isCurrent(store: VaultStore, model: VaultSplitViewModel) -> Bool {
         guard store.status == .unlocked, store.sessionEpoch == session, model.detailRevealEpoch == reveal else {
             return false
+        }
+        if model.selectedSection == .environments || environmentFilter != nil {
+            guard environmentFilter == model.sidebarSelectionGeneration else { return false }
         }
         guard let id = model.openVaultItemId else { return version == nil }
         guard let version, store.itemVersion(for: id) == version,

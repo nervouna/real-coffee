@@ -823,6 +823,148 @@ struct iOSEnvironmentImportTests {
         return provider
     }
 
+    enum Origin: Sendable, CaseIterable {
+        case existing, paste, picker, drop
+    }
+
+    @Test(arguments: [true, false], Origin.allCases)
+    func bothVaultCategoriesRoundTripTheDesktopDocumentThroughTheMobileEditor(
+        compact: Bool, origin: Origin
+    ) async throws {
+        let text = "\u{FEFF}# header\r\n\r\nexport KEY = \"茶\r\n${HOST}\" # tail\r\nEMPTY=\r\nKEY='e\u{301}#='"
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        if origin == .existing {
+            harness.engine.storedItems = [iOSTestFixtures.secureNote(id: "old", name: "Project", notes: text)]
+        }
+        try await signIn(harness)
+        model.hidesEmptyCategories = false
+        model.selectVaultSection(.environments, store: store)
+        let bytes = Data(text.utf8)
+        let file = harness.tempDir.appendingPathComponent(".env.local")
+        if origin != .existing {
+            #expect(model.filteredItems(in: store).isEmpty)
+            let input = iOSVaultInput(store: store, model: model, compact: compact, search: iOSVariableSearch())
+            let session: iOSEnvironmentImport
+            if origin == .paste {
+                let pasted = provider(bytes)
+                session = try #require(input.paste(owner: .vault) { [pasted] })
+            } else {
+                try bytes.write(to: file)
+                if origin == .picker {
+                    session = try #require(input.beginImport())
+                    try #require(session.chooseFile(session.request))
+                    let reader = FileAccess().reader()
+                    try #require(session.receive(.success([file]), request: session.request, reader: reader) != nil)
+                } else {
+                    session = try #require(input.drop([fileProvider(file)], owner: .vault))
+                }
+            }
+            defer { session.close() }
+            let load = try #require(session.operation)
+            await load.value
+            let source = try #require(session.source)
+            session.mode.draft.name = "Project"
+            #expect(model.count(for: .environments, in: store) == 0)
+            let save = try #require(source.submit(onSaved: { saved in
+                session.close()
+                model.selectSavedVaultItem(saved, compact: compact, store: store)
+            }, dismiss: {}))
+            await save.value
+            #expect(model.selectedItemId == store.items.first?.id)
+            #expect(model.compactVaultPath.isEmpty == compact)
+        }
+        #expect(harness.engine.storedItems.count == 1)
+        let id = try #require(store.items.first?.id)
+        try await store.sync()
+
+        func open(_ section: VaultSidebarSection) throws -> iOSEnvironmentActions {
+            model.selectVaultSection(section, store: store)
+            let displayed = model.filteredItems(in: store)
+            #expect(displayed.map(\.id) == [id])
+            #expect(model.count(for: .secureNotes, in: store) == 1)
+            #expect(model.count(for: .environments, in: store) == 1)
+            let list = iOSVaultNavigation(store: store, model: model, displayed: displayed)
+            if compact {
+                list.compactPath.wrappedValue = [id]
+            } else {
+                list.selection.wrappedValue = id
+            }
+            model.keepVaultItemDetailSelected(id: id, isVisible: true, store: store)
+            let detail = try #require(iOSDetailAccess(
+                store: store, splitViewModel: model, itemId: id, showsVaultItem: true
+            ))
+            guard case .environment(let note) = detail.notesContent() else { throw POSIXError(.EINVAL) }
+            return iOSEnvironmentActions(note: note, access: detail, clipboardBanner: ClipboardBannerController())
+        }
+
+        func verify(_ expected: String, in section: VaultSidebarSection) throws -> iOSEnvironmentActions {
+            let before = harness.engine.localChangeCount()
+            let exact = store.publishedItem(for: id)?.notes?.utf8.elementsEqual(expected.utf8) == true
+            #expect(exact)
+            let actions = try open(section)
+            #expect(actions.rows().map(\.id) == [3, 5, 6])
+            #expect(actions.rows().allSatisfy { $0.value == nil })
+            let matches = actions.rows(matching: "key")
+            #expect(matches.map(\.id) == [3, 6])
+            let last = try #require(matches.last)
+            let menu = actions.handlers(for: last)
+            menu.toggleReveal?()
+            let revealed = actions.rows().filter { $0.value != nil }.map(\.id)
+            #expect(revealed == [6])
+            menu.copy()
+            let copied = harness.pasteboard.string == "e\u{301}#="
+            #expect(copied)
+            actions.clipboardBanner.clearClipboardNow(store: store)
+            let flow = iOSEnvironmentExport()
+            let request = try #require(flow.stage(actions))
+            flow.confirm(request)
+            let document = try #require(flow.document)
+            let transferred = try document.contents().elementsEqual(expected.utf8)
+            #expect(transferred)
+            flow.cancel(request)
+            #expect(harness.pasteboard.string == nil)
+            #expect(harness.engine.localChangeCount() == before)
+            return actions
+        }
+
+        let notes = try verify(text, in: .secureNotes)
+        let actions = try verify(text, in: .environments)
+        #expect(!notes.isAvailable)
+        let source = try #require(iOSEnvironmentSource(detail: actions.access, editing: true))
+        defer { source.close() }
+        let editor = iOSEnvironmentTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 400), textContainer: nil)
+        editor.attach(to: source)
+        await editor.highlighting?.value
+        editor.layoutIfNeeded()
+        #expect(editor.notices.text == "Line 6 repeats a variable name.")
+        let manager = try #require(editor.textLayoutManager)
+        let start = try #require(manager.textContentManager?.documentRange.location)
+        var highlighted = false
+        manager.enumerateRenderingAttributes(from: start, reverse: false) { _, attributes, _ in
+            if attributes[.foregroundColor] as? UIColor == .systemBlue { highlighted = true }
+            return true
+        }
+        #expect(highlighted)
+        let range = (text as NSString).range(of: "茶")
+        editor.textStorage.replaceCharacters(in: range, with: "changed")
+        editor.textViewDidChange(editor)
+        await editor.highlighting?.value
+        let save = try #require(source.submit(onSaved: nil, dismiss: {}))
+        await save.value
+        #expect(!actions.isAvailable)
+        try await store.sync()
+        let edited = text.replacingOccurrences(of: "茶", with: "changed")
+        _ = try verify(edited, in: .secureNotes)
+        _ = try verify(edited, in: .environments)
+        if origin == .picker || origin == .drop {
+            let unchanged = try Data(contentsOf: file) == bytes
+            #expect(unchanged)
+        }
+    }
+
     @Test(arguments: [true, false])
     func oneDroppedCopyOpensThePickerDraftWithoutChangingTheOriginal(compact: Bool) async throws {
         let harness = iOSTestStoreHarness.make()

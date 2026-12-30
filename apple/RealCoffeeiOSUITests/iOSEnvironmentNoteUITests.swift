@@ -185,6 +185,21 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         try assertNoConfigurationSwipeCopy()
     }
 
+    func testProtectedEnvironmentHasNoCountOrSwipeCopyInEnvironments() throws {
+        app.launchArguments.append("-rcEnvironmentReprompt")
+        app.launch()
+        let plain = row("Fixture Note")
+        let filters = app.scrollViews["categoryFilterBar"]
+        XCTAssertTrue(filters.waitForExistence(timeout: 20))
+        filters.swipeLeft()
+        let environments = filters.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Environments'")).element
+        XCTAssertTrue(environments.isHittable)
+        environments.tap()
+        XCTAssertTrue(plain.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(row("Workspace").staticTexts["3 variables"].exists)
+        try assertNoConfigurationSwipeCopy()
+    }
+
     func testOrdinaryNoteStillOffersSwipeCopy() {
         app.launch()
         row("Fixture Note").swipeLeft()

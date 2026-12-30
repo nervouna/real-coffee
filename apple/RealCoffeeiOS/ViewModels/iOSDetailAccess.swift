@@ -8,6 +8,15 @@ struct iOSDetailAccess {
     let scope: VaultDetailAccess
     private let showsVaultItem: Bool
 
+    static func itemForDisplay(
+        _ id: String, openedAt version: VaultStore.ItemVersion?, store: VaultStore
+    ) -> FfiVaultItem? {
+        guard let version, version.itemId.utf8.elementsEqual(id.utf8), store.isCurrentSession(of: version) else {
+            return nil
+        }
+        return store.publishedItem(for: id)
+    }
+
     init?(store: VaultStore, splitViewModel: VaultSplitViewModel, item: FfiVaultItem, showsVaultItem: Bool) {
         guard store.itemVersion(matching: item) != nil else { return nil }
         self.init(store: store, splitViewModel: splitViewModel, itemId: item.id, showsVaultItem: showsVaultItem)

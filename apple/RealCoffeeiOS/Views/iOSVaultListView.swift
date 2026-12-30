@@ -112,6 +112,9 @@ struct iOSVaultListView: View {
                 environmentImport?.close()
                 environmentImport = nil
             }
+            .onChange(of: splitViewModel.visibleVaultItemId, initial: true) {
+                splitViewModel.closeExpiredVaultItem(store: store)
+            }
             .onChange(of: horizontalSizeClass) {
                 guard selectedTab == .vault else { return }
                 cancelPendingInput()
@@ -137,21 +140,19 @@ struct iOSVaultListView: View {
     }
 
     private func selectSavedItem(_ saved: FfiVaultItem) {
-        if horizontalSizeClass == .regular {
-            splitViewModel.openVaultItemId = saved.id
-        } else {
-            splitViewModel.selectedItemId = saved.id
-        }
+        splitViewModel.selectSavedVaultItem(saved, compact: horizontalSizeClass != .regular, store: store)
     }
 
     @ViewBuilder
     private var navigation: some View {
+        let displayed = splitViewModel.filteredItems(in: store)
+        let list = iOSVaultNavigation(store: store, model: splitViewModel, displayed: displayed)
         if horizontalSizeClass == .regular {
             NavigationSplitView(columnVisibility: $columnVisibility) {
-                vaultList(selection: $splitViewModel.openVaultItemId)
+                vaultList(displayed, navigation: list)
                     .navigationSplitViewColumnWidth(min: 360, ideal: 384, max: 480)
             } detail: {
-                if let itemId = splitViewModel.openVaultItemId {
+                if let itemId = splitViewModel.visibleVaultItemId {
                     itemDetail(itemId: itemId)
                         .id(itemId)
                 } else {
@@ -160,11 +161,8 @@ struct iOSVaultListView: View {
             }
             .navigationSplitViewStyle(.balanced)
         } else {
-            NavigationStack(path: Binding(
-                get: { splitViewModel.compactVaultPath },
-                set: { splitViewModel.setCompactVaultPath($0, store: store) }
-            )) {
-                vaultList(selection: nil)
+            NavigationStack(path: list.compactPath) {
+                vaultList(displayed, navigation: list)
                     .navigationDestination(for: String.self) { itemId in
                         itemDetail(itemId: itemId)
                     }
@@ -184,8 +182,9 @@ struct iOSVaultListView: View {
 
     fileprivate static let listSpace = "vaultList"
 
-    private func vaultList(selection: Binding<String?>?) -> some View {
-        List(selection: selection) {
+    private func vaultList(_ displayed: [FfiVaultItem], navigation: iOSVaultNavigation) -> some View {
+        let selection = horizontalSizeClass == .regular ? navigation.selection : nil
+        return List(selection: selection) {
             Section {
                 categoryFilterBar
                     .measuringSectionMargin($filterBarSectionMargin)
@@ -203,7 +202,6 @@ struct iOSVaultListView: View {
                 }
             }
 
-            let displayed = splitViewModel.filteredItems(in: store)
             if displayed.isEmpty {
                 Section {
                     ContentUnavailableView(
@@ -221,18 +219,20 @@ struct iOSVaultListView: View {
             } else {
                 Section {
                     ForEach(displayed, id: \.id) { item in
-                        let version = store.itemVersion(for: item.id)
+                        let row = iOSVaultRowAppearance(item: item, store: store)
                         NavigationLink(value: item.id) {
-                            iOSVaultItemRow(store: store, item: item)
+                            iOSVaultItemRow(store: store, item: item, appearance: row)
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if let version {
-                                trailingSwipeActions(for: item, version: version)
+                            if let version = row.version {
+                                trailingSwipeActions(
+                                    for: item, version: version, offersCopy: row.offersCopy, navigation: navigation
+                                )
                             }
                         }
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                            if let version {
-                                leadingSwipeActions(for: item, version: version)
+                            if let version = row.version {
+                                leadingSwipeActions(for: item, version: version, navigation: navigation)
                             }
                         }
                     }
@@ -288,8 +288,9 @@ struct iOSVaultListView: View {
                     splitViewModel.newFolderName = targetName
                     await splitViewModel.createFolder(store: store)
                     if case .folder(let id) = splitViewModel.selectedSection {
-                        splitViewModel.selectedFolderId = id
-                        splitViewModel.selectedSection = .allItems
+                        if splitViewModel.selectedItemId == nil { splitViewModel.closeVaultItem(store: store) }
+                        splitViewModel.selectVaultFolder(id, store: store)
+                        splitViewModel.selectVaultSection(.allItems, store: store)
                     }
                 }
             }
@@ -320,6 +321,7 @@ struct iOSVaultListView: View {
         let selected = splitViewModel.selectedSection
         guard visibleChips.contains(where: { $0.section == selected }) else { return }
         Task { @MainActor in
+            guard splitViewModel.selectedSection == selected else { return }
             withAnimation {
                 proxy.scrollTo(selected, anchor: .center)
             }
@@ -336,7 +338,7 @@ struct iOSVaultListView: View {
                     let isSelected = splitViewModel.selectedSection == chip.section
                     let count = splitViewModel.count(for: chip.section, in: store)
                     Button {
-                        splitViewModel.selectedSection = chip.section
+                        splitViewModel.selectVaultSection(chip.section, store: store)
                         store.recordUserActivity()
                     } label: {
                         Label {
@@ -349,7 +351,7 @@ struct iOSVaultListView: View {
                                 }
                             }
                         } icon: {
-                            Image(systemName: chip.systemImage)
+                            iOSVaultIcon(systemImage: chip.systemImage)
                         }
                         .font(.subheadline.weight(.medium))
                         .padding(.horizontal, 12)
@@ -406,7 +408,7 @@ struct iOSVaultListView: View {
     private var folderFilterMenu: some View {
         Menu {
             Button {
-                splitViewModel.selectedFolderId = nil
+                splitViewModel.selectVaultFolder(nil, store: store)
                 store.recordUserActivity()
             } label: {
                 if splitViewModel.selectedFolderId == nil {
@@ -420,7 +422,7 @@ struct iOSVaultListView: View {
                 Divider()
                 ForEach(store.folders, id: \.id) { folder in
                     Button {
-                        splitViewModel.selectedFolderId = folder.id
+                        splitViewModel.selectVaultFolder(folder.id, store: store)
                         store.recordUserActivity()
                     } label: {
                         if splitViewModel.selectedFolderId == folder.id {
@@ -501,34 +503,37 @@ struct iOSVaultListView: View {
     }
 
     @ViewBuilder
-    private func trailingSwipeActions(for item: FfiVaultItem, version: VaultStore.ItemVersion) -> some View {
+    private func trailingSwipeActions(
+        for item: FfiVaultItem, version: VaultStore.ItemVersion, offersCopy: Bool, navigation: iOSVaultNavigation
+    ) -> some View {
         if item.deletedDate != nil {
             let generation = store.confirmedTrashGeneration(for: version)
             Button("Delete") {
-                guard let generation, store.confirmedTrashGeneration(for: version) == generation else { return }
+                guard let generation, store.confirmedTrashGeneration(for: version) == generation,
+                      navigation.currentItem(for: version) != nil else { return }
                 deletion.stage(item, in: store)
             }
             .disabled(generation == nil)
             .tint(.red)
             Button("Restore") {
                 Task {
-                    guard let current = currentItem(for: version) else { return }
+                    guard let current = navigation.currentItem(for: version) else { return }
                     await splitViewModel.restore(id: current.id, store: store)
                 }
             }
             .tint(.blue)
         } else {
             Button {
-                guard let current = currentItem(for: version) else { return }
+                guard let current = navigation.currentItem(for: version) else { return }
                 splitViewModel.requestTrash(current, from: .list, store: store)
             } label: {
                 Label("Trash", systemImage: "trash")
             }
             .tint(.red)
 
-            if iOSVaultRowAppearance.quickSecret(for: item) != nil {
+            if offersCopy {
                 Button {
-                    guard let current = currentItem(for: version),
+                    guard let current = navigation.currentItem(for: version),
                           let secret = iOSVaultRowAppearance.quickSecret(for: current)
                     else { return }
                     clipboardBanner.copySensitive(
@@ -546,11 +551,13 @@ struct iOSVaultListView: View {
     }
 
     @ViewBuilder
-    private func leadingSwipeActions(for item: FfiVaultItem, version: VaultStore.ItemVersion) -> some View {
+    private func leadingSwipeActions(
+        for item: FfiVaultItem, version: VaultStore.ItemVersion, navigation: iOSVaultNavigation
+    ) -> some View {
         if item.deletedDate == nil {
             Button {
                 Task {
-                    guard let current = currentItem(for: version) else { return }
+                    guard let current = navigation.currentItem(for: version) else { return }
                     await splitViewModel.toggleFavorite(current, store: store)
                 }
             } label: {
@@ -561,9 +568,9 @@ struct iOSVaultListView: View {
             }
             .tint(.yellow)
 
-            if item.login?.username?.isEmpty == false {
+            if item.cipherType == .login, item.login?.username?.isEmpty == false {
                 Button {
-                    guard let current = currentItem(for: version),
+                    guard let current = navigation.currentItem(for: version),
                           let username = current.login?.username, !username.isEmpty
                     else { return }
                     clipboardBanner.copySensitive(
@@ -579,27 +586,43 @@ struct iOSVaultListView: View {
             }
         }
     }
+}
 
-    private func currentItem(for version: VaultStore.ItemVersion) -> FfiVaultItem? {
-        guard store.itemVersion(for: version.itemId) == version else { return nil }
-        return store.publishedItem(for: version.itemId)
+private struct iOSVaultIcon: View {
+    let systemImage: String
+
+    var body: some View {
+        if systemImage == iOSVaultCategories.environmentSymbol {
+            Image(systemName: "doc")
+                .overlay {
+                    Image(systemName: systemImage)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(.horizontal, 1)
+                        .offset(y: 1)
+                        .accessibilityHidden(true)
+                }
+        } else {
+            Image(systemName: systemImage)
+        }
     }
 }
 
 private struct iOSVaultItemRow: View {
     let store: VaultStore
     let item: FfiVaultItem
+    let appearance: iOSVaultRowAppearance
 
     var body: some View {
         HStack(spacing: 12) {
-            iOSVaultItemIcon(store: store, item: item)
+            icon
                 .font(.title3)
                 .foregroundStyle(.tint)
                 .frame(width: 28)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(iOSVaultRowAppearance.typeLabel(of: item))
 
-            VaultRowLabel(item: item, subtitle: subtitle, subtitleStyle: .secondary)
+            VaultRowLabel(item: item, subtitle: appearance.subtitle, subtitleStyle: .secondary)
                 .font(.body)
 
             Spacer()
@@ -620,8 +643,13 @@ private struct iOSVaultItemRow: View {
         return !totp.isEmpty
     }
 
-    private var subtitle: String? {
-        iOSVaultRowAppearance.subtitle(of: item)
+    @ViewBuilder
+    private var icon: some View {
+        if appearance.systemImage == iOSVaultCategories.environmentSymbol {
+            iOSVaultIcon(systemImage: appearance.systemImage)
+        } else {
+            iOSVaultItemIcon(store: store, item: item)
+        }
     }
 }
 
