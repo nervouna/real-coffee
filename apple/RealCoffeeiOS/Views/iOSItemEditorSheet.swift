@@ -9,6 +9,7 @@ struct iOSItemEditorSheet: View {
     @State private var showsDetails = false
     @State private var source: iOSEnvironmentSource
     private let startsWithSource: Bool
+    private let importsEnvironment: Bool
     var onSaved: ((FfiVaultItem) -> Void)?
     @Environment(\.dismiss) private var dismiss
 
@@ -24,7 +25,9 @@ struct iOSItemEditorSheet: View {
         mode.draft.bind(to: store)
         self.viewModel = Self.makeViewModel(mode: mode, initialFolderId: initialFolderId)
         self.onSaved = onSaved
-        startsWithSource = source != nil
+        let isImport = iOSEnvironmentImport.isImport(mode)
+        importsEnvironment = isImport
+        startsWithSource = source != nil && !isImport
         _source = State(initialValue: source ?? iOSEnvironmentSource(store: store, mode: mode))
     }
 
@@ -178,7 +181,7 @@ struct iOSItemEditorSheet: View {
                     .foregroundStyle(.orange)
             }
             Section("General") {
-                if !viewModel.isEditing && !viewModel.isApiCredential {
+                if !viewModel.isEditing && !viewModel.isApiCredential && !importsEnvironment {
                     Picker("Type", selection: $viewModel.cipherType) {
                         Text("Login").tag(FfiCipherType.login)
                         Text("Card").tag(FfiCipherType.card)
@@ -221,6 +224,11 @@ struct iOSItemEditorSheet: View {
             if !startsWithSource {
                 Section("Notes") {
                     if viewModel.cipherType == .secureNote {
+                        if importsEnvironment, !source.expandsNotes, analyzeDotenv(source: viewModel.notes).kind != .complete {
+                            Text("Correct the assignments to use environment features, or save the text as an ordinary Secure Note.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
                         if !source.expandsNotes, source.text != nil {
                             iOSEnvironmentInput(source: source)
                                 .frame(minHeight: 172)
@@ -288,6 +296,7 @@ struct iOSItemEditorSheet: View {
     }
 
     private var navigationTitle: String {
+        if importsEnvironment { return "New Secure Note" }
         if viewModel.isEditing {
             return "Edit Item"
         }

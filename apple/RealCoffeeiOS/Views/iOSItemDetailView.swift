@@ -121,6 +121,7 @@ struct iOSItemDetailView: View {
     @State private var trashRequest: DetailTrashConfirmation?
     @State private var deletion = PermanentDeletion()
     @State private var environmentNote: EnvironmentNote?
+    @State private var environmentExport = iOSEnvironmentExport()
 
     private var store: VaultStore { access.store }
     private var splitViewModel: VaultSplitViewModel { access.splitViewModel }
@@ -169,6 +170,7 @@ struct iOSItemDetailView: View {
                     if access.canReadFields {
                         Button {
                             guard access.canReadFields, editorMode == nil, source == nil else { return }
+                            environmentExport.close()
                             if let document = iOSEnvironmentSource(detail: access, editing: true) {
                                 source = document
                             } else {
@@ -195,6 +197,7 @@ struct iOSItemDetailView: View {
         }
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .detail, detailRequest: $trashRequest)
         .modifier(PermanentDeletionDialog(deletion: deletion, store: store, splitViewModel: splitViewModel))
+        .modifier(iOSEnvironmentExportDialog(export: environmentExport))
     }
 
     private var favoriteButton: some View {
@@ -221,10 +224,17 @@ struct iOSItemDetailView: View {
                 if actions.isAvailable {
                     Button("View Source", systemImage: "doc.text.magnifyingglass") {
                         guard actions.isAvailable, editorMode == nil, source == nil else { return }
+                        environmentExport.close()
                         source = iOSEnvironmentSource(detail: access, editing: false)
                     }
                     Button("Copy All", systemImage: "doc.on.doc") {
                         actions.copy(.all)
+                    }
+                    if actions.canExport {
+                        Button("Export .env", systemImage: "square.and.arrow.up") {
+                            guard editorMode == nil, source == nil else { return }
+                            environmentExport.stage(actions)
+                        }
                     }
                 }
             }
