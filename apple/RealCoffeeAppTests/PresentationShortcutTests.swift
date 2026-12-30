@@ -118,11 +118,12 @@ struct PresentationShortcutTests {
         let target = MenuTarget(menu: fixture.menu)
         for action in [VaultPresentationAction.reveal, .largeType] {
             let shortcut = action.shortcut
+            let letter = String(shortcut.key.character)
             let item = menu.addItem(
                 withTitle: action.title(), action: #selector(MenuTarget.performShortcut(_:)),
-                keyEquivalent: String(shortcut.key.character)
+                keyEquivalent: shortcut.modifiers.contains(.shift) ? letter.uppercased() : letter
             )
-            item.keyEquivalentModifierMask = shortcut.modifiers.contains(.shift) ? [.command, .shift] : [.command]
+            item.keyEquivalentModifierMask = shortcut.modifiers.contains(.command) ? .command : []
             item.target = target
             item.representedObject = action
             item.isEnabled = true
