@@ -11,6 +11,7 @@ struct iOSItemDetailContainerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var isVisible = false
     @State private var editorMode: ItemEditorMode?
+    @State private var source: iOSEnvironmentSource?
 
     private var editorBinding: Binding<ItemEditorMode?> {
         Binding(
@@ -41,7 +42,8 @@ struct iOSItemDetailContainerView: View {
                     access: access,
                     clipboardBanner: clipboardBanner,
                     item: item,
-                    editorMode: editorBinding
+                    editorMode: editorBinding,
+                    source: $source
                 )
                 .environment(\.vaultDetailAccess, access.scope)
                 .id(access.scope.target)
@@ -55,6 +57,10 @@ struct iOSItemDetailContainerView: View {
         }
         .sheet(item: editorBinding, onDismiss: closeIfMissing) { mode in
             iOSItemEditorSheet(store: store, mode: mode)
+                .id(ObjectIdentifier(mode.draft))
+        }
+        .fullScreenCover(item: $source, onDismiss: closeIfMissing) { document in
+            iOSEnvironmentSourceSheet(source: document)
         }
         .onAppear {
             isVisible = true
@@ -68,7 +74,7 @@ struct iOSItemDetailContainerView: View {
         }
         .onDisappear {
             isVisible = false
-            guard editorMode == nil else { return }
+            guard editorMode == nil, source == nil else { return }
             if showsVaultItem {
                 splitViewModel.hideItemDetail(id: itemId, store: store)
             } else {
@@ -87,7 +93,7 @@ struct iOSItemDetailContainerView: View {
     }
 
     private func closeIfMissing() {
-        guard editorMode == nil, currentItem == nil else { return }
+        guard editorMode == nil, source == nil, currentItem == nil else { return }
         if showsVaultItem {
             guard splitViewModel.openVaultItemId?.utf8.elementsEqual(itemId.utf8) == true else { return }
             splitViewModel.closeVaultItem(store: store)
@@ -110,6 +116,7 @@ struct iOSItemDetailView: View {
     let clipboardBanner: ClipboardBannerController
     let item: FfiVaultItem
     @Binding var editorMode: ItemEditorMode?
+    @Binding var source: iOSEnvironmentSource?
     @State private var showsBarTitle = false
     @State private var trashRequest: DetailTrashConfirmation?
     @State private var deletion = PermanentDeletion()
@@ -161,8 +168,12 @@ struct iOSItemDetailView: View {
                     favoriteButton
                     if access.canReadFields {
                         Button {
-                            guard access.canReadFields else { return }
-                            editorMode = .edit(item, access: access.scope)
+                            guard access.canReadFields, editorMode == nil, source == nil else { return }
+                            if let document = iOSEnvironmentSource(detail: access, editing: true) {
+                                source = document
+                            } else {
+                                editorMode = .edit(item, access: access.scope)
+                            }
                         } label: {
                             Image(systemName: "pencil")
                         }
@@ -208,6 +219,10 @@ struct iOSItemDetailView: View {
             if let environmentNote {
                 let actions = variableActions(environmentNote)
                 if actions.isAvailable {
+                    Button("View Source", systemImage: "doc.text.magnifyingglass") {
+                        guard actions.isAvailable, editorMode == nil, source == nil else { return }
+                        source = iOSEnvironmentSource(detail: access, editing: false)
+                    }
                     Button("Copy All", systemImage: "doc.on.doc") {
                         actions.copy(.all)
                     }

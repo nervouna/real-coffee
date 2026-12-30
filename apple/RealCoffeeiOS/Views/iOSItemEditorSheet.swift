@@ -6,6 +6,10 @@ struct iOSItemEditorSheet: View {
     @Bindable private var viewModel: ItemEditorViewModel
     private let access: VaultDetailAccess?
     @State private var isGeneratorPresented = false
+    @State private var showsDetails = false
+    @State private var expandsNotes = false
+    @State private var source: iOSEnvironmentSource
+    private let startsWithSource: Bool
     var onSaved: ((FfiVaultItem) -> Void)?
     @Environment(\.dismiss) private var dismiss
 
@@ -13,6 +17,7 @@ struct iOSItemEditorSheet: View {
         store: VaultStore,
         mode: ItemEditorMode,
         initialFolderId: String? = nil,
+        source: iOSEnvironmentSource? = nil,
         onSaved: ((FfiVaultItem) -> Void)? = nil
     ) {
         self.store = store
@@ -20,6 +25,8 @@ struct iOSItemEditorSheet: View {
         mode.draft.bind(to: store)
         self.viewModel = Self.makeViewModel(mode: mode, initialFolderId: initialFolderId)
         self.onSaved = onSaved
+        startsWithSource = source != nil
+        _source = State(initialValue: source ?? iOSEnvironmentSource(store: store, mode: mode))
     }
 
     static func makeViewModel(mode: ItemEditorMode, initialFolderId: String?) -> ItemEditorViewModel {
@@ -31,15 +38,16 @@ struct iOSItemEditorSheet: View {
         viewModel.state(for: access, in: store)
     }
 
-    private func cancel() {
-        guard !viewModel.isClosed else { return }
-        viewModel.cancel()
-        dismiss()
+    private var cancelButton: some View {
+        Button("Cancel", role: .cancel) {
+            if source.cancel() { dismiss() }
+        }
+        .disabled(!source.canCancel)
     }
 
     var body: some View {
         ZStack {
-            if draftState.showsDraft {
+            if draftState.showsDraft && (!startsWithSource || draftState == .current) {
                 editor
             } else {
                 NavigationStack {
@@ -55,101 +63,184 @@ struct iOSItemEditorSheet: View {
                     }
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel", role: .cancel, action: cancel)
+                            cancelButton
                         }
                     }
                 }
             }
         }
+        .interactiveDismissDisabled(!source.canCancel)
         .onChange(of: draftState, initial: true) { _, state in
             if !state.showsDraft { isGeneratorPresented = false }
-            if state == .expired { cancel() }
+            if state != .current {
+                source.input?.detach()
+                showsDetails = false
+                expandsNotes = false
+            }
+            if state == .expired, !viewModel.isClosed {
+                source.close()
+                dismiss()
+            }
         }
         .onDisappear {
-            if !isGeneratorPresented { viewModel.cancel() }
+            if !isGeneratorPresented && !showsDetails && !expandsNotes { source.close() }
+        }
+    }
+
+    private func save() {
+        if viewModel.cipherType == .secureNote {
+            source.submit(onSaved: onSaved) { dismiss() }
+        } else {
+            viewModel.submitSave(access: access, store: store, onSaved: onSaved) { dismiss() }
         }
     }
 
     private var editor: some View {
         NavigationStack {
-            Form {
-                if let warning = draftState.warning {
-                    Text(warning)
-                        .foregroundStyle(.orange)
-                }
-                Section("General") {
-                    if !viewModel.isEditing && !viewModel.isApiCredential {
-                        Picker("Type", selection: $viewModel.cipherType) {
-                            Text("Login").tag(FfiCipherType.login)
-                            Text("Card").tag(FfiCipherType.card)
-                            Text("Identity").tag(FfiCipherType.identity)
-                            Text("Secure Note").tag(FfiCipherType.secureNote)
-                            Text("SSH Key").tag(FfiCipherType.sshKey)
+            Group {
+                if startsWithSource {
+                    VStack(spacing: 8) {
+                        iOSEnvironmentInput(source: source)
+                        if let error = viewModel.errorMessage {
+                            Text(error)
+                                .font(.callout)
+                                .foregroundStyle(.red)
                         }
                     }
-                    TextField("Name", text: $viewModel.name)
-                    Picker("Folder", selection: $viewModel.folderId) {
-                        Text("No Folder").tag(String?.none)
-                        ForEach(store.folders, id: \.id) { folder in
-                            Text(folder.name).tag(String?.some(folder.id))
-                        }
-                    }
-                    Toggle("Favorite", isOn: $viewModel.favorite)
-                    Toggle("Master password reprompt", isOn: $viewModel.reprompt)
-                }
-
-                switch viewModel.cipherType {
-                case .login where viewModel.isApiCredential:
-                    apiCredentialSection
-                case .login:
-                    loginSections
-                case .card:
-                    cardSection
-                case .identity:
-                    identitySections
-                case .sshKey:
-                    if !viewModel.isEditing {
-                        sshKeySection
-                    }
-                case .secureNote, .other:
-                    EmptyView()
-                }
-
-                customFieldsSection
-
-                Section("Notes") {
-                    TextEditor(text: $viewModel.notes)
-                        .frame(minHeight: 90)
-                }
-
-                if let errorMessage = viewModel.errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                    }
+                } else {
+                    form
                 }
             }
-            .disabled(viewModel.isSaving)
+            .disabled(viewModel.isSaving || source.submitting)
             .onChange(of: viewModel.editFingerprint) { _, _ in
                 store.recordUserActivity()
             }
-            .navigationTitle(navigationTitle)
+            .navigationTitle(startsWithSource ? "Edit Source" : navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", role: .cancel, action: cancel)
+                    cancelButton
+                }
+                if startsWithSource {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Details") {
+                            guard source.isEditable else { return }
+                            showsDetails = true
+                        }
+                        .disabled(!source.isEditable)
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        viewModel.submitSave(access: access, store: store, onSaved: onSaved) { dismiss() }
+                    Button("Save", action: save)
+                        .disabled(draftState != .current || viewModel.isSaving || source.submitting)
+                }
+            }
+            .sheet(isPresented: $showsDetails) {
+                NavigationStack {
+                    if source.isEditable {
+                        form
+                            .navigationTitle("Item Details")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Done") { showsDetails = false }
+                                }
+                            }
                     }
-                    .disabled(draftState != .current || viewModel.isSaving)
+                }
+            }
+            .fullScreenCover(isPresented: $expandsNotes) {
+                NavigationStack {
+                    if source.text != nil {
+                        iOSEnvironmentInput(source: source)
+                            .navigationTitle("Edit Source")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Done") { expandsNotes = false }
+                                }
+                            }
+                    }
                 }
             }
             .sheet(isPresented: $isGeneratorPresented) {
                 iOSGeneratorView(store: store) { generated in
                     viewModel.loginPassword = generated
+                }
+            }
+        }
+    }
+
+    private var form: some View {
+        Form {
+            if let warning = draftState.warning {
+                Text(warning)
+                    .foregroundStyle(.orange)
+            }
+            Section("General") {
+                if !viewModel.isEditing && !viewModel.isApiCredential {
+                    Picker("Type", selection: $viewModel.cipherType) {
+                        Text("Login").tag(FfiCipherType.login)
+                        Text("Card").tag(FfiCipherType.card)
+                        Text("Identity").tag(FfiCipherType.identity)
+                        Text("Secure Note").tag(FfiCipherType.secureNote)
+                        Text("SSH Key").tag(FfiCipherType.sshKey)
+                    }
+                }
+                TextField("Name", text: $viewModel.name)
+                    .accessibilityLabel("Name")
+                Picker("Folder", selection: $viewModel.folderId) {
+                    Text("No Folder").tag(String?.none)
+                    ForEach(store.folders, id: \.id) { folder in
+                        Text(folder.name).tag(String?.some(folder.id))
+                    }
+                }
+                Toggle("Favorite", isOn: $viewModel.favorite)
+                Toggle("Master password reprompt", isOn: $viewModel.reprompt)
+            }
+
+            switch viewModel.cipherType {
+            case .login where viewModel.isApiCredential:
+                apiCredentialSection
+            case .login:
+                loginSections
+            case .card:
+                cardSection
+            case .identity:
+                identitySections
+            case .sshKey:
+                if !viewModel.isEditing {
+                    sshKeySection
+                }
+            case .secureNote, .other:
+                EmptyView()
+            }
+
+            customFieldsSection
+
+            if !startsWithSource {
+                Section("Notes") {
+                    if viewModel.cipherType == .secureNote {
+                        if !expandsNotes, source.text != nil {
+                            iOSEnvironmentInput(source: source)
+                                .frame(minHeight: 172)
+                            Button("Edit Source") {
+                                guard source.isEditable else { return }
+                                expandsNotes = true
+                            }
+                        }
+                    } else {
+                        TextEditor(text: $viewModel.notes)
+                            .frame(minHeight: 90)
+                    }
+                }
+            }
+
+            if let errorMessage = viewModel.errorMessage {
+                Section {
+                    Text(errorMessage)
+                        .font(.callout)
+                        .foregroundStyle(.red)
                 }
             }
         }
