@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 @MainActor
 struct EnvironmentImportTests {
     @MainActor
-    private final class Fixture {
+    final class Fixture {
         let harness = TestStoreHarness.make()
         let model = VaultSplitViewModel()
         let state = VaultMenuState()
@@ -84,7 +84,7 @@ struct EnvironmentImportTests {
     }
 
     @MainActor
-    private final class ScopedEditMenu: NSObject {
+    final class ScopedEditMenu: NSObject {
         let menu = NSMenu(title: "Edit")
         private let window: NSWindow
 

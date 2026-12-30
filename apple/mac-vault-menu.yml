@@ -9,6 +9,7 @@ targets:
       - path: RealCoffeeAppTests/TestSupport.swift
       - path: RealCoffeeApp/ViewModels/ApiCredentialPresentation.swift
       - path: RealCoffeeApp/ViewModels/AuthViewModel.swift
+      - path: RealCoffeeApp/ViewModels/EnvironmentExport.swift
       - path: RealCoffeeApp/ViewModels/EnvironmentImport.swift
       - path: RealCoffeeApp/ViewModels/EnvironmentNote.swift
       - path: RealCoffeeApp/ViewModels/GeneratorViewModel.swift

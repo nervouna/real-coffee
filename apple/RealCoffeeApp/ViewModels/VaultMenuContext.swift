@@ -175,6 +175,7 @@ final class VaultPresentationState {
 
     @ObservationIgnored weak var menuState: VaultMenuState?
     @ObservationIgnored weak var largeTypePanel: NSWindow?
+    @ObservationIgnored weak var environmentExport: EnvironmentExport?
     var primary: VaultSplitViewModel.DetailTarget?
     var handoff: Handoff?
 
@@ -394,11 +395,23 @@ struct VaultMenuContext {
     }
 
     func mainWindowResigned() {
+        if model.presentation.environmentExport?.panel != nil {
+            model.retireInlinePresentation()
+            return
+        }
         if model.presentation.largeTypePanel != nil, model.largeTypePage(store: store) != nil { return }
         retirePresentation()
     }
 
     func otherWindowFocused(_ window: NSWindow) {
+        if let panel = model.presentation.environmentExport?.panel {
+            if window === panel {
+                model.retireInlinePresentation()
+            } else {
+                retirePresentation()
+            }
+            return
+        }
         if window !== model.presentation.largeTypePanel { retirePresentation() }
     }
 

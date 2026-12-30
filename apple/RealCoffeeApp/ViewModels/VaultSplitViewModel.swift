@@ -790,6 +790,13 @@ final class VaultSplitViewModel {
 
     func retirePresentation() {
         #if os(macOS)
+        presentation.environmentExport?.cancel()
+        #endif
+        retireInlinePresentation()
+    }
+
+    func retireInlinePresentation() {
+        #if os(macOS)
         presentation.reset()
         #endif
         inlineRevealSession = UUID()

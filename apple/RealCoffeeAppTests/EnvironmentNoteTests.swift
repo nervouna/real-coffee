@@ -542,6 +542,7 @@ struct EnvironmentNoteTests {
         let masked = initial.text
         let hidden = sensitive.allSatisfy { !masked.contains($0) }
         #expect(hidden, "[environment:mask]")
+        #expect(masked.contains("Export .env"))
         let showsMask = showsMaskedFields(initial.fields, variable: variable, sensitive: sensitive)
         #expect(showsMask, "[environment:mask]")
         let labelled = masked.contains("Hidden value") && masked.contains("View Source")
