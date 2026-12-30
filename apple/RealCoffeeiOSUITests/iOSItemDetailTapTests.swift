@@ -1,5 +1,36 @@
 import XCTest
 
+func boundVaultRow(
+    named name: String, in app: XCUIApplication
+) -> (cell: XCUIElement, frame: CGRect, titleFrame: CGRect)? {
+    let rows = app.cells.containing(.staticText, identifier: name)
+    XCTAssertTrue(rows.element.waitForExistence(timeout: 20))
+    let cells = rows.allElementsBoundByAccessibilityElement
+    guard cells.count == 1, let cell = cells.first else {
+        XCTFail("Expected one vault cell")
+        return nil
+    }
+    let titles = cell.staticTexts.matching(identifier: name).allElementsBoundByAccessibilityElement
+    guard titles.count == 1, let title = titles.first else {
+        XCTFail("Expected one title in the vault cell")
+        return nil
+    }
+    let frame = cell.frame
+    let titleFrame = title.frame
+    guard !frame.isEmpty, !titleFrame.isEmpty, app.frame.contains(frame), frame.contains(titleFrame) else {
+        XCTFail("Vault cell or title is outside its container")
+        return nil
+    }
+    XCTAssertTrue(cell.isHittable)
+    XCTAssertTrue(title.isHittable)
+    guard cell.exists, cell.isEnabled, title.exists, title.isEnabled, title.label == name,
+          cell.frame == frame, title.frame == titleFrame else {
+        XCTFail("Vault cell or title changed before input")
+        return nil
+    }
+    return (cell, frame, titleFrame)
+}
+
 final class iOSItemDetailTapTests: XCTestCase {
     private var app: XCUIApplication!
 
@@ -18,10 +49,15 @@ final class iOSItemDetailTapTests: XCTestCase {
     }
 
     private func selectItem(_ name: String) {
-        let row = app.cells.containing(.staticText, identifier: name).element
-        XCTAssertTrue(row.waitForExistence(timeout: 20))
-        XCTAssertTrue(row.isHittable)
-        row.tap()
+        guard let row = boundVaultRow(named: name, in: app) else { return }
+        let offset = CGVector(
+            dx: (row.titleFrame.midX - row.frame.minX) / row.frame.width,
+            dy: (row.titleFrame.midY - row.frame.minY) / row.frame.height
+        )
+        let target = row.cell.coordinate(withNormalizedOffset: offset)
+        let point = target.screenPoint
+        XCTAssertTrue(row.frame.contains(point) && row.titleFrame.contains(point))
+        target.tap()
         XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 10))
     }
 

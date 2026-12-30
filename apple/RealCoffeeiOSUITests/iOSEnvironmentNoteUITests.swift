@@ -122,11 +122,24 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
     }
 
     private func assertNoConfigurationSwipeCopy() throws {
-        let workspace = row("Workspace")
-        let middle = workspace.frame.midY
-        workspace.swipeLeft()
+        guard let row = boundVaultRow(named: "Workspace", in: app) else { return }
+        let start = row.cell.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
+        let end = start.withOffset(CGVector(dx: -row.frame.width / 2, dy: 0))
+        let middle = row.frame.midY
+        let from = start.screenPoint
+        let to = end.screenPoint
+        XCTAssertTrue(row.frame.contains(from) && row.frame.contains(to))
+        XCTAssertTrue(from.y == middle && to.y == middle)
+        XCTAssertTrue(from.x > row.frame.midX && to.x < row.frame.midX)
+        start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
         let targets = app.buttons.matching(identifier: "Trash").allElementsBoundByAccessibilityElement
-        let trash = try XCTUnwrap(targets.first { $0.frame.minY <= middle && $0.frame.maxY >= middle })
+        let matches = targets.filter { button in
+            let frame = button.frame
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            return frame.minY <= middle && frame.maxY >= middle && row.frame.contains(center)
+        }
+        XCTAssertEqual(matches.count, 1)
+        let trash = try XCTUnwrap(matches.first)
         XCTAssertTrue(trash.isHittable)
         XCTAssertFalse(app.buttons["Copy"].exists)
     }
