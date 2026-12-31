@@ -86,6 +86,7 @@ final class CommandWalkthroughUITests: XCTestCase {
 private enum TrialFailure: String, Error {
     case identity, focus, control, timeout, window, foreground, receipt, bounds, ambiguous, disabled, hidden
     case missing, sheet, name, changed, elapsed, expired, rowLabel, rowBounds, rowDuplicate, rowContainer
+    case table, hitPoint
 }
 
 @MainActor
@@ -201,6 +202,10 @@ private final class CommandTrial {
         let rowFrame = container.frame
         let labels = container.staticTexts.matching(NSPredicate(format: "value == %@", title))
         guard labels.firstMatch.waitForExistence(timeout: 5) else { throw TrialFailure.rowLabel }
+        if step == .trashOpened || step == .trashReopened {
+            try await selectOnlyTrashItem(at: step, row: container, labels: labels, receipt: receipt)
+            return
+        }
         let visible = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
         guard !visible.isEmpty else { throw TrialFailure.hidden }
         guard visible.count == 1, let element = visible.first else { throw TrialFailure.rowDuplicate }
@@ -214,6 +219,39 @@ private final class CommandTrial {
         }
         guard rowReceipt?.rowFrame == receipt.rowFrame else { throw TrialFailure.changed }
         element.click()
+    }
+
+    private func selectOnlyTrashItem(
+        at step: CommandStep, row: XCUIElement, labels: XCUIElementQuery, receipt: CommandReceipt
+    ) async throws {
+        let bounds = window.frame
+        let frame = row.frame
+        let tables = window.descendants(matching: .any).matching(NSPredicate(
+            format: "elementType IN %@", [XCUIElement.ElementType.table.rawValue, XCUIElement.ElementType.outline.rawValue] as NSArray
+        ))
+        let candidates = tables.allElementsBoundByAccessibilityElement.filter { $0.frame.contains(frame) }
+        guard candidates.count == 1, let table = candidates.first, table.isEnabled, table.isHittable else {
+            throw TrialFailure.table
+        }
+        let rowTypes: [XCUIElement.ElementType] = [.tableRow, .outlineRow]
+        let rows = table.descendants(matching: .any).matching(
+            NSPredicate(format: "elementType IN %@", rowTypes.map(\.rawValue) as NSArray)
+        )
+        let point = table.coordinate(withNormalizedOffset: .zero).withOffset(
+            CGVector(dx: frame.midX - table.frame.minX, dy: frame.midY - table.frame.minY)
+        )
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        guard frame.contains(center), point.screenPoint == center else { throw TrialFailure.hitPoint }
+        try await check(step) {
+            let titles = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
+            guard !titles.isEmpty, titles.allSatisfy({ $0.isEnabled && frame.contains($0.frame) }),
+                  rows.count == 1, rows.element.frame == frame, row.frame == frame,
+                  self.window.frame == bounds, table.isEnabled, table.isHittable, table.frame.contains(frame),
+                  point.screenPoint == center else { return false }
+            return tables.allElementsBoundByAccessibilityElement.filter { $0.frame.contains(frame) }.count == 1
+        }
+        guard rowReceipt?.rowFrame == receipt.rowFrame else { throw TrialFailure.changed }
+        point.click()
     }
 
     private func choose(_ menu: String, _ item: String, at step: CommandStep) async throws {

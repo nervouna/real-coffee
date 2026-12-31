@@ -158,6 +158,13 @@ extension CommandFixture {
             let bounds = window.convertToScreen(table.convert(row, to: nil))
             guard !rect.isEmpty, bounds.contains(rect), window.frame.contains(bounds),
                   table.visibleRect.contains(row) else { return nil }
+            if title == "w" {
+                let center = NSPoint(x: row.midX, y: row.midY)
+                guard table.row(at: center) == 0, let parent = content.superview,
+                      let hit = content.hitTest(table.convert(center, to: parent)),
+                      hit === table || hit.isDescendant(of: table),
+                      !(hit is NSButton), !(hit is NSSecureTextField) else { return nil }
+            }
             frame = CGRect(
                 x: bounds.minX - window.frame.minX, y: window.frame.maxY - bounds.maxY,
                 width: bounds.width, height: bounds.height
