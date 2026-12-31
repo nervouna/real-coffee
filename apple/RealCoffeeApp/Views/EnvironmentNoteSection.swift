@@ -25,18 +25,18 @@ struct EnvironmentNoteSection: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    EnvironmentButton(
+                    NativeButton(
                         title: source == nil ? "View Source" : "Hide Source",
                         identifier: "environmentSourceToggle"
                     ) {
                         note.toggleSource()
                     }
-                    EnvironmentButton(title: copied == .all ? "Copied" : "Copy All") {
+                    NativeButton(title: copied == .all ? "Copied" : "Copy All") {
                         copy(.all)
                     }
                     .help("Copy the original source")
                     if note.canExport {
-                        EnvironmentButton(title: "Export .env…", action: export)
+                        NativeButton(title: "Export .env…", action: export)
                             .disabled(note.exportState.exporting)
                             .help("Save the original source as a plaintext file")
                     }
@@ -144,59 +144,6 @@ struct EnvironmentNoteSection: View {
         if note.copy(target) {
             copied = target
         }
-    }
-}
-
-private struct EnvironmentButton: NSViewRepresentable {
-    let title: String
-    var identifier: String?
-    let action: @MainActor () -> Void
-
-    @MainActor
-    final class Coordinator: NSObject {
-        var action: (@MainActor () -> Void)?
-
-        @objc func press(_ sender: NSButton) {
-            action?()
-        }
-    }
-
-    final class Control: NSButton {
-        override func accessibilityPerformPress() -> Bool {
-            guard isEnabled, !isHiddenOrHasHiddenAncestor, let window, window.attachedSheet == nil,
-                  let target = target as? Coordinator, target.action != nil,
-                  let action, action == #selector(Coordinator.press(_:)) else { return false }
-            return sendAction(action, to: target)
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> NSButton {
-        let button = Control(frame: .zero)
-        button.setButtonType(.momentaryPushIn)
-        button.bezelStyle = .push
-        button.target = context.coordinator
-        button.action = #selector(Coordinator.press(_:))
-        return button
-    }
-
-    func updateNSView(_ button: NSButton, context: Context) {
-        context.coordinator.action = action
-        button.title = title
-        button.isEnabled = context.environment.isEnabled
-        button.setAccessibilityElement(true)
-        button.setAccessibilityRole(.button)
-        button.setAccessibilityIdentifier(identifier)
-        button.setAccessibilityLabel(title)
-    }
-
-    static func dismantleNSView(_ button: NSButton, coordinator: Coordinator) {
-        coordinator.action = nil
-        button.target = nil
-        button.action = nil
     }
 }
 

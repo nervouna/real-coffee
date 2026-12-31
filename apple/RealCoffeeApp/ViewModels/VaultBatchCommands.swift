@@ -177,12 +177,16 @@ extension VaultMenuContext {
 
     func itemSelection(for items: [FfiVaultItem]) -> Binding<Set<String>> {
         let revision = model.listRevision
+        let windowRevision = state.windowRevision
+        let viewport = model.navigation.viewport
         let epoch = model.detailRevealEpoch
         let visible = Set(items.compactMap { store.itemVersion(for: $0.id) })
         return Binding(
             get: { ownsSelection && !selectionNeedsRepair ? model.listSelection.ids : [] },
             set: { ids in
-                guard ownsSelection, revision == model.listRevision, epoch == model.detailRevealEpoch else { return }
+                guard ownsSelection, hasFocus(), windowRevision == state.windowRevision,
+                      viewport === model.navigation.viewport,
+                      revision == model.listRevision, epoch == model.detailRevealEpoch else { return }
                 if case .multiple(let selected) = model.listSelection,
                    !model.containsRows(selected, in: store) { return }
                 let versions = ids.sorted().compactMap { store.itemVersion(for: $0) }
