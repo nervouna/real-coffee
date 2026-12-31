@@ -101,6 +101,183 @@ struct VaultMenuTests {
     }
 
     @Test
+    func viewTogglesRestoreOnlyIndependentDisplayPreferences() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let defaults = try #require(UserDefaults(suiteName: fixture.suite))
+        let menu = fixture.menu
+        let model = fixture.model
+        let counts = menu.showCountsBinding
+        let compact = menu.compactListBinding
+        #expect(counts.wrappedValue)
+        #expect(!compact.wrappedValue)
+        #expect(model.hidesEmptyCategories)
+        model.selectedItemId = "one"
+        counts.wrappedValue = false
+        let countsOnly = VaultSplitViewModel(userDefaults: defaults)
+        #expect(!countsOnly.showsSidebarCounts)
+        #expect(!countsOnly.usesCompactList)
+        compact.wrappedValue = true
+        let both = VaultSplitViewModel(userDefaults: defaults)
+        #expect(!both.showsSidebarCounts)
+        #expect(both.usesCompactList)
+        #expect(both.hidesEmptyCategories)
+        let stored = defaults.persistentDomain(forName: fixture.suite) ?? [:]
+        let displayOnly = stored.count == 2 && stored.values.allSatisfy { $0 is Bool }
+        #expect(displayOnly)
+        counts.wrappedValue = true
+        menu.hideEmpty(false)
+        let compactOnly = VaultSplitViewModel(userDefaults: defaults)
+        #expect(compactOnly.showsSidebarCounts)
+        #expect(compactOnly.usesCompactList)
+        #expect(!compactOnly.hidesEmptyCategories)
+        compact.wrappedValue = false
+        #expect(!VaultSplitViewModel(userDefaults: defaults).usesCompactList)
+        #expect(!model.hidesEmptyCategories)
+    }
+
+    @Test
+    func retainedViewBindingsRecheckWindowSheetsAndSessionBeforeWriting() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        let counts = menu.showCountsBinding
+        let compact = menu.compactListBinding
+        func expectDisabled() {
+            #expect(!menu.navigationAvailable)
+            counts.wrappedValue = false
+            compact.wrappedValue = true
+            #expect(model.showsSidebarCounts)
+            #expect(!model.usesCompactList)
+        }
+
+        fixture.focused = false
+        expectDisabled()
+        fixture.focused = true
+        let other = fixture.menu
+        model.presentation.menuState = other.state
+        withExtendedLifetime(other) { expectDisabled() }
+        model.presentation.menuState = menu.state
+        menu.create()
+        expectDisabled()
+        model.presentedEditorMode = nil
+        menu.newFolder()
+        let form = try #require(menu.folderForm)
+        expectDisabled()
+        menu.cancel(form)
+        menu.openGenerator()
+        expectDisabled()
+        model.isGeneratorPresented = false
+        menu.requestSignOut()
+        let prompt = try #require(menu.state.pending)
+        expectDisabled()
+        menu.cancel(prompt)
+        try await fixture.store.lock()
+        expectDisabled()
+        try await fixture.unlock()
+        expectDisabled()
+        let current = VaultMenuContext(store: fixture.store, model: model, state: menu.state) { true }
+        current.showCountsBinding.wrappedValue = false
+        current.compactListBinding.wrappedValue = true
+        #expect(!model.showsSidebarCounts)
+        #expect(model.usesCompactList)
+    }
+
+    @Test
+    func optionalCountsLeaveEmptyCategoriesAndFolderConfirmationIntact() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let model = fixture.model
+        let menu = fixture.menu
+        fixture.harness.engine.storedItems[0].folderId = "work"
+        fixture.harness.engine.storedItems[3].folderId = "work"
+        try store.reloadItemsFromSharedStorage()
+        let folder = VaultSidebarSection.folder(id: "work")
+        menu.hideEmpty(false)
+        menu.go(to: .cards)
+        menu.hideEmpty(true)
+        #expect(model.filteredItems(in: store).isEmpty)
+        #expect(model.sidebarCount(for: .cards, in: store) == nil)
+        #expect(model.sidebarCount(for: .logins, in: store) == 3)
+        #expect(model.sidebarCount(for: folder, in: store) == 1)
+        #expect(model.sidebarCount(for: .trash, in: store) == 1)
+        menu.showCountsBinding.wrappedValue = false
+        menu.compactListBinding.wrappedValue = true
+        #expect(model.selectedSection == .cards)
+        #expect(!model.isSidebarSectionVisible(.sshKeys, in: store))
+        for section in [VaultSidebarSection.cards, .allItems, .logins, .watchtower, folder, .trash] {
+            #expect(model.isSidebarSectionVisible(section, in: store))
+            #expect(model.sidebarCount(for: section, in: store) == nil)
+        }
+        menu.go(to: folder)
+        #expect(!model.isSidebarSectionVisible(.cards, in: store))
+        #expect(model.filteredItems(in: store).count == 1)
+        #expect(model.count(for: folder, in: store) == 1)
+        let target = try #require(menu.selectedFolder)
+        menu.requestFolderDeletion(target)
+        let prompt = try #require(menu.state.pending)
+        let exact = prompt.message == "2 items will be kept, including any in Trash. Only the folder will be removed."
+        #expect(exact)
+        menu.cancel(prompt)
+        menu.go(to: .trash)
+        #expect(model.filteredItems(in: store).count == 1)
+        #expect(menu.target(id: "discarded")?.permits(.delete) == true)
+    }
+
+    @Test
+    func appearancePreservesFilteredSelectionsTargetsHistoryAndAuthorization() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let model = fixture.model
+        let menu = fixture.menu
+        menu.searchBinding.wrappedValue = "Protected"
+        model.selectedItemId = "protected"
+        let gated = try #require(menu.target(id: "protected"))
+        menu.compactListBinding.wrappedValue = true
+        menu.showCountsBinding.wrappedValue = false
+        let filtered = model.searchQuery == "Protected" && model.filteredItems(in: store).count == 1
+        #expect(filtered)
+        #expect(menu.canUse(gated))
+        #expect(!gated.authorized)
+        try await fixture.verifySelected()
+        let approved = try #require(menu.target(id: "protected"))
+        menu.compactListBinding.wrappedValue = false
+        #expect(menu.canUse(approved))
+        #expect(approved.authorized)
+        menu.searchBinding.wrappedValue = ""
+        let displayed = model.filteredItems(in: store)
+        let selection = menu.itemSelection(for: displayed)
+        selection.wrappedValue = ["one", "two"]
+        menu.go(to: .trash)
+        menu.navigate(.back)
+        let batch = try #require(menu.batchTarget())
+        let clicked = try #require(menu.batchTarget(for: ["protected"]))
+        let viewport = model.navigation.viewport
+        menu.compactListBinding.wrappedValue = true
+        menu.showCountsBinding.wrappedValue = true
+        let sameOrder = model.filteredItems(in: store).map(\.id) == displayed.map(\.id)
+        #expect(sameOrder)
+        #expect(model.navigation.viewport === viewport)
+        #expect(menu.canNavigate(.forward))
+        #expect(model.listSelection.ids == ["one", "two"])
+        #expect(menu.canApplyBatch(.trash, to: clicked))
+        #expect(clicked.count == 1)
+        #expect(menu.canApplyBatch(.trash, to: batch))
+        #expect(batch.count == 2)
+        menu.showCountsBinding.wrappedValue = false
+        menu.requestSelectionTrash(batch)
+        let prompt = try #require(menu.state.pending)
+        let exact = menu.title(for: prompt) == "Move 2 items to Trash?"
+        #expect(exact)
+        menu.cancel(prompt)
+        menu.navigate(.forward)
+        #expect(model.selectedSection == .trash)
+    }
+
+    @Test
     func websiteIconToggleSharesTheSettingsPreferenceAndChangesRowTargets() async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanup() }

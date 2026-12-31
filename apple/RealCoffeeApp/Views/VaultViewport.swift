@@ -77,7 +77,8 @@ final class VaultViewport {
                 table.scrollRowToVisible(row)
                 table.layoutSubtreeIfNeeded()
                 let rect = table.convert(table.rect(ofRow: row), to: clip)
-                y = rect.minY + pending.offset
+                let offset = pending.offset < rect.height ? pending.offset : max(0, rect.height - 1)
+                y = rect.minY + offset
             }
         }
         guard self.pending != nil else { return }

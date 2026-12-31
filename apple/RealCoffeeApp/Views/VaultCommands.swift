@@ -23,18 +23,6 @@ extension FocusedValues {
     }
 }
 
-extension VaultMenuContext {
-    var showWebsiteIconsBinding: Binding<Bool> {
-        Binding(
-            get: { store.showWebsiteIcons },
-            set: { value in
-                guard isAvailable else { return }
-                store.showWebsiteIcons = value
-            }
-        )
-    }
-}
-
 struct VaultWindowMarker: NSViewRepresentable {
     let marker: NSView
 
@@ -169,6 +157,38 @@ final class VaultMenuTitle: NSObject {
     }
 }
 
+extension VaultMenuContext {
+    var showCountsBinding: Binding<Bool> {
+        Binding(
+            get: { model.showsSidebarCounts },
+            set: { value in
+                guard navigationAvailable else { return }
+                model.showsSidebarCounts = value
+            }
+        )
+    }
+
+    var showWebsiteIconsBinding: Binding<Bool> {
+        Binding(
+            get: { store.showWebsiteIcons },
+            set: { value in
+                guard isAvailable else { return }
+                store.showWebsiteIcons = value
+            }
+        )
+    }
+
+    var compactListBinding: Binding<Bool> {
+        Binding(
+            get: { model.usesCompactList },
+            set: { value in
+                guard navigationAvailable else { return }
+                model.usesCompactList = value
+            }
+        )
+    }
+}
+
 struct VaultCommands: Commands {
     @FocusedValue(\.vaultMenu) private var menu
     @FocusedValue(\.vaultEditor) private var editor
@@ -245,8 +265,12 @@ struct VaultCommands: Commands {
                 set: { menu?.hideEmpty($0) }
             ))
             .disabled(!available)
+            Toggle("Show Counts", isOn: menu?.showCountsBinding ?? .constant(true))
+                .disabled(menu?.navigationAvailable != true)
             Toggle("Show Website Icons", isOn: menu?.showWebsiteIconsBinding ?? .constant(false))
                 .disabled(!available)
+            Toggle("Compact List", isOn: menu?.compactListBinding ?? .constant(false))
+                .disabled(menu?.navigationAvailable != true)
             Menu("Go To") {
                 VaultDestinations(menu: menu)
             }

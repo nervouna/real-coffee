@@ -219,21 +219,21 @@ struct MainVaultView: View {
         title: String,
         systemImage: String
     ) -> some View {
-        let count = splitViewModel.count(for: section, in: store)
-        return Group {
+        Group {
             if splitViewModel.isSidebarSectionVisible(section, in: store) {
+                let count = splitViewModel.sidebarCount(for: section, in: store)
                 sidebarLabel(title: title, systemImage: systemImage, count: count)
                     .tag(section)
             }
         }
     }
 
-    private func sidebarLabel(title: String, systemImage: String, count: Int) -> some View {
+    private func sidebarLabel(title: String, systemImage: String, count: Int?) -> some View {
         Label {
             HStack {
                 Text(title)
                 Spacer()
-                if count > 0 {
+                if let count {
                     Text("\(count)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -516,7 +516,7 @@ struct VaultItemList: View {
     }
 
     private func row(_ item: FfiVaultItem) -> some View {
-        VaultItemRow(store: store, item: item)
+        VaultItemRow(store: store, item: item, compact: splitViewModel.usesCompactList)
             .tag(item.id)
     }
 }
@@ -524,6 +524,7 @@ struct VaultItemList: View {
 private struct VaultItemRow: View {
     let store: VaultStore
     let item: FfiVaultItem
+    let compact: Bool
 
     var body: some View {
         HStack(spacing: 10) {
@@ -545,7 +546,7 @@ private struct VaultItemRow: View {
                     .help("TOTP configured")
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, compact ? 1 : 4)
     }
 
     private var hasTotp: Bool {

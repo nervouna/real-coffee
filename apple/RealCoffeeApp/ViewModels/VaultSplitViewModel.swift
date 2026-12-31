@@ -411,6 +411,32 @@ final class VaultSplitViewModel {
         }
     }
 
+    #if os(macOS)
+    static let showsSidebarCountsKey = "showsSidebarCounts"
+    var showsSidebarCounts: Bool {
+        didSet {
+            if oldValue != showsSidebarCounts {
+                userDefaults.set(showsSidebarCounts, forKey: Self.showsSidebarCountsKey)
+            }
+        }
+    }
+
+    static let usesCompactListKey = "usesCompactList"
+    var usesCompactList: Bool {
+        didSet {
+            if oldValue != usesCompactList {
+                userDefaults.set(usesCompactList, forKey: Self.usesCompactListKey)
+            }
+        }
+    }
+
+    func sidebarCount(for section: VaultSidebarSection, in store: VaultStore) -> Int? {
+        guard showsSidebarCounts else { return nil }
+        let total = count(for: section, in: store)
+        return total > 0 ? total : nil
+    }
+    #endif
+
     var sortKeySelection: VaultItemSort.Key {
         get { itemListSort.key }
         set { itemListSort.select(newValue) }
@@ -422,6 +448,10 @@ final class VaultSplitViewModel {
             .flatMap { try? JSONDecoder().decode(VaultItemSort.self, from: $0) }
             ?? VaultItemSort()
         hidesEmptyCategories = userDefaults.object(forKey: Self.hidesEmptyCategoriesKey) as? Bool ?? true
+        #if os(macOS)
+        showsSidebarCounts = userDefaults.object(forKey: Self.showsSidebarCountsKey) as? Bool ?? true
+        usesCompactList = userDefaults.object(forKey: Self.usesCompactListKey) as? Bool ?? false
+        #endif
     }
 
     struct DetailTarget: Hashable {
