@@ -105,7 +105,11 @@ struct VaultDetailAccess {
 
     var canDeletePermanently: Bool {
         guard let store, isCurrent else { return false }
+        #if os(macOS)
+        return store.canDeleteTrash && store.trashTarget(for: target.version) != nil
+        #else
         return store.confirmedTrashGeneration(for: target.version) != nil
+        #endif
     }
 
     func belongs(to model: VaultSplitViewModel) -> Bool {
@@ -498,6 +502,9 @@ final class VaultSplitViewModel {
         if navigation.isBound, !navigation.isCurrent(in: store) { clearNavigation() }
         #endif
         guard detailStore !== store else { return }
+        #if os(macOS)
+        detailStore?.trashDeletion?.stop()
+        #endif
         let initialBinding = detailStoreEpoch == 0
         detailStoreEpoch &+= 1
         presentedEditorMode?.draft.bind(to: store)
@@ -1248,7 +1255,20 @@ final class VaultSplitViewModel {
 
     func softDelete(id: String, store: VaultStore) async {
         await moveTrashItem(id: id, store: store, restoring: false) {
+            #if os(macOS)
+            guard let version = store.itemVersion(for: id) else { return }
+            try await store.softDeleteItem(id: id, awaitingSync: true)
+            guard store.isCurrentSession(of: version), detailStore === store else { return }
+            do {
+                try await store.sync()
+            } catch {
+                if store.isCurrentSession(of: version), detailStore === store {
+                    errorMessage = "Moved to Trash. Sync the vault before deleting permanently."
+                }
+            }
+            #else
             try await store.softDeleteItem(id: id)
+            #endif
         }
     }
 
@@ -1259,9 +1279,19 @@ final class VaultSplitViewModel {
     }
 
     func deletePermanently(id: String, store: VaultStore) async {
+        #if os(macOS)
+        guard store.canDeleteTrash, let version = store.itemVersion(for: id),
+              let target = store.trashTarget(for: version) else { return }
+        await moveTrashItem(id: id, store: store, restoring: false) {
+            guard let result = await store.deleteTrashedItems([target]), result.deleted == 1 else {
+                throw FfiError.Conflict(message: "Deletion was not confirmed. Check Trash before trying again.")
+            }
+        }
+        #else
         await moveTrashItem(id: id, store: store, restoring: false) {
             try await store.deleteItem(id: id)
         }
+        #endif
     }
 
     private func moveTrashItem(

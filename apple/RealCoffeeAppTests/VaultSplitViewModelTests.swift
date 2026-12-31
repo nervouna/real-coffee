@@ -910,7 +910,7 @@ struct VaultSplitViewModelTests {
         defer { harness.cleanup() }
 
         harness.engine.storedItems = [
-            TestFixtures.login(id: "login-1", name: "GitHub"),
+            TestFixtures.login(id: "login-1", name: "GitHub", revisionDate: "2026-12-05T00:00:00Z"),
         ]
         _ = try await harness.store.signIn(
             baseUrl: "https://vault.example",
@@ -934,6 +934,12 @@ struct VaultSplitViewModelTests {
         #expect(harness.store.deletedItems.isEmpty)
 
         await vm.deletePermanently(id: "login-1", store: harness.store)
+        #expect(harness.store.items.map(\.id) == ["login-1"])
+        #expect(harness.engine.trashEvents.isEmpty)
+        await vm.softDelete(id: "login-1", store: harness.store)
+        #expect(harness.store.deletedItems.map(\.id) == ["login-1"])
+        await vm.deletePermanently(id: "login-1", store: harness.store)
+        #expect(harness.engine.trashEvents == [.read("login-1"), .write("login-1")])
         #expect(harness.store.items.isEmpty)
         #expect(harness.store.deletedItems.isEmpty)
     }
@@ -944,7 +950,9 @@ struct VaultSplitViewModelTests {
         harness.engine.storedItems = [
             TestFixtures.login(id: "a", name: "Alpha"),
             TestFixtures.login(id: "b", name: "Bravo"),
-            TestFixtures.login(id: "t", name: "Trashed", deletedDate: "2026-12-01T00:00:00Z"),
+            TestFixtures.login(
+                id: "t", name: "Trashed", revisionDate: "2026-12-01T00:00:00Z", deletedDate: "2026-12-01T00:00:00Z"
+            ),
         ]
         _ = try await harness.store.signIn(
             baseUrl: "https://vault.example",

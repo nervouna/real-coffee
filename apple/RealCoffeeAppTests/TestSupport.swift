@@ -192,6 +192,35 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var nextItemNumber = 100
     var nextFolderNumber = 100
     var trashMoveGate: TrashMoveGate?
+    var trashReadGate: TrashMoveGate?
+    var trashWriteGate: TrashMoveGate?
+    var trashReadGateIndex = 1
+    var trashWriteGateIndex = 1
+    var trashOutcomes: [String: FfiTrashOutcome] = [:]
+    var syncFailure: FfiError?
+    var serverTrashDates: [String: (revision: String, deletion: String)] = [:]
+
+    enum TrashEvent: Equatable {
+        case read(String)
+        case write(String)
+    }
+
+    private var deletionEvents: [TrashEvent] = []
+    var trashEvents: [TrashEvent] { withLock { deletionEvents } }
+    var trashReadIDs: [String] {
+        trashEvents.compactMap { event in
+            if case .read(let id) = event { return id }
+            return nil
+        }
+    }
+
+    var trashWriteIDs: [String] {
+        trashEvents.compactMap { event in
+            if case .write(let id) = event { return id }
+            return nil
+        }
+    }
+
     var repromptGate: TrashMoveGate?
     var sshPrivateKeyGate: TrashMoveGate?
     var sessionTransitionGate: TrashMoveGate?
@@ -377,6 +406,12 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 throw FfiError.SignedOut
             }
             syncCallCount += 1
+            if let syncFailure { throw syncFailure }
+            for index in storedItems.indices where storedItems[index].deletedDate != nil {
+                guard let dates = serverTrashDates[storedItems[index].id] else { continue }
+                storedItems[index].revisionDate = dates.revision
+                storedItems[index].deletedDate = dates.deletion
+            }
             localChanges &+= 1
             let nowMs: Int64 = 1_765_000_000_000
             storedLastSyncAtMs = nowMs
@@ -600,6 +635,44 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
             storedItems[index].deletedDate = nil
             return storedItems[index]
         }
+    }
+
+    func deleteTrashedItem(
+        id: String, revisionDate: String, deletedDate: String, expectedEpoch: UInt64,
+        cancellation: FfiTrashCancellation
+    ) throws -> FfiTrashOutcome {
+        guard !cancellation.isCancelled() else { return .stopped }
+        try withLock {
+            try requireUnlocked()
+            guard expectedEpoch == 0 else { throw FfiError.SignedOut }
+            deletionEvents.append(.read(id))
+        }
+        if trashReadIDs.count == trashReadGateIndex { trashReadGate?.pass() }
+        trashMoveGate?.pass()
+        guard !cancellation.isCancelled() else { return .stopped }
+        if let trashMoveFailure { throw trashMoveFailure }
+        let outcome: FfiTrashOutcome = try withLock {
+            try requireUnlocked()
+            guard let item = storedItems.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+                  item.revisionDate == revisionDate, item.deletedDate == deletedDate else { return .skipped }
+            let result = trashOutcomes[id] ?? .deleted
+            switch result {
+            case .deleted, .unknown, .failed:
+                guard !cancellation.isCancelled() else { return .stopped }
+                deletionEvents.append(.write(id))
+            case .unauthorized, .skipped, .stopped:
+                break
+            }
+            return result
+        }
+        if trashWriteIDs.count == trashWriteGateIndex, trashWriteIDs.last == id { trashWriteGate?.pass() }
+        if outcome == .deleted {
+            try withLock {
+                try requireUnlocked()
+                storedItems.removeAll { $0.id.utf8.elementsEqual(id.utf8) }
+            }
+        }
+        return outcome
     }
 
     func deleteItem(id: String, expectedEpoch: UInt64?) throws {
@@ -919,6 +992,7 @@ enum TestFixtures {
         uri: String? = nil,
         folderId: String? = nil,
         favorite: Bool = false,
+        revisionDate: String? = nil,
         deletedDate: String? = nil,
         notes: String? = nil,
         fields: [FfiVaultField] = [],
@@ -950,7 +1024,7 @@ enum TestFixtures {
             sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
-            revisionDate: nil,
+            revisionDate: revisionDate,
             creationDate: nil,
             deletedDate: deletedDate,
             isApiCredential: isApiCredential,

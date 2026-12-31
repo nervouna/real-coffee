@@ -948,9 +948,12 @@ struct VaultMenuTests {
             gated.reprompt = 1
             harness.engine.storedItems = [
                 TestFixtures.login(id: "one", name: "First", uri: "https://one.example"),
-                TestFixtures.login(id: "two", name: "Second"),
+                TestFixtures.login(id: "two", name: "Second", revisionDate: "2026-12-05T00:00:00Z"),
                 gated,
-                TestFixtures.login(id: "discarded", name: "Discarded", deletedDate: "2026-12-20T00:00:00Z"),
+                TestFixtures.login(
+                    id: "discarded", name: "Discarded", revisionDate: "2026-12-19T00:00:00Z",
+                    deletedDate: "2026-12-20T00:00:00Z"
+                ),
             ]
             harness.engine.storedFolders = [
                 FfiVaultFolder(id: "work", name: "Work", creationDate: nil, revisionDate: nil),

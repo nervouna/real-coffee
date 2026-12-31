@@ -210,6 +210,7 @@ struct VaultCommands: Commands {
             }
             .keyboardShortcut("r", modifiers: .command)
             .disabled(!available || menu?.store.syncInProgress == true)
+            EmptyTrashButton(menu: menu)
             Button("Lock Vault") {
                 if let activeEditor {
                     Task { await activeEditor.lock() }
@@ -541,6 +542,12 @@ private struct VaultBatchActions: View {
     var body: some View {
         if target.inTrash {
             button("Restore", .restore)
+            let request = menu.permanentDeletionTarget(target)
+            Button("Delete Permanently…", role: .destructive) {
+                guard let request else { return }
+                menu.requestPermanentDeletion(request, event: shortcuts ? NSApp.currentEvent : nil)
+            }
+            .disabled(request == nil)
         } else {
             button("Add to Favorites", .favorite(true))
             button("Remove from Favorites", .favorite(false))
@@ -681,11 +688,7 @@ struct VaultMenuConfirmation: ViewModifier {
             menu.cancel(prompt)
             return
         }
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = prompt.message
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        alert.addButton(withTitle: prompt.command).hasDestructiveAction = true
+        let alert = prompt.alert(title: title)
         displayed = alert
         alert.beginSheetModal(for: window) { [weak alert, weak window] response in
             guard let alert, displayed === alert else { return }
@@ -714,10 +717,27 @@ struct VaultMenuConfirmation: ViewModifier {
 }
 
 extension VaultMenuPrompt {
+    @MainActor
+    func alert(title: String) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        let confirm = alert.addButton(withTitle: command)
+        confirm.hasDestructiveAction = true
+        if case .delete = action {
+            confirm.keyEquivalent = ""
+            alert.window.defaultButtonCell = cancel.cell as? NSButtonCell
+            alert.window.initialFirstResponder = cancel
+        }
+        return alert
+    }
+
     var command: String {
         switch action {
         case .trash, .trashSelection: "Move to Trash"
-        case .delete: "Delete Permanently"
+        case .delete(let request): request.emptyingTrash ? "Empty Trash" : "Delete Permanently"
         case .deleteFolder: "Delete Folder"
         case .signOut: "Sign Out"
         }
@@ -728,7 +748,7 @@ extension VaultMenuPrompt {
         case .trash: "You can restore it from Trash."
         case .trashSelection(let target):
             target.count == 1 ? "You can restore it from Trash." : "You can restore these items from Trash."
-        case .delete: "This item will be permanently removed and cannot be recovered."
+        case .delete(let request): request.message
         case .deleteFolder(_, let members):
             members.count == 1
                 ? "1 item will be kept. Only the folder will be removed."

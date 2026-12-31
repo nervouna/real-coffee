@@ -68,7 +68,10 @@ struct MainVaultView: View {
                 .accessibilityHidden(true)
         }
         .onDrop(of: [.fileURL], delegate: VaultEnvironmentDrop(menu: menu))
-        .onDisappear { menuState.marker.importer?.invalidate() }
+        .onDisappear {
+            menuState.marker.importer?.invalidate()
+            if splitViewModel.presentation.menuState === menuState { store.trashDeletion?.stop() }
+        }
         .focusedSceneValue(\.vaultMenu, menu.focusedCommands)
         .focusedSceneValue(\.vaultEditor, editor)
         .modifier(VaultPresentationFocus(menu: menu))
@@ -101,7 +104,7 @@ struct MainVaultView: View {
                 } label: {
                     Label("Sync", systemImage: "arrow.triangle.2.circlepath")
                 }
-                .disabled(store.syncInProgress)
+                .disabled(store.syncInProgress || store.isDeletingTrash)
                 .help("Sync Vault")
 
                 Button {
@@ -206,6 +209,8 @@ struct MainVaultView: View {
                 Button("New Folder…") { menu.newFolder() }
                 Divider()
                 VaultFolderActions(menu: menu, target: target)
+            } else if sections == [.trash] {
+                EmptyTrashButton(menu: menu)
             } else if sections.isEmpty {
                 Button("New Folder…") { menu.newFolder() }
                     .disabled(!menu.canManageFolders)
@@ -291,6 +296,13 @@ struct MainVaultView: View {
             }
 
             Divider()
+
+            VaultTrashStatus(menu: menu)
+            if splitViewModel.selectedSection == .trash {
+                EmptyTrashButton(menu: menu)
+                    .padding(8)
+                Divider()
+            }
 
             if let error = menu.batchError {
                 HStack(alignment: .top) {
@@ -392,6 +404,7 @@ struct MainVaultView: View {
                 item: item
             )
             .environment(\.vaultCopyContext, menu)
+            .disabled(store.isDeletingTrash)
             .id(splitViewModel.detailRevealEpoch)
         } else {
             ContentUnavailableView(
@@ -501,7 +514,7 @@ struct VaultItemList: View {
                     VaultItemActions(menu: menu, target: target, batch: nil, shortcuts: false)
                 }
             }
-            .disabled(menu.state.writing && splitViewModel.listSelection.isMultiple)
+            .disabled(store.isDeletingTrash || (menu.state.writing && splitViewModel.listSelection.isMultiple))
             .onChange(of: splitViewModel.listSelection) { _, selection in
                 if selection.isMultiple { menu.state.copyNotice = nil }
             }
