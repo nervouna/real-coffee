@@ -8,6 +8,7 @@ struct MainVaultView: View {
     @Environment(\.openURL) private var openURL
     @FocusState private var isSearchFocused: Bool
     @FocusState private var isSidebarFocused: Bool
+    @FocusState private var isListFocused: Bool
     @State private var menuState = VaultMenuState()
     @State private var editor: ItemEditorSession?
 
@@ -54,10 +55,21 @@ struct MainVaultView: View {
     private var vault: some View {
         NavigationSplitView {
             sidebar
-        } content: {
-            contentColumn
         } detail: {
-            detailColumn
+            let showsDetails = splitViewModel.presentation.showsDetails
+            HSplitView {
+                contentColumn
+                    .frame(minWidth: 240, idealWidth: 290, maxWidth: showsDetails ? 380 : .infinity)
+                if showsDetails {
+                    detailColumn
+                        .frame(minWidth: 248, maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    sortMenu
+                }
+            }
         }
         .background {
             VaultImportBridge(menu: menu)
@@ -219,21 +231,21 @@ struct MainVaultView: View {
         title: String,
         systemImage: String
     ) -> some View {
-        let count = splitViewModel.count(for: section, in: store)
-        return Group {
+        Group {
             if splitViewModel.isSidebarSectionVisible(section, in: store) {
+                let count = splitViewModel.sidebarCount(for: section, in: store)
                 sidebarLabel(title: title, systemImage: systemImage, count: count)
                     .tag(section)
             }
         }
     }
 
-    private func sidebarLabel(title: String, systemImage: String, count: Int) -> some View {
+    private func sidebarLabel(title: String, systemImage: String, count: Int?) -> some View {
         Label {
             HStack {
-                Text(title)
+                NativeLabel(text: title)
                 Spacer()
-                if count > 0 {
+                if let count {
                     Text("\(count)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -271,11 +283,15 @@ struct MainVaultView: View {
 
             let displayed = splitViewModel.filteredItems(in: store)
             if splitViewModel.selectedSection == .watchtower && splitViewModel.searchQuery.isEmpty {
-                ContentColumnPlaceholder(
-                    title: "Watchtower Audit",
-                    systemImage: "shield.checkerboard",
-                    description: Text("Inspect findings in the detail pane and click any login to jump to it.")
-                )
+                if splitViewModel.presentation.showsDetails {
+                    ContentColumnPlaceholder(
+                        title: "Watchtower Audit",
+                        systemImage: "shield.checkerboard",
+                        description: Text("Inspect findings in the detail pane and click any login to jump to it.")
+                    )
+                } else {
+                    WatchtowerView(menu: menu)
+                }
             } else if displayed.isEmpty {
                 ContentColumnPlaceholder(
                     title: splitViewModel.searchQuery.isEmpty ? "No Items" : "No Matches",
@@ -288,6 +304,10 @@ struct MainVaultView: View {
                 )
             } else {
                 VaultItemList(store: store, splitViewModel: splitViewModel, displayed: displayed, menu: menu)
+                    .focused($isListFocused)
+                    .onChange(of: splitViewModel.presentation.showsDetails) { _, visible in
+                        if !visible, !isSearchFocused, !isSidebarFocused { isListFocused = true }
+                    }
             }
 
             Divider()
@@ -307,12 +327,6 @@ struct MainVaultView: View {
             }
 
             syncStatusBar
-        }
-        .navigationSplitViewColumnWidth(min: 240, ideal: 290, max: 380)
-        .toolbar {
-            ToolbarItem(placement: .automatic) {
-                sortMenu
-            }
         }
     }
 
@@ -455,8 +469,45 @@ struct ContentColumnPlaceholder: View {
     let description: Text
 
     var body: some View {
-        ContentUnavailableView(title, systemImage: systemImage, description: description)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ContentUnavailableView {
+            Label {
+                NativeLabel(text: title, style: .title2, weight: .semibold, wraps: true)
+            } icon: {
+                Image(systemName: systemImage)
+            }
+        } description: {
+            description
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct VaultItemGroup: Identifiable {
+    let id: VaultSidebarSection?
+    let title: String
+    let items: [FfiVaultItem]
+
+    static func grouped(_ items: [FfiVaultItem]) -> [Self] {
+        let byType = Dictionary(grouping: items) { item -> VaultSidebarSection? in
+            switch item.cipherType {
+            case .login: item.isApiCredential ? .apiCredentials : .logins
+            case .card: .cards
+            case .identity: .identities
+            case .secureNote: .secureNotes
+            case .sshKey: .sshKeys
+            case .other: nil
+            }
+        }
+        var result: [Self] = []
+        for category in VaultDestination.categories {
+            if let rows = byType[category.id] {
+                result.append(Self(id: category.id, title: category.title, items: rows))
+            }
+        }
+        if let other = byType[nil] {
+            result.append(Self(id: nil, title: "Other", items: other))
+        }
+        return result
     }
 }
 
@@ -467,11 +518,18 @@ struct VaultItemList: View {
     var menu: VaultMenuContext? = nil
 
     var body: some View {
+        let groups = splitViewModel.groupsByType ? VaultItemGroup.grouped(displayed) : nil
         Group {
             if let menu, menu.store === store, menu.model === splitViewModel {
-                vaultList(menu)
+                vaultList(menu, groups: groups)
             } else if menu == nil {
-                List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { row($0) }
+                if let groups {
+                    List(selection: $splitViewModel.selectedItemId) {
+                        groupedRows(groups, row: row)
+                    }
+                } else {
+                    List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { row($0) }
+                }
             }
         }
         .listStyle(.inset)
@@ -480,43 +538,62 @@ struct VaultItemList: View {
         }
     }
 
-    private func vaultList(_ menu: VaultMenuContext) -> some View {
-        let rows = displayed.map(\.id)
+    private func groupedRows<Row: View>(
+        _ groups: [VaultItemGroup], row: @escaping (FfiVaultItem) -> Row
+    ) -> some View {
+        ForEach(groups) { group in
+            NativeLabel(text: group.title, style: .subheadline, weight: .semibold, secondary: true)
+                .padding(.vertical, 4)
+                .accessibilityAddTraits(.isHeader)
+                .selectionDisabled()
+            ForEach(group.items, id: \.id, content: row)
+        }
+    }
+
+    private func vaultList(_ menu: VaultMenuContext, groups: [VaultItemGroup]?) -> some View {
+        let rows: [String?]
+        if let groups {
+            rows = groups.flatMap { group -> [String?] in [nil] + group.items.map(\.id) }
+        } else {
+            rows = displayed.map(\.id)
+        }
         let viewport = splitViewModel.navigation.viewport
-        return ScrollViewReader { proxy in
-            List(displayed, id: \.id, selection: menu.itemSelection(for: displayed)) { item in
-                row(item)
-                    .background {
-                        if menu.ownsSelection {
-                            VaultScrollMarker(viewport: viewport, rows: rows)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
+        let selection = menu.itemSelection(for: displayed)
+        func markedRow(_ item: FfiVaultItem) -> some View {
+            row(item)
+                .background {
+                    if menu.ownsSelection {
+                        VaultScrollMarker(viewport: viewport, rows: rows)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
-            }
-            .contextMenu(forSelectionType: String.self) { ids in
-                if let batch = menu.batchTarget(for: ids) {
-                    VaultItemActions(menu: menu, target: nil, batch: batch, shortcuts: false)
-                } else if let target = menu.rowTarget(for: ids) {
-                    VaultItemActions(menu: menu, target: target, batch: nil, shortcuts: false)
                 }
+        }
+        return Group {
+            if let groups {
+                List(selection: selection) {
+                    groupedRows(groups, row: markedRow)
+                }
+            } else {
+                List(displayed, id: \.id, selection: selection) { markedRow($0) }
             }
-            .disabled(menu.state.writing && splitViewModel.listSelection.isMultiple)
-            .onChange(of: splitViewModel.listSelection) { _, selection in
-                if selection.isMultiple { menu.state.copyNotice = nil }
+        }
+        .id(splitViewModel.navigation.revision)
+        .contextMenu(forSelectionType: String.self) { ids in
+            if let batch = menu.batchTarget(for: ids) {
+                VaultItemActions(menu: menu, target: nil, batch: batch, shortcuts: false)
+            } else if let target = menu.rowTarget(for: ids) {
+                VaultItemActions(menu: menu, target: target, batch: nil, shortcuts: false)
             }
-            .onChange(of: ObjectIdentifier(viewport), initial: true) {
-                guard menu.ownsSelection, viewport === splitViewModel.navigation.viewport,
-                      splitViewModel.navigation.isCurrent(in: store), !store.syncInProgress,
-                      let id = viewport.pending?.rowID, rows.contains(where: { $0.utf8.elementsEqual(id.utf8) })
-                else { return }
-                proxy.scrollTo(id, anchor: .top)
-            }
+        }
+        .disabled(menu.state.writing && splitViewModel.listSelection.isMultiple)
+        .onChange(of: splitViewModel.listSelection) { _, selection in
+            if selection.isMultiple { menu.state.copyNotice = nil }
         }
     }
 
     private func row(_ item: FfiVaultItem) -> some View {
-        VaultItemRow(store: store, item: item)
+        VaultItemRow(store: store, item: item, compact: splitViewModel.usesCompactList)
             .tag(item.id)
     }
 }
@@ -524,17 +601,20 @@ struct VaultItemList: View {
 private struct VaultItemRow: View {
     let store: VaultStore
     let item: FfiVaultItem
+    let compact: Bool
 
     var body: some View {
         HStack(spacing: 10) {
-            VaultItemIcon(store: store, item: item)
-                .font(.title3)
-                .foregroundStyle(.tint)
+            VaultItemIcon(store: store, item: item, listSymbol: true)
                 .frame(width: 24)
                 .help(ApiCredentialPresentation.typeTitle(of: item))
                 .accessibilityLabel(ApiCredentialPresentation.typeTitle(of: item))
 
-            VaultRowLabel(item: item, subtitle: subtitle, subtitleStyle: .secondary)
+            VaultRowLines(item: item, subtitle: subtitle) {
+                NativeLabel(text: $0, weight: .medium)
+            } caption: {
+                NativeLabel(text: $0, style: .caption1, secondary: true)
+            }
 
             Spacer()
 
@@ -545,7 +625,7 @@ private struct VaultItemRow: View {
                     .help("TOTP configured")
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, compact ? 1 : 4)
     }
 
     private var hasTotp: Bool {

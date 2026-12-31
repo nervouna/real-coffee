@@ -11,9 +11,10 @@ struct WatchtowerView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Watchtower")
                             .font(.largeTitle.weight(.semibold))
-                        Text("Local security audit of decrypted logins")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                        NativeLabel(
+                            text: "Local security audit of decrypted logins", style: .subheadline,
+                            secondary: true, wraps: true
+                        )
                     }
                     Spacer()
                 }

@@ -434,6 +434,48 @@ struct QuickAccessCommandTests {
     }
 
     @Test
+    func quickAccessReopensHiddenDetailsOnlyForTheCurrentHandoff() async throws {
+        var item = TestFixtures.login(id: "login", name: "Login")
+        item.reprompt = 1
+        let fixture = try await Fixture([item])
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let menu = fixture.menu()
+        model.bindNavigation(to: fixture.store)
+        model.selectedItemId = item.id
+        fixture.focused = true
+        menu.toggleDetails?()
+        await fixture.show(item.id)
+        let open = try key(kVK_Return, "\r", .shift)
+        try #require(fixture.send(open))
+        let transfer = try #require(model.presentation.handoff)
+        menu.finishHandoff(transfer)
+        #expect(menu.visibleDetail?.id == nil)
+        fixture.focused = true
+        menu.finishHandoff(transfer)
+        #expect(menu.visibleDetail?.id == item.id)
+        #expect(menu.target(id: item.id)?.authorized == false)
+        #expect(!menu.canNavigate(.back))
+        menu.toggleDetails?()
+        await fixture.show(item.id)
+        let reveal = try key(kVK_ANSI_P, "p")
+        try #require(fixture.send(reveal))
+        fixture.focused = true
+        let prompt = try #require(model.presentation.handoff)
+        try #require(prompt.requiresVerification)
+        #expect(menu.visibleDetail?.id == item.id)
+        menu.toggleDetails?()
+        #expect(model.presentation.handoff == nil)
+        menu.toggleDetails?()
+        let verified = try await fixture.verify()
+        try #require(verified)
+        menu.finishHandoff(prompt, verified: true)
+        #expect(model.presentation.primary == nil)
+        #expect(fixture.windows == 2)
+        #expect(fixture.harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
     func editNewAndGeneratorUseTheFocusedMainCommandsOnce() async throws {
         let login = TestFixtures.login(id: "login", name: "Login")
         let other = TestFixtures.card(id: "card", name: "Card")

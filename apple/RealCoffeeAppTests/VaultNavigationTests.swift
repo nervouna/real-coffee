@@ -937,6 +937,11 @@ struct VaultNavigationTests {
         #expect(model.selectedSection == .allItems)
         #expect(model.listSelection.ids == ["row-0", "row-1"])
         #expect(model.navigation.viewport.position?.rowID == anchor)
+        await finishLayout()
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        #expect(model.navigation.viewport.position?.rowID == anchor)
+        #expect(model.listSelection.ids == ["row-0", "row-1"])
     }
 
     @Test

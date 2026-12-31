@@ -25,10 +25,13 @@ targets:
       - path: RealCoffeeApp/Views/EnvironmentNoteSection.swift
       - path: RealCoffeeApp/Views/EnvironmentSourceEditor.swift
       - path: RealCoffeeApp/Views/GeneratorView.swift
+      - path: RealCoffeeApp/Views/HelpView.swift
       - path: RealCoffeeApp/Views/ItemDetailView.swift
       - path: RealCoffeeApp/Views/ItemEditorSheet.swift
+      - path: RealCoffeeApp/Views/KeyboardShortcutsView.swift
       - path: RealCoffeeApp/Views/MainVaultView.swift
       - path: RealCoffeeApp/Views/MoveToTrashConfirmation.swift
+      - path: RealCoffeeApp/Views/NativeControls.swift
       - path: RealCoffeeApp/Views/RomanOnlyInput.swift
       - path: RealCoffeeApp/Views/VaultCommands.swift
       - path: RealCoffeeApp/Views/VaultImportBridge.swift

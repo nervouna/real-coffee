@@ -160,7 +160,8 @@ struct VaultDetailAccess {
 #if os(macOS)
 extension VaultDetailAccess {
     var defaultPresentation: LargeTypePresentation? {
-        guard let store, let model, canReadFields, let item = model.selectedItem(in: store) else { return nil }
+        guard let store, let model, model.presentation.showsDetails, canReadFields,
+              let item = model.selectedItem(in: store) else { return nil }
         return LargeTypePresentation(item: item, startingAt: nil, store: store)
     }
 
@@ -411,6 +412,41 @@ final class VaultSplitViewModel {
         }
     }
 
+    #if os(macOS)
+    static let showsSidebarCountsKey = "showsSidebarCounts"
+    var showsSidebarCounts: Bool {
+        didSet {
+            if oldValue != showsSidebarCounts {
+                userDefaults.set(showsSidebarCounts, forKey: Self.showsSidebarCountsKey)
+            }
+        }
+    }
+
+    static let usesCompactListKey = "usesCompactList"
+    var usesCompactList: Bool {
+        didSet {
+            if oldValue != usesCompactList {
+                userDefaults.set(usesCompactList, forKey: Self.usesCompactListKey)
+            }
+        }
+    }
+
+    static let groupsByTypeKey = "groupsByType"
+    var groupsByType: Bool {
+        didSet {
+            if oldValue != groupsByType {
+                userDefaults.set(groupsByType, forKey: Self.groupsByTypeKey)
+            }
+        }
+    }
+
+    func sidebarCount(for section: VaultSidebarSection, in store: VaultStore) -> Int? {
+        guard showsSidebarCounts else { return nil }
+        let total = count(for: section, in: store)
+        return total > 0 ? total : nil
+    }
+    #endif
+
     var sortKeySelection: VaultItemSort.Key {
         get { itemListSort.key }
         set { itemListSort.select(newValue) }
@@ -422,6 +458,11 @@ final class VaultSplitViewModel {
             .flatMap { try? JSONDecoder().decode(VaultItemSort.self, from: $0) }
             ?? VaultItemSort()
         hidesEmptyCategories = userDefaults.object(forKey: Self.hidesEmptyCategoriesKey) as? Bool ?? true
+        #if os(macOS)
+        showsSidebarCounts = userDefaults.object(forKey: Self.showsSidebarCountsKey) as? Bool ?? true
+        usesCompactList = userDefaults.object(forKey: Self.usesCompactListKey) as? Bool ?? false
+        groupsByType = userDefaults.object(forKey: Self.groupsByTypeKey) as? Bool ?? false
+        #endif
     }
 
     struct DetailTarget: Hashable {
@@ -569,6 +610,9 @@ final class VaultSplitViewModel {
     }
 
     func largeTypeAction(_ fieldId: String, target: DetailTarget, store: VaultStore) -> (() -> Void)? {
+        #if os(macOS)
+        guard presentation.showsDetails else { return nil }
+        #endif
         guard isRevealed(target, store: store), let item = selectedItem(in: store),
               let field = largeTypeField(id: fieldId, of: item), field.isAvailable(for: item, store: store)
         else { return nil }
@@ -844,6 +888,9 @@ final class VaultSplitViewModel {
         of item: FfiVaultItem,
         store: VaultStore
     ) async -> (String, DetailTarget)? {
+        #if os(macOS)
+        guard presentation.showsDetails else { return nil }
+        #endif
         guard item.cipherType == .sshKey,
               let pending = detailTarget(for: item.id, store: store),
               isRevealed(item, store: store)
@@ -1126,11 +1173,14 @@ final class VaultSplitViewModel {
         #if os(macOS)
         guard acceptsStore(store), let version = store.itemVersion(for: id),
               let item = store.publishedItem(for: id), item.deletedDate == nil else { return }
+        guard presentation.showsDetails || acceptsPresentation(in: store) else { return }
         if navigation.isCurrent(in: store) {
             navigation.open(.allItems, item: version, model: self, in: store)
             return
         }
-        if selectedSection != .allItems || selectedFolderId != nil || !searchQuery.isEmpty {
+        if !presentation.showsDetails {
+            setDetailsVisible(true)
+        } else if selectedSection != .allItems || selectedFolderId != nil || !searchQuery.isEmpty {
             retireNavigationActions()
         }
         #endif
