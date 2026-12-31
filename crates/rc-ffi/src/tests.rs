@@ -2391,6 +2391,14 @@ fn trash_membership_ffi_reports_only_deleted_ids_and_rejects_stale_authority() {
     ));
 }
 
+struct TrashAuthorization(bool);
+
+impl FfiTrashAuthorization for TrashAuthorization {
+    fn is_current(&self) -> bool {
+        self.0
+    }
+}
+
 #[test]
 fn checked_trash_ffi_preserves_cancellation_epoch_and_single_item_outcomes() {
     let fixture = ssh_key_engine_fixture("checked-trash");
@@ -2402,13 +2410,14 @@ fn checked_trash_ffi_preserves_cancellation_epoch_and_single_item_outcomes() {
     store.upsert_cipher(&item).unwrap();
     let engine = &fixture.engine;
     let epoch = engine.session_epoch().unwrap();
-    let delete = |current, cancellation| {
+    let delete = |current, cancellation, authorized| {
         engine.delete_trashed_item(
             item.id.clone(),
             item.revision_date.clone().unwrap(),
             deleted.to_owned(),
             current,
             cancellation,
+            Box::new(TrashAuthorization(authorized)),
         )
     };
     fixture.rt.block_on(fixture.server.reset());
@@ -2416,9 +2425,12 @@ fn checked_trash_ffi_preserves_cancellation_epoch_and_single_item_outcomes() {
     assert!(!stopped.is_cancelled());
     stopped.cancel();
     assert!(stopped.is_cancelled());
-    assert_eq!(delete(epoch, stopped).unwrap(), FfiTrashOutcome::Stopped);
+    assert_eq!(
+        delete(epoch, stopped, true).unwrap(),
+        FfiTrashOutcome::Stopped
+    );
     assert!(matches!(
-        delete(epoch.wrapping_add(1), FfiTrashCancellation::new()),
+        delete(epoch.wrapping_add(1), FfiTrashCancellation::new(), true),
         Err(FfiError::VaultLocked)
     ));
     assert!(
@@ -2429,25 +2441,37 @@ fn checked_trash_ffi_preserves_cancellation_epoch_and_single_item_outcomes() {
             .is_empty()
     );
     fixture.rt.block_on(async {
-        for (verb, reply) in [
-            ("GET", ResponseTemplate::new(200).set_body_json(&item)),
-            ("DELETE", ResponseTemplate::new(204)),
+        for (verb, reply, count) in [
+            (
+                "GET",
+                ResponseTemplate::new(200).set_body_json(&item),
+                2_u64,
+            ),
+            ("DELETE", ResponseTemplate::new(204), 1),
         ] {
             Mock::given(method(verb))
                 .and(path("/api/ciphers/cipher-ssh-1"))
                 .and(header("authorization", "Bearer jwt-ssh-1"))
                 .respond_with(reply)
-                .expect(1)
+                .expect(count)
                 .mount(&fixture.server)
                 .await;
         }
     });
+    assert_eq!(
+        delete(epoch, FfiTrashCancellation::new(), false).unwrap(),
+        FfiTrashOutcome::Unauthorized
+    );
+    assert!(store.get_cipher(&item.id).unwrap().is_some());
     let running = FfiTrashCancellation::new();
     assert_eq!(
-        delete(epoch, running.clone()).unwrap(),
+        delete(epoch, running.clone(), true).unwrap(),
         FfiTrashOutcome::Deleted
     );
-    assert_eq!(delete(epoch, running).unwrap(), FfiTrashOutcome::Skipped);
+    assert_eq!(
+        delete(epoch, running, true).unwrap(),
+        FfiTrashOutcome::Skipped
+    );
     assert!(store.get_cipher(&item.id).unwrap().is_none());
     assert_eq!(
         fixture
@@ -2455,6 +2479,6 @@ fn checked_trash_ffi_preserves_cancellation_epoch_and_single_item_outcomes() {
             .block_on(fixture.server.received_requests())
             .unwrap()
             .len(),
-        2
+        3
     );
 }

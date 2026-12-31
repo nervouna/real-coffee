@@ -19,6 +19,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[uniffi::export(callback_interface)]
+pub trait FfiTrashAuthorization: Send + Sync {
+    fn is_current(&self) -> bool;
+}
+
 #[derive(Default, uniffi::Object)]
 pub struct FfiTrashCancellation {
     cancelled: AtomicBool,
@@ -414,6 +419,7 @@ impl FfiVaultEngine {
         deleted_date: String,
         expected_epoch: u64,
         cancellation: Arc<FfiTrashCancellation>,
+        authorization: Box<dyn FfiTrashAuthorization>,
     ) -> Result<FfiTrashOutcome, FfiError> {
         self.block_on(self.engine.delete_trashed_item(
             &id,
@@ -421,6 +427,7 @@ impl FfiVaultEngine {
             &deleted_date,
             SessionEpoch::from(expected_epoch),
             &cancellation.cancelled,
+            || authorization.is_current(),
         ))
         .map(FfiTrashOutcome::from)
     }

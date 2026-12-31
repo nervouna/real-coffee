@@ -8,7 +8,10 @@ mod tests;
 
 uniffi::setup_scaffolding!();
 
-pub use engine::{FfiTrashCancellation, FfiVaultEngine, new_engine, new_engine_with_device_type};
+pub use engine::{
+    FfiTrashAuthorization, FfiTrashCancellation, FfiVaultEngine, new_engine,
+    new_engine_with_device_type,
+};
 pub use error::FfiError;
 pub use functions::{
     analyze_dotenv, analyze_vault, api_credential_expires_name, api_credential_marker_name,

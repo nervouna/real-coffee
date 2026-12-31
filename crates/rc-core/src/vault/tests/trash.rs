@@ -36,7 +36,14 @@ async fn remove(
     cancelled: &AtomicBool,
 ) -> Result<TrashOutcome, CoreError> {
     engine
-        .delete_trashed_item(id, REVISION, DELETED, engine.session_epoch()?, cancelled)
+        .delete_trashed_item(
+            id,
+            REVISION,
+            DELETED,
+            engine.session_epoch()?,
+            cancelled,
+            || true,
+        )
         .await
 }
 
@@ -207,7 +214,7 @@ async fn malformed_or_stale_trash_targets_never_leave_the_device() {
         (DELETED, DELETED),
     ] {
         let result = engine
-            .delete_trashed_item(LOGIN, revision, deletion, epoch, &flag)
+            .delete_trashed_item(LOGIN, revision, deletion, epoch, &flag, || true)
             .await
             .unwrap();
         assert_eq!(result, TrashOutcome::Skipped);
@@ -215,7 +222,7 @@ async fn malformed_or_stale_trash_targets_never_leave_the_device() {
     relock(&engine);
     assert!(matches!(
         engine
-            .delete_trashed_item(LOGIN, REVISION, DELETED, epoch, &flag)
+            .delete_trashed_item(LOGIN, REVISION, DELETED, epoch, &flag, || true)
             .await,
         Err(CoreError::VaultLocked)
     ));
@@ -304,6 +311,89 @@ async fn an_unsuccessful_delete_never_replays_follows_a_redirect_or_refreshes_cr
             [format!("GET {FIRST}"), format!("DELETE {FIRST}")]
         );
         assert_eq!(cached(&engine, LOGIN), original);
+        server.reset().await;
+    }
+}
+
+#[tokio::test]
+async fn losing_shared_authority_during_the_read_prevents_the_delete() {
+    let server = MockServer::start().await;
+    let engine = fixture(&server).await;
+    let epoch = engine.session_epoch().unwrap();
+    let read = ResponseTemplate::new(200).set_body_json(cached(&engine, LOGIN));
+    let gate = delayed(&server, "GET", FIRST, read).await;
+    let cancelled = AtomicBool::new(false);
+    let current = AtomicBool::new(true);
+    let checked = AtomicBool::new(false);
+    let check = || {
+        checked.store(true, Ordering::Release);
+        current.load(Ordering::Acquire)
+    };
+    let mut pending =
+        pin!(engine.delete_trashed_item(LOGIN, REVISION, DELETED, epoch, &cancelled, check));
+    wait_for_request(&gate, pending.as_mut()).await;
+    assert!(!checked.load(Ordering::Acquire));
+    current.store(false, Ordering::Release);
+    assert_eq!(pending.await.unwrap(), TrashOutcome::Unauthorized);
+    assert!(checked.load(Ordering::Acquire));
+    assert_eq!(requests(&server).await, [format!("GET {FIRST}")]);
+    assert_eq!(
+        cached(&engine, LOGIN).deleted_date.as_deref(),
+        Some(DELETED)
+    );
+}
+
+#[tokio::test]
+async fn a_provider_can_cancel_or_change_the_session_or_item_before_submission() {
+    let server = MockServer::start().await;
+    let engine = Arc::new(fixture(&server).await);
+    let epoch = engine.session_epoch().unwrap();
+    let cancelled = AtomicBool::new(false);
+    allow_read(&server, &engine).await;
+    let stopped = engine
+        .delete_trashed_item(LOGIN, REVISION, DELETED, epoch, &cancelled, || {
+            cancelled.store(true, Ordering::Release);
+            true
+        })
+        .await
+        .unwrap();
+    assert_eq!(stopped, TrashOutcome::Stopped);
+    assert_eq!(requests(&server).await, [format!("GET {FIRST}")]);
+    server.reset().await;
+
+    for lock in [false, true] {
+        let cancelled = AtomicBool::new(false);
+        allow_read(&server, &engine).await;
+        let other = engine.clone();
+        let (start, signal) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(5);
+        let worker = std::thread::spawn(move || {
+            signal.recv_timeout(limit).unwrap();
+            if lock {
+                other.lock().unwrap();
+            } else {
+                other.storage().clear_cipher_deleted(LOGIN).unwrap();
+            }
+            done.send(()).unwrap();
+        });
+        let outcome = engine
+            .delete_trashed_item(LOGIN, REVISION, DELETED, epoch, &cancelled, move || {
+                start.send(()).unwrap();
+                result.recv_timeout(limit).is_ok()
+            })
+            .await;
+        worker.join().unwrap();
+        if lock {
+            assert!(matches!(outcome, Err(CoreError::VaultLocked)));
+        } else {
+            assert_eq!(outcome.unwrap(), TrashOutcome::Skipped);
+            engine
+                .storage()
+                .mark_cipher_deleted(LOGIN, DELETED)
+                .unwrap();
+        }
+        assert_eq!(requests(&server).await, [format!("GET {FIRST}")]);
         server.reset().await;
     }
 }

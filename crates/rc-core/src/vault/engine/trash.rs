@@ -102,6 +102,7 @@ impl VaultEngine {
         deleted_date: &str,
         expected_epoch: SessionEpoch,
         cancelled: &AtomicBool,
+        authorization: impl FnOnce() -> bool + Send,
     ) -> Result<TrashOutcome, CoreError> {
         if cancelled.load(Ordering::Acquire) {
             return Ok(TrashOutcome::Stopped);
@@ -124,7 +125,7 @@ impl VaultEngine {
             deletion: deleted_date,
         };
         let result = self
-            .checked_trash_deletion(&target, expected_epoch, cancelled)
+            .checked_trash_deletion(&target, expected_epoch, cancelled, authorization)
             .await;
         match result {
             Err(
@@ -152,6 +153,7 @@ impl VaultEngine {
         target: &TrashTarget<'_>,
         expected_epoch: SessionEpoch,
         cancelled: &AtomicBool,
+        authorization: impl FnOnce() -> bool + Send,
     ) -> Result<TrashOutcome, CoreError> {
         let write = {
             let guard = self.read_state()?;
@@ -179,6 +181,16 @@ impl VaultEngine {
             {
                 return Ok(TrashOutcome::Skipped);
             }
+        }
+        if !authorization() {
+            return Ok(TrashOutcome::Unauthorized);
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(TrashOutcome::Stopped);
+        }
+        {
+            let guard = self.read_state()?;
+            require_authority(&guard, &write)?;
             self.storage.require_cipher_write(&write.pending)?;
         }
         if cancelled.load(Ordering::Acquire) {
