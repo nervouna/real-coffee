@@ -321,6 +321,13 @@ final class VaultMenuState {
         let field: VaultCopyField
     }
 
+    struct PasswordHistory {
+        let id: UUID
+        let target: VaultSplitViewModel.DetailTarget
+        let scroll: @MainActor () -> Void
+    }
+
+    var passwordHistory: PasswordHistory?
     var copyNotice: CopyNotice?
     var focusRevision: UInt64 = 0
     fileprivate(set) var windowRevision: UInt64 = 0
@@ -431,13 +438,19 @@ struct VaultMenuContext {
     }
 
     func retirePresentation() {
+        state.focusRevision &+= 1
         model.retirePresentation()
+    }
+
+    private func retireInlinePresentationForExport() {
+        state.focusRevision &+= 1
+        model.retireInlinePresentation()
     }
 
     func mainWindowResigned() {
         state.windowRevision &+= 1
         if model.presentation.environmentExport?.panel != nil {
-            model.retireInlinePresentation()
+            retireInlinePresentationForExport()
             return
         }
         if model.presentation.largeTypePanel != nil, model.largeTypePage(store: store) != nil { return }
@@ -447,13 +460,36 @@ struct VaultMenuContext {
     func otherWindowFocused(_ window: NSWindow) {
         if let panel = model.presentation.environmentExport?.panel {
             if window === panel {
-                model.retireInlinePresentation()
+                retireInlinePresentationForExport()
             } else {
                 retirePresentation()
             }
             return
         }
         if window !== model.presentation.largeTypePanel { retirePresentation() }
+    }
+
+    private func currentPasswordHistory(for target: VaultMenuTarget) -> VaultMenuState.PasswordHistory? {
+        guard target.authorized, navigationAvailable, historyKeysAvailable, model.presentation.menuState === state,
+              model.presentation.showsDetails, !folderSelectionNeedsRepair,
+              let section = state.passwordHistory, section.target.version == target.version,
+              model.isRevealed(section.target, store: store),
+              let item = resolve(target), !item.passwordHistory.isEmpty else { return nil }
+        return section
+    }
+
+    func passwordHistoryAction(on target: VaultMenuTarget?) -> (@MainActor () -> Void)? {
+        guard let target, let window = state.marker.window,
+              let id = currentPasswordHistory(for: target)?.id else { return nil }
+        let focus = state.focusRevision
+        let editor = model.editorGeneration
+        let authority = model.presentationAuthority
+        return { [weak window] in
+            guard let window, window === state.marker.window, state.focusRevision == focus,
+                  model.editorGeneration == editor, model.presentationAuthority == authority,
+                  let section = currentPasswordHistory(for: target), section.id == id else { return }
+            section.scroll()
+        }
     }
 
     func primaryVisible(on target: VaultMenuTarget?) -> Bool {

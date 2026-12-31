@@ -272,6 +272,8 @@ struct ItemDetailHeader: View {
 
 private struct RevealedItemDetailView: View {
     @Environment(\.vaultDetailAccess) private var access
+    @Environment(\.vaultCopyContext) private var menu
+    @State private var historyID = UUID()
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
@@ -283,6 +285,25 @@ private struct RevealedItemDetailView: View {
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
+            detail
+                .onAppear {
+                    guard let menu, menu.store === store, menu.model === splitViewModel,
+                          let access, access.canReadFields, !item.passwordHistory.isEmpty else { return }
+                    let id = historyID
+                    menu.state.passwordHistory = .init(id: id, target: access.target) {
+                        proxy.scrollTo(id, anchor: .top)
+                    }
+                }
+                .onDisappear {
+                    guard let menu, menu.state.passwordHistory?.id == historyID else { return }
+                    menu.state.passwordHistory = nil
+                    historyID = UUID()
+                }
+        }
+    }
+
+    private var detail: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 ItemDetailHeader(
@@ -358,6 +379,7 @@ private struct RevealedItemDetailView: View {
 
                 if !item.passwordHistory.isEmpty {
                     passwordHistorySection
+                        .id(historyID)
                 }
 
                 metadataSection

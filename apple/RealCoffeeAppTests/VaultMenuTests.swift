@@ -100,6 +100,233 @@ struct VaultMenuTests {
         #expect(fixture.menu.isAvailable)
     }
 
+    private func passwordHistoryWindow(for menu: VaultMenuContext, in fixture: Fixture) throws -> NSWindow {
+        let engine = fixture.harness.engine
+        for index in [0, 2] {
+            engine.storedItems[index].passwordHistory = [
+                FfiVaultPasswordHistory(password: UUID().uuidString, lastUsedDate: nil),
+            ]
+        }
+        try menu.store.reloadItemsFromSharedStorage()
+        return menuWindow(for: menu)
+    }
+
+    private func menuWindow(for menu: VaultMenuContext) -> NSWindow {
+        menu.model.bindNavigation(to: menu.store)
+        menu.model.presentation.menuState = menu.state
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: .borderless, backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(menu.state.marker)
+        return window
+    }
+
+    private func mountHistory(_ menu: VaultMenuContext, scroll: @escaping @MainActor () -> Void) throws {
+        let id = try #require(menu.model.selectedItemId)
+        let detail = try #require(menu.model.detailTarget(for: id, store: menu.store))
+        menu.state.passwordHistory = .init(id: UUID(), target: detail, scroll: scroll)
+    }
+
+    @Test
+    func passwordHistoryUsesOnlyTheAuthorizedMountedSelection() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = menu.model
+        let window = try passwordHistoryWindow(for: menu, in: fixture)
+        defer { window.close() }
+        let copies = fixture.harness.pasteboard.changeCount
+        var scrolls = 0
+        model.selectedItemId = "one"
+        let selected = try #require(menu.target(id: model.selectedItemId))
+        #expect(menu.passwordHistoryAction(on: selected) == nil)
+        try mountHistory(menu) { scrolls += 1 }
+        let clicked = try #require(menu.rowTarget(for: ["one"]))
+        menu.passwordHistoryAction(on: selected)?()
+        menu.passwordHistoryAction(on: clicked)?()
+        #expect(scrolls == 2)
+        #expect(menu.passwordHistoryAction(on: menu.rowTarget(for: ["protected"])) == nil)
+        #expect(menu.passwordHistoryAction(on: menu.rowTarget(for: ["two"])) == nil)
+        #expect(model.selectedItemId == "one")
+        let previous = try #require(menu.passwordHistoryAction(on: clicked))
+        menu.itemSelection(for: model.filteredItems(in: menu.store)).wrappedValue = ["one", "two"]
+        #expect(menu.passwordHistoryAction(on: selected) == nil)
+        previous()
+        #expect(model.listSelection.ids == ["one", "two"])
+        model.selectedItemId = "two"
+        try mountHistory(menu) { scrolls += 1 }
+        #expect(menu.passwordHistoryAction(on: menu.target(id: "two")) == nil)
+        model.selectedItemId = "protected"
+        try mountHistory(menu) { scrolls += 1 }
+        let gated = try #require(menu.target(id: model.selectedItemId))
+        #expect(menu.passwordHistoryAction(on: gated) == nil)
+        #expect(menu.passwordHistoryAction(on: menu.rowTarget(for: ["one"])) == nil)
+        #expect(model.selectedItemId == "protected")
+        try await fixture.verifySelected()
+        #expect(menu.passwordHistoryAction(on: gated) == nil)
+        let verified = try #require(menu.passwordHistoryAction(on: menu.target(id: "protected")))
+        let other = try #require(menu.rowTarget(for: ["one"]))
+        try #require(other.authorized)
+        #expect(menu.passwordHistoryAction(on: other) == nil)
+        verified()
+        #expect(scrolls == 3)
+        let gate = TrashMoveGate()
+        defer { gate.open() }
+        fixture.harness.engine.repromptGate = gate
+        let checking = Task { try await fixture.verifySelected() }
+        try await gate.waitUntilEntered()
+        #expect(menu.passwordHistoryAction(on: menu.target(id: "protected")) == nil)
+        verified()
+        gate.open()
+        try await checking.value
+        model.endDetailReveal()
+        verified()
+        #expect(menu.passwordHistoryAction(on: menu.target(id: "protected")) == nil)
+        #expect(scrolls == 3)
+        #expect(!menu.canNavigate(.back))
+        #expect(model.presentation.primary == nil)
+        #expect(menu.state.copyNotice == nil)
+        #expect(fixture.harness.pasteboard.changeCount == copies)
+    }
+
+    @Test
+    func passwordHistoryRechecksTheActiveWindowAndPresentationAtDispatch() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = menu.model
+        let window = try passwordHistoryWindow(for: menu, in: fixture)
+        defer { window.close() }
+        model.selectedItemId = "one"
+        var scrolls = 0
+        try mountHistory(menu) { scrolls += 1 }
+        let target = try #require(menu.target(id: model.selectedItemId))
+        let beforeResigning = try #require(menu.passwordHistoryAction(on: target))
+        fixture.focused = false
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        beforeResigning()
+        menu.mainWindowResigned()
+        fixture.focused = true
+        beforeResigning()
+        let text = NSTextView(frame: .zero)
+        window.contentView?.addSubview(text)
+        let beforeEditing = try #require(menu.passwordHistoryAction(on: target))
+        try #require(window.makeFirstResponder(text))
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        beforeEditing()
+        try #require(window.makeFirstResponder(nil))
+        let action = try #require(menu.passwordHistoryAction(on: target))
+        let other = fixture.menu
+        model.presentation.menuState = other.state
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        action()
+        model.presentation.menuState = menu.state
+        model.isGeneratorPresented = true
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        action()
+        model.isGeneratorPresented = false
+        menu.requestSignOut()
+        let prompt = try #require(menu.state.pending)
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        action()
+        menu.cancel(prompt)
+        menu.create()
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        action()
+        model.presentedEditorMode = nil
+        action()
+        let attached = try #require(menu.passwordHistoryAction(on: target))
+        menu.state.marker.removeFromSuperview()
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        attached()
+        #expect(model.selectedItemId == "one")
+        #expect(scrolls == 0)
+    }
+
+    @Test
+    func delayedPasswordHistoryCannotFollowNavigationPublicationOrLock() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = menu.model
+        let store = menu.store
+        let window = try passwordHistoryWindow(for: menu, in: fixture)
+        defer { window.close() }
+        model.selectedItemId = "one"
+        var scrolls = 0
+        func mount() throws -> @MainActor () -> Void {
+            try mountHistory(menu) { scrolls += 1 }
+            return try #require(menu.passwordHistoryAction(on: menu.target(id: model.selectedItemId)))
+        }
+        let detached = try mount()
+        menu.state.passwordHistory = nil
+        detached()
+        let hidden = try mount()
+        detached()
+        menu.toggleDetails?()
+        #expect(!model.presentation.showsDetails)
+        #expect(menu.passwordHistoryAction(on: menu.target(id: "one")) == nil)
+        hidden()
+        menu.toggleDetails?()
+        let beforeNavigation = try mount()
+        hidden()
+        menu.go(to: .logins)
+        beforeNavigation()
+        #expect(model.selectedItemId == nil)
+        menu.navigate(.back)
+        #expect(model.selectedItemId == "one")
+        let beforePublication = try mount()
+        beforeNavigation()
+        fixture.harness.engine.storedItems[0].passwordHistory = [
+            FfiVaultPasswordHistory(password: UUID().uuidString, lastUsedDate: nil),
+        ]
+        try store.reloadItemsFromSharedStorage()
+        beforePublication()
+        #expect(menu.passwordHistoryAction(on: menu.target(id: "one")) == nil)
+        let beforeLock = try mount()
+        beforePublication()
+        try await store.lock()
+        beforeLock()
+        try await fixture.unlock()
+        model.bindNavigation(to: store)
+        model.selectedItemId = "one"
+        let fresh = VaultMenuContext(store: store, model: model, state: menu.state) { true }
+        try mountHistory(fresh) { scrolls += 1 }
+        beforeLock()
+        #expect(menu.passwordHistoryAction(on: fresh.target(id: "one")) == nil)
+        #expect(scrolls == 0)
+        fresh.passwordHistoryAction(on: fresh.target(id: "one"))?()
+        #expect(scrolls == 1)
+    }
+
+    @Test
+    func detailsCommandExpiresWhenTheSameWindowRegainsFocus() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let window = menuWindow(for: menu)
+        defer { window.close() }
+        menu.model.selectedItemId = "one"
+        let text = NSTextView(frame: .zero)
+        window.contentView?.addSubview(text)
+        try #require(window.makeFirstResponder(text))
+
+        for visible in [true, false] {
+            let stale = try #require(menu.toggleDetails)
+            fixture.focused = false
+            menu.mainWindowResigned()
+            fixture.focused = true
+            stale()
+            #expect(menu.model.presentation.showsDetails == visible)
+            let fresh = try #require(menu.toggleDetails)
+            fresh()
+            #expect(menu.model.presentation.showsDetails == !visible)
+            #expect(menu.model.selectedItemId == "one")
+        }
+    }
+
     @Test
     func detailsCommandBelongsToTheFocusedWindowAndCurrentSelection() async throws {
         let fixture = try await Fixture()

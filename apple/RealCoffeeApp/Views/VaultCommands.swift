@@ -175,10 +175,12 @@ extension VaultMenuContext {
         let version = model.selectedItemId.flatMap { store.itemVersion(for: $0) }
         let target = VaultWindowTarget(store: store, model: model, version: version)
         let revision = model.listRevision
+        let focus = state.focusRevision
         let editor = model.editorGeneration
         let handoff = model.presentation.handoff
         return { [weak window = state.marker.window] in
-            guard window === state.marker.window, canToggleDetails, target.isCurrent(in: store, model: model),
+            guard window === state.marker.window, state.focusRevision == focus,
+                  canToggleDetails, target.isCurrent(in: store, model: model),
                   revision == model.listRevision, editor == model.editorGeneration,
                   handoff == model.presentation.handoff else { return }
             if model.selectedSection == .watchtower && model.searchQuery.isEmpty {
@@ -551,6 +553,9 @@ struct VaultItemActions: View {
         }
         presentation(.reveal)
         presentation(.largeType)
+        let history = menu?.passwordHistoryAction(on: target)
+        Button("Password History") { history?() }
+            .disabled(history == nil)
         button("Open Website", .website, key: VaultWindowCommand.website.shortcut)
         Divider()
     }

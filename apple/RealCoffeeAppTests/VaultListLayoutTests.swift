@@ -350,6 +350,93 @@ struct VaultListLayoutTests {
         #expect(menu.visibleDetail?.id == first.id)
     }
 
+    @Test
+    func passwordHistoryScrollsTheMountedDetailTwiceWithoutRevealingOrCopying() async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let store = harness.store
+        let previous = UUID().uuidString
+        var item = TestFixtures.login(
+            id: "history", name: "Atlas", password: nil, notes: String(repeating: "Synthetic note\n", count: 60)
+        )
+        item.passwordHistory = [FfiVaultPasswordHistory(password: previous, lastUsedDate: nil)]
+        harness.engine.storedItems = [item]
+        _ = try await store.signIn(
+            baseUrl: "https://vault.invalid", email: "test@example.invalid",
+            masterPassword: harness.engine.expectedMasterPassword
+        )
+        let suite = "VaultListLayoutTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = VaultSplitViewModel(userDefaults: defaults)
+        model.bindNavigation(to: store)
+        model.selectedItemId = item.id
+        let menu = VaultMenuContext(store: store, model: model, state: VaultMenuState()) { true }
+        model.presentation.menuState = menu.state
+        let size = CGSize(width: 520, height: 320)
+        let view = ItemDetailView(store: store, splitViewModel: model, item: item)
+            .environment(\.vaultCopyContext, menu)
+            .background {
+                VaultWindowMarker(marker: menu.state.marker)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .frame(width: size.width, height: size.height)
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.sharingType = .none
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+
+        func detailScroll(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.documentView?.bounds.height ?? 0 > size.height * 2 {
+                return scroll
+            }
+            for child in view.subviews {
+                if let scroll = detailScroll(in: child) { return scroll }
+            }
+            return nil
+        }
+        let mask = "••••••••••••"
+        let row = "Previous password"
+        func frames() -> [String: CGRect] { accessibleFrames(in: host, markers: ["Atlas", mask, row, previous]) }
+        let target = try #require(menu.target(id: model.selectedItemId))
+        try await waitForLayout(in: host) {
+            detailScroll(in: host) != nil && menu.passwordHistoryAction(on: target) != nil
+        }
+        let scroll = try #require(detailScroll(in: host))
+        let top = scroll.contentView.bounds.origin
+        let viewport = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
+        let copies = harness.pasteboard.changeCount
+        let writes = harness.engine.localChangeCount()
+        let jump = try #require(menu.passwordHistoryAction(on: target))
+        for _ in 0..<2 {
+            try await waitForLayout(in: host) {
+                let current = frames()
+                guard let title = current["Atlas"], viewport.contains(title) else { return false }
+                return !viewport.intersects(current[row] ?? .null) && !viewport.intersects(current[mask] ?? .null)
+            }
+            jump()
+            try await waitForLayout(in: host) {
+                let current = frames()
+                guard let label = current[row], let concealed = current[mask] else { return false }
+                return !label.isEmpty && !concealed.isEmpty && viewport.contains(label) && viewport.contains(concealed)
+            }
+            let masked = frames()[previous] == nil
+            #expect(masked)
+            #expect(scroll.contentView.bounds.origin != top)
+            #expect(harness.pasteboard.changeCount == copies)
+            #expect(harness.engine.localChangeCount() == writes)
+            scroll.contentView.scroll(to: top)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
     private func waitForLayout(in host: NSView, until ready: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while ContinuousClock.now < deadline {
