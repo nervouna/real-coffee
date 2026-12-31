@@ -87,10 +87,20 @@ jobs:
           echo "Vaultwarden 1.37.5 SQLite $SERVER_REVISION"
           echo "Vaultwarden 1.37.5 SQLite $SERVER_REVISION" >> "$GITHUB_STEP_SUMMARY"
           root="$(mktemp -d "$RUNNER_TEMP/rc-live.XXXXXXXX")"
+          root_id="$(/usr/bin/stat -f '%d:%i' "$root")"
+          live_started=false
+          remove_workspace() {
+            [[ ! -L "$root" && "$(/usr/bin/stat -f '%d:%i' "$root")" == "$root_id" ]] || return 1
+            if [[ "$live_started" == true ]]; then
+              rm -f -- "$root/vaultwarden" && rmdir -- "$root"
+            else
+              /bin/rm -rfx -- "$root"
+            fi
+          }
           cleanup() {
             local status=$?
             trap - EXIT
-            if rm -rf -- "$root" && [[ ! -e "$root" ]]; then
+            if remove_workspace 2>/dev/null && [[ ! -e "$root" && ! -L "$root" ]]; then
               echo "Disposable Apple live workspace removed"
             else
               echo "Disposable Apple live workspace cleanup failed"
@@ -109,8 +119,9 @@ jobs:
             VW_VERSION=1.37.5 nice -n 15 cargo build --locked --features sqlite --bin vaultwarden \
             --manifest-path build/apple-live-source/Cargo.toml --target-dir "$root/target"
           mv "$root/target/debug/vaultwarden" "$root/vaultwarden"
-          rm -rf -- "$root/target" "$root/cargo" "$root/home" "$root/tmp"
+          /bin/rm -rfx -- "$root/target" "$root/cargo" "$root/home" "$root/tmp"
           export RC_APPLE_LIVE_ROOT="$root"
+          live_started=true
           ./scripts/deadline 600 -- python3 -m unittest discover -s scripts -p test_apple_live.py -v
           ./scripts/deadline 5700 -- nice -n 15 python3 scripts/apple_live.py run
           if [[ "$IOS_ICON_REVIEW" == enabled ]]; then

@@ -650,6 +650,135 @@ class AppleLiveTests(unittest.TestCase):
         self.assertNotIn("private relay error", "\n".join(messages))
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_metal_mount_path_stays_blocked_through_server_shutdown(self):
+        attempts = []
+        original_stop = live.stop
+
+        def attempt_mount():
+            mounts = home / "Library/Developer/DVTDownloads/MetalToolchain/mounts"
+            self.assertTrue(mounts.is_file())
+            self.assertFalse(mounts.is_symlink())
+            with self.assertRaises(NotADirectoryError):
+                (mounts / ("a" * 40)).mkdir()
+            attempts.append(True)
+
+        def client(server, root):
+            nonlocal home
+            home = root
+            env = live.client_environment(root)
+            for key in ("HOME", "CFFIXED_USER_HOME", "TMPDIR"):
+                self.assertEqual(env[key], str(home))
+            attempt_mount()
+            return status, passing_output()
+
+        def stop(child):
+            original_stop(child)
+            attempt_mount()
+
+        for status in (0, 37, 124, 143):
+            home = None
+            attempts.clear()
+            with (
+                self.subTest(status=status),
+                mock.patch("apple_live.run_client", client),
+                mock.patch("apple_live.stop", stop),
+            ):
+                self.assertEqual(live.exercise(self.binary, self.root, lambda _: None), status)
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_replaced_metal_path_rejects_success_and_preserves_client_failure(self):
+        def client(server, root):
+            mounts = root / "Library/Developer/DVTDownloads/MetalToolchain/mounts"
+            mounts.unlink()
+            mounts.mkdir()
+            marker = mounts / "unrelated"
+            marker.touch()
+            markers.append(marker)
+            return status, passing_output()
+
+        for status, expected in ((0, 1), (37, 37)):
+            markers = []
+            messages = []
+            with self.subTest(status=status), mock.patch("apple_live.run_client", client):
+                self.assertEqual(live.exercise(self.binary, self.root, messages.append), expected)
+                self.assertTrue(markers[0].is_file())
+                self.assertNotIn(str(self.root), "\n".join(messages))
+                self.assertNotIn("Apple live server and disposable storage removed", messages)
+
+    def test_swapped_workspace_never_creates_a_retirement_directory_through_a_link(self):
+        other = self.root / "other"
+        other.mkdir()
+        workspace = self.root / "workspace"
+        workspace.mkdir(mode=0o700)
+        with self.assertRaises(live.IsolationError):
+            with live.client_home(workspace):
+                workspace.rename(self.root / "original")
+                workspace.symlink_to(other, target_is_directory=True)
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_swapped_home_or_metal_ancestor_never_follows_a_link(self):
+        other = self.root / "other"
+        other.mkdir()
+        marker = other / "marker"
+        marker.touch()
+        for name in (".", "Library/Developer"):
+            with self.subTest(name=name), self.assertRaises(live.IsolationError):
+                with live.client_home(self.root) as home:
+                    target = home / name
+                    target.rename(target.with_suffix(".original"))
+                    target.symlink_to(other, target_is_directory=True)
+            self.assertTrue(marker.is_file())
+            self.assertTrue(target.is_symlink())
+
+    def test_replacement_during_home_retirement_is_not_recursively_removed(self):
+        rename = os.rename
+        markers = []
+
+        def replace(*args, **kwargs):
+            mounts = home / "Library/Developer/DVTDownloads/MetalToolchain/mounts"
+            mounts.unlink()
+            mounts.mkdir()
+            (mounts / "marker").touch()
+            rename(*args, **kwargs)
+            markers.extend(self.root.rglob("marker"))
+
+        with mock.patch("apple_live.os.rename", replace), self.assertRaises(live.IsolationError):
+            with live.client_home(self.root) as home:
+                pass
+        self.assertEqual(len(markers), 1)
+        self.assertTrue(markers[0].is_file())
+
+    def test_unrelated_mount_is_never_entered_during_home_cleanup(self):
+        lstat = os.lstat
+
+        def mounted(name, **kwargs):
+            entry = lstat(name, **kwargs)
+            if name == "other-volume":
+                return mock.Mock(st_dev=entry.st_dev + 1)
+            return entry
+
+        with mock.patch("apple_live.os.lstat", mounted), self.assertRaises(live.IsolationError):
+            with live.client_home(self.root) as home:
+                other = home / "other-volume"
+                other.mkdir()
+                marker = other / "marker"
+                marker.touch()
+        self.assertEqual(len(list(self.root.rglob("marker"))), 1)
+
+    def test_late_recreation_of_retired_home_fails_without_removing_the_replacement(self):
+        rename = os.rename
+
+        def recreate(*args, **kwargs):
+            rename(*args, **kwargs)
+            home.mkdir()
+            (home / "late").touch()
+
+        with mock.patch("apple_live.os.rename", recreate), self.assertRaises(live.IsolationError):
+            with live.client_home(self.root) as home:
+                pass
+        self.assertTrue((home / "late").is_file())
+
     def test_cleanup_failure_cannot_turn_a_failed_child_into_success(self):
         messages = []
         with mock.patch("apple_live.stop", side_effect=self.stop_then_fail):

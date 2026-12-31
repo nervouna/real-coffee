@@ -7,6 +7,7 @@ import select
 import signal
 import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import tempfile
@@ -593,13 +594,92 @@ def complete(output, emit):
     return valid and swift_valid
 
 
+def require_entry(parent, name, expected):
+    current = os.lstat(name, dir_fd=parent)
+    if not os.path.samestat(current, expected) or current.st_uid != os.getuid():
+        raise IsolationError
+
+
+def remove_home_contents(directory, protected):
+    parent = os.fstat(directory)
+    for name in os.listdir(directory):
+        entry = os.lstat(name, dir_fd=directory)
+        if entry.st_dev != parent.st_dev or entry.st_uid != os.getuid():
+            raise IsolationError
+        expected = protected.get((parent.st_ino, name))
+        if expected is not None and not os.path.samestat(entry, expected):
+            raise IsolationError
+        if not stat.S_ISDIR(entry.st_mode):
+            os.unlink(name, dir_fd=directory)
+            continue
+        child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            if not os.path.samestat(os.fstat(child), entry):
+                raise IsolationError
+            remove_home_contents(child, protected)
+            require_entry(directory, name, entry)
+            os.rmdir(name, dir_fd=directory)
+        finally:
+            os.close(child)
+
+
+@contextlib.contextmanager
+def client_home(root):
+    require_hosted()
+    with contextlib.ExitStack() as handles:
+        workspace = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        handles.callback(os.close, workspace)
+        workspace_entry = os.fstat(workspace)
+        if workspace_entry.st_mode & 0o077 or workspace_entry.st_uid != os.getuid():
+            raise IsolationError
+        entries = []
+
+        def hold(parent, name, flags):
+            child = os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            handles.callback(os.close, child)
+            entry = os.fstat(child)
+            if entry.st_dev != workspace_entry.st_dev or entry.st_uid != os.getuid():
+                raise IsolationError
+            entries.append((parent, name, entry))
+            return child
+
+        home = Path(tempfile.mkdtemp(dir=root))
+        home_fd = hold(workspace, home.name, os.O_DIRECTORY)
+        home_entry = os.fstat(home_fd)
+        parent = home_fd
+        for name in ("Library", "Developer", "DVTDownloads", "MetalToolchain"):
+            os.mkdir(name, 0o700, dir_fd=parent)
+            parent = hold(parent, name, os.O_DIRECTORY)
+        hold(parent, "mounts", os.O_CREAT | os.O_EXCL)
+        try:
+            yield home
+        finally:
+            require_entry(None, root, workspace_entry)
+            protected = {}
+            for parent, name, entry in entries:
+                require_entry(parent, name, entry)
+                protected[os.fstat(parent).st_ino, name] = entry
+            retired = Path(tempfile.mkdtemp(dir=root))
+            os.rename(home.name, retired.name, src_dir_fd=workspace, dst_dir_fd=workspace)
+            require_entry(workspace, retired.name, home_entry)
+            remove_home_contents(home_fd, protected)
+            require_entry(workspace, retired.name, home_entry)
+            os.rmdir(retired.name, dir_fd=workspace)
+            for name in (home.name, retired.name):
+                try:
+                    os.lstat(name, dir_fd=workspace)
+                except FileNotFoundError:
+                    continue
+                raise IsolationError
+
+
 def exercise(binary, root, emit=report):
     status = None
     try:
-        with tempfile.TemporaryDirectory(dir=root) as temp:
-            with instance(binary, Path(temp)) as server:
+        with client_home(root) as home:
+            with instance(binary, root) as server:
                 emit("Native Vaultwarden listening on verified loopback")
-                status, output = run_client(server, Path(temp))
+                status, output = run_client(server, home)
                 if server.failed.is_set():
                     raise IsolationError
                 valid = False
@@ -608,8 +688,6 @@ def exercise(binary, root, emit=report):
                 elif not status and cancel_signal is None:
                     valid = complete(output, emit)
                     health(server)
-        if Path(temp).exists():
-            raise IsolationError
     except subprocess.TimeoutExpired:
         emit("Apple live process deadline exceeded")
         return status or 124
