@@ -358,8 +358,14 @@ def scan_rust(text: str) -> list[int]:
     return violations
 
 
+def swift_code(text: str) -> str:
+    code = list(re.sub(r"[^\n]", " ", text))
+    scan_swift(text, code=code)
+    return "".join(code)
+
+
 def scan_swift(
-    text: str, *, allow_package_tools_version: bool = False
+    text: str, *, allow_package_tools_version: bool = False, code: list[str] | None = None
 ) -> list[int]:
     violations: list[int] = []
     n = len(text)
@@ -443,6 +449,9 @@ def scan_swift(
                         line += 1
                     i += 1
             continue
+
+        if code is not None and len(stack) == 1:
+            code[i] = ch
 
         if ch == "(":
             if len(stack) > 1:

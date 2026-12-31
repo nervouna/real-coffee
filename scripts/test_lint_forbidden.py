@@ -28,6 +28,113 @@ class LintForbiddenTest(unittest.TestCase):
     def test_shares_skip_dirs_with_comment_lint(self) -> None:
         self.assertIs(lint_forbidden.SKIP_DIRS, lint_no_comments.SKIP_DIRS)
 
+    def test_ios_layout_direct_literals(self) -> None:
+        path = "apple/RealCoffeeiOS/Views/Detail.swift"
+        for call in (
+            ".padding(0)",
+            ".padding(.horizontal, 10)",
+            ".padding([.leading, .bottom], -1.25)",
+            ".padding(.init(top: 2, leading: inset, bottom: .zero, trailing: inset))",
+            ".padding(EdgeInsets(top: inset, leading: 2, bottom: inset, trailing: 4))",
+            "VStack(alignment: .leading, spacing: +0.5)",
+            "GridItem(.fixed(20), spacing: 1_000)",
+            ".cornerRadius(4, antialiased: true)",
+            ".background(.thinMaterial, in: .rect(cornerRadius: 0x10))",
+            ".font(.system(size: 15))",
+            ".font(Font.system(size: 1.2e+1, weight: .medium))",
+        ):
+            with self.subTest(call=call):
+                self.assertEqual(self.run_rules({path: call}), [(path, 1, "ios-layout-literal")])
+
+    def test_ios_layout_nested_arguments_report_the_literal_line(self) -> None:
+        path = "apple/RealCoffeeiOS/Views/Rows/Row.swift"
+        lines = [
+            "VStack(alignment: .center, spacing:",
+            "    -2.5) {",
+            '    Text("Example").padding(',
+            "        [.horizontal, .bottom],",
+            "        4",
+            "    ).background(shape(value: 2, in: RoundedRectangle(",
+            "        cornerRadius: 6, style: .continuous)))",
+            "    .font(",
+            "        .system(",
+            "            size:",
+            "                12,",
+            "            weight: .regular))",
+            "}",
+        ]
+        expected = [(path, line, "ios-layout-literal") for line in (2, 5, 7, 11)]
+        self.assertEqual(self.run_rules({path: "\n".join(lines)}), expected)
+
+    def test_ios_layout_allows_defaults_members_and_computed_values(self) -> None:
+        path = "apple/RealCoffeeiOS/Views/List.swift"
+        for call in (
+            ".padding().padding(.horizontal).padding(.vertical, nil)",
+            ".padding(iOSLayout.contentInset).padding(.trailing, .zero)",
+            ".padding(.horizontal, max(0, width - layout.inset))",
+            ".padding(.init(top: 1 / scale, leading: .zero, bottom: gap, trailing: .zero))",
+            "VStack(spacing: 1 / scale) { HStack(spacing: .zero) {} }",
+            "VStack(spacing: values.1).spacing(4)",
+            "RoundedRectangle(cornerRadius: iOSLayout.radius + 1)",
+            ".cornerRadius(1.5 * size).font(.system(.title3, design: .monospaced))",
+            ".font(.system(size: metrics.fontSize, weight: .bold))",
+            '.font(.custom("Example", size: 18)).frame(width: 140, height: 44)',
+            "Model.system(size: 7).padding(.leading, offset(2))",
+            "foo(lineSpacing: 6, innerCornerRadius: 2, size: 1, values: [spacing: 4])",
+        ):
+            with self.subTest(call=call):
+                self.assertEqual(self.ids({path: call}), [])
+
+    def test_ios_layout_ignores_comments_and_string_contents(self) -> None:
+        path = "apple/RealCoffeeiOS/Views/Form.swift"
+        lines = [
+            '// Label().padding(4)',
+            'let example = #"Text("Title").font(.system(size: 14))"#',
+            'let value = "VStack(spacing: 8) \\(lookup("a"), 7)"',
+            'let title = """',
+            '    .cornerRadius(8)',
+            '    """',
+            "/* outer /* ignored */ HStack(spacing: 5) */",
+            'Text("\\\".padding(8)\\\"").padding(.horizontal, /* label */',
+            "    10 // exact inset",
+            ")",
+            "VStack(spacing: /* note */ 1 / scale) {}",
+        ]
+        source = "\n".join(lines)
+        self.assertEqual(self.run_rules({path: source}), [(path, 9, "ios-layout-literal")])
+        self.assertEqual(lint_no_comments.scan_swift(source), [1, 7, 8, 9, 11])
+
+    def test_ios_layout_scope(self) -> None:
+        paths = (
+            "apple/RealCoffeeiOS/iOSLayout.swift",
+            "apple/RealCoffeeiOS/ViewModels/Layout.swift",
+            "apple/RealCoffeeiOS/Views/Tests/Fixture.swift",
+            "apple/RealCoffeeiOS/Views/DetailTests.swift",
+            "apple/RealCoffeeiOS/Views/generated/View.swift",
+            "apple/RealCoffeeiOS/Views/Fixture.txt",
+            "apple/RealCoffeeiOSTests/Views/Detail.swift",
+            "apple/RealCoffeeApp/Views/Detail.swift",
+            "apple/RealCoffeeiOSAutoFill/Views/Detail.swift",
+        )
+        self.assertEqual(self.run_rules({path: ".padding(8)" for path in paths}), [])
+
+    def test_ios_layout_cli_rejects_literals_and_accepts_migrated_view(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = "apple/RealCoffeeiOS/Views/Login.swift"
+            view = pathlib.Path(tmp) / path
+            view.parent.mkdir(parents=True)
+            command = [sys.executable, str(SCRIPTS_DIR / "lint_forbidden.py"), "--root", tmp]
+            view.write_text('Text("Example")\n    .padding(16)\n', encoding="utf-8")
+            bad = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(bad.returncode, 1)
+            self.assertEqual(bad.stdout, f"{path}:2: ios-layout-literal\n")
+            self.assertEqual(bad.stderr, "")
+            view.write_text('Text("Example")\n    .padding(iOSLayout.contentInset)\n', encoding="utf-8")
+            good = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(good.returncode, 0)
+            self.assertEqual(good.stdout, "")
+            self.assertEqual(good.stderr, "")
+
     def test_native_oneshot(self) -> None:
         bad = {"extension/src/a.ts": "chrome.runtime.sendNativeMessage(h, m);\n"}
         self.assertEqual(self.run_rules(bad), [("extension/src/a.ts", 1, "native-oneshot")])
