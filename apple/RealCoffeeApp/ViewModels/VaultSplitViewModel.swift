@@ -217,6 +217,7 @@ final class VaultSplitViewModel {
     }
 
     func clearNavigation() {
+        errorMessage = nil
         navigation.clear()
         retireNavigationActions()
         selectedItemId = nil
@@ -383,7 +384,28 @@ final class VaultSplitViewModel {
             }
         }
     }
+    #if os(macOS)
+    private struct IncompleteDeletion: Error {
+        let result: TrashDeletion?
+    }
+
+    private var failedDeletion: TrashDeletion?
+    private var commandError: String?
+    var errorMessage: String? {
+        get {
+            if let failedDeletion, detailStore?.trashDeletion === failedDeletion {
+                return "Deletion was not confirmed. Check Trash before trying again."
+            }
+            return commandError
+        }
+        set {
+            failedDeletion = nil
+            commandError = newValue
+        }
+    }
+    #else
     var errorMessage: String?
+    #endif
     private(set) var trashTarget: TrashTarget?
     @ObservationIgnored private var trashSequence: UInt64 = 0
     var repromptPassword: String = ""
@@ -503,6 +525,7 @@ final class VaultSplitViewModel {
         #endif
         guard detailStore !== store else { return }
         #if os(macOS)
+        if detailStore != nil { errorMessage = nil }
         detailStore?.trashDeletion?.stop()
         #endif
         let initialBinding = detailStoreEpoch == 0
@@ -1283,9 +1306,8 @@ final class VaultSplitViewModel {
         guard store.canDeleteTrash, let version = store.itemVersion(for: id),
               let target = store.trashTarget(for: version) else { return }
         await moveTrashItem(id: id, store: store, restoring: false) {
-            guard let result = await store.deleteTrashedItems([target]), result.deleted == 1 else {
-                throw FfiError.Conflict(message: "Deletion was not confirmed. Check Trash before trying again.")
-            }
+            let result = await store.deleteTrashedItems([target])
+            guard result?.deleted == 1 else { throw IncompleteDeletion(result: result) }
         }
         #else
         await moveTrashItem(id: id, store: store, restoring: false) {
@@ -1326,6 +1348,14 @@ final class VaultSplitViewModel {
             } else if selectedItemId == optimistic {
                 return
             }
+            #if os(macOS)
+            if let incomplete = error as? IncompleteDeletion {
+                if let result = incomplete.result, result.failed > 0 || result.unknown > 0 {
+                    failedDeletion = result
+                }
+                return
+            }
+            #endif
             if errorMessage == nil {
                 errorMessage = AuthViewModel.describeError(error)
             }

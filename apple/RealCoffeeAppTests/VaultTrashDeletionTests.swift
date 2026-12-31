@@ -344,6 +344,43 @@ struct VaultTrashDeletionTests {
         #expect(f.store.trashDeletion?.refreshFailed == true)
     }
 
+    @Test(arguments: [true, false])
+    func singleFailureExpiresWithItsResultOrSession(_ dismiss: Bool) async throws {
+        let f = try await Fixture()
+        defer { f.cleanup() }
+        f.model.bindNavigation(to: f.store)
+        f.select(["a"])
+        f.engine.trashOutcomes = ["a": .failed]
+        await f.model.deletePermanently(id: "a", store: f.store)
+        let result = try #require(f.store.trashDeletion)
+        #expect(result.failed == 1)
+        #expect(f.model.errorMessage != nil)
+        if dismiss {
+            f.store.dismissTrashDeletion(result)
+        } else {
+            try await f.signIn("replacement@example.invalid")
+            f.model.bindNavigation(to: f.store)
+        }
+        #expect(f.store.trashDeletion == nil)
+        #expect(f.model.errorMessage == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func anUnprocessedSingleItemRestoresSelectionWithoutASecondError(_ stopped: Bool) async throws {
+        let f = try await Fixture()
+        defer { f.cleanup() }
+        f.select(["a"])
+        let outcome: FfiTrashOutcome = stopped ? .stopped : .skipped
+        f.engine.trashOutcomes = ["a": outcome]
+        await f.model.deletePermanently(id: "a", store: f.store)
+        let result = try #require(f.store.trashDeletion)
+        #expect(result.skipped == (stopped ? 0 : 1))
+        #expect(result.unprocessed == (stopped ? 1 : 0))
+        #expect(f.model.selectedItemId == "a")
+        #expect(f.model.errorMessage == nil)
+        #expect(f.engine.trashWriteIDs.isEmpty)
+    }
+
     @Test
     func lateWriteResultsCannotAppearInAnotherAccount() async throws {
         let f = try await Fixture()
