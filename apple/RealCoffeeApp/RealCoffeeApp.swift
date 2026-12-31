@@ -8,6 +8,7 @@ struct RealCoffeeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openURL) private var openURL
+    @State private var helpTopic = HelpTopic.overview
     @State private var store: VaultStore
     @State private var startupFailure: String?
     @State private var authViewModel = AuthViewModel()
@@ -139,14 +140,11 @@ struct RealCoffeeApp: App {
             VaultCommands(
                 quickAccessShortcut: hotkeyManager.configuration.displayString,
                 showQuickAccess: quickAccessAction,
-                showKeyboardShortcuts: { openWindow(id: "keyboard-shortcuts") }
+                helpMenu: HelpMenu(topic: $helpTopic) { openWindow(id: $0) }
             )
         }
 
-        Window("Keyboard Shortcuts", id: "keyboard-shortcuts") {
-            KeyboardShortcutsView(quickAccessShortcut: hotkeyManager.configuration.displayString)
-        }
-        .defaultSize(width: 480, height: 620)
+        HelpWindows(topic: $helpTopic, quickAccessShortcut: hotkeyManager.configuration.displayString)
 
         Settings {
             if let startupFailure {

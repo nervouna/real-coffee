@@ -23,18 +23,6 @@ extension FocusedValues {
     }
 }
 
-extension VaultMenuContext {
-    var showWebsiteIconsBinding: Binding<Bool> {
-        Binding(
-            get: { store.showWebsiteIcons },
-            set: { value in
-                guard isAvailable else { return }
-                store.showWebsiteIcons = value
-            }
-        )
-    }
-}
-
 struct VaultWindowMarker: NSViewRepresentable {
     let marker: NSView
 
@@ -169,18 +157,104 @@ final class VaultMenuTitle: NSObject {
     }
 }
 
+extension VaultMenuContext {
+    var detailsTitle: String {
+        model.presentation.showsDetails ? "Hide Details" : "Show Details"
+    }
+
+    private var canToggleDetails: Bool {
+        guard isAvailable, ownsSelection, model.acceptsPresentation(in: store),
+              !selectionNeedsRepair, !folderSelectionNeedsRepair else { return false }
+        guard let handoff = model.presentation.handoff else { return true }
+        return model.presentation.showsDetails && handoff.requiresVerification
+    }
+
+    var toggleDetails: (@MainActor () -> Void)? {
+        guard canToggleDetails else { return nil }
+        let visible = model.presentation.showsDetails
+        let version = model.selectedItemId.flatMap { store.itemVersion(for: $0) }
+        let target = VaultWindowTarget(store: store, model: model, version: version)
+        let revision = model.listRevision
+        let windowRevision = state.windowRevision
+        let focus = state.focusRevision
+        let editor = model.editorGeneration
+        let handoff = model.presentation.handoff
+        return { [weak window = state.marker.window] in
+            guard window === state.marker.window, state.windowRevision == windowRevision,
+                  state.focusRevision == focus,
+                  canToggleDetails, target.isCurrent(in: store, model: model),
+                  revision == model.listRevision, editor == model.editorGeneration,
+                  handoff == model.presentation.handoff else { return }
+            if model.selectedSection == .watchtower && model.searchQuery.isEmpty {
+                model.navigation.preserveViewport(in: store)
+            }
+            model.setDetailsVisible(!visible, state: state)
+        }
+    }
+
+    var showCountsBinding: Binding<Bool> {
+        let revision = state.windowRevision
+        return Binding(
+            get: { model.showsSidebarCounts },
+            set: { value in
+                guard revision == state.windowRevision, navigationAvailable else { return }
+                model.showsSidebarCounts = value
+            }
+        )
+    }
+
+    var canGroupByType: Bool { navigationAvailable && !store.syncInProgress }
+
+    var groupByTypeBinding: Binding<Bool> {
+        let revision = state.windowRevision
+        return Binding(
+            get: { model.groupsByType },
+            set: { value in
+                guard revision == state.windowRevision, canGroupByType,
+                      model.groupsByType != value else { return }
+                if model.selectedSection != .watchtower || !model.searchQuery.isEmpty {
+                    model.navigation.preserveViewport(in: store)
+                }
+                model.groupsByType = value
+            }
+        )
+    }
+
+    var showWebsiteIconsBinding: Binding<Bool> {
+        Binding(
+            get: { store.showWebsiteIcons },
+            set: { value in
+                guard isAvailable else { return }
+                store.showWebsiteIcons = value
+            }
+        )
+    }
+
+    var compactListBinding: Binding<Bool> {
+        let revision = state.windowRevision
+        return Binding(
+            get: { model.usesCompactList },
+            set: { value in
+                guard revision == state.windowRevision, navigationAvailable else { return }
+                model.usesCompactList = value
+            }
+        )
+    }
+}
+
 struct VaultCommands: Commands {
     @FocusedValue(\.vaultMenu) private var menu
     @FocusedValue(\.vaultEditor) private var editor
     let quickAccessShortcut: String
     let showQuickAccess: (@MainActor () -> Void)?
-    var showKeyboardShortcuts: (@MainActor () -> Void)? = nil
+    let helpMenu: HelpMenu
 
     private var available: Bool { menu?.isAvailable == true }
 
     var body: some Commands {
         let activeEditor = editor
         let selectedFolder = menu?.selectedFolder
+        let toggleDetails = menu?.toggleDetails
         CommandGroup(replacing: .newItem) {
             Button("New Item") { menu?.create() }
                 .keyboardShortcut(VaultWindowCommand.create.shortcut)
@@ -236,17 +310,25 @@ struct VaultCommands: Commands {
         SidebarCommands()
         ToolbarCommands()
         CommandGroup(after: .sidebar) {
+            Button(menu?.detailsTitle ?? "Show Details") { toggleDetails?() }
+                .disabled(toggleDetails == nil)
             Menu("Sort") {
                 VaultSortOptions(menu: menu)
             }
             .disabled(!available)
+            Toggle("Group by Type", isOn: menu?.groupByTypeBinding ?? .constant(false))
+                .disabled(menu?.canGroupByType != true)
             Toggle("Hide Empty Categories", isOn: Binding(
                 get: { menu?.model.hidesEmptyCategories ?? true },
                 set: { menu?.hideEmpty($0) }
             ))
             .disabled(!available)
+            Toggle("Show Counts", isOn: menu?.showCountsBinding ?? .constant(true))
+                .disabled(menu?.navigationAvailable != true)
             Toggle("Show Website Icons", isOn: menu?.showWebsiteIconsBinding ?? .constant(false))
                 .disabled(!available)
+            Toggle("Compact List", isOn: menu?.compactListBinding ?? .constant(false))
+                .disabled(menu?.navigationAvailable != true)
             Menu("Go To") {
                 VaultDestinations(menu: menu)
             }
@@ -297,19 +379,7 @@ struct VaultCommands: Commands {
         }
 
         CommandGroup(replacing: .help) {
-            if let showKeyboardShortcuts {
-                Button("Keyboard Shortcuts") { showKeyboardShortcuts() }
-                Divider()
-            }
-            if let repository = URL(string: "https://github.com/nervouna/real-coffee") {
-                Link("Real Coffee on GitHub", destination: repository)
-                Link("Release Notes", destination: repository.appending(path: "releases"))
-                Divider()
-                Link("Report an Issue", destination: repository.appending(path: "issues/new")
-                    .appending(queryItems: [URLQueryItem(name: "labels", value: "bug")]))
-                Link("Request a Feature", destination: repository.appending(path: "issues/new")
-                    .appending(queryItems: [URLQueryItem(name: "labels", value: "enhancement")]))
-            }
+            helpMenu
         }
     }
 }
@@ -475,6 +545,9 @@ struct VaultItemActions: View {
         }
         presentation(.reveal)
         presentation(.largeType)
+        let history = menu?.passwordHistoryAction(on: target)
+        Button("Password History") { history?() }
+            .disabled(history == nil)
         button("Open Website", .website, key: VaultWindowCommand.website.shortcut)
         Divider()
     }

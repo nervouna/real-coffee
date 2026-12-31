@@ -218,9 +218,9 @@ def report_endpoints(activities, case):
             return
         starts = {endpoint: "drag" for endpoint in starts}
         corrections = {endpoint: "correction" for endpoint in starts}
-    expected = starts
+    expected = {endpoint: (gesture,) for endpoint, gesture in starts.items()}
     for endpoint, gesture, movement, result in records:
-        if expected.get(endpoint) != gesture:
+        if gesture not in expected.get(endpoint, ()):
             return
         first = gesture == starts[endpoint]
         expected = {}
@@ -228,9 +228,11 @@ def report_endpoints(activities, case):
             if movement == "unchanged" and (endpoint == "maximum" or not first):
                 return
             if endpoint == "minimum" and "maximum" in starts:
-                expected = {"maximum": starts["maximum"]}
+                expected = {"maximum": (starts["maximum"],)}
         elif first:
-            expected = {endpoint: corrections[endpoint]}
+            expected = {endpoint: (corrections[endpoint],)}
+            if observed and case == LENGTH_CASE and endpoint == "maximum" and gesture == "edge-drag" and movement == "moved":
+                expected[endpoint] += ("wide-drag",)
     if observed:
         print(f"{marker} observed")
     for title in titles:
