@@ -78,6 +78,10 @@ async fn a_protected_personal_item_needs_the_same_reprompt_metadata_and_a_fresh_
     let flag = AtomicBool::new(false);
     let mut item = cached(&engine, LOGIN);
     item.reprompt = Some(1);
+    item.extra.insert(
+        "permissions".into(),
+        json!({"delete": true, "restore": true}),
+    );
     let other = cached(&engine, CARD);
     let sync = serde_json::from_value(json!({"ciphers":[item,other]})).unwrap();
     engine.storage().apply_sync(&sync, 42, Some(42)).unwrap();
@@ -165,6 +169,10 @@ async fn missing_changed_restored_denied_and_unverifiable_items_do_not_authorize
         ("reprompt", json!(1)),
         ("edit", json!(false)),
         ("edit", Value::Null),
+        ("permissions", json!({"delete": false, "restore": true})),
+        ("permissions", json!({"delete": "true"})),
+        ("permissions", json!({"restore": true})),
+        ("permissions", Value::Null),
     ] {
         let mut reply = serde_json::to_value(&original).unwrap();
         reply[field] = value;

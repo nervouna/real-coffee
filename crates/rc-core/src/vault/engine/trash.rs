@@ -40,6 +40,12 @@ impl TrashTarget<'_> {
             && cipher.organization_id.is_none()
             && cipher.collection_ids.as_ref().is_none_or(Vec::is_empty)
             && cipher.edit != Some(false)
+            && cipher.extra.get("permissions").is_none_or(|permissions| {
+                permissions
+                    .get("delete")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            })
     }
 }
 
