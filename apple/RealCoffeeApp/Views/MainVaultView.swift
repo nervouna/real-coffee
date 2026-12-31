@@ -11,19 +11,26 @@ struct MainVaultView: View {
     @State private var menuState = VaultMenuState()
     @State private var editor: ItemEditorSession?
 
-    private struct EditorIdentity: Equatable {
+    private struct NavigationIdentity: Hashable {
         let store: ObjectIdentifier
         let model: ObjectIdentifier
-        let draft: ObjectIdentifier
         let session: UInt64
+    }
+
+    private var navigationIdentity: NavigationIdentity {
+        NavigationIdentity(
+            store: ObjectIdentifier(store), model: ObjectIdentifier(splitViewModel), session: store.sessionEpoch
+        )
+    }
+
+    private struct EditorIdentity: Equatable {
+        let navigation: NavigationIdentity
+        let draft: ObjectIdentifier
     }
 
     private var editorIdentity: EditorIdentity? {
         guard let mode = splitViewModel.presentedEditorMode else { return nil }
-        return EditorIdentity(
-            store: ObjectIdentifier(store), model: ObjectIdentifier(splitViewModel),
-            draft: ObjectIdentifier(mode.draft), session: store.sessionEpoch
-        )
+        return EditorIdentity(navigation: navigationIdentity, draft: ObjectIdentifier(mode.draft))
     }
 
     private var menu: VaultMenuContext {
@@ -36,6 +43,15 @@ struct MainVaultView: View {
     }
 
     var body: some View {
+        Group {
+            if menu.current { vault }
+        }
+        .onChange(of: navigationIdentity, initial: true) {
+            splitViewModel.bindNavigation(to: store)
+        }
+    }
+
+    private var vault: some View {
         NavigationSplitView {
             sidebar
         } content: {
@@ -109,6 +125,9 @@ struct MainVaultView: View {
         .onChange(of: menu.folderSelectionNeedsRepair, initial: true) { _, needed in
             if needed { menu.reconcileFolderSelection() }
         }
+        .onChange(of: menu.selectionNeedsRepair, initial: true) { _, needed in
+            if needed, menu.selectionNeedsRepair { splitViewModel.selectedItemId = nil }
+        }
         .sheet(isPresented: $splitViewModel.isGeneratorPresented) {
             GeneratorView(store: store)
         }
@@ -141,7 +160,7 @@ struct MainVaultView: View {
     }
 
     private var sidebar: some View {
-        List(selection: $splitViewModel.selectedSection) {
+        List(selection: menu.sidebarSelection) {
             Section("Vault") {
                 ForEach(VaultDestination.categories) { destination in
                     sidebarRow(destination.id, title: destination.title, systemImage: destination.symbol)
@@ -228,14 +247,16 @@ struct MainVaultView: View {
     private var contentColumn: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
+                let search = menu.searchBinding
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Search vault", text: $splitViewModel.searchQuery)
+                TextField("Search vault", text: search)
                     .textFieldStyle(.plain)
                     .focused($isSearchFocused)
+                    .id(navigationIdentity)
                 if !splitViewModel.searchQuery.isEmpty {
                     Button {
-                        splitViewModel.searchQuery = ""
+                        search.wrappedValue = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
@@ -271,6 +292,20 @@ struct MainVaultView: View {
 
             Divider()
 
+            if let error = menu.batchError {
+                HStack(alignment: .top) {
+                    Text(error)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Dismiss", systemImage: "xmark") { menuState.batchFailure = nil }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                }
+                .font(.callout)
+                .padding(10)
+            }
+
             syncStatusBar
         }
         .navigationSplitViewColumnWidth(min: 240, ideal: 290, max: 380)
@@ -297,6 +332,12 @@ struct MainVaultView: View {
                     .controlSize(.small)
                 Text("Syncing...")
                     .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let progress = menuState.batchProgress, store.isCurrentSession(of: progress.version) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Updating \(progress.index) of \(progress.total)…")
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             } else if let lastSync = store.lastSyncAt {
                 Image(systemName: "checkmark.circle")
@@ -337,8 +378,14 @@ struct MainVaultView: View {
     @ViewBuilder
     private var detailColumn: some View {
         if splitViewModel.selectedSection == .watchtower && splitViewModel.searchQuery.isEmpty {
-            WatchtowerView(store: store, splitViewModel: splitViewModel)
-        } else if !menu.folderSelectionNeedsRepair, let item = splitViewModel.selectedItem(in: store) {
+            WatchtowerView(menu: menu)
+        } else if case .multiple(let selection) = splitViewModel.listSelection {
+            ContentUnavailableView(
+                "\(selection.count) Items Selected",
+                systemImage: "checklist",
+                description: Text("Use the Item menu or right-click a selected item to manage the selection.")
+            )
+        } else if !menu.folderSelectionNeedsRepair, let item = menu.visibleDetail {
             ItemDetailView(
                 store: store,
                 splitViewModel: splitViewModel,
@@ -420,20 +467,57 @@ struct VaultItemList: View {
     var menu: VaultMenuContext? = nil
 
     var body: some View {
-        List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { item in
-            VaultItemRow(store: store, item: item)
-                .tag(item.id)
-        }
-        .contextMenu(forSelectionType: String.self) { ids in
-            if let menu, menu.store === store, menu.model === splitViewModel,
-               let target = menu.rowTarget(for: ids) {
-                VaultItemActions(menu: menu, target: target, shortcuts: false)
+        Group {
+            if let menu, menu.store === store, menu.model === splitViewModel {
+                vaultList(menu)
+            } else if menu == nil {
+                List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { row($0) }
             }
         }
         .listStyle(.inset)
-        .onChange(of: splitViewModel.selectedItemId) { _, _ in
+        .onChange(of: splitViewModel.listSelection) { _, _ in
             store.recordUserActivity()
         }
+    }
+
+    private func vaultList(_ menu: VaultMenuContext) -> some View {
+        let rows = displayed.map(\.id)
+        let viewport = splitViewModel.navigation.viewport
+        return ScrollViewReader { proxy in
+            List(displayed, id: \.id, selection: menu.itemSelection(for: displayed)) { item in
+                row(item)
+                    .background {
+                        if menu.ownsSelection {
+                            VaultScrollMarker(viewport: viewport, rows: rows)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+            }
+            .contextMenu(forSelectionType: String.self) { ids in
+                if let batch = menu.batchTarget(for: ids) {
+                    VaultItemActions(menu: menu, target: nil, batch: batch, shortcuts: false)
+                } else if let target = menu.rowTarget(for: ids) {
+                    VaultItemActions(menu: menu, target: target, batch: nil, shortcuts: false)
+                }
+            }
+            .disabled(menu.state.writing && splitViewModel.listSelection.isMultiple)
+            .onChange(of: splitViewModel.listSelection) { _, selection in
+                if selection.isMultiple { menu.state.copyNotice = nil }
+            }
+            .onChange(of: ObjectIdentifier(viewport), initial: true) {
+                guard menu.ownsSelection, viewport === splitViewModel.navigation.viewport,
+                      splitViewModel.navigation.isCurrent(in: store), !store.syncInProgress,
+                      let id = viewport.pending?.rowID, rows.contains(where: { $0.utf8.elementsEqual(id.utf8) })
+                else { return }
+                proxy.scrollTo(id, anchor: .top)
+            }
+        }
+    }
+
+    private func row(_ item: FfiVaultItem) -> some View {
+        VaultItemRow(store: store, item: item)
+            .tag(item.id)
     }
 }
 

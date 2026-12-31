@@ -214,7 +214,7 @@ final class QuickAccessViewModel {
               let mainModel, target.authority == mainModel.presentationAuthority,
               mainModel.acceptsPresentation(in: store),
               let item = store.publishedItem(for: target.version.itemId), item.deletedDate == nil else { return [] }
-        if mainModel.isRevealed(item, store: store) {
+        if mainModel.hasPublishedAccess(to: item, store: store) {
             return VaultPresentationAction.available(for: item, store: store)
         }
         switch item.cipherType {
@@ -726,7 +726,7 @@ final class QuickAccessViewModel {
         guard let model = commandModel(for: target, store: store), model.acceptsPresentation(in: store),
               let id = target.source.version?.itemId, let item = store.publishedItem(for: id),
               item.deletedDate == nil, item.cipherType == .login else { return nil }
-        guard model.isRevealed(item, store: store) else { return .verify }
+        guard model.hasPublishedAccess(to: item, store: store) else { return .verify }
         guard VaultMenuTarget.website(for: item) != nil else { return nil }
         return item.isApiCredential ? .endpoint : .website
     }

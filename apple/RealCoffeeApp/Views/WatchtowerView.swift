@@ -2,8 +2,7 @@ import RealCoffeeKit
 import SwiftUI
 
 struct WatchtowerView: View {
-    @Bindable var store: VaultStore
-    @Bindable var splitViewModel: VaultSplitViewModel
+    let menu: VaultMenuContext
 
     var body: some View {
         ScrollView {
@@ -19,7 +18,7 @@ struct WatchtowerView: View {
                     Spacer()
                 }
 
-                if let report = store.watchtowerReport {
+                if let report = menu.store.watchtowerReport {
                     summaryGrid(report: report)
                     weakPasswordsSection(report.weakPasswords)
                     reusedPasswordsSection(report.reusedPasswordGroups)
@@ -36,6 +35,13 @@ struct WatchtowerView: View {
                 }
             }
             .padding(24)
+            .background {
+                if menu.ownsSelection {
+                    VaultScrollMarker(viewport: menu.model.navigation.viewport, rows: nil)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -95,9 +101,7 @@ struct WatchtowerView: View {
             } else {
                 VStack(spacing: 4) {
                     ForEach(findings, id: \.itemId) { finding in
-                        Button {
-                            splitViewModel.navigateToWatchtowerItem(id: finding.itemId, in: store)
-                        } label: {
+                        Button(action: menu.watchtowerAction(for: finding.itemId)) {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(finding.itemName)
@@ -174,9 +178,7 @@ struct WatchtowerView: View {
         GroupBox("Expiring credentials (\(entries.count))") {
             VStack(spacing: 4) {
                 ForEach(entries, id: \.item.itemId) { entry in
-                    Button {
-                        splitViewModel.navigateToWatchtowerItem(id: entry.item.itemId, in: store)
-                    } label: {
+                    Button(action: menu.watchtowerAction(for: entry.item.itemId)) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(entry.item.itemName)
@@ -201,9 +203,7 @@ struct WatchtowerView: View {
     }
 
     private func itemRefRow(_ ref: FfiWatchtowerItemRef) -> some View {
-        Button {
-            splitViewModel.navigateToWatchtowerItem(id: ref.itemId, in: store)
-        } label: {
+        Button(action: menu.watchtowerAction(for: ref.itemId)) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(ref.itemName)

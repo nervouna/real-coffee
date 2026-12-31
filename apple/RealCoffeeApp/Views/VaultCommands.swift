@@ -46,6 +46,7 @@ struct VaultWindowMarker: NSViewRepresentable {
 final class VaultCopyResponder: NSResponder, NSMenuItemValidation {
     var context: VaultMenuContext?
     private weak var attachedWindow: NSWindow?
+    private var focusObservation: NSKeyValueObservation?
     private var validated: VaultMenuTarget?
     private weak var validatedItem: NSMenuItem?
 
@@ -60,6 +61,9 @@ final class VaultCopyResponder: NSResponder, NSMenuItemValidation {
             existing.attach(to: nil)
         }
         attachedWindow = newWindow
+        focusObservation = newWindow?.observe(\.firstResponder) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.context?.state.focusRevision &+= 1 }
+        }
         validated = nil
         validatedItem = nil
         nextResponder = newWindow?.nextResponder
@@ -246,11 +250,22 @@ struct VaultCommands: Commands {
             Menu("Go To") {
                 VaultDestinations(menu: menu)
             }
-            .disabled(!available)
+            .disabled(menu?.navigationAvailable != true)
+            Divider()
+            ForEach(VaultHistoryDirection.allCases, id: \.self) { direction in
+                Button(direction.title) {
+                    menu?.navigate(direction, event: NSApp.currentEvent)
+                }
+                .keyboardShortcut(menu?.historyKeysAvailable == true ? direction.shortcut : nil)
+                .disabled(menu?.canNavigate(direction) != true)
+            }
         }
 
         CommandMenu("Item") {
-            VaultItemActions(menu: menu, target: menu?.target(id: menu?.model.selectedItemId), shortcuts: true)
+            VaultItemActions(
+                menu: menu, target: menu?.target(id: menu?.model.selectedItemId),
+                batch: menu?.batchTarget(), shortcuts: true
+            )
             if let activeEditor {
                 Divider()
                 if let title = activeEditor.websiteTitle {
@@ -278,7 +293,7 @@ struct VaultCommands: Commands {
             .keyboardShortcut(VaultWindowCommand.generator.shortcut)
             .disabled(!(activeEditor?.permits(.generator) ?? available))
             Button("Watchtower") { menu?.go(to: .watchtower) }
-                .disabled(!available)
+                .disabled(menu?.navigationAvailable != true)
         }
 
         CommandGroup(replacing: .help) {
@@ -428,11 +443,18 @@ struct VaultItemActions: View {
     static let duplicateShortcut = KeyboardShortcut("d", modifiers: .command)
     let menu: VaultMenuContext?
     let target: VaultMenuTarget?
+    let batch: VaultBatchTarget?
     let shortcuts: Bool
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        actions.disabled(menu?.canUse(target) != true)
+        let enabled = menu?.canUse(target) == true
+        actions.disabled(!enabled)
+        if let menu, let batch {
+            VaultBatchActions(menu: menu, target: batch, shortcuts: shortcuts)
+        } else {
+            management.disabled(!enabled)
+        }
     }
 
     @ViewBuilder
@@ -455,6 +477,10 @@ struct VaultItemActions: View {
         presentation(.largeType)
         button("Open Website", .website, key: VaultWindowCommand.website.shortcut)
         Divider()
+    }
+
+    @ViewBuilder
+    private var management: some View {
         button(target?.favorite == true ? "Remove from Favorites" : "Add to Favorites", .favorite)
         Menu("Move to Folder") {
             button("No Folder", .move(nil))
@@ -504,6 +530,47 @@ struct VaultItemActions: View {
         }
         .keyboardShortcut(shortcuts && menu?.editingText != true ? key : nil)
         .disabled(menu?.isAvailable != true || target?.permits(action) != true)
+    }
+}
+
+private struct VaultBatchActions: View {
+    let menu: VaultMenuContext
+    let target: VaultBatchTarget
+    let shortcuts: Bool
+
+    var body: some View {
+        if target.inTrash {
+            button("Restore", .restore)
+        } else {
+            button("Add to Favorites", .favorite(true))
+            button("Remove from Favorites", .favorite(false))
+            Menu("Move to Folder (\(target.count))") {
+                button("No Folder", .move(nil))
+                if target.canMove {
+                    let destinations = menu.folderDestinations
+                    if !destinations.isEmpty {
+                        Divider()
+                        ForEach(destinations, id: \.choice.id) { destination in
+                            button(destination.choice.title, .move(destination))
+                        }
+                    }
+                    Divider()
+                    Button("New Folder…") { menu.newFolder(moving: target) }
+                }
+            }
+            .disabled(!target.canMove || !menu.canManageFolders)
+            Divider()
+            button("Move to Trash…", .trash, key: KeyboardShortcut(.delete, modifiers: .command))
+        }
+    }
+
+    private func button(_ title: String, _ command: VaultBatchCommand, key: KeyboardShortcut? = nil) -> some View {
+        let count = target.changes(for: command).count
+        return Button(count == 0 ? title : "\(title) (\(count))") {
+            menu.perform(command, on: target, event: shortcuts ? NSApp.currentEvent : nil)
+        }
+        .keyboardShortcut(shortcuts && !menu.editingText ? key : nil)
+        .disabled(count == 0 || !menu.canManageFolders)
     }
 }
 
@@ -649,7 +716,7 @@ struct VaultMenuConfirmation: ViewModifier {
 extension VaultMenuPrompt {
     var command: String {
         switch action {
-        case .trash: "Move to Trash"
+        case .trash, .trashSelection: "Move to Trash"
         case .delete: "Delete Permanently"
         case .deleteFolder: "Delete Folder"
         case .signOut: "Sign Out"
@@ -659,6 +726,8 @@ extension VaultMenuPrompt {
     var message: String {
         switch action {
         case .trash: "You can restore it from Trash."
+        case .trashSelection(let target):
+            target.count == 1 ? "You can restore it from Trash." : "You can restore these items from Trash."
         case .delete: "This item will be permanently removed and cannot be recovered."
         case .deleteFolder(_, let members):
             members.count == 1

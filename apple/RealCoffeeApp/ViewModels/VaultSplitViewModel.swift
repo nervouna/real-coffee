@@ -17,6 +17,13 @@ enum VaultSidebarSection: Hashable, Sendable, Identifiable {
     case trash
 
     var id: Self { self }
+
+    func matchesSelection(_ other: Self) -> Bool {
+        switch (self, other) {
+        case (.folder(let first), .folder(let second)): first.utf8.elementsEqual(second.utf8)
+        default: self == other
+        }
+    }
 }
 
 struct ItemEditorMode: Identifiable {
@@ -189,6 +196,30 @@ extension VaultDetailAccess {
 final class VaultSplitViewModel {
     #if os(macOS)
     let presentation = VaultPresentationState()
+    let navigation = VaultNavigation()
+
+    func bindNavigation(to store: VaultStore) {
+        bindDetailStore(store)
+        navigation.bind(to: store, model: self)
+    }
+
+    func retireNavigationActions(_ state: VaultMenuState? = nil) {
+        listRevision &+= 1
+        trashSequence &+= 1
+        cancelTrash()
+        endDetailReveal()
+        let owner = state ?? presentation.menuState
+        owner?.retireNavigationActions()
+    }
+
+    func clearNavigation() {
+        navigation.clear()
+        retireNavigationActions()
+        selectedItemId = nil
+        selectedFolderId = nil
+        selectedSection = .allItems
+        searchQuery = ""
+    }
 
     struct PresentationAuthority: Equatable {
         fileprivate let model: ObjectIdentifier
@@ -214,19 +245,33 @@ final class VaultSplitViewModel {
 
     private(set) var listRevision: UInt64 = 0
     @ObservationIgnored private(set) var sidebarSelectionGeneration: UInt64 = 0
+
+    private func filterChanged(clearingSelection: Bool = false) {
+        listRevision &+= 1
+        #if os(macOS)
+        navigation.edited(filter: true)
+        #endif
+        if clearingSelection {
+            selectedItemId = nil
+            return
+        }
+        #if os(macOS)
+        if listSelection.isMultiple {
+            selectedItemId = nil
+        } else if let id = selectedItemId, let store = detailStore, let version = store.itemVersion(for: id),
+                  !containsRows([version], in: store) {
+            let approved = repromptVerification != nil && store.repromptVersion(for: id) == repromptVerification
+            retireDetailActions(retainingApproval: approved)
+        }
+        #endif
+    }
+
     var selectedSection: VaultSidebarSection = .allItems {
         didSet {
             usageSnapshot = nil
-            let changed = switch (oldValue, selectedSection) {
-            case (.folder(let previous), .folder(let current)): !previous.utf8.elementsEqual(current.utf8)
-            default: oldValue != selectedSection
-            }
-            if changed {
+            if !oldValue.matchesSelection(selectedSection) {
                 sidebarSelectionGeneration &+= 1
-                listRevision &+= 1
-                if oldValue == .environments || selectedSection == .environments {
-                    selectedItemId = nil
-                }
+                filterChanged(clearingSelection: oldValue == .environments || selectedSection == .environments)
             }
         }
     }
@@ -235,14 +280,49 @@ final class VaultSplitViewModel {
             usageSnapshot = nil
             if oldValue != selectedFolderId || !(oldValue ?? "").utf8.elementsEqual((selectedFolderId ?? "").utf8) {
                 sidebarSelectionGeneration &+= 1
-                listRevision &+= 1
-                if selectedSection == .environments { selectedItemId = nil }
+                filterChanged(clearingSelection: selectedSection == .environments)
             }
         }
     }
     @ObservationIgnored private var usageSnapshot: [String: Int]?
     private var usageSnapshotRevision: Int = 0
+    #if os(macOS)
+    private var requestedSelection = VaultListSelection.single(nil)
+    fileprivate var requestedItemId: String? { requestedSelection.singleID }
+
+    var listSelection: VaultListSelection {
+        requestedSelection.isMultiple ? requestedSelection : .single(selectedItemId)
+    }
+
+    private func isRowRefresh(_ versions: [VaultStore.ItemVersion], in store: VaultStore) -> Bool {
+        guard case .multiple(let previous) = requestedSelection else { return false }
+        return previous.elementsEqual(versions) { old, new in
+            old.itemId.utf8.elementsEqual(new.itemId.utf8)
+                && store.isCurrentSession(of: old)
+                && store.itemVersion(for: new.itemId) == new
+        }
+    }
+
+    func selectRows(_ versions: [VaultStore.ItemVersion], in store: VaultStore) {
+        bindDetailStore(store)
+        guard versions.count > 1 else {
+            selectedItemId = versions.first?.itemId
+            return
+        }
+        let next = VaultListSelection.multiple(versions)
+        guard requestedSelection != next else { return }
+        if !isRowRefresh(versions, in: store) {
+            navigation.edited(filter: false)
+        }
+        requestedSelection = next
+        selectedEnvironment = nil
+        trashSequence &+= 1
+        cancelTrash()
+        endDetailReveal()
+    }
+    #else
     fileprivate private(set) var requestedItemId: String?
+    #endif
     private var selectedEnvironment: VaultStore.EnvironmentMembership?
     var selectedItemId: String? {
         get {
@@ -257,9 +337,16 @@ final class VaultSplitViewModel {
             if selectedSection == .environments, let newValue {
                 membership = detailStore?.environmentMembership(for: newValue, folderId: selectedFolderId)
             }
+            #if os(macOS)
+            let next = VaultListSelection.single(newValue)
+            guard requestedSelection != next || selectedEnvironment != membership else { return }
+            navigation.edited(filter: false)
+            requestedSelection = next
+            #else
             let sameId = requestedItemId == newValue && (requestedItemId ?? "").utf8.elementsEqual((newValue ?? "").utf8)
             guard !sameId || selectedEnvironment != membership else { return }
             requestedItemId = newValue
+            #endif
             selectedEnvironment = membership
             endDetailReveal()
         }
@@ -275,7 +362,7 @@ final class VaultSplitViewModel {
     private(set) var inlineRevealSession = UUID()
     var searchQuery: String = "" {
         didSet {
-            if !oldValue.utf8.elementsEqual(searchQuery.utf8) { listRevision &+= 1 }
+            if !oldValue.utf8.elementsEqual(searchQuery.utf8) { filterChanged() }
         }
     }
     var searchFocusRequestToken: Int = 0
@@ -407,6 +494,9 @@ final class VaultSplitViewModel {
     }
 
     private func bindDetailStore(_ store: VaultStore) {
+        #if os(macOS)
+        if navigation.isBound, !navigation.isCurrent(in: store) { clearNavigation() }
+        #endif
         guard detailStore !== store else { return }
         let initialBinding = detailStoreEpoch == 0
         detailStoreEpoch &+= 1
@@ -417,7 +507,15 @@ final class VaultSplitViewModel {
                 : nil
         }
         if detailStore != nil {
+            #if os(macOS)
+            if listSelection.isMultiple {
+                selectedItemId = nil
+            } else {
+                endDetailReveal()
+            }
+            #else
             endDetailReveal()
+            #endif
             cancelTrash()
         }
         detailStore = store
@@ -450,6 +548,13 @@ final class VaultSplitViewModel {
     }
 
     func isRevealed(_ item: FfiVaultItem, store: VaultStore) -> Bool {
+        #if os(macOS)
+        guard !listSelection.isMultiple else { return false }
+        #endif
+        return hasPublishedAccess(to: item, store: store)
+    }
+
+    func hasPublishedAccess(to item: FfiVaultItem, store: VaultStore) -> Bool {
         bindDetailStore(store)
         guard store.itemVersion(matching: item) != nil else { return false }
         return hasAccess(to: item, store: store)
@@ -524,6 +629,9 @@ final class VaultSplitViewModel {
         store: VaultStore,
         timestampSecs: UInt64? = nil
     ) {
+        #if os(macOS)
+        guard !listSelection.isMultiple else { return }
+        #endif
         guard let version = store.itemVersion(matching: item) else { return }
         if selectedItemId != item.id {
             if Self.requiresReprompt(item) {
@@ -715,6 +823,9 @@ final class VaultSplitViewModel {
     }
 
     private func copyPublicSshValue(_ value: String?, of item: FfiVaultItem, store: VaultStore) -> Bool {
+        #if os(macOS)
+        guard !listSelection.isMultiple else { return false }
+        #endif
         guard item.cipherType == .sshKey, store.itemVersion(matching: item) != nil, let value, !value.isEmpty else {
             return false
         }
@@ -835,9 +946,7 @@ final class VaultSplitViewModel {
     }
 
     func endDetailReveal() {
-        detailRevealEpoch &+= 1
-        presentedEditorMode?.draft.invalidatePendingSave()
-        clearReprompt()
+        retireDetailActions(retainingApproval: false)
     }
 
     func retirePresentation() {
@@ -856,9 +965,11 @@ final class VaultSplitViewModel {
         largeType = nil
     }
 
-    private func clearReprompt() {
+    private func retireDetailActions(retainingApproval: Bool) {
+        detailRevealEpoch &+= 1
+        presentedEditorMode?.draft.invalidatePendingSave()
         retirePresentation()
-        repromptVerification = nil
+        if !retainingApproval { repromptVerification = nil }
         repromptPassword = ""
         repromptErrorMessage = nil
     }
@@ -882,9 +993,12 @@ final class VaultSplitViewModel {
     func filteredItems(in store: VaultStore) -> [FfiVaultItem] {
         if selectedSection == .environments { bindDetailStore(store) }
         _ = usageSnapshotRevision
+        let source = selectedSection == .trash ? store.deletedItems : store.items
+        #if os(macOS)
+        guard source.contains(where: { store.itemVersion(for: $0.id) != nil }) else { return [] }
+        #endif
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedQuery.isEmpty {
-            let source = selectedSection == .trash ? store.deletedItems : store.items
             return itemListSort.sorted(
                 source.filter { matchesSection($0, section: selectedSection, store: store) },
                 usageCounts: usageCounts(in: store)
@@ -903,6 +1017,15 @@ final class VaultSplitViewModel {
         _ item: FfiVaultItem,
         section: VaultSidebarSection,
         store: VaultStore
+    ) -> Bool {
+        matchesSection(item, section: section, store: store, selectedFolderId: selectedFolderId)
+    }
+
+    func matchesSection(
+        _ item: FfiVaultItem,
+        section: VaultSidebarSection,
+        store: VaultStore,
+        selectedFolderId: String?
     ) -> Bool {
         if let selectedFolderId, case .folder = section {
             _ = selectedFolderId
@@ -989,10 +1112,28 @@ final class VaultSplitViewModel {
     }
 
     func navigateToWatchtowerItem(id: String, in store: VaultStore) {
+        #if os(macOS)
+        guard acceptsPresentation(in: store), presentation.handoff == nil,
+              !store.syncInProgress, let version = store.itemVersion(for: id) else { return }
+        bindNavigation(to: store)
+        navigation.open(.allItems, item: version, model: self, in: store)
+        #else
         selectItemInAllItems(id: id, in: store)
+        #endif
     }
 
     func openItemFromQuickAccess(id: String, in store: VaultStore) {
+        #if os(macOS)
+        guard acceptsStore(store), let version = store.itemVersion(for: id),
+              let item = store.publishedItem(for: id), item.deletedDate == nil else { return }
+        if navigation.isCurrent(in: store) {
+            navigation.open(.allItems, item: version, model: self, in: store)
+            return
+        }
+        if selectedSection != .allItems || selectedFolderId != nil || !searchQuery.isEmpty {
+            retireNavigationActions()
+        }
+        #endif
         selectItemInAllItems(id: id, in: store)
     }
 
@@ -1043,6 +1184,9 @@ final class VaultSplitViewModel {
 
     @discardableResult
     func requestTrash(_ item: FfiVaultItem, from origin: TrashRequestOrigin, store: VaultStore) -> TrashTarget? {
+        #if os(macOS)
+        guard !listSelection.isMultiple else { return nil }
+        #endif
         guard item.deletedDate == nil, let version = store.itemVersion(matching: item) else { return nil }
         bindDetailStore(store)
         let detail = origin == .detail ? detailTarget(for: item.id, store: store) : nil

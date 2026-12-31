@@ -210,7 +210,7 @@ final class QuickAccessPanelController {
         if store.status == .unlocked {
             guard model.acceptsPresentation(in: store) else { return false }
             if command == .website, let id = source.version?.itemId,
-               let item = store.publishedItem(for: id), model.isRevealed(item, store: store) {
+               let item = store.publishedItem(for: id), model.hasPublishedAccess(to: item, store: store) {
                 guard let address = VaultMenuTarget.website(for: item), let open = viewModel.onOpenWebsite else {
                     return false
                 }
