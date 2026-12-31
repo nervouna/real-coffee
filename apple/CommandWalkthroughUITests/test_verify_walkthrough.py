@@ -1,9 +1,12 @@
+import contextlib
+import io
+import json
 import plistlib
 import tempfile
 import unittest
 from pathlib import Path
 
-from verify_walkthrough import CASE, IDENTIFIER, SUITE, require_result, require_target, require_test_bundle
+from verify_walkthrough import CASE, IDENTIFIER, SUITE, require_result, require_target, require_test_bundle, verify
 
 
 class WalkthroughEvidenceTests(unittest.TestCase):
@@ -53,6 +56,20 @@ class WalkthroughEvidenceTests(unittest.TestCase):
             binary.symlink_to(other)
             with self.assertRaises(ValueError):
                 require_test_bundle(target, products)
+
+    def test_failure_reports_only_recognized_categories_and_stages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for category, stage in [("receipt", "ready"), ("other", "unrecognized")]:
+                (root / "failure").write_text(json.dumps(category))
+                (root / "stage").write_text(json.dumps(stage))
+                output = io.StringIO()
+                with self.assertRaises(ValueError), contextlib.redirect_stdout(output):
+                    verify(root, "0")
+                expected = []
+                if category == "receipt":
+                    expected = ["Command input stopped at receipt check", "Command input stage ready"]
+                self.assertEqual(output.getvalue().splitlines(), expected)
 
     def test_single_current_case_must_pass_on_the_requested_destination(self):
         case = {"nodeType": "Test Case", "nodeIdentifier": CASE, "result": "Passed"}

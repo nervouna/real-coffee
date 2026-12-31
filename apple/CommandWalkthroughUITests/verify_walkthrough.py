@@ -147,8 +147,16 @@ def verify(root, status):
     failure = root / "failure"
     if failure.exists():
         category = json.loads(failure.read_text())
-        if category in ("identity", "focus", "control", "timeout"):
+        if category in (
+            "identity", "focus", "control", "timeout", "window", "foreground",
+            "receipt", "bounds", "ambiguous", "disabled", "hidden",
+        ):
             print(f"Command input stopped at {category} check")
+        stage = root / "stage"
+        if stage.is_file() and not stage.is_symlink():
+            name = json.loads(stage.read_text())
+            if name in CHECKS:
+                print(f"Command input stage {name}")
     if checks.is_symlink() or not checks.is_dir():
         raise Rejected("checkpoint directory")
     if not (checks / "terminated").is_file():

@@ -74,7 +74,7 @@ final class CommandWalkthroughUITests: XCTestCase {
 }
 
 private enum TrialFailure: String, Error {
-    case identity, focus, control, timeout
+    case identity, focus, control, timeout, window, foreground, receipt, bounds, ambiguous, disabled, hidden
 }
 
 @MainActor
@@ -97,21 +97,35 @@ private final class CommandTrial {
     }
 
     private func check(
-        _ step: CommandStep, menu: String? = nil, controlIsCurrent: () -> Bool = { true }
+        _ step: CommandStep, menu: String? = nil, controlIsCurrent: (() -> Bool)? = nil
     ) async throws {
+        try run.write(step.rawValue, to: "stage")
         guard window.exists, window.title == run.title,
               app.windows.matching(NSPredicate(format: "title == %@", run.title)).count == 1
-        else { throw TrialFailure.focus }
+        else { throw TrialFailure.window }
+        let deadline = ContinuousClock.now + .seconds(8)
+        try await confirmFocus(step, menu: menu, deadline: deadline)
+        if let controlIsCurrent {
+            guard controlIsCurrent() else { throw TrialFailure.control }
+            let validUntil = ContinuousClock.now + .milliseconds(500)
+            try await confirmFocus(step, menu: menu, deadline: min(validUntil, deadline))
+        }
+    }
+
+    private func confirmFocus(
+        _ step: CommandStep, menu: String?, deadline: ContinuousClock.Instant
+    ) async throws {
         let request = CommandRequest(step: step, menu: menu)
         try run.write(request, to: "request")
-        let deadline = ContinuousClock.now + .seconds(8)
         while ContinuousClock.now < deadline {
             if let reply: CommandReceipt = run.read("receipt"), reply.request == request {
-                guard controlIsCurrent() else { throw TrialFailure.control }
-                guard app.state == .runningForeground, run.hosts.count == 1, run.isFixture(fixture), run.isArmed,
-                      NSWorkspace.shared.frontmostApplication == fixture,
-                      reply.accepts(request, process: fixture.processIdentifier, main: mainNumber, panel: panelNumber)
-                else { throw TrialFailure.focus }
+                guard app.state == .runningForeground else { throw TrialFailure.foreground }
+                guard run.hosts.count == 1, run.isFixture(fixture), run.isArmed else {
+                    throw TrialFailure.identity
+                }
+                guard NSWorkspace.shared.frontmostApplication == fixture else { throw TrialFailure.focus }
+                guard reply.accepts(request, process: fixture.processIdentifier, main: mainNumber, panel: panelNumber),
+                      ContinuousClock.now < deadline else { throw TrialFailure.receipt }
                 mainNumber = reply.main
                 panelNumber = step.usesMainWindow ? nil : reply.key
                 return
@@ -137,13 +151,13 @@ private final class CommandTrial {
         try await check(step, menu: menu)
         guard query.element.waitForExistence(timeout: 5) else { throw TrialFailure.control }
         let matches = query.allElementsBoundByAccessibilityElement
-        guard matches.count == 1, let element = matches.first, element.isEnabled, element.isHittable else {
-            throw TrialFailure.control
-        }
+        guard matches.count == 1, let element = matches.first else { throw TrialFailure.ambiguous }
+        guard element.isEnabled else { throw TrialFailure.disabled }
+        guard element.isHittable else { throw TrialFailure.hidden }
         let frame = element.frame
-        guard !frame.isEmpty else { throw TrialFailure.control }
+        guard !frame.isEmpty else { throw TrialFailure.bounds }
         if element.elementType != .menuBarItem && element.elementType != .menuItem {
-            guard window.frame.contains(frame) else { throw TrialFailure.control }
+            guard window.frame.contains(frame) else { throw TrialFailure.bounds }
         }
         try await check(step, menu: menu) {
             query.count == 1 && element.isEnabled && element.isHittable && element.frame == frame
@@ -185,7 +199,7 @@ private final class CommandTrial {
             }
             let frame = choice.frame
             try await check(step) {
-                !frame.isEmpty && window.frame.contains(frame) && choice.isEnabled
+                !frame.isEmpty && self.window.frame.contains(frame) && choice.isEnabled
                     && buttons.allElementsBoundByAccessibilityElement.filter(\.isHittable).count == 1
                     && choice.frame == frame && choice.isHittable
             }
@@ -217,7 +231,7 @@ private final class CommandTrial {
         let field = try await click(names, at: .folderLogin)
         let frame = field.frame
         try await check(.nameFocused) {
-            app.sheets.count == 1 && names.count == 1 && field.isEnabled && field.isHittable
+            self.app.sheets.count == 1 && names.count == 1 && field.isEnabled && field.isHittable
                 && names.element.frame == frame && field.frame == frame
         }
         field.typeKey("w", modifierFlags: [])
