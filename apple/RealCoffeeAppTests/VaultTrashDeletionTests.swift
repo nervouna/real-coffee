@@ -322,6 +322,29 @@ struct VaultTrashDeletionTests {
     }
 
     @Test
+    func sharedAccountReplacementDuringTheReadStopsBeforeTheWrite() async throws {
+        let f = try await Fixture()
+        defer { f.cleanup() }
+        let gate = TrashMoveGate()
+        f.engine.trashReadGate = gate
+        let task = try f.start()
+        try await gate.waitUntilEntered()
+        let keychain = KeychainStore(
+            service: "io.damao.realcoffee.apptest", accessGroup: nil, backend: f.harness.keychainBackend
+        )
+        try keychain.saveAccountMetadata(KeychainAccountMetadata(
+            baseUrl: "https://vault.invalid", email: "replacement@example.invalid", deviceId: UUID().uuidString
+        ))
+        gate.open()
+        await task.value
+        #expect(f.engine.trashEvents == [.read("a")])
+        #expect(f.store.deletedItems.count == 3)
+        #expect(f.store.trashDeletion?.failed == 1)
+        #expect(f.store.trashDeletion?.unprocessed == 2)
+        #expect(f.store.trashDeletion?.refreshFailed == true)
+    }
+
+    @Test
     func lateWriteResultsCannotAppearInAnotherAccount() async throws {
         let f = try await Fixture()
         defer { f.cleanup() }
@@ -334,6 +357,9 @@ struct VaultTrashDeletionTests {
         let before = f.engine.syncCallCount
         try await f.signIn("replacement@example.invalid")
         #expect(f.store.trashDeletion == nil)
+        #expect(!f.store.isDeletingTrash)
+        #expect(f.store.canDeleteTrash)
+        #expect(f.menu.isAvailable)
         gate.open()
         await task.value
         #expect(f.engine.trashEvents == [.read("a"), .write("a")])

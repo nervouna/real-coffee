@@ -639,7 +639,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
     func deleteTrashedItem(
         id: String, revisionDate: String, deletedDate: String, expectedEpoch: UInt64,
-        cancellation: FfiTrashCancellation
+        cancellation: FfiTrashCancellation, authorization: FfiTrashAuthorization
     ) throws -> FfiTrashOutcome {
         guard !cancellation.isCancelled() else { return .stopped }
         try withLock {
@@ -650,6 +650,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         if trashReadIDs.count == trashReadGateIndex { trashReadGate?.pass() }
         trashMoveGate?.pass()
         guard !cancellation.isCancelled() else { return .stopped }
+        guard authorization.isCurrent() else { return .unauthorized }
         if let trashMoveFailure { throw trashMoveFailure }
         let outcome: FfiTrashOutcome = try withLock {
             try requireUnlocked()

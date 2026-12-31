@@ -1,6 +1,18 @@
 import Foundation
 import Observation
 
+final class TrashAuthorization: FfiTrashAuthorization {
+    private let check: @Sendable () -> Bool
+
+    init(_ check: @escaping @Sendable () -> Bool) {
+        self.check = check
+    }
+
+    func isCurrent() -> Bool {
+        check()
+    }
+}
+
 @MainActor
 @Observable
 public final class TrashDeletion {

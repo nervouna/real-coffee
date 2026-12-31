@@ -20,7 +20,7 @@ public extension FfiVaultEngineProtocol {
 
     func deleteTrashedItem(
         id: String, revisionDate: String, deletedDate: String, expectedEpoch: UInt64,
-        cancellation: FfiTrashCancellation
+        cancellation: FfiTrashCancellation, authorization: FfiTrashAuthorization
     ) throws -> FfiTrashOutcome {
         throw FfiError.InvalidInput(message: "Checked trash deletion is unavailable.")
     }
@@ -565,7 +565,7 @@ public final class VaultStore {
     private var confirmedWitness: ItemReadWitness?
     private var trashAwaitingSync: [String: UUID] = [:]
     public private(set) var trashDeletion: TrashDeletion?
-    public private(set) var isDeletingTrash = false
+    public var isDeletingTrash: Bool { trashDeletion?.isFinished == false }
     private var mutationsInFlight = 0
     @ObservationIgnored private var mutationSequence: UInt64 = 0
     @ObservationIgnored private var confirmedSnapshotStamp: UInt64 = 0
@@ -1381,6 +1381,7 @@ public final class VaultStore {
     }
 
     private func advanceSession() {
+        if isDeletingTrash { mutationsInFlight -= 1 }
         trashDeletion?.stop()
         trashDeletion = nil
         sessionGeneration.advance()
@@ -1767,14 +1768,12 @@ public final class VaultStore {
         let captured = CapturedEngine(engine: engine, engineSessionEpoch: engineEpoch)
         let deletion = TrashDeletion(total: targets.count)
         let epoch = sessionEpoch
-        isDeletingTrash = true
         trashDeletion = deletion
         confirmedWitness = nil
         mutationsInFlight += 1
         mutationSequence &+= 1
         defer {
-            mutationsInFlight -= 1
-            isDeletingTrash = false
+            if trashDeletion === deletion { mutationsInFlight -= 1 }
         }
         recordUserActivity()
 
@@ -1820,6 +1819,16 @@ public final class VaultStore {
         let keychain = keychainStore
         let lock = userKeyLock
         let epoch = target.version.session
+        let authorization = TrashAuthorization {
+            do {
+                return try lock.withLock {
+                    try generation.require(epoch)
+                    return try keychain.loadAccountMetadata() == account
+                }
+            } catch {
+                return false
+            }
+        }
         do {
             return try await withTaskCancellationHandler {
                 try await runSessionBound {
@@ -1833,7 +1842,7 @@ public final class VaultStore {
                     return try captured.engine.deleteTrashedItem(
                         id: target.version.itemId, revisionDate: target.revisionDate,
                         deletedDate: target.deletedDate, expectedEpoch: captured.engineSessionEpoch,
-                        cancellation: cancellation
+                        cancellation: cancellation, authorization: authorization
                     )
                 }
             } onCancel: {
