@@ -426,6 +426,12 @@ final class ItemEditorViewModel {
         sshMaterial?.fingerprint
     }
 
+    var selectedDestination: String? {
+        guard !isDuplicate, let folderId,
+              existingItem?.folderId?.utf8.elementsEqual(folderId.utf8) != true else { return nil }
+        return folderId
+    }
+
     var canSave: Bool {
         if isDuplicate {
             guard !duplicateSubmitted, let store = draftStore, let source = duplicateSource(in: store) else { return false }
@@ -684,7 +690,10 @@ final class ItemEditorViewModel {
                     return nil
                 }
                 return try await store.updateEditedItem(
-                    updated, fieldSources: fields.map(\.source), uriSources: uris.map(\.source)
+                    updated,
+                    fieldSources: fields.map(\.source),
+                    uriSources: uris.map(\.source),
+                    verifyDestination: selectedDestination != nil
                 )
             }
             let source = duplicateSource(in: store)

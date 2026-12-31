@@ -1205,7 +1205,7 @@ impl VaultEngine {
         name: &str,
         expected_epoch: Option<SessionEpoch>,
     ) -> Result<VaultFolder, CoreError> {
-        self.change_folder(folder, Some(name), expected_epoch)
+        self.change_folder(folder, Some(name), None, expected_epoch)
             .await?
             .ok_or_else(|| {
                 CoreError::Serialization("missing renamed folder; sync again".to_owned())
@@ -1217,7 +1217,32 @@ impl VaultEngine {
         folder: &VaultFolder,
         expected_epoch: Option<SessionEpoch>,
     ) -> Result<(), CoreError> {
-        self.change_folder(folder, None, expected_epoch)
+        self.change_folder(folder, None, None, expected_epoch)
+            .await
+            .map(drop)
+    }
+
+    pub fn folder_member_versions(
+        &self,
+        id: &str,
+        expected_epoch: SessionEpoch,
+    ) -> Result<Vec<Vec<u8>>, CoreError> {
+        let guard = self.read_state()?;
+        unlocked_key_expecting(&guard, Some(expected_epoch))?;
+        let authority = FolderAuthority::capture(&guard, &self.client)?;
+        if !valid_folder_id(id) {
+            return Err(CoreError::InvalidInput("invalid folder ID".to_owned()));
+        }
+        self.storage.folder_member_versions(&authority.account, id)
+    }
+
+    pub async fn delete_folder_if_unchanged(
+        &self,
+        folder: &VaultFolder,
+        members: &[Vec<u8>],
+        expected_epoch: SessionEpoch,
+    ) -> Result<(), CoreError> {
+        self.change_folder(folder, None, Some(members), Some(expected_epoch))
             .await
             .map(drop)
     }
@@ -1226,6 +1251,7 @@ impl VaultEngine {
         &self,
         folder: &VaultFolder,
         name: Option<&str>,
+        expected_members: Option<&[Vec<u8>]>,
         expected_epoch: Option<SessionEpoch>,
     ) -> Result<(FolderWrite, SecretString, Option<SecretString>), CoreError> {
         let guard = self.read_state()?;
@@ -1236,7 +1262,9 @@ impl VaultEngine {
         if !valid_folder_id(id) {
             return Err(CoreError::InvalidInput("invalid folder ID".to_owned()));
         }
-        let original = self.storage.folder_for_write(&authority.account, id)?;
+        let original = self
+            .storage
+            .folder_for_write(&authority.account, id, expected_members)?;
         if decrypt_folder(&original, key)? != *folder {
             return Err(CoreError::Conflict("folder changed; sync again".to_owned()));
         }
@@ -1255,13 +1283,18 @@ impl VaultEngine {
         Ok((write, access, refresh))
     }
 
-    fn require_current_folder(&self, write: &FolderWrite) -> Result<(), CoreError> {
+    fn require_current_folder(
+        &self,
+        write: &FolderWrite,
+        expected_members: Option<&[Vec<u8>]>,
+    ) -> Result<(), CoreError> {
         let guard = self.read_state()?;
         write.authority.key(&guard)?;
-        if self
-            .storage
-            .folder_for_write(&write.authority.account, &write.original.id)?
-            != write.original
+        if self.storage.folder_for_write(
+            &write.authority.account,
+            &write.original.id,
+            expected_members,
+        )? != write.original
         {
             return Err(CoreError::Conflict("folder changed; sync again".to_owned()));
         }
@@ -1272,16 +1305,18 @@ impl VaultEngine {
         &self,
         folder: &VaultFolder,
         name: Option<&str>,
+        expected_members: Option<&[Vec<u8>]>,
         expected_epoch: Option<SessionEpoch>,
     ) -> Result<Option<VaultFolder>, CoreError> {
-        let (write, access, refresh) = self.prepare_folder_write(folder, name, expected_epoch)?;
+        let (write, access, refresh) =
+            self.prepare_folder_write(folder, name, expected_members, expected_epoch)?;
         let response = match write.submit(&self.client, &access).await {
             Err(CoreError::Auth(_)) if refresh.is_some() => {
-                self.require_current_folder(&write)?;
+                self.require_current_folder(&write, expected_members)?;
                 let token = self
                     .refresh_access_token(write.authority.epoch, refresh)
                     .await?;
-                self.require_current_folder(&write)?;
+                self.require_current_folder(&write, expected_members)?;
                 write.submit(&self.client, &token).await
             }
             result => result,
@@ -1335,7 +1370,12 @@ impl VaultEngine {
             None
         };
         self.storage
-            .commit_folder_change(&write.authority.account, &write.original, updated.as_ref())
+            .commit_folder_change(
+                &write.authority.account,
+                &write.original,
+                updated.as_ref(),
+                expected_members,
+            )
             .map_err(|error| match error {
                 CoreError::SignedOut => CoreError::SignedOut,
                 CoreError::Storage(_) => {

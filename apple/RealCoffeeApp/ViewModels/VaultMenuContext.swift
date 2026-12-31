@@ -213,6 +213,7 @@ struct VaultMenuTarget: Equatable {
     let detailEpoch: Int
     let listRevision: UInt64
     let canDuplicate: Bool
+    let canMove: Bool
     let inTrash: Bool
     let canDeletePermanently: Bool
     let favorite: Bool
@@ -237,7 +238,7 @@ struct VaultMenuTarget: Equatable {
         case .edit: !inTrash && authorized
         case .duplicate: !inTrash && authorized && canDuplicate
         case .favorite, .trash: !inTrash
-        case .move(let id): !inTrash && authorized && folderID != id
+        case .move(let id): canMove && folderID != id
         case .website: authorized && hasWebsite
         case .reveal: authorized && presentations.contains(.reveal)
         case .largeType: authorized && presentations.contains(.largeType)
@@ -264,6 +265,7 @@ struct VaultMenuPrompt: Equatable {
         case signOut
         case trash(VaultMenuTarget)
         case delete(VaultMenuTarget)
+        case deleteFolder(VaultFolderTarget, VaultStore.FolderMembership)
     }
 
     let id = UUID()
@@ -284,6 +286,8 @@ struct VaultMenuPrompt: Equatable {
             return true
         case .trash(let target), .delete(let target):
             return target.isCurrent(in: store, model: model)
+        case .deleteFolder(let target, let members):
+            return target.isCurrent(in: store, model: model) && store.hasCurrentMembers(members, ofFolder: target.choice.id)
         }
     }
 }
@@ -307,8 +311,10 @@ final class VaultMenuState {
     fileprivate var staged: VaultMenuPrompt?
     fileprivate var latest: UUID?
     fileprivate var approved: UUID?
-    fileprivate var writing = false
+    var writing = false
     fileprivate var commandWindowFocused = false
+    @ObservationIgnored var folderScope: VaultFolderScope?
+    var folderForm: VaultFolderForm?
 
     var pending: VaultMenuPrompt? {
         guard let staged, staged.isCurrent else { return nil }
@@ -333,7 +339,7 @@ struct VaultMenuContext {
     let state: VaultMenuState
     private let session: UInt64
     private let openWebsite: (@MainActor (URL) -> Void)?
-    private let hasFocus: @MainActor () -> Bool
+    let hasFocus: @MainActor () -> Bool
 
     init(
         store: VaultStore,
@@ -350,7 +356,7 @@ struct VaultMenuContext {
         self.hasFocus = hasFocus
     }
 
-    private var current: Bool {
+    var current: Bool {
         store.status == .unlocked && store.sessionEpoch == session
     }
 
@@ -366,7 +372,7 @@ struct VaultMenuContext {
         state.commandWindowFocused && mainWindowReady ? self : nil
     }
 
-    private var mainWindowReady: Bool {
+    var mainWindowReady: Bool {
         _ = state.commandWindowFocused
         return current && state.pending == nil && model.presentedEditorMode == nil && !model.isNewFolderSheetPresented
             && !model.isGeneratorPresented && model.pendingTrash == nil && hasFocus()
@@ -385,6 +391,7 @@ struct VaultMenuContext {
     func sync() async {
         guard isAvailable, !store.syncInProgress else { return }
         await model.sync(store: store)
+        reconcileFolderSelection()
     }
 
     func lock() async {
@@ -554,7 +561,7 @@ struct VaultMenuContext {
         guard isAvailable else { return }
         var initialFolder: String?
         if case .folder(let id) = model.selectedSection {
-            guard store.folders.contains(where: { $0.id.utf8.elementsEqual(id.utf8) }) else { return }
+            guard canManageFolders, store.folderChoice(id: id) != nil else { return }
             initialFolder = id
         }
         let mode = kind.mode
@@ -564,12 +571,6 @@ struct VaultMenuContext {
         model.presentedEditorMode = mode
     }
 
-    func newFolder() {
-        guard isAvailable else { return }
-        model.newFolderName = ""
-        model.isNewFolderSheetPresented = true
-    }
-
     func find() {
         guard isAvailable else { return }
         model.requestSearchFocus()
@@ -577,7 +578,7 @@ struct VaultMenuContext {
 
     func go(to section: VaultSidebarSection) {
         guard isAvailable, model.isSidebarSectionVisible(section, in: store) else { return }
-        if case .folder(let id) = section, !store.folders.contains(where: { $0.id.utf8.elementsEqual(id.utf8) }) {
+        if case .folder(let id) = section, store.folderChoice(id: id) == nil {
             return
         }
         model.selectedItemId = nil
@@ -616,6 +617,7 @@ struct VaultMenuContext {
             detailEpoch: model.detailRevealEpoch,
             listRevision: model.listRevision,
             canDuplicate: authorized && ItemEditorViewModel.supportsDuplicate(item, in: store),
+            canMove: authorized && item.deletedDate == nil && item.organizationId == nil && item.collectionIds.isEmpty,
             inTrash: item.deletedDate != nil,
             canDeletePermanently: store.confirmedTrashGeneration(for: version) != nil,
             favorite: item.favorite,
@@ -627,7 +629,7 @@ struct VaultMenuContext {
         )
     }
 
-    private func resolve(_ target: VaultMenuTarget) -> FfiVaultItem? {
+    func resolve(_ target: VaultMenuTarget) -> FfiVaultItem? {
         guard target.isCurrent(in: store, model: model), let item = visibleItem(for: target.version),
               makeTarget(item, version: target.version) == target else { return nil }
         return item
@@ -735,10 +737,50 @@ struct VaultMenuContext {
             request(.trash(target))
         case .delete:
             request(.delete(target))
-        case .favorite, .move, .restore:
+        case .move(let id):
+            guard let id else { return move(target, to: nil) }
+            guard let folder = folderTarget(for: [.folder(id: id)]) else { return nil }
+            return move(target, to: folder)
+        case .favorite, .restore:
             return mutate(action, target: target)
         }
         return nil
+    }
+
+    func requestFolderDeletion(_ target: VaultFolderTarget) {
+        guard canManageFolders, target.isCurrent(in: store, model: model) else { return }
+        guard let members = store.members(ofFolder: target.choice.id) else {
+            model.errorMessage = "Folder items could not be confirmed. Sync the vault before trying again."
+            return
+        }
+        request(.deleteFolder(target, members))
+    }
+
+    private func deleteFolder(_ prompt: VaultMenuPrompt) -> Task<Void, Never> {
+        Task {
+            guard case .deleteFolder(let target, let members) = prompt.action, !Task.isCancelled,
+                  state.latest == prompt.id, canManageFolders, prompt.isCurrent else { return }
+            state.writing = true
+            defer {
+                state.writing = false
+                if state.folderScope === target.scope { state.folderScope = nil }
+            }
+            model.errorMessage = nil
+            do {
+                try await store.deleteFolder(target.choice.folder, confirming: members)
+                guard current else { return }
+                let id = target.choice.id
+                guard !store.folders.contains(where: { $0.id == id }), store.members(ofFolder: id)?.count == 0 else {
+                    model.errorMessage = "Folder removal could not be confirmed. Sync the vault before trying again."
+                    return
+                }
+                reconcileFolderSelection()
+            } catch {
+                if current {
+                    model.errorMessage = "Folder removal could not be confirmed. Sync the vault before trying again."
+                }
+            }
+        }
     }
 
     func requestSignOut() {
@@ -762,6 +804,8 @@ struct VaultMenuContext {
             return resolve(target).map { "Move \"\($0.name)\" to Trash?" }
         case .delete(let target):
             return resolve(target).map { "Permanently delete \"\($0.name)\"?" }
+        case .deleteFolder(let target, _):
+            return "Delete folder \"\(target.choice.title)\"?"
         }
     }
 
@@ -801,6 +845,8 @@ struct VaultMenuContext {
                     }
                 }
             }
+        case .deleteFolder:
+            return deleteFolder(prompt)
         case .trash(let target), .delete(let target):
             return model.dispatchRemoval(of: target.version, store: store, permanent: target.inTrash) {
                 state.latest == prompt.id && isAvailable && resolve(target) != nil
@@ -821,10 +867,7 @@ struct VaultMenuContext {
                 return
             case .favorite:
                 item.favorite.toggle()
-            case .move(let id):
-                if let id, !store.folders.contains(where: { $0.id.utf8.elementsEqual(id.utf8) }) { return }
-                item.folderId = id
-            case .website, .reveal, .largeType, .edit, .duplicate, .trash, .delete:
+            case .move, .website, .reveal, .largeType, .edit, .duplicate, .trash, .delete:
                 return
             }
             do {

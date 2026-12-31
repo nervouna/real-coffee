@@ -122,6 +122,93 @@ async fn rename_and_removal_preserve_all_items_and_unrelated_wire_data_on_restar
 }
 
 #[tokio::test]
+async fn confirmed_deletion_tracks_every_member_including_unreadable_trash() {
+    let server = MockServer::start().await;
+    let (engine, key) = setup_synced_engine(&server, "members@example.com", EPOCH_PASSWORD).await;
+    let target = engine.get_folder(TARGET).unwrap();
+    let epoch = engine.session_epoch().unwrap();
+    let members = || engine.folder_member_versions(TARGET, epoch).unwrap();
+    let before = members();
+    let mut active = corrupt_cipher("opaque-active", &key, false);
+    let mut trash = corrupt_cipher("opaque-trash", &key, true);
+    let mut replacement = corrupt_cipher("replacement", &key, false);
+    active.folder_id = Some(TARGET.to_owned());
+    trash.folder_id = Some(TARGET.to_owned());
+    engine.storage().upsert_cipher(&active).unwrap();
+    engine.storage().upsert_cipher(&trash).unwrap();
+    let first = members();
+    assert_eq!(first.len(), before.len() + 2);
+    assert!(matches!(
+        engine
+            .delete_folder_if_unchanged(&target, &before, epoch)
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+    replacement.folder_id = active.folder_id.take();
+    engine.storage().upsert_cipher(&active).unwrap();
+    engine.storage().upsert_cipher(&replacement).unwrap();
+    let second = members();
+    assert_eq!(second.len(), first.len());
+    assert!(matches!(
+        engine
+            .delete_folder_if_unchanged(&target, &first, epoch)
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+    trash.favorite = !trash.favorite;
+    engine.storage().upsert_cipher(&trash).unwrap();
+    assert!(matches!(
+        engine
+            .delete_folder_if_unchanged(&target, &second, epoch)
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert_eq!(request_count(&server).await, 0);
+    let current = members();
+    active.favorite = !active.favorite;
+    engine.storage().upsert_cipher(&active).unwrap();
+    accept_delete(&server).await;
+    engine
+        .delete_folder_if_unchanged(&target, &current, epoch)
+        .await
+        .unwrap();
+    assert_eq!(members().len(), 0);
+    for mut expected in [active, trash, replacement] {
+        expected.folder_id = None;
+        assert_eq!(
+            engine.storage().get_cipher(&expected.id).unwrap(),
+            Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn member_changes_during_refresh_or_deletion_prevent_replay_and_stale_detachment() {
+    for refreshing in [true, false] {
+        let server = MockServer::start().await;
+        let (engine, key) = setup_synced_engine(&server, "race@example.com", EPOCH_PASSWORD).await;
+        let target = engine.get_folder(TARGET).unwrap();
+        let epoch = engine.session_epoch().unwrap();
+        let members = engine.folder_member_versions(TARGET, epoch).unwrap();
+        let guard = if refreshing {
+            expire_token(&server).await;
+            delayed(&server, "POST", "/identity/connect/token", refreshed()).await
+        } else {
+            delayed(&server, "DELETE", ENDPOINT, ResponseTemplate::new(204)).await
+        };
+        let mut pending = pin!(engine.delete_folder_if_unchanged(&target, &members, epoch));
+        wait_for_request(&guard, pending.as_mut()).await;
+        let mut added = corrupt_cipher("added", &key, true);
+        added.folder_id = Some(TARGET.to_owned());
+        engine.storage().upsert_cipher(&added).unwrap();
+        assert!(matches!(pending.await, Err(CoreError::Conflict(_))));
+        assert_eq!(request_count(&server).await, if refreshing { 2 } else { 1 });
+        assert_eq!(engine.storage().get_cipher(&added.id).unwrap(), Some(added));
+        assert_eq!(engine.get_folder(TARGET).unwrap(), target);
+    }
+}
+
+#[tokio::test]
 async fn invalid_folder_requests_are_rejected_before_network_access() {
     let server = MockServer::start().await;
     let (engine, _) = setup_synced_engine(&server, "invalid@example.com", EPOCH_PASSWORD).await;

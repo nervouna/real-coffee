@@ -7,6 +7,7 @@ struct MainVaultView: View {
     @Bindable var splitViewModel: VaultSplitViewModel
     @Environment(\.openURL) private var openURL
     @FocusState private var isSearchFocused: Bool
+    @FocusState private var isSidebarFocused: Bool
     @State private var menuState = VaultMenuState()
     @State private var editor: ItemEditorSession?
 
@@ -96,8 +97,17 @@ struct MainVaultView: View {
                 .help("Lock Vault (⌘L)")
             }
         }
-        .sheet(isPresented: $splitViewModel.isNewFolderSheetPresented) {
-            newFolderSheet
+        .sheet(item: folderPresentation) { form in
+            VaultFolderSheet(menu: menu, form: form)
+        }
+        .onChange(of: menu.folderForm?.id, initial: true) { _, id in
+            if id == nil, let form = menuState.folderForm { menu.cancel(form) }
+        }
+        .onDisappear {
+            if let form = menuState.folderForm { menu.cancel(form) }
+        }
+        .onChange(of: menu.folderSelectionNeedsRepair, initial: true) { _, needed in
+            if needed { menu.reconcileFolderSelection() }
         }
         .sheet(isPresented: $splitViewModel.isGeneratorPresented) {
             GeneratorView(store: store)
@@ -110,6 +120,17 @@ struct MainVaultView: View {
         .sheet(item: ItemEditorSheet.presentation($editor)) { session in
             ItemEditorSheet(session: session)
         }
+    }
+
+    private var folderPresentation: Binding<VaultFolderForm?> {
+        let context = menu
+        let form = context.folderForm
+        return Binding(
+            get: { context.folderForm },
+            set: { next in
+                if next == nil, let form, !context.state.writing { context.cancel(form) }
+            }
+        )
     }
 
     private var activeFolderId: String? {
@@ -132,8 +153,8 @@ struct MainVaultView: View {
             }
 
             Section {
-                ForEach(store.folders, id: \.id) { folder in
-                    sidebarRow(.folder(id: folder.id), title: folder.name, systemImage: "folder")
+                ForEach(store.folderChoices) { folder in
+                    sidebarRow(.folder(id: folder.id), title: folder.title, systemImage: "folder")
                 }
             } header: {
                 HStack {
@@ -145,6 +166,7 @@ struct MainVaultView: View {
                         Image(systemName: "plus")
                     }
                     .buttonStyle(.borderless)
+                    .disabled(!menu.canManageFolders)
                     .help("Create Folder")
                 }
             }
@@ -154,6 +176,22 @@ struct MainVaultView: View {
             }
         }
         .listStyle(.sidebar)
+        .focused($isSidebarFocused)
+        .onKeyPress(.return, phases: .down) { press in
+            let renamed = menu.renameFocusedFolder(sidebarFocused: isSidebarFocused, modifiers: press.modifiers)
+            return renamed ? .handled : .ignored
+        }
+        .contextMenu(forSelectionType: VaultSidebarSection.self) { sections in
+            if let target = menu.folderTarget(for: sections) {
+                Button("New Item in Folder") { menu.create(in: target) }
+                Button("New Folder…") { menu.newFolder() }
+                Divider()
+                VaultFolderActions(menu: menu, target: target)
+            } else if sections.isEmpty {
+                Button("New Folder…") { menu.newFolder() }
+                    .disabled(!menu.canManageFolders)
+            }
+        }
         .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
     }
 
@@ -300,7 +338,7 @@ struct MainVaultView: View {
     private var detailColumn: some View {
         if splitViewModel.selectedSection == .watchtower && splitViewModel.searchQuery.isEmpty {
             WatchtowerView(store: store, splitViewModel: splitViewModel)
-        } else if let item = splitViewModel.selectedItem(in: store) {
+        } else if !menu.folderSelectionNeedsRepair, let item = splitViewModel.selectedItem(in: store) {
             ItemDetailView(
                 store: store,
                 splitViewModel: splitViewModel,
@@ -316,29 +354,51 @@ struct MainVaultView: View {
             )
         }
     }
+}
 
-    private var newFolderSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("New Folder")
-                .font(.title3.weight(.semibold))
-            TextField("Folder name", text: $splitViewModel.newFolderName)
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                Button("Cancel", role: .cancel) {
-                    splitViewModel.isNewFolderSheetPresented = false
+private struct VaultFolderSheet: View {
+    let menu: VaultMenuContext
+    let form: VaultFolderForm
+    @State private var name: String
+    @FocusState private var focused: Bool
+
+    init(menu: VaultMenuContext, form: VaultFolderForm) {
+        self.menu = menu
+        self.form = form
+        _name = State(initialValue: form.initialName)
+    }
+
+    var body: some View {
+        if menu.folderForm === form {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(form.title)
+                    .font(.title3.weight(.semibold))
+                    .lineLimit(2)
+                TextField("Folder name", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focused)
+                HStack {
+                    Button("Cancel", role: .cancel) { menu.cancel(form) }
+                        .keyboardShortcut(.cancelAction)
+                    Spacer()
+                    if menu.state.writing { ProgressView().controlSize(.small) }
+                    Button(form.command) { menu.submit(form, name: name) }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(form.validName(name) == nil)
                 }
-                Spacer()
-                Button("Create") {
-                    Task {
-                        await splitViewModel.createFolder(store: store)
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
             }
+            .padding(20)
+            .frame(width: 360)
+            .disabled(menu.state.writing)
+            .interactiveDismissDisabled(menu.state.writing)
+            .background {
+                VaultWindowMarker(marker: form.marker)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .onAppear { focused = true }
         }
-        .padding(20)
-        .frame(width: 320)
     }
 }
 

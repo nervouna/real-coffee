@@ -36,6 +36,7 @@ struct KeyboardShortcutsView: View {
                     entry("Duplicate", "⌘D")
                     entry("Find in Vault", "⌘F")
                     entry("New Folder", "⇧⌘N")
+                    entry("Rename a focused folder", "↩")
                     entry("Sync Now", "⌘R")
                     entry("Move to Trash", "⌘⌫")
                     entry("Save edits", "⌘S")
