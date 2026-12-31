@@ -89,19 +89,28 @@ private final class TrashTrial {
         guard window.waitForExistence(timeout: 10) else { throw InputFailure.focus }
     }
 
-    private func require(_ stage: TrashStage, current: () -> Bool = { true }) async throws {
+    private func require(_ stage: TrashStage, current: (() -> Bool)? = nil) async throws {
         guard window.exists, window.title == run.title,
               app.windows.matching(NSPredicate(format: "title == %@", run.title)).count == 1 else {
             throw InputFailure.focus
         }
+        let deadline = ContinuousClock.now + .seconds(8)
+        try await confirmFocus(stage, deadline: deadline)
+        if let current {
+            guard current() else { throw InputFailure.control }
+            let validUntil = ContinuousClock.now + .milliseconds(500)
+            try await confirmFocus(stage, deadline: min(validUntil, deadline))
+        }
+    }
+
+    private func confirmFocus(_ stage: TrashStage, deadline: ContinuousClock.Instant) async throws {
         let request = TrashRequest(id: UUID(), stage: stage)
         try run.write(request, to: "request")
-        let deadline = ContinuousClock.now + .seconds(8)
         while ContinuousClock.now < deadline {
             if let receipt: TrashReceipt = run.read("receipt"), receipt.request == request {
-                guard current() else { throw InputFailure.control }
                 guard app.state == .runningForeground, run.activeHost(host),
-                      receipt.matches(request, pid: host.processIdentifier, main: main, sheet: sheet) else {
+                      receipt.matches(request, pid: host.processIdentifier, main: main, sheet: sheet),
+                      ContinuousClock.now < deadline else {
                     throw InputFailure.focus
                 }
                 main = receipt.main
