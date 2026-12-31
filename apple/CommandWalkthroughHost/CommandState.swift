@@ -156,10 +156,11 @@ extension CommandFixture {
             let rect = label.accessibilityFrame()
             let row = table.rect(ofRow: table.row(for: label))
             let bounds = window.convertToScreen(table.convert(row, to: nil))
-            guard !rect.isEmpty, bounds.contains(rect), window.frame.contains(rect) else { return nil }
+            guard !rect.isEmpty, bounds.contains(rect), window.frame.contains(bounds),
+                  table.visibleRect.contains(row) else { return nil }
             frame = CGRect(
-                x: rect.minX - window.frame.minX, y: window.frame.maxY - rect.maxY,
-                width: rect.width, height: rect.height
+                x: bounds.minX - window.frame.minX, y: window.frame.maxY - bounds.maxY,
+                width: bounds.width, height: bounds.height
             )
         }
         return frame

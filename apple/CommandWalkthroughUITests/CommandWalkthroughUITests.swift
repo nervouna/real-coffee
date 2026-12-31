@@ -85,7 +85,7 @@ final class CommandWalkthroughUITests: XCTestCase {
 
 private enum TrialFailure: String, Error {
     case identity, focus, control, timeout, window, foreground, receipt, bounds, ambiguous, disabled, hidden
-    case missing, sheet, name, changed, elapsed, expired, rowLabel, rowBounds, rowDuplicate
+    case missing, sheet, name, changed, elapsed, expired, rowLabel, rowBounds, rowDuplicate, rowContainer
 }
 
 @MainActor
@@ -201,12 +201,20 @@ private final class CommandTrial {
         guard element.isEnabled else { throw TrialFailure.disabled }
         let frame = element.frame
         guard !frame.isEmpty, bounds.contains(frame) else { throw TrialFailure.bounds }
-        let relative = frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
-        guard receipt.matchesRow(relative) else { throw TrialFailure.rowBounds }
+        let containers = rows.allElementsBoundByAccessibilityElement.filter { candidate in
+            let rowFrame = candidate.frame
+            return rowFrame.contains(frame) && receipt.matchesRow(rowFrame.offsetBy(dx: -bounds.minX, dy: -bounds.minY))
+        }
+        guard containers.count == 1, let container = containers.first else { throw TrialFailure.rowContainer }
+        let rowFrame = container.frame
+        let descendants = container.staticTexts.matching(text(title))
+        guard descendants.allElementsBoundByAccessibilityElement.filter(\.isHittable).map(\.frame) == [frame] else {
+            throw TrialFailure.rowBounds
+        }
         try await check(step) {
             let current = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
             return current.count == 1 && current.first?.frame == frame && element.isEnabled
-                && self.window.frame == bounds && element.isHittable && element.frame == frame
+                && self.window.frame == bounds && container.frame == rowFrame && element.isHittable && element.frame == frame
         }
         guard rowReceipt?.rowFrame == receipt.rowFrame else { throw TrialFailure.changed }
         element.click()

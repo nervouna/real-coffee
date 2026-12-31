@@ -150,7 +150,7 @@ def verify(root, status):
         if category in (
             "identity", "focus", "control", "timeout", "window", "foreground",
             "receipt", "bounds", "ambiguous", "disabled", "hidden", "missing", "sheet", "name", "changed",
-            "elapsed", "expired", "rowLabel", "rowBounds", "rowDuplicate",
+            "elapsed", "expired", "rowLabel", "rowBounds", "rowDuplicate", "rowContainer",
         ):
             print(f"Command input stopped at {category} check")
         stage = root / "stage"
