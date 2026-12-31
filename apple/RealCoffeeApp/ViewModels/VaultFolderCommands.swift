@@ -276,10 +276,8 @@ extension VaultMenuContext {
                     await moveSelection(selection, to: destination) { accepts(form) }
                 } else {
                     guard !Task.isCancelled, accepts(form) else { return }
-                    model.selectedItemId = nil
-                    model.selectedFolderId = nil
-                    model.searchQuery = ""
-                    model.selectedSection = .folder(id: folder.id)
+                    model.bindNavigation(to: store)
+                    model.navigation.open(.folder(id: folder.id), model: model, in: store, state: state)
                 }
             } catch {
                 guard current, state.folderForm === form else { return }

@@ -46,6 +46,7 @@ struct VaultWindowMarker: NSViewRepresentable {
 final class VaultCopyResponder: NSResponder, NSMenuItemValidation {
     var context: VaultMenuContext?
     private weak var attachedWindow: NSWindow?
+    private var focusObservation: NSKeyValueObservation?
     private var validated: VaultMenuTarget?
     private weak var validatedItem: NSMenuItem?
 
@@ -60,6 +61,9 @@ final class VaultCopyResponder: NSResponder, NSMenuItemValidation {
             existing.attach(to: nil)
         }
         attachedWindow = newWindow
+        focusObservation = newWindow?.observe(\.firstResponder) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.context?.state.focusRevision &+= 1 }
+        }
         validated = nil
         validatedItem = nil
         nextResponder = newWindow?.nextResponder
@@ -246,7 +250,15 @@ struct VaultCommands: Commands {
             Menu("Go To") {
                 VaultDestinations(menu: menu)
             }
-            .disabled(!available)
+            .disabled(menu?.navigationAvailable != true)
+            Divider()
+            ForEach(VaultHistoryDirection.allCases, id: \.self) { direction in
+                Button(direction.title) {
+                    menu?.navigate(direction, event: NSApp.currentEvent)
+                }
+                .keyboardShortcut(menu?.historyKeysAvailable == true ? direction.shortcut : nil)
+                .disabled(menu?.canNavigate(direction) != true)
+            }
         }
 
         CommandMenu("Item") {
@@ -281,7 +293,7 @@ struct VaultCommands: Commands {
             .keyboardShortcut(VaultWindowCommand.generator.shortcut)
             .disabled(!(activeEditor?.permits(.generator) ?? available))
             Button("Watchtower") { menu?.go(to: .watchtower) }
-                .disabled(!available)
+                .disabled(menu?.navigationAvailable != true)
         }
 
         CommandGroup(replacing: .help) {

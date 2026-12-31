@@ -17,6 +17,13 @@ enum VaultSidebarSection: Hashable, Sendable, Identifiable {
     case trash
 
     var id: Self { self }
+
+    func matchesSelection(_ other: Self) -> Bool {
+        switch (self, other) {
+        case (.folder(let first), .folder(let second)): first.utf8.elementsEqual(second.utf8)
+        default: self == other
+        }
+    }
 }
 
 struct ItemEditorMode: Identifiable {
@@ -189,6 +196,30 @@ extension VaultDetailAccess {
 final class VaultSplitViewModel {
     #if os(macOS)
     let presentation = VaultPresentationState()
+    let navigation = VaultNavigation()
+
+    func bindNavigation(to store: VaultStore) {
+        bindDetailStore(store)
+        navigation.bind(to: store, model: self)
+    }
+
+    func retireNavigationActions(_ state: VaultMenuState? = nil) {
+        listRevision &+= 1
+        trashSequence &+= 1
+        cancelTrash()
+        endDetailReveal()
+        let owner = state ?? presentation.menuState
+        owner?.retireNavigationActions()
+    }
+
+    func clearNavigation() {
+        navigation.clear()
+        retireNavigationActions()
+        selectedItemId = nil
+        selectedFolderId = nil
+        selectedSection = .allItems
+        searchQuery = ""
+    }
 
     struct PresentationAuthority: Equatable {
         fileprivate let model: ObjectIdentifier
@@ -217,6 +248,9 @@ final class VaultSplitViewModel {
 
     private func filterChanged(clearingSelection: Bool = false) {
         listRevision &+= 1
+        #if os(macOS)
+        navigation.edited(filter: true)
+        #endif
         if clearingSelection {
             selectedItemId = nil
             return
@@ -235,11 +269,7 @@ final class VaultSplitViewModel {
     var selectedSection: VaultSidebarSection = .allItems {
         didSet {
             usageSnapshot = nil
-            let changed = switch (oldValue, selectedSection) {
-            case (.folder(let previous), .folder(let current)): !previous.utf8.elementsEqual(current.utf8)
-            default: oldValue != selectedSection
-            }
-            if changed {
+            if !oldValue.matchesSelection(selectedSection) {
                 sidebarSelectionGeneration &+= 1
                 filterChanged(clearingSelection: oldValue == .environments || selectedSection == .environments)
             }
@@ -264,6 +294,15 @@ final class VaultSplitViewModel {
         requestedSelection.isMultiple ? requestedSelection : .single(selectedItemId)
     }
 
+    private func isRowRefresh(_ versions: [VaultStore.ItemVersion], in store: VaultStore) -> Bool {
+        guard case .multiple(let previous) = requestedSelection else { return false }
+        return previous.elementsEqual(versions) { old, new in
+            old.itemId.utf8.elementsEqual(new.itemId.utf8)
+                && store.isCurrentSession(of: old)
+                && store.itemVersion(for: new.itemId) == new
+        }
+    }
+
     func selectRows(_ versions: [VaultStore.ItemVersion], in store: VaultStore) {
         bindDetailStore(store)
         guard versions.count > 1 else {
@@ -272,6 +311,9 @@ final class VaultSplitViewModel {
         }
         let next = VaultListSelection.multiple(versions)
         guard requestedSelection != next else { return }
+        if !isRowRefresh(versions, in: store) {
+            navigation.edited(filter: false)
+        }
         requestedSelection = next
         selectedEnvironment = nil
         trashSequence &+= 1
@@ -298,6 +340,7 @@ final class VaultSplitViewModel {
             #if os(macOS)
             let next = VaultListSelection.single(newValue)
             guard requestedSelection != next || selectedEnvironment != membership else { return }
+            navigation.edited(filter: false)
             requestedSelection = next
             #else
             let sameId = requestedItemId == newValue && (requestedItemId ?? "").utf8.elementsEqual((newValue ?? "").utf8)
@@ -451,6 +494,9 @@ final class VaultSplitViewModel {
     }
 
     private func bindDetailStore(_ store: VaultStore) {
+        #if os(macOS)
+        if navigation.isBound, !navigation.isCurrent(in: store) { clearNavigation() }
+        #endif
         guard detailStore !== store else { return }
         let initialBinding = detailStoreEpoch == 0
         detailStoreEpoch &+= 1
@@ -947,9 +993,12 @@ final class VaultSplitViewModel {
     func filteredItems(in store: VaultStore) -> [FfiVaultItem] {
         if selectedSection == .environments { bindDetailStore(store) }
         _ = usageSnapshotRevision
+        let source = selectedSection == .trash ? store.deletedItems : store.items
+        #if os(macOS)
+        guard source.contains(where: { store.itemVersion(for: $0.id) != nil }) else { return [] }
+        #endif
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedQuery.isEmpty {
-            let source = selectedSection == .trash ? store.deletedItems : store.items
             return itemListSort.sorted(
                 source.filter { matchesSection($0, section: selectedSection, store: store) },
                 usageCounts: usageCounts(in: store)
@@ -968,6 +1017,15 @@ final class VaultSplitViewModel {
         _ item: FfiVaultItem,
         section: VaultSidebarSection,
         store: VaultStore
+    ) -> Bool {
+        matchesSection(item, section: section, store: store, selectedFolderId: selectedFolderId)
+    }
+
+    func matchesSection(
+        _ item: FfiVaultItem,
+        section: VaultSidebarSection,
+        store: VaultStore,
+        selectedFolderId: String?
     ) -> Bool {
         if let selectedFolderId, case .folder = section {
             _ = selectedFolderId
@@ -1054,10 +1112,28 @@ final class VaultSplitViewModel {
     }
 
     func navigateToWatchtowerItem(id: String, in store: VaultStore) {
+        #if os(macOS)
+        guard acceptsPresentation(in: store), presentation.handoff == nil,
+              !store.syncInProgress, let version = store.itemVersion(for: id) else { return }
+        bindNavigation(to: store)
+        navigation.open(.allItems, item: version, model: self, in: store)
+        #else
         selectItemInAllItems(id: id, in: store)
+        #endif
     }
 
     func openItemFromQuickAccess(id: String, in store: VaultStore) {
+        #if os(macOS)
+        guard acceptsStore(store), let version = store.itemVersion(for: id),
+              let item = store.publishedItem(for: id), item.deletedDate == nil else { return }
+        if navigation.isCurrent(in: store) {
+            navigation.open(.allItems, item: version, model: self, in: store)
+            return
+        }
+        if selectedSection != .allItems || selectedFolderId != nil || !searchQuery.isEmpty {
+            retireNavigationActions()
+        }
+        #endif
         selectItemInAllItems(id: id, in: store)
     }
 

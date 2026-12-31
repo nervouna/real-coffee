@@ -628,8 +628,8 @@ struct EnvironmentNoteTests {
         defer { fixture.harness.cleanup() }
         let model = fixture.model
         let store = fixture.store
-        let menu = VaultMenuContext(store: store, model: model, state: VaultMenuState()) { true }
         let before = fixture.harness.engine.localChangeCount()
+        let copies = fixture.board.changeCount
         let size = CGSize(width: 1280, height: 760)
         let view = MainVaultView(store: store, splitViewModel: model)
             .frame(width: size.width, height: size.height)
@@ -646,13 +646,38 @@ struct EnvironmentNoteTests {
         defer { window.orderOut(nil) }
 
         for section in [VaultSidebarSection.secureNotes, .environments] {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < deadline {
+                controller.view.layoutSubtreeIfNeeded()
+                if model.presentation.menuState?.marker.window === window { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let owner = try #require(model.presentation.menuState)
+            try #require(owner.marker.window === window)
+            let mounted: @MainActor () -> Bool = {
+                model.presentation.menuState === owner && owner.marker.window === window && window.attachedSheet == nil
+            }
+            let menu = VaultMenuContext(store: store, model: model, state: owner, hasFocus: mounted)
+            let detached = VaultMenuContext(store: store, model: model, state: VaultMenuState(), hasFocus: mounted)
+            try #require(menu.navigationAvailable)
+            #expect(!detached.ownsSelection)
+            #expect(!detached.navigationAvailable)
+            let previous = model.selectedSection
+            let selection = model.selectedItemId
+            detached.go(to: section)
+            #expect(model.selectedSection == previous)
+            #expect(model.selectedItemId == selection)
             menu.go(to: section)
             #expect(model.selectedSection == section)
-            try await waitForEmptyTitle(.environments, in: controller.view, fixture: fixture)
+            try await waitForEmptyTitle(.environments, in: controller.view, fixture: fixture, until: deadline)
             try await waitForEmptyTitle(.selection, in: controller.view, fixture: fixture)
+            try #require(mounted())
             let rows = model.filteredItems(in: store)
             try #require(rows.map(\.id) == [fixture.original.id])
-            model.selectedItemId = rows.first?.id
+            detached.itemSelection(for: rows).wrappedValue = [fixture.original.id]
+            #expect(model.selectedItemId == nil)
+            menu.itemSelection(for: rows).wrappedValue = [fixture.original.id]
+            #expect(model.selectedItemId == fixture.original.id)
             try await waitForContent("SAMPLE_VARIABLE", in: controller.view)
             let elements = accessibleElements(in: controller.view)
             let text = accessibleText(in: elements)
@@ -662,6 +687,7 @@ struct EnvironmentNoteTests {
             #expect(exportAvailable)
             #expect(fixture.open()?.canExport == true)
         }
+        #expect(fixture.board.changeCount == copies)
         #expect(fixture.harness.engine.localChangeCount() == before)
     }
 

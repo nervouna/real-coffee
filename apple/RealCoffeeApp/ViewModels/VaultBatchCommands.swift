@@ -131,34 +131,45 @@ struct VaultBatchTarget: Equatable {
 
 extension VaultSplitViewModel {
     var sourceFolderID: String? {
-        if case .folder(let id) = selectedSection { return id }
-        return selectedSection == .trash ? nil : selectedFolderId
+        sourceFolderID(for: selectedSection, filter: selectedFolderId)
+    }
+
+    private func sourceFolderID(for section: VaultSidebarSection, filter: String?) -> String? {
+        switch section {
+        case .folder(let id): id
+        case .trash: nil
+        default: filter
+        }
     }
 
     func containsRows(_ versions: [VaultStore.ItemVersion], in store: VaultStore) -> Bool {
-        if selectedSection == .watchtower && searchQuery.isEmpty { return false }
-        let source = sourceFolderID
+        containsRows(versions, in: store, section: selectedSection, folderID: selectedFolderId, query: searchQuery)
+    }
+
+    func containsRows(
+        _ versions: [VaultStore.ItemVersion], in store: VaultStore,
+        section: VaultSidebarSection, folderID: String?, query: String
+    ) -> Bool {
+        if section == .watchtower && query.isEmpty { return false }
+        let source = sourceFolderID(for: section, filter: folderID)
         if let source, store.folderChoice(id: source) == nil { return false }
-        let hits: Set<VaultStore.ItemVersion>?
-        if searchQuery.isEmpty {
-            hits = nil
-        } else {
-            hits = Set(filteredItems(in: store).compactMap { store.itemVersion(for: $0.id) })
-        }
         for version in versions {
             let id = version.itemId
             guard store.itemVersion(for: id) == version,
                   let item = store.publishedItem(for: id),
-                  matchesSection(item, section: selectedSection, store: store),
-                  hits?.contains(version) != false else { return false }
+                  matchesSection(item, section: section, store: store, selectedFolderId: folderID) else { return false }
             if let source, item.folderId?.utf8.elementsEqual(source.utf8) != true { return false }
         }
-        return true
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || versions.isEmpty { return true }
+        let results = store.search(query: trimmed, includeDeleted: section == .trash)
+        let hits = Set(results.compactMap { store.itemVersion(for: $0.item.id) })
+        return versions.allSatisfy(hits.contains)
     }
 }
 
 extension VaultMenuContext {
-    private var ownsSelection: Bool {
+    var ownsSelection: Bool {
         guard current, model.acceptsStore(store), model.presentation.windowPhase == .ready else { return false }
         if let owner = model.presentation.menuState { return owner === state }
         return true

@@ -19,6 +19,7 @@ targets:
       - path: RealCoffeeApp/ViewModels/VaultCopy.swift
       - path: RealCoffeeApp/ViewModels/VaultFolderCommands.swift
       - path: RealCoffeeApp/ViewModels/VaultMenuContext.swift
+      - path: RealCoffeeApp/ViewModels/VaultNavigation.swift
       - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
       - path: RealCoffeeApp/Views/EnvironmentNoteSection.swift
       - path: RealCoffeeApp/Views/GeneratorView.swift
@@ -27,6 +28,7 @@ targets:
       - path: RealCoffeeApp/Views/RomanOnlyInput.swift
       - path: RealCoffeeApp/Views/VaultImportBridge.swift
       - path: RealCoffeeApp/Views/VaultItemIcon.swift
+      - path: RealCoffeeApp/Views/VaultViewport.swift
     dependencies:
       - package: RealCoffeeKit
     settings:

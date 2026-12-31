@@ -35,6 +35,9 @@ struct KeyboardShortcutsView: View {
                     heading("Main Window")
                     entry("Duplicate", "⌘D")
                     entry("Find in Vault", "⌘F")
+                    ForEach(VaultHistoryDirection.allCases, id: \.self) { direction in
+                        entry(direction.title, direction.keys)
+                    }
                     entry("New Folder", "⇧⌘N")
                     entry("Rename a focused folder", "↩")
                     entry("Sync Now", "⌘R")

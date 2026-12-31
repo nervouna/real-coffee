@@ -310,6 +310,7 @@ final class VaultMenuState {
     }
 
     var copyNotice: CopyNotice?
+    var focusRevision: UInt64 = 0
     let marker = VaultImportMarker(frame: .zero)
     fileprivate var staged: VaultMenuPrompt?
     fileprivate(set) var latest: UUID?
@@ -334,6 +335,15 @@ final class VaultMenuState {
 
     var blocksPresentation: Bool {
         writing || pending != nil || marker.window?.attachedSheet != nil
+    }
+
+    func retireNavigationActions() {
+        marker.importer?.invalidate()
+        copyNotice = nil
+        staged = nil
+        approved = nil
+        latest = nil
+        folderScope = nil
     }
 }
 
@@ -363,6 +373,7 @@ struct VaultMenuContext {
 
     var current: Bool {
         store.status == .unlocked && store.sessionEpoch == session
+            && (!model.navigation.isBound || model.navigation.isCurrent(in: store))
     }
 
     @discardableResult
@@ -582,14 +593,12 @@ struct VaultMenuContext {
     }
 
     func go(to section: VaultSidebarSection) {
-        guard isAvailable, model.isSidebarSectionVisible(section, in: store) else { return }
+        guard navigationAvailable, model.isSidebarSectionVisible(section, in: store) else { return }
         if case .folder(let id) = section, store.folderChoice(id: id) == nil {
             return
         }
-        model.selectedItemId = nil
-        model.selectedFolderId = nil
-        model.searchQuery = ""
-        model.selectedSection = section
+        model.bindNavigation(to: store)
+        model.navigation.open(section, model: model, in: store, state: state)
     }
 
     private func visibleItem(for version: VaultStore.ItemVersion) -> FfiVaultItem? {
