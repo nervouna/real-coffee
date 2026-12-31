@@ -158,6 +158,42 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         }
     }
 
+    func testNativeScrollerUsesThePhysicalColumnOnceWhenSwiftUIHasAlreadyInsetTheSpace() {
+        for direction in [LayoutDirection.leftToRight, .rightToLeft] {
+            let column = iOSFilterBarLayout.Column(
+                width: 386, leading: 0, trailing: 0, direction: direction, sizeClass: .compact
+            )
+            let native = iOSFilterBarLayout.NativeColumn(width: 402, left: 10, right: 6)
+            let card = CGRect(x: 16, y: 0, width: 354, height: 0)
+            var layout = iOSFilterBarLayout()
+            layout.updateColumn(column)
+            layout.measureNativeSection(native, left: 10, right: 6, in: column)
+            XCTAssertNil(layout.nativeColumn)
+            layout.measure(.init(column: column, expanded: false, bounds: card))
+            layout.measureNativeSection(native, left: 10, right: 6, in: column)
+            let expected = EdgeInsets(
+                top: 0, leading: direction == .leftToRight ? -10 : -6,
+                bottom: 0, trailing: direction == .leftToRight ? -6 : -10
+            )
+            XCTAssertEqual(layout.sectionPadding, expected)
+            let corrected = layout
+            layout.measureNativeSection(native, left: 0, right: 0, in: column)
+            XCTAssertEqual(layout, corrected)
+            layout.measureNativeSection(native, left: 10, right: 6, in: column)
+            XCTAssertEqual(layout, corrected)
+            let rotated = iOSFilterBarLayout.NativeColumn(width: 402, left: 0, right: 8)
+            layout.measureNativeSection(rotated, left: -10, right: 2, in: column)
+            XCTAssertEqual(layout.sectionPadding, EdgeInsets())
+            layout.measureNativeSection(rotated, left: 0, right: 8, in: column)
+            XCTAssertEqual(layout.sectionPadding.leading, direction == .leftToRight ? 0 : -8)
+            XCTAssertEqual(layout.sectionPadding.trailing, direction == .leftToRight ? -8 : 0)
+            layout.updateColumn(.init(width: 384, leading: 0, trailing: 0, direction: direction, sizeClass: .regular))
+            layout.measureNativeSection(native, left: 10, right: 6, in: column)
+            XCTAssertNil(layout.nativeColumn)
+            XCTAssertEqual(layout.sectionPadding, EdgeInsets())
+        }
+    }
+
     @MainActor
     private func withMountedList(
         _ check: @MainActor (UIWindow, UIViewController, VaultSplitViewModel, VaultStore, FilterTestTab) async throws -> Void
@@ -361,15 +397,43 @@ final class iOSFilterBarLayoutTests: XCTestCase {
             let bar = scroller.convert(scroller.bounds, to: window)
             let listFrame = list.convert(list.bounds, to: window)
             let full = if #available(iOS 26.0, *) { listFrame } else { card }
-            guard check.matches(abs(bar.minX - full.minX) <= 1),
-                  check.matches(abs(bar.maxX - full.maxX) <= 1) else { continue }
+            if #available(iOS 26.0, *) {
+                let anchor = descendant(iOSFilterSectionProbe.Marker.self, in: scroller, matching: { _ in true })
+                guard let marker = check.found(anchor),
+                      check.matches(!marker.isUserInteractionEnabled),
+                      check.matches(!marker.isAccessibilityElement),
+                      let probe = check.found(marker.probe),
+                      let native = check.found(probe.layout.nativeColumn),
+                      check.matches(abs(native.width - listFrame.width) <= 1),
+                      check.matches(abs(native.left - list.safeAreaInsets.left) <= 1),
+                      check.matches(abs(native.right - list.safeAreaInsets.right) <= 1) else { continue }
+                let padding = probe.layout.sectionPadding
+                if bar.minX > full.minX + 1 {
+                    let left = probe.column.direction == .leftToRight ? padding.leading : padding.trailing
+                    guard check.matches(native.left > 0),
+                          check.matches(left < 0) else { continue }
+                }
+                if bar.maxX < full.maxX - 1 {
+                    let right = probe.column.direction == .leftToRight ? padding.trailing : padding.leading
+                    guard check.matches(native.right > 0),
+                          check.matches(right < 0) else { continue }
+                }
+            }
+            guard check.matches(bar.minX >= full.minX - 1),
+                  check.matches(bar.minX <= full.minX + 1),
+                  check.matches(bar.maxX >= full.maxX - 1),
+                  check.matches(bar.maxX <= full.maxX + 1) else { continue }
             let bounds = horizontalViewport(of: list, in: window)
             let viewport = horizontalViewport(of: scroller, in: window)
             let expected = if #available(iOS 26.0, *) { bounds } else { card }
-            guard check.matches(abs(bounds.minX - column.minX) <= 1),
-                  check.matches(abs(bounds.maxX - column.maxX) <= 1),
-                  check.matches(abs(viewport.minX - expected.minX) <= 1),
-                  check.matches(abs(viewport.maxX - expected.maxX) <= 1),
+            guard check.matches(bounds.minX >= column.minX - 1),
+                  check.matches(bounds.minX <= column.minX + 1),
+                  check.matches(bounds.maxX >= column.maxX - 1),
+                  check.matches(bounds.maxX <= column.maxX + 1),
+                  check.matches(viewport.minX >= expected.minX - 1),
+                  check.matches(viewport.minX <= expected.minX + 1),
+                  check.matches(viewport.maxX >= expected.maxX - 1),
+                  check.matches(viewport.maxX <= expected.maxX + 1),
                   check.matches(window.bounds.contains(bar)),
                   check.matches(!bar.isEmpty) else { continue }
             let strip = CGRect(x: bar.minX, y: bar.midY, width: bar.width, height: 1)

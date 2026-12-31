@@ -1,12 +1,18 @@
 import SwiftUI
 
-struct iOSFilterBarLayout {
+struct iOSFilterBarLayout: Equatable {
     struct Column: Equatable, Sendable {
         let width: CGFloat
         let leading: CGFloat
         let trailing: CGFloat
         let direction: LayoutDirection
         let sizeClass: UserInterfaceSizeClass?
+    }
+
+    struct NativeColumn: Equatable {
+        let width: CGFloat
+        let left: CGFloat
+        let right: CGFloat
     }
 
     struct Measurement: Equatable, Sendable {
@@ -17,6 +23,7 @@ struct iOSFilterBarLayout {
 
     private(set) var column: Column?
     private(set) var sectionPadding = EdgeInsets()
+    private(set) var nativeColumn: NativeColumn?
     private var card: CGRect?
     private var scroller: CGRect?
     private var contentInsets = EdgeInsets()
@@ -42,6 +49,7 @@ struct iOSFilterBarLayout {
     mutating func updateColumn(_ next: Column) {
         guard next != column else { return }
         column = next
+        nativeColumn = nil
         sectionPadding = EdgeInsets()
         card = nil
         scroller = nil
@@ -53,12 +61,31 @@ struct iOSFilterBarLayout {
         contentInsets = insets
     }
 
-    mutating func measureSection(_ sample: Measurement) {
+    mutating func measureNativeSection(_ native: NativeColumn, left: CGFloat, right: CGFloat, in source: Column) {
+        guard source == column, expanded else { return }
+        if native != nativeColumn {
+            nativeColumn = native
+            if sectionPadding != EdgeInsets() {
+                sectionPadding = EdgeInsets()
+                return
+            }
+        }
+        guard sectionPadding == EdgeInsets() else { return }
+        let leftGap = min(native.left, max(0, left))
+        let rightGap = min(native.right, max(0, right))
+        guard leftGap > 0 || rightGap > 0 else { return }
+        let width = native.width - leftGap - rightGap
+        let bounds = CGRect(x: leftGap, y: 0, width: width, height: 0)
+        measureSection(Measurement(column: source, expanded: true, bounds: bounds), width: native.width)
+    }
+
+    mutating func measureSection(_ sample: Measurement, width: CGFloat? = nil) {
         guard let column, sample.column == column, expanded, sample.expanded,
               sample.bounds.size.width > 0 else { return }
-        let missingWidth = max(0, column.width - sample.bounds.width)
+        let fullWidth = width ?? column.width
+        let missingWidth = max(0, fullWidth - sample.bounds.width)
         let left = -min(missingWidth, max(0, sample.bounds.minX))
-        let right = -min(missingWidth, max(0, column.width - sample.bounds.maxX))
+        let right = -min(missingWidth, max(0, fullWidth - sample.bounds.maxX))
         sectionPadding = Self.horizontalInsets(left: left, right: right, direction: column.direction)
     }
 

@@ -192,7 +192,6 @@ struct iOSVaultListView: View {
         return List(selection: selection) {
             Section {
                 categoryFilterBar
-                    .measuringFilterBar($filterBar)
                     .listRowInsets(EdgeInsets(
                         top: iOSLayout.chipRowInset, leading: 0, bottom: iOSLayout.chipRowInset, trailing: 0
                     ))
@@ -397,6 +396,13 @@ struct iOSVaultListView: View {
             .contentShape(.interaction, Rectangle())
             .padding(.horizontal, iOSLayout.contentInset)
             .padding(margins ?? EdgeInsets())
+            .background {
+                if #available(iOS 26.0, *), let column = filterBar.column, filterBar.expanded {
+                    iOSFilterSectionProbe(column: column, layout: $filterBar)
+                        .containerRelativeFrame(.horizontal)
+                        .allowsHitTesting(false)
+                }
+            }
             #if DEBUG
             .background {
                 if let pan = iOSFilterMotion.fixture?.pan,
@@ -412,6 +418,7 @@ struct iOSVaultListView: View {
         #if DEBUG
         .modifier(iOSFilterMotionObservation())
         #endif
+        .measuringFilterBar($filterBar)
     }
 
     private var sortMenu: some View {
@@ -697,19 +704,14 @@ private extension View {
     func measuringFilterBar(_ layout: Binding<iOSFilterBarLayout>) -> some View {
         if #available(iOS 26.0, *), let column = layout.wrappedValue.column {
             let expanded = layout.wrappedValue.expanded
-            let space = iOSVaultListView.listSpace
-            let measure: @Sendable (GeometryProxy) -> iOSFilterBarLayout.Measurement = { proxy in
-                let frame = proxy.frame(in: .named(space))
+            self.onGeometryChange(for: iOSFilterBarLayout.Measurement.self) { proxy in
+                let frame = proxy.frame(in: .named(iOSVaultListView.listSpace))
                 let bounds = CGRect(x: frame.minX, y: 0, width: frame.width, height: 0)
                 return iOSFilterBarLayout.Measurement(column: column, expanded: expanded, bounds: bounds)
-            }
-            self.onGeometryChange(for: iOSFilterBarLayout.Measurement.self, of: measure) { sample in
+            } action: { sample in
                 layout.wrappedValue.measure(sample)
             }
             .padding(layout.wrappedValue.sectionPadding)
-            .onGeometryChange(for: iOSFilterBarLayout.Measurement.self, of: measure) { sample in
-                layout.wrappedValue.measureSection(sample)
-            }
         } else {
             self
         }
