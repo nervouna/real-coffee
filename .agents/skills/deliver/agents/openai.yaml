@@ -1,0 +1,6 @@
+interface:
+  display_name: "Deliver"
+  short_description: "Track progress on GitHub and require independent PR review"
+  default_prompt: "Use $deliver to complete the agreed goal, keep progress on GitHub and get independent review before merging."
+policy:
+  allow_implicit_invocation: false
