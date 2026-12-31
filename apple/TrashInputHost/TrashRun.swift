@@ -18,6 +18,13 @@ struct TrashReceipt: Codable {
     let main: Int
     let key: Int
     let time: UInt64
+    var selectedRow: CGRect?
+
+    func matchesRow(_ frame: CGRect) -> Bool {
+        guard let selectedRow, !selectedRow.isEmpty, !frame.isEmpty else { return false }
+        return selectedRow.contains(CGPoint(x: frame.midX, y: frame.midY))
+            && frame.contains(CGPoint(x: selectedRow.midX, y: selectedRow.midY))
+    }
 
     func matches(
         _ request: TrashRequest, pid: Int32, main: Int?, sheet: Int?,

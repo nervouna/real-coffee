@@ -150,6 +150,8 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
             return
         }
         guard observed(stage) else { return }
+        let selectedRow = stage == .filtered ? selectedRowFrame(in: main) : nil
+        guard stage != .filtered || selectedRow != nil else { return }
         do {
             if current != stage {
                 if stage.sheet { promptID = state.pending?.id }
@@ -158,7 +160,8 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
             }
             let reply = TrashReceipt(
                 request: request, pid: ProcessInfo.processInfo.processIdentifier,
-                main: main.windowNumber, key: key.windowNumber, time: DispatchTime.now().uptimeNanoseconds
+                main: main.windowNumber, key: key.windowNumber, time: DispatchTime.now().uptimeNanoseconds,
+                selectedRow: selectedRow
             )
             try run.write(reply, to: "receipt")
             lastRequest = request.id
@@ -166,6 +169,27 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
         } catch {
             exit(EXIT_FAILURE)
         }
+    }
+
+    private func selectedRowFrame(in window: NSWindow) -> CGRect? {
+        let items = model.filteredItems(in: store)
+        guard let index = items.firstIndex(where: { $0.id == "b" }), items[index].name == "Visible b",
+              let table = model.navigation.viewport.scrollView?.documentView as? NSTableView,
+              table.window === window, table.isEnabled, !table.isHiddenOrHasHiddenAncestor,
+              table.numberOfRows == 2, table.selectedRowIndexes == IndexSet([0, 1]),
+              let content = window.contentView, let parent = content.superview else { return nil }
+        let row = table.rect(ofRow: index)
+        let center = NSPoint(x: row.midX, y: row.midY)
+        guard table.visibleRect.contains(row), table.row(at: center) == index,
+              let hit = content.hitTest(table.convert(center, to: parent)),
+              hit === table || hit.isDescendant(of: table), !(hit is NSButton), !(hit is NSSecureTextField)
+        else { return nil }
+        let frame = window.convertToScreen(table.convert(row, to: nil))
+        guard window.frame.contains(frame) else { return nil }
+        return CGRect(
+            x: frame.minX - window.frame.minX, y: window.frame.maxY - frame.maxY,
+            width: frame.width, height: frame.height
+        )
     }
 
     private func matches(_ prompt: VaultMenuPrompt, stage: TrashStage, sheet: NSWindow) -> Bool {

@@ -63,6 +63,12 @@ final class TrashInputUITests: XCTestCase {
         XCTAssertFalse(reply.matches(other, pid: 1, main: 2, sheet: 3, now: 11))
         let unfocused = TrashReceipt(request: request, pid: 1, main: 2, key: 2, time: 10)
         XCTAssertFalse(unfocused.matches(request, pid: 1, main: 2, sheet: nil, now: 11))
+        var target = reply
+        let row = CGRect(x: 40, y: 60, width: 240, height: 42)
+        XCTAssertFalse(target.matchesRow(row))
+        target.selectedRow = row
+        XCTAssertTrue(target.matchesRow(row))
+        XCTAssertFalse(target.matchesRow(row.offsetBy(dx: 0, dy: row.height)))
         try run.mark("guarded")
     }
 }
@@ -79,6 +85,7 @@ private final class TrashTrial {
     private let window: XCUIElement
     private var main: Int?
     private var sheet: Int?
+    private var filtered: TrashReceipt?
 
     init(app: XCUIApplication, run: TrashRun) throws {
         self.app = app
@@ -115,6 +122,7 @@ private final class TrashTrial {
                       ContinuousClock.now < deadline else {
                     throw InputFailure.focus
                 }
+                if stage == .filtered { filtered = receipt }
                 main = receipt.main
                 sheet = stage.sheet ? receipt.key : nil
                 return
@@ -172,10 +180,47 @@ private final class TrashTrial {
         try run.mark("measured")
     }
 
+    private func openSelectionMenu() async throws {
+        try await require(.filtered)
+        guard let receipt = filtered else { throw InputFailure.focus }
+        let bounds = window.frame
+        let types: [XCUIElement.ElementType] = [.tableRow, .outlineRow]
+        let rows = window.descendants(matching: .any).matching(
+            NSPredicate(format: "elementType IN %@", types.map(\.rawValue) as NSArray)
+        )
+        let matches = rows.allElementsBoundByAccessibilityElement.filter {
+            receipt.matchesRow($0.frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY))
+        }
+        guard matches.count == 1, let row = matches.first, bounds.contains(row.frame) else {
+            throw InputFailure.control
+        }
+        let frame = row.frame
+        let labels = row.staticTexts.matching(named("Visible b"))
+        let tableTypes: [XCUIElement.ElementType] = [.table, .outline]
+        let tables = window.descendants(matching: .any).matching(
+            NSPredicate(format: "elementType IN %@", tableTypes.map(\.rawValue) as NSArray)
+        )
+        let candidates = tables.allElementsBoundByAccessibilityElement.filter { $0.frame.contains(frame) }
+        guard candidates.count == 1, let table = candidates.first, table.isEnabled, table.isHittable else {
+            throw InputFailure.control
+        }
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        let point = table.coordinate(withNormalizedOffset: .zero).withOffset(
+            CGVector(dx: center.x - table.frame.minX, dy: center.y - table.frame.minY)
+        )
+        try await require(.filtered) {
+            let titles = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
+            guard !titles.isEmpty, titles.allSatisfy({ $0.isEnabled && frame.contains($0.frame) }),
+                  self.window.frame == bounds, row.frame == frame, table.isEnabled, table.isHittable,
+                  table.frame.contains(frame), point.screenPoint == center else { return false }
+            return tables.allElementsBoundByAccessibilityElement.filter { $0.frame.contains(frame) }.count == 1
+        }
+        guard filtered?.selectedRow == receipt.selectedRow else { throw InputFailure.focus }
+        point.rightClick()
+    }
+
     func exercise() async throws {
-        let row = window.staticTexts.matching(named("Visible b"))
-        let selected = try await control(row, at: .filtered)
-        selected.rightClick()
+        try await openSelectionMenu()
         let command = app.descendants(matching: .menuItem).matching(named("Delete Permanently…"))
         let remove = try await control(command, at: .context)
         remove.click()
