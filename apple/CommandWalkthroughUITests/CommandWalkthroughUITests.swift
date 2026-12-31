@@ -177,14 +177,33 @@ private final class CommandTrial {
         return element
     }
 
-    private func row(named title: String) -> XCUIElementQuery {
+    private func clickRow(_ title: String, at step: CommandStep) async throws {
+        try await check(step)
         let types: [XCUIElement.ElementType] = [.tableRow, .outlineRow]
         let row = NSPredicate(format: "elementType IN %@", types.map(\.rawValue) as NSArray)
         let label = NSPredicate(
             format: "elementType == %@ AND (title == %@ OR label == %@ OR value == %@)",
             NSNumber(value: XCUIElement.ElementType.staticText.rawValue), title, title, title
         )
-        return window.descendants(matching: .any).matching(row).containing(label)
+        let rows = window.descendants(matching: .any).matching(row).containing(label)
+        guard rows.firstMatch.waitForExistence(timeout: 5), rows.count == 1 else { throw TrialFailure.ambiguous }
+        let container = rows.element
+        let labels = container.staticTexts.matching(text(title))
+        let visible = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
+        guard !visible.isEmpty else { throw TrialFailure.hidden }
+        guard visible.count == 1, let element = visible.first else { throw TrialFailure.ambiguous }
+        guard element.isEnabled else { throw TrialFailure.disabled }
+        let frame = element.frame
+        guard !frame.isEmpty, window.frame.contains(frame), container.frame.contains(frame) else {
+            throw TrialFailure.bounds
+        }
+        try await check(step) {
+            guard rows.count == 1, container.frame.contains(frame) else { return false }
+            let current = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
+            return current.count == 1 && current.first?.frame == frame
+                && element.isEnabled && element.isHittable && element.frame == frame
+        }
+        element.click()
     }
 
     private func choose(_ menu: String, _ item: String, at step: CommandStep) async throws {
@@ -300,11 +319,11 @@ private final class CommandTrial {
         try await trashButton(confirm: false)
         try await choose("Item", "Move to Trash…", at: .trashCancelled)
         try await trashButton(confirm: true)
-        try await click(row(named: "Trash"), at: .trashed)
-        try await click(row(named: "w"), at: .trashOpened)
+        try await clickRow("Trash", at: .trashed)
+        try await clickRow("w", at: .trashOpened)
         try await key("[", .command, at: .trashSelected)
-        try await click(row(named: "Trash"), at: .backToFolder)
-        try await click(row(named: "w"), at: .trashReopened)
+        try await clickRow("Trash", at: .backToFolder)
+        try await clickRow("w", at: .trashReopened)
         try await choose("Item", "Restore", at: .trashReselected)
         try await choose("View", "Hide Details", at: .restored)
         try await choose("Window", "Quick Access (⌥Space)", at: .detailsHidden)
