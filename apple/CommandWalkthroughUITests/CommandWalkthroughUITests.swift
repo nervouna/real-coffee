@@ -167,6 +167,16 @@ private final class CommandTrial {
         return element
     }
 
+    private func row(named title: String) -> XCUIElementQuery {
+        let types: [XCUIElement.ElementType] = [.tableRow, .outlineRow]
+        let row = NSPredicate(format: "elementType IN %@", types.map(\.rawValue) as NSArray)
+        let label = NSPredicate(
+            format: "elementType == %@ AND (title == %@ OR label == %@ OR value == %@)",
+            NSNumber(value: XCUIElement.ElementType.staticText.rawValue), title, title, title
+        )
+        return window.descendants(matching: .any).matching(row).containing(label)
+    }
+
     private func choose(_ menu: String, _ item: String, at step: CommandStep) async throws {
         let bar = app.menuBars.menuBarItems.matching(text(menu))
         try await click(bar, at: step)
@@ -280,11 +290,11 @@ private final class CommandTrial {
         try await trashButton(confirm: false)
         try await choose("Item", "Move to Trash…", at: .trashCancelled)
         try await trashButton(confirm: true)
-        try await click(window.staticTexts.matching(text("Trash")), at: .trashed)
-        try await click(window.staticTexts.matching(text("w")), at: .trashOpened)
+        try await click(row(named: "Trash"), at: .trashed)
+        try await click(row(named: "w"), at: .trashOpened)
         try await key("[", .command, at: .trashSelected)
-        try await click(window.staticTexts.matching(text("Trash")), at: .backToFolder)
-        try await click(window.staticTexts.matching(text("w")), at: .trashReopened)
+        try await click(row(named: "Trash"), at: .backToFolder)
+        try await click(row(named: "w"), at: .trashReopened)
         try await choose("Item", "Restore", at: .trashReselected)
         try await choose("View", "Hide Details", at: .restored)
         try await choose("Window", "Quick Access (⌥Space)", at: .detailsHidden)
