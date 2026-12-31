@@ -140,10 +140,25 @@ def results(root, category):
     return json.loads(data)
 
 
+def failure_kind(output):
+    if re.search(r"execution time allowance|test (?:case )?timed out|exceeded .*time limit", output, re.I):
+        return "timeout"
+    if re.search(r"failed to (?:terminate|launch)|crashed|unexpectedly exited", output, re.I):
+        return "process"
+    if re.search(r"failed to synthesize|multiple matching elements|no matches found", output, re.I):
+        return "input"
+    if re.search(r"assertion failed|XCTAssert", output):
+        return "assertion"
+    return "other"
+
+
 def verify(root, status):
     checks = root / "checks"
     if status != "0":
-        report_locations(root / "test.log")
+        log = root / "test.log"
+        report_locations(log)
+        code = status if status in ("65", "70", "124", "137", "143") else "other"
+        print("Command test exit", code, failure_kind(log.read_text(errors="replace")))
     failure = root / "failure"
     if failure.exists():
         category = json.loads(failure.read_text())
@@ -172,6 +187,7 @@ def verify(root, status):
         if marker.is_symlink() or not marker.is_file() or marker.stat().st_size:
             raise Rejected("checkpoint format")
     if status != "0" or failure.exists():
+        print("Command checkpoints complete, execution failed")
         raise Rejected("UI execution")
     require_result(results(root, "tests")["testNodes"], results(root, "summary"))
     print(f"{CASE} passed 1/1 on macOS arm64, skipped 0")

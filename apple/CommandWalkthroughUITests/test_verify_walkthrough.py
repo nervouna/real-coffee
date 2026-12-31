@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from verify_walkthrough import CASE, IDENTIFIER, SUITE, require_result, require_target, require_test_bundle, verify
+from verify_walkthrough import CASE, IDENTIFIER, SUITE, failure_kind, require_result, require_target, require_test_bundle, verify
 
 
 class WalkthroughEvidenceTests(unittest.TestCase):
@@ -56,6 +56,16 @@ class WalkthroughEvidenceTests(unittest.TestCase):
             binary.symlink_to(other)
             with self.assertRaises(ValueError):
                 require_test_bundle(target, products)
+
+    def test_execution_failures_report_categories_without_log_text(self):
+        for line, kind in [
+            ("Test exceeded execution time allowance of 180s", "timeout"),
+            ("Test process unexpectedly exited", "process"),
+            ("Multiple matching elements", "input"),
+            ("XCTAssertTrue failed", "assertion"),
+            ("Private text", "other"),
+        ]:
+            self.assertEqual(failure_kind(line), kind)
 
     def test_failure_reports_only_recognized_categories_and_stages(self):
         with tempfile.TemporaryDirectory() as directory:

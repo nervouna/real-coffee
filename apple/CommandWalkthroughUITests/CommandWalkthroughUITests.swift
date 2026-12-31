@@ -106,14 +106,14 @@ private final class CommandTrial {
         self.run = run
         fixture = host
         window = app.windows[run.title]
-        guard window.waitForExistence(timeout: 10) else { throw TrialFailure.focus }
+        guard window.exists || window.waitForExistence(timeout: 10) else { throw TrialFailure.focus }
     }
 
     private func check(
         _ step: CommandStep, menu: String? = nil, controlIsCurrent: (() -> Bool)? = nil
     ) async throws {
         try run.write(step.rawValue, to: "stage")
-        guard window.exists, window.title == run.title,
+        guard let snapshot = try? window.snapshot(), snapshot.title == run.title,
               app.windows.matching(NSPredicate(format: "title == %@", run.title)).count == 1
         else { throw TrialFailure.window }
         let deadline = ContinuousClock.now + .seconds(8)
@@ -165,23 +165,30 @@ private final class CommandTrial {
         NSPredicate(format: "title == %@ OR label == %@ OR value == %@", title, title, title)
     }
 
+    private func present(_ query: XCUIElementQuery) -> Bool {
+        let element = query.firstMatch
+        return element.exists || element.waitForExistence(timeout: 5)
+    }
+
     @discardableResult
     private func click(
         _ query: XCUIElementQuery, at step: CommandStep, menu: String? = nil
     ) async throws -> XCUIElement {
         try await check(step, menu: menu)
-        guard query.element.waitForExistence(timeout: 5) else { throw TrialFailure.missing }
+        guard present(query) else { throw TrialFailure.missing }
         let matches = query.allElementsBoundByAccessibilityElement
         guard matches.count == 1, let element = matches.first else { throw TrialFailure.ambiguous }
-        guard element.isEnabled else { throw TrialFailure.disabled }
+        let snapshot = try element.snapshot()
+        guard snapshot.isEnabled else { throw TrialFailure.disabled }
         guard element.isHittable else { throw TrialFailure.hidden }
-        let frame = element.frame
+        let frame = snapshot.frame
         guard !frame.isEmpty else { throw TrialFailure.bounds }
         if element.elementType != .menuBarItem && element.elementType != .menuItem {
             guard window.frame.contains(frame) else { throw TrialFailure.bounds }
         }
         try await check(step, menu: menu) {
-            query.count == 1 && element.isEnabled && element.isHittable && element.frame == frame
+            guard let current = try? element.snapshot() else { return false }
+            return query.count == 1 && current.isEnabled && current.frame == frame && element.isHittable
         }
         element.click()
         return element
@@ -201,7 +208,7 @@ private final class CommandTrial {
         guard containers.count == 1, let container = containers.first else { throw TrialFailure.rowContainer }
         let rowFrame = container.frame
         let labels = container.staticTexts.matching(NSPredicate(format: "value == %@", title))
-        guard labels.firstMatch.waitForExistence(timeout: 5) else { throw TrialFailure.rowLabel }
+        guard present(labels) else { throw TrialFailure.rowLabel }
         if step == .trashOpened || step == .trashReopened {
             try await selectOnlyTrashItem(at: step, row: container, labels: labels, receipt: receipt)
             return
@@ -261,7 +268,7 @@ private final class CommandTrial {
     }
 
     private func button(_ title: String, at step: CommandStep) async throws {
-        guard app.sheets.element.waitForExistence(timeout: 5), app.sheets.count == 1 else {
+        guard present(app.sheets), app.sheets.count == 1 else {
             throw TrialFailure.control
         }
         try await click(app.sheets.buttons.matching(text(title)), at: step)
@@ -302,7 +309,7 @@ private final class CommandTrial {
         let title = visible ? "Hide Password" : "Reveal Password"
         let button = window.buttons.matching(text(title))
         let mask = window.descendants(matching: .any).matching(text("••••••••••••"))
-        guard button.element.waitForExistence(timeout: 5), button.count == 1, button.element.isHittable,
+        guard present(button), button.count == 1, button.element.isHittable,
               mask.count == (visible ? 0 : 1) else { throw TrialFailure.control }
     }
 
@@ -324,7 +331,7 @@ private final class CommandTrial {
     private func enterName() async throws {
         try await check(.folderLogin)
         let sheets = app.sheets
-        guard sheets.firstMatch.waitForExistence(timeout: 5), sheets.count == 1 else { throw TrialFailure.sheet }
+        guard present(sheets), sheets.count == 1 else { throw TrialFailure.sheet }
         let sheet = sheets.element
         let fields = nameFields(in: sheet)
         guard !fields.isEmpty else { throw TrialFailure.name }
@@ -395,7 +402,7 @@ private final class CommandTrial {
         try await key(XCUIKeyboardKey.delete.rawValue, [], at: .textProtected)
         try await key("l", .command, at: .cleared)
         try await check(.locked)
-        guard window.staticTexts.matching(text("Fixture locked")).element.waitForExistence(timeout: 5) else {
+        guard present(window.staticTexts.matching(text("Fixture locked"))) else {
             throw TrialFailure.control
         }
     }
