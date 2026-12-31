@@ -463,6 +463,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     func testOutputAndActionsStayPinnedAboveOptions() throws {
         try launchGenerator("pinned controls")
         _ = try controls(.length)
+        XCTAssertTrue(app.navigationBars["Generator"].exists)
+        XCTAssertTrue(app.tabBars.buttons["Generator"].isSelected)
         XCTAssertEqual(app.steppers.count, 4)
         XCTAssertEqual(app.sliders.count, 1)
         XCTAssertTrue(app.switches["Exclude ambiguous (0, O, 1, l, I)"].isHittable)
@@ -487,6 +489,8 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertEqual(output.frame.minY, outputY, accuracy: 0.5)
         XCTAssertEqual(regenerate.frame.minY, regenerateY, accuracy: 0.5)
         XCTAssertEqual(copy.frame.minY, copyY, accuracy: 0.5)
+        XCTAssertTrue(regenerate.isEnabled)
+        XCTAssertTrue(copy.isEnabled)
         XCTAssertTrue(regenerate.isHittable)
         XCTAssertTrue(copy.isHittable)
     }

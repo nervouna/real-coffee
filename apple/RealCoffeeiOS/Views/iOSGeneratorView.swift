@@ -37,7 +37,7 @@ struct iOSGeneratorView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 10) {
+            VStack(spacing: iOSLayout.generatorSectionGap) {
                 Picker("Mode", selection: $viewModel.mode) {
                     ForEach(GeneratorViewModel.Mode.allCases) { mode in
                         Text(mode.title).tag(mode)
@@ -62,8 +62,8 @@ struct iOSGeneratorView: View {
                         passphraseControls
                     }
                 }
-                .contentMargins(.top, 0, for: .scrollContent)
-                .listSectionSpacing(12)
+                .contentMargins(.top, CGFloat.zero, for: .scrollContent)
+                .listSectionSpacing(iOSLayout.controlInset)
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("Generator")
@@ -81,7 +81,7 @@ struct iOSGeneratorView: View {
     }
 
     private var outputCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: iOSLayout.generatorContentGap) {
             HStack {
                 Text("Generated Output")
                 Spacer()
@@ -90,7 +90,7 @@ struct iOSGeneratorView: View {
                     StrengthBadge(strength: assessment.strength)
                 }
             }
-            .font(.caption)
+            .font(iOSLayout.statusCaption)
             .foregroundStyle(.secondary)
 
             GeneratorOutputText(
@@ -104,7 +104,7 @@ struct iOSGeneratorView: View {
                     viewModel.regenerate()
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .frame(width: 44, height: 44)
+                        .frame(width: iOSLayout.minimumControlHeight, height: iOSLayout.minimumControlHeight)
                 }
                 .accessibilityLabel("Regenerate")
 
@@ -134,9 +134,12 @@ struct iOSGeneratorView: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+        .padding(.horizontal, iOSLayout.contentInset)
+        .padding(.vertical, iOSLayout.controlGap)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: iOSLayout.generatorOutputRadius)
+        )
     }
 
     private var passwordControls: some View {
@@ -171,7 +174,7 @@ struct iOSGeneratorView: View {
             .accessibilityIdentifier("generator\(title)Slider")
             Text(String(value.wrappedValue))
                 .monospacedDigit()
-                .frame(minWidth: 36, alignment: .trailing)
+                .frame(minWidth: iOSLayout.generatorReadoutWidth, alignment: .trailing)
                 .accessibilityIdentifier("generator\(title)Value")
         }
     }
@@ -183,18 +186,18 @@ struct iOSGeneratorView: View {
             set: { viewModel.setCount($0, for: group) }
         )
         let state = count == 0 ? "Off" : "At least \(count)"
-        return VStack(alignment: .leading, spacing: 0) {
+        return VStack(alignment: .leading, spacing: .zero) {
             Stepper(value: selection, in: viewModel.countRange(for: group)) {
                 Text(title)
                     .foregroundStyle(count == 0 ? .secondary : .primary)
             }
             .accessibilityValue(state)
             Text(state)
-                .font(.caption.monospacedDigit())
+                .font(iOSLayout.statusCaption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
         }
-        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 6, trailing: 16))
+        .listRowInsets(iOSLayout.generatorStepperInsets)
     }
 
     private var passphraseControls: some View {
@@ -219,7 +222,7 @@ struct iOSGeneratorView: View {
 private struct GeneratorOutputText: UIViewRepresentable {
     let value: String
     let reservedLength: Int
-    @ScaledMetric(relativeTo: .title3) var fontSize: CGFloat = 20
+    @ScaledMetric(relativeTo: .title3) var fontSize = iOSLayout.generatorOutputFontSize
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -228,7 +231,7 @@ private struct GeneratorOutputText: UIViewRepresentable {
         view.isScrollEnabled = false
         view.backgroundColor = .clear
         view.textContainerInset = .zero
-        view.textContainer.lineFragmentPadding = 0
+        view.textContainer.lineFragmentPadding = .zero
         view.accessibilityIdentifier = "generatorOutput"
         return view
     }
@@ -247,7 +250,7 @@ private struct GeneratorOutputText: UIViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite, let font = uiView.font else { return nil }
         let characterWidth = ("W" as NSString).size(withAttributes: [.font: font]).width
-        let columns = max(1, floor((width - 1) / characterWidth))
+        let columns = max(1, floor((width - iOSLayout.generatorWrapAllowance) / characterWidth))
         let lines = ceil(CGFloat(reservedLength) / columns)
         return CGSize(width: width, height: lines * ceil(font.lineHeight))
     }
