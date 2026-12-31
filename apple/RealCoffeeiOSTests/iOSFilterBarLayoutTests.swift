@@ -89,8 +89,34 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         XCTAssertFalse(layout.expanded)
     }
 
+    func testContentInsetsAndSectionGuttersDoNotAddTheSameMarginTwice() throws {
+        typealias Column = iOSFilterBarLayout.Column
+        let phone = Column(width: 402, leading: 10, trailing: 10, direction: .leftToRight, sizeClass: .compact)
+        let tablet = Column(width: 402, leading: 0, trailing: 0, direction: .leftToRight, sizeClass: .regular)
+        let card = CGRect(x: 26, y: 0, width: 350, height: 0)
+        let full = CGRect(x: 0, y: 0, width: 402, height: 0)
+        let inset = CGRect(x: 10, y: 0, width: 382, height: 0)
+        let automatic = EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10)
+        var layout = iOSFilterBarLayout()
+        layout.updateColumn(phone)
+        layout.measure(.init(column: phone, expanded: false, bounds: card))
+        layout.measure(.init(column: phone, expanded: true, bounds: full))
+        layout.setContentInsets(automatic, in: phone)
+        XCTAssertEqual(layout.viewport, inset)
+        let expected = EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+        XCTAssertEqual(layout.margins, expected)
+        layout.updateColumn(tablet)
+        layout.measure(.init(column: tablet, expanded: false, bounds: card))
+        layout.measure(.init(column: tablet, expanded: true, bounds: inset))
+        layout.setContentInsets(automatic, in: phone)
+        XCTAssertEqual(layout.viewport, inset)
+        XCTAssertEqual(layout.margins, expected)
+    }
+
     @MainActor
-    func testMountedListKeepsBothEndsAlignedAfterResizeAndSearchInBothAppearances() async throws {
+    private func withMountedList(
+        _ check: @MainActor (UIWindow, UIViewController, VaultSplitViewModel, VaultStore, FilterTestTab) async throws -> Void
+    ) async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }
         let store = harness.store
@@ -134,83 +160,125 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         window.tintColor = .systemBlue
         window.isHidden = false
 
-        let counts: [(VaultSidebarSection, Int)] = [
-            (.allItems, 11), (.favorites, 1), (.logins, 5), (.apiCredentials, 1), (.secureNotes, 2),
-            (.environments, 1), (.cards, 1), (.identities, 1), (.sshKeys, 1), (.trash, 1),
-        ]
-        XCTAssertEqual(iOSVaultCategories.chips.map(\.section), counts.map { $0.0 })
-        for style in [UIUserInterfaceStyle.light, .dark] {
-            window.overrideUserInterfaceStyle = style
-            host.view.frame = window.bounds
-            model.searchQuery = ""
-            var previous: Placement?
-            for (section, rows) in counts {
-                model.selectVaultSection(section, store: store)
-                XCTAssertEqual(model.selectedSection, section)
-                XCTAssertEqual(model.count(for: section, in: store), rows)
-                previous = try await checkSelection(
-                    in: window, host: host, section: section, rows: rows, after: previous
-                )
+        host.view.frame = window.bounds
+        window.overrideUserInterfaceStyle = .dark
+        try await check(window, host, model, store, tab)
+    }
+
+    @MainActor
+    func testMountedListKeepsBothEndsAlignedAfterResizeAndSearchInBothAppearances() async throws {
+        try await withMountedList { window, host, model, store, _ in
+            let counts: [(VaultSidebarSection, Int)] = [
+                (.allItems, 11), (.favorites, 1), (.logins, 5), (.apiCredentials, 1), (.secureNotes, 2),
+                (.environments, 1), (.cards, 1), (.identities, 1), (.sshKeys, 1), (.trash, 1),
+            ]
+            XCTAssertEqual(iOSVaultCategories.chips.map(\.section), counts.map { $0.0 })
+            for style in [UIUserInterfaceStyle.light, .dark] {
+                window.overrideUserInterfaceStyle = style
+                host.view.frame = window.bounds
+                model.searchQuery = ""
+                var previous: Placement?
+                for (section, rows) in counts {
+                    model.selectVaultSection(section, store: store)
+                    XCTAssertEqual(model.selectedSection, section)
+                    XCTAssertEqual(model.count(for: section, in: store), rows)
+                    previous = try await checkSelection(
+                        in: window, host: host, section: section, rows: rows, after: previous
+                    )
+                }
+
+                host.view.frame = window.bounds.insetBy(dx: 10, dy: 0)
+                model.searchQuery = "Northwind"
+                try await checkSelection(in: window, host: host, section: .trash, rows: 1)
+                model.selectVaultSection(.allItems, store: store)
+                try await checkSelection(in: window, host: host, section: .allItems, rows: 1)
+                XCTAssertEqual(model.filteredItems(in: store).map(\.id), ["long"])
+                XCTAssertEqual(model.count(for: .allItems, in: store), 11)
             }
-
-            host.view.frame = window.bounds.insetBy(dx: 10, dy: 0)
-            model.searchQuery = "Northwind"
-            try await checkSelection(in: window, host: host, section: .trash, rows: 1)
-            model.selectVaultSection(.allItems, store: store)
-            try await checkSelection(in: window, host: host, section: .allItems, rows: 1)
-            XCTAssertEqual(model.filteredItems(in: store).map(\.id), ["long"])
-            XCTAssertEqual(model.count(for: .allItems, in: store), 11)
         }
+    }
 
-        model.searchQuery = ""
-        host.view.frame = window.bounds
-        let original = try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
-        host.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
-        let inset = try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
-        XCTAssertGreaterThan(inset.card.minX, original.card.minX)
-        XCTAssertLessThan(inset.card.maxX, original.card.maxX)
-        XCTAssertGreaterThanOrEqual(host.view.safeAreaInsets.left, 10)
-        XCTAssertGreaterThanOrEqual(host.view.safeAreaInsets.right, 10)
-        model.selectVaultSection(.trash, store: store)
-        try await checkSelection(in: window, host: host, section: .trash, rows: 1)
-        host.additionalSafeAreaInsets = .zero
+    @MainActor
+    func testHorizontalSafeAreaChangesWithoutResizingTheWindow() async throws {
+        try await withMountedList { window, host, model, store, _ in
+            let original = try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
+            host.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+            let inset = try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
+            XCTAssertGreaterThan(inset.card.minX, original.card.minX)
+            XCTAssertLessThan(inset.card.maxX, original.card.maxX)
+            XCTAssertGreaterThanOrEqual(host.view.safeAreaInsets.left, 10)
+            XCTAssertGreaterThanOrEqual(host.view.safeAreaInsets.right, 10)
+            model.selectVaultSection(.trash, store: store)
+            try await checkSelection(in: window, host: host, section: .trash, rows: 1)
+        }
+    }
 
-        tab.selection = .settings
-        host.view.frame = CGRect(x: 0, y: 0, width: 1032, height: window.bounds.height)
-        host.traitOverrides.horizontalSizeClass = .regular
-        try await checkSelection(in: window, host: host, section: .trash, rows: 1)
-        tab.selection = .vault
-        model.selectVaultSection(.allItems, store: store)
-        try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
-        host.traitOverrides.horizontalSizeClass = .compact
-        host.view.frame = window.bounds
-        try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
+    @MainActor
+    func testInactiveVaultRemeasuresTheRegularPrimaryAndCompactColumnOnReturn() async throws {
+        try await withMountedList { window, host, model, store, tab in
+            model.selectVaultSection(.trash, store: store)
+            try await checkSelection(in: window, host: host, section: .trash, rows: 1)
+            tab.selection = .settings
+            host.view.frame = CGRect(x: 0, y: 0, width: 1032, height: window.bounds.height)
+            host.traitOverrides.horizontalSizeClass = .regular
+            try await checkSelection(in: window, host: host, section: .trash, rows: 1)
+            tab.selection = .vault
+            model.selectVaultSection(.allItems, store: store)
+            try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
+            host.traitOverrides.horizontalSizeClass = .compact
+            host.view.frame = window.bounds
+            try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
+        }
+    }
+
+    @MainActor
+    private func horizontalViewport(of view: UIView, in window: UIWindow) -> CGRect {
+        let insets = view.safeAreaInsets
+        var bounds = view.bounds
+        bounds.origin.x += insets.left
+        bounds.size.width -= insets.left + insets.right
+        return view.convert(bounds, to: window)
     }
 
     @MainActor
     private func columnFrame(
-        of list: UICollectionView, host: UIViewController, window: UIWindow
+        of list: UICollectionView, host: UIViewController, window: UIWindow, check: inout GeometryCheck
     ) -> CGRect? {
         if host.traitOverrides.horizontalSizeClass == .compact {
-            return host.view.convert(host.view.bounds, to: window)
+            return horizontalViewport(of: host.view, in: window)
         }
         var responder: UIResponder? = list
-        while let current = responder {
+        while let current = responder, !(current is UISplitViewController) {
             responder = current.next
-            guard let split = current as? UISplitViewController, !split.isCollapsed else { continue }
-            let controller = split.style == .unspecified ? split.viewControllers.first : split.viewController(for: .primary)
-            guard let primary = controller?.viewIfLoaded, list.isDescendant(of: primary) else { return nil }
-            let frame = primary.convert(primary.bounds, to: window)
-            let column = frame.intersection(split.view.convert(split.view.bounds, to: window))
-            guard (320...490).contains(column.width) else { return nil }
-            return column
         }
-        return nil
+        guard let split = check.found(responder as? UISplitViewController),
+              check.matches(!split.isCollapsed) else { return nil }
+        let controller = split.style == .unspecified ? split.viewControllers.first : split.viewController(for: .primary)
+        guard let primary = check.found(controller?.viewIfLoaded),
+              check.matches(list.isDescendant(of: primary)) else { return nil }
+        let frame = horizontalViewport(of: primary, in: window)
+        let column = frame.intersection(horizontalViewport(of: split.view, in: window))
+        guard check.matches((320...490).contains(column.width)) else { return nil }
+        return column
     }
 
     private struct Placement {
         let card: CGRect
         let contentEnd: CGFloat
+    }
+
+    private struct GeometryCheck {
+        private(set) var failedAt: UInt = #line
+
+        mutating func matches(_ condition: Bool, line: UInt = #line) -> Bool {
+            if !condition { failedAt = line }
+            return condition
+        }
+
+        mutating func found<T>(_ value: T?, line: UInt = #line) -> T? {
+            if value == nil { failedAt = line }
+            return value
+        }
     }
 
     @MainActor
@@ -220,38 +288,66 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         after preceding: Placement? = nil, line: UInt = #line
     ) async throws -> Placement {
         var previous: ClosedRange<CGFloat>?
+        var check = GeometryCheck()
         let deadline = ContinuousClock.now + .seconds(4)
         repeat {
             try await Task.sleep(for: .milliseconds(75))
             window.layoutIfNeeded()
-            guard let list = descendant(UICollectionView.self, in: host.view, matching: { $0.bounds.height > 300 }),
-                  list.traitCollection.userInterfaceStyle == window.overrideUserInterfaceStyle,
-                  let column = columnFrame(of: list, host: host, window: window) else { continue }
+            let collection = descendant(UICollectionView.self, in: host.view, matching: { $0.bounds.height > 300 })
+            guard let list = check.found(collection),
+                  check.matches(list.traitCollection.userInterfaceStyle == window.overrideUserInterfaceStyle),
+                  let column = columnFrame(of: list, host: host, window: window, check: &check) else { continue }
             let sections = (0..<list.numberOfSections).filter { list.numberOfItems(inSection: $0) > 0 }
-            guard sections.count == 2, list.numberOfItems(inSection: sections[1]) == rows,
-                  let filter = list.cellForItem(at: IndexPath(item: 0, section: sections[0])),
-                  let scroller = descendant(UIScrollView.self, in: filter, matching: {
-                      $0.contentSize.width > $0.bounds.width
-                  }),
-                  let item = list.cellForItem(at: IndexPath(item: 0, section: sections[1]))
+            guard check.matches(sections.count == 2),
+                  check.matches(list.numberOfItems(inSection: sections[1]) == rows),
+                  let filter = check.found(list.cellForItem(at: IndexPath(item: 0, section: sections[0]))),
+                  let item = check.found(list.cellForItem(at: IndexPath(item: 0, section: sections[1])))
             else { continue }
+            let scroll = descendant(UIScrollView.self, in: filter, matching: { $0.contentSize.width > $0.bounds.width })
+            guard let scroller = check.found(scroll) else { continue }
             let card = item.convert(item.bounds, to: window)
             let bar = scroller.convert(scroller.bounds, to: window)
-            let bounds = list.convert(list.bounds, to: window)
+            if host.traitOverrides.horizontalSizeClass == .compact, host.additionalSafeAreaInsets == .zero {
+                let hostFrame = host.view.convert(host.view.bounds, to: window)
+                let listFrame = list.convert(list.bounds, to: window)
+                let full = if #available(iOS 26.0, *) { listFrame } else { card }
+                guard check.matches(abs(listFrame.minX - hostFrame.minX) <= 1),
+                      check.matches(abs(listFrame.maxX - hostFrame.maxX) <= 1),
+                      check.matches(abs(bar.minX - full.minX) <= 1),
+                      check.matches(abs(bar.maxX - full.maxX) <= 1) else { continue }
+            }
+            let bounds = horizontalViewport(of: list, in: window)
+            let viewport = horizontalViewport(of: scroller, in: window)
             let expected = if #available(iOS 26.0, *) { bounds } else { card }
-            guard abs(bounds.minX - column.minX) <= 1, abs(bounds.maxX - column.maxX) <= 1,
-                  abs(bar.minX - expected.minX) <= 1, abs(bar.maxX - expected.maxX) <= 1,
-                  window.bounds.contains(bar), !bar.isEmpty else { continue }
+            guard check.matches(abs(bounds.minX - column.minX) <= 1),
+                  check.matches(abs(bounds.maxX - column.maxX) <= 1),
+                  check.matches(abs(viewport.minX - expected.minX) <= 1),
+                  check.matches(abs(viewport.maxX - expected.maxX) <= 1),
+                  check.matches(window.bounds.contains(bar)),
+                  check.matches(!bar.isEmpty) else { continue }
             let strip = CGRect(x: bar.minX, y: bar.midY, width: bar.width, height: 1)
-            guard let range = try selectedPixels(in: strip, window: window) else { continue }
+            guard let range = check.found(try selectedPixels(in: strip, window: window)) else { continue }
             defer { previous = range }
-            guard range == previous, range.lowerBound > bar.minX, range.upperBound < bar.maxX else { continue }
-            if section == .allItems, abs(range.lowerBound - card.minX - 16) > 1 { continue }
-            if section == .trash, abs(card.maxX - range.upperBound - 16) > 1 { continue }
+            guard check.matches(range == previous),
+                  check.matches(range.lowerBound > viewport.minX),
+                  check.matches(range.upperBound < viewport.maxX) else { continue }
+            if section == .allItems {
+                let inset = range.lowerBound - card.minX
+                guard check.matches(inset >= 16 - 1),
+                      check.matches(inset <= 16 + 1) else { continue }
+            }
+            if section == .trash {
+                let inset = card.maxX - range.upperBound
+                guard check.matches(inset >= 16 - 1),
+                      check.matches(inset <= 16 + 1) else { continue }
+            }
             let offset = scroller.contentOffset.x - bar.minX
-            if let preceding, abs(range.lowerBound + offset - preceding.contentEnd - 8) > 1 { continue }
+            if let preceding {
+                guard check.matches(abs(range.lowerBound + offset - preceding.contentEnd - 8) <= 1) else { continue }
+            }
             return Placement(card: card, contentEnd: range.upperBound + offset)
         } while ContinuousClock.now < deadline
+        XCTFail("Unmet layout condition", file: #filePath, line: check.failedAt)
         XCTFail("Selected chip did not settle inside its column for \(section)", file: #filePath, line: line)
         throw CancellationError()
     }

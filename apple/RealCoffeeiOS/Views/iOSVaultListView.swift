@@ -246,12 +246,14 @@ struct iOSVaultListView: View {
                 } header: {
                     HStack {
                         Text("\(displayed.count) \(displayed.count == 1 ? "item" : "items")")
+                            .accessibilityAddTraits(.isHeader)
                             .accessibilityIdentifier("vaultItemCount")
                         Spacer()
                         if let lastSync = store.lastSyncAt {
                             Text("Synced \(lastSync.formatted(date: .omitted, time: .shortened))")
                         }
                     }
+                    .accessibilityElement(children: .contain)
                 }
             }
         }
@@ -390,6 +392,7 @@ struct iOSVaultListView: View {
             }
             .contentShape(.interaction, Rectangle())
             .padding(.horizontal, iOSLayout.contentInset)
+            .padding(margins ?? EdgeInsets())
             #if DEBUG
             .background {
                 if let pan = iOSFilterMotion.fixture?.pan,
@@ -399,7 +402,8 @@ struct iOSVaultListView: View {
             }
             #endif
         }
-        .contentMargins(.horizontal, margins ?? EdgeInsets(), for: .scrollContent)
+        .contentMargins(.horizontal, 0, for: .scrollContent)
+        .measuringFilterInsets($filterBar)
         .accessibilityIdentifier("categoryFilterBar")
         #if DEBUG
         .modifier(iOSFilterMotionObservation())
@@ -691,11 +695,24 @@ private extension View {
             let expanded = layout.wrappedValue.expanded
             self.onGeometryChange(for: iOSFilterBarLayout.Measurement.self) { proxy in
                 let frame = proxy.frame(in: .named(iOSVaultListView.listSpace))
-                let safe = expanded ? proxy.safeAreaInsets : EdgeInsets()
-                let bounds = iOSFilterBarLayout.horizontalBounds(frame, safeArea: safe, direction: column.direction)
+                let bounds = CGRect(x: frame.minX, y: 0, width: frame.width, height: 0)
                 return iOSFilterBarLayout.Measurement(column: column, expanded: expanded, bounds: bounds)
             } action: { sample in
                 layout.wrappedValue.measure(sample)
+            }
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func measuringFilterInsets(_ layout: Binding<iOSFilterBarLayout>) -> some View {
+        if #available(iOS 26.0, *), let column = layout.wrappedValue.column, layout.wrappedValue.expanded {
+            self.onScrollGeometryChange(for: EdgeInsets.self) { geometry in
+                let insets = geometry.contentInsets
+                return EdgeInsets(top: 0, leading: insets.leading, bottom: 0, trailing: insets.trailing)
+            } action: { _, insets in
+                layout.wrappedValue.setContentInsets(insets, in: column)
             }
         } else {
             self

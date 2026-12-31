@@ -17,9 +17,15 @@ struct iOSFilterBarLayout {
 
     private(set) var column: Column?
     private var card: CGRect?
-    private(set) var viewport: CGRect?
+    private var scroller: CGRect?
+    private var contentInsets = EdgeInsets()
 
     var expanded: Bool { card != nil }
+
+    var viewport: CGRect? {
+        guard let column, let scroller else { return nil }
+        return Self.horizontalBounds(scroller, safeArea: contentInsets, direction: column.direction)
+    }
 
     static func horizontalBounds(_ frame: CGRect, safeArea: EdgeInsets, direction: LayoutDirection) -> CGRect {
         let left = direction == .rightToLeft ? safeArea.trailing : safeArea.leading
@@ -36,13 +42,19 @@ struct iOSFilterBarLayout {
         guard next != column else { return }
         column = next
         card = nil
-        viewport = nil
+        scroller = nil
+        contentInsets = EdgeInsets()
+    }
+
+    mutating func setContentInsets(_ insets: EdgeInsets, in observedColumn: Column) {
+        guard observedColumn == column, expanded, insets != contentInsets else { return }
+        contentInsets = insets
     }
 
     mutating func measure(_ sample: Measurement) {
         guard sample.column == column, sample.expanded == expanded, sample.bounds.size.width > 0 else { return }
         if expanded {
-            viewport = sample.bounds
+            scroller = sample.bounds
         } else {
             card = sample.bounds
         }
