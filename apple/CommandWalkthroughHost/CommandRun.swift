@@ -40,13 +40,17 @@ struct CommandReceipt: Codable {
     let key: Int?
     let time: UInt64
 
+    func isFresh(at now: UInt64) -> Bool {
+        now >= time && now - time < 500_000_000
+    }
+
     func accepts(
         _ expected: CommandRequest, process: Int32, main: Int?, panel: Int? = nil,
         now: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) -> Bool {
         guard request == expected, self.process == process, process > 0, self.main > 0, let key, key > 0,
               main == nil || main == self.main, (self.main == key) == expected.step.usesMainWindow,
-              now >= time, now - time < 500_000_000 else { return false }
+              isFresh(at: now) else { return false }
         if !expected.step.usesMainWindow, let panel { return key == panel }
         return true
     }

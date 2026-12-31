@@ -30,6 +30,9 @@ final class CommandWalkthroughUITests: XCTestCase {
         let request = CommandRequest(step: .ready)
         let sample = CommandReceipt(request: request, process: 12, main: 4, key: 4, time: 1)
         XCTAssertTrue(sample.accepts(request, process: 12, main: 4, now: 2))
+        XCTAssertFalse(sample.isFresh(at: 0))
+        XCTAssertTrue(sample.isFresh(at: 500_000_000))
+        XCTAssertFalse(sample.isFresh(at: 500_000_001))
         XCTAssertFalse(sample.accepts(request, process: 13, main: 4, now: 2))
         XCTAssertFalse(sample.accepts(request, process: 12, main: 5, now: 2))
         let wrongWindow = CommandReceipt(request: request, process: 12, main: 4, key: 5, time: 1)
@@ -75,7 +78,7 @@ final class CommandWalkthroughUITests: XCTestCase {
 
 private enum TrialFailure: String, Error {
     case identity, focus, control, timeout, window, foreground, receipt, bounds, ambiguous, disabled, hidden
-    case missing, sheet, name, changed
+    case missing, sheet, name, changed, elapsed, expired
 }
 
 @MainActor
@@ -105,8 +108,10 @@ private final class CommandTrial {
               app.windows.matching(NSPredicate(format: "title == %@", run.title)).count == 1
         else { throw TrialFailure.window }
         let deadline = ContinuousClock.now + .seconds(8)
+        guard app.state == .runningForeground else { throw TrialFailure.foreground }
         try await confirmFocus(step, menu: menu, deadline: deadline)
         if let controlIsCurrent {
+            guard app.state == .runningForeground else { throw TrialFailure.foreground }
             guard controlIsCurrent() else { throw TrialFailure.changed }
             let validUntil = ContinuousClock.now + .milliseconds(500)
             try await confirmFocus(step, menu: menu, deadline: min(validUntil, deadline))
@@ -120,13 +125,18 @@ private final class CommandTrial {
         try run.write(request, to: "request")
         while ContinuousClock.now < deadline {
             if let reply: CommandReceipt = run.read("receipt"), reply.request == request {
-                guard app.state == .runningForeground else { throw TrialFailure.foreground }
                 guard run.hosts.count == 1, run.isFixture(fixture), run.isArmed else {
                     throw TrialFailure.identity
                 }
-                guard NSWorkspace.shared.frontmostApplication == fixture else { throw TrialFailure.focus }
-                guard reply.accepts(request, process: fixture.processIdentifier, main: mainNumber, panel: panelNumber),
-                      ContinuousClock.now < deadline else { throw TrialFailure.receipt }
+                guard fixture.isActive, NSWorkspace.shared.frontmostApplication == fixture else {
+                    throw TrialFailure.focus
+                }
+                guard ContinuousClock.now < deadline else { throw TrialFailure.elapsed }
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard reply.isFresh(at: now) else { throw TrialFailure.expired }
+                guard reply.accepts(
+                    request, process: fixture.processIdentifier, main: mainNumber, panel: panelNumber, now: now
+                ) else { throw TrialFailure.receipt }
                 mainNumber = reply.main
                 panelNumber = step.usesMainWindow ? nil : reply.key
                 return
