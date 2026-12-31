@@ -100,6 +100,960 @@ struct VaultMenuTests {
         #expect(fixture.menu.isAvailable)
     }
 
+    private func passwordHistoryWindow(for menu: VaultMenuContext, in fixture: Fixture) throws -> NSWindow {
+        let engine = fixture.harness.engine
+        for index in [0, 2] {
+            engine.storedItems[index].passwordHistory = [
+                FfiVaultPasswordHistory(password: UUID().uuidString, lastUsedDate: nil),
+            ]
+        }
+        try menu.store.reloadItemsFromSharedStorage()
+        return menuWindow(for: menu)
+    }
+
+    private func menuWindow(for menu: VaultMenuContext) -> NSWindow {
+        menu.model.bindNavigation(to: menu.store)
+        menu.model.presentation.menuState = menu.state
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: .borderless, backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(menu.state.marker)
+        return window
+    }
+
+    private func mountHistory(_ menu: VaultMenuContext, scroll: @escaping @MainActor () -> Void) throws {
+        let id = try #require(menu.model.selectedItemId)
+        let detail = try #require(menu.model.detailTarget(for: id, store: menu.store))
+        menu.state.passwordHistory = .init(id: UUID(), target: detail, scroll: scroll)
+    }
+
+    @Test
+    func passwordHistoryUsesOnlyTheAuthorizedMountedSelection() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = menu.model
+        let window = try passwordHistoryWindow(for: menu, in: fixture)
+        defer { window.close() }
+        let copies = fixture.harness.pasteboard.changeCount
+        var scrolls = 0
+        model.selectedItemId = "one"
+        let selected = try #require(menu.target(id: model.selectedItemId))
+        #expect(menu.passwordHistoryAction(on: selected) == nil)
+        try mountHistory(menu) { scrolls += 1 }
+        let clicked = try #require(menu.rowTarget(for: ["one"]))
+        menu.passwordHistoryAction(on: selected)?()
+        menu.passwordHistoryAction(on: clicked)?()
+        #expect(scrolls == 2)
+        #expect(menu.passwordHistoryAction(on: menu.rowTarget(for: ["protected"])) == nil)
+        #expect(menu.passwordHistoryAction(on: menu.rowTarget(for: ["two"])) == nil)
+        #expect(model.selectedItemId == "one")
+        let previous = try #require(menu.passwordHistoryAction(on: clicked))
+        menu.itemSelection(for: model.filteredItems(in: menu.store)).wrappedValue = ["one", "two"]
+        #expect(menu.passwordHistoryAction(on: selected) == nil)
+        previous()
+        #expect(model.listSelection.ids == ["one", "two"])
+        model.selectedItemId = "two"
+        try mountHistory(menu) { scrolls += 1 }
+        #expect(menu.passwordHistoryAction(on: menu.target(id: "two")) == nil)
+        model.selectedItemId = "protected"
+        try mountHistory(menu) { scrolls += 1 }
+        let gated = try #require(menu.target(id: model.selectedItemId))
+        #expect(menu.passwordHistoryAction(on: gated) == nil)
+        #expect(menu.passwordHistoryAction(on: menu.rowTarget(for: ["one"])) == nil)
+        #expect(model.selectedItemId == "protected")
+        try await fixture.verifySelected()
+        #expect(menu.passwordHistoryAction(on: gated) == nil)
+        let verified = try #require(menu.passwordHistoryAction(on: menu.target(id: "protected")))
+        let other = try #require(menu.rowTarget(for: ["one"]))
+        try #require(other.authorized)
+        #expect(menu.passwordHistoryAction(on: other) == nil)
+        verified()
+        #expect(scrolls == 3)
+        let gate = TrashMoveGate()
+        defer { gate.open() }
+        fixture.harness.engine.repromptGate = gate
+        let checking = Task { try await fixture.verifySelected() }
+        try await gate.waitUntilEntered()
+        #expect(menu.passwordHistoryAction(on: menu.target(id: "protected")) == nil)
+        verified()
+        gate.open()
+        try await checking.value
+        model.endDetailReveal()
+        verified()
+        #expect(menu.passwordHistoryAction(on: menu.target(id: "protected")) == nil)
+        #expect(scrolls == 3)
+        #expect(!menu.canNavigate(.back))
+        #expect(model.presentation.primary == nil)
+        #expect(menu.state.copyNotice == nil)
+        #expect(fixture.harness.pasteboard.changeCount == copies)
+    }
+
+    @Test
+    func passwordHistoryRechecksTheActiveWindowAndPresentationAtDispatch() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = menu.model
+        let window = try passwordHistoryWindow(for: menu, in: fixture)
+        defer { window.close() }
+        model.selectedItemId = "one"
+        var scrolls = 0
+        try mountHistory(menu) { scrolls += 1 }
+        let target = try #require(menu.target(id: model.selectedItemId))
+        let beforeResigning = try #require(menu.passwordHistoryAction(on: target))
+        fixture.focused = false
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        beforeResigning()
+        menu.mainWindowResigned()
+        fixture.focused = true
+        beforeResigning()
+        let text = NSTextView(frame: .zero)
+        window.contentView?.addSubview(text)
+        let beforeEditing = try #require(menu.passwordHistoryAction(on: target))
+        try #require(window.makeFirstResponder(text))
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        beforeEditing()
+        try #require(window.makeFirstResponder(nil))
+        let action = try #require(menu.passwordHistoryAction(on: target))
+        let other = fixture.menu
+        model.presentation.menuState = other.state
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        action()
+        model.presentation.menuState = menu.state
+        model.isGeneratorPresented = true
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        action()
+        model.isGeneratorPresented = false
+        menu.requestSignOut()
+        let prompt = try #require(menu.state.pending)
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        action()
+        menu.cancel(prompt)
+        menu.create()
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        action()
+        model.presentedEditorMode = nil
+        action()
+        let attached = try #require(menu.passwordHistoryAction(on: target))
+        menu.state.marker.removeFromSuperview()
+        #expect(menu.passwordHistoryAction(on: target) == nil)
+        attached()
+        #expect(model.selectedItemId == "one")
+        #expect(scrolls == 0)
+    }
+
+    @Test
+    func delayedPasswordHistoryCannotFollowNavigationPublicationOrLock() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = menu.model
+        let store = menu.store
+        let window = try passwordHistoryWindow(for: menu, in: fixture)
+        defer { window.close() }
+        model.selectedItemId = "one"
+        var scrolls = 0
+        func mount() throws -> @MainActor () -> Void {
+            try mountHistory(menu) { scrolls += 1 }
+            return try #require(menu.passwordHistoryAction(on: menu.target(id: model.selectedItemId)))
+        }
+        let detached = try mount()
+        menu.state.passwordHistory = nil
+        detached()
+        let hidden = try mount()
+        detached()
+        menu.toggleDetails?()
+        #expect(!model.presentation.showsDetails)
+        #expect(menu.passwordHistoryAction(on: menu.target(id: "one")) == nil)
+        hidden()
+        menu.toggleDetails?()
+        let beforeNavigation = try mount()
+        hidden()
+        menu.go(to: .logins)
+        beforeNavigation()
+        #expect(model.selectedItemId == nil)
+        menu.navigate(.back)
+        #expect(model.selectedItemId == "one")
+        let beforePublication = try mount()
+        beforeNavigation()
+        fixture.harness.engine.storedItems[0].passwordHistory = [
+            FfiVaultPasswordHistory(password: UUID().uuidString, lastUsedDate: nil),
+        ]
+        try store.reloadItemsFromSharedStorage()
+        beforePublication()
+        #expect(menu.passwordHistoryAction(on: menu.target(id: "one")) == nil)
+        let beforeLock = try mount()
+        beforePublication()
+        try await store.lock()
+        beforeLock()
+        try await fixture.unlock()
+        model.bindNavigation(to: store)
+        model.selectedItemId = "one"
+        let fresh = VaultMenuContext(store: store, model: model, state: menu.state) { true }
+        try mountHistory(fresh) { scrolls += 1 }
+        beforeLock()
+        #expect(menu.passwordHistoryAction(on: fresh.target(id: "one")) == nil)
+        #expect(scrolls == 0)
+        fresh.passwordHistoryAction(on: fresh.target(id: "one"))?()
+        #expect(scrolls == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func returningFromAnotherMenuOwnerExpiresDetailAndHistoryCommands(largeType: Bool) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = menu.model
+        let window = try passwordHistoryWindow(for: menu, in: fixture)
+        defer { window.close() }
+        model.selectedItemId = "one"
+        var scrolls = 0
+        try mountHistory(menu) { scrolls += 1 }
+        let target = try #require(menu.target(id: "one"))
+        let history = try #require(menu.passwordHistoryAction(on: target))
+        let details = try #require(menu.toggleDetails)
+        let focus = menu.state.focusRevision
+        if largeType {
+            let panel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+                styleMask: .borderless, backing: .buffered, defer: false
+            )
+            panel.isReleasedWhenClosed = false
+            defer { panel.close() }
+            menu.perform(.largeType, on: target)
+            try #require(model.largeTypePage(store: menu.store) != nil)
+            model.presentation.largeTypePanel = panel
+            fixture.focused = false
+            menu.mainWindowResigned()
+            menu.otherWindowFocused(panel)
+            model.dismissLargeType()
+            model.presentation.largeTypePanel = nil
+            fixture.focused = true
+        } else {
+            let other = fixture.menu
+            model.presentation.menuState = other.state
+            model.presentation.menuState = menu.state
+        }
+        #expect(menu.state.focusRevision == focus)
+        history()
+        details()
+        #expect(scrolls == 0)
+        #expect(model.presentation.showsDetails)
+        let current = try #require(menu.target(id: "one"))
+        let freshHistory = try #require(menu.passwordHistoryAction(on: current))
+        freshHistory()
+        #expect(scrolls == 1)
+        let freshDetails = try #require(menu.toggleDetails)
+        freshDetails()
+        #expect(!model.presentation.showsDetails)
+    }
+
+    @Test
+    func groupingKeepsTheCurrentViewportWhileSyncIsInFlight() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = menu.model
+        let window = menuWindow(for: menu)
+        defer { window.close() }
+        let viewport = model.navigation.viewport
+        let binding = menu.groupByTypeBinding
+        let gate = TrashMoveGate()
+        defer { gate.open() }
+        fixture.harness.engine.holdNextEditorSnapshot(at: gate)
+        let sync = Task { try await menu.store.sync() }
+        try await gate.waitUntilEntered()
+        #expect(menu.store.syncInProgress)
+        #expect(!menu.canGroupByType)
+        binding.wrappedValue = true
+        #expect(!model.groupsByType)
+        #expect(model.navigation.viewport === viewport)
+        gate.open()
+        _ = try await sync.value
+        #expect(menu.canGroupByType)
+        menu.groupByTypeBinding.wrappedValue = true
+        #expect(model.groupsByType)
+        #expect(model.navigation.viewport !== viewport)
+    }
+
+    @Test
+    func detailsCommandExpiresWhenTheSameWindowRegainsFocus() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let window = menuWindow(for: menu)
+        defer { window.close() }
+        menu.model.selectedItemId = "one"
+        let text = NSTextView(frame: .zero)
+        window.contentView?.addSubview(text)
+        try #require(window.makeFirstResponder(text))
+
+        for visible in [true, false] {
+            let stale = try #require(menu.toggleDetails)
+            fixture.focused = false
+            menu.mainWindowResigned()
+            fixture.focused = true
+            stale()
+            #expect(menu.model.presentation.showsDetails == visible)
+            let fresh = try #require(menu.toggleDetails)
+            fresh()
+            #expect(menu.model.presentation.showsDetails == !visible)
+            #expect(menu.model.selectedItemId == "one")
+        }
+    }
+
+    @Test
+    func detailsCommandBelongsToTheFocusedWindowAndCurrentSelection() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let menu = fixture.menu
+        model.bindNavigation(to: fixture.store)
+        model.selectedItemId = "one"
+        #expect(menu.detailsTitle == "Hide Details")
+        let hide = try #require(menu.toggleDetails)
+        fixture.focused = false
+        #expect(menu.toggleDetails == nil)
+        hide()
+        fixture.focused = true
+        let other = fixture.menu
+        model.presentation.menuState = other.state
+        #expect(menu.toggleDetails == nil)
+        hide()
+        #expect(other.toggleDetails != nil)
+        model.presentation.menuState = menu.state
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: .borderless, backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = try #require(window.contentView)
+        content.addSubview(menu.state.marker)
+        let attached = try #require(menu.toggleDetails)
+        menu.state.marker.removeFromSuperview()
+        attached()
+        #expect(menu.visibleDetail?.id == "one")
+        let defaults = try #require(UserDefaults(suiteName: fixture.suite))
+        let writes = fixture.harness.engine.localChangeCount()
+        let previousSelection = menu.itemSelection(for: model.filteredItems(in: fixture.store))
+        let previous = try #require(menu.target(id: "one"))
+        menu.toggleDetails?()
+        #expect(menu.detailsTitle == "Show Details")
+        #expect(menu.visibleDetail?.id == nil)
+        #expect(!menu.canUse(previous))
+        previousSelection.wrappedValue = ["two"]
+        #expect(model.selectedItemId == "one")
+        #expect(!menu.canNavigate(.back))
+        #expect(VaultSplitViewModel(userDefaults: defaults).presentation.showsDetails)
+        let show = try #require(menu.toggleDetails)
+        menu.itemSelection(for: model.filteredItems(in: fixture.store)).wrappedValue = ["two"]
+        show()
+        #expect(!model.presentation.showsDetails)
+        menu.toggleDetails?()
+        hide()
+        #expect(menu.visibleDetail?.id == "two")
+        #expect(!menu.canNavigate(.back))
+        #expect(fixture.harness.engine.localChangeCount() == writes)
+        menu.toggleDetails?()
+        let dismissed = try #require(menu.toggleDetails)
+        model.mainWindowClosed()
+        dismissed()
+        #expect(model.presentation.showsDetails)
+        #expect(menu.toggleDetails == nil)
+    }
+
+    @Test
+    func leavingDetailsExpiresRevealsFieldActionsAndPreviousApprovals() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        let menu = fixture.menu
+        model.bindNavigation(to: store)
+        model.selectedItemId = "protected"
+        try await fixture.verifySelected()
+        let stale = try #require(menu.toggleDetails)
+        fixture.harness.engine.storedItems[2].favorite.toggle()
+        try store.reloadItemsFromSharedStorage()
+        stale()
+        #expect(menu.visibleDetail?.id == "protected")
+        let selected = try #require(menu.target(id: "protected"))
+        try #require(selected.authorized)
+        let access = try #require(VaultDetailAccess(store: store, model: model, id: selected.id))
+        let copy = try #require(menu.fieldCopy(.password, access: access))
+        let present = try #require(access.largeTypeAction("password"))
+        menu.perform(.reveal, on: selected)
+        try #require(access.primaryVisible)
+        let item = try #require(model.selectedItem(in: store))
+        let trash = try #require(model.requestTrash(item, from: .detail, store: store))
+        #expect(menu.toggleDetails == nil)
+        #expect(model.trashTarget == trash)
+        model.cancelTrash()
+        menu.toggleDetails?()
+        #expect(model.confirmTrash(trash, store: store) == nil)
+        #expect(!access.isCurrent)
+        #expect(model.presentation.primary == nil)
+        #expect(menu.target(id: selected.id)?.authorized == false)
+        menu.toggleDetails?()
+        #expect(menu.visibleDetail?.id == selected.id)
+        #expect(menu.target(id: selected.id)?.authorized == false)
+        try await fixture.verifySelected()
+        access.togglePrimary()
+        copy.perform()
+        present()
+        menu.perform(.reveal, on: selected)
+        #expect(model.presentation.primary == nil)
+        #expect(model.largeTypePage(store: store) == nil)
+        #expect(!menu.canUse(selected))
+        #expect(fixture.harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    func hidingDetailsDropsTheSshKeyAndStopsFurtherFieldRequests() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let key = TestFixtures.sshKey(id: "ssh", name: "Key")
+        let engine = fixture.harness.engine
+        engine.storedItems.append(key)
+        engine.storedSshPrivateKeys = [key.id: UUID().uuidString]
+        let store = fixture.store
+        try store.reloadItemsFromSharedStorage()
+        let model = fixture.model
+        let menu = fixture.menu
+        model.bindNavigation(to: store)
+        model.selectedItemId = key.id
+        let revealed = await model.revealSshPrivateKey(of: key, store: store)
+        try #require(revealed)
+        menu.toggleDetails?()
+        let copied = await model.copySshPrivateKey(of: key, store: store)
+        let presented = await model.revealSshPrivateKey(of: key, store: store)
+        #expect(!copied && !presented)
+        #expect(engine.sshPrivateKeyCallCount == 1)
+        menu.toggleDetails?()
+        let cleared = model.revealedSshPrivateKey(of: key, store: store) == nil
+        #expect(cleared)
+        #expect(fixture.harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    func hiddenDetailsKeepListCommandsAndCannotInterruptADraftOrConfirmation() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let menu = fixture.menu
+        let store = fixture.store
+        model.bindNavigation(to: store)
+        model.selectedItemId = "one"
+        menu.toggleDetails?()
+        let show = try #require(menu.toggleDetails)
+        let row = try #require(menu.rowTarget(for: ["one"]))
+        #expect(menu.canCopy(.password, on: row))
+        #expect(!row.permits(.reveal))
+        #expect(row.permits(.largeType))
+        menu.perform(.reveal, on: row)
+        let hidden = try #require(VaultDetailAccess(store: store, model: model, id: row.id))
+        hidden.togglePrimary()
+        #expect(model.presentation.primary == nil)
+        #expect(menu.fieldCopy(.password, access: hidden) == nil)
+        #expect(hidden.largeTypeAction("password") == nil)
+        menu.perform(.largeType, on: row)
+        #expect(model.largeTypePage(store: store) != nil)
+        #expect(menu.toggleDetails == nil)
+        model.dismissLargeType()
+        menu.perform(.edit, on: row)
+        let mode = try #require(model.presentedEditorMode)
+        let editor = ItemEditorSession(store: store, model: model, mode: mode)
+        editor.draft.name = "Edited"
+        editor.requestDismissal()
+        let request = try #require(editor.confirmation)
+        #expect(menu.toggleDetails == nil)
+        show()
+        #expect(editor.confirmation == request)
+        #expect(editor.hasChanges)
+        #expect(editor.draftState == .current)
+        editor.discard(request)
+        show()
+        #expect(!model.presentation.showsDetails)
+        model.isGeneratorPresented = true
+        #expect(menu.toggleDetails == nil)
+        model.isGeneratorPresented = false
+        menu.newFolder()
+        let form = try #require(menu.folderForm)
+        #expect(menu.toggleDetails == nil)
+        menu.cancel(form)
+        let fresh = try #require(menu.target(id: row.id))
+        menu.perform(.trash, on: fresh)
+        let prompt = try #require(menu.state.pending)
+        #expect(menu.toggleDetails == nil)
+        #expect(menu.state.pending == prompt)
+        let queued = try #require(menu.confirm(prompt))
+        menu.toggleDetails?()
+        await queued.value
+        #expect(menu.visibleDetail?.id == row.id)
+        #expect(!hidden.isCurrent)
+        #expect(!menu.canUse(row))
+        #expect(store.publishedItem(for: row.id)?.deletedDate == nil)
+    }
+
+    @Test
+    func hidingRetiresDetailHandoffsAndOnlyAnExplicitOpenRestoresThePane() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        let menu = fixture.menu
+        model.bindNavigation(to: store)
+        model.selectedItemId = "protected"
+        let detail = try #require(model.detailTarget(for: "protected", store: store))
+        let pending = VaultPresentationState.Handoff(destination: .detail(.reveal, detail, requiresVerification: true))
+        model.presentation.handoff = pending
+        menu.toggleDetails?()
+        #expect(model.presentation.handoff == nil)
+        #expect(menu.visibleDetail?.id == nil)
+        let source = VaultWindowTarget(store: store, model: model, version: detail.version)
+        let open = VaultPresentationState.Handoff(destination: .window(.openInMainWindow, source))
+        model.presentation.handoff = open
+        #expect(menu.toggleDetails == nil)
+        menu.finishHandoff(open)
+        #expect(menu.visibleDetail?.id == "protected")
+        #expect(!menu.canNavigate(.back))
+        try await fixture.verifySelected()
+        menu.finishHandoff(pending, verified: true)
+        #expect(model.presentation.primary == nil)
+        menu.toggleDetails?()
+        menu.go(to: .watchtower)
+        let jump = menu.watchtowerAction(for: "two")
+        jump()
+        #expect(menu.visibleDetail?.id == "two")
+        menu.navigate(.back)
+        #expect(model.selectedSection == .watchtower)
+        menu.toggleDetails?()
+        jump()
+        #expect(model.selectedSection == .watchtower)
+        menu.navigate(.back)
+        #expect(model.selectedItemId == "protected")
+        #expect(!menu.canNavigate(.back))
+        menu.toggleDetails?()
+        #expect(menu.target(id: "protected")?.authorized == false)
+        menu.navigate(.forward)
+        #expect(model.selectedSection == .watchtower)
+        menu.navigate(.forward)
+        #expect(menu.visibleDetail?.id == "two")
+    }
+
+    @Test
+    func verificationLockAndAccountChangesRejectDelayedVisibilityCommands() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        let menu = fixture.menu
+        model.bindNavigation(to: store)
+        model.selectedItemId = "protected"
+        let hide = try #require(menu.toggleDetails)
+        let gate = TrashMoveGate()
+        defer { gate.open() }
+        fixture.harness.engine.repromptGate = gate
+        let verification = Task { try await fixture.verifySelected() }
+        try await gate.waitUntilEntered()
+        #expect(menu.toggleDetails == nil)
+        hide()
+        #expect(model.presentation.showsDetails)
+        gate.open()
+        try await verification.value
+        let approved = try #require(menu.toggleDetails)
+        try await store.lock()
+        #expect(menu.toggleDetails == nil)
+        try await fixture.unlock()
+        model.bindNavigation(to: store)
+        model.selectedItemId = "protected"
+        approved()
+        #expect(menu.toggleDetails == nil)
+        let second = fixture.menu
+        #expect(second.visibleDetail?.id == "protected")
+        #expect(second.target(id: "protected")?.authorized == false)
+        let prior = try #require(second.toggleDetails)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.invalid", email: "another@example.invalid",
+            masterPassword: fixture.harness.engine.expectedMasterPassword
+        )
+        model.bindNavigation(to: store)
+        model.selectedItemId = "protected"
+        prior()
+        #expect(second.toggleDetails == nil)
+        #expect(fixture.menu.visibleDetail?.id == "protected")
+        #expect(fixture.menu.target(id: "protected")?.authorized == false)
+    }
+
+    @Test
+    func viewTogglesRestoreOnlyIndependentDisplayPreferences() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let defaults = try #require(UserDefaults(suiteName: fixture.suite))
+        let menu = fixture.menu
+        let model = fixture.model
+        let counts = menu.showCountsBinding
+        let compact = menu.compactListBinding
+        #expect(counts.wrappedValue)
+        #expect(!compact.wrappedValue)
+        #expect(model.hidesEmptyCategories)
+        model.selectedItemId = "one"
+        counts.wrappedValue = false
+        let countsOnly = VaultSplitViewModel(userDefaults: defaults)
+        #expect(!countsOnly.showsSidebarCounts)
+        #expect(!countsOnly.usesCompactList)
+        compact.wrappedValue = true
+        let both = VaultSplitViewModel(userDefaults: defaults)
+        #expect(!both.showsSidebarCounts)
+        #expect(both.usesCompactList)
+        #expect(both.hidesEmptyCategories)
+        let stored = defaults.persistentDomain(forName: fixture.suite) ?? [:]
+        let displayOnly = stored.count == 2 && stored.values.allSatisfy { $0 is Bool }
+        #expect(displayOnly)
+        counts.wrappedValue = true
+        menu.hideEmpty(false)
+        let compactOnly = VaultSplitViewModel(userDefaults: defaults)
+        #expect(compactOnly.showsSidebarCounts)
+        #expect(compactOnly.usesCompactList)
+        #expect(!compactOnly.hidesEmptyCategories)
+        compact.wrappedValue = false
+        #expect(!VaultSplitViewModel(userDefaults: defaults).usesCompactList)
+        #expect(!model.hidesEmptyCategories)
+    }
+
+    @Test
+    func groupingPersistsOnlyItsOwnChoiceAndKeepsTheCurrentAuthority() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        let defaults = try #require(UserDefaults(suiteName: fixture.suite))
+        let grouping = menu.groupByTypeBinding
+        let writes = fixture.harness.engine.localChangeCount()
+        #expect(!grouping.wrappedValue)
+        model.selectedItemId = "protected"
+        let locked = try #require(menu.rowTarget(for: ["protected"]))
+        let original = menu.itemSelection(for: model.filteredItems(in: fixture.store))
+        grouping.wrappedValue = true
+        let persisted = defaults.persistentDomain(forName: fixture.suite) ?? [:]
+        let onlyChoice = persisted.count == 1 && persisted[VaultSplitViewModel.groupsByTypeKey] as? Bool == true
+        #expect(onlyChoice)
+        let reopened = VaultSplitViewModel(userDefaults: defaults)
+        #expect(reopened.groupsByType)
+        #expect(!reopened.usesCompactList)
+        #expect(reopened.showsSidebarCounts)
+        #expect(reopened.hidesEmptyCategories)
+        #expect(menu.canUse(locked))
+        #expect(!locked.authorized)
+        try await fixture.verifySelected()
+        let approved = try #require(menu.rowTarget(for: ["protected"]))
+        menu.compactListBinding.wrappedValue = true
+        menu.showCountsBinding.wrappedValue = false
+        grouping.wrappedValue = false
+        original.wrappedValue = ["two"]
+        #expect(model.selectedItemId == "protected")
+        #expect(approved.authorized)
+        #expect(menu.canUse(approved))
+        #expect(!menu.canUse(locked))
+        let restored = VaultSplitViewModel(userDefaults: defaults)
+        #expect(!restored.groupsByType)
+        #expect(restored.usesCompactList)
+        #expect(!restored.showsSidebarCounts)
+        #expect(fixture.harness.engine.localChangeCount() == writes)
+    }
+
+    @Test
+    func groupsPartitionOnlyTheFilteredItemsInTheirExistingOrder() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let model = fixture.model
+        let menu = fixture.menu
+        var gated = TestFixtures.secureNote(id: "gated", name: "Private", notes: "Concealed")
+        gated.reprompt = 1
+        var future = TestFixtures.secureNote(id: "future", name: "Bank", notes: nil)
+        future.cipherType = .other(code: 12)
+        future.secureNote = nil
+        var another = future
+        another.id = "another"
+        another.cipherType = .other(code: 13)
+        fixture.harness.engine.storedItems = [
+            TestFixtures.sshKey(id: "key", name: "Key"),
+            TestFixtures.login(id: "long", name: "Zebra bank", folderId: "work"),
+            TestFixtures.login(id: "short", name: "Bank"),
+            TestFixtures.card(id: "card", name: "Bank", folderId: "work"),
+            TestFixtures.identity(id: "contact", name: "Contact"),
+            TestFixtures.login(
+                id: "api", name: "Bank",
+                fields: [FfiVaultField(name: "Real Coffee kind", fieldType: .text, value: "api-credential", linkedId: nil)],
+                isApiCredential: true
+            ),
+            TestFixtures.secureNote(id: "env", name: "Config", notes: "MODE=test"),
+            TestFixtures.sshKey(id: "deleted", name: "Old", deletedDate: "2026-12-01T00:00:00Z"),
+            another, gated, future,
+        ]
+        try store.reloadItemsFromSharedStorage()
+        let before = fixture.harness.engine.localChangeCount()
+        menu.sort(by: .name)
+        menu.sort(ascending: false)
+        let original = model.filteredItems(in: store).map(\.id)
+        menu.groupByTypeBinding.wrappedValue = true
+        var groups: [VaultItemGroup] {
+            VaultItemGroup.grouped(model.filteredItems(in: store))
+        }
+        var ids: [[String]] {
+            groups.map { $0.items.map(\.id) }
+        }
+        let expected = ["Logins", "API Credentials", "Cards", "Identities", "Secure Notes", "SSH Keys", "Other"]
+        #expect(groups.map(\.title) == expected)
+        #expect(ids == [
+            ["long", "short"], ["api"], ["card"], ["contact"], ["gated", "env"], ["key"], ["another", "future"],
+        ])
+        #expect(store.publishedNoteSubtitle(for: gated.id) == nil)
+        #expect(menu.target(id: gated.id)?.authorized == false)
+        menu.searchBinding.wrappedValue = "bank"
+        #expect(ids.first == ["short", "long"])
+        #expect(ids.dropFirst().first == ["api"])
+        menu.searchBinding.wrappedValue = "not-a-result"
+        #expect(ids.isEmpty)
+        menu.searchBinding.wrappedValue = ""
+        menu.groupByTypeBinding.wrappedValue = false
+        #expect(model.filteredItems(in: store).map(\.id) == original)
+        menu.groupByTypeBinding.wrappedValue = true
+        menu.go(to: .folder(id: "work"))
+        #expect(ids == [["long"], ["card"]])
+        menu.go(to: .environments)
+        #expect(groups.map(\.title) == ["Secure Notes"])
+        #expect(ids == [["env"]])
+        menu.go(to: .trash)
+        #expect(ids == [["deleted"]])
+        menu.go(to: .watchtower)
+        let audit = model.navigation.viewport
+        menu.groupByTypeBinding.wrappedValue = false
+        #expect(model.selectedSection == .watchtower)
+        #expect(model.navigation.viewport === audit)
+        #expect(fixture.harness.engine.localChangeCount() == before)
+    }
+
+    @Test
+    func regroupingDoesNotReviveABatchAfterRefresh() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let store = fixture.store
+        let model = fixture.model
+        let engine = fixture.harness.engine
+        engine.storedItems.append(TestFixtures.card(id: "card", name: "Card"))
+        try store.reloadItemsFromSharedStorage()
+        menu.itemSelection(for: model.filteredItems(in: store)).wrappedValue = ["one", "card"]
+        let batch = try #require(menu.batchTarget())
+        menu.groupByTypeBinding.wrappedValue = true
+        #expect(menu.canApplyBatch(.trash, to: batch))
+        let original = engine.storedItems
+        engine.storedItems.removeLast()
+        try store.reloadItemsFromSharedStorage()
+        engine.storedItems = original
+        try store.reloadItemsFromSharedStorage()
+        menu.groupByTypeBinding.wrappedValue = false
+        #expect(menu.selectionNeedsRepair)
+        #expect(menu.batchTarget() == nil)
+        #expect(!menu.canApplyBatch(.trash, to: batch))
+    }
+
+    @Test
+    func viewBindingsExpireWhenTheSameWindowRegainsFocus() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        model.presentation.menuState = menu.state
+        let items = model.filteredItems(in: fixture.store)
+        let id = try #require(items.first?.id)
+
+        func changeView(after transition: () -> Void) {
+            let selection = menu.itemSelection(for: items)
+            let counts = menu.showCountsBinding
+            let compact = menu.compactListBinding
+            let grouping = menu.groupByTypeBinding
+            transition()
+            selection.wrappedValue = [id]
+            counts.wrappedValue = false
+            compact.wrappedValue = true
+            grouping.wrappedValue = true
+        }
+
+        changeView {
+            fixture.focused = false
+            menu.mainWindowResigned()
+            fixture.focused = true
+        }
+        #expect(menu.navigationAvailable)
+        #expect(model.listSelection.ids.isEmpty)
+        #expect(model.showsSidebarCounts)
+        #expect(!model.usesCompactList)
+        #expect(!model.groupsByType)
+
+        changeView {
+            menu.state.focusRevision &+= 1
+        }
+        let selected = model.selectedItemId == id
+        #expect(selected)
+        #expect(!model.showsSidebarCounts)
+        #expect(model.usesCompactList)
+        #expect(model.groupsByType)
+    }
+
+    @Test
+    func retainedViewBindingsRecheckWindowSheetsAndSessionBeforeWriting() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        let counts = menu.showCountsBinding
+        let compact = menu.compactListBinding
+        let grouping = menu.groupByTypeBinding
+        let selection = menu.itemSelection(for: model.filteredItems(in: fixture.store))
+        func expectDisabled() {
+            #expect(!menu.navigationAvailable)
+            counts.wrappedValue = false
+            compact.wrappedValue = true
+            grouping.wrappedValue = true
+            #expect(!model.groupsByType)
+            #expect(model.showsSidebarCounts)
+            #expect(!model.usesCompactList)
+        }
+
+        fixture.focused = false
+        expectDisabled()
+        selection.wrappedValue = ["one"]
+        #expect(model.selectedItemId == nil)
+        fixture.focused = true
+        let other = fixture.menu
+        model.presentation.menuState = other.state
+        withExtendedLifetime(other) { expectDisabled() }
+        model.presentation.menuState = menu.state
+        menu.create()
+        expectDisabled()
+        model.presentedEditorMode = nil
+        menu.newFolder()
+        let form = try #require(menu.folderForm)
+        expectDisabled()
+        menu.cancel(form)
+        menu.openGenerator()
+        expectDisabled()
+        model.isGeneratorPresented = false
+        menu.requestSignOut()
+        let prompt = try #require(menu.state.pending)
+        expectDisabled()
+        menu.cancel(prompt)
+        try await fixture.store.lock()
+        expectDisabled()
+        try await fixture.unlock()
+        expectDisabled()
+        let current = VaultMenuContext(store: fixture.store, model: model, state: menu.state) { true }
+        current.showCountsBinding.wrappedValue = false
+        current.compactListBinding.wrappedValue = true
+        #expect(!model.showsSidebarCounts)
+        #expect(model.usesCompactList)
+    }
+
+    @Test
+    func optionalCountsLeaveEmptyCategoriesAndFolderConfirmationIntact() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let model = fixture.model
+        let menu = fixture.menu
+        fixture.harness.engine.storedItems[0].folderId = "work"
+        fixture.harness.engine.storedItems[3].folderId = "work"
+        try store.reloadItemsFromSharedStorage()
+        let folder = VaultSidebarSection.folder(id: "work")
+        menu.hideEmpty(false)
+        menu.go(to: .cards)
+        menu.hideEmpty(true)
+        #expect(model.filteredItems(in: store).isEmpty)
+        #expect(model.sidebarCount(for: .cards, in: store) == nil)
+        #expect(model.sidebarCount(for: .logins, in: store) == 3)
+        #expect(model.sidebarCount(for: folder, in: store) == 1)
+        #expect(model.sidebarCount(for: .trash, in: store) == 1)
+        menu.showCountsBinding.wrappedValue = false
+        menu.compactListBinding.wrappedValue = true
+        #expect(model.selectedSection == .cards)
+        #expect(!model.isSidebarSectionVisible(.sshKeys, in: store))
+        for section in [VaultSidebarSection.cards, .allItems, .logins, .watchtower, folder, .trash] {
+            #expect(model.isSidebarSectionVisible(section, in: store))
+            #expect(model.sidebarCount(for: section, in: store) == nil)
+        }
+        menu.go(to: folder)
+        #expect(!model.isSidebarSectionVisible(.cards, in: store))
+        #expect(model.filteredItems(in: store).count == 1)
+        #expect(model.count(for: folder, in: store) == 1)
+        let target = try #require(menu.selectedFolder)
+        menu.requestFolderDeletion(target)
+        let prompt = try #require(menu.state.pending)
+        let exact = prompt.message == "2 items will be kept, including any in Trash. Only the folder will be removed."
+        #expect(exact)
+        menu.cancel(prompt)
+        menu.go(to: .trash)
+        #expect(model.filteredItems(in: store).count == 1)
+        #expect(menu.target(id: "discarded")?.permits(.delete) == true)
+    }
+
+    @Test
+    func appearancePreservesFilteredSelectionsTargetsHistoryAndAuthorization() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let model = fixture.model
+        let menu = fixture.menu
+        menu.searchBinding.wrappedValue = "Protected"
+        model.selectedItemId = "protected"
+        let gated = try #require(menu.target(id: "protected"))
+        menu.compactListBinding.wrappedValue = true
+        menu.showCountsBinding.wrappedValue = false
+        let filtered = model.searchQuery == "Protected" && model.filteredItems(in: store).count == 1
+        #expect(filtered)
+        #expect(menu.canUse(gated))
+        #expect(!gated.authorized)
+        try await fixture.verifySelected()
+        let approved = try #require(menu.target(id: "protected"))
+        menu.compactListBinding.wrappedValue = false
+        #expect(menu.canUse(approved))
+        #expect(approved.authorized)
+        menu.searchBinding.wrappedValue = ""
+        let displayed = model.filteredItems(in: store)
+        let selection = menu.itemSelection(for: displayed)
+        selection.wrappedValue = ["one", "two"]
+        menu.go(to: .trash)
+        menu.navigate(.back)
+        let batch = try #require(menu.batchTarget())
+        let clicked = try #require(menu.batchTarget(for: ["protected"]))
+        let viewport = model.navigation.viewport
+        menu.compactListBinding.wrappedValue = true
+        menu.showCountsBinding.wrappedValue = true
+        let sameOrder = model.filteredItems(in: store).map(\.id) == displayed.map(\.id)
+        #expect(sameOrder)
+        #expect(model.navigation.viewport === viewport)
+        #expect(menu.canNavigate(.forward))
+        #expect(model.listSelection.ids == ["one", "two"])
+        #expect(menu.canApplyBatch(.trash, to: clicked))
+        #expect(clicked.count == 1)
+        #expect(menu.canApplyBatch(.trash, to: batch))
+        #expect(batch.count == 2)
+        menu.showCountsBinding.wrappedValue = false
+        menu.requestSelectionTrash(batch)
+        let prompt = try #require(menu.state.pending)
+        let exact = menu.title(for: prompt) == "Move 2 items to Trash?"
+        #expect(exact)
+        menu.cancel(prompt)
+        menu.navigate(.forward)
+        #expect(model.selectedSection == .trash)
+    }
+
     @Test
     func websiteIconToggleSharesTheSettingsPreferenceAndChangesRowTargets() async throws {
         let fixture = try await Fixture()
