@@ -192,25 +192,21 @@ private final class CommandTrial {
         let types: [XCUIElement.ElementType] = [.tableRow, .outlineRow]
         let row = NSPredicate(format: "elementType IN %@", types.map(\.rawValue) as NSArray)
         let rows = window.descendants(matching: .any).matching(row)
-        let labels = rows.staticTexts.matching(text(title))
-        guard labels.firstMatch.waitForExistence(timeout: 5) else { throw TrialFailure.rowLabel }
         let bounds = window.frame
+        let containers = rows.allElementsBoundByAccessibilityElement.filter { candidate in
+            let frame = candidate.frame
+            return bounds.contains(frame) && receipt.matchesRow(frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY))
+        }
+        guard containers.count == 1, let container = containers.first else { throw TrialFailure.rowContainer }
+        let rowFrame = container.frame
+        let labels = container.staticTexts.matching(NSPredicate(format: "value == %@", title))
+        guard labels.firstMatch.waitForExistence(timeout: 5) else { throw TrialFailure.rowLabel }
         let visible = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
         guard !visible.isEmpty else { throw TrialFailure.hidden }
         guard visible.count == 1, let element = visible.first else { throw TrialFailure.rowDuplicate }
         guard element.isEnabled else { throw TrialFailure.disabled }
         let frame = element.frame
-        guard !frame.isEmpty, bounds.contains(frame) else { throw TrialFailure.bounds }
-        let containers = rows.allElementsBoundByAccessibilityElement.filter { candidate in
-            let rowFrame = candidate.frame
-            return rowFrame.contains(frame) && receipt.matchesRow(rowFrame.offsetBy(dx: -bounds.minX, dy: -bounds.minY))
-        }
-        guard containers.count == 1, let container = containers.first else { throw TrialFailure.rowContainer }
-        let rowFrame = container.frame
-        let descendants = container.staticTexts.matching(text(title))
-        guard descendants.allElementsBoundByAccessibilityElement.filter(\.isHittable).map(\.frame) == [frame] else {
-            throw TrialFailure.rowBounds
-        }
+        guard !frame.isEmpty, bounds.contains(frame), rowFrame.contains(frame) else { throw TrialFailure.rowBounds }
         try await check(step) {
             let current = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
             return current.count == 1 && current.first?.frame == frame && element.isEnabled
