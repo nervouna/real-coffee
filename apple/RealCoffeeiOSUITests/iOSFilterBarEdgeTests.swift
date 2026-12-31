@@ -163,8 +163,11 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTAssertTrue(count.label.lowercased() == "4 items")
         let card = firstItemRow().frame
         XCTAssertFalse(count.frame.isEmpty)
-        XCTAssertLessThan(count.frame.width, card.width / 2)
+        let leading = count.frame.minX - card.minX
+        XCTAssertGreaterThanOrEqual(leading, 15)
+        XCTAssertLessThanOrEqual(leading, 17)
         XCTAssertEqual(count.frame.minX, card.minX + 16, accuracy: 1)
+        XCTAssertLessThan(count.frame.width, card.width / 2)
         attachScreenshot("filter-bar-rest")
     }
 

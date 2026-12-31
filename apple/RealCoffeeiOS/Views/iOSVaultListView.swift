@@ -245,8 +245,12 @@ struct iOSVaultListView: View {
                     }
                 } header: {
                     HStack {
-                        Text("\(displayed.count) \(displayed.count == 1 ? "item" : "items")")
-                            .accessibilityAddTraits(.isHeader)
+                        let itemCount = Text("\(displayed.count) \(displayed.count == 1 ? "item" : "items")")
+                        itemCount
+                            .fixedSize(horizontal: true, vertical: false)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(itemCount)
+                            .accessibilityAddTraits([.isStaticText, .isHeader])
                             .accessibilityIdentifier("vaultItemCount")
                         Spacer()
                         if let lastSync = store.lastSyncAt {
