@@ -14,10 +14,10 @@
       "source": "nervouna/agent-workflows",
       "sourceType": "github"
     },
-    "orchestrate": {
-      "commit": "c434342d1acd9c33dead1c36b1072d1459d9c2c8",
-      "computedHash": "a5dae44f3e1bf4c6b684067b88878249dfc1087f4b65f7173dced14789a7bdbb",
-      "skillPath": "skills/orchestrate/SKILL.md",
+    "deliver": {
+      "commit": "703f8ace225bf43900ffcae243da45dde8f87149",
+      "computedHash": "e6037e41e96851e87a0d9686248842bfb8ce7bc85315dd873a8d0595098aa5e6",
+      "skillPath": "skills/deliver/SKILL.md",
       "source": "nervouna/agent-workflows",
       "sourceType": "github"
     },
