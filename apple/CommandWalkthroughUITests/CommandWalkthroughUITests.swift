@@ -38,6 +38,11 @@ final class CommandWalkthroughUITests: XCTestCase {
         XCTAssertFalse(sample.accepts(CommandRequest(step: .ready), process: 12, main: 4, now: 2))
         let unfocused = CommandReceipt(request: request, process: 12, main: 4, key: nil, time: 1)
         XCTAssertFalse(unfocused.accepts(request, process: 12, main: 4, now: 2))
+        let editing = CommandRequest(step: .draftNamed)
+        let sheet = CommandReceipt(request: editing, process: 12, main: 4, key: 5, time: 1)
+        XCTAssertTrue(sheet.accepts(editing, process: 12, main: 4, panel: 5, now: 2))
+        XCTAssertFalse(sheet.accepts(editing, process: 12, main: 4, panel: 6, now: 2))
+        XCTAssertFalse(sheet.accepts(editing, process: 12, main: 4, panel: 5, now: 500_000_001))
         try run.record("guarded")
 
         let app = XCUIApplication(url: run.host)
@@ -79,6 +84,7 @@ private final class CommandTrial {
     private let fixture: NSRunningApplication
     private let window: XCUIElement
     private var mainNumber: Int?
+    private var panelNumber: Int?
 
     init(app: XCUIApplication, run: CommandRun) throws {
         let hosts = run.hosts
@@ -90,7 +96,9 @@ private final class CommandTrial {
         guard window.waitForExistence(timeout: 10) else { throw TrialFailure.focus }
     }
 
-    private func check(_ step: CommandStep, menu: String? = nil) async throws {
+    private func check(
+        _ step: CommandStep, menu: String? = nil, controlIsCurrent: () -> Bool = { true }
+    ) async throws {
         guard window.exists, window.title == run.title,
               app.windows.matching(NSPredicate(format: "title == %@", run.title)).count == 1
         else { throw TrialFailure.focus }
@@ -99,11 +107,13 @@ private final class CommandTrial {
         let deadline = ContinuousClock.now + .seconds(8)
         while ContinuousClock.now < deadline {
             if let reply: CommandReceipt = run.read("receipt"), reply.request == request {
+                guard controlIsCurrent() else { throw TrialFailure.control }
                 guard app.state == .runningForeground, run.hosts.count == 1, run.isFixture(fixture), run.isArmed,
                       NSWorkspace.shared.frontmostApplication == fixture,
-                      reply.accepts(request, process: fixture.processIdentifier, main: mainNumber)
+                      reply.accepts(request, process: fixture.processIdentifier, main: mainNumber, panel: panelNumber)
                 else { throw TrialFailure.focus }
                 mainNumber = reply.main
+                panelNumber = step.usesMainWindow ? nil : reply.key
                 return
             }
             try await Task.sleep(for: .milliseconds(30))
@@ -135,10 +145,9 @@ private final class CommandTrial {
         if element.elementType != .menuBarItem && element.elementType != .menuItem {
             guard window.frame.contains(frame) else { throw TrialFailure.control }
         }
-        guard query.count == 1, element.isEnabled, element.isHittable, element.frame == frame else {
-            throw TrialFailure.control
+        try await check(step, menu: menu) {
+            query.count == 1 && element.isEnabled && element.isHittable && element.frame == frame
         }
-        try await check(step, menu: menu)
         element.click()
         return element
     }
@@ -175,10 +184,11 @@ private final class CommandTrial {
                 continue
             }
             let frame = choice.frame
-            guard !frame.isEmpty, window.frame.contains(frame), choice.isEnabled,
-                  buttons.allElementsBoundByAccessibilityElement.filter(\.isHittable).count == 1,
-                  choice.frame == frame, choice.isHittable else { throw TrialFailure.control }
-            try await check(step)
+            try await check(step) {
+                !frame.isEmpty && window.frame.contains(frame) && choice.isEnabled
+                    && buttons.allElementsBoundByAccessibilityElement.filter(\.isHittable).count == 1
+                    && choice.frame == frame && choice.isHittable
+            }
             choice.click()
             return
         }
@@ -205,9 +215,11 @@ private final class CommandTrial {
                                ["Name", "Name:"] as NSArray, "Name", "Name")
         let names = app.sheets.textFields.matching(name)
         let field = try await click(names, at: .folderLogin)
-        guard app.sheets.count == 1, names.count == 1, field.isEnabled, field.isHittable,
-              names.element.frame == field.frame else { throw TrialFailure.control }
-        try await check(.nameFocused)
+        let frame = field.frame
+        try await check(.nameFocused) {
+            app.sheets.count == 1 && names.count == 1 && field.isEnabled && field.isHittable
+                && names.element.frame == frame && field.frame == frame
+        }
         field.typeKey("w", modifierFlags: [])
         try await key("s", .command, at: .draftNamed)
         try await choose("Vault", "Rename Folder…", at: .saved)

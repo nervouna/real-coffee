@@ -11,6 +11,7 @@ from hosted_apple import require_consistent_pass, walk
 SUITE = "CommandWalkthroughUITests"
 CASE = f"{SUITE}/testIntegratedCommands()"
 HOST = "CommandWalkthroughHost"
+IDENTIFIER = "io.damao.realcoffee.dev.command-walkthrough"
 CHECKS = """
 guarded fixtureBound ready contextualNote cancelled newFolder folderNamed folderCreated
 folderLogin nameFocused draftNamed saved renameFolder renameSelected renameTyped
@@ -45,6 +46,8 @@ def report_locations(path):
 def require_target(target, expected):
     if target.get("BlueprintName") != SUITE or target.get("IsUITestBundle") is not True:
         raise Rejected("test target")
+    if target.get("UseDestinationArtifacts", False) is not False or target.get("TestBundleDestinationRelativePath"):
+        raise Rejected("destination artifacts")
     if target.get("SystemAttachmentLifetime") != "keepNever" or target.get("PreferredScreenCaptureFormat") != "screenshots":
         raise Rejected("automatic capture policy")
     if target.get("SkipTestIdentifiers") or target.get("OnlyTestIdentifiers"):
@@ -52,6 +55,27 @@ def require_target(target, expected):
     values = target.get("EnvironmentVariables", {})
     if any(values.get(key) != value for key, value in expected.items()):
         raise Rejected("test target environment")
+
+
+def require_binary(bundle, name, identifier=None):
+    binary = bundle / "Contents/MacOS" / name
+    if not binary.is_file() or binary.resolve(strict=True) != binary:
+        raise Rejected("executable path")
+    info = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+    if info["CFBundleExecutable"] != name:
+        raise Rejected("executable identity")
+    if identifier and info["CFBundleIdentifier"] != identifier:
+        raise Rejected("bundle identity")
+
+
+def require_test_bundle(target, products):
+    runner = products / "Debug" / f"{SUITE}-Runner.app"
+    expected = runner / "Contents/PlugIns" / f"{SUITE}.xctest"
+    path = target.get("TestBundlePath", "")
+    bundle = Path(path.replace("__TESTROOT__", str(products)).replace("__TESTHOST__", str(runner)))
+    if bundle != expected or bundle.resolve(strict=True) != expected:
+        raise Rejected("test bundle path")
+    require_binary(bundle, SUITE, f"{IDENTIFIER}.tests")
 
 
 def authorize(root, plan):
@@ -71,17 +95,14 @@ def authorize(root, plan):
         target = data[name]
     environment = {key: os.environ[key] for key in FIELDS}
     require_target(target, environment)
+    require_test_bundle(target, products)
     for key, name in [("UITargetAppPath", HOST), ("TestHostPath", f"{SUITE}-Runner")]:
         app = products / "Debug" / f"{name}.app"
         path = Path(target[key].replace("__TESTROOT__", str(products)))
         binary = app / "Contents/MacOS" / name
-        if path not in (app, binary) or not binary.is_file() or binary.resolve(strict=True) != binary:
+        if path not in (app, binary):
             raise Rejected("executable path")
-        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-        if info["CFBundleExecutable"] != name:
-            raise Rejected("executable identity")
-        if name == HOST and info["CFBundleIdentifier"] != "io.damao.realcoffee.dev.command-walkthrough":
-            raise Rejected("fixture identity")
+        require_binary(app, name, IDENTIFIER if name == HOST else None)
     (root / "checks").mkdir(mode=0o700)
     with (root / "permit").open("x") as permit:
         json.dump(environment, permit)
