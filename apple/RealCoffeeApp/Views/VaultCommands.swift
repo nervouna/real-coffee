@@ -158,6 +158,36 @@ final class VaultMenuTitle: NSObject {
 }
 
 extension VaultMenuContext {
+    var detailsTitle: String {
+        model.presentation.showsDetails ? "Hide Details" : "Show Details"
+    }
+
+    private var canToggleDetails: Bool {
+        guard isAvailable, ownsSelection, model.acceptsPresentation(in: store),
+              !selectionNeedsRepair, !folderSelectionNeedsRepair else { return false }
+        guard let handoff = model.presentation.handoff else { return true }
+        return model.presentation.showsDetails && handoff.requiresVerification
+    }
+
+    var toggleDetails: (@MainActor () -> Void)? {
+        guard canToggleDetails else { return nil }
+        let visible = model.presentation.showsDetails
+        let version = model.selectedItemId.flatMap { store.itemVersion(for: $0) }
+        let target = VaultWindowTarget(store: store, model: model, version: version)
+        let revision = model.listRevision
+        let editor = model.editorGeneration
+        let handoff = model.presentation.handoff
+        return { [weak window = state.marker.window] in
+            guard window === state.marker.window, canToggleDetails, target.isCurrent(in: store, model: model),
+                  revision == model.listRevision, editor == model.editorGeneration,
+                  handoff == model.presentation.handoff else { return }
+            if model.selectedSection == .watchtower && model.searchQuery.isEmpty {
+                model.navigation.preserveViewport(in: store)
+            }
+            model.setDetailsVisible(!visible, state: state)
+        }
+    }
+
     var showCountsBinding: Binding<Bool> {
         let revision = state.windowRevision
         return Binding(
@@ -177,7 +207,7 @@ extension VaultMenuContext {
                 guard revision == state.windowRevision, navigationAvailable,
                       model.groupsByType != value else { return }
                 if model.selectedSection != .watchtower || !model.searchQuery.isEmpty {
-                    model.navigation.regroup(in: store)
+                    model.navigation.preserveViewport(in: store)
                 }
                 model.groupsByType = value
             }
@@ -218,6 +248,7 @@ struct VaultCommands: Commands {
     var body: some Commands {
         let activeEditor = editor
         let selectedFolder = menu?.selectedFolder
+        let toggleDetails = menu?.toggleDetails
         CommandGroup(replacing: .newItem) {
             Button("New Item") { menu?.create() }
                 .keyboardShortcut(VaultWindowCommand.create.shortcut)
@@ -273,6 +304,8 @@ struct VaultCommands: Commands {
         SidebarCommands()
         ToolbarCommands()
         CommandGroup(after: .sidebar) {
+            Button(menu?.detailsTitle ?? "Show Details") { toggleDetails?() }
+                .disabled(toggleDetails == nil)
             Menu("Sort") {
                 VaultSortOptions(menu: menu)
             }

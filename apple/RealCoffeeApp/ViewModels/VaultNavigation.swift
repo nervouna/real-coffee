@@ -112,7 +112,7 @@ final class VaultNavigation {
         }
     }
 
-    func regroup(in store: VaultStore) {
+    func preserveViewport(in store: VaultStore) {
         replaceViewport(VaultViewport(restoring: viewport.position, store: store))
     }
 
@@ -148,6 +148,7 @@ final class VaultNavigation {
         if let item {
             guard store.itemVersion(for: item.itemId) == item,
                   let current = store.publishedItem(for: item.itemId), current.deletedDate == nil else { return }
+            model.setDetailsVisible(true, state: state)
         }
         let selection = item.map { [$0] } ?? []
         let source = snapshot(model, in: store)

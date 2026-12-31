@@ -8,6 +8,7 @@ struct MainVaultView: View {
     @Environment(\.openURL) private var openURL
     @FocusState private var isSearchFocused: Bool
     @FocusState private var isSidebarFocused: Bool
+    @FocusState private var isListFocused: Bool
     @State private var menuState = VaultMenuState()
     @State private var editor: ItemEditorSession?
 
@@ -54,10 +55,21 @@ struct MainVaultView: View {
     private var vault: some View {
         NavigationSplitView {
             sidebar
-        } content: {
-            contentColumn
         } detail: {
-            detailColumn
+            let showsDetails = splitViewModel.presentation.showsDetails
+            HSplitView {
+                contentColumn
+                    .frame(minWidth: 240, idealWidth: 290, maxWidth: showsDetails ? 380 : .infinity)
+                if showsDetails {
+                    detailColumn
+                        .frame(minWidth: 248, maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    sortMenu
+                }
+            }
         }
         .background {
             VaultImportBridge(menu: menu)
@@ -271,11 +283,15 @@ struct MainVaultView: View {
 
             let displayed = splitViewModel.filteredItems(in: store)
             if splitViewModel.selectedSection == .watchtower && splitViewModel.searchQuery.isEmpty {
-                ContentColumnPlaceholder(
-                    title: "Watchtower Audit",
-                    systemImage: "shield.checkerboard",
-                    description: Text("Inspect findings in the detail pane and click any login to jump to it.")
-                )
+                if splitViewModel.presentation.showsDetails {
+                    ContentColumnPlaceholder(
+                        title: "Watchtower Audit",
+                        systemImage: "shield.checkerboard",
+                        description: Text("Inspect findings in the detail pane and click any login to jump to it.")
+                    )
+                } else {
+                    WatchtowerView(menu: menu)
+                }
             } else if displayed.isEmpty {
                 ContentColumnPlaceholder(
                     title: splitViewModel.searchQuery.isEmpty ? "No Items" : "No Matches",
@@ -288,6 +304,10 @@ struct MainVaultView: View {
                 )
             } else {
                 VaultItemList(store: store, splitViewModel: splitViewModel, displayed: displayed, menu: menu)
+                    .focused($isListFocused)
+                    .onChange(of: splitViewModel.presentation.showsDetails) { _, visible in
+                        if !visible, !isSearchFocused, !isSidebarFocused { isListFocused = true }
+                    }
             }
 
             Divider()
@@ -307,12 +327,6 @@ struct MainVaultView: View {
             }
 
             syncStatusBar
-        }
-        .navigationSplitViewColumnWidth(min: 240, ideal: 290, max: 380)
-        .toolbar {
-            ToolbarItem(placement: .automatic) {
-                sortMenu
-            }
         }
     }
 

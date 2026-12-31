@@ -172,6 +172,7 @@ final class VaultPresentationState {
     }
 
     fileprivate(set) var windowPhase: WindowPhase = .ready
+    fileprivate(set) var showsDetails = true
 
     @ObservationIgnored weak var menuState: VaultMenuState? {
         didSet {
@@ -190,8 +191,15 @@ final class VaultPresentationState {
 }
 
 extension VaultSplitViewModel {
+    func setDetailsVisible(_ visible: Bool, state: VaultMenuState? = nil) {
+        guard presentation.showsDetails != visible else { return }
+        retireNavigationActions(state)
+        presentation.showsDetails = visible
+    }
+
     func mainWindowClosed() {
         presentation.windowPhase = .closed
+        presentation.showsDetails = true
         endDetailReveal()
     }
 
@@ -457,7 +465,8 @@ struct VaultMenuContext {
 
     var obsoletePresentation: VaultSplitViewModel.DetailTarget? {
         guard let target = model.presentation.primary ?? model.presentation.handoff?.target else { return nil }
-        guard model.isCurrent(target, store: store), visibleItem(for: target.version) != nil else { return target }
+        guard model.presentation.showsDetails, model.isCurrent(target, store: store),
+              visibleItem(for: target.version) != nil else { return target }
         return nil
     }
 
@@ -489,6 +498,10 @@ struct VaultMenuContext {
             model.presentation.handoff = nil
             finishWindowCommand(command, source: source)
         case .detail(let action, let detail, let requiresVerification):
+            guard model.presentation.showsDetails else {
+                model.presentation.handoff = nil
+                return
+            }
             if verified == nil, current, model.isCurrent(detail, store: store), !hasFocus() { return }
             guard isAvailable, model.isCurrent(detail, store: store),
                   let target = target(id: detail.version.itemId), target.version == detail.version,
@@ -614,8 +627,8 @@ struct VaultMenuContext {
     }
 
     var visibleDetail: FfiVaultItem? {
-        guard current, let item = model.selectedItem(in: store), let version = store.itemVersion(for: item.id),
-              model.containsRows([version], in: store) else { return nil }
+        guard current, model.presentation.showsDetails, let item = model.selectedItem(in: store),
+              let version = store.itemVersion(for: item.id), model.containsRows([version], in: store) else { return nil }
         return item
     }
 
@@ -632,6 +645,8 @@ struct VaultMenuContext {
 
     private func makeTarget(_ item: FfiVaultItem, version: VaultStore.ItemVersion) -> VaultMenuTarget {
         let authorized = model.isRevealed(item, store: store)
+        var presentations = authorized ? VaultPresentationAction.available(for: item, store: store) : []
+        if !model.presentation.showsDetails { presentations.removeAll { $0 == .reveal } }
         return VaultMenuTarget(
             version: version,
             modelID: ObjectIdentifier(model),
@@ -646,7 +661,7 @@ struct VaultMenuContext {
             folderID: item.folderId,
             authorized: authorized,
             hasWebsite: authorized && VaultMenuTarget.website(for: item) != nil,
-            presentations: authorized ? VaultPresentationAction.available(for: item, store: store) : [],
+            presentations: presentations,
             copyFields: authorized || item.cipherType == .sshKey ? VaultCopyField.fields(for: item) : []
         )
     }
@@ -697,7 +712,7 @@ struct VaultMenuContext {
     }
 
     func fieldCopy(_ field: VaultCopyField, access: VaultDetailAccess) -> VaultFieldCopy? {
-        guard access.belongs(to: model), access.isCurrent,
+        guard model.presentation.showsDetails, access.belongs(to: model), access.isCurrent,
               let target = target(id: access.target.version.itemId),
               target.version == access.target.version, target.copyFields.contains(field)
         else { return nil }

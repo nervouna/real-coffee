@@ -245,7 +245,122 @@ struct VaultListLayoutTests {
         throw POSIXError(.ETIMEDOUT)
     }
 
-    private func accessibleFrames(in host: NSView) -> [String: CGRect] {
+    @Test(arguments: [CGFloat(780), CGFloat(1000)])
+    func mainWindowReleasesDetailSpaceWithoutMovingTheList(_ width: CGFloat) async throws {
+        let harness = TestStoreHarness.make()
+        defer { harness.cleanup() }
+        let suite = "VaultListLayoutTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = VaultSplitViewModel(userDefaults: defaults)
+        let store = harness.store
+        harness.engine.storedItems = (0..<40).map { index in
+            TestFixtures.login(id: "row-\(index)", name: "Atlas \(index)", notes: "Detail number \(index).")
+        }
+        _ = try await store.signIn(
+            baseUrl: "https://vault.invalid", email: "test@example.invalid",
+            masterPassword: harness.engine.expectedMasterPassword
+        )
+        model.bindNavigation(to: store)
+        model.selectedSection = .logins
+        model.searchQuery = "Atlas"
+        model.usesCompactList = true
+        model.groupsByType = true
+        let displayed = model.filteredItems(in: store)
+        try #require(displayed.count == 40)
+        let first = displayed[10]
+        let second = displayed[11]
+        let original = try #require(first.notes)
+        let replacement = try #require(second.notes)
+        model.selectedItemId = first.id
+        let size = CGSize(width: width, height: 520)
+        let view = MainVaultView(store: store, splitViewModel: model).frame(width: width, height: size.height)
+        let controller = NSHostingController(rootView: view)
+        let host: NSView = controller.view
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .resizable],
+            backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.contentViewController = controller
+        window.orderBack(nil)
+        defer { window.close() }
+
+        let markers = [original, replacement, "All Items", "No Matches", "Local security audit"]
+        func frames() -> [String: CGRect] { accessibleFrames(in: host, markers: markers) }
+        try await waitForLayout(in: host) {
+            guard model.presentation.menuState?.marker.window === window,
+                  let table = model.navigation.viewport.scrollView?.documentView as? NSTableView,
+                  table.numberOfRows == 41, table.selectedRowIndexes == IndexSet(integer: 11) else { return false }
+            return frames()[original] != nil
+        }
+        let owner = try #require(model.presentation.menuState)
+        let menu = VaultMenuContext(store: store, model: model, state: owner) {
+            owner.marker.window === window && window.attachedSheet == nil
+        }
+        let list = try #require(model.navigation.viewport.scrollView)
+        let table = try #require(list.documentView as? NSTableView)
+        try #require(table.numberOfRows == 41)
+        try #require(window.makeFirstResponder(table))
+        list.contentView.scroll(to: CGPoint(x: 0, y: table.rect(ofRow: 8).minY + 2))
+        let anchor = try #require(model.navigation.viewport.position?.rowID)
+        let narrow = list.contentView.bounds.width
+        try #require(narrow > 0)
+        let compactHeight = table.rect(ofRow: 11).height
+        menu.toggleDetails?()
+        try await waitForLayout(in: host) {
+            list.contentView.bounds.width > narrow + 120 && frames()[original] == nil
+        }
+        #expect(model.presentation.menuState === owner)
+        #expect(window.firstResponder === table)
+        #expect(table.selectedRowIndexes == IndexSet(integer: 11))
+        #expect(model.navigation.viewport.position?.rowID == anchor)
+        #expect(table.rect(ofRow: 11).height == compactHeight)
+        #expect(frames()["All Items"] != nil)
+        #expect(model.selectedSection == .logins)
+        #expect(model.searchQuery == "Atlas")
+        #expect(!menu.canNavigate(.back))
+        menu.itemSelection(for: displayed).wrappedValue = [first.id, second.id]
+        let batch = try #require(menu.batchTarget())
+        menu.toggleDetails?()
+        try await waitForLayout(in: host) {
+            list.contentView.bounds.width <= narrow + 1 && table.selectedRowIndexes == IndexSet([11, 12])
+        }
+        #expect(model.navigation.viewport.position?.rowID == anchor)
+        #expect(!menu.canApplyBatch(.trash, to: batch))
+        #expect(menu.batchTarget()?.count == 2)
+        menu.toggleDetails?()
+        try await waitForLayout(in: host) { list.contentView.bounds.width > narrow + 120 }
+        menu.itemSelection(for: displayed).wrappedValue = [second.id]
+        menu.toggleDetails?()
+        try await waitForLayout(in: host) { frames()[replacement] != nil }
+        #expect(frames()[original] == nil)
+        #expect(menu.visibleDetail?.id == second.id)
+        #expect(model.groupsByType && model.usesCompactList)
+        menu.toggleDetails?()
+        menu.searchBinding.wrappedValue = "Unmatched"
+        try await waitForLayout(in: host) { frames()["No Matches"] != nil }
+        #expect(frames()[replacement] == nil)
+        menu.go(to: .watchtower)
+        try await waitForLayout(in: host) { frames()["Local security audit"] != nil }
+        #expect(!model.presentation.showsDetails)
+        menu.watchtowerAction(for: first.id)()
+        try await waitForLayout(in: host) { frames()[original] != nil }
+        #expect(menu.visibleDetail?.id == first.id)
+    }
+
+    private func waitForLayout(in host: NSView, until ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            host.layoutSubtreeIfNeeded()
+            if ready() { return }
+        }
+        throw POSIXError(.ETIMEDOUT)
+    }
+
+    private func accessibleFrames(in host: NSView, markers: [String] = []) -> [String: CGRect] {
         var frames: [String: CGRect] = [:]
         var visited = Set<ObjectIdentifier>()
         var pending: [Any] = [host]
@@ -258,6 +373,9 @@ struct VaultListLayoutTests {
                 element.accessibilityLabel(), element.accessibilityTitle(), value as? String,
                 (value as? NSAttributedString)?.string,
             ].compactMap { $0 }
+            for marker in markers where strings.contains(where: { $0.contains(marker) }) {
+                frames[marker] = element.accessibilityFrame()
+            }
             for header in ["Logins", "Secure Notes"] {
                 if strings.contains(where: { $0.caseInsensitiveCompare(header) == .orderedSame }) {
                     frames[header] = element.accessibilityFrame()

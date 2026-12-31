@@ -101,6 +101,290 @@ struct VaultMenuTests {
     }
 
     @Test
+    func detailsCommandBelongsToTheFocusedWindowAndCurrentSelection() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let menu = fixture.menu
+        model.bindNavigation(to: fixture.store)
+        model.selectedItemId = "one"
+        #expect(menu.detailsTitle == "Hide Details")
+        let hide = try #require(menu.toggleDetails)
+        fixture.focused = false
+        #expect(menu.toggleDetails == nil)
+        hide()
+        fixture.focused = true
+        let other = fixture.menu
+        model.presentation.menuState = other.state
+        #expect(menu.toggleDetails == nil)
+        hide()
+        #expect(other.toggleDetails != nil)
+        model.presentation.menuState = menu.state
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: .borderless, backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = try #require(window.contentView)
+        content.addSubview(menu.state.marker)
+        let attached = try #require(menu.toggleDetails)
+        menu.state.marker.removeFromSuperview()
+        attached()
+        #expect(menu.visibleDetail?.id == "one")
+        let defaults = try #require(UserDefaults(suiteName: fixture.suite))
+        let writes = fixture.harness.engine.localChangeCount()
+        let previousSelection = menu.itemSelection(for: model.filteredItems(in: fixture.store))
+        let previous = try #require(menu.target(id: "one"))
+        menu.toggleDetails?()
+        #expect(menu.detailsTitle == "Show Details")
+        #expect(menu.visibleDetail?.id == nil)
+        #expect(!menu.canUse(previous))
+        previousSelection.wrappedValue = ["two"]
+        #expect(model.selectedItemId == "one")
+        #expect(!menu.canNavigate(.back))
+        #expect(VaultSplitViewModel(userDefaults: defaults).presentation.showsDetails)
+        let show = try #require(menu.toggleDetails)
+        menu.itemSelection(for: model.filteredItems(in: fixture.store)).wrappedValue = ["two"]
+        show()
+        #expect(!model.presentation.showsDetails)
+        menu.toggleDetails?()
+        hide()
+        #expect(menu.visibleDetail?.id == "two")
+        #expect(!menu.canNavigate(.back))
+        #expect(fixture.harness.engine.localChangeCount() == writes)
+        menu.toggleDetails?()
+        let dismissed = try #require(menu.toggleDetails)
+        model.mainWindowClosed()
+        dismissed()
+        #expect(model.presentation.showsDetails)
+        #expect(menu.toggleDetails == nil)
+    }
+
+    @Test
+    func leavingDetailsExpiresRevealsFieldActionsAndPreviousApprovals() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        let menu = fixture.menu
+        model.bindNavigation(to: store)
+        model.selectedItemId = "protected"
+        try await fixture.verifySelected()
+        let stale = try #require(menu.toggleDetails)
+        fixture.harness.engine.storedItems[2].favorite.toggle()
+        try store.reloadItemsFromSharedStorage()
+        stale()
+        #expect(menu.visibleDetail?.id == "protected")
+        let selected = try #require(menu.target(id: "protected"))
+        try #require(selected.authorized)
+        let access = try #require(VaultDetailAccess(store: store, model: model, id: selected.id))
+        let copy = try #require(menu.fieldCopy(.password, access: access))
+        let present = try #require(access.largeTypeAction("password"))
+        menu.perform(.reveal, on: selected)
+        try #require(access.primaryVisible)
+        let item = try #require(model.selectedItem(in: store))
+        let trash = try #require(model.requestTrash(item, from: .detail, store: store))
+        #expect(menu.toggleDetails == nil)
+        #expect(model.trashTarget == trash)
+        model.cancelTrash()
+        menu.toggleDetails?()
+        #expect(model.confirmTrash(trash, store: store) == nil)
+        #expect(!access.isCurrent)
+        #expect(model.presentation.primary == nil)
+        #expect(menu.target(id: selected.id)?.authorized == false)
+        menu.toggleDetails?()
+        #expect(menu.visibleDetail?.id == selected.id)
+        #expect(menu.target(id: selected.id)?.authorized == false)
+        try await fixture.verifySelected()
+        access.togglePrimary()
+        copy.perform()
+        present()
+        menu.perform(.reveal, on: selected)
+        #expect(model.presentation.primary == nil)
+        #expect(model.largeTypePage(store: store) == nil)
+        #expect(!menu.canUse(selected))
+        #expect(fixture.harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    func hidingDetailsDropsTheSshKeyAndStopsFurtherFieldRequests() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let key = TestFixtures.sshKey(id: "ssh", name: "Key")
+        let engine = fixture.harness.engine
+        engine.storedItems.append(key)
+        engine.storedSshPrivateKeys = [key.id: UUID().uuidString]
+        let store = fixture.store
+        try store.reloadItemsFromSharedStorage()
+        let model = fixture.model
+        let menu = fixture.menu
+        model.bindNavigation(to: store)
+        model.selectedItemId = key.id
+        let revealed = await model.revealSshPrivateKey(of: key, store: store)
+        try #require(revealed)
+        menu.toggleDetails?()
+        let copied = await model.copySshPrivateKey(of: key, store: store)
+        let presented = await model.revealSshPrivateKey(of: key, store: store)
+        #expect(!copied && !presented)
+        #expect(engine.sshPrivateKeyCallCount == 1)
+        menu.toggleDetails?()
+        let cleared = model.revealedSshPrivateKey(of: key, store: store) == nil
+        #expect(cleared)
+        #expect(fixture.harness.pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test
+    func hiddenDetailsKeepListCommandsAndCannotInterruptADraftOrConfirmation() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let menu = fixture.menu
+        let store = fixture.store
+        model.bindNavigation(to: store)
+        model.selectedItemId = "one"
+        menu.toggleDetails?()
+        let show = try #require(menu.toggleDetails)
+        let row = try #require(menu.rowTarget(for: ["one"]))
+        #expect(menu.canCopy(.password, on: row))
+        #expect(!row.permits(.reveal))
+        #expect(row.permits(.largeType))
+        menu.perform(.reveal, on: row)
+        let hidden = try #require(VaultDetailAccess(store: store, model: model, id: row.id))
+        hidden.togglePrimary()
+        #expect(model.presentation.primary == nil)
+        #expect(menu.fieldCopy(.password, access: hidden) == nil)
+        #expect(hidden.largeTypeAction("password") == nil)
+        menu.perform(.largeType, on: row)
+        #expect(model.largeTypePage(store: store) != nil)
+        #expect(menu.toggleDetails == nil)
+        model.dismissLargeType()
+        menu.perform(.edit, on: row)
+        let mode = try #require(model.presentedEditorMode)
+        let editor = ItemEditorSession(store: store, model: model, mode: mode)
+        editor.draft.name = "Edited"
+        editor.requestDismissal()
+        let request = try #require(editor.confirmation)
+        #expect(menu.toggleDetails == nil)
+        show()
+        #expect(editor.confirmation == request)
+        #expect(editor.hasChanges)
+        #expect(editor.draftState == .current)
+        editor.discard(request)
+        show()
+        #expect(!model.presentation.showsDetails)
+        model.isGeneratorPresented = true
+        #expect(menu.toggleDetails == nil)
+        model.isGeneratorPresented = false
+        menu.newFolder()
+        let form = try #require(menu.folderForm)
+        #expect(menu.toggleDetails == nil)
+        menu.cancel(form)
+        let fresh = try #require(menu.target(id: row.id))
+        menu.perform(.trash, on: fresh)
+        let prompt = try #require(menu.state.pending)
+        #expect(menu.toggleDetails == nil)
+        #expect(menu.state.pending == prompt)
+        let queued = try #require(menu.confirm(prompt))
+        menu.toggleDetails?()
+        await queued.value
+        #expect(menu.visibleDetail?.id == row.id)
+        #expect(!hidden.isCurrent)
+        #expect(!menu.canUse(row))
+        #expect(store.publishedItem(for: row.id)?.deletedDate == nil)
+    }
+
+    @Test
+    func hidingRetiresDetailHandoffsAndOnlyAnExplicitOpenRestoresThePane() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        let menu = fixture.menu
+        model.bindNavigation(to: store)
+        model.selectedItemId = "protected"
+        let detail = try #require(model.detailTarget(for: "protected", store: store))
+        let pending = VaultPresentationState.Handoff(destination: .detail(.reveal, detail, requiresVerification: true))
+        model.presentation.handoff = pending
+        menu.toggleDetails?()
+        #expect(model.presentation.handoff == nil)
+        #expect(menu.visibleDetail?.id == nil)
+        let source = VaultWindowTarget(store: store, model: model, version: detail.version)
+        let open = VaultPresentationState.Handoff(destination: .window(.openInMainWindow, source))
+        model.presentation.handoff = open
+        #expect(menu.toggleDetails == nil)
+        menu.finishHandoff(open)
+        #expect(menu.visibleDetail?.id == "protected")
+        #expect(!menu.canNavigate(.back))
+        try await fixture.verifySelected()
+        menu.finishHandoff(pending, verified: true)
+        #expect(model.presentation.primary == nil)
+        menu.toggleDetails?()
+        menu.go(to: .watchtower)
+        let jump = menu.watchtowerAction(for: "two")
+        jump()
+        #expect(menu.visibleDetail?.id == "two")
+        menu.navigate(.back)
+        #expect(model.selectedSection == .watchtower)
+        menu.toggleDetails?()
+        jump()
+        #expect(model.selectedSection == .watchtower)
+        menu.navigate(.back)
+        #expect(model.selectedItemId == "protected")
+        #expect(!menu.canNavigate(.back))
+        menu.toggleDetails?()
+        #expect(menu.target(id: "protected")?.authorized == false)
+        menu.navigate(.forward)
+        #expect(model.selectedSection == .watchtower)
+        menu.navigate(.forward)
+        #expect(menu.visibleDetail?.id == "two")
+    }
+
+    @Test
+    func verificationLockAndAccountChangesRejectDelayedVisibilityCommands() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let model = fixture.model
+        let store = fixture.store
+        let menu = fixture.menu
+        model.bindNavigation(to: store)
+        model.selectedItemId = "protected"
+        let hide = try #require(menu.toggleDetails)
+        let gate = TrashMoveGate()
+        defer { gate.open() }
+        fixture.harness.engine.repromptGate = gate
+        let verification = Task { try await fixture.verifySelected() }
+        try await gate.waitUntilEntered()
+        #expect(menu.toggleDetails == nil)
+        hide()
+        #expect(model.presentation.showsDetails)
+        gate.open()
+        try await verification.value
+        let approved = try #require(menu.toggleDetails)
+        try await store.lock()
+        #expect(menu.toggleDetails == nil)
+        try await fixture.unlock()
+        model.bindNavigation(to: store)
+        model.selectedItemId = "protected"
+        approved()
+        #expect(menu.toggleDetails == nil)
+        let second = fixture.menu
+        #expect(second.visibleDetail?.id == "protected")
+        #expect(second.target(id: "protected")?.authorized == false)
+        let prior = try #require(second.toggleDetails)
+        _ = try await store.signIn(
+            baseUrl: "https://vault.invalid", email: "another@example.invalid",
+            masterPassword: fixture.harness.engine.expectedMasterPassword
+        )
+        model.bindNavigation(to: store)
+        model.selectedItemId = "protected"
+        prior()
+        #expect(second.toggleDetails == nil)
+        #expect(fixture.menu.visibleDetail?.id == "protected")
+        #expect(fixture.menu.target(id: "protected")?.authorized == false)
+    }
+
+    @Test
     func viewTogglesRestoreOnlyIndependentDisplayPreferences() async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanup() }

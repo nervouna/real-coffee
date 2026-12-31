@@ -12,7 +12,8 @@ struct ItemDetailView: View {
     let item: FfiVaultItem
 
     var body: some View {
-        if let access = VaultDetailAccess(store: store, model: splitViewModel, id: item.id),
+        if splitViewModel.presentation.showsDetails,
+           let access = VaultDetailAccess(store: store, model: splitViewModel, id: item.id),
            let current = store.publishedItem(for: item.id) {
             ItemDetailContent(store: store, splitViewModel: splitViewModel, item: current, access: access)
                 .environment(\.vaultDetailAccess, access)
