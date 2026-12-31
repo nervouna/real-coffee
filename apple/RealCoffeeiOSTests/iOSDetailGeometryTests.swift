@@ -77,7 +77,33 @@ final class iOSDetailGeometryTests: XCTestCase {
             let accessible = try grid(value, width: width, size: .accessibility2)
             XCTAssertEqual(accessible.width, normal.width)
             XCTAssertGreaterThan(accessible.height, normal.height)
+            let changed = String(value.dropLast()) + "1"
+            let inset: CGFloat = 20 * 2
+            let last = CGRect(x: inset, y: CGFloat(normal.height) - inset - 72 * 2, width: 40 * 2, height: 72 * 2)
+            let alternate = try grid(changed, width: width, size: .large)
+            let seven = try alpha(XCTUnwrap(normal.cropping(to: last)))
+            let one = try alpha(XCTUnwrap(alternate.cropping(to: last)))
+            XCTAssertTrue(seven.contains { $0 > 0 } && seven != one)
+            let scaled = try grid(changed, width: width, size: .accessibility2)
+            XCTAssertEqual(scaled.width, accessible.width)
+            XCTAssertEqual(scaled.height, accessible.height)
+            let showsLastGlyph = try alpha(scaled) != alpha(accessible)
+            XCTAssertTrue(showsLastGlyph)
         }
+    }
+
+    private func alpha(_ image: CGImage) throws -> [UInt8] {
+        var buffer = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        try buffer.withUnsafeMutableBytes { bytes in
+            let context = try XCTUnwrap(CGContext(
+                data: bytes.baseAddress, width: image.width, height: image.height,
+                bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(image.width), height: CGFloat(image.height)))
+        }
+        return stride(from: 3, to: buffer.count, by: 4).map { buffer[$0] }
     }
 
     @MainActor
@@ -100,19 +126,19 @@ extension iOSDetailGeometryTests {
         let store = harness.store
         store.showWebsiteIcons = false
         let name = "Northwind design and engineering shared services in Singapore"
-        let examples: [(FfiVaultItem, [Int])] = [
-            (iOSTestFixtures.login(id: "login", name: name), [5, 3, 2, 4, 1]),
-            (iOSTestFixtures.login(id: "api", name: name, isApiCredential: true), [4, 5, 4, 1]),
-            (iOSTestFixtures.card(id: "card", name: name), [5, 5, 4, 1]),
-            (iOSTestFixtures.identity(id: "identity", name: name), [5, 6, 9, 3, 4, 1]),
-            (iOSTestFixtures.secureNote(id: "note", name: name, notes: nil), [5, 4, 2]),
-            (iOSTestFixtures.sshKey(id: "ssh", name: name), [5, 2, 4, 1]),
+        let examples: [(FfiVaultItem, String, String, [Int])] = [
+            (iOSTestFixtures.login(id: "login", name: name), "Username", "alice", [5, 3, 2, 4, 1]),
+            (iOSTestFixtures.login(id: "api", name: name, isApiCredential: true), "Key ID", "alice", [4, 5, 4, 1]),
+            (iOSTestFixtures.card(id: "card", name: name), "Cardholder", "Alice Example", [5, 5, 4, 1]),
+            (iOSTestFixtures.identity(id: "identity", name: name), "First Name", "Alice", [5, 6, 9, 3, 4, 1]),
+            (iOSTestFixtures.secureNote(id: "note", name: name, notes: nil), "Notes", "Field memo", [5, 4, 2]),
+            (iOSTestFixtures.sshKey(id: "ssh", name: name), "Private Key", "••••••••••••", [5, 2, 4, 1]),
         ]
         harness.engine.storedItems = examples.map { example in
             var item = example.0
             item.creationDate = "2026-12-08T09:42:01Z"
             item.revisionDate = "2026-12-18T14:23:00Z"
-            item.notes = String(repeating: "Synthetic detail line\n", count: 32)
+            item.notes = "Field memo\n" + String(repeating: "Synthetic detail line\n", count: 32)
             return item
         }
         _ = try await store.signIn(
@@ -125,9 +151,9 @@ extension iOSDetailGeometryTests {
             window.rootViewController = nil
         }
         for size in [UserInterfaceSizeClass.compact, .regular] {
-            for (sample, counts) in examples {
+            for (sample, label, value, counts) in examples {
                 let item = try XCTUnwrap(store.publishedItem(for: sample.id))
-                try await checkDetail(item, harness: harness, size: size, in: window)
+                try await checkDetail(item, label: label, value: value, harness: harness, size: size, in: window)
                 try await checkEditor(item, counts: counts, store: store, size: size, in: window)
                 window.rootViewController = nil
             }
@@ -136,7 +162,8 @@ extension iOSDetailGeometryTests {
 
     @MainActor
     private func checkDetail(
-        _ item: FfiVaultItem, harness: iOSTestStoreHarness, size: UserInterfaceSizeClass, in window: UIWindow
+        _ item: FfiVaultItem, label: String, value: String,
+        harness: iOSTestStoreHarness, size: UserInterfaceSizeClass, in window: UIWindow
     ) async throws {
         let store = harness.store
         let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
@@ -144,17 +171,97 @@ extension iOSDetailGeometryTests {
         let detail = iOSItemDetailContainerView(
             store: store, splitViewModel: model, clipboardBanner: ClipboardBannerController(), itemId: item.id
         )
-        let scroll = try await mount(detail, size: size, in: window, lookingFor: UIScrollView.self)
+        let updatedDate = try XCTUnwrap(item.revisionDate)
+        let createdDate = try XCTUnwrap(item.creationDate)
+        let dates = ["Updated \(vaultDateDisplayText(updatedDate))", "Created \(vaultDateDisplayText(createdDate))"]
+        let mounted = DetailText()
+        let reference = DetailText()
+        let column = mounted.observe(detail).background {
+            reference.observe(VStack(alignment: .leading) {
+                Text(label)
+                    .font(item.cipherType == .secureNote ? .subheadline.weight(.medium) : .footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(value)
+                    .font(item.cipherType == .sshKey ? .system(.body, design: .monospaced) : .body)
+                ForEach(dates, id: \.self) { date in
+                    Text(date).font(.footnote).foregroundStyle(.secondary)
+                }
+            })
+            .frame(width: size == .compact ? 290 : 610)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+        }
+        let scroll = try await mount(column, size: size, in: window, lookingFor: UIScrollView.self)
         let access = try XCTUnwrap(iOSDetailAccess(
             store: store, splitViewModel: model, item: item, showsVaultItem: false
         ))
         XCTAssertTrue(access.canReadFields)
         XCTAssertEqual(iOSItemDetailLayout(item: item).dateLines.count, 2)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while reference.entries.count != 4 || mounted.entries.count < 5 {
+            guard ContinuousClock.now < deadline else { return XCTFail("Missing mounted detail text") }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let expected = reference.entries.sorted { $0.origin.y < $1.origin.y }
+        let title = try XCTUnwrap(mounted.entries.min { $0.origin.y < $1.origin.y })
+        XCTAssertEqual(title.origin.x, 80, accuracy: 1)
+        XCTAssertGreaterThan(title.layout.count, 1)
+        XCTAssertGreaterThan(title.height, 40)
+        let field = try match(expected[0], in: mounted)
+        let content = try match(expected[1], in: mounted)
+        XCTAssertEqual(field.origin.x, 35, accuracy: 1)
+        XCTAssertEqual(content.origin.x, field.origin.x, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(field.origin.y, title.origin.y + title.height)
+        XCTAssertGreaterThanOrEqual(content.origin.y, field.origin.y + field.height)
+        let firstLine = try XCTUnwrap(content.layout.first)
+        XCTAssertLessThanOrEqual(content.origin.y + firstLine.typographicBounds.rect.height, scroll.bounds.height)
         let bottom = scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom
         XCTAssertGreaterThan(bottom, 0)
         scroll.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
         scroll.layoutIfNeeded()
         XCTAssertEqual(scroll.contentOffset.y, bottom, accuracy: 1)
+        let scrollDeadline = ContinuousClock.now + .seconds(3)
+        while mounted.entries.allSatisfy({ $0.origin.y >= 0 }) {
+            guard ContinuousClock.now < scrollDeadline else { return XCTFail("Detail title did not scroll") }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let updated = try match(expected[2], in: mounted)
+        let created = try match(expected[3], in: mounted)
+        XCTAssertEqual(updated.origin.x, field.origin.x, accuracy: 1)
+        XCTAssertEqual(created.origin.x, field.origin.x, accuracy: 1)
+        XCTAssertGreaterThan(updated.origin.y, 0)
+        XCTAssertGreaterThanOrEqual(created.origin.y, updated.origin.y + updated.height)
+        XCTAssertLessThanOrEqual(created.origin.y + created.height, scroll.bounds.height)
+    }
+
+    @MainActor
+    private func match(
+        _ reference: DetailPlacement, in mounted: DetailText, file: StaticString = #filePath, line: UInt = #line
+    ) throws -> DetailPlacement {
+        let target = try XCTUnwrap(reference.layout.first)
+        let glyphs = try mask(target)
+        XCTAssertTrue(glyphs.contains { $0 > 0 })
+        let matches = try mounted.entries.filter { entry in
+            guard let line = entry.layout.first,
+                  abs(line.typographicBounds.width - target.typographicBounds.width) < 0.5 else { return false }
+            return try mask(line) == glyphs
+        }
+        XCTAssertEqual(matches.count, 1, file: file, line: line)
+        return try XCTUnwrap(matches.first, file: file, line: line)
+    }
+
+    @MainActor
+    private func mask(_ line: Text.Layout.Line) throws -> [UInt8] {
+        let bounds = line.typographicBounds.rect
+        let text = Canvas { context, _ in
+            context.translateBy(x: 2 - bounds.minX, y: 2 - bounds.minY)
+            context.draw(line)
+        }
+        .frame(width: bounds.width + 4, height: bounds.height + 4)
+        let renderer = ImageRenderer(content: text)
+        renderer.scale = 2
+        return try alpha(XCTUnwrap(renderer.cgImage))
     }
 
     @MainActor
@@ -224,5 +331,31 @@ extension iOSDetailGeometryTests {
             if let match = descendant(type, in: child) { return match }
         }
         return nil
+    }
+}
+
+private struct DetailPlacement: Equatable {
+    let origin: CGPoint
+    let layout: Text.Layout
+
+    var height: CGFloat {
+        layout.reduce(0) { $0 + $1.typographicBounds.rect.height }
+    }
+}
+
+@MainActor
+private final class DetailText {
+    private(set) var entries: [DetailPlacement] = []
+
+    func observe(_ view: some View) -> some View {
+        view.overlayPreferenceValue(Text.LayoutKey.self) { layouts in
+            GeometryReader { proxy in
+                let positions = layouts.map { DetailPlacement(origin: proxy[$0.origin], layout: $0.layout) }
+                Color.clear.onChange(of: positions, initial: true) { _, current in
+                    self.entries = current
+                }
+            }
+            .allowsHitTesting(false)
+        }
     }
 }
