@@ -111,15 +111,20 @@ struct VaultListLayoutTests {
 
         let indexes = withCommands ? IndexSet([1, 4]) : IndexSet(integer: 4)
         let table = try await mountedTable(in: host, model: model, count: 29, selected: indexes)
-        let height = table.rect(ofRow: 1).height
+        let heights = [1, 2, 4].map { (row: $0, height: table.rect(ofRow: $0).height) }
         menu.compactListBinding.wrappedValue = true
-        let compact = try await mountedTable(in: host, model: model, count: 29, selected: indexes, shorterThan: height)
+        let compact = try await mountedTable(in: host, model: model, count: 29, selected: indexes, shorterThan: heights)
         let frames = accessibleFrames(in: host)
-        for (row, title) in ["Logins", "Atlas", "Yankee", "Secure Notes", "Bravo"].enumerated() {
-            let frame = try #require(frames[title])
+        func checkTitle(_ title: String, row: Int, location: SourceLocation = #_sourceLocation) throws {
+            let frame = try #require(frames[title], sourceLocation: location)
             let bounds = window.convertToScreen(compact.convert(compact.rect(ofRow: row), to: nil))
-            #expect(!frame.isEmpty && bounds.contains(frame))
+            #expect(!frame.isEmpty && bounds.contains(frame), sourceLocation: location)
         }
+        try checkTitle("Logins", row: 0)
+        try checkTitle("Atlas", row: 1)
+        try checkTitle("Yankee", row: 2)
+        try checkTitle("Secure Notes", row: 3)
+        try checkTitle("Bravo", row: 4)
         #expect(frames["Preview"] != nil)
         #expect(frames["Concealed"] == nil)
         #expect(model.listSelection.ids == selected)
@@ -175,7 +180,8 @@ struct VaultListLayoutTests {
     }
 
     private func mountedTable(
-        in host: NSView, model: VaultSplitViewModel, count: Int, selected: IndexSet, shorterThan: CGFloat? = nil
+        in host: NSView, model: VaultSplitViewModel, count: Int, selected: IndexSet,
+        shorterThan: [(row: Int, height: CGFloat)]? = nil, selectionLocation: SourceLocation = #_sourceLocation
     ) async throws -> NSTableView {
         func findTable(_ view: NSView) -> NSTableView? {
             if let table = view as? NSTableView { return table }
@@ -188,10 +194,12 @@ struct VaultListLayoutTests {
         try await HostedView.wait(in: host) {
             guard let table = findTable(host) else { return #_sourceLocation }
             guard table.numberOfRows == count else { return #_sourceLocation }
-            guard table.selectedRowIndexes == selected else { return #_sourceLocation }
+            guard table.selectedRowIndexes == selected else { return selectionLocation }
             guard model.navigation.viewport.pending == nil else { return #_sourceLocation }
             if let shorterThan {
-                guard table.rect(ofRow: 1).height < shorterThan else { return #_sourceLocation }
+                for (row, height) in shorterThan {
+                    guard table.rect(ofRow: row).height < height else { return #_sourceLocation }
+                }
                 let frames = accessibleFrames(in: host)
                 guard frames["Logins"] != nil else { return #_sourceLocation }
                 guard frames["Secure Notes"] != nil else { return #_sourceLocation }
@@ -464,10 +472,9 @@ struct VaultListLayoutTests {
             for marker in markers where strings.contains(where: { $0.contains(marker) }) {
                 frames[marker] = element.accessibilityFrame()
             }
-            for header in ["Logins", "Secure Notes"] {
-                if strings.contains(where: { $0.caseInsensitiveCompare(header) == .orderedSame }) {
-                    frames[header] = element.accessibilityFrame()
-                }
+            if let label = element as? NativeLabel.Field, let title = label.accessibilityValue(),
+               title == "Logins" || title == "Secure Notes" {
+                frames[title] = label.accessibilityFrame()
             }
             guard element.accessibilityRole() == .staticText || element.accessibilityRole() == .image else { continue }
             for marker in ["Atlas", "Preview", "Login", "Bravo", "Concealed", "Yankee"] {

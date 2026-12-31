@@ -528,6 +528,7 @@ struct VaultItemList: View {
                 }
             }
         }
+        .id(groups != nil)
         .listStyle(.inset)
         .onChange(of: splitViewModel.listSelection) { _, _ in
             store.recordUserActivity()
@@ -592,6 +593,7 @@ struct VaultItemList: View {
                 proxy.scrollTo(id, anchor: .top)
             }
         }
+        .id(splitViewModel.navigation.revision)
     }
 
     private func row(_ item: FfiVaultItem) -> some View {
