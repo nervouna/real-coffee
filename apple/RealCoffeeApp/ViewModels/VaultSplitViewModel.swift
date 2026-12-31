@@ -430,6 +430,15 @@ final class VaultSplitViewModel {
         }
     }
 
+    static let groupsByTypeKey = "groupsByType"
+    var groupsByType: Bool {
+        didSet {
+            if oldValue != groupsByType {
+                userDefaults.set(groupsByType, forKey: Self.groupsByTypeKey)
+            }
+        }
+    }
+
     func sidebarCount(for section: VaultSidebarSection, in store: VaultStore) -> Int? {
         guard showsSidebarCounts else { return nil }
         let total = count(for: section, in: store)
@@ -451,6 +460,7 @@ final class VaultSplitViewModel {
         #if os(macOS)
         showsSidebarCounts = userDefaults.object(forKey: Self.showsSidebarCountsKey) as? Bool ?? true
         usesCompactList = userDefaults.object(forKey: Self.usesCompactListKey) as? Bool ?? false
+        groupsByType = userDefaults.object(forKey: Self.groupsByTypeKey) as? Bool ?? false
         #endif
     }
 

@@ -159,11 +159,27 @@ final class VaultMenuTitle: NSObject {
 
 extension VaultMenuContext {
     var showCountsBinding: Binding<Bool> {
-        Binding(
+        let revision = state.windowRevision
+        return Binding(
             get: { model.showsSidebarCounts },
             set: { value in
-                guard navigationAvailable else { return }
+                guard revision == state.windowRevision, navigationAvailable else { return }
                 model.showsSidebarCounts = value
+            }
+        )
+    }
+
+    var groupByTypeBinding: Binding<Bool> {
+        let revision = state.windowRevision
+        return Binding(
+            get: { model.groupsByType },
+            set: { value in
+                guard revision == state.windowRevision, navigationAvailable,
+                      model.groupsByType != value else { return }
+                if model.selectedSection != .watchtower || !model.searchQuery.isEmpty {
+                    model.navigation.regroup(in: store)
+                }
+                model.groupsByType = value
             }
         )
     }
@@ -179,10 +195,11 @@ extension VaultMenuContext {
     }
 
     var compactListBinding: Binding<Bool> {
-        Binding(
+        let revision = state.windowRevision
+        return Binding(
             get: { model.usesCompactList },
             set: { value in
-                guard navigationAvailable else { return }
+                guard revision == state.windowRevision, navigationAvailable else { return }
                 model.usesCompactList = value
             }
         )
@@ -260,6 +277,8 @@ struct VaultCommands: Commands {
                 VaultSortOptions(menu: menu)
             }
             .disabled(!available)
+            Toggle("Group by Type", isOn: menu?.groupByTypeBinding ?? .constant(false))
+                .disabled(menu?.navigationAvailable != true)
             Toggle("Hide Empty Categories", isOn: Binding(
                 get: { menu?.model.hidesEmptyCategories ?? true },
                 set: { menu?.hideEmpty($0) }

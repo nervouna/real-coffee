@@ -137,6 +137,188 @@ struct VaultMenuTests {
     }
 
     @Test
+    func groupingPersistsOnlyItsOwnChoiceAndKeepsTheCurrentAuthority() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        let defaults = try #require(UserDefaults(suiteName: fixture.suite))
+        let grouping = menu.groupByTypeBinding
+        let writes = fixture.harness.engine.localChangeCount()
+        #expect(!grouping.wrappedValue)
+        model.selectedItemId = "protected"
+        let locked = try #require(menu.rowTarget(for: ["protected"]))
+        let original = menu.itemSelection(for: model.filteredItems(in: fixture.store))
+        grouping.wrappedValue = true
+        let persisted = defaults.persistentDomain(forName: fixture.suite) ?? [:]
+        let onlyChoice = persisted.count == 1 && persisted[VaultSplitViewModel.groupsByTypeKey] as? Bool == true
+        #expect(onlyChoice)
+        let reopened = VaultSplitViewModel(userDefaults: defaults)
+        #expect(reopened.groupsByType)
+        #expect(!reopened.usesCompactList)
+        #expect(reopened.showsSidebarCounts)
+        #expect(reopened.hidesEmptyCategories)
+        #expect(menu.canUse(locked))
+        #expect(!locked.authorized)
+        try await fixture.verifySelected()
+        let approved = try #require(menu.rowTarget(for: ["protected"]))
+        menu.compactListBinding.wrappedValue = true
+        menu.showCountsBinding.wrappedValue = false
+        grouping.wrappedValue = false
+        original.wrappedValue = ["two"]
+        #expect(model.selectedItemId == "protected")
+        #expect(approved.authorized)
+        #expect(menu.canUse(approved))
+        #expect(!menu.canUse(locked))
+        let restored = VaultSplitViewModel(userDefaults: defaults)
+        #expect(!restored.groupsByType)
+        #expect(restored.usesCompactList)
+        #expect(!restored.showsSidebarCounts)
+        #expect(fixture.harness.engine.localChangeCount() == writes)
+    }
+
+    @Test
+    func groupsPartitionOnlyTheFilteredItemsInTheirExistingOrder() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let model = fixture.model
+        let menu = fixture.menu
+        var gated = TestFixtures.secureNote(id: "gated", name: "Private", notes: "Concealed")
+        gated.reprompt = 1
+        var future = TestFixtures.secureNote(id: "future", name: "Bank", notes: nil)
+        future.cipherType = .other(code: 12)
+        future.secureNote = nil
+        var another = future
+        another.id = "another"
+        another.cipherType = .other(code: 13)
+        fixture.harness.engine.storedItems = [
+            TestFixtures.sshKey(id: "key", name: "Key"),
+            TestFixtures.login(id: "long", name: "Zebra bank", folderId: "work"),
+            TestFixtures.login(id: "short", name: "Bank"),
+            TestFixtures.card(id: "card", name: "Bank", folderId: "work"),
+            TestFixtures.identity(id: "contact", name: "Contact"),
+            TestFixtures.login(
+                id: "api", name: "Bank",
+                fields: [FfiVaultField(name: "Real Coffee kind", fieldType: .text, value: "api-credential", linkedId: nil)],
+                isApiCredential: true
+            ),
+            TestFixtures.secureNote(id: "env", name: "Config", notes: "MODE=test"),
+            TestFixtures.sshKey(id: "deleted", name: "Old", deletedDate: "2026-12-01T00:00:00Z"),
+            another, gated, future,
+        ]
+        try store.reloadItemsFromSharedStorage()
+        let before = fixture.harness.engine.localChangeCount()
+        menu.sort(by: .name)
+        menu.sort(ascending: false)
+        let original = model.filteredItems(in: store).map(\.id)
+        menu.groupByTypeBinding.wrappedValue = true
+        var groups: [VaultItemGroup] {
+            VaultItemGroup.grouped(model.filteredItems(in: store))
+        }
+        var ids: [[String]] {
+            groups.map { $0.items.map(\.id) }
+        }
+        let expected = ["Logins", "API Credentials", "Cards", "Identities", "Secure Notes", "SSH Keys", "Other"]
+        #expect(groups.map(\.title) == expected)
+        #expect(ids == [
+            ["long", "short"], ["api"], ["card"], ["contact"], ["gated", "env"], ["key"], ["another", "future"],
+        ])
+        #expect(store.publishedNoteSubtitle(for: gated.id) == nil)
+        #expect(menu.target(id: gated.id)?.authorized == false)
+        menu.searchBinding.wrappedValue = "bank"
+        #expect(ids.first == ["short", "long"])
+        #expect(ids.dropFirst().first == ["api"])
+        menu.searchBinding.wrappedValue = "not-a-result"
+        #expect(ids.isEmpty)
+        menu.searchBinding.wrappedValue = ""
+        menu.groupByTypeBinding.wrappedValue = false
+        #expect(model.filteredItems(in: store).map(\.id) == original)
+        menu.groupByTypeBinding.wrappedValue = true
+        menu.go(to: .folder(id: "work"))
+        #expect(ids == [["long"], ["card"]])
+        menu.go(to: .environments)
+        #expect(groups.map(\.title) == ["Secure Notes"])
+        #expect(ids == [["env"]])
+        menu.go(to: .trash)
+        #expect(ids == [["deleted"]])
+        menu.go(to: .watchtower)
+        let audit = model.navigation.viewport
+        menu.groupByTypeBinding.wrappedValue = false
+        #expect(model.selectedSection == .watchtower)
+        #expect(model.navigation.viewport === audit)
+        #expect(fixture.harness.engine.localChangeCount() == before)
+    }
+
+    @Test
+    func regroupingDoesNotReviveABatchAfterRefresh() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let store = fixture.store
+        let model = fixture.model
+        let engine = fixture.harness.engine
+        engine.storedItems.append(TestFixtures.card(id: "card", name: "Card"))
+        try store.reloadItemsFromSharedStorage()
+        menu.itemSelection(for: model.filteredItems(in: store)).wrappedValue = ["one", "card"]
+        let batch = try #require(menu.batchTarget())
+        menu.groupByTypeBinding.wrappedValue = true
+        #expect(menu.canApplyBatch(.trash, to: batch))
+        let original = engine.storedItems
+        engine.storedItems.removeLast()
+        try store.reloadItemsFromSharedStorage()
+        engine.storedItems = original
+        try store.reloadItemsFromSharedStorage()
+        menu.groupByTypeBinding.wrappedValue = false
+        #expect(menu.selectionNeedsRepair)
+        #expect(menu.batchTarget() == nil)
+        #expect(!menu.canApplyBatch(.trash, to: batch))
+    }
+
+    @Test
+    func viewBindingsExpireWhenTheSameWindowRegainsFocus() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = fixture.model
+        model.presentation.menuState = menu.state
+        let items = model.filteredItems(in: fixture.store)
+        let id = try #require(items.first?.id)
+
+        func changeView(after transition: () -> Void) {
+            let selection = menu.itemSelection(for: items)
+            let counts = menu.showCountsBinding
+            let compact = menu.compactListBinding
+            let grouping = menu.groupByTypeBinding
+            transition()
+            selection.wrappedValue = [id]
+            counts.wrappedValue = false
+            compact.wrappedValue = true
+            grouping.wrappedValue = true
+        }
+
+        changeView {
+            fixture.focused = false
+            menu.mainWindowResigned()
+            fixture.focused = true
+        }
+        #expect(menu.navigationAvailable)
+        #expect(model.listSelection.ids.isEmpty)
+        #expect(model.showsSidebarCounts)
+        #expect(!model.usesCompactList)
+        #expect(!model.groupsByType)
+
+        changeView {
+            menu.state.focusRevision &+= 1
+        }
+        let selected = model.selectedItemId == id
+        #expect(selected)
+        #expect(!model.showsSidebarCounts)
+        #expect(model.usesCompactList)
+        #expect(model.groupsByType)
+    }
+
+    @Test
     func retainedViewBindingsRecheckWindowSheetsAndSessionBeforeWriting() async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanup() }
@@ -144,16 +326,22 @@ struct VaultMenuTests {
         let model = fixture.model
         let counts = menu.showCountsBinding
         let compact = menu.compactListBinding
+        let grouping = menu.groupByTypeBinding
+        let selection = menu.itemSelection(for: model.filteredItems(in: fixture.store))
         func expectDisabled() {
             #expect(!menu.navigationAvailable)
             counts.wrappedValue = false
             compact.wrappedValue = true
+            grouping.wrappedValue = true
+            #expect(!model.groupsByType)
             #expect(model.showsSidebarCounts)
             #expect(!model.usesCompactList)
         }
 
         fixture.focused = false
         expectDisabled()
+        selection.wrappedValue = ["one"]
+        #expect(model.selectedItemId == nil)
         fixture.focused = true
         let other = fixture.menu
         model.presentation.menuState = other.state

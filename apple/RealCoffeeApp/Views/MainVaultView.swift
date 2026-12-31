@@ -460,6 +460,35 @@ struct ContentColumnPlaceholder: View {
     }
 }
 
+struct VaultItemGroup: Identifiable {
+    let id: VaultSidebarSection?
+    let title: String
+    let items: [FfiVaultItem]
+
+    static func grouped(_ items: [FfiVaultItem]) -> [Self] {
+        let byType = Dictionary(grouping: items) { item -> VaultSidebarSection? in
+            switch item.cipherType {
+            case .login: item.isApiCredential ? .apiCredentials : .logins
+            case .card: .cards
+            case .identity: .identities
+            case .secureNote: .secureNotes
+            case .sshKey: .sshKeys
+            case .other: nil
+            }
+        }
+        var result: [Self] = []
+        for category in VaultDestination.categories {
+            if let rows = byType[category.id] {
+                result.append(Self(id: category.id, title: category.title, items: rows))
+            }
+        }
+        if let other = byType[nil] {
+            result.append(Self(id: nil, title: "Other", items: other))
+        }
+        return result
+    }
+}
+
 struct VaultItemList: View {
     let store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
@@ -467,11 +496,14 @@ struct VaultItemList: View {
     var menu: VaultMenuContext? = nil
 
     var body: some View {
+        let groups = splitViewModel.groupsByType ? VaultItemGroup.grouped(displayed) : nil
         Group {
             if let menu, menu.store === store, menu.model === splitViewModel {
-                vaultList(menu)
+                vaultList(menu, groups: groups)
             } else if menu == nil {
-                List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { row($0) }
+                List(selection: $splitViewModel.selectedItemId) {
+                    contents(groups, row: row)
+                }
             }
         }
         .listStyle(.inset)
@@ -480,19 +512,43 @@ struct VaultItemList: View {
         }
     }
 
-    private func vaultList(_ menu: VaultMenuContext) -> some View {
-        let rows = displayed.map(\.id)
+    @ViewBuilder
+    private func contents<Row: View>(
+        _ groups: [VaultItemGroup]?, row: @escaping (FfiVaultItem) -> Row
+    ) -> some View {
+        if let groups {
+            ForEach(groups) { group in
+                Section {
+                    ForEach(group.items, id: \.id, content: row)
+                } header: {
+                    Text(group.title).selectionDisabled()
+                }
+            }
+        } else {
+            ForEach(displayed, id: \.id, content: row)
+        }
+    }
+
+    private func vaultList(_ menu: VaultMenuContext, groups: [VaultItemGroup]?) -> some View {
+        let rows: [String?]
+        if let groups {
+            rows = groups.flatMap { group -> [String?] in [nil] + group.items.map(\.id) }
+        } else {
+            rows = displayed.map(\.id)
+        }
         let viewport = splitViewModel.navigation.viewport
         return ScrollViewReader { proxy in
-            List(displayed, id: \.id, selection: menu.itemSelection(for: displayed)) { item in
-                row(item)
-                    .background {
-                        if menu.ownsSelection {
-                            VaultScrollMarker(viewport: viewport, rows: rows)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
+            List(selection: menu.itemSelection(for: displayed)) {
+                contents(groups) { item in
+                    row(item)
+                        .background {
+                            if menu.ownsSelection {
+                                VaultScrollMarker(viewport: viewport, rows: rows)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
                         }
-                    }
+                }
             }
             .contextMenu(forSelectionType: String.self) { ids in
                 if let batch = menu.batchTarget(for: ids) {
@@ -508,7 +564,7 @@ struct VaultItemList: View {
             .onChange(of: ObjectIdentifier(viewport), initial: true) {
                 guard menu.ownsSelection, viewport === splitViewModel.navigation.viewport,
                       splitViewModel.navigation.isCurrent(in: store), !store.syncInProgress,
-                      let id = viewport.pending?.rowID, rows.contains(where: { $0.utf8.elementsEqual(id.utf8) })
+                      let id = viewport.pending?.rowID, rows.contains(where: { $0?.utf8.elementsEqual(id.utf8) == true })
                 else { return }
                 proxy.scrollTo(id, anchor: .top)
             }

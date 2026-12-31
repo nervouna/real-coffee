@@ -173,7 +173,11 @@ final class VaultPresentationState {
 
     fileprivate(set) var windowPhase: WindowPhase = .ready
 
-    @ObservationIgnored weak var menuState: VaultMenuState?
+    @ObservationIgnored weak var menuState: VaultMenuState? {
+        didSet {
+            if oldValue !== menuState { oldValue?.windowRevision &+= 1 }
+        }
+    }
     @ObservationIgnored weak var largeTypePanel: NSWindow?
     @ObservationIgnored weak var environmentExport: EnvironmentExport?
     var primary: VaultSplitViewModel.DetailTarget?
@@ -311,6 +315,7 @@ final class VaultMenuState {
 
     var copyNotice: CopyNotice?
     var focusRevision: UInt64 = 0
+    fileprivate(set) var windowRevision: UInt64 = 0
     let marker = VaultImportMarker(frame: .zero)
     fileprivate var staged: VaultMenuPrompt?
     fileprivate(set) var latest: UUID?
@@ -381,6 +386,7 @@ struct VaultMenuContext {
         let focused = hasFocus()
         guard state.commandWindowFocused != focused else { return false }
         state.commandWindowFocused = focused
+        if !focused { state.windowRevision &+= 1 }
         return focused
     }
 
@@ -421,6 +427,7 @@ struct VaultMenuContext {
     }
 
     func mainWindowResigned() {
+        state.windowRevision &+= 1
         if model.presentation.environmentExport?.panel != nil {
             model.retireInlinePresentation()
             return

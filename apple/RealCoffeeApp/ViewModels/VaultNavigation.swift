@@ -112,6 +112,10 @@ final class VaultNavigation {
         }
     }
 
+    func regroup(in store: VaultStore) {
+        replaceViewport(VaultViewport(restoring: viewport.position, store: store))
+    }
+
     private func replaceViewport(_ next: VaultViewport = VaultViewport()) {
         viewport.cancel()
         viewport = next
