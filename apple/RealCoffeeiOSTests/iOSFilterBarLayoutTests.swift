@@ -165,32 +165,82 @@ final class iOSFilterBarLayoutTests: XCTestCase {
             )
             let native = iOSFilterBarLayout.NativeColumn(width: 402, left: 10, right: 6)
             let card = CGRect(x: 16, y: 0, width: 354, height: 0)
+            func section(left: CGFloat, right: CGFloat) -> iOSFilterBarLayout.Measurement {
+                let bounds = CGRect(x: left, y: 0, width: native.width - left - right, height: 0)
+                return .init(column: column, expanded: true, bounds: bounds)
+            }
             var layout = iOSFilterBarLayout()
             layout.updateColumn(column)
-            layout.measureNativeSection(native, left: 10, right: 6, in: column)
+            layout.measureSection(section(left: 10, right: 6), native: native)
             XCTAssertNil(layout.nativeColumn)
             layout.measure(.init(column: column, expanded: false, bounds: card))
-            layout.measureNativeSection(native, left: 10, right: 6, in: column)
+            layout.measureSection(section(left: 10, right: 6), native: native)
             let expected = EdgeInsets(
                 top: 0, leading: direction == .leftToRight ? -10 : -6,
                 bottom: 0, trailing: direction == .leftToRight ? -6 : -10
             )
             XCTAssertEqual(layout.sectionPadding, expected)
             let corrected = layout
-            layout.measureNativeSection(native, left: 0, right: 0, in: column)
+            layout.measureSection(section(left: 0, right: 0), native: native)
             XCTAssertEqual(layout, corrected)
-            layout.measureNativeSection(native, left: 10, right: 6, in: column)
+            layout.measureSection(section(left: 10, right: 6), native: native)
             XCTAssertEqual(layout, corrected)
             let rotated = iOSFilterBarLayout.NativeColumn(width: 402, left: 0, right: 8)
-            layout.measureNativeSection(rotated, left: -10, right: 2, in: column)
+            layout.measureSection(section(left: -10, right: 2), native: rotated)
             XCTAssertEqual(layout.sectionPadding, EdgeInsets())
-            layout.measureNativeSection(rotated, left: 0, right: 8, in: column)
+            layout.measureSection(section(left: 0, right: 8), native: rotated)
             XCTAssertEqual(layout.sectionPadding.leading, direction == .leftToRight ? 0 : -8)
             XCTAssertEqual(layout.sectionPadding.trailing, direction == .leftToRight ? -8 : 0)
             layout.updateColumn(.init(width: 384, leading: 0, trailing: 0, direction: direction, sizeClass: .regular))
-            layout.measureNativeSection(native, left: 10, right: 6, in: column)
+            layout.measureSection(section(left: 10, right: 6), native: native)
             XCTAssertNil(layout.nativeColumn)
             XCTAssertEqual(layout.sectionPadding, EdgeInsets())
+        }
+    }
+
+    func testNativeEdgesCanArriveSeparatelyAndContentOnlyAddsTheMissingSafeArea() {
+        for direction in [LayoutDirection.leftToRight, .rightToLeft] {
+            let column = iOSFilterBarLayout.Column(
+                width: 386, leading: 0, trailing: 0, direction: direction, sizeClass: .compact
+            )
+            let native = iOSFilterBarLayout.NativeColumn(width: 402, left: 10, right: 6)
+            func section(_ x: CGFloat, _ width: CGFloat) -> iOSFilterBarLayout.Measurement {
+                let bounds = CGRect(x: x, y: 0, width: width, height: 0)
+                return .init(column: column, expanded: true, bounds: bounds)
+            }
+            func edges(_ left: CGFloat, _ right: CGFloat) -> EdgeInsets {
+                let leading = direction == .leftToRight ? left : right
+                let trailing = direction == .leftToRight ? right : left
+                return EdgeInsets(top: 0, leading: leading, bottom: 0, trailing: trailing)
+            }
+            var layout = iOSFilterBarLayout()
+            layout.updateColumn(column)
+            let card = CGRect(x: 16, y: 0, width: 354, height: 0)
+            layout.measure(.init(column: column, expanded: false, bounds: card))
+            let full = section(0, 402)
+            layout.measureSection(section(10, 392), native: native)
+            XCTAssertEqual(layout.sectionPadding, edges(-10, 0))
+            layout.measureSection(full, native: native)
+            XCTAssertEqual(layout.sectionPadding, edges(-10, 0))
+            layout.measureSection(section(0, 396), native: native)
+            XCTAssertEqual(layout.sectionPadding, edges(-10, -6))
+            layout.measureSection(full, native: native)
+            XCTAssertEqual(layout.sectionPadding, edges(-10, -6))
+            layout.measureContent(adjustedLeft: 4, adjustedRight: 6, applied: EdgeInsets(), in: column)
+            XCTAssertEqual(layout.scrollMargins, edges(6, 0))
+            layout.measureContent(adjustedLeft: 10, adjustedRight: 6, applied: edges(6, 0), in: column)
+            XCTAssertEqual(layout.scrollMargins, edges(6, 0))
+            layout.measureContent(adjustedLeft: 0, adjustedRight: 0, applied: EdgeInsets(), in: column)
+            XCTAssertEqual(layout.scrollMargins, edges(6, 0))
+            layout.measureContent(adjustedLeft: 16, adjustedRight: 6, applied: edges(6, 0), in: column)
+            XCTAssertEqual(layout.scrollMargins, EdgeInsets())
+            layout.measureContent(adjustedLeft: 0, adjustedRight: 0, applied: EdgeInsets(), in: column)
+            XCTAssertEqual(layout.scrollMargins, edges(10, 6))
+            layout.measureContent(adjustedLeft: 10, adjustedRight: 6, applied: edges(10, 6), in: column)
+            XCTAssertEqual(layout.scrollMargins, edges(10, 6))
+            layout.updateColumn(.init(width: 384, leading: 0, trailing: 0, direction: direction, sizeClass: .regular))
+            layout.measureContent(adjustedLeft: 0, adjustedRight: 0, applied: EdgeInsets(), in: column)
+            XCTAssertEqual(layout.scrollMargins, EdgeInsets())
         }
     }
 
@@ -313,8 +363,8 @@ final class iOSFilterBarLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func horizontalViewport(of view: UIView, in window: UIWindow) -> CGRect {
-        let insets = view.safeAreaInsets
+    private func horizontalViewport(of view: UIView, in window: UIWindow, content: UIEdgeInsets? = nil) -> CGRect {
+        let insets = content ?? view.safeAreaInsets
         var bounds = view.bounds
         bounds.origin.x += insets.left
         bounds.size.width -= insets.left + insets.right
@@ -356,7 +406,7 @@ final class iOSFilterBarLayoutTests: XCTestCase {
     }
 
     private struct GeometryCheck {
-        private(set) var failedAt: UInt = #line
+        private(set) var failedAt: UInt?
 
         mutating func matches(_ condition: Bool, line: UInt = #line) -> Bool {
             if !condition { failedAt = line }
@@ -377,10 +427,13 @@ final class iOSFilterBarLayoutTests: XCTestCase {
     ) async throws -> Placement {
         var previous: ClosedRange<CGFloat>?
         var check = GeometryCheck()
+        var pixels = GeometryCheck()
         let deadline = ContinuousClock.now + .seconds(4)
         repeat {
             try await Task.sleep(for: .milliseconds(75))
             window.layoutIfNeeded()
+            check = GeometryCheck()
+            pixels = GeometryCheck()
             let collection = descendant(UICollectionView.self, in: host.view, matching: { $0.bounds.height > 300 })
             guard let list = check.found(collection),
                   check.matches(list.traitCollection.userInterfaceStyle == window.overrideUserInterfaceStyle),
@@ -403,6 +456,8 @@ final class iOSFilterBarLayoutTests: XCTestCase {
             let bar = scroller.convert(scroller.bounds, to: window)
             let listFrame = list.convert(list.bounds, to: window)
             let full = if #available(iOS 26.0, *) { listFrame } else { card }
+            var appliedLeft: CGFloat = 0
+            var appliedRight: CGFloat = 0
             if #available(iOS 26.0, *) {
                 let anchor = descendant(iOSFilterSectionProbe.Marker.self, in: scroller, matching: { _ in true })
                 guard let marker = check.found(anchor),
@@ -413,6 +468,9 @@ final class iOSFilterBarLayoutTests: XCTestCase {
                       check.matches(abs(native.width - listFrame.width) <= 1),
                       check.matches(abs(native.left - list.safeAreaInsets.left) <= 1),
                       check.matches(abs(native.right - list.safeAreaInsets.right) <= 1) else { continue }
+                let margins = probe.appliedMargins
+                appliedLeft = probe.column.direction == .leftToRight ? margins.leading : margins.trailing
+                appliedRight = probe.column.direction == .leftToRight ? margins.trailing : margins.leading
                 let padding = probe.layout.sectionPadding
                 if bar.minX > full.minX + 1 {
                     let left = probe.column.direction == .leftToRight ? padding.leading : padding.trailing
@@ -429,9 +487,24 @@ final class iOSFilterBarLayoutTests: XCTestCase {
                   check.matches(bar.minX <= full.minX + 1),
                   check.matches(bar.maxX >= full.maxX - 1),
                   check.matches(bar.maxX <= full.maxX + 1) else { continue }
+            guard check.matches(window.bounds.contains(bar)), check.matches(!bar.isEmpty) else { continue }
             let bounds = horizontalViewport(of: list, in: window)
-            let viewport = horizontalViewport(of: scroller, in: window)
             let expected = if #available(iOS 26.0, *) { bounds } else { card }
+            let strip = CGRect(x: bar.minX, y: bar.midY, width: bar.width, height: 1)
+            let range = try selectedPixels(in: strip, window: window)
+            defer { previous = range }
+            let placement = pixelPlacement(
+                range, previous: previous, after: preceding, offset: scroller.contentOffset.x - bar.minX,
+                section: section, card: card, column: expected, check: &pixels
+            )
+            let safe = horizontalViewport(of: scroller, in: window)
+            let viewport = horizontalViewport(of: scroller, in: window, content: scroller.adjustedContentInset)
+            if viewport.minX < expected.minX - 1 {
+                guard check.matches(appliedLeft > 0) else { continue }
+            }
+            if viewport.maxX > expected.maxX + 1 {
+                guard check.matches(appliedRight > 0) else { continue }
+            }
             guard check.matches(bounds.minX >= column.minX - 1),
                   check.matches(bounds.minX <= column.minX + 1),
                   check.matches(bounds.maxX >= column.maxX - 1),
@@ -440,33 +513,41 @@ final class iOSFilterBarLayoutTests: XCTestCase {
                   check.matches(viewport.minX <= expected.minX + 1),
                   check.matches(viewport.maxX >= expected.maxX - 1),
                   check.matches(viewport.maxX <= expected.maxX + 1),
-                  check.matches(window.bounds.contains(bar)),
-                  check.matches(!bar.isEmpty) else { continue }
-            let strip = CGRect(x: bar.minX, y: bar.midY, width: bar.width, height: 1)
-            guard let range = check.found(try selectedPixels(in: strip, window: window)) else { continue }
-            defer { previous = range }
-            guard check.matches(range == previous),
+                  check.matches(viewport.minX >= safe.minX - 1),
+                  check.matches(viewport.maxX <= safe.maxX + 1),
+                  let placement, let range,
                   check.matches(range.lowerBound > viewport.minX),
                   check.matches(range.upperBound < viewport.maxX) else { continue }
-            if section == .allItems {
-                let inset = range.lowerBound - card.minX
-                guard check.matches(inset >= 16 - 1),
-                      check.matches(inset <= 16 + 1) else { continue }
-            }
-            if section == .trash {
-                let inset = card.maxX - range.upperBound
-                guard check.matches(inset >= 16 - 1),
-                      check.matches(inset <= 16 + 1) else { continue }
-            }
-            let offset = scroller.contentOffset.x - bar.minX
-            if let preceding {
-                guard check.matches(abs(range.lowerBound + offset - preceding.contentEnd - 8) <= 1) else { continue }
-            }
-            return Placement(card: card, contentEnd: range.upperBound + offset)
+            return placement
         } while ContinuousClock.now < deadline
-        XCTFail("Unmet layout condition", file: #filePath, line: check.failedAt)
+        if let failure = check.failedAt { XCTFail("Unmet layout condition", file: #filePath, line: failure) }
+        if let failure = pixels.failedAt { XCTFail("Unmet chip position", file: #filePath, line: failure) }
         XCTFail("Selected chip did not settle inside its column for \(section)", file: #filePath, line: line)
         throw CancellationError()
+    }
+
+    private func pixelPlacement(
+        _ range: ClosedRange<CGFloat>?, previous: ClosedRange<CGFloat>?, after preceding: Placement?,
+        offset: CGFloat, section: VaultSidebarSection, card: CGRect, column: CGRect, check: inout GeometryCheck
+    ) -> Placement? {
+        guard let range = check.found(range),
+              check.matches(range == previous),
+              check.matches(range.lowerBound > column.minX),
+              check.matches(range.upperBound < column.maxX) else { return nil }
+        if section == .allItems {
+            let inset = range.lowerBound - card.minX
+            guard check.matches(inset >= 16 - 1),
+                  check.matches(inset <= 16 + 1) else { return nil }
+        }
+        if section == .trash {
+            let inset = card.maxX - range.upperBound
+            guard check.matches(inset >= 16 - 1),
+                  check.matches(inset <= 16 + 1) else { return nil }
+        }
+        if let preceding {
+            guard check.matches(abs(range.lowerBound + offset - preceding.contentEnd - 8) <= 1) else { return nil }
+        }
+        return Placement(card: card, contentEnd: range.upperBound + offset)
     }
 
     @MainActor

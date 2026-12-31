@@ -24,6 +24,7 @@ struct iOSFilterBarLayout: Equatable {
     private(set) var column: Column?
     private(set) var sectionPadding = EdgeInsets()
     private(set) var nativeColumn: NativeColumn?
+    private(set) var scrollMargins = EdgeInsets()
     private var card: CGRect?
     private var scroller: CGRect?
     private var contentInsets = EdgeInsets()
@@ -51,6 +52,7 @@ struct iOSFilterBarLayout: Equatable {
         column = next
         nativeColumn = nil
         sectionPadding = EdgeInsets()
+        scrollMargins = EdgeInsets()
         card = nil
         scroller = nil
         contentInsets = EdgeInsets()
@@ -61,32 +63,40 @@ struct iOSFilterBarLayout: Equatable {
         contentInsets = insets
     }
 
-    mutating func measureNativeSection(_ native: NativeColumn, left: CGFloat, right: CGFloat, in source: Column) {
-        guard source == column, expanded else { return }
-        if native != nativeColumn {
+    mutating func measureSection(_ sample: Measurement, native: NativeColumn? = nil) {
+        guard let column, sample.column == column, expanded, sample.expanded,
+              sample.bounds.size.width > 0 else { return }
+        if let native, native != nativeColumn {
             nativeColumn = native
+            scrollMargins = EdgeInsets()
             if sectionPadding != EdgeInsets() {
                 sectionPadding = EdgeInsets()
                 return
             }
         }
-        guard sectionPadding == EdgeInsets() else { return }
-        let leftGap = min(native.left, max(0, left))
-        let rightGap = min(native.right, max(0, right))
-        guard leftGap > 0 || rightGap > 0 else { return }
-        let width = native.width - leftGap - rightGap
-        let bounds = CGRect(x: leftGap, y: 0, width: width, height: 0)
-        measureSection(Measurement(column: source, expanded: true, bounds: bounds), width: native.width)
+        let width = native?.width ?? column.width
+        let missing = max(0, width - sample.bounds.width)
+        let left = min(missing, native?.left ?? missing, max(0, sample.bounds.minX))
+        let right = min(missing, native?.right ?? missing, max(0, width - sample.bounds.maxX))
+        let gap = Self.horizontalInsets(left: -left, right: -right, direction: column.direction)
+        if native == nil {
+            sectionPadding = gap
+        } else {
+            sectionPadding.leading = min(sectionPadding.leading, gap.leading)
+            sectionPadding.trailing = min(sectionPadding.trailing, gap.trailing)
+        }
     }
 
-    mutating func measureSection(_ sample: Measurement, width: CGFloat? = nil) {
-        guard let column, sample.column == column, expanded, sample.expanded,
-              sample.bounds.size.width > 0 else { return }
-        let fullWidth = width ?? column.width
-        let missingWidth = max(0, fullWidth - sample.bounds.width)
-        let left = -min(missingWidth, max(0, sample.bounds.minX))
-        let right = -min(missingWidth, max(0, fullWidth - sample.bounds.maxX))
-        sectionPadding = Self.horizontalInsets(left: left, right: right, direction: column.direction)
+    mutating func measureContent(
+        adjustedLeft: CGFloat, adjustedRight: CGFloat, applied: EdgeInsets, in source: Column
+    ) {
+        guard let nativeColumn, source == column, expanded, applied == scrollMargins else { return }
+        let required = Self.horizontalInsets(left: nativeColumn.left, right: nativeColumn.right, direction: source.direction)
+        let effective = Self.horizontalInsets(left: adjustedLeft, right: adjustedRight, direction: source.direction)
+        let inheritedLeading = max(0, effective.leading - applied.leading)
+        let inheritedTrailing = max(0, effective.trailing - applied.trailing)
+        scrollMargins.leading = max(0, required.leading - inheritedLeading)
+        scrollMargins.trailing = max(0, required.trailing - inheritedTrailing)
     }
 
     mutating func measure(_ sample: Measurement) {

@@ -3,6 +3,7 @@ import UIKit
 
 struct iOSFilterSectionProbe: UIViewRepresentable {
     let column: iOSFilterBarLayout.Column
+    let appliedMargins: EdgeInsets
     @Binding var layout: iOSFilterBarLayout
 
     final class Marker: UIView {
@@ -44,13 +45,18 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
                     guard let scroller, scroller.window === window, list.window === window,
                           scroller.bounds.width > 0, list.bounds.width > 0 else { return }
                     let frame = scroller.convert(scroller.bounds, to: list)
-                    let sample = iOSFilterBarLayout.NativeColumn(
+                    let native = iOSFilterBarLayout.NativeColumn(
                         width: list.bounds.width, left: list.safeAreaInsets.left, right: list.safeAreaInsets.right
                     )
-                    let left = frame.minX - list.bounds.minX
-                    let right = list.bounds.maxX - frame.maxX
+                    let bounds = CGRect(x: frame.minX - list.bounds.minX, y: 0, width: frame.width, height: 0)
+                    let sample = iOSFilterBarLayout.Measurement(column: probe.column, expanded: true, bounds: bounds)
+                    let adjusted = scroller.adjustedContentInset
                     var next = probe.layout
-                    next.measureNativeSection(sample, left: left, right: right, in: probe.column)
+                    next.measureSection(sample, native: native)
+                    next.measureContent(
+                        adjustedLeft: adjusted.left, adjustedRight: adjusted.right,
+                        applied: probe.appliedMargins, in: probe.column
+                    )
                     if next != probe.layout { probe.layout = next }
                     return
                 }

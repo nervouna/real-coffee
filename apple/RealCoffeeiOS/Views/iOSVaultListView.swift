@@ -322,6 +322,9 @@ struct iOSVaultListView: View {
                 .onChange(of: filterBar.viewport, initial: true) { _, _ in
                     revealSelectedChip(proxy)
                 }
+                .onChange(of: filterBar.scrollMargins) {
+                    revealSelectedChip(proxy)
+                }
                 .onChange(of: filterBar.column) {
                     if #unavailable(iOS 26.0) { revealSelectedChip(proxy) }
                 }
@@ -393,7 +396,7 @@ struct iOSVaultListView: View {
             .padding(margins ?? EdgeInsets())
             .background {
                 if #available(iOS 26.0, *), let column = filterBar.column, filterBar.expanded {
-                    iOSFilterSectionProbe(column: column, layout: $filterBar)
+                    iOSFilterSectionProbe(column: column, appliedMargins: filterBar.scrollMargins, layout: $filterBar)
                         .containerRelativeFrame(.horizontal)
                         .allowsHitTesting(false)
                 }
@@ -407,7 +410,7 @@ struct iOSVaultListView: View {
             }
             #endif
         }
-        .contentMargins(.horizontal, 0, for: .scrollContent)
+        .contentMargins(.horizontal, filterBar.scrollMargins, for: .scrollContent)
         .measuringFilterInsets($filterBar)
         .accessibilityIdentifier("categoryFilterBar")
         #if DEBUG
