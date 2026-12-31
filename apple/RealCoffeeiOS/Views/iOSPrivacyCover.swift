@@ -2,11 +2,13 @@ import SwiftUI
 import UIKit
 
 struct PrivacyCoverView: View {
+    @ScaledMetric(relativeTo: .title) private var symbolSize = iOSLayout.privacySymbolSize
+
     var body: some View {
         ZStack {
             Color(uiColor: .systemBackground)
             Image(systemName: "cup.and.saucer.fill")
-                .font(.system(size: 56))
+                .font(.system(size: symbolSize))
                 .foregroundStyle(.tint)
         }
         .ignoresSafeArea()

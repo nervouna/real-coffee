@@ -6,6 +6,7 @@ struct iOSLockView: View {
     @Bindable var store: VaultStore
     @Bindable var authViewModel: AuthViewModel
     let lifecycleCoordinator: iOSAppLifecycleCoordinator
+    @ScaledMetric(relativeTo: .title) private var symbolSize = iOSLayout.lockSymbolSize
     @State private var isConfirmingSignOut = false
     @State private var isSubmittingPassword = false
 
@@ -31,24 +32,24 @@ struct iOSLockView: View {
         NavigationStack {
             Form {
                 Section {
-                    VStack(spacing: 8) {
+                    VStack(spacing: iOSLayout.controlGap) {
                         Image(systemName: "lock.shield.fill")
-                            .font(.system(size: 48))
+                            .font(.system(size: symbolSize))
                             .foregroundStyle(.tint)
                         Text("Vault Locked")
-                            .font(.title.weight(.semibold))
+                            .font(iOSLayout.entryTitle)
                         if let email = store.email {
                             Text(email)
-                                .font(.subheadline.weight(.medium))
+                                .font(iOSLayout.statusFont)
                         }
                         if let baseUrl = store.baseUrl {
                             Text(baseUrl)
-                                .font(.caption)
+                                .font(iOSLayout.statusCaption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, iOSLayout.controlGap)
                     .listRowBackground(Color.clear)
                 }
 
@@ -82,7 +83,7 @@ struct iOSLockView: View {
                     }
 
                     Button(action: submitPassword) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: iOSLayout.controlGap) {
                             Spacer()
                             if authViewModel.isLoading {
                                 ProgressView()
