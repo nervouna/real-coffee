@@ -91,6 +91,7 @@ final class VaultFolderForm: Identifiable {
         case create
         case rename(VaultFolderTarget)
         case move(VaultMenuTarget)
+        case moveSelection(VaultBatchTarget)
     }
 
     let id = UUID()
@@ -113,6 +114,8 @@ final class VaultFolderForm: Identifiable {
         case .create: "Create"
         case .rename: "Rename"
         case .move: "Create and Move"
+        case .moveSelection(let target):
+            target.count == 1 ? "Create and Move 1 Item" : "Create and Move \(target.count) Items"
         }
     }
 
@@ -136,7 +139,7 @@ extension VaultMenuContext {
         return true
     }
 
-    private var folderScope: VaultFolderScope {
+    var folderScope: VaultFolderScope {
         if let scope = state.folderScope, scope.isCurrent(in: store, model: model) { return scope }
         let scope = VaultFolderScope(self)
         state.folderScope = scope
@@ -189,6 +192,12 @@ extension VaultMenuContext {
         }
     }
 
+    func newFolder(moving selection: VaultBatchTarget) {
+        guard canManageFolders, selection.canMove, selection.scope === state.folderScope,
+              selection.isCurrent(in: store, model: model) else { return }
+        presentFolderForm(.moveSelection(selection))
+    }
+
     private func presentFolderForm(_ action: VaultFolderForm.Action) {
         state.folderForm = VaultFolderForm(scope: folderScope, action: action)
         model.isNewFolderSheetPresented = true
@@ -201,6 +210,8 @@ extension VaultMenuContext {
         case .create: return form
         case .rename(let target): return target.isCurrent(in: store, model: model) ? form : nil
         case .move(let item): return resolve(item) != nil ? form : nil
+        case .moveSelection(let selection):
+            return state.writing || selection.isCurrent(in: store, model: model) ? form : nil
         }
     }
 
@@ -231,6 +242,8 @@ extension VaultMenuContext {
                 cancel(form)
             }
             guard !Task.isCancelled, accepts(form) else { return }
+            if case .moveSelection(let selection) = form.action,
+               !selection.isCurrent(in: store, model: model) { return }
             model.errorMessage = nil
             do {
                 if case .rename(let target) = form.action {
@@ -257,6 +270,10 @@ extension VaultMenuContext {
                         return
                     }
                     await moveItem(target, to: folder.id, createdFolder: true)
+                } else if case .moveSelection(let selection) = form.action {
+                    guard let choice = store.folderChoice(id: folder.id) else { return }
+                    let destination = VaultFolderTarget(choice: choice, scope: form.scope)
+                    await moveSelection(selection, to: destination) { accepts(form) }
                 } else {
                     guard !Task.isCancelled, accepts(form) else { return }
                     model.selectedItemId = nil

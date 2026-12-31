@@ -227,7 +227,7 @@ struct VaultMenuTarget: Equatable {
 
     @MainActor
     func isCurrent(in store: VaultStore, model: VaultSplitViewModel) -> Bool {
-        guard modelID == ObjectIdentifier(model), detailEpoch == model.detailRevealEpoch,
+        guard !model.listSelection.isMultiple, modelID == ObjectIdentifier(model), detailEpoch == model.detailRevealEpoch,
               section == model.selectedSection, listRevision == model.listRevision, store.itemVersion(for: id) == version
         else { return false }
         return !canDeletePermanently || store.confirmedTrashGeneration(for: version) != nil
@@ -264,6 +264,7 @@ struct VaultMenuPrompt: Equatable {
     enum Action: Equatable {
         case signOut
         case trash(VaultMenuTarget)
+        case trashSelection(VaultBatchTarget)
         case delete(VaultMenuTarget)
         case deleteFolder(VaultFolderTarget, VaultStore.FolderMembership)
     }
@@ -286,6 +287,8 @@ struct VaultMenuPrompt: Equatable {
             return true
         case .trash(let target), .delete(let target):
             return target.isCurrent(in: store, model: model)
+        case .trashSelection(let target):
+            return target.isCurrent(in: store, model: model) && target.changes(for: .trash).count == target.count
         case .deleteFolder(let target, let members):
             return target.isCurrent(in: store, model: model) && store.hasCurrentMembers(members, ofFolder: target.choice.id)
         }
@@ -309,8 +312,10 @@ final class VaultMenuState {
     var copyNotice: CopyNotice?
     let marker = VaultImportMarker(frame: .zero)
     fileprivate var staged: VaultMenuPrompt?
-    fileprivate var latest: UUID?
-    fileprivate var approved: UUID?
+    fileprivate(set) var latest: UUID?
+    fileprivate(set) var approved: UUID?
+    var batchFailure: (version: VaultStore.ItemVersion, message: String)?
+    var batchProgress: (version: VaultStore.ItemVersion, index: Int, total: Int)?
     var writing = false
     fileprivate var commandWindowFocused = false
     @ObservationIgnored var folderScope: VaultFolderScope?
@@ -588,13 +593,13 @@ struct VaultMenuContext {
     }
 
     private func visibleItem(for version: VaultStore.ItemVersion) -> FfiVaultItem? {
-        let id = version.itemId
-        guard current, store.itemVersion(for: id) == version, let item = store.publishedItem(for: id),
-              model.matchesSection(item, section: model.selectedSection, store: store) else { return nil }
-        if model.searchQuery.isEmpty {
-            return model.selectedSection == .watchtower ? nil : item
-        }
-        guard model.filteredItems(in: store).contains(where: { $0.id.utf8.elementsEqual(id.utf8) }) else { return nil }
+        guard current, model.containsRows([version], in: store) else { return nil }
+        return store.publishedItem(for: version.itemId)
+    }
+
+    var visibleDetail: FfiVaultItem? {
+        guard current, let item = model.selectedItem(in: store), let version = store.itemVersion(for: item.id),
+              model.containsRows([version], in: store) else { return nil }
         return item
     }
 
@@ -604,7 +609,8 @@ struct VaultMenuContext {
     }
 
     func target(id: String?) -> VaultMenuTarget? {
-        guard let id, let version = store.itemVersion(for: id), let item = visibleItem(for: version) else { return nil }
+        guard !model.listSelection.isMultiple, let id, let version = store.itemVersion(for: id),
+              let item = visibleItem(for: version) else { return nil }
         return makeTarget(item, version: version)
     }
 
@@ -693,7 +699,8 @@ struct VaultMenuContext {
         open: (@MainActor (URL) -> Void)? = nil
     ) -> Task<Void, Never>? {
         guard isAvailable, target.permits(action), let item = resolve(target) else { return nil }
-        if let event, event.type == .keyDown, action == .edit || action == .duplicate || action == .website {
+        if let event, event.type == .keyDown,
+           action == .edit || action == .duplicate || action == .website || action == .trash {
             let window = state.marker.window
             guard !event.isARepeat, window == nil || event.windowNumber == 0 || event.windowNumber == window?.windowNumber,
                   model.selectedItemId?.utf8.elementsEqual(target.id.utf8) == true,
@@ -788,6 +795,11 @@ struct VaultMenuContext {
         request(.signOut)
     }
 
+    func requestSelectionTrash(_ target: VaultBatchTarget) {
+        guard canApplyBatch(.trash, to: target) else { return }
+        request(.trashSelection(target))
+    }
+
     private func request(_ action: VaultMenuPrompt.Action) {
         let prompt = VaultMenuPrompt(action: action, session: session, store: store, model: model)
         state.latest = prompt.id
@@ -802,6 +814,8 @@ struct VaultMenuContext {
             return "Sign out of this account?"
         case .trash(let target):
             return resolve(target).map { "Move \"\($0.name)\" to Trash?" }
+        case .trashSelection(let target):
+            return target.count == 1 ? "Move 1 item to Trash?" : "Move \(target.count) items to Trash?"
         case .delete(let target):
             return resolve(target).map { "Permanently delete \"\($0.name)\"?" }
         case .deleteFolder(let target, _):
@@ -831,7 +845,8 @@ struct VaultMenuContext {
             return nil
         }
         guard hasFocus() else { return nil }
-        cancel(prompt)
+        state.staged = nil
+        defer { state.approved = nil }
         guard isAvailable else { return nil }
         switch prompt.action {
         case .signOut:
@@ -847,6 +862,8 @@ struct VaultMenuContext {
             }
         case .deleteFolder:
             return deleteFolder(prompt)
+        case .trashSelection(let target):
+            return submitBatch(.trash, on: target, confirmation: prompt)
         case .trash(let target), .delete(let target):
             return model.dispatchRemoval(of: target.version, store: store, permanent: target.inTrash) {
                 state.latest == prompt.id && isAvailable && resolve(target) != nil
