@@ -19,26 +19,74 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         var layout = iOSFilterBarLayout()
         let column = CGRect(x: gutter, y: 75, width: columnWidth, height: 48)
         let card = column.insetBy(dx: cardInset, dy: 0)
-        layout.measure(column, expanded: true)
+        let space = iOSFilterBarLayout.Column(
+            width: columnWidth, leading: gutter, trailing: 0, direction: direction,
+            sizeClass: gutter > 0 ? .regular : .compact
+        )
+        layout.updateColumn(space)
+        layout.measure(.init(column: space, expanded: true, bounds: column))
         XCTAssertNil(layout.viewport)
-        layout.measure(card, expanded: false)
+        layout.measure(.init(column: space, expanded: false, bounds: card))
         XCTAssertTrue(layout.expanded)
-        XCTAssertNil(layout.margins(for: direction))
-        layout.measure(column, expanded: false)
+        XCTAssertNil(layout.margins)
+        layout.measure(.init(column: space, expanded: false, bounds: column))
         let safe = EdgeInsets(top: 0, leading: gutter, bottom: 0, trailing: 0)
         let viewport = iOSFilterBarLayout.horizontalBounds(column, safeArea: safe, direction: direction)
-        layout.measure(viewport, expanded: true)
-        let margins = try XCTUnwrap(layout.margins(for: direction))
+        layout.measure(.init(column: space, expanded: true, bounds: viewport))
+        let margins = try XCTUnwrap(layout.margins)
         XCTAssertEqual(margins.leading, cardInset - gutter)
         XCTAssertEqual(margins.trailing, cardInset)
         let left = direction == .rightToLeft ? margins.trailing : margins.leading
         let right = direction == .rightToLeft ? margins.leading : margins.trailing
         XCTAssertEqual(viewport.minX + left + iOSLayout.contentInset, card.minX + 16, accuracy: 1)
         XCTAssertEqual(viewport.maxX - right - iOSLayout.contentInset, card.maxX - 16, accuracy: 1)
-        layout.measure(column, expanded: true)
-        let updated = try XCTUnwrap(layout.margins(for: direction))
+        layout.measure(.init(column: space, expanded: true, bounds: column))
+        let updated = try XCTUnwrap(layout.margins)
         XCTAssertEqual(updated.leading, cardInset)
         XCTAssertEqual(updated.trailing, cardInset)
+    }
+
+    func testReplacingTheColumnDiscardsStaleMeasurementsEvenAtTheSameWidth() throws {
+        typealias Column = iOSFilterBarLayout.Column
+        let phone = Column(width: 402, leading: 0, trailing: 0, direction: .leftToRight, sizeClass: .compact)
+        let tablet = Column(width: 384, leading: 10, trailing: 0, direction: .leftToRight, sizeClass: .regular)
+        let phoneCard = CGRect(x: 16, y: 0, width: 370, height: 0)
+        let phoneViewport = CGRect(x: 0, y: 0, width: 402, height: 0)
+        let tabletCard = CGRect(x: 26, y: 0, width: 342, height: 0)
+        let tabletViewport = CGRect(x: 10, y: 0, width: 374, height: 0)
+        var layout = iOSFilterBarLayout()
+        layout.updateColumn(phone)
+        layout.measure(.init(column: phone, expanded: false, bounds: phoneCard))
+        layout.measure(.init(column: phone, expanded: true, bounds: phoneViewport))
+        XCTAssertNotNil(layout.margins)
+        layout.invalidateIfNeeded(sizeClass: .regular, direction: .leftToRight)
+        XCTAssertNil(layout.margins)
+        layout.updateColumn(tablet)
+        layout.measure(.init(column: phone, expanded: false, bounds: phoneCard))
+        XCTAssertFalse(layout.expanded)
+        layout.measure(.init(column: tablet, expanded: false, bounds: tabletCard))
+        layout.measure(.init(column: phone, expanded: true, bounds: phoneViewport))
+        XCTAssertNil(layout.viewport)
+        layout.measure(.init(column: tablet, expanded: true, bounds: tabletViewport))
+        layout.updateColumn(tablet)
+        let margins = try XCTUnwrap(layout.margins)
+        XCTAssertEqual(tabletViewport.minX + margins.leading + iOSLayout.contentInset, 42, accuracy: 1)
+        XCTAssertEqual(tabletViewport.maxX - margins.trailing - iOSLayout.contentInset, 352, accuracy: 1)
+        for changed in [
+            Column(width: 402, leading: 10, trailing: 0, direction: .leftToRight, sizeClass: .regular),
+            Column(width: 384, leading: 10, trailing: 0, direction: .leftToRight, sizeClass: .compact),
+            Column(width: 384, leading: 0, trailing: 0, direction: .leftToRight, sizeClass: .regular),
+            Column(width: 384, leading: 10, trailing: 8, direction: .leftToRight, sizeClass: .regular),
+            Column(width: 384, leading: 10, trailing: 0, direction: .rightToLeft, sizeClass: .regular),
+        ] {
+            var resized = layout
+            resized.updateColumn(changed)
+            XCTAssertFalse(resized.expanded)
+            XCTAssertNil(resized.viewport)
+            XCTAssertNil(resized.margins)
+        }
+        layout.invalidateIfNeeded(sizeClass: .regular, direction: .rightToLeft)
+        XCTAssertFalse(layout.expanded)
     }
 
     @MainActor
@@ -70,14 +118,16 @@ final class iOSFilterBarLayoutTests: XCTestCase {
             window.rootViewController = nil
         }
         let model = VaultSplitViewModel(userDefaults: harness.userDefaults)
+        @Bindable var tab = FilterTestTab()
         let vault = iOSVaultListView(
             store: store, splitViewModel: model, clipboardBanner: ClipboardBannerController(),
             lifecycleCoordinator: iOSAppLifecycleCoordinator(store: store, userDefaults: harness.userDefaults),
-            selectedTab: .constant(.vault)
+            selectedTab: $tab.selection
         )
         let root = UIViewController()
         let host = UIHostingController(rootView: vault)
         window.rootViewController = root
+        host.traitOverrides.horizontalSizeClass = .compact
         root.addChild(host)
         root.view.addSubview(host.view)
         host.didMove(toParent: root)
@@ -93,39 +143,96 @@ final class iOSFilterBarLayoutTests: XCTestCase {
             window.overrideUserInterfaceStyle = style
             host.view.frame = window.bounds
             model.searchQuery = ""
+            var previous: Placement?
             for (section, rows) in counts {
                 model.selectVaultSection(section, store: store)
                 XCTAssertEqual(model.selectedSection, section)
                 XCTAssertEqual(model.count(for: section, in: store), rows)
-                try await checkSelection(in: window, column: host.view.frame, section: section, rows: rows)
+                previous = try await checkSelection(
+                    in: window, host: host, section: section, rows: rows, after: previous
+                )
             }
 
             host.view.frame = window.bounds.insetBy(dx: 10, dy: 0)
             model.searchQuery = "Northwind"
-            try await checkSelection(in: window, column: host.view.frame, section: .trash, rows: 1)
+            try await checkSelection(in: window, host: host, section: .trash, rows: 1)
             model.selectVaultSection(.allItems, store: store)
-            try await checkSelection(in: window, column: host.view.frame, section: .allItems, rows: 1)
+            try await checkSelection(in: window, host: host, section: .allItems, rows: 1)
             XCTAssertEqual(model.filteredItems(in: store).map(\.id), ["long"])
             XCTAssertEqual(model.count(for: .allItems, in: store), 11)
         }
+
+        model.searchQuery = ""
+        host.view.frame = window.bounds
+        let original = try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
+        host.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        let inset = try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
+        XCTAssertGreaterThan(inset.card.minX, original.card.minX)
+        XCTAssertLessThan(inset.card.maxX, original.card.maxX)
+        XCTAssertGreaterThanOrEqual(host.view.safeAreaInsets.left, 10)
+        XCTAssertGreaterThanOrEqual(host.view.safeAreaInsets.right, 10)
+        model.selectVaultSection(.trash, store: store)
+        try await checkSelection(in: window, host: host, section: .trash, rows: 1)
+        host.additionalSafeAreaInsets = .zero
+
+        tab.selection = .settings
+        host.view.frame = CGRect(x: 0, y: 0, width: 1032, height: window.bounds.height)
+        host.traitOverrides.horizontalSizeClass = .regular
+        try await checkSelection(in: window, host: host, section: .trash, rows: 1)
+        tab.selection = .vault
+        model.selectVaultSection(.allItems, store: store)
+        try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
+        host.traitOverrides.horizontalSizeClass = .compact
+        host.view.frame = window.bounds
+        try await checkSelection(in: window, host: host, section: .allItems, rows: 11)
     }
 
     @MainActor
+    private func columnFrame(
+        of list: UICollectionView, host: UIViewController, window: UIWindow
+    ) -> CGRect? {
+        if host.traitOverrides.horizontalSizeClass == .compact {
+            return host.view.convert(host.view.bounds, to: window)
+        }
+        var responder: UIResponder? = list
+        while let current = responder {
+            responder = current.next
+            guard let split = current as? UISplitViewController, !split.isCollapsed else { continue }
+            let controller = split.style == .unspecified ? split.viewControllers.first : split.viewController(for: .primary)
+            guard let primary = controller?.viewIfLoaded, list.isDescendant(of: primary) else { return nil }
+            let frame = primary.convert(primary.bounds, to: window)
+            let column = frame.intersection(split.view.convert(split.view.bounds, to: window))
+            guard (320...490).contains(column.width) else { return nil }
+            return column
+        }
+        return nil
+    }
+
+    private struct Placement {
+        let card: CGRect
+        let contentEnd: CGFloat
+    }
+
+    @MainActor
+    @discardableResult
     private func checkSelection(
-        in window: UIWindow, column: CGRect, section: VaultSidebarSection, rows: Int
-    ) async throws {
+        in window: UIWindow, host: UIViewController, section: VaultSidebarSection, rows: Int,
+        after preceding: Placement? = nil, line: UInt = #line
+    ) async throws -> Placement {
         var previous: ClosedRange<CGFloat>?
         let deadline = ContinuousClock.now + .seconds(4)
         repeat {
             try await Task.sleep(for: .milliseconds(75))
             window.layoutIfNeeded()
-            guard let list = descendant(UICollectionView.self, in: window),
-                  list.traitCollection.userInterfaceStyle == window.overrideUserInterfaceStyle else { continue }
+            guard let list = descendant(UICollectionView.self, in: host.view, matching: { $0.bounds.height > 300 }),
+                  list.traitCollection.userInterfaceStyle == window.overrideUserInterfaceStyle,
+                  let column = columnFrame(of: list, host: host, window: window) else { continue }
             let sections = (0..<list.numberOfSections).filter { list.numberOfItems(inSection: $0) > 0 }
             guard sections.count == 2, list.numberOfItems(inSection: sections[1]) == rows,
                   let filter = list.cellForItem(at: IndexPath(item: 0, section: sections[0])),
-                  let scroller = descendant(UIScrollView.self, in: filter),
-                  scroller.contentSize.width > scroller.bounds.width,
+                  let scroller = descendant(UIScrollView.self, in: filter, matching: {
+                      $0.contentSize.width > $0.bounds.width
+                  }),
                   let item = list.cellForItem(at: IndexPath(item: 0, section: sections[1]))
             else { continue }
             let card = item.convert(item.bounds, to: window)
@@ -141,17 +248,20 @@ final class iOSFilterBarLayoutTests: XCTestCase {
             guard range == previous, range.lowerBound > bar.minX, range.upperBound < bar.maxX else { continue }
             if section == .allItems, abs(range.lowerBound - card.minX - 16) > 1 { continue }
             if section == .trash, abs(card.maxX - range.upperBound - 16) > 1 { continue }
-            return
+            let offset = scroller.contentOffset.x - bar.minX
+            if let preceding, abs(range.lowerBound + offset - preceding.contentEnd - 8) > 1 { continue }
+            return Placement(card: card, contentEnd: range.upperBound + offset)
         } while ContinuousClock.now < deadline
-        XCTFail("Selected chip did not settle inside its column for \(section)")
+        XCTFail("Selected chip did not settle inside its column for \(section)", file: #filePath, line: line)
         throw CancellationError()
     }
 
     @MainActor
-    private func descendant<T: UIView>(_ type: T.Type, in view: UIView) -> T? {
-        if let target = view as? T { return target }
+    private func descendant<T: UIView>(_ type: T.Type, in view: UIView, matching: (T) -> Bool) -> T? {
+        guard !view.isHidden, view.alpha > 0 else { return nil }
+        if let target = view as? T, matching(target) { return target }
         for child in view.subviews {
-            if let target = descendant(type, in: child) { return target }
+            if let target = descendant(type, in: child, matching: matching) { return target }
         }
         return nil
     }
@@ -175,4 +285,10 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         guard let first = blue.first, let last = blue.last else { return nil }
         return (strip.minX + CGFloat(first) / image.scale)...(strip.minX + CGFloat(last + 1) / image.scale)
     }
+}
+
+@MainActor
+@Observable
+private final class FilterTestTab {
+    var selection: iOSTab = .vault
 }

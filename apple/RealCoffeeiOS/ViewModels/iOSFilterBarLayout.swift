@@ -1,6 +1,21 @@
 import SwiftUI
 
 struct iOSFilterBarLayout {
+    struct Column: Equatable, Sendable {
+        let width: CGFloat
+        let leading: CGFloat
+        let trailing: CGFloat
+        let direction: LayoutDirection
+        let sizeClass: UserInterfaceSizeClass?
+    }
+
+    struct Measurement: Equatable, Sendable {
+        let column: Column
+        let expanded: Bool
+        let bounds: CGRect
+    }
+
+    private(set) var column: Column?
     private var card: CGRect?
     private(set) var viewport: CGRect?
 
@@ -12,20 +27,32 @@ struct iOSFilterBarLayout {
         return CGRect(x: frame.minX + left, y: 0, width: width, height: 0)
     }
 
-    mutating func measure(_ frame: CGRect, expanded: Bool) {
-        guard expanded == self.expanded, frame.size.width > 0 else { return }
+    mutating func invalidateIfNeeded(sizeClass: UserInterfaceSizeClass?, direction: LayoutDirection) {
+        guard let column, column.sizeClass != sizeClass || column.direction != direction else { return }
+        self = iOSFilterBarLayout()
+    }
+
+    mutating func updateColumn(_ next: Column) {
+        guard next != column else { return }
+        column = next
+        card = nil
+        viewport = nil
+    }
+
+    mutating func measure(_ sample: Measurement) {
+        guard sample.column == column, sample.expanded == expanded, sample.bounds.size.width > 0 else { return }
         if expanded {
-            viewport = frame
+            viewport = sample.bounds
         } else {
-            card = frame
+            card = sample.bounds
         }
     }
 
-    func margins(for direction: LayoutDirection) -> EdgeInsets? {
-        guard let card, let viewport else { return nil }
+    var margins: EdgeInsets? {
+        guard let column, let card, let viewport else { return nil }
         let left = max(0, card.minX - viewport.minX)
         let right = max(0, viewport.maxX - card.maxX)
-        if direction == .rightToLeft {
+        if column.direction == .rightToLeft {
             return EdgeInsets(top: 0, leading: right, bottom: 0, trailing: left)
         }
         return EdgeInsets(top: 0, leading: left, bottom: 0, trailing: right)

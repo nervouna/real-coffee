@@ -116,7 +116,11 @@ struct iOSVaultListView: View {
             .onChange(of: splitViewModel.visibleVaultItemId, initial: true) {
                 splitViewModel.closeExpiredVaultItem(store: store)
             }
+            .onChange(of: layoutDirection) {
+                filterBar.invalidateIfNeeded(sizeClass: horizontalSizeClass, direction: layoutDirection)
+            }
             .onChange(of: horizontalSizeClass) {
+                filterBar.invalidateIfNeeded(sizeClass: horizontalSizeClass, direction: layoutDirection)
                 guard selectedTab == .vault else { return }
                 cancelPendingInput()
                 if splitViewModel.presentedEditorMode == nil, let id = splitViewModel.openVaultItemId {
@@ -188,7 +192,7 @@ struct iOSVaultListView: View {
         return List(selection: selection) {
             Section {
                 categoryFilterBar
-                    .measuringFilterBar($filterBar, direction: layoutDirection)
+                    .measuringFilterBar($filterBar)
                     .listRowInsets(EdgeInsets(
                         top: iOSLayout.chipRowInset, leading: 0, bottom: iOSLayout.chipRowInset, trailing: 0
                     ))
@@ -254,7 +258,14 @@ struct iOSVaultListView: View {
         .listStyle(.insetGrouped)
         .onAppear { listAppearances += 1 }
         .coordinateSpace(.named(Self.listSpace))
-        .resettingFilterBar($filterBar)
+        .onGeometryChange(for: iOSFilterBarLayout.Column.self) { [layoutDirection, horizontalSizeClass] proxy in
+            iOSFilterBarLayout.Column(
+                width: proxy.size.width, leading: proxy.safeAreaInsets.leading, trailing: proxy.safeAreaInsets.trailing,
+                direction: layoutDirection, sizeClass: horizontalSizeClass
+            )
+        } action: { column in
+            filterBar.updateColumn(column)
+        }
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .list)
         .modifier(PermanentDeletionDialog(deletion: deletion, store: store, splitViewModel: splitViewModel))
         .navigationTitle("Vault")
@@ -311,6 +322,9 @@ struct iOSVaultListView: View {
                 .onChange(of: filterBar.viewport, initial: true) { _, _ in
                     revealSelectedChip(proxy)
                 }
+                .onChange(of: filterBar.column) {
+                    if #unavailable(iOS 26.0) { revealSelectedChip(proxy) }
+                }
                 .onChange(of: splitViewModel.selectedSection) { _, _ in
                     revealSelectedChip(proxy)
                 }
@@ -339,7 +353,7 @@ struct iOSVaultListView: View {
     }
 
     private var categoryChipScroller: some View {
-        let margins = filterBar.margins(for: layoutDirection)
+        let margins = filterBar.margins
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: iOSLayout.controlGap) {
                 ForEach(visibleChips) { chip in
@@ -672,28 +686,16 @@ private extension View {
     }
 
     @ViewBuilder
-    func measuringFilterBar(_ layout: Binding<iOSFilterBarLayout>, direction: LayoutDirection) -> some View {
-        if #available(iOS 26.0, *) {
+    func measuringFilterBar(_ layout: Binding<iOSFilterBarLayout>) -> some View {
+        if #available(iOS 26.0, *), let column = layout.wrappedValue.column {
             let expanded = layout.wrappedValue.expanded
-            self.onGeometryChange(for: CGRect.self) { proxy in
+            self.onGeometryChange(for: iOSFilterBarLayout.Measurement.self) { proxy in
                 let frame = proxy.frame(in: .named(iOSVaultListView.listSpace))
                 let safe = expanded ? proxy.safeAreaInsets : EdgeInsets()
-                return iOSFilterBarLayout.horizontalBounds(frame, safeArea: safe, direction: direction)
-            } action: { bounds in
-                layout.wrappedValue.measure(bounds, expanded: expanded)
-            }
-        } else {
-            self
-        }
-    }
-
-    @ViewBuilder
-    func resettingFilterBar(_ layout: Binding<iOSFilterBarLayout>) -> some View {
-        if #available(iOS 26.0, *) {
-            self.onGeometryChange(for: CGFloat.self) {
-                $0.size.width
-            } action: { previous, current in
-                if previous > 0, previous != current { layout.wrappedValue = iOSFilterBarLayout() }
+                let bounds = iOSFilterBarLayout.horizontalBounds(frame, safeArea: safe, direction: column.direction)
+                return iOSFilterBarLayout.Measurement(column: column, expanded: expanded, bounds: bounds)
+            } action: { sample in
+                layout.wrappedValue.measure(sample)
             }
         } else {
             self
