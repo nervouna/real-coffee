@@ -523,33 +523,30 @@ struct VaultItemList: View {
             if let menu, menu.store === store, menu.model === splitViewModel {
                 vaultList(menu, groups: groups)
             } else if menu == nil {
-                List(selection: $splitViewModel.selectedItemId) {
-                    contents(groups, row: row)
+                if let groups {
+                    List(selection: $splitViewModel.selectedItemId) {
+                        groupedRows(groups, row: row)
+                    }
+                } else {
+                    List(displayed, id: \.id, selection: $splitViewModel.selectedItemId) { row($0) }
                 }
             }
         }
-        .id(groups != nil)
         .listStyle(.inset)
         .onChange(of: splitViewModel.listSelection) { _, _ in
             store.recordUserActivity()
         }
     }
 
-    @ViewBuilder
-    private func contents<Row: View>(
-        _ groups: [VaultItemGroup]?, row: @escaping (FfiVaultItem) -> Row
+    private func groupedRows<Row: View>(
+        _ groups: [VaultItemGroup], row: @escaping (FfiVaultItem) -> Row
     ) -> some View {
-        if let groups {
-            ForEach(groups) { group in
-                Section {
-                    ForEach(group.items, id: \.id, content: row)
-                } header: {
-                    NativeLabel(text: group.title, style: .subheadline, weight: .semibold, secondary: true)
-                        .selectionDisabled()
-                }
-            }
-        } else {
-            ForEach(displayed, id: \.id, content: row)
+        ForEach(groups) { group in
+            NativeLabel(text: group.title, style: .subheadline, weight: .semibold, secondary: true)
+                .padding(.vertical, 4)
+                .accessibilityAddTraits(.isHeader)
+                .selectionDisabled()
+            ForEach(group.items, id: \.id, content: row)
         }
     }
 
@@ -561,39 +558,38 @@ struct VaultItemList: View {
             rows = displayed.map(\.id)
         }
         let viewport = splitViewModel.navigation.viewport
-        return ScrollViewReader { proxy in
-            List(selection: menu.itemSelection(for: displayed)) {
-                contents(groups) { item in
-                    row(item)
-                        .background {
-                            if menu.ownsSelection {
-                                VaultScrollMarker(viewport: viewport, rows: rows)
-                                    .allowsHitTesting(false)
-                                    .accessibilityHidden(true)
-                            }
-                        }
+        let selection = menu.itemSelection(for: displayed)
+        func markedRow(_ item: FfiVaultItem) -> some View {
+            row(item)
+                .background {
+                    if menu.ownsSelection {
+                        VaultScrollMarker(viewport: viewport, rows: rows)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
                 }
-            }
-            .contextMenu(forSelectionType: String.self) { ids in
-                if let batch = menu.batchTarget(for: ids) {
-                    VaultItemActions(menu: menu, target: nil, batch: batch, shortcuts: false)
-                } else if let target = menu.rowTarget(for: ids) {
-                    VaultItemActions(menu: menu, target: target, batch: nil, shortcuts: false)
+        }
+        return Group {
+            if let groups {
+                List(selection: selection) {
+                    groupedRows(groups, row: markedRow)
                 }
-            }
-            .disabled(menu.state.writing && splitViewModel.listSelection.isMultiple)
-            .onChange(of: splitViewModel.listSelection) { _, selection in
-                if selection.isMultiple { menu.state.copyNotice = nil }
-            }
-            .onChange(of: ObjectIdentifier(viewport), initial: true) {
-                guard menu.ownsSelection, viewport === splitViewModel.navigation.viewport,
-                      splitViewModel.navigation.isCurrent(in: store), !store.syncInProgress,
-                      let id = viewport.pending?.rowID, rows.contains(where: { $0?.utf8.elementsEqual(id.utf8) == true })
-                else { return }
-                proxy.scrollTo(id, anchor: .top)
+            } else {
+                List(displayed, id: \.id, selection: selection) { markedRow($0) }
             }
         }
         .id(splitViewModel.navigation.revision)
+        .contextMenu(forSelectionType: String.self) { ids in
+            if let batch = menu.batchTarget(for: ids) {
+                VaultItemActions(menu: menu, target: nil, batch: batch, shortcuts: false)
+            } else if let target = menu.rowTarget(for: ids) {
+                VaultItemActions(menu: menu, target: target, batch: nil, shortcuts: false)
+            }
+        }
+        .disabled(menu.state.writing && splitViewModel.listSelection.isMultiple)
+        .onChange(of: splitViewModel.listSelection) { _, selection in
+            if selection.isMultiple { menu.state.copyNotice = nil }
+        }
     }
 
     private func row(_ item: FfiVaultItem) -> some View {
