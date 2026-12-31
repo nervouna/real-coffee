@@ -11,6 +11,14 @@ enum CommandStep: String, CaseIterable, Codable {
     case passwordPage, usernamePage, pageCopied, dismissed
     case findFocused, filtered, selectAll, textProtected, cleared, locked
 
+    var rowTitle: String? {
+        switch self {
+        case .trashed, .backToFolder: "Trash"
+        case .trashOpened, .trashReopened: "w"
+        default: nil
+        }
+    }
+
     var usesMainWindow: Bool {
         switch self {
         case .contextualNote, .newFolder, .folderNamed, .folderLogin, .nameFocused, .draftNamed,
@@ -39,6 +47,13 @@ struct CommandReceipt: Codable {
     let main: Int
     let key: Int?
     let time: UInt64
+    var rowFrame: CGRect?
+
+    func matchesRow(_ candidate: CGRect) -> Bool {
+        guard let rowFrame, !rowFrame.isEmpty, !candidate.isEmpty else { return false }
+        return rowFrame.contains(CGPoint(x: candidate.midX, y: candidate.midY))
+            && candidate.contains(CGPoint(x: rowFrame.midX, y: rowFrame.midY))
+    }
 
     func isFresh(at now: UInt64) -> Bool {
         now >= time && now - time < 500_000_000

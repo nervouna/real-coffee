@@ -82,19 +82,17 @@ extension CommandFixture {
             promptWindow = key
             return true
         case .trashed:
-            guard hasEnabledRow("Trash", in: main) else { return false }
             return model.selectedSection == folder && selected == nil && model.filteredItems(in: store).isEmpty
         case .trashOpened, .trashSelected, .trashReopened, .trashReselected:
             guard model.selectedSection == .trash, model.filteredItems(in: store).map(\.id) == ["item-101"] else {
                 return false
             }
             if step == .trashOpened || step == .trashReopened {
-                return selected == nil && hasEnabledRow("w", in: main)
+                return selected == nil
             }
             guard selected == saved?.id, !(key.firstResponder is NSText) else { return false }
             return model.navigation.canMove(.back, model: model, in: store) && VaultCopyFocus.allows(key.firstResponder)
         case .backToFolder:
-            guard hasEnabledRow("Trash", in: main) else { return false }
             return model.selectedSection == folder && model.filteredItems(in: store).isEmpty
                 && model.navigation.canMove(.forward, model: model, in: store)
         case .restored, .detailsHidden:
@@ -138,20 +136,22 @@ extension CommandFixture {
         }
     }
 
-    private func hasEnabledRow(_ title: String, in window: NSWindow) -> Bool {
-        guard let content = window.contentView else { return false }
+    func enabledRowFrame(_ title: String, in window: NSWindow) -> CGRect? {
+        guard let content = window.contentView, let screen = NSScreen.screens.first else { return nil }
         var pending = [content]
-        var matches = 0
+        var frame: CGRect?
         while let view = pending.popLast() {
             guard !view.isHidden, !view.visibleRect.isEmpty else { continue }
             pending.append(contentsOf: view.subviews)
             guard let label = view as? NativeLabel.Field, label.stringValue == title,
                   let table = label.enclosingScrollView?.documentView as? NSTableView,
                   table.row(for: label) >= 0 else { continue }
-            guard label.isEnabled, table.isEnabled, label.window === window else { return false }
-            matches += 1
+            guard frame == nil, label.isEnabled, table.isEnabled, label.window === window else { return nil }
+            let rect = label.accessibilityFrame()
+            guard !rect.isEmpty, window.frame.contains(rect) else { return nil }
+            frame = CGRect(x: rect.minX, y: screen.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
         }
-        return matches == 1
+        return frame
     }
 
     private func hasTrashTitle(in view: NSView) -> Bool {

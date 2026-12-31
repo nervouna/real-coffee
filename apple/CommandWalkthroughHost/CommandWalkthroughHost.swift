@@ -201,6 +201,8 @@ final class CommandFixture: NSObject, NSApplicationDelegate {
             return
         }
         guard observed(step, main: main, key: key) else { return }
+        let rowFrame = step.rowTitle.flatMap { enabledRowFrame($0, in: main) }
+        guard step.rowTitle == nil || rowFrame != nil else { return }
         do {
             if step != current {
                 try run.record(step.rawValue)
@@ -209,7 +211,7 @@ final class CommandFixture: NSObject, NSApplicationDelegate {
             }
             let receipt = CommandReceipt(
                 request: request, process: front.processIdentifier, main: main.windowNumber, key: key.windowNumber,
-                time: DispatchTime.now().uptimeNanoseconds
+                time: DispatchTime.now().uptimeNanoseconds, rowFrame: rowFrame
             )
             try run.write(receipt, to: "receipt")
             lastRequest = request.id
