@@ -113,6 +113,51 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         XCTAssertEqual(layout.margins, expected)
     }
 
+    func testExpandedSectionExtendsOnlyTheScrollerAndKeepsBothRestingEdges() throws {
+        let card = CGRect(x: 26, y: 0, width: 354, height: 0)
+        let section = CGRect(x: 10, y: 0, width: 386, height: 0)
+        let full = CGRect(x: 0, y: 0, width: 402, height: 0)
+        for direction in [LayoutDirection.leftToRight, .rightToLeft] {
+            let leading: CGFloat = direction == .rightToLeft ? 6 : 10
+            let trailing: CGFloat = direction == .rightToLeft ? 10 : 6
+            let column = iOSFilterBarLayout.Column(
+                width: full.width, leading: leading, trailing: trailing, direction: direction, sizeClass: .compact
+            )
+            var layout = iOSFilterBarLayout()
+            layout.updateColumn(column)
+            let sample = iOSFilterBarLayout.Measurement(column: column, expanded: true, bounds: section)
+            layout.measureSection(sample)
+            XCTAssertEqual(layout.sectionPadding, EdgeInsets())
+            layout.measure(.init(column: column, expanded: false, bounds: card))
+            layout.measureSection(sample)
+            let padding = layout.sectionPadding
+            XCTAssertEqual(padding.leading, -leading)
+            XCTAssertEqual(padding.trailing, -trailing)
+            let left = direction == .rightToLeft ? padding.trailing : padding.leading
+            let right = direction == .rightToLeft ? padding.leading : padding.trailing
+            XCTAssertEqual(section.minX + left, full.minX, accuracy: 1)
+            XCTAssertEqual(section.maxX - right, full.maxX, accuracy: 1)
+            layout.measure(.init(column: column, expanded: true, bounds: full))
+            XCTAssertEqual(layout.sectionPadding, padding)
+            let raw = try XCTUnwrap(layout.margins)
+            XCTAssertEqual(raw.leading, 16 + leading)
+            XCTAssertEqual(raw.trailing, 16 + trailing)
+            layout.setContentInsets(EdgeInsets(top: 0, leading: leading, bottom: 0, trailing: trailing), in: column)
+            XCTAssertEqual(layout.viewport, section)
+            let margins = try XCTUnwrap(layout.margins)
+            XCTAssertEqual(margins.leading, 16)
+            XCTAssertEqual(margins.trailing, 16)
+            XCTAssertEqual(section.minX + margins.leading + iOSLayout.contentInset, card.minX + 16, accuracy: 1)
+            XCTAssertEqual(section.maxX - margins.trailing - iOSLayout.contentInset, card.maxX - 16, accuracy: 1)
+            layout.measureSection(.init(column: column, expanded: true, bounds: full))
+            XCTAssertEqual(layout.sectionPadding, EdgeInsets())
+            layout.measureSection(sample)
+            layout.updateColumn(.init(width: 384, leading: 0, trailing: 0, direction: direction, sizeClass: .regular))
+            layout.measureSection(sample)
+            XCTAssertEqual(layout.sectionPadding, EdgeInsets())
+        }
+    }
+
     @MainActor
     private func withMountedList(
         _ check: @MainActor (UIWindow, UIViewController, VaultSplitViewModel, VaultStore, FilterTestTab) async throws -> Void

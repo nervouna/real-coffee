@@ -693,12 +693,18 @@ private extension View {
     func measuringFilterBar(_ layout: Binding<iOSFilterBarLayout>) -> some View {
         if #available(iOS 26.0, *), let column = layout.wrappedValue.column {
             let expanded = layout.wrappedValue.expanded
-            self.onGeometryChange(for: iOSFilterBarLayout.Measurement.self) { proxy in
-                let frame = proxy.frame(in: .named(iOSVaultListView.listSpace))
+            let space = iOSVaultListView.listSpace
+            let measure: @Sendable (GeometryProxy) -> iOSFilterBarLayout.Measurement = { proxy in
+                let frame = proxy.frame(in: .named(space))
                 let bounds = CGRect(x: frame.minX, y: 0, width: frame.width, height: 0)
                 return iOSFilterBarLayout.Measurement(column: column, expanded: expanded, bounds: bounds)
-            } action: { sample in
+            }
+            self.onGeometryChange(for: iOSFilterBarLayout.Measurement.self, of: measure) { sample in
                 layout.wrappedValue.measure(sample)
+            }
+            .padding(layout.wrappedValue.sectionPadding)
+            .onGeometryChange(for: iOSFilterBarLayout.Measurement.self, of: measure) { sample in
+                layout.wrappedValue.measureSection(sample)
             }
         } else {
             self
