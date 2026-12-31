@@ -72,6 +72,76 @@ async fn requests(server: &MockServer) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn trash_membership_includes_unreadable_deleted_rows_but_no_active_rows() {
+    let server = MockServer::start().await;
+    let (engine, key) =
+        setup_synced_engine(&server, "all-trash@example.invalid", EPOCH_PASSWORD).await;
+    let epoch = engine.session_epoch().unwrap();
+    assert!(engine.trashed_item_ids(epoch).unwrap().is_empty());
+    let storage = engine.storage();
+    storage
+        .upsert_cipher(&corrupt_cipher("hidden-active", &key, false))
+        .unwrap();
+    storage
+        .upsert_cipher(&corrupt_cipher("hidden-trash", &key, true))
+        .unwrap();
+    storage.mark_cipher_deleted(CARD, DELETED).unwrap();
+    assert_eq!(sorted_ids(&engine.list_deleted_items().unwrap()), [CARD]);
+    assert_eq!(
+        engine.trashed_item_ids(epoch).unwrap(),
+        [CARD, "hidden-trash"]
+    );
+    storage.clear_cipher_deleted("hidden-trash").unwrap();
+    assert_eq!(engine.trashed_item_ids(epoch).unwrap(), [CARD]);
+    engine.lock().unwrap();
+    assert!(matches!(
+        engine.trashed_item_ids(epoch),
+        Err(CoreError::VaultLocked)
+    ));
+    engine
+        .unlock_with_password(&SecretString::new(EPOCH_PASSWORD))
+        .unwrap();
+    assert!(matches!(
+        engine.trashed_item_ids(epoch),
+        Err(CoreError::VaultLocked)
+    ));
+    let current = engine.session_epoch().unwrap();
+    assert_eq!(engine.trashed_item_ids(current).unwrap(), [CARD]);
+    engine.sign_out().unwrap();
+    assert!(matches!(
+        engine.trashed_item_ids(current),
+        Err(CoreError::SignedOut)
+    ));
+    assert_eq!(request_count(&server).await, 0);
+}
+
+#[tokio::test]
+async fn trash_membership_refuses_a_different_account_on_the_shared_connection() {
+    let dir = TempVaultDir::new("trash-membership");
+    let server = MockServer::start().await;
+    let storage = VaultStorage::open(dir.db_path()).unwrap();
+    let (engine, _) = setup_synced_engine_on(
+        &server,
+        "membership@example.invalid",
+        EPOCH_PASSWORD,
+        storage,
+    )
+    .await;
+    let epoch = engine.session_epoch().unwrap();
+    let peer = VaultStorage::open(dir.db_path()).unwrap();
+    peer.mark_cipher_deleted(LOGIN, DELETED).unwrap();
+    assert_eq!(engine.trashed_item_ids(epoch).unwrap(), [LOGIN]);
+    let mut replacement = peer.load_account().unwrap().unwrap();
+    replacement.user_id = Some("new-owner".to_owned());
+    peer.save_account(&replacement).unwrap();
+    assert!(matches!(
+        engine.trashed_item_ids(epoch),
+        Err(CoreError::SignedOut)
+    ));
+    assert_eq!(request_count(&server).await, 0);
+}
+
+#[tokio::test]
 async fn a_protected_personal_item_needs_the_same_reprompt_metadata_and_a_fresh_read() {
     let server = MockServer::start().await;
     let engine = fixture(&server).await;

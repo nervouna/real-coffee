@@ -2365,6 +2365,33 @@ fn dotenv_diagnostics_and_debug_contain_only_metadata() {
 }
 
 #[test]
+fn trash_membership_ffi_reports_only_deleted_ids_and_rejects_stale_authority() {
+    let fixture = ssh_key_engine_fixture("trash-membership");
+    let engine = &fixture.engine;
+    let epoch = engine.session_epoch().unwrap();
+    assert!(engine.trashed_item_ids(epoch).unwrap().is_empty());
+    let store = rc_core::storage::VaultStorage::open(fixture.temp.db_path()).unwrap();
+    let mut unreadable = store.get_cipher("cipher-ssh-1").unwrap().unwrap();
+    unreadable.id = "hidden".to_owned();
+    unreadable.name = "invalid".to_owned();
+    unreadable.deleted_date = Some("2026-02-02T12:00:00.000Z".to_owned());
+    store.upsert_cipher(&unreadable).unwrap();
+    assert!(engine.list_deleted_items().unwrap().is_empty());
+    assert_eq!(engine.trashed_item_ids(epoch).unwrap(), ["hidden"]);
+    assert!(matches!(
+        engine.trashed_item_ids(epoch.wrapping_add(1)),
+        Err(FfiError::VaultLocked)
+    ));
+    let mut other = store.load_account().unwrap().unwrap();
+    other.user_id = Some("another-account".to_owned());
+    store.save_account(&other).unwrap();
+    assert!(matches!(
+        engine.trashed_item_ids(epoch),
+        Err(FfiError::SignedOut)
+    ));
+}
+
+#[test]
 fn checked_trash_ffi_preserves_cancellation_epoch_and_single_item_outcomes() {
     let fixture = ssh_key_engine_fixture("checked-trash");
     let store = rc_core::storage::VaultStorage::open(fixture.temp.db_path()).unwrap();

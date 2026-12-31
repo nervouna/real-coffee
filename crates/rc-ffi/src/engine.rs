@@ -289,6 +289,10 @@ impl FfiVaultEngine {
         Ok(items.iter().map(FfiVaultItem::from).collect())
     }
 
+    pub fn trashed_item_ids(&self, expected_epoch: u64) -> Result<Vec<String>, FfiError> {
+        Ok(self.engine.trashed_item_ids(expected_epoch.into())?)
+    }
+
     #[must_use]
     pub fn peer_data_version(&self) -> Option<i64> {
         self.engine.storage().data_version().ok()

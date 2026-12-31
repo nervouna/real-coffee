@@ -4,6 +4,7 @@ use super::{
 };
 use crate::error::CoreError;
 use crate::model::{Cipher, CredentialDate};
+use crate::storage::AccountRecord;
 use regex::Regex;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +76,25 @@ fn require_authority(guard: &InnerState, write: &ItemWrite) -> Result<(), CoreEr
 }
 
 impl VaultEngine {
+    fn trash_account<'a>(
+        &self,
+        guard: &'a InnerState,
+        expected_epoch: SessionEpoch,
+    ) -> Result<&'a AccountRecord, CoreError> {
+        unlocked_key_expecting(guard, Some(expected_epoch))?;
+        let account = signed_in_account(guard)?;
+        if account.server_url.as_deref() != Some(server_identity(self.client.base_url()).as_str()) {
+            return Err(CoreError::SignedOut);
+        }
+        Ok(account)
+    }
+
+    pub fn trashed_item_ids(&self, expected_epoch: SessionEpoch) -> Result<Vec<String>, CoreError> {
+        let guard = self.read_state()?;
+        let account = self.trash_account(&guard, expected_epoch)?;
+        self.storage.trashed_item_ids(account)
+    }
+
     pub async fn delete_trashed_item(
         &self,
         id: &str,
@@ -135,13 +155,7 @@ impl VaultEngine {
     ) -> Result<TrashOutcome, CoreError> {
         let write = {
             let guard = self.read_state()?;
-            unlocked_key_expecting(&guard, Some(expected_epoch))?;
-            let account = signed_in_account(&guard)?;
-            if account.server_url.as_deref()
-                != Some(server_identity(self.client.base_url()).as_str())
-            {
-                return Err(CoreError::SignedOut);
-            }
+            self.trash_account(&guard, expected_epoch)?;
             self.prepare_item_write(&guard, Some(target.id), None)?
         };
         let original = write.pending.original()?;

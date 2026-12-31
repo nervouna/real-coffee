@@ -489,6 +489,24 @@ impl VaultStorage {
         load_json_rows(&conn, "SELECT payload_json FROM ciphers ORDER BY rowid ASC")
     }
 
+    pub(crate) fn trashed_item_ids(
+        &self,
+        account: &AccountRecord,
+    ) -> Result<Vec<String>, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_sqlite()?;
+        require_account(&tx, account)?;
+        let ids = tx
+            .prepare("SELECT id FROM ciphers WHERE deleted_date IS NOT NULL ORDER BY id")
+            .map_sqlite()?
+            .query_map([], |row| row.get(0))
+            .map_sqlite()?
+            .collect::<Result<Vec<String>, _>>()
+            .map_sqlite()?;
+        tx.commit().map_sqlite()?;
+        Ok(ids)
+    }
+
     pub fn get_cipher(&self, id: &str) -> Result<Option<Cipher>, CoreError> {
         let conn = self.lock_conn()?;
         Self::read_cipher(&conn, id)
