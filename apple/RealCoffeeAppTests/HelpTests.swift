@@ -28,17 +28,19 @@ struct HelpTests {
     }
 
     private func hostHelp(openWindow: @escaping @MainActor (String) -> Void) -> (NSWindow, NSView) {
-        let host = NSHostingView(rootView: HostedHelp(openWindow: openWindow))
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 440),
-            styleMask: .titled, backing: .buffered, defer: false
+        HostedView.mount(
+            HostedHelp(openWindow: openWindow), size: CGSize(width: 760, height: 440), style: .titled
         )
-        window.isReleasedWhenClosed = false
-        window.ignoresMouseEvents = true
-        window.sharingType = .none
-        window.contentView = host
-        window.orderBack(nil)
-        return (window, host)
+    }
+
+    private struct Marker {
+        let text: String
+        let location: SourceLocation
+
+        init(_ text: String, location: SourceLocation = #_sourceLocation) {
+            self.text = text
+            self.location = location
+        }
     }
 
     @Test
@@ -46,29 +48,56 @@ struct HelpTests {
         var opened: [String] = []
         let (window, host) = hostHelp { opened.append($0) }
         defer { window.close() }
-        try await waitForText(["Help topic", "What would you like to do?"], in: host)
+        try await waitForText([
+            Marker("Help topic"),
+            Marker("What would you like to do?"),
+        ], in: host)
         let chrome = [
-            "Google Chrome only", "Settings", SettingsTab.browserBridge.title, "Install Host Manifest",
-            "Installed browsers", "Extension folder", "Reveal in Finder", "chrome://extensions",
-            "Developer mode", "Load unpacked", "ChromeExtension", "Transport", "Desktop Bridge only",
+            Marker("Google Chrome only"),
+            Marker("Settings"),
+            Marker(SettingsTab.browserBridge.title),
+            Marker("Install Host Manifest"),
+            Marker("Installed browsers"),
+            Marker("Extension folder"),
+            Marker("Reveal in Finder"),
+            Marker("chrome://extensions"),
+            Marker("Developer mode"),
+            Marker("Load unpacked"),
+            Marker("ChromeExtension"),
+            Marker("Transport"),
+            Marker("Desktop Bridge only"),
         ]
         let autoFill = [
-            "System Settings", "AutoFill & Passwords", "search System Settings",
-            "AutoFill Passwords and Passkeys", "Real Coffee AutoFill",
+            Marker("System Settings"),
+            Marker("AutoFill & Passwords"),
+            Marker("search System Settings"),
+            Marker("AutoFill Passwords and Passkeys"),
+            Marker("Real Coffee AutoFill"),
         ]
         let gettingStarted = [
-            "three fields", "existing", "Server URL", "Email", "Sign In", "Two-Factor Verification",
-            "Find in Vault", "View > Show Details", "Lock Vault",
+            Marker("three fields"),
+            Marker("existing"),
+            Marker("Server URL"),
+            Marker("Email"),
+            Marker("Sign In"),
+            Marker("Two-Factor Verification"),
+            Marker("Find in Vault"),
+            Marker("View > Show Details"),
+            Marker("Lock Vault"),
         ]
-        let guides: [(String, [String])] = [
+        let credits = [
+            Marker("Sparkle"),
+            Marker("UniFFI"),
+        ]
+        let guides: [(String, [Marker])] = [
             ("Getting Started", gettingStarted),
             ("Google Chrome Guide", chrome),
             ("AutoFill Guide", autoFill),
             ("Google Chrome Guide", chrome),
             ("AutoFill Guide", autoFill),
-            ("Acknowledgements", ["Sparkle", "UniFFI"]),
-            ("Real Coffee Help", ["What would you like to do?"]),
-            ("Real Coffee Help", ["What would you like to do?"]),
+            ("Acknowledgements", credits),
+            ("Real Coffee Help", [Marker("What would you like to do?")]),
+            ("Real Coffee Help", [Marker("What would you like to do?")]),
         ]
         #expect(NativeMessagingBrowser.supported == [.chrome])
         for (index, guide) in guides.enumerated() {
@@ -79,7 +108,7 @@ struct HelpTests {
         }
         #expect(opened.count == guides.count)
         try press("Keyboard Shortcuts", in: host)
-        try await waitForText(["What would you like to do?"], in: host) { opened.count == guides.count + 1 }
+        try await waitForText([Marker("What would you like to do?")], in: host) { opened.count == guides.count + 1 }
         #expect(opened.last == "keyboard-shortcuts")
         try press("Sign in and find an item", in: host)
         try await waitForText(gettingStarted, in: host)
@@ -104,10 +133,10 @@ struct HelpTests {
         try #require(menu.isAvailable)
         let (window, host) = hostHelp { focusedWindow = $0 }
         defer { window.close() }
-        try await waitForText(["What would you like to do?"], in: host)
+        try await waitForText([Marker("What would you like to do?")], in: host)
         let copies = harness.pasteboard.changeCount
         try press("Getting Started", in: host)
-        try await waitForText(["Server URL"], in: host)
+        try await waitForText([Marker("Server URL")], in: host)
         #expect(focusedWindow == "help")
         #expect(!menu.isAvailable)
         menu.create()
@@ -118,7 +147,7 @@ struct HelpTests {
         #expect(harness.pasteboard.changeCount == copies)
         try await store.lock()
         try press("Google Chrome Guide", in: host)
-        try await waitForText(["Install Host Manifest"], in: host)
+        try await waitForText([Marker("Install Host Manifest")], in: host)
         #expect(store.status == .locked)
         #expect(!menu.isAvailable)
     }
@@ -135,33 +164,25 @@ struct HelpTests {
         ])
     }
 
-    private func elements(in host: NSView) -> [any NSAccessibilityProtocol] {
-        var result: [any NSAccessibilityProtocol] = []
-        var visited = Set<ObjectIdentifier>()
-        var pending: [Any] = [host]
-        while let node = pending.popLast() {
-            guard let element = node as? any NSAccessibilityProtocol,
-                  visited.insert(ObjectIdentifier(element)).inserted else { continue }
-            result.append(element)
-            pending.append(contentsOf: element.accessibilityChildren() ?? [])
-        }
-        return result
-    }
-
-    private func press(_ title: String, in host: NSView) throws {
-        let button = try #require(elements(in: host).first {
+    private func press(_ title: String, in host: NSView, location: SourceLocation = #_sourceLocation) throws {
+        let match = HostedView.elements(in: host).first {
             $0.accessibilityRole() == .button && ($0.accessibilityTitle() == title || $0.accessibilityLabel() == title)
-        })
+        }
+        let button = try #require(match, "The help button was not mounted", sourceLocation: location)
         let pressed = button.accessibilityPerformPress()
         try #require(pressed)
     }
 
-    private func waitForText(_ markers: [String], in host: NSView, when ready: () -> Bool = { true }) async throws {
+    private func waitForText(
+        _ markers: [Marker], in host: NSView, location: SourceLocation = #_sourceLocation,
+        when ready: () -> Bool = { true }
+    ) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
-        while ContinuousClock.now < deadline {
+        while true {
             host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
             var labels: [String] = []
-            for element in elements(in: host) {
+            for element in HostedView.elements(in: host) {
                 let value = element.accessibilityValue()
                 labels.append(contentsOf: [
                     element.accessibilityTitle(), element.accessibilityLabel(), value as? String,
@@ -169,9 +190,22 @@ struct HelpTests {
                 ].compactMap { $0 })
             }
             let text = labels.joined(separator: "\n")
-            if ready(), markers.allSatisfy({ text.contains($0) }) { return }
+            let missing = markers.filter { !text.contains($0.text) }
+            let opened = ready()
+            if opened && missing.isEmpty { return }
+            if ContinuousClock.now >= deadline {
+                if !opened {
+                    Issue.record("Unexpected number of help window requests", sourceLocation: location)
+                }
+                if labels.isEmpty {
+                    Issue.record("No accessible help content was mounted")
+                }
+                for marker in missing {
+                    Issue.record("The selected help topic is missing text", sourceLocation: marker.location)
+                }
+                return
+            }
             try await Task.sleep(for: .milliseconds(20))
         }
-        Issue.record("The selected help topic did not appear")
     }
 }

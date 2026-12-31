@@ -44,14 +44,7 @@ struct VaultListLayoutTests {
         menu.itemSelection(for: displayed).wrappedValue = selected
         let list = VaultItemList(store: store, splitViewModel: model, displayed: displayed, menu: menu)
         let size = CGSize(width: width, height: 168)
-        let host = NSHostingView(rootView: list.frame(width: size.width, height: size.height))
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.ignoresMouseEvents = true
-        window.contentView = host
-        window.orderBack(nil)
+        let (window, host) = HostedView.mount(list.frame(width: size.width, height: size.height), size: size)
         defer { window.close() }
 
         let viewport = model.navigation.viewport
@@ -113,14 +106,7 @@ struct VaultListLayoutTests {
         menu.itemSelection(for: model.filteredItems(in: store)).wrappedValue = selected
         let size = CGSize(width: 290, height: 250)
         let list = HostedList(menu: menu, withCommands: withCommands)
-        let host = NSHostingView(rootView: list.frame(width: size.width, height: size.height))
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.ignoresMouseEvents = true
-        window.contentView = host
-        window.orderBack(nil)
+        let (window, host) = HostedView.mount(list.frame(width: size.width, height: size.height), size: size)
         defer { window.close() }
 
         let indexes = withCommands ? IndexSet([1, 4]) : IndexSet(integer: 4)
@@ -198,39 +184,47 @@ struct VaultListLayoutTests {
             }
             return nil
         }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
-            host.layoutSubtreeIfNeeded()
-            guard let table = findTable(host), table.numberOfRows == count,
-                  table.selectedRowIndexes == selected, model.navigation.viewport.pending == nil else { continue }
+        var mounted: NSTableView?
+        try await HostedView.wait(in: host) {
+            guard let table = findTable(host) else { return #_sourceLocation }
+            guard table.numberOfRows == count else { return #_sourceLocation }
+            guard table.selectedRowIndexes == selected else { return #_sourceLocation }
+            guard model.navigation.viewport.pending == nil else { return #_sourceLocation }
             if let shorterThan {
-                guard table.rect(ofRow: 1).height < shorterThan else { continue }
+                guard table.rect(ofRow: 1).height < shorterThan else { return #_sourceLocation }
                 let frames = accessibleFrames(in: host)
-                guard frames["Logins"] != nil, frames["Secure Notes"] != nil, frames["Bravo"] != nil else { continue }
+                guard frames["Logins"] != nil else { return #_sourceLocation }
+                guard frames["Secure Notes"] != nil else { return #_sourceLocation }
+                guard frames["Atlas"] != nil else { return #_sourceLocation }
+                guard frames["Yankee"] != nil else { return #_sourceLocation }
+                guard frames["Bravo"] != nil else { return #_sourceLocation }
+                guard frames["Preview"] != nil else { return #_sourceLocation }
             }
-            return table
+            mounted = table
+            return nil
         }
-        throw POSIXError(.ETIMEDOUT)
+        return try #require(mounted)
     }
 
     private func measure(
         _ host: NSView, viewport: VaultViewport, count: Int, shorterThan previous: [CGRect]? = nil
     ) async throws -> [CGRect] {
         let window = try #require(host.window)
-        let deadline = ContinuousClock.now + .seconds(5)
-        while ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
-            host.layoutSubtreeIfNeeded()
-            guard let table = viewport.scrollView?.documentView as? NSTableView, table.numberOfRows == count,
-                  table.selectedRowIndexes == IndexSet(integersIn: 0..<2) else { continue }
+        var measured: [CGRect]?
+        try await HostedView.wait(in: host) {
+            guard let table = viewport.scrollView?.documentView as? NSTableView else { return #_sourceLocation }
+            guard table.numberOfRows == count else { return #_sourceLocation }
+            guard table.selectedRowIndexes == IndexSet(integersIn: 0..<2) else { return #_sourceLocation }
             let rows = (0..<2).map { window.convertToScreen(table.convert(table.rect(ofRow: $0), to: nil)) }
-            if let previous, rows[0].height >= previous[0].height || rows[1].height >= previous[1].height {
-                continue
+            if let previous {
+                guard rows[0].height < previous[0].height else { return #_sourceLocation }
+                guard rows[1].height < previous[1].height else { return #_sourceLocation }
             }
             let frames = accessibleFrames(in: host)
-            guard let title = frames["Atlas"], let subtitle = frames["Preview"],
-                  let glyph = frames["Login"], let protectedTitle = frames["Bravo"] else { continue }
+            guard let title = frames["Atlas"] else { return #_sourceLocation }
+            guard let subtitle = frames["Preview"] else { return #_sourceLocation }
+            guard let glyph = frames["Login"] else { return #_sourceLocation }
+            guard let protectedTitle = frames["Bravo"] else { return #_sourceLocation }
             let bounds = window.convertToScreen(host.convert(host.bounds, to: nil))
             #expect(bounds.contains(rows[0]) && bounds.contains(rows[1]))
             #expect(frames["Concealed"] == nil)
@@ -240,9 +234,10 @@ struct VaultListLayoutTests {
             #expect(title.minY >= subtitle.maxY)
             #expect(glyph.maxX <= title.minX)
             #expect(rows[0].minY >= rows[1].maxY)
-            return rows
+            measured = rows
+            return nil
         }
-        throw POSIXError(.ETIMEDOUT)
+        return try #require(measured)
     }
 
     @Test(arguments: [CGFloat(780), CGFloat(1000)])
@@ -275,25 +270,20 @@ struct VaultListLayoutTests {
         model.selectedItemId = first.id
         let size = CGSize(width: width, height: 520)
         let view = MainVaultView(store: store, splitViewModel: model).frame(width: width, height: size.height)
-        let controller = NSHostingController(rootView: view)
-        let host: NSView = controller.view
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .resizable],
-            backing: .buffered, defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.ignoresMouseEvents = true
-        window.contentViewController = controller
-        window.orderBack(nil)
+        let (window, host) = HostedView.mount(view, size: size, style: [.titled, .resizable])
         defer { window.close() }
 
         let markers = [original, replacement, "All Items", "No Matches", "Local security audit"]
         func frames() -> [String: CGRect] { accessibleFrames(in: host, markers: markers) }
-        try await waitForLayout(in: host) {
-            guard model.presentation.menuState?.marker.window === window,
-                  let table = model.navigation.viewport.scrollView?.documentView as? NSTableView,
-                  table.numberOfRows == 41, table.selectedRowIndexes == IndexSet(integer: 11) else { return false }
-            return frames()[original] != nil
+        try await HostedView.wait(in: host) {
+            guard model.presentation.menuState?.marker.window === window else { return #_sourceLocation }
+            guard let table = model.navigation.viewport.scrollView?.documentView as? NSTableView else {
+                return #_sourceLocation
+            }
+            guard table.numberOfRows == 41 else { return #_sourceLocation }
+            guard table.selectedRowIndexes == IndexSet(integer: 11) else { return #_sourceLocation }
+            guard frames()[original] != nil else { return #_sourceLocation }
+            return nil
         }
         let owner = try #require(model.presentation.menuState)
         let menu = VaultMenuContext(store: store, model: model, state: owner) {
@@ -309,8 +299,12 @@ struct VaultListLayoutTests {
         try #require(narrow > 0)
         let compactHeight = table.rect(ofRow: 11).height
         menu.toggleDetails?()
-        try await waitForLayout(in: host) {
-            list.contentView.bounds.width > narrow + 120 && frames()[original] == nil
+        try await HostedView.wait(in: host) {
+            guard list.contentView.bounds.width > narrow + 120 else { return #_sourceLocation }
+            let current = frames()
+            guard current[original] == nil else { return #_sourceLocation }
+            guard current["All Items"] != nil else { return #_sourceLocation }
+            return nil
         }
         #expect(model.presentation.menuState === owner)
         #expect(window.firstResponder === table)
@@ -324,29 +318,46 @@ struct VaultListLayoutTests {
         menu.itemSelection(for: displayed).wrappedValue = [first.id, second.id]
         let batch = try #require(menu.batchTarget())
         menu.toggleDetails?()
-        try await waitForLayout(in: host) {
-            list.contentView.bounds.width <= narrow + 1 && table.selectedRowIndexes == IndexSet([11, 12])
+        try await HostedView.wait(in: host) {
+            guard list.contentView.bounds.width <= narrow + 1 else { return #_sourceLocation }
+            guard table.selectedRowIndexes == IndexSet([11, 12]) else { return #_sourceLocation }
+            return nil
         }
         #expect(model.navigation.viewport.position?.rowID == anchor)
         #expect(!menu.canApplyBatch(.trash, to: batch))
         #expect(menu.batchTarget()?.count == 2)
         menu.toggleDetails?()
-        try await waitForLayout(in: host) { list.contentView.bounds.width > narrow + 120 }
+        try await HostedView.wait(in: host) {
+            guard list.contentView.bounds.width > narrow + 120 else { return #_sourceLocation }
+            return nil
+        }
         menu.itemSelection(for: displayed).wrappedValue = [second.id]
         menu.toggleDetails?()
-        try await waitForLayout(in: host) { frames()[replacement] != nil }
+        try await HostedView.wait(in: host) {
+            guard frames()[replacement] != nil else { return #_sourceLocation }
+            return nil
+        }
         #expect(frames()[original] == nil)
         #expect(menu.visibleDetail?.id == second.id)
         #expect(model.groupsByType && model.usesCompactList)
         menu.toggleDetails?()
         menu.searchBinding.wrappedValue = "Unmatched"
-        try await waitForLayout(in: host) { frames()["No Matches"] != nil }
+        try await HostedView.wait(in: host) {
+            guard frames()["No Matches"] != nil else { return #_sourceLocation }
+            return nil
+        }
         #expect(frames()[replacement] == nil)
         menu.go(to: .watchtower)
-        try await waitForLayout(in: host) { frames()["Local security audit"] != nil }
+        try await HostedView.wait(in: host) {
+            guard frames()["Local security audit"] != nil else { return #_sourceLocation }
+            return nil
+        }
         #expect(!model.presentation.showsDetails)
         menu.watchtowerAction(for: first.id)()
-        try await waitForLayout(in: host) { frames()[original] != nil }
+        try await HostedView.wait(in: host) {
+            guard frames()[original] != nil else { return #_sourceLocation }
+            return nil
+        }
         #expect(menu.visibleDetail?.id == first.id)
     }
 
@@ -382,15 +393,7 @@ struct VaultListLayoutTests {
                     .accessibilityHidden(true)
             }
             .frame(width: size.width, height: size.height)
-        let host = NSHostingView(rootView: view)
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.ignoresMouseEvents = true
-        window.sharingType = .none
-        window.contentView = host
-        window.orderBack(nil)
+        let (window, host) = HostedView.mount(view, size: size)
         defer { window.close() }
 
         func detailScroll(in view: NSView) -> NSScrollView? {
@@ -406,8 +409,12 @@ struct VaultListLayoutTests {
         let row = "Previous password"
         func frames() -> [String: CGRect] { accessibleFrames(in: host, markers: ["Atlas", mask, row, previous]) }
         let target = try #require(menu.target(id: model.selectedItemId))
-        try await waitForLayout(in: host) {
-            detailScroll(in: host) != nil && menu.passwordHistoryAction(on: target) != nil
+        try await HostedView.wait(in: host) {
+            guard detailScroll(in: host) != nil else { return #_sourceLocation }
+            guard menu.state.marker.window === window else { return #_sourceLocation }
+            guard menu.state.passwordHistory != nil else { return #_sourceLocation }
+            guard menu.passwordHistoryAction(on: target) != nil else { return #_sourceLocation }
+            return nil
         }
         let scroll = try #require(detailScroll(in: host))
         let top = scroll.contentView.bounds.origin
@@ -416,16 +423,25 @@ struct VaultListLayoutTests {
         let writes = harness.engine.localChangeCount()
         let jump = try #require(menu.passwordHistoryAction(on: target))
         for _ in 0..<2 {
-            try await waitForLayout(in: host) {
+            try await HostedView.wait(in: host) {
                 let current = frames()
-                guard let title = current["Atlas"], viewport.contains(title) else { return false }
-                return !viewport.intersects(current[row] ?? .null) && !viewport.intersects(current[mask] ?? .null)
+                guard let title = current["Atlas"] else { return #_sourceLocation }
+                guard !title.isEmpty else { return #_sourceLocation }
+                guard viewport.contains(title) else { return #_sourceLocation }
+                guard !viewport.intersects(current[row] ?? .null) else { return #_sourceLocation }
+                guard !viewport.intersects(current[mask] ?? .null) else { return #_sourceLocation }
+                return nil
             }
             jump()
-            try await waitForLayout(in: host) {
+            try await HostedView.wait(in: host) {
                 let current = frames()
-                guard let label = current[row], let concealed = current[mask] else { return false }
-                return !label.isEmpty && !concealed.isEmpty && viewport.contains(label) && viewport.contains(concealed)
+                guard let label = current[row] else { return #_sourceLocation }
+                guard let concealed = current[mask] else { return #_sourceLocation }
+                guard !label.isEmpty else { return #_sourceLocation }
+                guard !concealed.isEmpty else { return #_sourceLocation }
+                guard viewport.contains(label) else { return #_sourceLocation }
+                guard viewport.contains(concealed) else { return #_sourceLocation }
+                return nil
             }
             let masked = frames()[previous] == nil
             #expect(masked)
@@ -437,24 +453,9 @@ struct VaultListLayoutTests {
         }
     }
 
-    private func waitForLayout(in host: NSView, until ready: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
-            host.layoutSubtreeIfNeeded()
-            if ready() { return }
-        }
-        throw POSIXError(.ETIMEDOUT)
-    }
-
     private func accessibleFrames(in host: NSView, markers: [String] = []) -> [String: CGRect] {
         var frames: [String: CGRect] = [:]
-        var visited = Set<ObjectIdentifier>()
-        var pending: [Any] = [host]
-        while let node = pending.popLast() {
-            guard let element = node as? any NSAccessibilityProtocol,
-                  visited.insert(ObjectIdentifier(element)).inserted else { continue }
-            pending.append(contentsOf: element.accessibilityChildren() ?? [])
+        for element in HostedView.elements(in: host) {
             let value = element.accessibilityValue()
             let strings = [
                 element.accessibilityLabel(), element.accessibilityTitle(), value as? String,
