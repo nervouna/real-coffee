@@ -244,7 +244,11 @@ final class iOSFilterBarLayoutTests: XCTestCase {
     private func columnFrame(
         of list: UICollectionView, host: UIViewController, window: UIWindow, check: inout GeometryCheck
     ) -> CGRect? {
+        let listFrame = list.convert(list.bounds, to: window)
         if host.traitOverrides.horizontalSizeClass == .compact {
+            let raw = host.view.convert(host.view.bounds, to: window)
+            guard check.matches(abs(listFrame.minX - raw.minX) <= 1),
+                  check.matches(abs(listFrame.maxX - raw.maxX) <= 1) else { return nil }
             return horizontalViewport(of: host.view, in: window)
         }
         var responder: UIResponder? = list
@@ -256,6 +260,9 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         let controller = split.style == .unspecified ? split.viewControllers.first : split.viewController(for: .primary)
         guard let primary = check.found(controller?.viewIfLoaded),
               check.matches(list.isDescendant(of: primary)) else { return nil }
+        let raw = primary.convert(primary.bounds, to: window).intersection(split.view.convert(split.view.bounds, to: window))
+        guard check.matches(abs(listFrame.minX - raw.minX) <= 1),
+              check.matches(abs(listFrame.maxX - raw.maxX) <= 1) else { return nil }
         let frame = horizontalViewport(of: primary, in: window)
         let column = frame.intersection(horizontalViewport(of: split.view, in: window))
         guard check.matches((320...490).contains(column.width)) else { return nil }
@@ -307,15 +314,10 @@ final class iOSFilterBarLayoutTests: XCTestCase {
             guard let scroller = check.found(scroll) else { continue }
             let card = item.convert(item.bounds, to: window)
             let bar = scroller.convert(scroller.bounds, to: window)
-            if host.traitOverrides.horizontalSizeClass == .compact, host.additionalSafeAreaInsets == .zero {
-                let hostFrame = host.view.convert(host.view.bounds, to: window)
-                let listFrame = list.convert(list.bounds, to: window)
-                let full = if #available(iOS 26.0, *) { listFrame } else { card }
-                guard check.matches(abs(listFrame.minX - hostFrame.minX) <= 1),
-                      check.matches(abs(listFrame.maxX - hostFrame.maxX) <= 1),
-                      check.matches(abs(bar.minX - full.minX) <= 1),
-                      check.matches(abs(bar.maxX - full.maxX) <= 1) else { continue }
-            }
+            let listFrame = list.convert(list.bounds, to: window)
+            let full = if #available(iOS 26.0, *) { listFrame } else { card }
+            guard check.matches(abs(bar.minX - full.minX) <= 1),
+                  check.matches(abs(bar.maxX - full.maxX) <= 1) else { continue }
             let bounds = horizontalViewport(of: list, in: window)
             let viewport = horizontalViewport(of: scroller, in: window)
             let expected = if #available(iOS 26.0, *) { bounds } else { card }
