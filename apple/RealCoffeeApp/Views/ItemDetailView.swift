@@ -415,6 +415,7 @@ private struct RevealedItemDetailView: View {
                         label: entry.lastUsedDate ?? "Previous password",
                         value: entry.password ?? "",
                         isSecret: true,
+                        isHistory: true,
                         onCopy: { value in
                             _ = splitViewModel.copySecret(value, of: item, store: store)
                         }
@@ -1105,6 +1106,7 @@ private struct DetailFieldRow: View {
     let label: String
     let value: String
     let isSecret: Bool
+    var isHistory = false
     var monospace: Bool = false
     var largeTypeFieldId: String?
     var copyField: VaultCopyField?
@@ -1123,9 +1125,13 @@ private struct DetailFieldRow: View {
         let command = LargeTypeRowMenu(largeTypeFieldId, access: access)
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(label)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                if isHistory {
+                    NativeLabel(text: label, style: .caption1, weight: .semibold, secondary: true, wraps: true)
+                } else {
+                    Text(label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
                 Text(displayValue)
                     .font(monospace ? .system(.body, design: .monospaced) : .body)
                     .textSelection(.enabled)

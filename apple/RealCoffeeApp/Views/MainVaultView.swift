@@ -243,7 +243,7 @@ struct MainVaultView: View {
     private func sidebarLabel(title: String, systemImage: String, count: Int?) -> some View {
         Label {
             HStack {
-                Text(title)
+                NativeLabel(text: title)
                 Spacer()
                 if let count {
                     Text("\(count)")
@@ -469,8 +469,16 @@ struct ContentColumnPlaceholder: View {
     let description: Text
 
     var body: some View {
-        ContentUnavailableView(title, systemImage: systemImage, description: description)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ContentUnavailableView {
+            Label {
+                NativeLabel(text: title, style: .title2, weight: .semibold, wraps: true)
+            } icon: {
+                Image(systemName: systemImage)
+            }
+        } description: {
+            description
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -535,7 +543,8 @@ struct VaultItemList: View {
                 Section {
                     ForEach(group.items, id: \.id, content: row)
                 } header: {
-                    Text(group.title).selectionDisabled()
+                    NativeLabel(text: group.title, style: .subheadline, weight: .semibold, secondary: true)
+                        .selectionDisabled()
                 }
             }
         } else {
@@ -598,14 +607,16 @@ private struct VaultItemRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            VaultItemIcon(store: store, item: item)
-                .font(.title3)
-                .foregroundStyle(.tint)
+            VaultItemIcon(store: store, item: item, listSymbol: true)
                 .frame(width: 24)
                 .help(ApiCredentialPresentation.typeTitle(of: item))
                 .accessibilityLabel(ApiCredentialPresentation.typeTitle(of: item))
 
-            VaultRowLabel(item: item, subtitle: subtitle, subtitleStyle: .secondary)
+            VaultRowLines(item: item, subtitle: subtitle) {
+                NativeLabel(text: $0, weight: .medium)
+            } caption: {
+                NativeLabel(text: $0, style: .caption1, secondary: true)
+            }
 
             Spacer()
 

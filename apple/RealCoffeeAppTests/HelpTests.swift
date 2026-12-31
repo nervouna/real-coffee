@@ -165,10 +165,13 @@ struct HelpTests {
     }
 
     private func press(_ title: String, in host: NSView, location: SourceLocation = #_sourceLocation) throws {
-        let match = HostedView.elements(in: host).first {
+        let buttons = HostedView.elements(in: host).compactMap { $0 as? NSButton }
+        let match = buttons.first {
             $0.accessibilityRole() == .button && ($0.accessibilityTitle() == title || $0.accessibilityLabel() == title)
         }
         let button = try #require(match, "The help button was not mounted", sourceLocation: location)
+        let mounted = button.window === host.window && !button.isHiddenOrHasHiddenAncestor && !button.bounds.isEmpty
+        try #require(mounted && button.isEnabled && button.isAccessibilityElement(), sourceLocation: location)
         let pressed = button.accessibilityPerformPress()
         try #require(pressed)
     }

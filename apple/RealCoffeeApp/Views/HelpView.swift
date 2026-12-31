@@ -29,6 +29,20 @@ struct HelpWindows: Scene {
     }
 }
 
+private struct GuideButtonStyle: PrimitiveButtonStyle {
+    let title: String
+
+    func makeBody(configuration: Configuration) -> some View {
+        NativeButton(title: title) { configuration.trigger() }
+    }
+}
+
+@MainActor
+private func guideButton(_ title: String, action: @escaping @MainActor () -> Void) -> some View {
+    Button(title) { action() }
+        .buttonStyle(GuideButtonStyle(title: title))
+}
+
 struct HelpMenu: View {
     struct ProjectLink {
         let title: String
@@ -53,7 +67,7 @@ struct HelpMenu: View {
 
     var body: some View {
         destination(.overview)
-        Button("Keyboard Shortcuts") { openWindow(HelpWindows.shortcutsID) }
+        guideButton("Keyboard Shortcuts") { openWindow(HelpWindows.shortcutsID) }
         Divider()
         destination(.gettingStarted)
         destination(.chrome)
@@ -67,7 +81,7 @@ struct HelpMenu: View {
     }
 
     private func destination(_ destination: HelpTopic) -> some View {
-        Button(destination.rawValue) {
+        guideButton(destination.rawValue) {
             topic = destination
             openWindow(HelpWindows.helpID)
         }
@@ -79,10 +93,12 @@ struct HelpView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Help topic", selection: $topic) {
+            Picker(selection: $topic) {
                 ForEach(HelpTopic.allCases, id: \.self) { choice in
                     Text(choice.rawValue).tag(choice)
                 }
+            } label: {
+                NativeLabel(text: "Help topic")
             }
             .pickerStyle(.menu)
             .padding()
@@ -91,6 +107,7 @@ struct HelpView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     article
                 }
+                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(22)
             }
@@ -104,9 +121,9 @@ struct HelpView: View {
         switch topic {
         case .overview:
             heading("What would you like to do?")
-            Button("Sign in and find an item") { topic = .gettingStarted }
-            Button("Connect Google Chrome") { topic = .chrome }
-            Button("Fill passwords in Mac apps") { topic = .autoFill }
+            guideButton("Sign in and find an item") { topic = .gettingStarted }
+            guideButton("Connect Google Chrome") { topic = .chrome }
+            guideButton("Fill passwords in Mac apps") { topic = .autoFill }
             Text("For a list of shortcuts, choose **Help > Keyboard Shortcuts**.")
         case .gettingStarted:
             heading("Sign in and find an item")

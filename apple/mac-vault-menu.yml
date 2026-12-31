@@ -31,6 +31,7 @@ targets:
       - path: RealCoffeeApp/Views/KeyboardShortcutsView.swift
       - path: RealCoffeeApp/Views/MainVaultView.swift
       - path: RealCoffeeApp/Views/MoveToTrashConfirmation.swift
+      - path: RealCoffeeApp/Views/NativeControls.swift
       - path: RealCoffeeApp/Views/RomanOnlyInput.swift
       - path: RealCoffeeApp/Views/VaultCommands.swift
       - path: RealCoffeeApp/Views/VaultImportBridge.swift
