@@ -149,7 +149,7 @@ def verify(root, status):
         category = json.loads(failure.read_text())
         if category in (
             "identity", "focus", "control", "timeout", "window", "foreground",
-            "receipt", "bounds", "ambiguous", "disabled", "hidden",
+            "receipt", "bounds", "ambiguous", "disabled", "hidden", "missing", "sheet", "name", "changed",
         ):
             print(f"Command input stopped at {category} check")
         stage = root / "stage"

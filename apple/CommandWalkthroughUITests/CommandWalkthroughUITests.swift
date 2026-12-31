@@ -75,6 +75,7 @@ final class CommandWalkthroughUITests: XCTestCase {
 
 private enum TrialFailure: String, Error {
     case identity, focus, control, timeout, window, foreground, receipt, bounds, ambiguous, disabled, hidden
+    case missing, sheet, name, changed
 }
 
 @MainActor
@@ -106,7 +107,7 @@ private final class CommandTrial {
         let deadline = ContinuousClock.now + .seconds(8)
         try await confirmFocus(step, menu: menu, deadline: deadline)
         if let controlIsCurrent {
-            guard controlIsCurrent() else { throw TrialFailure.control }
+            guard controlIsCurrent() else { throw TrialFailure.changed }
             let validUntil = ContinuousClock.now + .milliseconds(500)
             try await confirmFocus(step, menu: menu, deadline: min(validUntil, deadline))
         }
@@ -149,7 +150,7 @@ private final class CommandTrial {
         _ query: XCUIElementQuery, at step: CommandStep, menu: String? = nil
     ) async throws -> XCUIElement {
         try await check(step, menu: menu)
-        guard query.element.waitForExistence(timeout: 5) else { throw TrialFailure.control }
+        guard query.element.waitForExistence(timeout: 5) else { throw TrialFailure.missing }
         let matches = query.allElementsBoundByAccessibilityElement
         guard matches.count == 1, let element = matches.first else { throw TrialFailure.ambiguous }
         guard element.isEnabled else { throw TrialFailure.disabled }
@@ -218,6 +219,46 @@ private final class CommandTrial {
               mask.count == (visible ? 0 : 1) else { throw TrialFailure.control }
     }
 
+    private func nameFields(in sheet: XCUIElement) -> [XCUIElement] {
+        let labels = ["Name", "Name:"] as NSArray
+        let named = NSPredicate(format: "title IN %@ OR label IN %@ OR value IN %@", labels, labels, labels)
+        let references = sheet.staticTexts.matching(named).allElementsBoundByAccessibilityElement
+        let label = references.count == 1 ? references.first?.frame : nil
+        return sheet.textFields.allElementsBoundByAccessibilityElement.filter { field in
+            guard let snapshot = try? field.snapshot() else { return false }
+            let names = [snapshot.title, snapshot.label, snapshot.identifier, snapshot.placeholderValue]
+            if names.contains(where: { $0 == "Name" || $0 == "Name:" }) { return true }
+            guard let label, !label.isEmpty, snapshot.frame.minX >= label.maxX else { return false }
+            return label.minY <= snapshot.frame.midY && snapshot.frame.midY <= label.maxY
+                && snapshot.frame.minY <= label.midY && label.midY <= snapshot.frame.maxY
+        }
+    }
+
+    private func enterName() async throws {
+        try await check(.folderLogin)
+        let sheets = app.sheets
+        guard sheets.firstMatch.waitForExistence(timeout: 5), sheets.count == 1 else { throw TrialFailure.sheet }
+        let sheet = sheets.element
+        let fields = nameFields(in: sheet)
+        guard !fields.isEmpty else { throw TrialFailure.name }
+        guard fields.count == 1, let field = fields.first else { throw TrialFailure.ambiguous }
+        let frame = field.frame
+        guard !frame.isEmpty, window.frame.contains(frame), sheet.frame.contains(frame) else {
+            throw TrialFailure.bounds
+        }
+        guard field.isEnabled, field.isHittable else { throw TrialFailure.hidden }
+        let current = {
+            guard sheets.count == 1, sheet.exists, sheet.frame.contains(frame) else { return false }
+            let matches = self.nameFields(in: sheet)
+            return matches.count == 1 && matches.first?.frame == frame && field.frame == frame
+                && field.isEnabled && field.isHittable
+        }
+        try await check(.folderLogin, controlIsCurrent: current)
+        field.click()
+        try await check(.nameFocused, controlIsCurrent: current)
+        field.typeKey("w", modifierFlags: [])
+    }
+
     func exercise() async throws {
         try await choose("Vault", "New Item", at: .ready)
         try await key(XCUIKeyboardKey.escape.rawValue, [], at: .contextualNote)
@@ -225,16 +266,7 @@ private final class CommandTrial {
         try await key("x", [], at: .newFolder)
         try await button("Create", at: .folderNamed)
         try await key("n", .command, at: .folderCreated)
-        let name = NSPredicate(format: "label IN %@ OR placeholderValue == %@ OR identifier == %@",
-                               ["Name", "Name:"] as NSArray, "Name", "Name")
-        let names = app.sheets.textFields.matching(name)
-        let field = try await click(names, at: .folderLogin)
-        let frame = field.frame
-        try await check(.nameFocused) {
-            self.app.sheets.count == 1 && names.count == 1 && field.isEnabled && field.isHittable
-                && names.element.frame == frame && field.frame == frame
-        }
-        field.typeKey("w", modifierFlags: [])
+        try await enterName()
         try await key("s", .command, at: .draftNamed)
         try await choose("Vault", "Rename Folder…", at: .saved)
         try await key(XCUIKeyboardKey.rightArrow.rawValue, [], at: .renameFolder)
