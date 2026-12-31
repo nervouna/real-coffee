@@ -6,6 +6,8 @@ import SwiftUI
 @main
 struct VaultMenuHost: App {
     @NSApplicationDelegateAdaptor(FixtureDelegate.self) private var fixture
+    @Environment(\.openWindow) private var openWindow
+    @State private var helpTopic = HelpTopic.overview
 
     var body: some Scene {
         Window(Text(verbatim: fixture.run.title), id: "main") {
@@ -47,9 +49,15 @@ struct VaultMenuHost: App {
         }
         .defaultSize(width: 980, height: 640)
         .commands {
-            VaultCommands(quickAccessShortcut: "⌥Space", showQuickAccess: nil)
+            VaultCommands(
+                quickAccessShortcut: "⌥Space",
+                showQuickAccess: nil,
+                helpMenu: HelpMenu(topic: $helpTopic) { openWindow(id: $0) }
+            )
         }
         .environment(\.openURL, OpenURLAction { _ in .discarded })
+
+        HelpWindows(topic: $helpTopic, quickAccessShortcut: "⌥Space")
 
         Settings {
             Text("Synthetic settings")
