@@ -137,7 +137,7 @@ extension CommandFixture {
     }
 
     func enabledRowFrame(_ title: String, in window: NSWindow) -> CGRect? {
-        guard let content = window.contentView, let screen = NSScreen.screens.first else { return nil }
+        guard let content = window.contentView else { return nil }
         var pending = [content]
         var frame: CGRect?
         while let view = pending.popLast() {
@@ -147,9 +147,20 @@ extension CommandFixture {
                   let table = label.enclosingScrollView?.documentView as? NSTableView,
                   table.row(for: label) >= 0 else { continue }
             guard frame == nil, label.isEnabled, table.isEnabled, label.window === window else { return nil }
+            let list = model.navigation.viewport.scrollView?.documentView
+            if title == "w" {
+                guard table === list, table.numberOfRows == 1, table.row(for: label) == 0 else { return nil }
+            } else {
+                guard title == "Trash", table !== list else { return nil }
+            }
             let rect = label.accessibilityFrame()
-            guard !rect.isEmpty, window.frame.contains(rect) else { return nil }
-            frame = CGRect(x: rect.minX, y: screen.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
+            let row = table.rect(ofRow: table.row(for: label))
+            let bounds = window.convertToScreen(table.convert(row, to: nil))
+            guard !rect.isEmpty, bounds.contains(rect), window.frame.contains(rect) else { return nil }
+            frame = CGRect(
+                x: rect.minX - window.frame.minX, y: window.frame.maxY - rect.maxY,
+                width: rect.width, height: rect.height
+            )
         }
         return frame
     }

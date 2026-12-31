@@ -189,21 +189,24 @@ private final class CommandTrial {
     private func clickRow(at step: CommandStep) async throws {
         try await check(step)
         guard let title = step.rowTitle, let receipt = rowReceipt else { throw TrialFailure.rowLabel }
-        let labels = window.staticTexts.matching(text(title))
+        let types: [XCUIElement.ElementType] = [.tableRow, .outlineRow]
+        let row = NSPredicate(format: "elementType IN %@", types.map(\.rawValue) as NSArray)
+        let rows = window.descendants(matching: .any).matching(row)
+        let labels = rows.staticTexts.matching(text(title))
         guard labels.firstMatch.waitForExistence(timeout: 5) else { throw TrialFailure.rowLabel }
-        func matchingLabels() -> [XCUIElement] {
-            labels.allElementsBoundByAccessibilityElement.filter { receipt.matchesRow($0.frame) && $0.isHittable }
-        }
-        let matches = matchingLabels()
-        guard !matches.isEmpty else { throw TrialFailure.rowBounds }
-        guard matches.count == 1, let element = matches.first else { throw TrialFailure.rowDuplicate }
+        let bounds = window.frame
+        let visible = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
+        guard !visible.isEmpty else { throw TrialFailure.hidden }
+        guard visible.count == 1, let element = visible.first else { throw TrialFailure.rowDuplicate }
         guard element.isEnabled else { throw TrialFailure.disabled }
         let frame = element.frame
-        guard !frame.isEmpty, window.frame.contains(frame) else { throw TrialFailure.bounds }
+        guard !frame.isEmpty, bounds.contains(frame) else { throw TrialFailure.bounds }
+        let relative = frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+        guard receipt.matchesRow(relative) else { throw TrialFailure.rowBounds }
         try await check(step) {
-            let current = matchingLabels()
+            let current = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
             return current.count == 1 && current.first?.frame == frame && element.isEnabled
-                && element.isHittable && element.frame == frame
+                && self.window.frame == bounds && element.isHittable && element.frame == frame
         }
         guard rowReceipt?.rowFrame == receipt.rowFrame else { throw TrialFailure.changed }
         element.click()
