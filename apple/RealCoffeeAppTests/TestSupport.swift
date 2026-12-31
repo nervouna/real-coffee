@@ -701,6 +701,13 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         return members.map { Data("\($0.id)\0\($0.revisionDate ?? "")\0\($0.deletedDate ?? "")".utf8) }
     }
 
+    func trashedItemIds(expectedEpoch: UInt64) throws -> [String] {
+        try withLock {
+            try requireUnlocked()
+            return storedItems.compactMap { $0.deletedDate == nil ? nil : $0.id }
+        }
+    }
+
     func folderMemberVersions(folderId: String, expectedEpoch: UInt64) throws -> [Data] {
         try withLock {
             try requireUnlocked()

@@ -89,6 +89,52 @@ struct VaultTrashDeletionTests {
     }
 
     @Test
+    func emptyTrashRequiresEveryStoredTrashRowButNotUnreadableActiveRows() async throws {
+        let f = try await Fixture()
+        defer { f.cleanup() }
+        f.engine.storedItems.append(TestFixtures.login(id: "active", name: "Active"))
+        f.engine.unreadableItemIDs = ["active"]
+        try f.store.reloadItemsFromSharedStorage()
+        let prompt = try f.empty()
+        f.engine.unreadableItemIDs.insert("c")
+        try f.store.reloadItemsFromSharedStorage()
+        #expect(f.menu.confirm(prompt) == nil)
+        #expect(f.menu.emptyTrashTarget == nil)
+        #expect(f.store.deletedItems.count == 2)
+        f.select(["a", "b"])
+        let batch = try #require(f.menu.batchTarget())
+        #expect(f.menu.permanentDeletionTarget(batch)?.items.count == 2)
+        #expect(f.engine.trashEvents.isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func syncInvalidatesSingleRowConsentEvenWhenTheRowIsUnchanged(_ fails: Bool) async throws {
+        let f = try await Fixture()
+        defer { f.cleanup() }
+        f.select(["a"])
+        let target = try #require(f.menu.target(id: "a"))
+        f.menu.perform(.delete, on: target)
+        let prompt = try #require(f.state.pending)
+        f.focused = false
+        #expect(f.menu.confirm(prompt) == nil)
+        if fails {
+            f.engine.syncFailure = .Network(message: "Synthetic sync failure")
+            let result = try? await f.store.sync()
+            #expect(result == nil)
+        } else {
+            f.engine.reportsUnchanged = true
+            _ = try await f.store.refreshIfChanged()
+        }
+        f.focused = true
+        #expect(f.menu.resumeConfirmation() == nil)
+        #expect(f.state.pending == nil)
+        #expect(f.engine.trashEvents.isEmpty)
+        let fresh = try #require(f.menu.target(id: "a"))
+        f.menu.perform(.delete, on: fresh)
+        #expect(f.state.pending != nil)
+    }
+
+    @Test
     func filteredEmptyTrashCountsAllItemsAndDefaultsToCancel() async throws {
         let f = try await Fixture()
         defer { f.cleanup() }

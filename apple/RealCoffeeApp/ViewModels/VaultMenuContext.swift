@@ -755,7 +755,7 @@ struct VaultMenuContext {
         case .trash:
             request(.trash(target))
         case .delete:
-            guard let request = VaultTrashRequest(.item(target), menu: self) else { return nil }
+            guard let request = VaultTrashRequest(.item(target, folderScope), menu: self) else { return nil }
             requestPermanentDeletion(request, event: event)
         case .move(let id):
             guard let id else { return move(target, to: nil) }

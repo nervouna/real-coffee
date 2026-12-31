@@ -14,6 +14,10 @@ public extension FfiVaultEngineProtocol {
         throw FfiError.InvalidInput(message: "This engine does not support editor updates.")
     }
 
+    func trashedItemIds(expectedEpoch: UInt64) throws -> [String] {
+        throw FfiError.Conflict(message: "Trash membership unavailable.")
+    }
+
     func deleteTrashedItem(
         id: String, revisionDate: String, deletedDate: String, expectedEpoch: UInt64,
         cancellation: FfiTrashCancellation
@@ -1738,6 +1742,16 @@ public final class VaultStore {
               let item = publishedItem(for: target.version.itemId) else { return false }
         return item.revisionDate?.utf8.elementsEqual(target.revisionDate.utf8) == true
             && item.deletedDate?.utf8.elementsEqual(target.deletedDate.utf8) == true
+    }
+
+    public func containsEntireTrash(_ targets: [TrashDeletion.Target]) -> Bool {
+        guard canDeleteTrash, targets.count == deletedItems.count, let engine,
+              let epoch = try? engine.sessionEpoch(),
+              let ids = try? engine.trashedItemIds(expectedEpoch: epoch), ids.count == targets.count else {
+            return false
+        }
+        let expected = Set(targets.map { Data($0.version.itemId.utf8) })
+        return expected.count == targets.count && expected == Set(ids.map { Data($0.utf8) })
     }
 
     public func dismissTrashDeletion(_ deletion: TrashDeletion) {

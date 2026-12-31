@@ -5,7 +5,7 @@ struct VaultTrashRequest: Equatable {
     enum Scope: Equatable {
         case all(VaultFolderScope)
         case selection(VaultBatchTarget)
-        case item(VaultMenuTarget)
+        case item(VaultMenuTarget, VaultFolderScope)
     }
 
     let scope: Scope
@@ -22,7 +22,7 @@ struct VaultTrashRequest: Equatable {
             guard versions.count == rows.count else { return nil }
         case .selection(let batch):
             versions = batch.trashedVersions
-        case .item(let target):
+        case .item(let target, _):
             guard menu.resolve(target) != nil, target.permits(.delete) else { return nil }
             versions = [target.version]
         }
@@ -37,11 +37,12 @@ struct VaultTrashRequest: Equatable {
         guard store.canDeleteTrash, items.allSatisfy({ store.hasCurrentTrashTarget($0) }) else { return false }
         switch scope {
         case .all(let source):
-            return source.isCurrent(in: store, model: model) && store.deletedItems.count == items.count
+            return source.isCurrent(in: store, model: model) && store.containsEntireTrash(items)
         case .selection(let batch):
             return batch.isCurrent(in: store, model: model)
-        case .item(let target):
-            return target.isCurrent(in: store, model: model) && model.containsRows([target.version], in: store)
+        case .item(let target, let source):
+            return source.isCurrent(in: store, model: model) && target.isCurrent(in: store, model: model)
+                && model.containsRows([target.version], in: store)
         }
     }
 
@@ -91,7 +92,7 @@ extension VaultMenuContext {
         return Task {
             guard !Task.isCancelled, state.latest == prompt.id, canManageFolders,
                   request.isCurrent(in: store, model: model) else { return }
-            if case .item(let row) = request.scope {
+            if case .item(let row, _) = request.scope {
                 guard resolve(row) != nil else { return }
                 await model.deletePermanently(id: row.id, store: store)
                 return
