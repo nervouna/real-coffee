@@ -481,11 +481,13 @@ struct VaultMenuContext {
     func passwordHistoryAction(on target: VaultMenuTarget?) -> (@MainActor () -> Void)? {
         guard let target, let window = state.marker.window,
               let id = currentPasswordHistory(for: target)?.id else { return nil }
+        let windowRevision = state.windowRevision
         let focus = state.focusRevision
         let editor = model.editorGeneration
         let authority = model.presentationAuthority
         return { [weak window] in
-            guard let window, window === state.marker.window, state.focusRevision == focus,
+            guard let window, window === state.marker.window, state.windowRevision == windowRevision,
+                  state.focusRevision == focus,
                   model.editorGeneration == editor, model.presentationAuthority == authority,
                   let section = currentPasswordHistory(for: target), section.id == id else { return }
             section.scroll()

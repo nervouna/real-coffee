@@ -175,11 +175,13 @@ extension VaultMenuContext {
         let version = model.selectedItemId.flatMap { store.itemVersion(for: $0) }
         let target = VaultWindowTarget(store: store, model: model, version: version)
         let revision = model.listRevision
+        let windowRevision = state.windowRevision
         let focus = state.focusRevision
         let editor = model.editorGeneration
         let handoff = model.presentation.handoff
         return { [weak window = state.marker.window] in
-            guard window === state.marker.window, state.focusRevision == focus,
+            guard window === state.marker.window, state.windowRevision == windowRevision,
+                  state.focusRevision == focus,
                   canToggleDetails, target.isCurrent(in: store, model: model),
                   revision == model.listRevision, editor == model.editorGeneration,
                   handoff == model.presentation.handoff else { return }
@@ -201,12 +203,14 @@ extension VaultMenuContext {
         )
     }
 
+    var canGroupByType: Bool { navigationAvailable && !store.syncInProgress }
+
     var groupByTypeBinding: Binding<Bool> {
         let revision = state.windowRevision
         return Binding(
             get: { model.groupsByType },
             set: { value in
-                guard revision == state.windowRevision, navigationAvailable,
+                guard revision == state.windowRevision, canGroupByType,
                       model.groupsByType != value else { return }
                 if model.selectedSection != .watchtower || !model.searchQuery.isEmpty {
                     model.navigation.preserveViewport(in: store)
@@ -313,7 +317,7 @@ struct VaultCommands: Commands {
             }
             .disabled(!available)
             Toggle("Group by Type", isOn: menu?.groupByTypeBinding ?? .constant(false))
-                .disabled(menu?.navigationAvailable != true)
+                .disabled(menu?.canGroupByType != true)
             Toggle("Hide Empty Categories", isOn: Binding(
                 get: { menu?.model.hidesEmptyCategories ?? true },
                 set: { menu?.hideEmpty($0) }

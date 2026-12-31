@@ -301,6 +301,84 @@ struct VaultMenuTests {
         #expect(scrolls == 1)
     }
 
+    @Test(arguments: [true, false])
+    func returningFromAnotherMenuOwnerExpiresDetailAndHistoryCommands(largeType: Bool) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = menu.model
+        let window = try passwordHistoryWindow(for: menu, in: fixture)
+        defer { window.close() }
+        model.selectedItemId = "one"
+        var scrolls = 0
+        try mountHistory(menu) { scrolls += 1 }
+        let target = try #require(menu.target(id: "one"))
+        let history = try #require(menu.passwordHistoryAction(on: target))
+        let details = try #require(menu.toggleDetails)
+        let focus = menu.state.focusRevision
+        if largeType {
+            let panel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+                styleMask: .borderless, backing: .buffered, defer: false
+            )
+            panel.isReleasedWhenClosed = false
+            defer { panel.close() }
+            menu.perform(.largeType, on: target)
+            try #require(model.largeTypePage(store: menu.store) != nil)
+            model.presentation.largeTypePanel = panel
+            fixture.focused = false
+            menu.mainWindowResigned()
+            menu.otherWindowFocused(panel)
+            model.dismissLargeType()
+            model.presentation.largeTypePanel = nil
+            fixture.focused = true
+        } else {
+            let other = fixture.menu
+            model.presentation.menuState = other.state
+            model.presentation.menuState = menu.state
+        }
+        #expect(menu.state.focusRevision == focus)
+        history()
+        details()
+        #expect(scrolls == 0)
+        #expect(model.presentation.showsDetails)
+        let current = try #require(menu.target(id: "one"))
+        let freshHistory = try #require(menu.passwordHistoryAction(on: current))
+        freshHistory()
+        #expect(scrolls == 1)
+        let freshDetails = try #require(menu.toggleDetails)
+        freshDetails()
+        #expect(!model.presentation.showsDetails)
+    }
+
+    @Test
+    func groupingKeepsTheCurrentViewportWhileSyncIsInFlight() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanup() }
+        let menu = fixture.menu
+        let model = menu.model
+        let window = menuWindow(for: menu)
+        defer { window.close() }
+        let viewport = model.navigation.viewport
+        let binding = menu.groupByTypeBinding
+        let gate = TrashMoveGate()
+        defer { gate.open() }
+        fixture.harness.engine.holdNextEditorSnapshot(at: gate)
+        let sync = Task { try await menu.store.sync() }
+        try await gate.waitUntilEntered()
+        #expect(menu.store.syncInProgress)
+        #expect(!menu.canGroupByType)
+        binding.wrappedValue = true
+        #expect(!model.groupsByType)
+        #expect(model.navigation.viewport === viewport)
+        gate.open()
+        _ = try await sync.value
+        #expect(menu.canGroupByType)
+        menu.groupByTypeBinding.wrappedValue = true
+        #expect(model.groupsByType)
+        #expect(model.navigation.viewport !== viewport)
+    }
+
     @Test
     func detailsCommandExpiresWhenTheSameWindowRegainsFocus() async throws {
         let fixture = try await Fixture()
