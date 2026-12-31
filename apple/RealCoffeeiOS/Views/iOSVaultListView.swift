@@ -19,9 +19,10 @@ struct iOSVaultListView: View {
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.scenePhase) private var scenePhase
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State private var filterBarSectionMargin: CGFloat?
+    @State private var filterBar = iOSFilterBarLayout()
     @State private var listAppearances = 0
     @State private var deletion = iOSListDeletion()
     @State private var environmentImport: iOSEnvironmentImport?
@@ -79,14 +80,14 @@ struct iOSVaultListView: View {
                     Label("Drop one file to import .env", systemImage: "square.and.arrow.down")
                         .font(.headline)
                         .padding()
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: iOSLayout.panelRadius))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.accentColor.opacity(0.1))
                         .overlay {
-                            RoundedRectangle(cornerRadius: 16)
+                            RoundedRectangle(cornerRadius: iOSLayout.panelRadius)
                                 .strokeBorder(.tint, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
                         }
-                        .padding(8)
+                        .padding(iOSLayout.controlGap)
                         .allowsHitTesting(false)
                 }
             }
@@ -187,12 +188,14 @@ struct iOSVaultListView: View {
         return List(selection: selection) {
             Section {
                 categoryFilterBar
-                    .measuringSectionMargin($filterBarSectionMargin)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .measuringFilterBar($filterBar, direction: layoutDirection)
+                    .listRowInsets(EdgeInsets(
+                        top: iOSLayout.chipRowInset, leading: 0, bottom: iOSLayout.chipRowInset, trailing: 0
+                    ))
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             }
-            .fullWidthSectionMargins(isActive: filterBarSectionMargin != nil)
+            .fullWidthSectionMargins(isActive: filterBar.expanded)
 
             if let errorMessage = splitViewModel.errorMessage {
                 Section {
@@ -239,6 +242,7 @@ struct iOSVaultListView: View {
                 } header: {
                     HStack {
                         Text("\(displayed.count) \(displayed.count == 1 ? "item" : "items")")
+                            .accessibilityIdentifier("vaultItemCount")
                         Spacer()
                         if let lastSync = store.lastSyncAt {
                             Text("Synced \(lastSync.formatted(date: .omitted, time: .shortened))")
@@ -250,7 +254,7 @@ struct iOSVaultListView: View {
         .listStyle(.insetGrouped)
         .onAppear { listAppearances += 1 }
         .coordinateSpace(.named(Self.listSpace))
-        .resettingSectionMargin($filterBarSectionMargin)
+        .resettingFilterBar($filterBar)
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .list)
         .modifier(PermanentDeletionDialog(deletion: deletion, store: store, splitViewModel: splitViewModel))
         .navigationTitle("Vault")
@@ -304,7 +308,9 @@ struct iOSVaultListView: View {
     private var categoryFilterBar: some View {
         ScrollViewReader { proxy in
             categoryChipScroller
-                .onAppear { revealSelectedChip(proxy) }
+                .onChange(of: filterBar.viewport, initial: true) { _, _ in
+                    revealSelectedChip(proxy)
+                }
                 .onChange(of: splitViewModel.selectedSection) { _, _ in
                     revealSelectedChip(proxy)
                 }
@@ -318,6 +324,7 @@ struct iOSVaultListView: View {
     }
 
     private func revealSelectedChip(_ proxy: ScrollViewProxy) {
+        if #available(iOS 26.0, *), filterBar.viewport == nil { return }
         let selected = splitViewModel.selectedSection
         guard visibleChips.contains(where: { $0.section == selected }) else { return }
         Task { @MainActor in
@@ -332,8 +339,9 @@ struct iOSVaultListView: View {
     }
 
     private var categoryChipScroller: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+        let margins = filterBar.margins(for: layoutDirection)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: iOSLayout.controlGap) {
                 ForEach(visibleChips) { chip in
                     let isSelected = splitViewModel.selectedSection == chip.section
                     let count = splitViewModel.count(for: chip.section, in: store)
@@ -342,7 +350,7 @@ struct iOSVaultListView: View {
                         store.recordUserActivity()
                     } label: {
                         Label {
-                            HStack(spacing: 4) {
+                            HStack(spacing: iOSLayout.labelGap) {
                                 Text(chip.title)
                                 if count > 0 {
                                     Text("\(count)")
@@ -353,9 +361,9 @@ struct iOSVaultListView: View {
                         } icon: {
                             iOSVaultIcon(systemImage: chip.systemImage)
                         }
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .font(iOSLayout.chipFont)
+                        .padding(.horizontal, iOSLayout.controlInset)
+                        .padding(.vertical, iOSLayout.chipVerticalInset)
                         .background(
                             isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
                             in: Capsule()
@@ -367,17 +375,17 @@ struct iOSVaultListView: View {
                 }
             }
             .contentShape(.interaction, Rectangle())
-            .padding(.horizontal, 16)
+            .padding(.horizontal, iOSLayout.contentInset)
             #if DEBUG
             .background {
                 if let pan = iOSFilterMotion.fixture?.pan,
-                   let anchor = iOSFilterPanAnchor(observation: pan, sectionMargin: filterBarSectionMargin) {
+                   let anchor = iOSFilterPanAnchor(observation: pan, sectionMargin: margins?.leading) {
                     anchor.allowsHitTesting(false)
                 }
             }
             #endif
         }
-        .contentMargins(.horizontal, filterBarSectionMargin ?? 0, for: .scrollContent)
+        .contentMargins(.horizontal, margins ?? EdgeInsets(), for: .scrollContent)
         .accessibilityIdentifier("categoryFilterBar")
         #if DEBUG
         .modifier(iOSFilterMotionObservation())
@@ -598,8 +606,8 @@ private struct iOSVaultIcon: View {
                     Image(systemName: systemImage)
                         .resizable()
                         .scaledToFit()
-                        .padding(.horizontal, 1)
-                        .offset(y: 1)
+                        .padding(.horizontal, iOSLayout.symbolInset)
+                        .offset(y: iOSLayout.symbolInset)
                         .accessibilityHidden(true)
                 }
         } else {
@@ -614,11 +622,11 @@ private struct iOSVaultItemRow: View {
     let appearance: iOSVaultRowAppearance
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: iOSLayout.controlInset) {
             icon
                 .font(.title3)
                 .foregroundStyle(.tint)
-                .frame(width: 28)
+                .frame(width: iOSLayout.listIconWidth)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(iOSVaultRowAppearance.typeLabel(of: item))
 
@@ -633,7 +641,7 @@ private struct iOSVaultItemRow: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, iOSLayout.textGap)
     }
 
     private var hasTotp: Bool {
@@ -664,14 +672,15 @@ private extension View {
     }
 
     @ViewBuilder
-    func measuringSectionMargin(_ margin: Binding<CGFloat?>) -> some View {
+    func measuringFilterBar(_ layout: Binding<iOSFilterBarLayout>, direction: LayoutDirection) -> some View {
         if #available(iOS 26.0, *) {
-            self.onGeometryChange(for: CGFloat.self) {
-                $0.frame(in: .named(iOSVaultListView.listSpace)).minX
-            } action: { leading in
-                if margin.wrappedValue == nil {
-                    margin.wrappedValue = leading
-                }
+            let expanded = layout.wrappedValue.expanded
+            self.onGeometryChange(for: CGRect.self) { proxy in
+                let frame = proxy.frame(in: .named(iOSVaultListView.listSpace))
+                let safe = expanded ? proxy.safeAreaInsets : EdgeInsets()
+                return iOSFilterBarLayout.horizontalBounds(frame, safeArea: safe, direction: direction)
+            } action: { bounds in
+                layout.wrappedValue.measure(bounds, expanded: expanded)
             }
         } else {
             self
@@ -679,12 +688,12 @@ private extension View {
     }
 
     @ViewBuilder
-    func resettingSectionMargin(_ margin: Binding<CGFloat?>) -> some View {
+    func resettingFilterBar(_ layout: Binding<iOSFilterBarLayout>) -> some View {
         if #available(iOS 26.0, *) {
             self.onGeometryChange(for: CGFloat.self) {
                 $0.size.width
-            } action: { _ in
-                margin.wrappedValue = nil
+            } action: { previous, current in
+                if previous > 0, previous != current { layout.wrappedValue = iOSFilterBarLayout() }
             }
         } else {
             self
