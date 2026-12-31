@@ -144,7 +144,7 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
             guard key === main, state.mainWindowFocused, state.pending == nil else { return }
         }
         if stage == .context {
-            guard let menu = contextMenu, menu.item(withTitle: "Restore")?.isEnabled == true,
+            guard let menu = contextMenu, menu.item(withTitle: "Restore (2)")?.isEnabled == true,
                   menu.item(withTitle: "Delete Permanently…")?.isEnabled == true else { return }
         } else if contextMenu != nil {
             return
