@@ -2,8 +2,8 @@ use crate::error::FfiError;
 use crate::types::{
     FfiAssertPasskeyOutcome, FfiAssertPasskeyRequest, FfiCreatePasskeyOutcome,
     FfiCreatePasskeyRequest, FfiSessionTokens, FfiSignInOutcome, FfiSyncIfChangedOutcome,
-    FfiSyncSummary, FfiTwoFactorProvider, FfiVaultFolder, FfiVaultItem, FfiVaultPasskeyEntry,
-    FfiVaultProfile, FfiVaultStatus, NewFfiVaultItem,
+    FfiSyncSummary, FfiTrashOutcome, FfiTwoFactorProvider, FfiVaultFolder, FfiVaultItem,
+    FfiVaultPasskeyEntry, FfiVaultProfile, FfiVaultStatus, NewFfiVaultItem,
 };
 use rc_core::api::{
     AuthSession, DeviceType, ServerUrl, TwoFactorAuth, TwoFactorProvider, VaultwardenClient,
@@ -17,6 +17,30 @@ use rc_core::vault::{DeviceInfo, SessionEpoch, VaultEngine};
 use serde_json::Map;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Default, uniffi::Object)]
+pub struct FfiTrashCancellation {
+    cancelled: AtomicBool,
+}
+
+#[uniffi::export]
+impl FfiTrashCancellation {
+    #[uniffi::constructor]
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
 
 #[derive(uniffi::Object)]
 pub struct FfiVaultEngine {
@@ -377,6 +401,24 @@ impl FfiVaultEngine {
             self.engine
                 .delete_item(&id, expected_epoch.map(SessionEpoch::from)),
         )
+    }
+
+    pub fn delete_trashed_item(
+        &self,
+        id: String,
+        revision_date: String,
+        deleted_date: String,
+        expected_epoch: u64,
+        cancellation: Arc<FfiTrashCancellation>,
+    ) -> Result<FfiTrashOutcome, FfiError> {
+        self.block_on(self.engine.delete_trashed_item(
+            &id,
+            &revision_date,
+            &deleted_date,
+            SessionEpoch::from(expected_epoch),
+            &cancellation.cancelled,
+        ))
+        .map(FfiTrashOutcome::from)
     }
 
     pub fn create_folder(

@@ -673,6 +673,25 @@ impl VaultStorage {
         Ok(())
     }
 
+    pub(crate) fn delete_unchanged_cipher(&self, write: &CipherWrite) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_sqlite()?;
+        require_account(&tx, &write.account)?;
+        let id = &write.original()?.id;
+        let current = Self::read_cipher(&tx, id)?;
+        write.require_original(current.as_ref())?;
+        let deleted = tx
+            .execute("DELETE FROM ciphers WHERE id = ?1", params![id])
+            .map_sqlite()?;
+        if deleted != 1 {
+            return Err(CoreError::Conflict("trash item not removed".to_owned()));
+        }
+        invalidate_remote_revision(&tx)?;
+        tx.commit().map_sqlite()
+    }
+
     pub fn delete_cipher(&self, id: &str) -> Result<(), CoreError> {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM ciphers WHERE id = ?1", params![id])
@@ -839,12 +858,7 @@ impl VaultStorage {
                 "folder not updated; sync again".to_owned(),
             ));
         }
-        tx.execute(
-            "UPDATE sync_meta SET remote_revision_ms = NULL, remote_revision_sync_at_ms = NULL
-             WHERE remote_revision_ms IS NOT NULL OR remote_revision_sync_at_ms IS NOT NULL",
-            [],
-        )
-        .map_sqlite()?;
+        invalidate_remote_revision(&tx)?;
         tx.commit().map_sqlite()
     }
 
@@ -858,6 +872,16 @@ impl VaultStorage {
         tx.commit().map_sqlite()?;
         Ok(())
     }
+}
+
+fn invalidate_remote_revision(tx: &Transaction<'_>) -> Result<(), CoreError> {
+    tx.execute(
+        "UPDATE sync_meta SET remote_revision_ms = NULL, remote_revision_sync_at_ms = NULL
+             WHERE remote_revision_ms IS NOT NULL OR remote_revision_sync_at_ms IS NOT NULL",
+        [],
+    )
+    .map_sqlite()?;
+    Ok(())
 }
 
 fn read_data_version(conn: &Connection) -> Result<i64, CoreError> {

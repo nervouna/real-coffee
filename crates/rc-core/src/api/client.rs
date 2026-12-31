@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -26,6 +27,7 @@ const CLIENT_VERSION_HEADER: &str = "bitwarden-client-version";
 pub struct VaultwardenClient {
     base_url: ServerUrl,
     http: reqwest::Client,
+    trash_http: OnceLock<Result<reqwest::Client, CoreError>>,
 }
 
 impl fmt::Debug for VaultwardenClient {
@@ -38,19 +40,27 @@ impl fmt::Debug for VaultwardenClient {
 
 impl VaultwardenClient {
     pub fn new(base_url: ServerUrl) -> Result<Self, CoreError> {
+        let http = Self::http_builder()
+            .build()
+            .map_err(|err| CoreError::Network(format!("failed to build HTTP client: {err}")))?;
+        Ok(Self {
+            base_url,
+            http,
+            trash_http: OnceLock::new(),
+        })
+    }
+
+    fn http_builder() -> reqwest::ClientBuilder {
         let mut headers = HeaderMap::new();
         headers.insert(
             HeaderName::from_static(CLIENT_VERSION_HEADER),
             HeaderValue::from_static(BITWARDEN_CLIENT_VERSION),
         );
-        let http = reqwest::Client::builder()
+        reqwest::Client::builder()
             .redirect(Policy::none())
             .timeout(DEFAULT_TIMEOUT)
             .user_agent(USER_AGENT)
             .default_headers(headers)
-            .build()
-            .map_err(|err| CoreError::Network(format!("failed to build HTTP client: {err}")))?;
-        Ok(Self { base_url, http })
     }
 
     #[must_use]
@@ -298,6 +308,74 @@ impl VaultwardenClient {
             .await
             .map_err(map_transport_error)?;
         decode_empty_response(response).await
+    }
+
+    async fn trash_request(
+        &self,
+        method: reqwest::Method,
+        access_token: &SecretString,
+        id: &str,
+    ) -> Result<reqwest::Response, CoreError> {
+        let http = self.trash_http.get_or_init(|| {
+            Self::http_builder()
+                .retry(reqwest::retry::never())
+                .build()
+                .map_err(map_transport_error)
+        });
+        let token = validate_access_token(access_token)?;
+        let url = self.base_url.endpoint(&["api", "ciphers", id])?;
+        let response = http
+            .as_ref()
+            .map_err(Clone::clone)?
+            .request(method, url)
+            .bearer_auth(token)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
+            .send()
+            .await
+            .map_err(map_transport_error)?;
+        if !response.status().is_success() {
+            return Err(CoreError::Api {
+                status: response.status().as_u16(),
+                message: "trash request rejected".to_owned(),
+            });
+        }
+        Ok(response)
+    }
+
+    pub(crate) async fn read_trash_cipher(
+        &self,
+        access_token: &SecretString,
+        id: &str,
+    ) -> Result<Cipher, CoreError> {
+        let response = self
+            .trash_request(reqwest::Method::GET, access_token, id)
+            .await?;
+        if response.status() != StatusCode::OK {
+            return Err(CoreError::Conflict("unexpected trash response".to_owned()));
+        }
+        let bytes = response.bytes().await.map_err(map_transport_error)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| CoreError::Serialization("invalid trash response".to_owned()))
+    }
+
+    pub(crate) async fn delete_trash_cipher(
+        &self,
+        access_token: &SecretString,
+        id: &str,
+    ) -> Result<(), CoreError> {
+        let response = self
+            .trash_request(reqwest::Method::DELETE, access_token, id)
+            .await?;
+        if !matches!(response.status(), StatusCode::OK | StatusCode::NO_CONTENT) {
+            return Err(CoreError::Network("unconfirmed trash deletion".to_owned()));
+        }
+        let bytes = response.bytes().await.map_err(map_transport_error)?;
+        if !bytes.iter().all(u8::is_ascii_whitespace) {
+            return Err(CoreError::Serialization(
+                "unexpected trash deletion response".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn create_folder(

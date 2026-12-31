@@ -29,10 +29,13 @@ use crate::vault::now_utc_iso8601;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+
+mod trash;
+pub use trash::TrashOutcome;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultStatus {
@@ -234,6 +237,7 @@ pub struct VaultEngine {
     client: VaultwardenClient,
     state: RwLock<InnerState>,
     write_generation: AtomicU64,
+    deleting_trash: AtomicBool,
 }
 
 impl std::fmt::Debug for VaultEngine {
@@ -262,6 +266,7 @@ impl VaultEngine {
                 session: initial_session,
             }),
             write_generation: AtomicU64::new(0),
+            deleting_trash: AtomicBool::new(false),
         })
     }
 
@@ -1135,7 +1140,7 @@ impl VaultEngine {
         let (result, recheck) = {
             let guard = self.read_state()?;
             let key = authority.key(&guard)?;
-            if !valid_folder_id(&created.id) {
+            if !valid_resource_id(&created.id) {
                 return Err(CoreError::Conflict(
                     "invalid created folder ID; sync again".to_owned(),
                 ));
@@ -1230,7 +1235,7 @@ impl VaultEngine {
         let guard = self.read_state()?;
         unlocked_key_expecting(&guard, Some(expected_epoch))?;
         let authority = FolderAuthority::capture(&guard, &self.client)?;
-        if !valid_folder_id(id) {
+        if !valid_resource_id(id) {
             return Err(CoreError::InvalidInput("invalid folder ID".to_owned()));
         }
         self.storage.folder_member_versions(&authority.account, id)
@@ -1259,7 +1264,7 @@ impl VaultEngine {
         let (access, refresh) = unlocked_tokens(&guard)?;
         let authority = FolderAuthority::capture(&guard, &self.client)?;
         let id = folder.id.as_str();
-        if !valid_folder_id(id) {
+        if !valid_resource_id(id) {
             return Err(CoreError::InvalidInput("invalid folder ID".to_owned()));
         }
         let original = self
@@ -1605,7 +1610,7 @@ fn unlocked_user_id(guard: &InnerState) -> Option<String> {
     }
 }
 
-fn valid_folder_id(id: &str) -> bool {
+fn valid_resource_id(id: &str) -> bool {
     !matches!(id, "" | "." | "..")
         && id.trim() == id
         && !id.contains(['/', '\\'])

@@ -1691,7 +1691,7 @@ fn ffi_ssh_key_item_carries_public_half_only_and_debug_never_prints_private_key(
 }
 
 struct SshKeyEngineFixture {
-    _temp: TempDirGuard,
+    temp: TempDirGuard,
     rt: tokio::runtime::Runtime,
     server: MockServer,
     engine: Arc<FfiVaultEngine>,
@@ -1796,7 +1796,7 @@ fn ssh_key_engine_fixture(label: &str) -> SshKeyEngineFixture {
     engine.sync().unwrap();
 
     SshKeyEngineFixture {
-        _temp: temp,
+        temp,
         rt,
         server,
         engine,
@@ -2362,4 +2362,72 @@ fn dotenv_diagnostics_and_debug_contain_only_metadata() {
     for marker in ["TEST_NAME", "BAD-NAME", "synthetic", "private-note"] {
         assert!(!debug.contains(marker));
     }
+}
+
+#[test]
+fn checked_trash_ffi_preserves_cancellation_epoch_and_single_item_outcomes() {
+    let fixture = ssh_key_engine_fixture("checked-trash");
+    let store = rc_core::storage::VaultStorage::open(fixture.temp.db_path()).unwrap();
+    let mut item = store.get_cipher("cipher-ssh-1").unwrap().unwrap();
+    item.edit = Some(true);
+    let deleted = "2026-02-02T12:00:00.000Z";
+    item.deleted_date = Some(deleted.to_owned());
+    store.upsert_cipher(&item).unwrap();
+    let engine = &fixture.engine;
+    let epoch = engine.session_epoch().unwrap();
+    let delete = |current, cancellation| {
+        engine.delete_trashed_item(
+            item.id.clone(),
+            item.revision_date.clone().unwrap(),
+            deleted.to_owned(),
+            current,
+            cancellation,
+        )
+    };
+    fixture.rt.block_on(fixture.server.reset());
+    let stopped = FfiTrashCancellation::new();
+    assert!(!stopped.is_cancelled());
+    stopped.cancel();
+    assert!(stopped.is_cancelled());
+    assert_eq!(delete(epoch, stopped).unwrap(), FfiTrashOutcome::Stopped);
+    assert!(matches!(
+        delete(epoch.wrapping_add(1), FfiTrashCancellation::new()),
+        Err(FfiError::VaultLocked)
+    ));
+    assert!(
+        fixture
+            .rt
+            .block_on(fixture.server.received_requests())
+            .unwrap()
+            .is_empty()
+    );
+    fixture.rt.block_on(async {
+        for (verb, reply) in [
+            ("GET", ResponseTemplate::new(200).set_body_json(&item)),
+            ("DELETE", ResponseTemplate::new(204)),
+        ] {
+            Mock::given(method(verb))
+                .and(path("/api/ciphers/cipher-ssh-1"))
+                .and(header("authorization", "Bearer jwt-ssh-1"))
+                .respond_with(reply)
+                .expect(1)
+                .mount(&fixture.server)
+                .await;
+        }
+    });
+    let running = FfiTrashCancellation::new();
+    assert_eq!(
+        delete(epoch, running.clone()).unwrap(),
+        FfiTrashOutcome::Deleted
+    );
+    assert_eq!(delete(epoch, running).unwrap(), FfiTrashOutcome::Skipped);
+    assert!(store.get_cipher(&item.id).unwrap().is_none());
+    assert_eq!(
+        fixture
+            .rt
+            .block_on(fixture.server.received_requests())
+            .unwrap()
+            .len(),
+        2
+    );
 }

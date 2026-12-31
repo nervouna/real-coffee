@@ -8,7 +8,7 @@ mod tests;
 
 uniffi::setup_scaffolding!();
 
-pub use engine::{FfiVaultEngine, new_engine, new_engine_with_device_type};
+pub use engine::{FfiTrashCancellation, FfiVaultEngine, new_engine, new_engine_with_device_type};
 pub use error::FfiError;
 pub use functions::{
     analyze_dotenv, analyze_vault, api_credential_expires_name, api_credential_marker_name,
@@ -26,10 +26,10 @@ pub use types::{
     FfiKdfConfig, FfiMatchedField, FfiPasskeyAlgorithm, FfiPasskeyClientDataInput,
     FfiPassphraseOptions, FfiPasswordAssessment, FfiPasswordOptions, FfiPasswordStrength,
     FfiReusedPasswordGroup, FfiSearchHit, FfiSearchOptions, FfiSessionTokens, FfiSignInOutcome,
-    FfiSshKeyMaterial, FfiSyncIfChangedOutcome, FfiSyncSummary, FfiTotpCode, FfiTwoFactorChallenge,
-    FfiTwoFactorProvider, FfiUriMatchMode, FfiUtf8Range, FfiVaultCard, FfiVaultFido2Credential,
-    FfiVaultField, FfiVaultFolder, FfiVaultIdentity, FfiVaultItem, FfiVaultLogin, FfiVaultLoginUri,
-    FfiVaultPasskeyEntry, FfiVaultPasswordHistory, FfiVaultProfile, FfiVaultSecureNote,
-    FfiVaultSshKey, FfiVaultStatus, FfiWatchtowerItemRef, FfiWatchtowerReport,
-    FfiWeakPasswordFinding, FfiWeakPasswordReason, NewFfiVaultItem,
+    FfiSshKeyMaterial, FfiSyncIfChangedOutcome, FfiSyncSummary, FfiTotpCode, FfiTrashOutcome,
+    FfiTwoFactorChallenge, FfiTwoFactorProvider, FfiUriMatchMode, FfiUtf8Range, FfiVaultCard,
+    FfiVaultFido2Credential, FfiVaultField, FfiVaultFolder, FfiVaultIdentity, FfiVaultItem,
+    FfiVaultLogin, FfiVaultLoginUri, FfiVaultPasskeyEntry, FfiVaultPasswordHistory,
+    FfiVaultProfile, FfiVaultSecureNote, FfiVaultSshKey, FfiVaultStatus, FfiWatchtowerItemRef,
+    FfiWatchtowerReport, FfiWeakPasswordFinding, FfiWeakPasswordReason, NewFfiVaultItem,
 };
