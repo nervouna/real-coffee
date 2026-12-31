@@ -243,7 +243,7 @@ struct VaultCommands: Commands {
     @FocusedValue(\.vaultEditor) private var editor
     let quickAccessShortcut: String
     let showQuickAccess: (@MainActor () -> Void)?
-    var showKeyboardShortcuts: (@MainActor () -> Void)? = nil
+    let helpMenu: HelpMenu
 
     private var available: Bool { menu?.isAvailable == true }
 
@@ -375,19 +375,7 @@ struct VaultCommands: Commands {
         }
 
         CommandGroup(replacing: .help) {
-            if let showKeyboardShortcuts {
-                Button("Keyboard Shortcuts") { showKeyboardShortcuts() }
-                Divider()
-            }
-            if let repository = URL(string: "https://github.com/nervouna/real-coffee") {
-                Link("Real Coffee on GitHub", destination: repository)
-                Link("Release Notes", destination: repository.appending(path: "releases"))
-                Divider()
-                Link("Report an Issue", destination: repository.appending(path: "issues/new")
-                    .appending(queryItems: [URLQueryItem(name: "labels", value: "bug")]))
-                Link("Request a Feature", destination: repository.appending(path: "issues/new")
-                    .appending(queryItems: [URLQueryItem(name: "labels", value: "enhancement")]))
-            }
+            helpMenu
         }
     }
 }
