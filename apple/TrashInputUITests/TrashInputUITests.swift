@@ -95,8 +95,10 @@ private final class TrashTrial {
             throw InputFailure.focus
         }
         let deadline = ContinuousClock.now + .seconds(8)
+        guard app.state == .runningForeground else { throw InputFailure.focus }
         try await confirmFocus(stage, deadline: deadline)
         if let current {
+            guard app.state == .runningForeground else { throw InputFailure.focus }
             guard current() else { throw InputFailure.control }
             let validUntil = ContinuousClock.now + .milliseconds(500)
             try await confirmFocus(stage, deadline: min(validUntil, deadline))
@@ -108,7 +110,7 @@ private final class TrashTrial {
         try run.write(request, to: "request")
         while ContinuousClock.now < deadline {
             if let receipt: TrashReceipt = run.read("receipt"), receipt.request == request {
-                guard app.state == .runningForeground, run.activeHost(host),
+                guard host.isActive, run.activeHost(host),
                       receipt.matches(request, pid: host.processIdentifier, main: main, sheet: sheet),
                       ContinuousClock.now < deadline else {
                     throw InputFailure.focus
