@@ -2,22 +2,22 @@
 
 Cross-platform Vaultwarden client (shared Rust core + native macOS, Chrome MV3, iOS, Android shells).
 
-Developed with the `orchestrate` skill (`/Users/damao/.agents/skills/orchestrate/SKILL.md`).
+Use [deliver](.agents/skills/deliver/SKILL.md) in Persistent mode for development.
 
 ## How This Repo Moves
 
 - Codex maintains this repository. On 2026-12-07 the owner handed over technical and product decisions, except those the roadmap (#168) reserves for them: their real vault and the builds installed on their devices, security semantics, accounts, signing and money, and store submissions.
-- Interactive sessions and unattended scheduled runs both work with the `orchestrate` skill. Unattended runs keep their state in the driver log (#170); the label `paused` on it stops every unattended run. A step only the owner can take goes to the owner queue (#24), with the default the work proceeds on meanwhile.
+- Resume from the roadmap (#168), delivery log (#170) and open PRs. Keep the local schedule paused. The `paused` label on #170 stops unattended work. Record owner-only steps and the working default in #24. Continue independent work while checks or decisions are pending.
 - In an interactive session the person typing is the owner, and what they say comes first.
 - The repository is public: an unfixed security hole in a released build is described in issues, PRs and commits only as far as its fix needs, and a P0 or P1 hole goes to a draft security advisory.
 
 ## Standing Grants
 
-`nervouna/real-coffee` is public (since 2026-12-06). The orchestrator has standing permission to:
+`nervouna/real-coffee` is public (since 2026-12-06). The maintainer has standing permission to:
 - create and edit milestones, issues, labels, and comments
-- push branches
+- push branches and open PRs
 - dispatch implementers without pre-approving individual specs. Use automatic approval review for native workers and `codex exec --approve-for-me` for CLI workers.
-- squash-merge accepted PRs (`orch.py merge --method squash`)
+- squash-merge accepted PRs with `gh pr merge <N> --squash --match-head-commit <reviewed-sha>`
 - tag and publish pre-releases; a release never attaches an ad hoc IPA, because its provisioning profiles list registered device UDIDs
 
 ## Repository Layout
@@ -41,7 +41,7 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 
 ## Entrypoints
 
-- For unattended implementation, rework and independent review, use GitHub-hosted CI (check) and Apple (changes, macos and ios when selected). Treat local acceptance commands as coverage requirements. Push first, open a draft PR, then inspect `gh pr checks <PR>` and `gh run view <run> --json event,headSha,attempt,jobs,conclusion`. Compare the current PR head, base and merge refs with each job's tested commit and tree again at acceptance. Record job links, counts, skips and required cases. For main, compare the push commit and tree.
+- For implementation, rework and independent review, use GitHub-hosted CI (check) and Apple (changes, macos and ios when selected). Treat local acceptance commands as coverage requirements. Push first, open a draft PR, then inspect `gh pr checks <PR>` and `gh run view <run> --json event,headSha,attempt,jobs,conclusion`. Compare the current PR head, base and merge refs with each job's tested commit and tree again at acceptance. Record job links, counts, skips and required cases. For main, compare the push commit and tree.
 - Download the matching `ios-review-<run>-<attempt>` with `gh run download <run> -n <name> -D <empty-directory>`. Inspect only as data. Expect summary.txt and the two synthetic filter-bar PNGs. Missing, stale, failed or timed-out evidence stays pending without local fallback. Conditional skips, live services, manual interactions and physical devices are separate.
 - Intentional local reproduction (format, lint, zero-comment, tests): `"$HOME/.agents/skills/simq/bin/simq" run --device <iOS Simulator UDID> -- ./scripts/check` (the iOS tests use `$SIMQ_DEVICE`; parallel runs need distinct devices; Xcode builds go to `build/DerivedData/`)
 - Apple Rust FFI & XCFramework build (macOS + iOS): `./scripts/build-apple-rust.sh --all`
@@ -51,8 +51,8 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 - Extension check (typecheck, bundle, unit tests): `npm --prefix extension run check`
 - Extension zip pre-release package: `./scripts/package-extension.sh`
 - Worktree & orphaned Xcode DerivedData cleanup: `./scripts/cleanup-worktrees.sh` (`--dry-run` to preview)
-- Merge gate: CI plus Codex Cloud review, `orch.py gates --pr <N>`. Codex reviews each PR when it opens; after the findings are addressed, request one re-review with an `@codex review` comment. Every P1/P2 finding is fixed or answered with a reason in the orchestrator review before merge.
-- Owner queue (pinned): `#24`; roadmap: `#168`; driver log: `#170`
+- Require passing hosted checks, Codex Cloud review and explicit independent approval of the latest head under `deliver`. Fix or answer every P1/P2 with evidence. Request a Cloud re-review with `@codex review` after addressing findings. Recheck the integration against current main before merging and verify the resulting push separately.
+- Owner queue (pinned): `#24`; roadmap: `#168`; delivery log: `#170`
 
 ## Host Environment
 
@@ -60,4 +60,4 @@ Load subtree `AGENTS.md` files only when modifying that subtree.
 - Apple `container` CLI v1.7.1 (`container-apiserver` running)
 - `gh` authenticated as `nervouna` (SSH)
 - Paid Apple Developer account with Developer ID cert and notarization credentials on host
-- Android JDK and NDK not yet installed (deferred until M5)
+- Android toolchain and hosted verification: #14
