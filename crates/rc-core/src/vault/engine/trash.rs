@@ -175,7 +175,7 @@ impl VaultEngine {
             .delete_trash_cipher(&write.access, target.id)
             .await
         {
-            Ok(()) => self.commit_trash_deletion(&write),
+            Ok(()) => self.commit_trash_deletion(&write, cancelled),
             Err(
                 error @ CoreError::Api {
                     status: 400..=407 | 409..=499,
@@ -186,13 +186,24 @@ impl VaultEngine {
         }
     }
 
-    fn commit_trash_deletion(&self, write: &ItemWrite) -> Result<TrashOutcome, CoreError> {
+    fn commit_trash_deletion(
+        &self,
+        write: &ItemWrite,
+        cancelled: &AtomicBool,
+    ) -> Result<TrashOutcome, CoreError> {
         let guard = self.read_state()?;
         if guard.epoch != write.epoch {
             return Err(CoreError::SignedOut);
         }
         self.record_local_write();
-        require_authority(&guard, write)?;
+        match require_authority(&guard, write) {
+            Ok(()) => {}
+            Err(CoreError::Auth(_)) => {
+                cancelled.store(true, Ordering::Release);
+                return Ok(TrashOutcome::Deleted);
+            }
+            Err(error) => return Err(error),
+        }
         if self
             .storage
             .delete_unchanged_cipher(&write.pending)

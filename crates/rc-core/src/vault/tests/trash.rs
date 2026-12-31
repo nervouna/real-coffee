@@ -327,6 +327,30 @@ async fn locking_replacing_tokens_or_signing_out_during_the_read_stops_the_write
 }
 
 #[tokio::test]
+async fn a_confirmed_delete_after_token_replacement_counts_once_and_stops_the_batch() {
+    let server = MockServer::start().await;
+    let engine = fixture(&server).await;
+    let original = cached(&engine, LOGIN);
+    allow_read(&server, &engine).await;
+    let gate = delayed(&server, "DELETE", FIRST, ResponseTemplate::new(204)).await;
+    let flag = AtomicBool::new(false);
+    let mut pending = pin!(remove(&engine, LOGIN, &flag));
+    wait_for_request(&gate, pending.as_mut()).await;
+    engine.attach_session(&peer_session()).unwrap();
+    assert_eq!(pending.await.unwrap(), TrashOutcome::Deleted);
+    assert!(flag.load(Ordering::Acquire));
+    assert_eq!(cached(&engine, LOGIN), original);
+    assert_eq!(
+        remove(&engine, CARD, &flag).await.unwrap(),
+        TrashOutcome::Stopped
+    );
+    assert_eq!(
+        requests(&server).await,
+        [format!("GET {FIRST}"), format!("DELETE {FIRST}")]
+    );
+}
+
+#[tokio::test]
 async fn a_late_delete_reply_cannot_commit_across_a_lock_or_a_sign_out() {
     for sign_out in [false, true] {
         let server = MockServer::start().await;
