@@ -394,6 +394,12 @@ final class iOSFilterBarLayoutTests: XCTestCase {
             let scroll = descendant(UIScrollView.self, in: filter, matching: { $0.contentSize.width > $0.bounds.width })
             guard let scroller = check.found(scroll) else { continue }
             let card = item.convert(item.bounds, to: window)
+            let countLabel = descendant(UILabel.self, in: list, matching: { $0.accessibilityIdentifier == "vaultItemCount" })
+            guard let count = check.found(countLabel), check.matches(count.isAccessibilityElement),
+                  check.matches(count.text == "\(rows) \(rows == 1 ? "item" : "items")") else { continue }
+            let countFrame = count.convert(count.bounds, to: window)
+            guard check.matches(!countFrame.isEmpty), check.matches(countFrame.width < card.width / 2),
+                  check.matches(abs(countFrame.minX - card.minX - 16) <= 1) else { continue }
             let bar = scroller.convert(scroller.bounds, to: window)
             let listFrame = list.convert(list.bounds, to: window)
             let full = if #available(iOS 26.0, *) { listFrame } else { card }

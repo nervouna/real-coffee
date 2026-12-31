@@ -244,13 +244,8 @@ struct iOSVaultListView: View {
                     }
                 } header: {
                     HStack {
-                        let itemCount = Text("\(displayed.count) \(displayed.count == 1 ? "item" : "items")")
-                        itemCount
+                        VaultItemCount(count: displayed.count)
                             .fixedSize(horizontal: true, vertical: false)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(itemCount)
-                            .accessibilityAddTraits([.isStaticText, .isHeader])
-                            .accessibilityIdentifier("vaultItemCount")
                         Spacer()
                         if let lastSync = store.lastSyncAt {
                             Text("Synced \(lastSync.formatted(date: .omitted, time: .shortened))")
@@ -622,6 +617,25 @@ struct iOSVaultListView: View {
                 .tint(.indigo)
             }
         }
+    }
+}
+
+private struct VaultItemCount: UIViewRepresentable {
+    let count: Int
+
+    func makeUIView(context: Context) -> UILabel {
+        let label = UILabel()
+        label.font = .preferredFont(forTextStyle: .footnote)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .secondaryLabel
+        label.isAccessibilityElement = true
+        label.accessibilityIdentifier = "vaultItemCount"
+        label.accessibilityTraits = [.staticText, .header]
+        return label
+    }
+
+    func updateUIView(_ label: UILabel, context: Context) {
+        label.text = "\(count.formatted()) \(count == 1 ? "item" : "items")"
     }
 }
 
