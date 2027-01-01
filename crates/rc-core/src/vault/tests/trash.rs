@@ -84,7 +84,7 @@ async fn trash_membership_includes_unreadable_deleted_rows_but_no_active_rows() 
     let (engine, key) =
         setup_synced_engine(&server, "all-trash@example.invalid", EPOCH_PASSWORD).await;
     let epoch = engine.session_epoch().unwrap();
-    assert!(engine.trashed_item_ids(epoch).unwrap().is_empty());
+    assert_eq!(engine.trashed_item_ids(epoch).unwrap().len(), 0);
     let storage = engine.storage();
     storage
         .upsert_cipher(&corrupt_cipher("hidden-active", &key, false))
