@@ -23,6 +23,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 mod editor;
 mod folders;
+mod sync_account;
 mod trash;
 
 static VAULT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

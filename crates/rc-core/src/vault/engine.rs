@@ -168,8 +168,11 @@ struct InnerState {
     session: SessionState,
 }
 
-#[derive(Clone, Copy)]
-struct SyncGeneration {
+struct PendingSync {
+    epoch: u64,
+    account: AccountRecord,
+    access: SecretString,
+    refresh: Option<SecretString>,
     local_writes: u64,
     data_version: i64,
 }
@@ -651,62 +654,87 @@ impl VaultEngine {
         Ok(())
     }
 
-    fn sync_generation(&self) -> Result<SyncGeneration, CoreError> {
-        Ok(SyncGeneration {
+    fn begin_sync(&self) -> Result<PendingSync, CoreError> {
+        let guard = self.read_state()?;
+        let account = signed_in_account(&guard)?;
+        if account.server_url.as_deref() != Some(server_identity(self.client.base_url()).as_str()) {
+            return Err(CoreError::SignedOut);
+        }
+        let auth = match &guard.session {
+            SessionState::SignedOut => return Err(CoreError::SignedOut),
+            SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
+                auth.as_ref().ok_or_else(|| {
+                    CoreError::Auth("missing access token; sign in required".to_owned())
+                })?
+            }
+        };
+        Ok(PendingSync {
+            epoch: guard.epoch,
+            account: account.clone(),
+            access: auth.access_token.clone(),
+            refresh: auth.refresh_token.clone(),
             local_writes: self.write_generation.load(Ordering::SeqCst),
-            data_version: self.storage.data_version()?,
+            data_version: self.storage.account_data_version(account)?,
         })
     }
 
+    fn check_sync_account(&self, pending: &PendingSync) -> Result<(), CoreError> {
+        let guard = self.read_state()?;
+        if guard.epoch != pending.epoch {
+            return Err(CoreError::SignedOut);
+        }
+        self.storage.check_account(&pending.account)
+    }
+
     pub async fn sync(&self) -> Result<SyncSummary, CoreError> {
-        let (epoch, mut access_token, mut refresh_token) = self.signed_in_tokens()?;
-        let generation = self.sync_generation()?;
-        let revision = self
-            .read_remote_revision(epoch, &mut access_token, &mut refresh_token)
-            .await?;
-        self.sync_with_revision(epoch, generation, access_token, refresh_token, revision)
-            .await
+        let mut pending = self.begin_sync()?;
+        let revision = self.read_remote_revision(&mut pending).await?;
+        self.sync_with_revision(pending, revision).await
     }
 
     pub async fn sync_if_changed(&self) -> Result<SyncIfChangedOutcome, CoreError> {
-        let (epoch, mut access_token, mut refresh_token) = self.signed_in_tokens()?;
-        let generation = self.sync_generation()?;
-        let revision = self
-            .read_remote_revision(epoch, &mut access_token, &mut refresh_token)
-            .await?;
-        if let Some(remote) = revision
-            && self.storage.remote_revision_ms()? == Some(remote)
-        {
+        let mut pending = self.begin_sync()?;
+        let revision = self.read_remote_revision(&mut pending).await?;
+        if let Some(remote) = revision {
             let checked_at_ms = now_epoch_ms();
             let guard = self.write_state()?;
-            if guard.epoch != epoch || matches!(guard.session, SessionState::SignedOut) {
+            if guard.epoch != pending.epoch || matches!(guard.session, SessionState::SignedOut) {
                 return Err(CoreError::SignedOut);
             }
-            if self
-                .storage
-                .confirm_remote_revision(remote, checked_at_ms)?
-            {
+            if self.storage.confirm_revision_for_account(
+                Some(&pending.account),
+                remote,
+                checked_at_ms,
+            )? {
                 return Ok(SyncIfChangedOutcome::Unchanged { checked_at_ms });
             }
         }
-        self.sync_with_revision(epoch, generation, access_token, refresh_token, revision)
+        self.sync_with_revision(pending, revision)
             .await
             .map(SyncIfChangedOutcome::Synced)
     }
 
+    async fn refresh_sync_access(&self, pending: &mut PendingSync) -> Result<(), CoreError> {
+        self.check_sync_account(pending)?;
+        pending.access = self
+            .refresh_for_account(
+                pending.epoch,
+                pending.refresh.take(),
+                Some(&pending.account),
+            )
+            .await?;
+        self.check_sync_account(pending)
+    }
+
     async fn read_remote_revision(
         &self,
-        epoch: u64,
-        access_token: &mut SecretString,
-        refresh_token: &mut Option<SecretString>,
+        pending: &mut PendingSync,
     ) -> Result<Option<i64>, CoreError> {
-        match self.client.revision_date(access_token).await {
+        match self.client.revision_date(&pending.access).await {
             Ok(revision) => Ok(Some(revision)),
-            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
-                *access_token = self
-                    .refresh_access_token(epoch, refresh_token.take())
-                    .await?;
-                Ok(self.client.revision_date(access_token).await.ok())
+            Err(CoreError::Auth(_)) if pending.refresh.is_some() => {
+                self.refresh_sync_access(pending).await?;
+                Ok(self.client.revision_date(&pending.access).await.ok())
             }
             Err(_) => Ok(None),
         }
@@ -714,27 +742,25 @@ impl VaultEngine {
 
     async fn sync_with_revision(
         &self,
-        epoch: u64,
-        generation: SyncGeneration,
-        access_token: SecretString,
-        refresh_token: Option<SecretString>,
+        mut pending: PendingSync,
         revision: Option<i64>,
     ) -> Result<SyncSummary, CoreError> {
-        let sync_response = match self.client.sync(&access_token).await {
+        self.check_sync_account(&pending)?;
+        let sync_response = match self.client.sync(&pending.access).await {
             Ok(resp) => resp,
-            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
-                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
-                self.client.sync(&refreshed).await?
+            Err(CoreError::Auth(_)) if pending.refresh.is_some() => {
+                self.refresh_sync_access(&mut pending).await?;
+                self.client.sync(&pending.access).await?
             }
             Err(err) => return Err(err),
         };
 
         let synced_at_ms = now_epoch_ms();
         let mut guard = self.write_state()?;
-        if guard.epoch != epoch || matches!(guard.session, SessionState::SignedOut) {
+        if guard.epoch != pending.epoch || matches!(guard.session, SessionState::SignedOut) {
             return Err(CoreError::SignedOut);
         }
-        if self.write_generation.load(Ordering::SeqCst) != generation.local_writes {
+        if self.write_generation.load(Ordering::SeqCst) != pending.local_writes {
             return Err(CoreError::Conflict(
                 "a local change completed while syncing; sync again".to_owned(),
             ));
@@ -743,7 +769,8 @@ impl VaultEngine {
             &sync_response,
             synced_at_ms,
             revision,
-            generation.data_version,
+            pending.data_version,
+            Some(&pending.account),
         )?;
         if let Some(profile) = &sync_response.profile {
             match &mut guard.session {
@@ -1493,27 +1520,19 @@ impl VaultEngine {
         self.write_generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn signed_in_tokens(&self) -> Result<(u64, SecretString, Option<SecretString>), CoreError> {
-        let guard = self.read_state()?;
-        let auth = match &guard.session {
-            SessionState::SignedOut => return Err(CoreError::SignedOut),
-            SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
-                auth.as_ref().ok_or_else(|| {
-                    CoreError::Auth("missing access token; sign in required".to_owned())
-                })?
-            }
-        };
-        Ok((
-            guard.epoch,
-            auth.access_token.clone(),
-            auth.refresh_token.clone(),
-        ))
-    }
-
     async fn refresh_access_token(
         &self,
         epoch: u64,
         refresh_token: Option<SecretString>,
+    ) -> Result<SecretString, CoreError> {
+        self.refresh_for_account(epoch, refresh_token, None).await
+    }
+
+    async fn refresh_for_account(
+        &self,
+        epoch: u64,
+        refresh_token: Option<SecretString>,
+        expected: Option<&AccountRecord>,
     ) -> Result<SecretString, CoreError> {
         let refresh = refresh_token
             .ok_or_else(|| CoreError::Auth("missing refresh token; sign in required".to_owned()))?;
@@ -1524,6 +1543,9 @@ impl VaultEngine {
         let mut guard = self.write_state()?;
         if guard.epoch != epoch {
             return Err(CoreError::SignedOut);
+        }
+        if let Some(account) = expected {
+            self.storage.check_account(account)?;
         }
         match &mut guard.session {
             SessionState::SignedOut => return Err(CoreError::SignedOut),

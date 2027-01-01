@@ -325,7 +325,13 @@ impl VaultStorage {
         synced_at_ms: i64,
         remote_revision_ms: Option<i64>,
     ) -> Result<(), CoreError> {
-        self.apply_sync_at_version(sync, synced_at_ms, remote_revision_ms, self.data_version()?)
+        self.apply_sync_at_version(
+            sync,
+            synced_at_ms,
+            remote_revision_ms,
+            self.data_version()?,
+            None,
+        )
     }
 
     pub(crate) fn apply_sync_at_version(
@@ -334,12 +340,16 @@ impl VaultStorage {
         synced_at_ms: i64,
         remote_revision_ms: Option<i64>,
         expected_version: i64,
+        expected_account: Option<&AccountRecord>,
     ) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_sqlite()?;
 
+        if let Some(account) = expected_account {
+            require_account(&tx, account)?;
+        }
         if read_data_version(&tx)? != expected_version {
             return Err(CoreError::Conflict(
                 "another connection modified the vault while syncing; sync again".to_owned(),
@@ -388,8 +398,23 @@ impl VaultStorage {
         remote_revision_ms: i64,
         checked_at_ms: i64,
     ) -> Result<bool, CoreError> {
-        let conn = self.lock_conn()?;
-        let updated = conn
+        self.confirm_revision_for_account(None, remote_revision_ms, checked_at_ms)
+    }
+
+    pub(crate) fn confirm_revision_for_account(
+        &self,
+        expected_account: Option<&AccountRecord>,
+        remote_revision_ms: i64,
+        checked_at_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_sqlite()?;
+        if let Some(account) = expected_account {
+            require_account(&tx, account)?;
+        }
+        let updated = tx
             .execute(
                 "UPDATE sync_meta
                 SET last_sync_at_ms = ?1, remote_revision_sync_at_ms = ?1
@@ -399,6 +424,7 @@ impl VaultStorage {
                 params![checked_at_ms, remote_revision_ms],
             )
             .map_sqlite()?;
+        tx.commit().map_sqlite()?;
         Ok(updated == 1)
     }
 
@@ -478,6 +504,15 @@ impl VaultStorage {
     pub(crate) fn check_account(&self, account: &AccountRecord) -> Result<(), CoreError> {
         let conn = self.lock_conn()?;
         require_account(&conn, account)
+    }
+
+    pub(crate) fn account_data_version(&self, account: &AccountRecord) -> Result<i64, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_sqlite()?;
+        require_account(&tx, account)?;
+        let version = read_data_version(&tx)?;
+        tx.commit().map_sqlite()?;
+        Ok(version)
     }
 
     pub fn data_version(&self) -> Result<i64, CoreError> {
