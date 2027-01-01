@@ -29,10 +29,13 @@ use crate::vault::now_utc_iso8601;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+
+mod trash;
+pub use trash::{TrashCancellation, TrashOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultStatus {
@@ -102,7 +105,7 @@ impl std::fmt::Debug for SessionTokens {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct AuthTokens {
     access_token: SecretString,
     token_type: String,
@@ -161,11 +164,15 @@ impl From<SessionEpoch> for u64 {
 struct InnerState {
     epoch: u64,
     session_epoch: u64,
+    trash_authority: Arc<()>,
     session: SessionState,
 }
 
-#[derive(Clone, Copy)]
-struct SyncGeneration {
+struct PendingSync {
+    epoch: u64,
+    account: AccountRecord,
+    access: SecretString,
+    refresh: Option<SecretString>,
     local_writes: u64,
     data_version: i64,
 }
@@ -234,6 +241,7 @@ pub struct VaultEngine {
     client: VaultwardenClient,
     state: RwLock<InnerState>,
     write_generation: AtomicU64,
+    deleting_trash: AtomicBool,
 }
 
 impl std::fmt::Debug for VaultEngine {
@@ -259,9 +267,11 @@ impl VaultEngine {
             state: RwLock::new(InnerState {
                 epoch: 0,
                 session_epoch: 0,
+                trash_authority: Arc::new(()),
                 session: initial_session,
             }),
             write_generation: AtomicU64::new(0),
+            deleting_trash: AtomicBool::new(false),
         })
     }
 
@@ -478,6 +488,7 @@ impl VaultEngine {
         self.record_local_write();
         guard.epoch = guard.epoch.wrapping_add(1);
         guard.session_epoch = guard.session_epoch.wrapping_add(1);
+        guard.trash_authority = Arc::new(());
         guard.session = SessionState::Unlocked {
             account,
             auth: Some(auth),
@@ -492,7 +503,10 @@ impl VaultEngine {
         match &mut guard.session {
             SessionState::SignedOut => Err(CoreError::SignedOut),
             SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
-                *auth = Some(new_auth);
+                if auth.as_ref() != Some(&new_auth) {
+                    *auth = Some(new_auth);
+                    guard.trash_authority = Arc::new(());
+                }
                 Ok(())
             }
         }
@@ -609,6 +623,7 @@ impl VaultEngine {
     pub fn lock(&self) -> Result<(), CoreError> {
         let mut guard = self.write_state()?;
         guard.session_epoch = guard.session_epoch.wrapping_add(1);
+        guard.trash_authority = Arc::new(());
         let prev = std::mem::replace(&mut guard.session, SessionState::SignedOut);
         match prev {
             SessionState::Unlocked {
@@ -632,68 +647,100 @@ impl VaultEngine {
         let mut guard = self.write_state()?;
         guard.epoch = guard.epoch.wrapping_add(1);
         guard.session_epoch = guard.session_epoch.wrapping_add(1);
+        guard.trash_authority = Arc::new(());
         let prev = std::mem::replace(&mut guard.session, SessionState::SignedOut);
         drop(prev);
         self.storage.clear_all()?;
         Ok(())
     }
 
-    fn sync_generation(&self) -> Result<SyncGeneration, CoreError> {
-        Ok(SyncGeneration {
+    fn begin_sync(&self) -> Result<PendingSync, CoreError> {
+        let guard = self.read_state()?;
+        self.capture_sync(&guard)
+    }
+
+    fn capture_sync(&self, guard: &InnerState) -> Result<PendingSync, CoreError> {
+        let account = signed_in_account(guard)?;
+        if let Some(server) = account.server_url.as_deref()
+            && server != server_identity(self.client.base_url())
+        {
+            return Err(CoreError::SignedOut);
+        }
+        let auth = match &guard.session {
+            SessionState::SignedOut => return Err(CoreError::SignedOut),
+            SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
+                auth.as_ref().ok_or_else(|| {
+                    CoreError::Auth("missing access token; sign in required".to_owned())
+                })?
+            }
+        };
+        Ok(PendingSync {
+            epoch: guard.epoch,
+            account: account.clone(),
+            access: auth.access_token.clone(),
+            refresh: auth.refresh_token.clone(),
             local_writes: self.write_generation.load(Ordering::SeqCst),
-            data_version: self.storage.data_version()?,
+            data_version: self.storage.account_data_version(account)?,
         })
     }
 
+    fn check_sync_account(&self, pending: &PendingSync) -> Result<(), CoreError> {
+        let guard = self.read_state()?;
+        if guard.epoch != pending.epoch {
+            return Err(CoreError::SignedOut);
+        }
+        self.storage.check_account(&pending.account)
+    }
+
     pub async fn sync(&self) -> Result<SyncSummary, CoreError> {
-        let (epoch, mut access_token, mut refresh_token) = self.signed_in_tokens()?;
-        let generation = self.sync_generation()?;
-        let revision = self
-            .read_remote_revision(epoch, &mut access_token, &mut refresh_token)
-            .await?;
-        self.sync_with_revision(epoch, generation, access_token, refresh_token, revision)
-            .await
+        let mut pending = self.begin_sync()?;
+        let revision = self.read_remote_revision(&mut pending).await?;
+        self.sync_with_revision(pending, revision).await
     }
 
     pub async fn sync_if_changed(&self) -> Result<SyncIfChangedOutcome, CoreError> {
-        let (epoch, mut access_token, mut refresh_token) = self.signed_in_tokens()?;
-        let generation = self.sync_generation()?;
-        let revision = self
-            .read_remote_revision(epoch, &mut access_token, &mut refresh_token)
-            .await?;
-        if let Some(remote) = revision
-            && self.storage.remote_revision_ms()? == Some(remote)
-        {
+        let mut pending = self.begin_sync()?;
+        let revision = self.read_remote_revision(&mut pending).await?;
+        if let Some(remote) = revision {
             let checked_at_ms = now_epoch_ms();
             let guard = self.write_state()?;
-            if guard.epoch != epoch || matches!(guard.session, SessionState::SignedOut) {
+            if guard.epoch != pending.epoch || matches!(guard.session, SessionState::SignedOut) {
                 return Err(CoreError::SignedOut);
             }
-            if self
-                .storage
-                .confirm_remote_revision(remote, checked_at_ms)?
-            {
+            if self.storage.confirm_revision_for_account(
+                Some(&pending.account),
+                remote,
+                checked_at_ms,
+            )? {
                 return Ok(SyncIfChangedOutcome::Unchanged { checked_at_ms });
             }
         }
-        self.sync_with_revision(epoch, generation, access_token, refresh_token, revision)
+        self.sync_with_revision(pending, revision)
             .await
             .map(SyncIfChangedOutcome::Synced)
     }
 
+    async fn refresh_sync_access(&self, pending: &mut PendingSync) -> Result<(), CoreError> {
+        self.check_sync_account(pending)?;
+        pending.access = self
+            .refresh_for_account(
+                pending.epoch,
+                pending.refresh.take(),
+                Some(&pending.account),
+            )
+            .await?;
+        self.check_sync_account(pending)
+    }
+
     async fn read_remote_revision(
         &self,
-        epoch: u64,
-        access_token: &mut SecretString,
-        refresh_token: &mut Option<SecretString>,
+        pending: &mut PendingSync,
     ) -> Result<Option<i64>, CoreError> {
-        match self.client.revision_date(access_token).await {
+        match self.client.revision_date(&pending.access).await {
             Ok(revision) => Ok(Some(revision)),
-            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
-                *access_token = self
-                    .refresh_access_token(epoch, refresh_token.take())
-                    .await?;
-                Ok(self.client.revision_date(access_token).await.ok())
+            Err(CoreError::Auth(_)) if pending.refresh.is_some() => {
+                self.refresh_sync_access(pending).await?;
+                Ok(self.client.revision_date(&pending.access).await.ok())
             }
             Err(_) => Ok(None),
         }
@@ -701,41 +748,54 @@ impl VaultEngine {
 
     async fn sync_with_revision(
         &self,
-        epoch: u64,
-        generation: SyncGeneration,
-        access_token: SecretString,
-        refresh_token: Option<SecretString>,
+        mut pending: PendingSync,
         revision: Option<i64>,
     ) -> Result<SyncSummary, CoreError> {
-        let sync_response = match self.client.sync(&access_token).await {
+        self.check_sync_account(&pending)?;
+        let sync_response = match self.client.sync(&pending.access).await {
             Ok(resp) => resp,
-            Err(CoreError::Auth(_)) if refresh_token.is_some() => {
-                let refreshed = self.refresh_access_token(epoch, refresh_token).await?;
-                self.client.sync(&refreshed).await?
+            Err(CoreError::Auth(_)) if pending.refresh.is_some() => {
+                self.refresh_sync_access(&mut pending).await?;
+                self.client.sync(&pending.access).await?
             }
             Err(err) => return Err(err),
         };
 
-        let synced_at_ms = now_epoch_ms();
         let mut guard = self.write_state()?;
-        if guard.epoch != epoch || matches!(guard.session, SessionState::SignedOut) {
+        self.apply_sync(&mut guard, &pending, &sync_response, revision)
+    }
+
+    fn apply_sync(
+        &self,
+        guard: &mut InnerState,
+        pending: &PendingSync,
+        sync_response: &SyncResponse,
+        revision: Option<i64>,
+    ) -> Result<SyncSummary, CoreError> {
+        let synced_at_ms = now_epoch_ms();
+        if guard.epoch != pending.epoch || matches!(guard.session, SessionState::SignedOut) {
             return Err(CoreError::SignedOut);
         }
-        if self.write_generation.load(Ordering::SeqCst) != generation.local_writes {
+        if self.write_generation.load(Ordering::SeqCst) != pending.local_writes {
             return Err(CoreError::Conflict(
                 "a local change completed while syncing; sync again".to_owned(),
             ));
         }
         self.storage.apply_sync_at_version(
-            &sync_response,
+            sync_response,
             synced_at_ms,
             revision,
-            generation.data_version,
+            pending.data_version,
+            Some(&pending.account),
         )?;
         if let Some(profile) = &sync_response.profile {
             match &mut guard.session {
                 SessionState::Locked { account, .. } | SessionState::Unlocked { account, .. } => {
+                    let previous = account.clone();
                     sync_account_with_profile(account, profile)?;
+                    if *account != previous {
+                        guard.trash_authority = Arc::new(());
+                    }
                 }
                 SessionState::SignedOut => {}
             }
@@ -1135,7 +1195,7 @@ impl VaultEngine {
         let (result, recheck) = {
             let guard = self.read_state()?;
             let key = authority.key(&guard)?;
-            if !valid_folder_id(&created.id) {
+            if !valid_resource_id(&created.id) {
                 return Err(CoreError::Conflict(
                     "invalid created folder ID; sync again".to_owned(),
                 ));
@@ -1230,7 +1290,7 @@ impl VaultEngine {
         let guard = self.read_state()?;
         unlocked_key_expecting(&guard, Some(expected_epoch))?;
         let authority = FolderAuthority::capture(&guard, &self.client)?;
-        if !valid_folder_id(id) {
+        if !valid_resource_id(id) {
             return Err(CoreError::InvalidInput("invalid folder ID".to_owned()));
         }
         self.storage.folder_member_versions(&authority.account, id)
@@ -1259,7 +1319,7 @@ impl VaultEngine {
         let (access, refresh) = unlocked_tokens(&guard)?;
         let authority = FolderAuthority::capture(&guard, &self.client)?;
         let id = folder.id.as_str();
-        if !valid_folder_id(id) {
+        if !valid_resource_id(id) {
             return Err(CoreError::InvalidInput("invalid folder ID".to_owned()));
         }
         let original = self
@@ -1476,27 +1536,19 @@ impl VaultEngine {
         self.write_generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn signed_in_tokens(&self) -> Result<(u64, SecretString, Option<SecretString>), CoreError> {
-        let guard = self.read_state()?;
-        let auth = match &guard.session {
-            SessionState::SignedOut => return Err(CoreError::SignedOut),
-            SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
-                auth.as_ref().ok_or_else(|| {
-                    CoreError::Auth("missing access token; sign in required".to_owned())
-                })?
-            }
-        };
-        Ok((
-            guard.epoch,
-            auth.access_token.clone(),
-            auth.refresh_token.clone(),
-        ))
-    }
-
     async fn refresh_access_token(
         &self,
         epoch: u64,
         refresh_token: Option<SecretString>,
+    ) -> Result<SecretString, CoreError> {
+        self.refresh_for_account(epoch, refresh_token, None).await
+    }
+
+    async fn refresh_for_account(
+        &self,
+        epoch: u64,
+        refresh_token: Option<SecretString>,
+        expected: Option<&AccountRecord>,
     ) -> Result<SecretString, CoreError> {
         let refresh = refresh_token
             .ok_or_else(|| CoreError::Auth("missing refresh token; sign in required".to_owned()))?;
@@ -1508,6 +1560,9 @@ impl VaultEngine {
         if guard.epoch != epoch {
             return Err(CoreError::SignedOut);
         }
+        if let Some(account) = expected {
+            self.storage.check_account(account)?;
+        }
         match &mut guard.session {
             SessionState::SignedOut => return Err(CoreError::SignedOut),
             SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
@@ -1516,6 +1571,7 @@ impl VaultEngine {
                         auth.as_ref().and_then(|prev| prev.two_factor_token.clone());
                 }
                 *auth = Some(new_auth);
+                guard.trash_authority = Arc::new(());
             }
         }
         Ok(new_access)
@@ -1605,7 +1661,7 @@ fn unlocked_user_id(guard: &InnerState) -> Option<String> {
     }
 }
 
-fn valid_folder_id(id: &str) -> bool {
+fn valid_resource_id(id: &str) -> bool {
     !matches!(id, "" | "." | "..")
         && id.trim() == id
         && !id.contains(['/', '\\'])

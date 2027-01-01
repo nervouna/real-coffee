@@ -1,0 +1,121 @@
+name: Trash input
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/mac-trash-input.yml
+      - apple/mac-trash-input.yml
+      - apple/TrashInputHost/**
+      - apple/TrashInputUITests/**
+      - apple/RealCoffeeApp/ViewModels/VaultTrashDeletion.swift
+      - apple/RealCoffeeApp/Views/VaultTrashActions.swift
+      - apple/Packages/RealCoffeeKit/Sources/RealCoffeeKit/TrashDeletion.swift
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trash-input-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trash-input:
+    if: >-
+      github.repository == 'nervouna/real-coffee' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
+      github.head_ref == '644-mac-trash' && github.base_ref == 'main'
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Require the hosted trash fixture branch
+        shell: bash
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_JOB" == trash-input ]]
+          [[ "$GITHUB_REPOSITORY" == nervouna/real-coffee && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
+          [[ "$BASE_REPO" == "$GITHUB_REPOSITORY" && "$GITHUB_BASE_REF" == main && "$GITHUB_HEAD_REF" == 644-mac-trash ]]
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          xcodebuild -version | grep -Fx 'Xcode 26.6'
+      - uses: actions/checkout@v4
+        id: checkout
+        with:
+          persist-credentials: false
+      - run: python3 scripts/hosted.py revision
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Prepare build tools
+        run: |
+          ./scripts/deadline 180 -- brew install xcodegen >/dev/null 2>&1
+          ./scripts/deadline 720 -- nice -n 15 ./scripts/build-apple-rust.sh --macos >/dev/null 2>&1
+      - name: Verify Cancel, progress and Stop on synthetic Trash
+        shell: bash
+        env:
+          RC_TRASH_INPUT: enabled
+          RC_TRASH_DESTINATION: platform=macOS,arch=arm64
+          RC_TRASH_BASE: ${{ github.event.pull_request.base.sha }}
+          RC_TRASH_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$(mktemp -d "$(realpath "$RUNNER_TEMP")/rc-trash.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT.XXXXXXXX")"
+          cleanup() {
+            if ! ./scripts/deadline 45 -- /bin/rm -rf -- "$root" >/dev/null 2>&1 || [[ -e "$root" ]]; then
+              echo "Trash input cleanup failed"
+              exit 1
+            fi
+            echo "Trash input directory removed"
+          }
+          trap cleanup EXIT
+          export RC_TRASH_ROOT="$root"
+          RC_TRASH_TREE="$(git rev-parse HEAD^{tree})"
+          export RC_TRASH_TREE
+          export PYTHONPATH=scripts
+          verifier=apple/TrashInputUITests/verify_trash_input.py
+          ./scripts/deadline 30 -- python3 apple/TrashInputUITests/test_verify_trash_input.py >"$root/check.log" 2>&1 || {
+            echo "Trash input verifier tests failed"
+            exit 1
+          }
+          echo "Trash input verifier tests passed"
+          ./scripts/deadline 30 -- xcodegen generate --spec apple/mac-trash-input.yml >"$root/project.log" 2>&1 || {
+            echo "Trash input project generation failed"
+            exit 1
+          }
+          ./scripts/deadline 320 -- nice -n 15 xcodebuild build-for-testing \
+            -project apple/TrashInput.xcodeproj -scheme TrashInput \
+            -destination "$RC_TRASH_DESTINATION" -derivedDataPath "$root/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO >"$root/build.log" 2>&1 || {
+              python3 "$verifier" build failed
+              exit 1
+            }
+          python3 scripts/hosted.py revision
+          changes="$(git status --porcelain)"
+          [[ -z "$changes" ]]
+          shopt -s nullglob
+          plans=("$root"/DerivedData/Build/Products/*.xctestrun)
+          [[ "${#plans[@]}" == 1 ]] || { echo "Missing or ambiguous trash test plan"; exit 1; }
+          python3 "$verifier" authorize "${plans[0]}"
+          status=0
+          ./scripts/deadline 240 -- nice -n 15 xcodebuild test-without-building \
+            -xctestrun "${plans[0]}" -destination "$RC_TRASH_DESTINATION" \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES -collect-test-diagnostics never \
+            -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 150 \
+            -resultBundlePath "$root/trash.xcresult" >"$root/test.log" 2>&1 || status=$?
+          python3 "$verifier" verify "$status"
+      - name: Confirm clean current integration
+        if: always() && steps.checkout.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/hosted.py revision
+          changes="$(git status --porcelain)"
+          [[ -z "$changes" ]]

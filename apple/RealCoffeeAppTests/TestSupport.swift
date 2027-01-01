@@ -192,6 +192,40 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var nextItemNumber = 100
     var nextFolderNumber = 100
     var trashMoveGate: TrashMoveGate?
+    var trashReadGate: TrashMoveGate?
+    var trashWriteGate: TrashMoveGate?
+    var trashResponseGate: TrashMoveGate?
+    var trashAccountChanged = false
+    var trashReadGateIndex = 1
+    var trashWriteGateIndex = 1
+    var trashOutcomes: [String: FfiTrashOutcome] = [:]
+    var syncFailure: FfiError?
+    var sessionRefreshedBySync: FfiSessionTokens?
+    private(set) var trashSyncEpochs: [UInt64] = []
+    private(set) var ordinaryDeleteCallCount = 0
+    var serverTrashDates: [String: (revision: String, deletion: String)] = [:]
+
+    enum TrashEvent: Equatable {
+        case read(String)
+        case write(String)
+    }
+
+    private var deletionEvents: [TrashEvent] = []
+    var trashEvents: [TrashEvent] { withLock { deletionEvents } }
+    var trashReadIDs: [String] {
+        trashEvents.compactMap { event in
+            if case .read(let id) = event { return id }
+            return nil
+        }
+    }
+
+    var trashWriteIDs: [String] {
+        trashEvents.compactMap { event in
+            if case .write(let id) = event { return id }
+            return nil
+        }
+    }
+
     var repromptGate: TrashMoveGate?
     var sshPrivateKeyGate: TrashMoveGate?
     var sessionTransitionGate: TrashMoveGate?
@@ -372,11 +406,32 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func sync() throws -> FfiSyncSummary {
+        try sync(trashEpoch: nil)
+    }
+
+    func syncTrash(expectedEpoch: UInt64) throws -> FfiSyncSummary {
+        try sync(trashEpoch: expectedEpoch)
+    }
+
+    private func sync(trashEpoch: UInt64?) throws -> FfiSyncSummary {
         try withLock {
             guard currentStatus != .signedOut else {
                 throw FfiError.SignedOut
             }
+            if let trashEpoch {
+                try requireUnlocked()
+                guard trashEpoch == 0, !trashAccountChanged else { throw FfiError.SignedOut }
+                trashSyncEpochs.append(trashEpoch)
+            } else if let sessionRefreshedBySync {
+                storedSessionTokens = sessionRefreshedBySync
+            }
             syncCallCount += 1
+            if let syncFailure { throw syncFailure }
+            for index in storedItems.indices where storedItems[index].deletedDate != nil {
+                guard let dates = serverTrashDates[storedItems[index].id] else { continue }
+                storedItems[index].revisionDate = dates.revision
+                storedItems[index].deletedDate = dates.deletion
+            }
             localChanges &+= 1
             let nowMs: Int64 = 1_765_000_000_000
             storedLastSyncAtMs = nowMs
@@ -602,7 +657,48 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         }
     }
 
+    func deleteTrashedItem(
+        id: String, revisionDate: String, deletedDate: String, expectedEpoch: UInt64,
+        cancellation: FfiTrashCancellation, authorization: FfiTrashAuthorization
+    ) throws -> FfiTrashOutcome {
+        guard !cancellation.isCancelled() else { return .stopped }
+        try withLock {
+            try requireUnlocked()
+            guard expectedEpoch == 0 else { throw FfiError.SignedOut }
+            deletionEvents.append(.read(id))
+        }
+        if trashReadIDs.count == trashReadGateIndex { trashReadGate?.pass() }
+        trashMoveGate?.pass()
+        guard !cancellation.isCancelled() else { return .stopped }
+        guard authorization.isCurrent() else { return .unauthorized }
+        if let trashMoveFailure { throw trashMoveFailure }
+        let outcome: FfiTrashOutcome = try withLock {
+            try requireUnlocked()
+            guard let item = storedItems.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+                  item.revisionDate == revisionDate, item.deletedDate == deletedDate else { return .skipped }
+            let result = trashOutcomes[id] ?? .deleted
+            switch result {
+            case .deleted, .unknown, .failed:
+                guard !cancellation.isCancelled() else { return .stopped }
+                deletionEvents.append(.write(id))
+            case .unauthorized, .skipped, .stopped:
+                break
+            }
+            return result
+        }
+        if trashWriteIDs.count == trashWriteGateIndex, trashWriteIDs.last == id { trashWriteGate?.pass() }
+        if outcome == .deleted {
+            try withLock {
+                try requireUnlocked()
+                storedItems.removeAll { $0.id.utf8.elementsEqual(id.utf8) }
+            }
+        }
+        trashResponseGate?.pass()
+        return outcome
+    }
+
     func deleteItem(id: String, expectedEpoch: UInt64?) throws {
+        withLock { ordinaryDeleteCallCount += 1 }
         trashMoveGate?.pass()
         if let trashMoveFailure { throw trashMoveFailure }
         try withLock {
@@ -626,6 +722,21 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         guard !folderMembershipUnavailable else { throw FfiError.Storage(message: "membership unavailable") }
         let members = storedItems.filter { $0.folderId == folderId }.sorted { $0.id < $1.id }
         return members.map { Data("\($0.id)\0\($0.revisionDate ?? "")\0\($0.deletedDate ?? "")".utf8) }
+    }
+
+    func hasTrashSession() -> Bool {
+        withLock {
+            guard currentStatus == .unlocked, let tokens = storedSessionTokens else { return false }
+            return !tokens.accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    func trashedItemIds(expectedEpoch: UInt64) throws -> [String] {
+        try withLock {
+            try requireUnlocked()
+            guard !trashAccountChanged else { throw FfiError.SignedOut }
+            return storedItems.compactMap { $0.deletedDate == nil ? nil : $0.id }
+        }
     }
 
     func folderMemberVersions(folderId: String, expectedEpoch: UInt64) throws -> [Data] {
@@ -863,7 +974,8 @@ struct TestStoreHarness {
     static func make(
         engine: TestVaultEngine = TestVaultEngine(),
         keychainBackend: TestKeychainBackend = TestKeychainBackend(),
-        biometrics: TestBiometricAuthenticator = TestBiometricAuthenticator()
+        biometrics: TestBiometricAuthenticator = TestBiometricAuthenticator(),
+        userDefaults: UserDefaults? = nil
     ) -> TestStoreHarness {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-apptests-\(UUID().uuidString)", isDirectory: true)
@@ -888,6 +1000,7 @@ struct TestStoreHarness {
             keychainStore: keychain,
             biometricAuthenticator: biometrics,
             clipboardService: clipboard,
+            userDefaults: userDefaults,
             engine: engine,
             engineFactory: { _, _, _, _ in engine },
             credentialIdentitySyncService: CredentialIdentitySyncService(store: credentialIdentityStore)
@@ -919,6 +1032,7 @@ enum TestFixtures {
         uri: String? = nil,
         folderId: String? = nil,
         favorite: Bool = false,
+        revisionDate: String? = nil,
         deletedDate: String? = nil,
         notes: String? = nil,
         fields: [FfiVaultField] = [],
@@ -950,7 +1064,7 @@ enum TestFixtures {
             sshKey: nil,
             passwordHistory: [],
             collectionIds: [],
-            revisionDate: nil,
+            revisionDate: revisionDate,
             creationDate: nil,
             deletedDate: deletedDate,
             isApiCredential: isApiCredential,

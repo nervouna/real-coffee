@@ -1810,6 +1810,43 @@ class DestinationTests(unittest.TestCase):
                 expected = [f"{marker} observed"] if marker else []
                 self.assertEqual(log.getvalue().splitlines(), expected + titles)
 
+    def test_length_wide_maximum_reports_the_actual_correction_and_preserves_failure(self):
+        marker = "Synthetic endpoint correction routing"
+        minimum = "Generator length minimum edge-drag moved exact"
+        miss = "Generator length maximum edge-drag moved missed"
+        for outcome in ("moved exact", "unchanged missed", "moved missed"):
+            with self.subTest(outcome=outcome), redirect_stdout(io.StringIO()) as log:
+                correction = f"Generator length maximum wide-drag {outcome}"
+                titles = [minimum, miss, correction]
+                nodes = [{"title": title} for title in ["Generator width 402 pt", marker, *titles]]
+                report = json.dumps(endpoint_activity_report(widths.LENGTH_CASE, nodes)).encode()
+                self.activities.side_effect = lambda _, case: report if case == widths.LENGTH_CASE else width_activity(402)
+                failed = widths.LENGTH_CASE if outcome.endswith("missed") else None
+                data = app_report(widths.REQUIRED, PRIMARY, "iPhone 17", failed=failed)
+                self.assertEqual(self.app(data), (int(failed is not None), 402))
+                lines = log.getvalue().splitlines()
+                self.assertIn(f"{marker} observed", lines)
+                self.assertEqual([line for line in lines if line.startswith("Generator length ")], titles)
+
+    def test_wide_maximum_requires_a_scoped_moved_length_miss(self):
+        marker = "Synthetic endpoint correction routing"
+        miss = "Generator length maximum edge-drag moved missed"
+        wide = "Generator length maximum wide-drag moved exact"
+        for case, titles in (
+            (widths.LENGTH_CASE, [marker, wide]),
+            (widths.LENGTH_CASE, [marker, miss.replace("moved", "unchanged"), wide]),
+            (widths.LENGTH_CASE, [marker, miss.replace("missed", "exact"), wide]),
+            (widths.LENGTH_CASE, [marker, miss.replace("edge-drag", "drag"), wide]),
+            (widths.LENGTH_CASE, [marker, miss, wide.replace("moved", "unchanged")]),
+            (widths.LENGTH_CASE, [marker, miss, wide, wide]),
+            (widths.LENGTH_CASE, [marker, miss, wide + " private output"]),
+            (widths.PASSPHRASE_CASE, [title.replace("length", "passphrase") for title in (miss, wide)]),
+        ):
+            with self.subTest(case=case, titles=titles):
+                nodes = [{"title": title} for title in titles]
+                widths.report_endpoints(json.dumps(endpoint_activity_report(case, nodes)), case)
+                self.assertEqual(self.log.getvalue(), "")
+
     def test_sweep_wide_drag_miss_keeps_failure_and_adjustment_checkpoint(self):
         titles = [
             "Generator slider minimum adjust-minimum unchanged missed",

@@ -782,6 +782,19 @@ final class MockVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
 
 @Suite
 struct VaultStoreTests {
+    @Test
+    func missingTrashRefreshSupportCannotFallBackToRegularSync() throws {
+        let mock = MockVaultEngine()
+        let engine: any FfiVaultEngineProtocol = mock
+        let epoch = try engine.sessionEpoch()
+        let unsupported = FfiError.Conflict(message: "Checked trash refresh is unavailable.")
+        #expect(throws: unsupported) {
+            try engine.syncTrash(expectedEpoch: epoch)
+        }
+        #expect(mock.syncCallCount == 0)
+        #expect(mock.syncIfChangedCallCount == 0)
+    }
+
     private func makeLoginItem(
         id: String,
         name: String,

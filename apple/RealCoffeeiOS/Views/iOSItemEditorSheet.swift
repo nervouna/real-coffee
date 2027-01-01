@@ -102,7 +102,7 @@ struct iOSItemEditorSheet: View {
         NavigationStack {
             Group {
                 if startsWithSource {
-                    VStack(spacing: 8) {
+                    VStack(spacing: iOSLayout.controlGap) {
                         iOSEnvironmentInput(source: source)
                         if let error = viewModel.errorMessage {
                             Text(error)
@@ -421,8 +421,8 @@ struct iOSItemEditorSheet: View {
                     Text(brand)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, iOSLayout.controlGap)
+                        .padding(.vertical, iOSLayout.textGap)
                         .background(.quaternary, in: Capsule())
                 }
             }
@@ -470,7 +470,7 @@ struct iOSItemEditorSheet: View {
     private var customFieldsSection: some View {
         Section("Custom Fields") {
             ForEach($viewModel.customFields) { $field in
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: iOSLayout.controlGap) {
                     TextField("Field name", text: $field.name)
                     if field.fieldType == .hidden {
                         SecureField("Value", text: $field.value)

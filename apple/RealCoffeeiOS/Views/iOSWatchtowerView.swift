@@ -30,11 +30,11 @@ struct iOSWatchtowerView: View {
                         ForEach(summary.weakPasswords, id: \.itemId) { finding in
                             NavigationLink(value: finding.itemId) {
                                 HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
+                                    VStack(alignment: .leading, spacing: iOSLayout.textGap) {
                                         Text(finding.itemName)
                                             .fontWeight(.medium)
                                         Text(reasonsText(finding))
-                                            .font(.caption)
+                                            .font(iOSLayout.statusCaption)
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
@@ -53,14 +53,14 @@ struct iOSWatchtowerView: View {
                         ForEach(Array(summary.reusedPasswordGroups.enumerated()), id: \.offset) { index, group in
                             ForEach(group.items, id: \.itemId) { ref in
                                 NavigationLink(value: ref.itemId) {
-                                    VStack(alignment: .leading, spacing: 2) {
+                                    VStack(alignment: .leading, spacing: iOSLayout.textGap) {
                                         Text(ref.itemName)
                                             .fontWeight(.medium)
                                         Text(
                                             ref.username.map { "Group \(index + 1): \($0)" }
                                                 ?? "Group \(index + 1) (\(group.items.count) items)"
                                         )
-                                        .font(.caption)
+                                        .font(iOSLayout.statusCaption)
                                         .foregroundStyle(.orange)
                                     }
                                 }
@@ -76,12 +76,12 @@ struct iOSWatchtowerView: View {
                     } else {
                         ForEach(summary.missingTwoFactor, id: \.itemId) { ref in
                             NavigationLink(value: ref.itemId) {
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: iOSLayout.textGap) {
                                     Text(ref.itemName)
                                         .fontWeight(.medium)
                                     if let username = ref.username, !username.isEmpty {
                                         Text(username)
-                                            .font(.caption)
+                                            .font(iOSLayout.statusCaption)
                                             .foregroundStyle(.secondary)
                                     }
                                 }
@@ -94,11 +94,11 @@ struct iOSWatchtowerView: View {
                     Section("Expiring credentials (\(summary.expiringCredentials.count))") {
                         ForEach(summary.expiringCredentials, id: \.item.itemId) { entry in
                             NavigationLink(value: entry.item.itemId) {
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: iOSLayout.textGap) {
                                     Text(entry.item.itemName)
                                         .fontWeight(.medium)
                                     Text(expiringCredentialRowText(expiry: entry.expiry))
-                                        .font(.caption)
+                                        .font(iOSLayout.statusCaption)
                                         .foregroundStyle(.red)
                                 }
                             }
@@ -113,11 +113,11 @@ struct iOSWatchtowerView: View {
                     } else {
                         ForEach(summary.oldPasswords) { finding in
                             NavigationLink(value: finding.itemId) {
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: iOSLayout.textGap) {
                                     Text(finding.itemName)
                                         .fontWeight(.medium)
                                     Text("Last updated \(finding.ageDays) days ago")
-                                        .font(.caption)
+                                        .font(iOSLayout.statusCaption)
                                         .foregroundStyle(.secondary)
                                 }
                             }
@@ -132,11 +132,11 @@ struct iOSWatchtowerView: View {
                     } else {
                         ForEach(summary.httpFindings) { finding in
                             NavigationLink(value: finding.itemId) {
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: iOSLayout.textGap) {
                                     Text(finding.itemName)
                                         .fontWeight(.medium)
                                     Text(finding.urls.joined(separator: ", "))
-                                        .font(.caption)
+                                        .font(iOSLayout.statusCaption)
                                         .foregroundStyle(.red)
                                         .lineLimit(1)
                                 }
@@ -146,6 +146,7 @@ struct iOSWatchtowerView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .listRowSpacing(iOSLayout.textGap)
             .navigationTitle("Watchtower")
             .navigationDestination(for: String.self) { itemId in
                 iOSItemDetailContainerView(

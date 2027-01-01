@@ -128,7 +128,7 @@ struct iOSDetailRowTap<Content: View>: View {
                 perform(action)
             } label: {
                 content
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: iOSLayout.detailActionSize, alignment: .leading)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -137,7 +137,7 @@ struct iOSDetailRowTap<Content: View>: View {
             .accessibilityHint(hint(for: action))
         } else {
             content
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: iOSLayout.detailActionSize, alignment: .leading)
                 .accessibilityElement(children: .combine)
         }
     }

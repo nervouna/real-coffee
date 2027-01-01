@@ -172,8 +172,13 @@ final class VaultPresentationState {
     }
 
     fileprivate(set) var windowPhase: WindowPhase = .ready
+    fileprivate(set) var showsDetails = true
 
-    @ObservationIgnored weak var menuState: VaultMenuState?
+    @ObservationIgnored weak var menuState: VaultMenuState? {
+        didSet {
+            if oldValue !== menuState { oldValue?.windowRevision &+= 1 }
+        }
+    }
     @ObservationIgnored weak var largeTypePanel: NSWindow?
     @ObservationIgnored weak var environmentExport: EnvironmentExport?
     var primary: VaultSplitViewModel.DetailTarget?
@@ -186,8 +191,15 @@ final class VaultPresentationState {
 }
 
 extension VaultSplitViewModel {
+    func setDetailsVisible(_ visible: Bool, state: VaultMenuState? = nil) {
+        guard presentation.showsDetails != visible else { return }
+        retireNavigationActions(state)
+        presentation.showsDetails = visible
+    }
+
     func mainWindowClosed() {
         presentation.windowPhase = .closed
+        presentation.showsDetails = true
         endDetailReveal()
     }
 
@@ -265,7 +277,7 @@ struct VaultMenuPrompt: Equatable {
         case signOut
         case trash(VaultMenuTarget)
         case trashSelection(VaultBatchTarget)
-        case delete(VaultMenuTarget)
+        case delete(VaultTrashRequest)
         case deleteFolder(VaultFolderTarget, VaultStore.FolderMembership)
     }
 
@@ -285,7 +297,9 @@ struct VaultMenuPrompt: Equatable {
         switch action {
         case .signOut:
             return true
-        case .trash(let target), .delete(let target):
+        case .delete(let request):
+            return request.isCurrent(in: store, model: model)
+        case .trash(let target):
             return target.isCurrent(in: store, model: model)
         case .trashSelection(let target):
             return target.isCurrent(in: store, model: model) && target.changes(for: .trash).count == target.count
@@ -309,8 +323,16 @@ final class VaultMenuState {
         let field: VaultCopyField
     }
 
+    struct PasswordHistory {
+        let id: UUID
+        let target: VaultSplitViewModel.DetailTarget
+        let scroll: @MainActor () -> Void
+    }
+
+    var passwordHistory: PasswordHistory?
     var copyNotice: CopyNotice?
     var focusRevision: UInt64 = 0
+    fileprivate(set) var windowRevision: UInt64 = 0
     let marker = VaultImportMarker(frame: .zero)
     fileprivate var staged: VaultMenuPrompt?
     fileprivate(set) var latest: UUID?
@@ -381,6 +403,7 @@ struct VaultMenuContext {
         let focused = hasFocus()
         guard state.commandWindowFocused != focused else { return false }
         state.commandWindowFocused = focused
+        if !focused { state.windowRevision &+= 1 }
         return focused
     }
 
@@ -397,7 +420,8 @@ struct VaultMenuContext {
     var canLock: Bool { mainWindowReady }
 
     var isAvailable: Bool {
-        mainWindowReady && model.presentation.windowPhase == .ready && !state.writing && !model.isVerifyingReprompt
+        mainWindowReady && model.presentation.windowPhase == .ready && !state.writing
+            && !store.isDeletingTrash && !model.isVerifyingReprompt
     }
 
     var editingText: Bool {
@@ -417,12 +441,19 @@ struct VaultMenuContext {
     }
 
     func retirePresentation() {
+        state.focusRevision &+= 1
         model.retirePresentation()
     }
 
+    private func retireInlinePresentationForExport() {
+        state.focusRevision &+= 1
+        model.retireInlinePresentation()
+    }
+
     func mainWindowResigned() {
+        state.windowRevision &+= 1
         if model.presentation.environmentExport?.panel != nil {
-            model.retireInlinePresentation()
+            retireInlinePresentationForExport()
             return
         }
         if model.presentation.largeTypePanel != nil, model.largeTypePage(store: store) != nil { return }
@@ -432,13 +463,38 @@ struct VaultMenuContext {
     func otherWindowFocused(_ window: NSWindow) {
         if let panel = model.presentation.environmentExport?.panel {
             if window === panel {
-                model.retireInlinePresentation()
+                retireInlinePresentationForExport()
             } else {
                 retirePresentation()
             }
             return
         }
         if window !== model.presentation.largeTypePanel { retirePresentation() }
+    }
+
+    private func currentPasswordHistory(for target: VaultMenuTarget) -> VaultMenuState.PasswordHistory? {
+        guard target.authorized, navigationAvailable, historyKeysAvailable, model.presentation.menuState === state,
+              model.presentation.showsDetails, !folderSelectionNeedsRepair,
+              let section = state.passwordHistory, section.target.version == target.version,
+              model.isRevealed(section.target, store: store),
+              let item = resolve(target), !item.passwordHistory.isEmpty else { return nil }
+        return section
+    }
+
+    func passwordHistoryAction(on target: VaultMenuTarget?) -> (@MainActor () -> Void)? {
+        guard let target, let window = state.marker.window,
+              let id = currentPasswordHistory(for: target)?.id else { return nil }
+        let windowRevision = state.windowRevision
+        let focus = state.focusRevision
+        let editor = model.editorGeneration
+        let authority = model.presentationAuthority
+        return { [weak window] in
+            guard let window, window === state.marker.window, state.windowRevision == windowRevision,
+                  state.focusRevision == focus,
+                  model.editorGeneration == editor, model.presentationAuthority == authority,
+                  let section = currentPasswordHistory(for: target), section.id == id else { return }
+            section.scroll()
+        }
     }
 
     func primaryVisible(on target: VaultMenuTarget?) -> Bool {
@@ -450,7 +506,8 @@ struct VaultMenuContext {
 
     var obsoletePresentation: VaultSplitViewModel.DetailTarget? {
         guard let target = model.presentation.primary ?? model.presentation.handoff?.target else { return nil }
-        guard model.isCurrent(target, store: store), visibleItem(for: target.version) != nil else { return target }
+        guard model.presentation.showsDetails, model.isCurrent(target, store: store),
+              visibleItem(for: target.version) != nil else { return target }
         return nil
     }
 
@@ -482,6 +539,10 @@ struct VaultMenuContext {
             model.presentation.handoff = nil
             finishWindowCommand(command, source: source)
         case .detail(let action, let detail, let requiresVerification):
+            guard model.presentation.showsDetails else {
+                model.presentation.handoff = nil
+                return
+            }
             if verified == nil, current, model.isCurrent(detail, store: store), !hasFocus() { return }
             guard isAvailable, model.isCurrent(detail, store: store),
                   let target = target(id: detail.version.itemId), target.version == detail.version,
@@ -607,8 +668,8 @@ struct VaultMenuContext {
     }
 
     var visibleDetail: FfiVaultItem? {
-        guard current, let item = model.selectedItem(in: store), let version = store.itemVersion(for: item.id),
-              model.containsRows([version], in: store) else { return nil }
+        guard current, model.presentation.showsDetails, let item = model.selectedItem(in: store),
+              let version = store.itemVersion(for: item.id), model.containsRows([version], in: store) else { return nil }
         return item
     }
 
@@ -625,6 +686,8 @@ struct VaultMenuContext {
 
     private func makeTarget(_ item: FfiVaultItem, version: VaultStore.ItemVersion) -> VaultMenuTarget {
         let authorized = model.isRevealed(item, store: store)
+        var presentations = authorized ? VaultPresentationAction.available(for: item, store: store) : []
+        if !model.presentation.showsDetails { presentations.removeAll { $0 == .reveal } }
         return VaultMenuTarget(
             version: version,
             modelID: ObjectIdentifier(model),
@@ -634,12 +697,12 @@ struct VaultMenuContext {
             canDuplicate: authorized && ItemEditorViewModel.supportsDuplicate(item, in: store),
             canMove: authorized && item.deletedDate == nil && item.organizationId == nil && item.collectionIds.isEmpty,
             inTrash: item.deletedDate != nil,
-            canDeletePermanently: store.confirmedTrashGeneration(for: version) != nil,
+            canDeletePermanently: item.deletedDate != nil && store.canDeleteTrash && store.trashTarget(for: version) != nil,
             favorite: item.favorite,
             folderID: item.folderId,
             authorized: authorized,
             hasWebsite: authorized && VaultMenuTarget.website(for: item) != nil,
-            presentations: authorized ? VaultPresentationAction.available(for: item, store: store) : [],
+            presentations: presentations,
             copyFields: authorized || item.cipherType == .sshKey ? VaultCopyField.fields(for: item) : []
         )
     }
@@ -690,7 +753,7 @@ struct VaultMenuContext {
     }
 
     func fieldCopy(_ field: VaultCopyField, access: VaultDetailAccess) -> VaultFieldCopy? {
-        guard access.belongs(to: model), access.isCurrent,
+        guard model.presentation.showsDetails, access.belongs(to: model), access.isCurrent,
               let target = target(id: access.target.version.itemId),
               target.version == access.target.version, target.copyFields.contains(field)
         else { return nil }
@@ -752,7 +815,8 @@ struct VaultMenuContext {
         case .trash:
             request(.trash(target))
         case .delete:
-            request(.delete(target))
+            guard let request = VaultTrashRequest(.item(target, folderScope), menu: self) else { return nil }
+            requestPermanentDeletion(request, event: event)
         case .move(let id):
             guard let id else { return move(target, to: nil) }
             guard let folder = folderTarget(for: [.folder(id: id)]) else { return nil }
@@ -809,6 +873,16 @@ struct VaultMenuContext {
         request(.trashSelection(target))
     }
 
+    func requestPermanentDeletion(_ target: VaultTrashRequest, event: NSEvent? = nil) {
+        if let event, event.type == .keyDown {
+            guard !event.isARepeat, !event.modifierFlags.contains(.command),
+                  event.windowNumber == 0 || event.windowNumber == state.marker.window?.windowNumber,
+                  VaultCopyFocus.allows(state.marker.window?.firstResponder) else { return }
+        }
+        guard canManageFolders, target.isCurrent(in: store, model: model) else { return }
+        request(.delete(target))
+    }
+
     private func request(_ action: VaultMenuPrompt.Action) {
         let prompt = VaultMenuPrompt(action: action, session: session, store: store, model: model)
         state.latest = prompt.id
@@ -825,8 +899,8 @@ struct VaultMenuContext {
             return resolve(target).map { "Move \"\($0.name)\" to Trash?" }
         case .trashSelection(let target):
             return target.count == 1 ? "Move 1 item to Trash?" : "Move \(target.count) items to Trash?"
-        case .delete(let target):
-            return resolve(target).map { "Permanently delete \"\($0.name)\"?" }
+        case .delete(let request):
+            return request.title(in: store)
         case .deleteFolder(let target, _):
             return "Delete folder \"\(target.choice.title)\"?"
         }
@@ -873,8 +947,10 @@ struct VaultMenuContext {
             return deleteFolder(prompt)
         case .trashSelection(let target):
             return submitBatch(.trash, on: target, confirmation: prompt)
-        case .trash(let target), .delete(let target):
-            return model.dispatchRemoval(of: target.version, store: store, permanent: target.inTrash) {
+        case .delete(let request):
+            return deleteConfirmedTrash(request, prompt: prompt)
+        case .trash(let target):
+            return model.dispatchRemoval(of: target.version, store: store, permanent: false) {
                 state.latest == prompt.id && isAvailable && resolve(target) != nil
             }
         }

@@ -9,7 +9,7 @@ mod tests;
 #[cfg(feature = "native")]
 pub use engine::{
     DeviceInfo, SessionEpoch, SessionTokens, SignInOutcome, SyncIfChangedOutcome, SyncSummary,
-    VaultEngine, VaultStatus,
+    TrashCancellation, TrashOutcome, VaultEngine, VaultStatus,
 };
 #[cfg(feature = "native")]
 pub type VaultService = VaultEngine;

@@ -1,0 +1,80 @@
+name: TrashInput
+options:
+  bundleIdPrefix: io.damao
+  deploymentTarget:
+    macOS: "14.0"
+packages:
+  RealCoffeeKit:
+    path: Packages/RealCoffeeKit
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    CODE_SIGNING_ALLOWED: NO
+    GENERATE_INFOPLIST_FILE: YES
+targets:
+  TrashInputHost:
+    type: application
+    platform: macOS
+    sources:
+      - path: TrashInputHost
+      - path: RealCoffeeAppTests/TestSupport.swift
+      - path: RealCoffeeApp/ViewModels
+        excludes:
+          - BrowserBridgeViewModel.swift
+          - SettingsTab.swift
+      - path: RealCoffeeApp/Views
+        excludes:
+          - LockView.swift
+          - RootView.swift
+          - SettingsView.swift
+          - SignInView.swift
+          - StartupFailureView.swift
+    dependencies:
+      - package: RealCoffeeKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.dev.trash-input
+        INFOPLIST_KEY_CFBundleDisplayName: Real Coffee
+  TrashInputUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources:
+      - path: TrashInputUITests/TrashInputUITests.swift
+      - path: TrashInputHost/TrashRun.swift
+    dependencies:
+      - target: TrashInputHost
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.damao.realcoffee.dev.trash-input.tests
+schemes:
+  TrashInput:
+    build:
+      targets:
+        TrashInputHost: all
+        TrashInputUITests: [test]
+    test:
+      targets:
+        - TrashInputUITests
+      captureScreenshotsAutomatically: false
+      preferredScreenCaptureFormat: screenshots
+      environmentVariables:
+        GITHUB_ACTIONS: "${GITHUB_ACTIONS}"
+        GITHUB_EVENT_NAME: "${GITHUB_EVENT_NAME}"
+        GITHUB_REPOSITORY: "${GITHUB_REPOSITORY}"
+        GITHUB_JOB: "${GITHUB_JOB}"
+        GITHUB_HEAD_REF: "${GITHUB_HEAD_REF}"
+        GITHUB_BASE_REF: "${GITHUB_BASE_REF}"
+        GITHUB_RUN_ID: "${GITHUB_RUN_ID}"
+        GITHUB_RUN_ATTEMPT: "${GITHUB_RUN_ATTEMPT}"
+        GITHUB_SHA: "${GITHUB_SHA}"
+        RUNNER_ENVIRONMENT: "${RUNNER_ENVIRONMENT}"
+        RUNNER_OS: "${RUNNER_OS}"
+        RUNNER_ARCH: "${RUNNER_ARCH}"
+        RUNNER_TEMP: "${RUNNER_TEMP}"
+        RC_TRASH_INPUT: "${RC_TRASH_INPUT}"
+        RC_TRASH_DESTINATION: "${RC_TRASH_DESTINATION}"
+        RC_TRASH_ROOT: "${RC_TRASH_ROOT}"
+        RC_TRASH_TREE: "${RC_TRASH_TREE}"
+        RC_TRASH_BASE: "${RC_TRASH_BASE}"
+        RC_TRASH_HEAD: "${RC_TRASH_HEAD}"
