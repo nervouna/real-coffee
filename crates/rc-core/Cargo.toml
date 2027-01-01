@@ -44,6 +44,10 @@ name = "vaultwarden_e2e"
 required-features = ["native"]
 
 [[test]]
+name = "trash_e2e"
+required-features = ["native"]
+
+[[test]]
 name = "interop_e2e"
 required-features = ["native"]
 

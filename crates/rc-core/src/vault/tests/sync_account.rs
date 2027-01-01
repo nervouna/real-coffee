@@ -134,6 +134,6 @@ async fn a_refresh_reply_after_a_peer_switch_does_not_resume_the_sync() {
     change_owner(&peer);
     assert!(matches!(pending.await, Err(CoreError::SignedOut)));
     assert_eq!(request_count(&server).await, 2);
-    assert!(engine.export_session_for_keystore().unwrap() == before);
+    assert_eq!(engine.export_session_for_keystore().unwrap(), before);
     assert_preserved(&peer);
 }

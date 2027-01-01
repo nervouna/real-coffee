@@ -364,7 +364,7 @@ if [ "$FAILURE" = timeout ]; then exec sleep 5; fi
             for name, body in (
                 ("vw-test.sh", harness),
                 ("build-extension-wasm.sh", build),
-                ("cargo", 'echo "core $RC_VW_URL" >> actions'),
+                ("cargo", 'echo "$5 $RC_VW_URL" >> actions'),
                 ("node", node),
             ):
                 stub = scripts / name
@@ -395,15 +395,16 @@ if [ "$FAILURE" = timeout ]; then exec sleep 5; fi
         tap = " --test-reporter=tap"
         case = "extension/tests/e2e/vaultwarden_wasm_e2e.ts"
         for backend, args, before_build, fixture, reporter in (
-            ("docker", ("--core", "--extension"), ["reset", "core first", "reset"], "second", tap),
+            ("docker", ("--core", "--extension"), ["reset", "vaultwarden_e2e first", "reset"], "second", tap),
             ("docker", ("--extension",), ["reset"], "first", tap),
-            ("apple", ("--core", "--extension"), ["reset", "core first"], "first", ""),
+            ("apple", ("--core", "--extension"), ["reset", "vaultwarden_e2e first"], "first", ""),
         ):
             with self.subTest(backend=backend, args=args):
                 result, actions = self.run_fixture(*args, backend=backend)
                 self.assertEqual(result.returncode, 0)
+                trash = ["reset", "trash_e2e second"] if "--core" in args else []
                 self.assertEqual(actions, [
-                    *before_build, f"build {fixture}", f"live {fixture} --test{reporter} {case}", "down",
+                    *before_build, f"build {fixture}", f"live {fixture} --test{reporter} {case}", *trash, "down",
                 ])
                 if fixture == "second":
                     self.assertEqual(result.stdout.splitlines(), [
@@ -454,7 +455,7 @@ class LiveEvidenceTests(unittest.TestCase):
     def test_live_evidence_requires_each_case_and_excludes_raw_details(self):
         lines = [f"test {case} ... ok" for case in vw_hosted.CORE]
         lines.extend([
-            "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
             "WASM stage: reset",
             "WASM stage: build",
             "WASM stage: live",
@@ -462,6 +463,8 @@ class LiveEvidenceTests(unittest.TestCase):
             "# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0",
             "WASM stage: complete",
         ])
+        lines.extend(f"test {case} ... ok" for case in vw_hosted.TRASH)
+        lines.append("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;")
         for case in vw_hosted.INTEROP:
             lines.append(f"test {case} ... [interop pbkdf2] PASS synthetic-canary\nok")
         lines.extend([
@@ -474,12 +477,12 @@ class LiveEvidenceTests(unittest.TestCase):
         self.assertNotIn("synthetic-canary", "\n".join(messages))
         self.assertIn("vaultwarden_e2e.folder_changes_preserve_items_on_independent_readback executed", messages)
         self.assertIn(
-            "vaultwarden_e2e.checked_trash_reconciles_two_clients_on_each_side_of_the_final_read executed",
+            "trash_e2e.checked_trash_reconciles_two_clients_on_each_side_of_the_final_read executed",
             messages,
         )
-        self.assertFalse(vw_hosted.complete("e2e", output.replace("4 passed", "3 passed", 1)))
+        self.assertFalse(vw_hosted.complete("e2e", output.replace("1 passed", "0 passed", 1)))
         self.assertFalse(vw_hosted.complete("e2e", output.replace("3 passed", "2 passed", 1)))
-        for field in (*vw_hosted.CORE, *vw_hosted.INTEROP, vw_hosted.WASM, lines[-1]):
+        for field in (*vw_hosted.CORE, *vw_hosted.TRASH, *vw_hosted.INTEROP, vw_hosted.WASM, lines[-1]):
             self.assertFalse(vw_hosted.complete("e2e", output.replace(field, "")))
         for before, after in (
             ("WASM stage: reset", ""),
