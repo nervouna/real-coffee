@@ -233,7 +233,8 @@ def chain_members(text: str, open_paren: int) -> list[str]:
 
 
 SWIFT_DELIMITERS = re.compile(
-    r"(?:\b(padding|cornerRadius|EdgeInsets|init)|(?:\bFont\s*|(?<![\w)\]]))\.\s*(system))\s*\("
+    r"(?:\b(padding|cornerRadius|EdgeInsets|init)"
+    r"|(?:\b(?:Font|return)|(?<![\w)\]\s]))\s*\.\s*(system))\s*\("
     r"|[()\[\]{},]"
 )
 

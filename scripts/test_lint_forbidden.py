@@ -85,6 +85,17 @@ class LintForbiddenTest(unittest.TestCase):
             with self.subTest(call=call):
                 self.assertEqual(self.ids({path: call}), [])
 
+    def test_ios_layout_preserves_font_qualifiers_across_lines(self) -> None:
+        path = "apple/RealCoffeeiOS/Views/Label.swift"
+        for prefix in ("Font", "SwiftUI.Font", "return", "let font: Font ="):
+            with self.subTest(prefix=prefix):
+                source = prefix + " /* gap */\n    .system(size: 12)"
+                self.assertEqual(self.run_rules({path: source}), [(path, 2, "ios-layout-literal")])
+        for prefix in ("Model", "model()", "models[0]", "CustomFont"):
+            with self.subTest(prefix=prefix):
+                source = prefix + " /* gap */\n    .system(size: 12)"
+                self.assertEqual(self.run_rules({path: source}), [])
+
     def test_ios_layout_ignores_comments_and_string_contents(self) -> None:
         path = "apple/RealCoffeeiOS/Views/Form.swift"
         lines = [
