@@ -25,6 +25,13 @@ struct iOSFilterBarLayout: Equatable {
         let width: CGFloat
         let left: CGFloat
         let right: CGFloat
+
+        func margins(for card: CGRect, direction: LayoutDirection) -> EdgeInsets? {
+            guard card.size.width > 0, card.minX >= left, card.maxX <= width - right else { return nil }
+            return iOSFilterBarLayout.horizontalInsets(
+                left: card.minX - left, right: width - right - card.maxX, direction: direction
+            )
+        }
     }
 
     struct Measurement: Equatable, Sendable {
@@ -36,6 +43,7 @@ struct iOSFilterBarLayout: Equatable {
     private(set) var column: Column?
     private(set) var sectionPadding = EdgeInsets()
     private(set) var nativeColumn: NativeColumn?
+    private(set) var nativeCardMargins: EdgeInsets?
     private(set) var scrollMargins = EdgeInsets()
     private var card: CGRect?
     private var scroller: CGRect?
@@ -63,6 +71,7 @@ struct iOSFilterBarLayout: Equatable {
         guard next != column else { return }
         column = next
         nativeColumn = nil
+        nativeCardMargins = nil
         sectionPadding = EdgeInsets()
         scrollMargins = EdgeInsets()
         card = nil
@@ -75,13 +84,20 @@ struct iOSFilterBarLayout: Equatable {
         contentInsets = insets
     }
 
-    mutating func measureSection(_ sample: Measurement, native: NativeColumn? = nil) {
+    mutating func measureSection(_ sample: Measurement, native: NativeColumn? = nil, cardFrame: CGRect? = nil) {
         guard let column, sample.column == column, expanded, sample.expanded,
               sample.bounds.size.width > 0 else { return }
-        if let native, native != nativeColumn {
-            nativeColumn = native
-            scrollMargins = EdgeInsets()
-            if sectionPadding != EdgeInsets() {
+        if let native {
+            let changed = native != nativeColumn
+            if changed {
+                nativeColumn = native
+                nativeCardMargins = nil
+                scrollMargins = EdgeInsets()
+            }
+            if let cardFrame, let margins = native.margins(for: cardFrame, direction: column.direction) {
+                nativeCardMargins = margins
+            }
+            if changed, sectionPadding != EdgeInsets() {
                 sectionPadding = EdgeInsets()
                 return
             }
@@ -122,6 +138,7 @@ struct iOSFilterBarLayout: Equatable {
 
     var margins: EdgeInsets? {
         guard let column, let card, let viewport else { return nil }
+        if let nativeCardMargins { return nativeCardMargins }
         let left = max(0, card.minX - viewport.minX)
         let right = max(0, viewport.maxX - card.maxX)
         return Self.horizontalInsets(left: left, right: right, direction: column.direction)

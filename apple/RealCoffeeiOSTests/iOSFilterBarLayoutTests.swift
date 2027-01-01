@@ -198,6 +198,45 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         }
     }
 
+    func testCurrentCardReplacesTheOldSectionWidthOnBothEdges() throws {
+        for direction in [LayoutDirection.leftToRight, .rightToLeft] {
+            let column = iOSFilterBarLayout.Column(
+                width: 382, leading: 0, trailing: 0, direction: direction, sizeClass: .compact
+            )
+            let viewport = CGRect(x: 0, y: 0, width: 382, height: 0)
+            let oldCard = CGRect(x: 16, y: 0, width: 370, height: 0)
+            let current = CGRect(x: 16, y: 0, width: 350, height: 64)
+            let sample = iOSFilterBarLayout.Measurement(column: column, expanded: true, bounds: viewport)
+            var layout = iOSFilterBarLayout()
+            layout.updateColumn(column)
+            layout.measure(.init(column: column, expanded: false, bounds: oldCard))
+            layout.measure(sample)
+            let native = iOSFilterBarLayout.NativeColumn(width: 382, left: 0, right: 0)
+            layout.measureSection(sample, native: native, cardFrame: oldCard)
+            XCTAssertNil(layout.nativeCardMargins)
+            layout.measureSection(sample, native: native, cardFrame: current)
+            let margins = try XCTUnwrap(layout.margins)
+            XCTAssertEqual(margins.leading, 16)
+            XCTAssertEqual(margins.trailing, 16)
+            layout.measureSection(sample, native: native, cardFrame: oldCard)
+            XCTAssertEqual(layout.nativeCardMargins, margins)
+            let asymmetric = iOSFilterBarLayout.NativeColumn(width: 398, left: 10, right: 6)
+            layout.measureSection(sample, native: asymmetric)
+            XCTAssertNil(layout.nativeCardMargins)
+            let insetCard = CGRect(x: 26, y: 0, width: 346, height: 64)
+            layout.measureSection(sample, native: asymmetric, cardFrame: insetCard)
+            let corrected = try XCTUnwrap(layout.margins)
+            XCTAssertEqual(corrected.leading, direction == .leftToRight ? 16 : 20)
+            XCTAssertEqual(corrected.trailing, direction == .leftToRight ? 20 : 16)
+            let replacement = iOSFilterBarLayout.Column(
+                width: 402, leading: 0, trailing: 0, direction: direction, sizeClass: .compact
+            )
+            layout.updateColumn(replacement)
+            layout.measureSection(sample, native: native, cardFrame: current)
+            XCTAssertNil(layout.nativeCardMargins)
+        }
+    }
+
     func testNativeEdgesCanArriveSeparatelyAndContentOnlyAddsTheMissingSafeArea() {
         for direction in [LayoutDirection.leftToRight, .rightToLeft] {
             let column = iOSFilterBarLayout.Column(
@@ -498,6 +537,12 @@ final class iOSFilterBarLayoutTests: XCTestCase {
                       check.matches(abs(native.width - listFrame.width) <= 1),
                       check.matches(abs(native.left - list.safeAreaInsets.left) <= 1),
                       check.matches(abs(native.right - list.safeAreaInsets.right) <= 1) else { continue }
+                let left = card.minX - listFrame.minX - native.left
+                let right = listFrame.maxX - native.right - card.maxX
+                let reversed = probe.column.direction == .rightToLeft
+                guard let nativeMargins = check.found(probe.layout.nativeCardMargins),
+                      check.matches(abs(nativeMargins.leading - (reversed ? right : left)) <= 1),
+                      check.matches(abs(nativeMargins.trailing - (reversed ? left : right)) <= 1) else { continue }
                 let margins = probe.appliedMargins
                 trailingMargin = probe.layout.margins?.trailing
                 appliedLeft = probe.column.direction == .leftToRight ? margins.leading : margins.trailing

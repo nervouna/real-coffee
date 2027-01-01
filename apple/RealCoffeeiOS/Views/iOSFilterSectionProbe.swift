@@ -87,7 +87,6 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
             case .ambiguous:
                 stopWaiting()
             case .ready(let scroller, let list):
-                stopWaiting()
                 publish(probe, scroller: scroller, list: list)
             }
         }
@@ -100,13 +99,29 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
             let bounds = CGRect(x: frame.minX - list.bounds.minX, y: 0, width: frame.width, height: 0)
             let sample = iOSFilterBarLayout.Measurement(column: probe.column, expanded: true, bounds: bounds)
             let adjusted = scroller.adjustedContentInset
+            let card = cardFrame(in: list)
+            if list.numberOfSections > 1 {
+                guard let card, native.margins(for: card, direction: probe.column.direction) != nil else {
+                    waitForLayout()
+                    return
+                }
+            }
+            stopWaiting()
             probe.measurements.update { layout in
-                layout.measureSection(sample, native: native)
+                layout.measureSection(sample, native: native, cardFrame: card)
                 layout.measureContent(
                     adjustedLeft: adjusted.left, adjustedRight: adjusted.right,
                     applied: probe.appliedMargins, in: probe.column
                 )
             }
+        }
+
+        private func cardFrame(in list: UICollectionView) -> CGRect? {
+            let sections = (0..<list.numberOfSections).filter { list.numberOfItems(inSection: $0) > 0 }
+            guard sections.count >= 2, let section = sections.last else { return nil }
+            let path = IndexPath(item: 0, section: section)
+            guard let attributes = list.layoutAttributesForItem(at: path) else { return nil }
+            return attributes.frame.offsetBy(dx: -list.bounds.minX, dy: 0)
         }
 
         func containers(in window: UIWindow) -> Containers {
