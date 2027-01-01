@@ -79,9 +79,14 @@ final class iOSAutoFillRowTests: XCTestCase {
         window.isHidden = false
         try await settle(window)
         let form = try XCTUnwrap(collection(in: window))
+        let top = -form.adjustedContentInset.top
+        XCTAssertEqual(form.contentOffset.y, top, accuracy: 1)
         let bottom = form.contentSize.height - form.bounds.height + form.adjustedContentInset.bottom
-        form.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
-        try await settle(window)
+        if bottom > top {
+            form.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
+            try await settle(window)
+            XCTAssertGreaterThan(form.contentOffset.y, top)
+        }
         return form
     }
 
@@ -129,6 +134,8 @@ final class iOSAutoFillRowTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(last.height, 44)
         for frame in frames {
             XCTAssertEqual(frame.height, last.height, accuracy: 1)
+            XCTAssertEqual(frame.minX, last.minX, accuracy: 1)
+            XCTAssertEqual(frame.maxX, last.maxX, accuracy: 1)
         }
         for (upper, lower) in zip(frames, frames.dropFirst()) {
             XCTAssertEqual(upper.maxY, lower.minY, accuracy: 1)
