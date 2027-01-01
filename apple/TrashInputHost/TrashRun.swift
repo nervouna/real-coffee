@@ -2,9 +2,25 @@ import AppKit
 import Darwin
 
 enum TrashStage: String, CaseIterable, Codable {
-    case filtered, context, selectionPrompt, cancelled, allPrompt, progress, stopping, finished, dismissed
+    case filtered, context, selectionPrompt, cancelled
+    case itemMenu, itemPrompt, itemCancelled
+    case vaultMenu, vaultPrompt, vaultCancelled
+    case sidebarMenu, sidebarPrompt, sidebarCancelled
+    case allPrompt, progress, stopping, finished, dismissed
 
-    var sheet: Bool { self == .selectionPrompt || self == .allPrompt }
+    var sheet: Bool {
+        switch self {
+        case .selectionPrompt, .itemPrompt, .vaultPrompt, .sidebarPrompt, .allPrompt: true
+        default: false
+        }
+    }
+
+    var menu: Bool {
+        switch self {
+        case .context, .itemMenu, .vaultMenu, .sidebarMenu: true
+        default: false
+        }
+    }
 }
 
 struct TrashRequest: Codable, Equatable {

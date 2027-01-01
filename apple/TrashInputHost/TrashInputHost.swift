@@ -146,6 +146,15 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
         if stage == .context {
             guard let menu = contextMenu, menu.item(withTitle: "Restore (2)")?.isEnabled == true,
                   menu.item(withTitle: "Delete Permanently…")?.isEnabled == true else { return }
+        } else if stage == .itemMenu || stage == .vaultMenu {
+            let title = stage == .itemMenu ? "Item" : "Vault"
+            let action = stage == .itemMenu ? "Delete Permanently…" : "Empty Trash…"
+            guard let bar = NSApp.mainMenu, let menu = bar.item(withTitle: title)?.submenu,
+                  contextMenu === bar || contextMenu === menu,
+                  let item = menu.item(withTitle: action), item.isEnabled, item.keyEquivalent.isEmpty else { return }
+        } else if stage == .sidebarMenu {
+            guard let menu = contextMenu, menu.item(withTitle: "Empty Trash…")?.isEnabled == true,
+                  menu.item(withTitle: "Lock Vault") == nil else { return }
         } else if contextMenu != nil {
             return
         }
@@ -193,7 +202,7 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
     }
 
     private func matches(_ prompt: VaultMenuPrompt, stage: TrashStage, sheet: NSWindow) -> Bool {
-        let all = stage == .allPrompt
+        let all = stage == .allPrompt || stage == .vaultPrompt || stage == .sidebarPrompt
         let ids = all ? ["a", "b", "c"] : ["b", "c"]
         let title = all ? "Permanently delete all 3 items in Trash?" : "Permanently delete 2 selected items?"
         guard case .delete(let request) = prompt.action, prompt.isCurrent, request.emptyingTrash == all,
@@ -208,7 +217,8 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
 
     private func observed(_ stage: TrashStage) -> Bool {
         switch stage {
-        case .filtered, .context, .selectionPrompt, .cancelled, .allPrompt:
+        case .filtered, .context, .selectionPrompt, .cancelled, .itemMenu, .itemPrompt, .itemCancelled,
+             .vaultMenu, .vaultPrompt, .vaultCancelled, .sidebarMenu, .sidebarPrompt, .sidebarCancelled, .allPrompt:
             return model.listSelection.ids == ["b", "c"] && model.searchQuery == "Visible"
                 && Set(model.filteredItems(in: store).map(\.id)) == ["b", "c"]
                 && store.deletedItems.map(\.id) == ["a", "b", "c"]

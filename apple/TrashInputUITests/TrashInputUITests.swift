@@ -97,7 +97,7 @@ private final class TrashTrial {
     }
 
     private func require(_ stage: TrashStage, current: (() -> Bool)? = nil) async throws {
-        guard window.exists, window.title == run.title,
+        guard let snapshot = try? window.snapshot(), snapshot.title == run.title,
               app.windows.matching(NSPredicate(format: "title == %@", run.title)).count == 1 else {
             throw InputFailure.focus
         }
@@ -144,7 +144,9 @@ private final class TrashTrial {
             guard visible.count <= 1 else { throw InputFailure.control }
             if let choice = visible.first, choice.isEnabled {
                 let frame = choice.frame
-                guard !frame.isEmpty, stage == .context || window.frame.contains(frame) else {
+                let menuItem = stage.menu && choice.elementType == .menuItem
+                let barItem = (stage == .cancelled || stage == .itemCancelled) && choice.elementType == .menuBarItem
+                guard !frame.isEmpty, menuItem || barItem || window.frame.contains(frame) else {
                     throw InputFailure.control
                 }
                 try await require(stage) {
@@ -219,6 +221,19 @@ private final class TrashTrial {
         point.rightClick()
     }
 
+    private func choose(_ menu: String, _ title: String, from stage: TrashStage, opening: TrashStage) async throws {
+        let bar = app.menuBars.menuBarItems.matching(named(menu))
+        let parent = try await control(bar, at: stage)
+        parent.click()
+        let item = try await control(parent.menuItems.matching(named(title)), at: opening)
+        item.click()
+    }
+
+    private func cancel(_ title: String, at stage: TrashStage) async throws {
+        let button = try await control(prompt(title, button: "Cancel"), at: stage)
+        button.click()
+    }
+
     func exercise() async throws {
         try await openSelectionMenu()
         let command = app.descendants(matching: .menuItem).matching(named("Delete Permanently…"))
@@ -229,7 +244,23 @@ private final class TrashTrial {
         _ = try await control(selection, at: .selectionPrompt)
         app.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
 
-        let empty = try await control(window.buttons.matching(named("Empty Trash…")), at: .cancelled)
+        try await choose("Item", "Delete Permanently…", from: .cancelled, opening: .itemMenu)
+        try await cancel("Permanently delete 2 selected items?", at: .itemPrompt)
+        try await choose("Vault", "Empty Trash…", from: .itemCancelled, opening: .vaultMenu)
+        let allTitle = "Permanently delete all 3 items in Trash?"
+        try await cancel(allTitle, at: .vaultPrompt)
+        let types: [XCUIElement.ElementType] = [.tableRow, .outlineRow]
+        let rows = window.descendants(matching: .any).matching(
+            NSPredicate(format: "elementType IN %@", types.map(\.rawValue) as NSArray)
+        )
+        let sidebar = try await control(rows.staticTexts.matching(named("Trash")), at: .vaultCancelled)
+        sidebar.rightClick()
+        let sidebarEmpty = app.descendants(matching: .menuItem).matching(named("Empty Trash…"))
+        let sidebarCommand = try await control(sidebarEmpty, at: .sidebarMenu)
+        sidebarCommand.click()
+        try await cancel(allTitle, at: .sidebarPrompt)
+
+        let empty = try await control(window.buttons.matching(named("Empty Trash…")), at: .sidebarCancelled)
         empty.click()
         let all = prompt("Permanently delete all 3 items in Trash?", button: "Empty Trash")
         let confirm = try await control(all, at: .allPrompt)

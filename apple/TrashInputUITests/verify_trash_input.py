@@ -13,7 +13,9 @@ SUITE = "TrashInputUITests"
 CASE = f"{SUITE}/testStopDuringSecondRead()"
 IDENTIFIER = "io.damao.realcoffee.dev.trash-input"
 CHECKS = """
-guarded bound filtered context selectionPrompt cancelled allPrompt
+guarded bound filtered context selectionPrompt cancelled
+itemMenu itemPrompt itemCancelled vaultMenu vaultPrompt vaultCancelled
+sidebarMenu sidebarPrompt sidebarCancelled allPrompt
 progress measured stopping finished dismissed terminated
 """.split()
 FIELDS = """
