@@ -137,7 +137,12 @@ def verify(root, status):
     failure = root / "failure"
     if failure.exists():
         category = json.loads(failure.read_text())
-        if category in ("identity", "focus", "control", "timeout", "progress", "outcome"):
+        if category in (
+            "identity", "focus", "control", "timeout", "progress", "outcome",
+            "ambiguous", "missing", "hidden", "disabled", "bounds", "changed",
+            "rowMissing", "rowAmbiguous", "rowChanged", "rowLabel", "rowDisabled", "rowBounds",
+            "tableMissing", "tableAmbiguous", "tableDisabled", "tableHidden", "tableChanged", "hitPoint",
+        ):
             print(f"Trash input stopped at {category} check")
         barrier = root / "barrier"
         if category == "timeout" and barrier.is_file() and not barrier.is_symlink():

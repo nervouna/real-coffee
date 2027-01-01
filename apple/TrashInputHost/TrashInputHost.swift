@@ -54,6 +54,8 @@ private final class TrashFixture: NSObject, NSApplicationDelegate {
     private var promptID: UUID?
     private var operation: TrashDeletion?
     private weak var contextMenu: NSMenu?
+    private weak var selectedTable: NSTableView?
+    private var selectedIndex: Int?
 
     override init() {
         let env = ProcessInfo.processInfo.environment
@@ -230,6 +232,9 @@ private final class TrashFixture: NSObject, NSApplicationDelegate {
             table = list
             index = row
         }
+        if current?.rowTitle == title {
+            guard selectedTable === table, selectedIndex == index else { return nil }
+        }
         barrier = .hit
         let row = table.rect(ofRow: index)
         let center = NSPoint(x: row.midX, y: row.midY)
@@ -239,6 +244,8 @@ private final class TrashFixture: NSObject, NSApplicationDelegate {
         else { return nil }
         let frame = window.convertToScreen(table.convert(row, to: nil))
         guard window.frame.contains(frame) else { return nil }
+        selectedTable = table
+        selectedIndex = index
         return CGRect(
             x: frame.minX - window.frame.minX, y: window.frame.maxY - frame.maxY,
             width: frame.width, height: frame.height

@@ -50,6 +50,13 @@ struct TrashReceipt: Codable {
             && frame.contains(CGPoint(x: selectedRow.midX, y: selectedRow.midY))
     }
 
+    func rowCenter(in window: CGRect, matching frames: [CGRect]) -> CGPoint? {
+        guard let selectedRow, !selectedRow.isEmpty, !window.isEmpty, let first = frames.first,
+              frames.allSatisfy({ $0 == first }), window.contains(first),
+              matchesRow(first.offsetBy(dx: -window.minX, dy: -window.minY)) else { return nil }
+        return CGPoint(x: window.minX + selectedRow.midX, y: window.minY + selectedRow.midY)
+    }
+
     func matches(
         _ request: TrashRequest, pid: Int32, main: Int?, sheet: Int?,
         now: UInt64 = DispatchTime.now().uptimeNanoseconds

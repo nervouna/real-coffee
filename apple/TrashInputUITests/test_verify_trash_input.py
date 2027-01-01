@@ -87,6 +87,26 @@ class TrashInputVerification(unittest.TestCase):
                 check.verify(self.root, "0")
             path.touch()
 
+    def test_control_diagnostics_only_report_fixed_failure_names(self):
+        (self.root / "test.log").touch()
+        (self.root / "checks").mkdir()
+        allowed = [
+            "rowMissing", "rowAmbiguous", "rowChanged", "rowLabel", "rowDisabled", "rowBounds",
+            "tableMissing", "tableAmbiguous", "tableDisabled", "tableHidden", "tableChanged", "hitPoint",
+            "ambiguous", "missing", "hidden", "disabled", "bounds", "changed",
+        ]
+        unknown = ["unlisted", "rowLabel unexpected payload", "changed\nunexpected payload", ["unexpected payload"]]
+        for category in allowed + unknown:
+            (self.root / "failure").write_text(json.dumps(category))
+            messages = io.StringIO()
+            with self.subTest(category=category), redirect_stdout(messages), self.assertRaises(ValueError):
+                check.verify(self.root, "1")
+            lines = messages.getvalue().splitlines()
+            expected = ["Missing or invalid trash input checkpoint guarded"]
+            if category in allowed:
+                expected.insert(0, f"Trash input stopped at {category} check")
+            self.assertEqual(lines, expected)
+
     def test_only_reports_known_barriers_on_timeout(self):
         (self.root / "test.log").touch()
         (self.root / "checks").mkdir()

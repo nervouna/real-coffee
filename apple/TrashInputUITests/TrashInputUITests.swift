@@ -75,12 +75,24 @@ final class TrashInputUITests: XCTestCase {
         let response = TrashReceipt(request: sidebar, pid: 1, main: 2, key: 2, time: 10, selectedRow: row)
         XCTAssertTrue(response.matches(sidebar, pid: 1, main: 2, sheet: nil, now: 11))
         XCTAssertFalse(response.matches(list, pid: 1, main: 2, sheet: nil, now: 11))
+        let bounds = CGRect(x: 120, y: 90, width: 900, height: 600)
+        let screenRow = row.offsetBy(dx: bounds.minX, dy: bounds.minY)
+        let center = CGPoint(x: screenRow.midX, y: screenRow.midY)
+        XCTAssertEqual(response.rowCenter(in: bounds, matching: [screenRow]), center)
+        XCTAssertEqual(response.rowCenter(in: bounds, matching: [screenRow, screenRow]), center)
+        XCTAssertNil(response.rowCenter(in: bounds, matching: []))
+        XCTAssertNil(response.rowCenter(in: bounds, matching: [screenRow, screenRow.offsetBy(dx: 0, dy: 1)]))
+        XCTAssertNil(response.rowCenter(in: bounds, matching: [screenRow.offsetBy(dx: 0, dy: row.height)]))
+        XCTAssertNil(response.rowCenter(in: bounds.offsetBy(dx: bounds.width, dy: 0), matching: [screenRow]))
         try run.mark("guarded")
     }
 }
 
 private enum InputFailure: String, Error {
-    case identity, focus, control, timeout, progress, outcome
+    case identity, focus, timeout, progress, outcome
+    case ambiguous, missing, hidden, disabled, bounds, changed
+    case rowMissing, rowAmbiguous, rowChanged, rowLabel, rowDisabled, rowBounds
+    case tableMissing, tableAmbiguous, tableDisabled, tableHidden, tableChanged, hitPoint
 }
 
 @MainActor
@@ -102,7 +114,7 @@ private final class TrashTrial {
         guard window.waitForExistence(timeout: 10) else { throw InputFailure.focus }
     }
 
-    private func require(_ stage: TrashStage, current: (() -> Bool)? = nil) async throws {
+    private func require(_ stage: TrashStage, current: (() throws -> Bool)? = nil) async throws {
         guard let snapshot = try? window.snapshot(), snapshot.title == run.title,
               app.windows.matching(NSPredicate(format: "title == %@", run.title)).count == 1 else {
             throw InputFailure.focus
@@ -112,7 +124,7 @@ private final class TrashTrial {
         try await confirmFocus(stage, deadline: deadline)
         if let current {
             guard app.state == .runningForeground else { throw InputFailure.focus }
-            guard current() else { throw InputFailure.control }
+            guard try current() else { throw InputFailure.changed }
             let validUntil = ContinuousClock.now + .milliseconds(500)
             try await confirmFocus(stage, deadline: min(validUntil, deadline))
         }
@@ -145,15 +157,17 @@ private final class TrashTrial {
     private func control(_ query: XCUIElementQuery, at stage: TrashStage) async throws -> XCUIElement {
         try await require(stage)
         let deadline = ContinuousClock.now + .seconds(5)
+        var reason = InputFailure.missing
         while ContinuousClock.now < deadline {
-            let visible = query.allElementsBoundByAccessibilityElement.filter(\.isHittable)
-            guard visible.count <= 1 else { throw InputFailure.control }
+            let matches = query.allElementsBoundByAccessibilityElement
+            let visible = matches.filter(\.isHittable)
+            guard visible.count <= 1 else { throw InputFailure.ambiguous }
             if let choice = visible.first, choice.isEnabled {
                 let frame = choice.frame
                 let menuItem = stage.menu && choice.elementType == .menuItem
                 let barItem = (stage == .cancelled || stage == .itemCancelled) && choice.elementType == .menuBarItem
                 guard !frame.isEmpty, menuItem || barItem || window.frame.contains(frame) else {
-                    throw InputFailure.control
+                    throw InputFailure.bounds
                 }
                 try await require(stage) {
                     query.allElementsBoundByAccessibilityElement.filter(\.isHittable).count == 1
@@ -161,9 +175,11 @@ private final class TrashTrial {
                 }
                 return choice
             }
+            reason = matches.isEmpty ? .missing : .hidden
+            if !visible.isEmpty { reason = .disabled }
             try await Task.sleep(for: .milliseconds(40))
         }
-        throw InputFailure.control
+        throw reason
     }
 
     private func prompt(_ title: String, button: String) -> XCUIElementQuery {
@@ -198,35 +214,56 @@ private final class TrashTrial {
         let rows = window.descendants(matching: .any).matching(
             NSPredicate(format: "elementType IN %@", types.map(\.rawValue) as NSArray)
         )
-        let matches = rows.allElementsBoundByAccessibilityElement.filter {
-            receipt.matchesRow($0.frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY))
+        func matchingRows() -> [XCUIElement] {
+            rows.allElementsBoundByAccessibilityElement.filter {
+                receipt.matchesRow($0.frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY))
+            }
         }
-        guard matches.count == 1, let row = matches.first, bounds.contains(row.frame) else {
-            throw InputFailure.control
+        let matches = matchingRows()
+        guard let frame = matches.first?.frame else { throw InputFailure.rowMissing }
+        guard let center = receipt.rowCenter(in: bounds, matching: matches.map(\.frame)) else {
+            throw InputFailure.rowAmbiguous
         }
-        let frame = row.frame
-        let labels = row.staticTexts.matching(NSPredicate(format: "value == %@", title))
         let tableTypes: [XCUIElement.ElementType] = [.table, .outline]
         let tables = window.descendants(matching: .any).matching(
             NSPredicate(format: "elementType IN %@", tableTypes.map(\.rawValue) as NSArray)
         )
-        let candidates = tables.allElementsBoundByAccessibilityElement.filter { $0.frame.contains(frame) }
-        guard candidates.count == 1, let table = candidates.first, table.isEnabled, table.isHittable else {
-            throw InputFailure.control
+        func matchingTable() throws -> XCUIElement {
+            let candidates = tables.allElementsBoundByAccessibilityElement.filter { $0.frame.contains(frame) }
+            guard let table = candidates.first else { throw InputFailure.tableMissing }
+            guard candidates.count == 1 else { throw InputFailure.tableAmbiguous }
+            guard table.isEnabled else { throw InputFailure.tableDisabled }
+            guard table.isHittable else { throw InputFailure.tableHidden }
+            return table
         }
-        let center = CGPoint(x: frame.midX, y: frame.midY)
+        let table = try matchingTable()
+        let tableFrame = table.frame
         let point = table.coordinate(withNormalizedOffset: .zero).withOffset(
-            CGVector(dx: center.x - table.frame.minX, dy: center.y - table.frame.minY)
+            CGVector(dx: center.x - tableFrame.minX, dy: center.y - tableFrame.minY)
         )
         try await require(stage) {
-            let titles = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
-            if stage == .vaultCancelled, titles.count != 1 { return false }
-            guard !titles.isEmpty, titles.allSatisfy({ $0.isEnabled && frame.contains($0.frame) }),
-                  self.window.frame == bounds, row.frame == frame, table.isEnabled, table.isHittable,
-                  table.frame.contains(frame), point.screenPoint == center else { return false }
-            return tables.allElementsBoundByAccessibilityElement.filter { $0.frame.contains(frame) }.count == 1
+            let current = matchingRows()
+            guard self.window.frame == bounds, current.first?.frame == frame,
+                  receipt.rowCenter(in: bounds, matching: current.map(\.frame)) == center else {
+                throw InputFailure.rowChanged
+            }
+            let predicate = NSPredicate(format: "value == %@", title)
+            let titles = current.flatMap { row in
+                row.staticTexts.matching(predicate).allElementsBoundByAccessibilityElement
+            }.filter(\.isHittable)
+            guard !titles.isEmpty else { throw InputFailure.rowLabel }
+            guard titles.allSatisfy(\.isEnabled) else { throw InputFailure.rowDisabled }
+            guard titles.allSatisfy({ !$0.frame.isEmpty && frame.contains($0.frame) }) else {
+                throw InputFailure.rowBounds
+            }
+            guard try matchingTable().frame == tableFrame, table.frame == tableFrame,
+                  table.isEnabled, table.isHittable else { throw InputFailure.tableChanged }
+            guard point.screenPoint == center else { throw InputFailure.hitPoint }
+            return true
         }
-        guard rowReceipt?.selectedRow == receipt.selectedRow else { throw InputFailure.focus }
+        guard rowReceipt?.request.stage == stage, rowReceipt?.selectedRow == receipt.selectedRow else {
+            throw InputFailure.rowChanged
+        }
         point.rightClick()
     }
 
