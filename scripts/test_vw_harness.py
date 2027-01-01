@@ -454,7 +454,7 @@ class LiveEvidenceTests(unittest.TestCase):
     def test_live_evidence_requires_each_case_and_excludes_raw_details(self):
         lines = [f"test {case} ... ok" for case in vw_hosted.CORE]
         lines.extend([
-            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+            "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
             "WASM stage: reset",
             "WASM stage: build",
             "WASM stage: live",
@@ -473,6 +473,11 @@ class LiveEvidenceTests(unittest.TestCase):
         self.assertTrue(vw_hosted.complete("e2e", output, messages.append))
         self.assertNotIn("synthetic-canary", "\n".join(messages))
         self.assertIn("vaultwarden_e2e.folder_changes_preserve_items_on_independent_readback executed", messages)
+        self.assertIn(
+            "vaultwarden_e2e.checked_trash_reconciles_two_clients_on_each_side_of_the_final_read executed",
+            messages,
+        )
+        self.assertFalse(vw_hosted.complete("e2e", output.replace("4 passed", "3 passed", 1)))
         self.assertFalse(vw_hosted.complete("e2e", output.replace("3 passed", "2 passed", 1)))
         for field in (*vw_hosted.CORE, *vw_hosted.INTEROP, vw_hosted.WASM, lines[-1]):
             self.assertFalse(vw_hosted.complete("e2e", output.replace(field, "")))
