@@ -5,6 +5,7 @@ struct iOSGeneratorView: View {
     @Bindable var store: VaultStore
     var clipboardBanner: ClipboardBannerController?
     @State private var viewModel: GeneratorViewModel
+    @ScaledMetric(relativeTo: .title3) private var outputFontSize = iOSLayout.generatorOutputFontSize
     var onInsert: ((String) -> Void)?
     @Environment(\.dismiss) private var dismiss
 
@@ -95,7 +96,8 @@ struct iOSGeneratorView: View {
 
             GeneratorOutputText(
                 value: viewModel.generatedValue,
-                reservedLength: longestValueLength
+                reservedLength: longestValueLength,
+                font: .monospacedSystemFont(ofSize: outputFontSize, weight: .regular)
             )
             .fixedSize(horizontal: false, vertical: true)
 
@@ -222,7 +224,7 @@ struct iOSGeneratorView: View {
 private struct GeneratorOutputText: UIViewRepresentable {
     let value: String
     let reservedLength: Int
-    @ScaledMetric(relativeTo: .title3) var fontSize = iOSLayout.generatorOutputFontSize
+    let font: UIFont
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -237,18 +239,19 @@ private struct GeneratorOutputText: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        guard view.text != value || view.font != font else { return }
+        let fontChanged = view.font != font
+        guard view.text != value || fontChanged else { return }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byCharWrapping
         view.attributedText = NSAttributedString(
             string: value,
             attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph]
         )
+        if fontChanged { view.invalidateIntrinsicContentSize() }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        guard let width = proposal.width, width.isFinite, let font = uiView.font else { return nil }
+        guard let width = proposal.width, width.isFinite else { return nil }
         let characterWidth = ("W" as NSString).size(withAttributes: [.font: font]).width
         let columns = max(1, floor((width - iOSLayout.generatorWrapAllowance) / characterWidth))
         let lines = ceil(CGFloat(reservedLength) / columns)

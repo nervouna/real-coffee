@@ -18,7 +18,7 @@ final class iOSGeneratorMetricsTests: XCTestCase {
         window.rootViewController = UIHostingController(rootView: generator)
         window.isHidden = false
 
-        let initial = try await output(in: window)
+        let initial = try await output(in: window, category: .large)
         let value = try XCTUnwrap(initial.text)
         let font = try XCTUnwrap(initial.font)
         let height = initial.bounds.height
@@ -26,29 +26,42 @@ final class iOSGeneratorMetricsTests: XCTestCase {
         XCTAssertEqual(font.pointSize, 20)
 
         window.traitOverrides.preferredContentSizeCategory = .accessibilityMedium
-        let scaled = try await output(in: window, largerThan: font.pointSize, tallerThan: height)
+        let scaled = try await output(
+            in: window, category: .accessibilityMedium, largerThan: font.pointSize, tallerThan: height
+        )
         XCTAssertTrue(scaled.text == value)
+        XCTAssertGreaterThan(try XCTUnwrap(scaled.font).pointSize, font.pointSize)
         XCTAssertGreaterThan(scaled.bounds.height, height)
     }
 
     @MainActor
     private func output(
-        in window: UIWindow, largerThan size: CGFloat = 0, tallerThan height: CGFloat = 0
+        in window: UIWindow, category: UIContentSizeCategory, largerThan size: CGFloat = 0, tallerThan height: CGFloat = 0,
+        file: StaticString = #filePath, line: UInt = #line
     ) async throws -> UITextView {
         let deadline = ContinuousClock.now + .seconds(4)
+        var previous: CGSize?
         repeat {
             window.layoutIfNeeded()
-            if let view = outputView(in: window), let font = view.font,
-               font.pointSize > size, view.bounds.height > height, view.bounds.width > 0 {
+            let view = outputView(in: window)
+            if let view, let font = view.font,
+               view.traitCollection.preferredContentSizeCategory == category,
+               font.pointSize > size, view.bounds.height > height, view.bounds.width > 0,
+               previous == view.bounds.size {
                 XCTAssertEqual(font, UIFont.monospacedSystemFont(ofSize: font.pointSize, weight: .regular))
                 XCTAssertTrue(view.isSelectable)
                 XCTAssertFalse(view.isEditable)
                 XCTAssertFalse(view.isScrollEnabled)
                 return view
             }
+            previous = view?.bounds.size
             try await Task.sleep(for: .milliseconds(50))
         } while ContinuousClock.now < deadline
-        XCTFail("The generator output did not adopt the requested text size")
+        let view = try XCTUnwrap(outputView(in: window), file: file, line: line)
+        XCTAssertEqual(view.traitCollection.preferredContentSizeCategory, category)
+        XCTAssertGreaterThan(try XCTUnwrap(view.font).pointSize, size)
+        XCTAssertGreaterThan(view.bounds.height, height)
+        XCTFail("The generator output did not settle", file: file, line: line)
         throw CancellationError()
     }
 
