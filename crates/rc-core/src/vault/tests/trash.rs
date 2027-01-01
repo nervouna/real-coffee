@@ -938,3 +938,165 @@ async fn credential_replacement_during_trash_sync_rejects_the_old_response() {
     assert_eq!(engine.storage().list_ciphers().unwrap().len(), 3);
     assert_eq!(request_count(&server).await, 1);
 }
+
+async fn assert_unverified_server_blocks_trash(engine: &VaultEngine, server: &MockServer) {
+    let epoch = engine.session_epoch().unwrap();
+    let before = request_count(server).await;
+    assert!(!engine.has_trash_session());
+    assert!(matches!(
+        engine.trashed_item_ids(epoch),
+        Err(CoreError::SignedOut)
+    ));
+    assert!(matches!(
+        engine.sync_trash(epoch).await,
+        Err(CoreError::SignedOut)
+    ));
+    let batch = TrashCancellation::default();
+    assert!(matches!(
+        remove(engine, LOGIN, &batch).await,
+        Err(CoreError::SignedOut)
+    ));
+    assert_eq!(request_count(server).await, before);
+    assert_eq!(cached(engine, LOGIN).deleted_date.as_deref(), Some(DELETED));
+}
+
+async fn saved_trash(server: &MockServer, dir: &TempVaultDir) {
+    let storage = VaultStorage::open(dir.db_path()).unwrap();
+    let (engine, _) =
+        setup_synced_engine_on(server, "upgrade@example.invalid", EPOCH_PASSWORD, storage).await;
+    let mut item = cached(&engine, LOGIN);
+    item.deleted_date = Some(DELETED.to_owned());
+    item.edit = Some(true);
+    engine.storage().upsert_cipher(&item).unwrap();
+}
+
+#[tokio::test]
+async fn an_upgraded_cache_syncs_without_assigning_a_server_until_verified_sign_in() {
+    let server = MockServer::start().await;
+    let dir = TempVaultDir::new("trash-m6");
+    saved_trash(&server, &dir).await;
+    rusqlite::Connection::open(dir.db_path())
+        .unwrap()
+        .execute_batch("ALTER TABLE account_state DROP COLUMN server_url;")
+        .unwrap();
+    let storage = VaultStorage::open(dir.db_path()).unwrap();
+    let original = storage.load_account().unwrap().unwrap();
+    assert_eq!(original.server_url, None);
+    let snapshot = storage.load_sync_response().unwrap().unwrap();
+    let engine = VaultEngine::new(storage, test_client(&server)).unwrap();
+    engine.attach_session(&peer_session()).unwrap();
+    assert_eq!(engine.status(), VaultStatus::Locked);
+
+    mount_revision(&server, 100).await;
+    mount_sync(&server, serde_json::to_value(&snapshot).unwrap()).await;
+    assert_eq!(engine.sync().await.unwrap().ciphers, 3);
+    assert!(matches!(
+        engine.sync_if_changed().await.unwrap(),
+        SyncIfChangedOutcome::Unchanged { .. }
+    ));
+    assert_eq!(sync_request_count(&server).await, 1);
+    assert_eq!(
+        engine.storage().load_account().unwrap().unwrap().server_url,
+        None
+    );
+    engine
+        .unlock_with_password(&SecretString::new(EPOCH_PASSWORD))
+        .unwrap();
+    assert_unverified_server_blocks_trash(&engine, &server).await;
+
+    server.reset().await;
+    mount_revision(&server, 200).await;
+    mount_sync(&server, serde_json::to_value(&snapshot).unwrap()).await;
+    assert!(matches!(
+        engine.sync_if_changed().await.unwrap(),
+        SyncIfChangedOutcome::Synced(_)
+    ));
+    assert_eq!(sync_request_count(&server).await, 1);
+    assert_eq!(
+        engine.storage().load_account().unwrap().unwrap().server_url,
+        None
+    );
+    assert_unverified_server_blocks_trash(&engine, &server).await;
+
+    mount_login(&server, &original.encrypted_user_key, "token-access-1").await;
+    let outcome = engine
+        .sign_in(
+            &original.email,
+            &SecretString::new(EPOCH_PASSWORD),
+            &test_device(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, SignInOutcome::Unlocked);
+    assert!(engine.has_trash_session());
+    assert_eq!(
+        engine.storage().load_account().unwrap().unwrap().server_url,
+        Some(server.uri())
+    );
+    mount_sync(&server, serde_json::to_value(&snapshot).unwrap()).await;
+    engine.sync().await.unwrap();
+    let epoch = engine.session_epoch().unwrap();
+    assert_eq!(engine.trashed_item_ids(epoch).unwrap(), [LOGIN]);
+    assert_eq!(engine.sync_trash(epoch).await.unwrap().ciphers, 3);
+    server.reset().await;
+    allow_read(&server, &engine).await;
+    answer(&server, "DELETE", FIRST, ResponseTemplate::new(204)).await;
+    let batch = TrashCancellation::default();
+    assert_eq!(
+        remove(&engine, LOGIN, &batch).await.unwrap(),
+        TrashOutcome::Deleted
+    );
+    assert_eq!(request_count(&server).await, 2);
+}
+
+#[tokio::test]
+async fn a_known_different_server_blocks_both_normal_and_trash_requests() {
+    let bound = MockServer::start().await;
+    let other = MockServer::start().await;
+    let dir = TempVaultDir::new("trash-wrong-server");
+    saved_trash(&bound, &dir).await;
+    let storage = VaultStorage::open(dir.db_path()).unwrap();
+    let engine = VaultEngine::new(storage, test_client(&other)).unwrap();
+    engine.attach_session(&peer_session()).unwrap();
+    engine
+        .unlock_with_password(&SecretString::new(EPOCH_PASSWORD))
+        .unwrap();
+    assert!(matches!(engine.sync().await, Err(CoreError::SignedOut)));
+    assert!(matches!(
+        engine.sync_if_changed().await,
+        Err(CoreError::SignedOut)
+    ));
+    assert_unverified_server_blocks_trash(&engine, &other).await;
+    assert_eq!(request_count(&other).await, 0);
+    assert_eq!(
+        engine.storage().load_account().unwrap().unwrap().server_url,
+        Some(bound.uri())
+    );
+}
+
+#[tokio::test]
+async fn trash_session_requires_an_unlocked_matching_server_and_only_the_access_token() {
+    let server = MockServer::start().await;
+    let dir = TempVaultDir::new("trash-session");
+    saved_trash(&server, &dir).await;
+    let storage = VaultStorage::open(dir.db_path()).unwrap();
+    let engine = VaultEngine::new(storage, test_client(&server)).unwrap();
+    engine
+        .unlock_with_password(&SecretString::new(EPOCH_PASSWORD))
+        .unwrap();
+    assert!(!engine.has_trash_session());
+    let mut empty = peer_session();
+    empty.access_token = SecretString::new("");
+    engine.attach_session(&empty).unwrap();
+    assert!(!engine.has_trash_session());
+    let session = peer_session();
+    assert!(session.refresh_token.is_none());
+    engine.attach_session(&session).unwrap();
+    assert!(engine.has_trash_session());
+    engine.lock().unwrap();
+    assert!(!engine.has_trash_session());
+    engine.sign_out().unwrap();
+    assert!(!engine.has_trash_session());
+    assert_eq!(request_count(&server).await, 0);
+}

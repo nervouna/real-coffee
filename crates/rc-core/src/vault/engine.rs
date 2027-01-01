@@ -661,7 +661,9 @@ impl VaultEngine {
 
     fn capture_sync(&self, guard: &InnerState) -> Result<PendingSync, CoreError> {
         let account = signed_in_account(guard)?;
-        if account.server_url.as_deref() != Some(server_identity(self.client.base_url()).as_str()) {
+        if let Some(server) = account.server_url.as_deref()
+            && server != server_identity(self.client.base_url())
+        {
             return Err(CoreError::SignedOut);
         }
         let auth = match &guard.session {

@@ -1,5 +1,5 @@
 use super::{
-    InnerState, ItemWrite, SessionEpoch, SyncSummary, VaultEngine, server_identity,
+    InnerState, ItemWrite, SessionEpoch, SessionState, SyncSummary, VaultEngine, server_identity,
     signed_in_account, sync_account_with_profile, unlocked_key_expecting, unlocked_tokens,
     valid_resource_id,
 };
@@ -107,6 +107,23 @@ fn require_authority(
 }
 
 impl VaultEngine {
+    #[must_use]
+    pub fn has_trash_session(&self) -> bool {
+        let Ok(guard) = self.read_state() else {
+            return false;
+        };
+        let SessionState::Unlocked {
+            auth: Some(auth), ..
+        } = &guard.session
+        else {
+            return false;
+        };
+        !auth.access_token.is_empty()
+            && self
+                .trash_account(&guard, SessionEpoch(guard.session_epoch))
+                .is_ok()
+    }
+
     fn trash_account<'a>(
         &self,
         guard: &'a InnerState,
@@ -129,7 +146,7 @@ impl VaultEngine {
     pub async fn sync_trash(&self, expected_epoch: SessionEpoch) -> Result<SyncSummary, CoreError> {
         let (pending, authority) = {
             let guard = self.read_state()?;
-            unlocked_key_expecting(&guard, Some(expected_epoch))?;
+            self.trash_account(&guard, expected_epoch)?;
             (self.capture_sync(&guard)?, guard.trash_authority.clone())
         };
         let response = self.client.sync_trash(&pending.access).await?;
@@ -137,7 +154,7 @@ impl VaultEngine {
         let mut account = pending.account.clone();
         sync_account_with_profile(&mut account, profile)?;
         let mut guard = self.write_state()?;
-        unlocked_key_expecting(&guard, Some(expected_epoch))?;
+        self.trash_account(&guard, expected_epoch)?;
         if account != pending.account || !Arc::ptr_eq(&authority, &guard.trash_authority) {
             return Err(CoreError::SignedOut);
         }
