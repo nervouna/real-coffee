@@ -8,7 +8,7 @@ import Testing
 struct VaultTrashDeletionTests {
     @MainActor
     private final class Fixture {
-        let harness = TestStoreHarness.make()
+        let harness: TestStoreHarness
         let model = VaultSplitViewModel()
         let state = VaultMenuState()
         var focused = true
@@ -25,7 +25,8 @@ struct VaultTrashDeletionTests {
             )
         }
 
-        init(_ ids: [String] = ["a", "b", "c"]) async throws {
+        init(_ ids: [String] = ["a", "b", "c"], userDefaults: UserDefaults? = nil) async throws {
+            harness = TestStoreHarness.make(userDefaults: userDefaults)
             engine.storedItems = ids.map { Self.row($0) }
             try await signIn()
             model.selectedSection = .trash
@@ -52,8 +53,18 @@ struct VaultTrashDeletionTests {
             return try #require(menu.confirm(prompt))
         }
 
+        func replaceTokens(inEngine: Bool = false) throws -> FfiSessionTokens {
+            var replacement = try #require(store.keychainStore.loadSessionTokens())
+            replacement.accessToken = UUID().uuidString
+            replacement.refreshToken = UUID().uuidString
+            try store.keychainStore.saveSessionTokens(replacement)
+            if inEngine { try engine.attachSession(tokens: replacement) }
+            return replacement
+        }
+
         func cleanup() {
             engine.trashReadGate?.open()
+            engine.trashResponseGate?.open()
             engine.trashWriteGate?.open()
             harness.cleanup()
         }
@@ -342,6 +353,138 @@ struct VaultTrashDeletionTests {
         #expect(f.store.trashDeletion?.failed == 1)
         #expect(f.store.trashDeletion?.unprocessed == 2)
         #expect(f.store.trashDeletion?.refreshFailed == true)
+    }
+
+    @Test
+    func replacingOnlyTheKeychainTokensDuringReadRefusesTheWrite() async throws {
+        let f = try await Fixture()
+        defer { f.cleanup() }
+        let gate = TrashMoveGate()
+        f.engine.trashReadGate = gate
+        let before = f.engine.syncCallCount
+        let task = try f.start()
+        try await gate.waitUntilEntered()
+        let replacement = try f.replaceTokens()
+        gate.open()
+        await task.value
+        let preserved = try f.store.keychainStore.loadSessionTokens() == replacement
+        #expect(preserved)
+        #expect(f.engine.trashEvents == [.read("a")])
+        #expect(f.engine.syncCallCount == before)
+        #expect(f.store.trashDeletion?.failed == 1)
+        #expect(f.store.trashDeletion?.unprocessed == 2)
+        #expect(f.store.trashDeletion?.refreshFailed == true)
+    }
+
+    @Test(arguments: [FfiTrashOutcome.deleted, .failed, .skipped], [false, true])
+    func replacingTheSessionBetweenItemsCannotAuthorizeTheNextRead(
+        _ outcome: FfiTrashOutcome, _ updateEngine: Bool
+    ) async throws {
+        let f = try await Fixture()
+        defer { f.cleanup() }
+        let gate = TrashMoveGate()
+        f.engine.trashResponseGate = gate
+        f.engine.trashOutcomes["a"] = outcome
+        let before = f.engine.syncCallCount
+        let task = try f.start()
+        try await gate.waitUntilEntered()
+        let replacement = try f.replaceTokens(inEngine: updateEngine)
+        gate.open()
+        await task.value
+        let preserved = try f.store.keychainStore.loadSessionTokens() == replacement
+        #expect(preserved)
+        #expect(f.engine.trashReadIDs == ["a"])
+        let writes = outcome == .skipped ? [] : ["a"]
+        #expect(f.engine.trashWriteIDs == writes)
+        #expect(f.engine.syncCallCount == before)
+        let report = try #require(f.store.trashDeletion)
+        #expect(report.processed == 1)
+        #expect(report.unprocessed == 2)
+        #expect(report.refreshFailed)
+        #expect(report.deleted == (outcome == .deleted ? 1 : 0))
+    }
+
+    @Test
+    func replacingTokensDuringRefreshCannotPublishItsSnapshotOrOverwriteTheKeychain() async throws {
+        let f = try await Fixture(["a"])
+        defer { f.cleanup() }
+        let gate = TrashMoveGate()
+        defer { gate.open() }
+        f.engine.holdNextEditorSnapshot(at: gate)
+        f.engine.trashOutcomes["a"] = .skipped
+        f.engine.serverTrashDates["a"] = ("2026-12-06T00:00:00Z", "2026-12-06T01:00:00Z")
+        let original = f.store.itemVersion(for: "a")
+        let task = try f.start()
+        try await gate.waitUntilEntered()
+        let replacement = try f.replaceTokens()
+        gate.open()
+        await task.value
+        let preserved = try f.store.keychainStore.loadSessionTokens() == replacement
+        #expect(preserved)
+        #expect(f.store.itemVersion(for: "a") == original)
+        #expect(f.store.trashDeletion?.refreshFailed == true)
+        #expect(f.engine.trashWriteIDs.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func aSharedDatabaseReplacementCannotBeLoadedAfterDeletion(_ detectedBeforeSync: Bool) async throws {
+        let f = try await Fixture()
+        defer { f.cleanup() }
+        let gate = TrashMoveGate()
+        f.engine.trashResponseGate = gate
+        f.engine.trashOutcomes["a"] = .unknown
+        let before = f.engine.syncCallCount
+        let task = try f.start()
+        try await gate.waitUntilEntered()
+        f.engine.storedItems = [TestFixtures.login(id: "other", name: "Other account")]
+        f.engine.trashAccountChanged = detectedBeforeSync
+        f.engine.syncFailure = .Conflict(message: "Synthetic account changed")
+        gate.open()
+        await task.value
+        #expect(f.engine.syncCallCount == before + (detectedBeforeSync ? 0 : 1))
+        #expect(f.store.items.isEmpty)
+        #expect(f.store.deletedItems.map(\.id) == ["a", "b", "c"])
+        #expect(f.store.trashDeletion?.refreshFailed == true)
+        #expect(f.engine.trashReadIDs == ["a"])
+    }
+
+    @Test(arguments: [FfiTrashOutcome.stopped, .skipped, .unknown, .deleted])
+    func trashRefreshLeavesAnAbandonedRegistrationForNormalSync(_ outcome: FfiTrashOutcome) async throws {
+        let suite = "io.damao.realcoffee.trash.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let f = try await Fixture(["a"], userDefaults: defaults)
+        defer { f.cleanup() }
+        let handle = Data(UUID().uuidString.utf8)
+        let ticket = f.store.beginPasskeyRegistration(
+            userHandle: handle, attachesToExistingItem: false, now: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let result = await f.store.abandonPasskeyRegistration(ticket)
+        guard case .notFound = result else {
+            Issue.record("The synthetic registration must still be pending")
+            return
+        }
+        var owner = TestFixtures.login(id: "registration", name: "Registration", username: nil, password: nil)
+        owner.login?.fido2Credentials = [FfiVaultFido2Credential(
+            credentialId: nil, keyType: nil, keyAlgorithm: nil, keyCurve: nil, keyValue: nil,
+            rpId: "example.invalid", userHandle: AutoFillCredentialMapper.encodeBase64Url(handle),
+            userName: nil, counter: nil, rpName: nil, userDisplayName: nil,
+            discoverable: nil, creationDate: ticket.creationDate
+        )]
+        f.engine.storedItems.append(owner)
+        f.engine.trashOutcomes["a"] = outcome
+        let task = try f.start()
+        await task.value
+        #expect(f.store.trashDeletion?.refreshFailed == false)
+        #expect(f.store.items.map(\.id) == ["registration"])
+        #expect(f.engine.storedItems.contains { $0.id == "registration" })
+        let visible = f.store.withoutQuarantinedPasskeys(f.store.items)
+        #expect(visible.first?.login?.fido2Credentials.isEmpty == true)
+        try await f.store.refreshTrash()
+        #expect(f.engine.storedItems.contains { $0.id == "registration" })
+        _ = try await f.store.sync()
+        #expect(f.store.items.isEmpty)
+        #expect(!f.engine.storedItems.contains { $0.id == "registration" })
     }
 
     @Test(arguments: [true, false])

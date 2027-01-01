@@ -312,7 +312,11 @@ extension VaultMenuContext {
         guard ownsSelection, store.isCurrentSession(of: first) else { return }
         if case .trash = command, !completed.isEmpty { needsSync = true }
         if needsSync, !Task.isCancelled, !store.syncInProgress {
-            needsSync = (try? await store.sync()) == nil
+            if case .trash = command {
+                needsSync = (try? await store.refreshTrash()) == nil
+            } else {
+                needsSync = (try? await store.sync()) == nil
+            }
         }
         guard ownsSelection, store.isCurrentSession(of: first) else { return }
         if completed.count != changes.count, attempted || createdFolder {

@@ -194,6 +194,8 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var trashMoveGate: TrashMoveGate?
     var trashReadGate: TrashMoveGate?
     var trashWriteGate: TrashMoveGate?
+    var trashResponseGate: TrashMoveGate?
+    var trashAccountChanged = false
     var trashReadGateIndex = 1
     var trashWriteGateIndex = 1
     var trashOutcomes: [String: FfiTrashOutcome] = [:]
@@ -673,6 +675,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
                 storedItems.removeAll { $0.id.utf8.elementsEqual(id.utf8) }
             }
         }
+        trashResponseGate?.pass()
         return outcome
     }
 
@@ -705,6 +708,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     func trashedItemIds(expectedEpoch: UInt64) throws -> [String] {
         try withLock {
             try requireUnlocked()
+            guard !trashAccountChanged else { throw FfiError.SignedOut }
             return storedItems.compactMap { $0.deletedDate == nil ? nil : $0.id }
         }
     }
@@ -944,7 +948,8 @@ struct TestStoreHarness {
     static func make(
         engine: TestVaultEngine = TestVaultEngine(),
         keychainBackend: TestKeychainBackend = TestKeychainBackend(),
-        biometrics: TestBiometricAuthenticator = TestBiometricAuthenticator()
+        biometrics: TestBiometricAuthenticator = TestBiometricAuthenticator(),
+        userDefaults: UserDefaults? = nil
     ) -> TestStoreHarness {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("realcoffee-apptests-\(UUID().uuidString)", isDirectory: true)
@@ -969,6 +974,7 @@ struct TestStoreHarness {
             keychainStore: keychain,
             biometricAuthenticator: biometrics,
             clipboardService: clipboard,
+            userDefaults: userDefaults,
             engine: engine,
             engineFactory: { _, _, _, _ in engine },
             credentialIdentitySyncService: CredentialIdentitySyncService(store: credentialIdentityStore)

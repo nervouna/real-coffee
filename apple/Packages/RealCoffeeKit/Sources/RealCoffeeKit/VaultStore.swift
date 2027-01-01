@@ -1613,11 +1613,7 @@ public final class VaultStore {
             let source: ItemPublication = isolatedCheck ? .unchangedCheck : .refresh
             let verified = source.verified(previous: previousWitness, current: snapshot.witness)
             let published = applyUnlockedSnapshot(snapshot, source: verified)
-            if published, !checkedOnly {
-                for (id, token) in awaitingDates where trashAwaitingSync[id] == token {
-                    trashAwaitingSync.removeValue(forKey: id)
-                }
-            }
+            if published, !checkedOnly { confirmTrashDates(awaitingDates) }
             await syncCredentialIdentitiesIfUnlocked()
             if recordsUserActivity {
                 recordUserActivity()
@@ -1759,15 +1755,71 @@ public final class VaultStore {
         if trashDeletion === deletion, deletion.isFinished { trashDeletion = nil }
     }
 
+    private func confirmTrashDates(_ awaiting: [String: UUID]) {
+        for (id, token) in awaiting where trashAwaitingSync[id] == token {
+            trashAwaitingSync.removeValue(forKey: id)
+        }
+    }
+
+    private func trashAuthorization() -> TrashAuthorization? {
+        guard status == .unlocked, let engine, let account = sessionAccount,
+              activeEngineBaseUrl == account.baseUrl else { return nil }
+        return TrashAuthorization(
+            engine: engine, generation: sessionGeneration, account: account,
+            keychain: keychainStore, lock: userKeyLock
+        )
+    }
+
+    public func refreshTrash() async throws {
+        guard !isDeletingTrash, let authorization = trashAuthorization() else { throw FfiError.SignedOut }
+        try await refreshTrash(using: authorization)
+    }
+
+    private func refreshTrash(using authorization: TrashAuthorization) async throws {
+        while let run = refreshRun { await run.done.value }
+        guard authorization.epoch == sessionEpoch, status == .unlocked, engine === authorization.engine else {
+            throw FfiError.SignedOut
+        }
+        guard !syncInProgress else { throw VaultStoreError.syncAlreadyInProgress }
+        let session = accountSession
+        let awaitingDates = trashAwaitingSync
+        syncInProgress = true
+        confirmedWitness = nil
+        defer {
+            if session == accountSession {
+                syncInProgress = false
+                completedSyncCount &+= 1
+            }
+        }
+        let snapshot = try await runSessionBound {
+            _ = try authorization.storageWitness()
+            _ = try authorization.engine.sync()
+            let witness = try authorization.storageWitness()
+            let snapshot = try Self.loadUnlockedSnapshot(from: authorization.engine)
+            guard snapshot.witness == witness, try authorization.storageWitness() == witness else {
+                throw FfiError.SignedOut
+            }
+            return snapshot
+        }
+        guard authorization.epoch == sessionEpoch, status == .unlocked, engine === authorization.engine,
+              let witness = snapshot.witness, ItemReadWitness(engine: authorization.engine) == witness,
+              applyUnlockedSnapshot(snapshot) else { throw FfiError.SignedOut }
+        confirmTrashDates(awaitingDates)
+        let visible = withoutQuarantinedPasskeys(snapshot.items)
+        try? await credentialIdentitySyncService.sync(frecency: frecency) {
+            try await BlockingWork.run {
+                guard try authorization.storageWitness() == witness else { throw FfiError.SignedOut }
+                return visible
+            }
+        }
+    }
+
     public func deleteTrashedItems(_ targets: [TrashDeletion.Target]) async -> TrashDeletion? {
-        guard canDeleteTrash, !Task.isCancelled, !targets.isEmpty, let account = sessionAccount,
-              let engine, activeEngineBaseUrl == account.baseUrl, let engineEpoch = try? engine.sessionEpoch(),
+        guard canDeleteTrash, !Task.isCancelled, !targets.isEmpty, let authorization = trashAuthorization(),
               Set(targets.map({ $0.version.itemId })).count == targets.count,
               targets.allSatisfy({ hasCurrentTrashTarget($0) }) else { return nil }
 
-        let captured = CapturedEngine(engine: engine, engineSessionEpoch: engineEpoch)
         let deletion = TrashDeletion(total: targets.count)
-        let epoch = sessionEpoch
         trashDeletion = deletion
         confirmedWitness = nil
         mutationsInFlight += 1
@@ -1777,73 +1829,51 @@ public final class VaultStore {
         }
         recordUserActivity()
 
+        var removed = [TrashDeletion.Target]()
         for target in targets {
             guard trashDeletion === deletion, !Task.isCancelled, !deletion.cancellation.isCancelled() else { break }
             guard hasCurrentTrashTarget(target) else {
                 deletion.record(.skipped)
                 continue
             }
-            let outcome = await deleteTrashedItem(
-                target, using: captured, account: account, cancellation: deletion.cancellation
-            )
+            let outcome = await deleteTrashedItem(target, using: authorization, cancellation: deletion.cancellation)
+            if outcome == .deleted { removed.append(target) }
             deletion.record(outcome)
         }
 
-        guard trashDeletion === deletion, epoch == sessionEpoch, status == .unlocked else { return nil }
+        guard trashDeletion === deletion, authorization.epoch == sessionEpoch, status == .unlocked else { return nil }
         deletion.beginRefresh()
-        if let refreshRun { await refreshRun.done.value }
-        guard trashDeletion === deletion, epoch == sessionEpoch, status == .unlocked else { return nil }
-        let generation = sessionGeneration
-        let keychain = keychainStore
         do {
-            _ = try await performSync(recordsUserActivity: false, adoptsStoredSession: false, unchanged: { _ in false }) {
-                try generation.require(epoch)
-                guard try keychain.loadAccountMetadata() == account else { throw FfiError.SignedOut }
-                return try $0.sync()
-            }
+            try await refreshTrash(using: authorization)
             deletion.finish(refreshed: true)
-        } catch FfiError.SignedOut {
-            deletion.finish(refreshed: false)
         } catch {
-            await reloadUnlockedSnapshot(epoch: epoch)
+            guard trashDeletion === deletion, authorization.epoch == sessionEpoch, status == .unlocked else { return nil }
+            let current = removed.filter { hasCurrentTrashTarget($0) }
+            let ids = Set(current.map { Data($0.version.itemId.utf8) })
+            if !ids.isEmpty {
+                confirmedDeletedItems.removeAll { ids.contains(Data($0.id.utf8)) }
+                publishItemCollections(source: .readOnly)
+            }
             deletion.finish(refreshed: false)
         }
         return trashDeletion === deletion ? deletion : nil
     }
 
     private func deleteTrashedItem(
-        _ target: TrashDeletion.Target, using captured: CapturedEngine,
-        account: KeychainAccountMetadata, cancellation: FfiTrashCancellation
+        _ target: TrashDeletion.Target, using authorization: TrashAuthorization, cancellation: FfiTrashCancellation
     ) async -> FfiTrashOutcome {
-        let generation = sessionGeneration
-        let keychain = keychainStore
-        let lock = userKeyLock
-        let epoch = target.version.session
-        let authorization = TrashAuthorization {
-            do {
-                return try lock.withLock {
-                    try generation.require(epoch)
-                    return try keychain.loadAccountMetadata() == account
-                }
-            } catch {
-                return false
-            }
-        }
         do {
             return try await withTaskCancellationHandler {
                 try await runSessionBound {
-                    try generation.require(epoch)
-                    try lock.withLock {
-                        guard try keychain.loadAccountMetadata() == account else { throw FfiError.SignedOut }
-                        try Self.ensureSessionAttached(on: captured.engine, keychain: keychain)
-                    }
-                    try generation.require(epoch)
-                    guard !cancellation.isCancelled() else { return FfiTrashOutcome.stopped }
-                    return try captured.engine.deleteTrashedItem(
+                    guard authorization.matchesSession() else { return FfiTrashOutcome.unauthorized }
+                    guard !cancellation.isCancelled() else { return .stopped }
+                    let outcome = try authorization.engine.deleteTrashedItem(
                         id: target.version.itemId, revisionDate: target.revisionDate,
-                        deletedDate: target.deletedDate, expectedEpoch: captured.engineSessionEpoch,
+                        deletedDate: target.deletedDate, expectedEpoch: authorization.engineEpoch,
                         cancellation: cancellation, authorization: authorization
                     )
+                    if !authorization.matchesSession() { cancellation.cancel() }
+                    return outcome
                 }
             } onCancel: {
                 cancellation.cancel()

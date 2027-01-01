@@ -1333,7 +1333,7 @@ final class VaultSplitViewModel {
             try await store.softDeleteItem(id: id, awaitingSync: true)
             guard store.isCurrentSession(of: version), detailStore === store else { return }
             do {
-                try await store.sync()
+                try await store.refreshTrash()
             } catch {
                 if store.isCurrentSession(of: version), detailStore === store {
                     errorMessage = "Moved to Trash. Sync the vault before deleting permanently."

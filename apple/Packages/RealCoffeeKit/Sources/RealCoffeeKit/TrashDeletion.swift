@@ -1,15 +1,59 @@
 import Foundation
 import Observation
 
-final class TrashAuthorization: FfiTrashAuthorization {
-    private let check: @Sendable () -> Bool
+final class TrashAuthorization: FfiTrashAuthorization, Sendable {
+    let engine: any FfiVaultEngineProtocol
+    let engineEpoch: UInt64
+    let epoch: UInt64
+    private let generation: SessionGeneration
+    private let account: KeychainAccountMetadata
+    private let keychain: KeychainStore
+    private let lock: UserKeyMutationLock
+    private let tokens: FfiSessionTokens
 
-    init(_ check: @escaping @Sendable () -> Bool) {
-        self.check = check
+    init?(
+        engine: any FfiVaultEngineProtocol, generation: SessionGeneration,
+        account: KeychainAccountMetadata, keychain: KeychainStore, lock: UserKeyMutationLock
+    ) {
+        guard let engineEpoch = try? engine.sessionEpoch(),
+              let tokens = try? engine.exportSessionForKeystore() else { return nil }
+        self.engine = engine
+        self.engineEpoch = engineEpoch
+        self.generation = generation
+        epoch = generation.current
+        self.account = account
+        self.keychain = keychain
+        self.lock = lock
+        self.tokens = tokens
     }
 
     func isCurrent() -> Bool {
-        check()
+        do {
+            return try lock.withLock {
+                try generation.require(epoch)
+                guard try keychain.loadAccountMetadata() == account,
+                      try keychain.loadSessionTokens() == tokens else { return false }
+                return generation.current == epoch
+            }
+        } catch {
+            return false
+        }
+    }
+
+    func matchesSession() -> Bool {
+        isCurrent() && (try? engine.sessionEpoch()) == engineEpoch
+            && (try? engine.exportSessionForKeystore()) == tokens
+    }
+
+    func storageWitness() throws -> ItemReadWitness {
+        guard matchesSession(), let before = ItemReadWitness(engine: engine) else {
+            throw FfiError.SignedOut
+        }
+        _ = try engine.trashedItemIds(expectedEpoch: engineEpoch)
+        guard before == ItemReadWitness(engine: engine), matchesSession() else {
+            throw FfiError.SignedOut
+        }
+        return before
     }
 }
 
