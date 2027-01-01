@@ -23,6 +23,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 mod editor;
 mod folders;
+mod sync_account;
+mod trash;
 
 static VAULT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2545,6 +2547,29 @@ async fn run_mutating_call(
             .await
             .map(|outcome| assert!(outcome.response.counter_updated)),
     }
+}
+
+async fn wait_for_request<F: Future>(guard: &wiremock::MockGuard, request: std::pin::Pin<&mut F>) {
+    tokio::select! {
+        biased;
+        () = guard.wait_until_satisfied() => {}
+        _ = request => panic!("request finished before the competing operation"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no request received"),
+    }
+}
+
+async fn delayed(
+    server: &MockServer,
+    verb: &'static str,
+    route: &'static str,
+    response: ResponseTemplate,
+) -> wiremock::MockGuard {
+    Mock::given(method(verb))
+        .and(path(route))
+        .respond_with(response.set_delay(std::time::Duration::from_millis(100)))
+        .expect(1)
+        .mount_as_scoped(server)
+        .await
 }
 
 async fn request_count(server: &MockServer) -> usize {

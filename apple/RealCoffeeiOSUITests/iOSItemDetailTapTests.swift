@@ -157,6 +157,10 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["4111 1111 1111 4242"].exists)
         let numberFrame = number.frame
         let badgeFrame = badge.frame
+        XCTAssertEqual(numberFrame.minX, app.frame.minX + 35, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(numberFrame.height, 44)
+        XCTAssertGreaterThanOrEqual(badgeFrame.minX, numberFrame.maxX)
+        XCTAssertEqual(badgeFrame.midY, numberFrame.midY, accuracy: 1)
         let top = max(numberFrame.minY, badgeFrame.minY)
         let bottom = min(numberFrame.maxY, badgeFrame.maxY)
         let trailingEdge = max(numberFrame.maxX, badgeFrame.maxX)
@@ -166,6 +170,10 @@ final class iOSItemDetailTapTests: XCTestCase {
             return frame.minX >= trailingEdge && frame.midY > top && frame.midY < bottom
         }
         guard let reveal = gestureTarget(rowButtons) else { return }
+        XCTAssertEqual(reveal.frame.midY, numberFrame.midY, accuracy: 1)
+        XCTAssertEqual(reveal.frame.maxX, app.frame.maxX - 35, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(reveal.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(reveal.frame.height, 44)
         reveal.tap()
         XCTAssertTrue(app.staticTexts["4111 1111 1111 4242"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["4111111111114242"].exists)
@@ -355,6 +363,8 @@ extension iOSItemDetailTapTests {
         assertNameAndTypeOnce(name: name, type: "Login")
         let heading = app.staticTexts[name]
         XCTAssertGreaterThan(heading.frame.height, 40)
+        XCTAssertEqual(heading.frame.minX, app.frame.minX + 16 + 52 + 12, accuracy: 1)
+        XCTAssertLessThanOrEqual(heading.frame.maxX, app.frame.maxX - 16)
         XCTAssertFalse(app.staticTexts["Personal"].exists)
         XCTAssertFalse(app.buttons["Username"].exists)
         XCTAssertFalse(app.buttons["Password"].exists)

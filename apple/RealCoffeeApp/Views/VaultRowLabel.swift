@@ -8,16 +8,30 @@ struct VaultRowLabel<SubtitleStyle: ShapeStyle>: View {
     var favoriteColor: Color = .yellow
     var titleSpacing: CGFloat = 4
 
+    var body: some View {
+        VaultRowLines(item: item, subtitle: subtitle, favoriteColor: favoriteColor, titleSpacing: titleSpacing) {
+            Text($0).fontWeight(.medium).lineLimit(1)
+        } caption: {
+            Text($0).font(.caption).foregroundStyle(subtitleStyle).lineLimit(1)
+        }
+    }
+}
+
+struct VaultRowLines<Name: View, Caption: View>: View {
+    let item: FfiVaultItem
+    let subtitle: String?
+    var favoriteColor: Color = .yellow
+    var titleSpacing: CGFloat = 4
+    let name: (String) -> Name
+    let caption: (String) -> Caption
+
     private var lineSpacing: CGFloat { 2 }
 
     var body: some View {
         if let subtitle {
             VStack(alignment: .leading, spacing: lineSpacing) {
                 title
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(subtitleStyle)
-                    .lineLimit(1)
+                caption(subtitle)
             }
         } else {
             ZStack(alignment: .leading) {
@@ -33,9 +47,7 @@ struct VaultRowLabel<SubtitleStyle: ShapeStyle>: View {
 
     private var title: some View {
         HStack(spacing: titleSpacing) {
-            Text(item.name)
-                .fontWeight(.medium)
-                .lineLimit(1)
+            name(item.name)
             if item.favorite {
                 Image(systemName: "star.fill")
                     .font(.caption2)

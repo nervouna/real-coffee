@@ -12,7 +12,8 @@ struct ItemDetailView: View {
     let item: FfiVaultItem
 
     var body: some View {
-        if let access = VaultDetailAccess(store: store, model: splitViewModel, id: item.id),
+        if splitViewModel.presentation.showsDetails,
+           let access = VaultDetailAccess(store: store, model: splitViewModel, id: item.id),
            let current = store.publishedItem(for: item.id) {
             ItemDetailContent(store: store, splitViewModel: splitViewModel, item: current, access: access)
                 .environment(\.vaultDetailAccess, access)
@@ -165,6 +166,7 @@ struct RepromptForm: View {
 
 struct ItemDetailHeader: View {
     @Environment(\.vaultDetailAccess) private var access
+    @Environment(\.vaultCopyContext) private var menu
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
@@ -256,7 +258,12 @@ struct ItemDetailHeader: View {
 
                     Button("Delete Permanently", role: .destructive) {
                         guard let access, access.canDeletePermanently else { return }
-                        deletion.stage(item, in: store, detail: access)
+                        if let menu {
+                            guard let target = menu.target(id: item.id), target.version == access.target.version else { return }
+                            menu.perform(.delete, on: target)
+                        } else {
+                            deletion.stage(item, in: store, detail: access)
+                        }
                     }
                     .disabled(access?.canDeletePermanently != true)
                 }
@@ -271,6 +278,8 @@ struct ItemDetailHeader: View {
 
 private struct RevealedItemDetailView: View {
     @Environment(\.vaultDetailAccess) private var access
+    @Environment(\.vaultCopyContext) private var menu
+    @State private var historyID = UUID()
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
@@ -282,6 +291,25 @@ private struct RevealedItemDetailView: View {
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
+            detail
+                .onAppear {
+                    guard let menu, menu.store === store, menu.model === splitViewModel,
+                          let access, access.canReadFields, !item.passwordHistory.isEmpty else { return }
+                    let id = historyID
+                    menu.state.passwordHistory = .init(id: id, target: access.target) {
+                        proxy.scrollTo(id, anchor: .top)
+                    }
+                }
+                .onDisappear {
+                    guard let menu, menu.state.passwordHistory?.id == historyID else { return }
+                    menu.state.passwordHistory = nil
+                    historyID = UUID()
+                }
+        }
+    }
+
+    private var detail: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 ItemDetailHeader(
@@ -357,6 +385,7 @@ private struct RevealedItemDetailView: View {
 
                 if !item.passwordHistory.isEmpty {
                     passwordHistorySection
+                        .id(historyID)
                 }
 
                 metadataSection
@@ -392,6 +421,7 @@ private struct RevealedItemDetailView: View {
                         label: entry.lastUsedDate ?? "Previous password",
                         value: entry.password ?? "",
                         isSecret: true,
+                        isHistory: true,
                         onCopy: { value in
                             _ = splitViewModel.copySecret(value, of: item, store: store)
                         }
@@ -1082,6 +1112,7 @@ private struct DetailFieldRow: View {
     let label: String
     let value: String
     let isSecret: Bool
+    var isHistory = false
     var monospace: Bool = false
     var largeTypeFieldId: String?
     var copyField: VaultCopyField?
@@ -1100,9 +1131,13 @@ private struct DetailFieldRow: View {
         let command = LargeTypeRowMenu(largeTypeFieldId, access: access)
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(label)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                if isHistory {
+                    NativeLabel(text: label, style: .caption1, weight: .semibold, secondary: true, wraps: true)
+                } else {
+                    Text(label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
                 Text(displayValue)
                     .font(monospace ? .system(.body, design: .monospaced) : .body)
                     .textSelection(.enabled)
