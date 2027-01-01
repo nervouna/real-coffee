@@ -5,6 +5,19 @@ import XCTest
 @available(iOS 26.0, *)
 final class iOSFilterSectionProbeTests: XCTestCase {
     @MainActor
+    private final class Sections: NSObject, UICollectionViewDataSource {
+        var count = 1
+
+        func numberOfSections(in collectionView: UICollectionView) -> Int { count }
+
+        func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { 1 }
+
+        func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+            collectionView.dequeueReusableCell(withReuseIdentifier: "row", for: indexPath)
+        }
+    }
+
+    @MainActor
     private func waitUntil(_ ready: () -> Bool, line: UInt = #line) async throws {
         let deadline = ContinuousClock.now + .seconds(4)
         while !ready() {
@@ -18,17 +31,22 @@ final class iOSFilterSectionProbeTests: XCTestCase {
 
     @MainActor
     private func mount(
-        listWidth: CGFloat, scrollWidth: CGFloat, outer: UIScrollView? = nil,
+        listWidth: CGFloat, scrollWidth: CGFloat, outer: UIScrollView? = nil, sections: Sections? = nil,
         check: @MainActor (iOSFilterBarMeasurements, UICollectionView, UIScrollView, iOSFilterSectionProbe.Marker) async throws -> Void
     ) async throws {
         let scenes = UIApplication.shared.connectedScenes
         let scene = try XCTUnwrap(scenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         defer { window.isHidden = true }
-        let list = UICollectionView(
-            frame: CGRect(x: 20, y: 150, width: listWidth, height: 300),
-            collectionViewLayout: UICollectionViewFlowLayout()
-        )
+        let flow = UICollectionViewFlowLayout()
+        let frame = CGRect(x: 20, y: 150, width: listWidth, height: 300)
+        let list = UICollectionView(frame: frame, collectionViewLayout: flow)
+        if let sections {
+            flow.sectionInset = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+            flow.itemSize = CGSize(width: 288, height: 60)
+            list.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "row")
+            list.dataSource = sections
+        }
         let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: scrollWidth, height: 60))
         scroll.contentSize = CGSize(width: 800, height: 60)
         let marker = iOSFilterSectionProbe.Marker(frame: CGRect(x: 0, y: 0, width: 160, height: 36))
@@ -57,6 +75,27 @@ final class iOSFilterSectionProbeTests: XCTestCase {
         try await waitUntil { marker.layoutUpdate?.isEnabled == true }
         XCTAssertNil(state.layout.nativeColumn)
         try await check(state, list, scroll, marker)
+    }
+
+    @MainActor
+    func testWaitingColumnUsesTheResultSectionWhenItArrivesAfterTheFilters() async throws {
+        let sections = Sections()
+        try await mount(listWidth: 320, scrollWidth: 320, sections: sections) { state, list, _, marker in
+            let update = try XCTUnwrap(marker.layoutUpdate)
+            let original = marker.frame
+            XCTAssertEqual(list.numberOfSections, 1)
+            XCTAssertNil(state.layout.nativeCardMargins)
+            sections.count = 2
+            list.reloadData()
+            try await waitUntil { state.layout.nativeCardMargins != nil }
+            XCTAssertEqual(list.numberOfSections, 2)
+            let margins = try XCTUnwrap(state.layout.nativeCardMargins)
+            XCTAssertEqual(margins.leading, 16, accuracy: 1)
+            XCTAssertEqual(margins.trailing, 16, accuracy: 1)
+            XCTAssertEqual(marker.frame, original)
+            XCTAssertFalse(update.isEnabled)
+            XCTAssertNil(marker.layoutUpdate)
+        }
     }
 
     @MainActor

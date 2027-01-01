@@ -64,7 +64,7 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
                     link.isEnabled = false
                     return
                 }
-                scheduleMeasurement()
+                measure(afterCommit: true)
             }
             layoutUpdate = update
             update.isEnabled = true
@@ -75,7 +75,7 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
             layoutUpdate = nil
         }
 
-        private func measure() {
+        private func measure(afterCommit: Bool = false) {
             guard let probe, let window, probe.layout.column == probe.column,
                   probe.layout.viewport == probe.viewport, probe.viewport.size.width > 0 else {
                 stopWaiting()
@@ -87,20 +87,30 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
             case .ambiguous:
                 stopWaiting()
             case .ready(let scroller, let list):
-                publish(probe, scroller: scroller, list: list)
+                let native = iOSFilterBarLayout.NativeColumn(
+                    width: list.bounds.width, left: list.safeAreaInsets.left, right: list.safeAreaInsets.right
+                )
+                if !afterCommit, list.dataSource != nil, native != probe.layout.nativeColumn {
+                    if layoutUpdate == nil {
+                        waitForLayout()
+                        list.setNeedsLayout()
+                    }
+                    return
+                }
+                publish(probe, native: native, scroller: scroller, list: list)
             }
         }
 
-        private func publish(_ probe: iOSFilterSectionProbe, scroller: UIScrollView, list: UICollectionView) {
+        private func publish(
+            _ probe: iOSFilterSectionProbe, native: iOSFilterBarLayout.NativeColumn,
+            scroller: UIScrollView, list: UICollectionView
+        ) {
             let frame = scroller.convert(scroller.bounds, to: list)
-            let native = iOSFilterBarLayout.NativeColumn(
-                width: list.bounds.width, left: list.safeAreaInsets.left, right: list.safeAreaInsets.right
-            )
             let bounds = CGRect(x: frame.minX - list.bounds.minX, y: 0, width: frame.width, height: 0)
             let sample = iOSFilterBarLayout.Measurement(column: probe.column, expanded: true, bounds: bounds)
             let adjusted = scroller.adjustedContentInset
             let card = cardFrame(in: list)
-            if list.numberOfSections > 1 {
+            if list.dataSource != nil {
                 guard let card, native.margins(for: card, direction: probe.column.direction) != nil else {
                     waitForLayout()
                     return
