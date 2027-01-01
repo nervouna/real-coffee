@@ -138,5 +138,24 @@ async fn checked_trash_reconciles_two_clients_on_each_side_of_the_final_read() -
         peer.get_item(&retrash)?.revision_date,
         new_trash.revision_date
     );
+    let snapshot = writer.sync_trash(writer.session_epoch()?).await?;
+    assert_eq!(snapshot.ciphers, 2);
+    assert_eq!(
+        writer.trashed_item_ids(writer.session_epoch()?)?,
+        [retrash.as_str()]
+    );
+    assert!(writer.get_item(&restored)?.deleted_date.is_none());
+    assert_eq!(
+        writer.get_item(&retrash)?.revision_date,
+        new_trash.revision_date
+    );
+    assert!(matches!(
+        writer.get_item(&first),
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        writer.get_item(&late),
+        Err(CoreError::NotFound(_))
+    ));
     Ok(())
 }
