@@ -190,8 +190,8 @@ private final class TrashFixture: NSObject, NSApplicationDelegate {
         }
         barrier = .operation
         guard observed(stage) else { return }
-        let selectedRow = stage == .filtered ? selectedRowFrame(in: main, barrier: &barrier) : nil
-        guard stage != .filtered || selectedRow != nil else { return }
+        let selectedRow = stage.rowTitle.flatMap { selectedRowFrame($0, in: main, barrier: &barrier) }
+        guard stage.rowTitle == nil || selectedRow != nil else { return }
         do {
             if current != stage {
                 if stage.sheet { promptID = state.pending?.id }
@@ -211,15 +211,25 @@ private final class TrashFixture: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func selectedRowFrame(in window: NSWindow, barrier: inout Barrier) -> CGRect? {
+    private func selectedRowFrame(_ title: String, in window: NSWindow, barrier: inout Barrier) -> CGRect? {
         barrier = .table
-        let items = model.filteredItems(in: store)
-        guard let index = items.firstIndex(where: { $0.id == "b" }), items[index].name == "Visible b",
-              let table = model.navigation.viewport.scrollView?.documentView as? NSTableView,
-              table.window === window, table.isEnabled, !table.isHiddenOrHasHiddenAncestor else { return nil }
+        guard let content = window.contentView, let parent = content.superview,
+              let list = model.navigation.viewport.scrollView?.documentView as? NSTableView,
+              list.window === window, list.isEnabled, !list.isHiddenOrHasHiddenAncestor else { return nil }
+        let table: NSTableView
+        let index: Int
         barrier = .rows
-        guard table.numberOfRows == 2, table.selectedRowIndexes == IndexSet([0, 1]),
-              let content = window.contentView, let parent = content.superview else { return nil }
+        if title == "Trash" {
+            guard let sidebar = sidebarSelection(in: content, excluding: list) else { return nil }
+            table = sidebar.table
+            index = sidebar.index
+        } else {
+            let items = model.filteredItems(in: store)
+            guard let row = items.firstIndex(where: { $0.id == "b" }), items[row].name == title,
+                  list.numberOfRows == 2, list.selectedRowIndexes == IndexSet([0, 1]) else { return nil }
+            table = list
+            index = row
+        }
         barrier = .hit
         let row = table.rect(ofRow: index)
         let center = NSPoint(x: row.midX, y: row.midY)
@@ -233,6 +243,23 @@ private final class TrashFixture: NSObject, NSApplicationDelegate {
             x: frame.minX - window.frame.minX, y: window.frame.maxY - frame.maxY,
             width: frame.width, height: frame.height
         )
+    }
+
+    private func sidebarSelection(in content: NSView, excluding list: NSTableView) -> (table: NSTableView, index: Int)? {
+        var stack = [content]
+        var selection: (NSTableView, Int)?
+        while let view = stack.popLast() {
+            guard !view.isHidden, !view.visibleRect.isEmpty else { continue }
+            stack.append(contentsOf: view.subviews)
+            guard let label = view as? NativeLabel.Field, label.stringValue == "Trash",
+                  let table = label.enclosingScrollView?.documentView as? NSTableView, table !== list else { continue }
+            let index = table.row(for: label)
+            guard selection == nil, label.isEnabled, table.isEnabled, table.window === content.window,
+                  index >= 0, table.selectedRowIndexes == IndexSet(integer: index),
+                  table.rect(ofRow: index).contains(label.convert(label.bounds, to: table)) else { return nil }
+            selection = (table, index)
+        }
+        return selection
     }
 
     private func matches(_ prompt: VaultMenuPrompt, stage: TrashStage, sheet: NSWindow) -> Bool {

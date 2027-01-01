@@ -21,6 +21,14 @@ enum TrashStage: String, CaseIterable, Codable {
         default: false
         }
     }
+
+    var rowTitle: String? {
+        switch self {
+        case .filtered: "Visible b"
+        case .vaultCancelled: "Trash"
+        default: nil
+        }
+    }
 }
 
 struct TrashRequest: Codable, Equatable {

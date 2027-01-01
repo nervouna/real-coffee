@@ -69,6 +69,12 @@ final class TrashInputUITests: XCTestCase {
         target.selectedRow = row
         XCTAssertTrue(target.matchesRow(row))
         XCTAssertFalse(target.matchesRow(row.offsetBy(dx: 0, dy: row.height)))
+        XCTAssertFalse(target.matchesRow(row.offsetBy(dx: -row.width, dy: 0)))
+        let sidebar = TrashRequest(id: UUID(), stage: .vaultCancelled)
+        let list = TrashRequest(id: sidebar.id, stage: .filtered)
+        let response = TrashReceipt(request: sidebar, pid: 1, main: 2, key: 2, time: 10, selectedRow: row)
+        XCTAssertTrue(response.matches(sidebar, pid: 1, main: 2, sheet: nil, now: 11))
+        XCTAssertFalse(response.matches(list, pid: 1, main: 2, sheet: nil, now: 11))
         try run.mark("guarded")
     }
 }
@@ -85,7 +91,7 @@ private final class TrashTrial {
     private let window: XCUIElement
     private var main: Int?
     private var sheet: Int?
-    private var filtered: TrashReceipt?
+    private var rowReceipt: TrashReceipt?
 
     init(app: XCUIApplication, run: TrashRun) throws {
         self.app = app
@@ -122,7 +128,7 @@ private final class TrashTrial {
                       ContinuousClock.now < deadline else {
                     throw InputFailure.focus
                 }
-                if stage == .filtered { filtered = receipt }
+                if stage.rowTitle != nil { rowReceipt = receipt }
                 main = receipt.main
                 sheet = stage.sheet ? receipt.key : nil
                 return
@@ -182,9 +188,11 @@ private final class TrashTrial {
         try run.mark("measured")
     }
 
-    private func openSelectionMenu() async throws {
-        try await require(.filtered)
-        guard let receipt = filtered else { throw InputFailure.focus }
+    private func openRowMenu(at stage: TrashStage) async throws {
+        try await require(stage)
+        guard let title = stage.rowTitle, let receipt = rowReceipt, receipt.request.stage == stage else {
+            throw InputFailure.focus
+        }
         let bounds = window.frame
         let types: [XCUIElement.ElementType] = [.tableRow, .outlineRow]
         let rows = window.descendants(matching: .any).matching(
@@ -197,7 +205,7 @@ private final class TrashTrial {
             throw InputFailure.control
         }
         let frame = row.frame
-        let labels = row.staticTexts.matching(named("Visible b"))
+        let labels = row.staticTexts.matching(NSPredicate(format: "value == %@", title))
         let tableTypes: [XCUIElement.ElementType] = [.table, .outline]
         let tables = window.descendants(matching: .any).matching(
             NSPredicate(format: "elementType IN %@", tableTypes.map(\.rawValue) as NSArray)
@@ -210,14 +218,15 @@ private final class TrashTrial {
         let point = table.coordinate(withNormalizedOffset: .zero).withOffset(
             CGVector(dx: center.x - table.frame.minX, dy: center.y - table.frame.minY)
         )
-        try await require(.filtered) {
+        try await require(stage) {
             let titles = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
+            if stage == .vaultCancelled, titles.count != 1 { return false }
             guard !titles.isEmpty, titles.allSatisfy({ $0.isEnabled && frame.contains($0.frame) }),
                   self.window.frame == bounds, row.frame == frame, table.isEnabled, table.isHittable,
                   table.frame.contains(frame), point.screenPoint == center else { return false }
             return tables.allElementsBoundByAccessibilityElement.filter { $0.frame.contains(frame) }.count == 1
         }
-        guard filtered?.selectedRow == receipt.selectedRow else { throw InputFailure.focus }
+        guard rowReceipt?.selectedRow == receipt.selectedRow else { throw InputFailure.focus }
         point.rightClick()
     }
 
@@ -235,7 +244,7 @@ private final class TrashTrial {
     }
 
     func exercise() async throws {
-        try await openSelectionMenu()
+        try await openRowMenu(at: .filtered)
         let command = app.descendants(matching: .menuItem).matching(named("Delete Permanently…"))
         let remove = try await control(command, at: .context)
         remove.click()
@@ -249,12 +258,7 @@ private final class TrashTrial {
         try await choose("Vault", "Empty Trash…", from: .itemCancelled, opening: .vaultMenu)
         let allTitle = "Permanently delete all 3 items in Trash?"
         try await cancel(allTitle, at: .vaultPrompt)
-        let types: [XCUIElement.ElementType] = [.tableRow, .outlineRow]
-        let rows = window.descendants(matching: .any).matching(
-            NSPredicate(format: "elementType IN %@", types.map(\.rawValue) as NSArray)
-        )
-        let sidebar = try await control(rows.staticTexts.matching(named("Trash")), at: .vaultCancelled)
-        sidebar.rightClick()
+        try await openRowMenu(at: .vaultCancelled)
         let sidebarEmpty = app.descendants(matching: .menuItem).matching(named("Empty Trash…"))
         let sidebarCommand = try await control(sidebarEmpty, at: .sidebarMenu)
         sidebarCommand.click()
