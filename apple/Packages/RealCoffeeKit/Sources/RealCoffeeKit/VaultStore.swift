@@ -14,6 +14,23 @@ public extension FfiVaultEngineProtocol {
         throw FfiError.InvalidInput(message: "This engine does not support editor updates.")
     }
 
+    func syncTrash(expectedEpoch: UInt64) throws -> FfiSyncSummary {
+        throw FfiError.Conflict(message: "Checked trash refresh is unavailable.")
+    }
+
+    func hasTrashSession() -> Bool { false }
+
+    func trashedItemIds(expectedEpoch: UInt64) throws -> [String] {
+        throw FfiError.Conflict(message: "Trash membership unavailable.")
+    }
+
+    func deleteTrashedItem(
+        id: String, revisionDate: String, deletedDate: String, expectedEpoch: UInt64,
+        cancellation: FfiTrashCancellation, authorization: FfiTrashAuthorization
+    ) throws -> FfiTrashOutcome {
+        throw FfiError.InvalidInput(message: "Checked trash deletion is unavailable.")
+    }
+
     func peerDataVersion() -> Int64? { nil }
     func localChangeCount() -> UInt64? { nil }
 
@@ -528,6 +545,7 @@ public final class VaultStore {
     @ObservationIgnored var websiteIcons: WebsiteIconLoader
     private var sessionAccount: KeychainAccountMetadata? {
         didSet {
+            if let oldValue, oldValue != sessionAccount { trashAwaitingSync.removeAll() }
             if let oldValue, let sessionAccount, oldValue != sessionAccount {
                 websiteIcons.invalidate(removeFiles: true)
             }
@@ -551,6 +569,9 @@ public final class VaultStore {
     @ObservationIgnored private var lastItemGeneration: UInt64 = 0
     @ObservationIgnored private var confirmedItemsStamp: UInt64 = 0
     private var confirmedWitness: ItemReadWitness?
+    private var trashAwaitingSync: [String: UUID] = [:]
+    public private(set) var trashDeletion: TrashDeletion?
+    public var isDeletingTrash: Bool { trashDeletion?.isFinished == false }
     private var mutationsInFlight = 0
     @ObservationIgnored private var mutationSequence: UInt64 = 0
     @ObservationIgnored private var confirmedSnapshotStamp: UInt64 = 0
@@ -704,7 +725,7 @@ public final class VaultStore {
         bootstrapsInFlight += 1
         defer { finishBootstrap() }
         websiteIcons.invalidate(removeFiles: false)
-        sessionGeneration.advance()
+        advanceSession()
         let epoch = sessionEpoch
         replacingSession = epoch
         defer { finishSessionReplacement(epoch) }
@@ -833,7 +854,7 @@ public final class VaultStore {
         let deviceName = environment.deviceName
 
         websiteIcons.invalidate(removeFiles: false)
-        sessionGeneration.advance()
+        advanceSession()
         let epoch = sessionEpoch
         replacingSession = epoch
         defer { finishSessionReplacement(epoch) }
@@ -1322,7 +1343,7 @@ public final class VaultStore {
     }
 
     private func invalidateSessionAfterSharedLock() {
-        sessionGeneration.advance()
+        advanceSession()
         advanceBiometricKeyGeneration()
         cancelIdleAutoLockTimer()
         cancelAutomaticSyncTimer()
@@ -1365,7 +1386,15 @@ public final class VaultStore {
         try await performLock(broadcast: true)
     }
 
+    private func advanceSession() {
+        if isDeletingTrash { mutationsInFlight -= 1 }
+        trashDeletion?.stop()
+        trashDeletion = nil
+        sessionGeneration.advance()
+    }
+
     public func noteLockTrigger() {
+        trashDeletion?.stop()
         lockArrivals &+= 1
         websiteIcons.invalidate(removeFiles: false)
     }
@@ -1376,7 +1405,7 @@ public final class VaultStore {
         defer { locksInFlight -= 1 }
         cancelIdleAutoLockTimer()
         cancelAutomaticSyncTimer()
-        sessionGeneration.advance()
+        advanceSession()
         advanceBiometricKeyGeneration()
         trackBiometricKeyCompletion(enqueueBiometricKeyRefresh())
         clearDecryptedCollections()
@@ -1419,7 +1448,7 @@ public final class VaultStore {
         noteLockTrigger()
         cancelIdleAutoLockTimer()
         cancelAutomaticSyncTimer()
-        sessionGeneration.advance()
+        advanceSession()
         advanceBiometricKeyGeneration()
         let activeEngine = engine
         resetInMemorySession()
@@ -1432,7 +1461,7 @@ public final class VaultStore {
         noteLockTrigger()
         cancelIdleAutoLockTimer()
         cancelAutomaticSyncTimer()
-        sessionGeneration.advance()
+        advanceSession()
         advanceBiometricKeyGeneration()
 
         let activeEngine = engine
@@ -1475,7 +1504,7 @@ public final class VaultStore {
 
     @discardableResult
     public func refreshIfChanged() async throws -> Bool {
-        guard !syncInProgress else {
+        guard !syncInProgress, !isDeletingTrash else {
             throw VaultStoreError.syncAlreadyInProgress
         }
         refreshRunCounter &+= 1
@@ -1514,12 +1543,13 @@ public final class VaultStore {
         unchanged: (Outcome) -> Bool,
         _ operation: @escaping @Sendable (any FfiVaultEngineProtocol) throws -> Outcome
     ) async throws -> Outcome {
-        guard !syncInProgress else {
+        guard !syncInProgress, !isDeletingTrash else {
             throw VaultStoreError.syncAlreadyInProgress
         }
         let epoch = sessionEpoch
         let session = accountSession
         let previousWitness = confirmedWitness
+        let awaitingDates = trashAwaitingSync
         let stamp = confirmedItemsStamp
         let mutation = mutationSequence
         let startedAlone = mutationsInFlight == 0
@@ -1583,11 +1613,13 @@ public final class VaultStore {
         profile = result.profile
         lastSyncAt = result.lastSyncAt
         if let snapshot = result.snapshot, status == .unlocked {
-            let isolatedCheck = unchanged(result.summary) && startedAlone
+            let checkedOnly = unchanged(result.summary)
+            let isolatedCheck = checkedOnly && startedAlone
                 && mutation == mutationSequence && stamp == confirmedItemsStamp
             let source: ItemPublication = isolatedCheck ? .unchangedCheck : .refresh
             let verified = source.verified(previous: previousWitness, current: snapshot.witness)
-            applyUnlockedSnapshot(snapshot, source: verified)
+            let published = applyUnlockedSnapshot(snapshot, source: verified)
+            if published, !checkedOnly { confirmTrashDates(awaitingDates) }
             await syncCredentialIdentitiesIfUnlocked()
             if recordsUserActivity {
                 recordUserActivity()
@@ -1656,13 +1688,15 @@ public final class VaultStore {
         return ItemWrite(item: saved, version: published)
     }
 
-    public func softDeleteItem(id: String) async throws {
+    public func softDeleteItem(id: String, awaitingSync: Bool = false) async throws {
+        let epoch = sessionEpoch
         let deletedDate = clock.now().formatted(.iso8601)
         try await moveInTrash(
             id: id, kind: .moveToTrash(deletedDate: deletedDate), publication: { _ in .localWrite(itemId: id) }
         ) {
             try $0.engine.softDeleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
         }
+        if awaitingSync, epoch == sessionEpoch { trashAwaitingSync[id] = UUID() }
     }
 
     @discardableResult
@@ -1677,6 +1711,185 @@ public final class VaultStore {
     public func deleteItem(id: String) async throws {
         try await moveInTrash(id: id, kind: .purge, publication: { _ in .localWrite(itemId: id) }) {
             try $0.engine.deleteItem(id: id, expectedEpoch: $0.engineSessionEpoch)
+        }
+    }
+
+    public var canDeleteTrash: Bool {
+        guard status == .unlocked, replacingSession != sessionEpoch, !isDeletingTrash, !syncInProgress,
+              mutationsInFlight == 0, locksInFlight == 0, let account = sessionAccount,
+              activeEngineBaseUrl == account.baseUrl, let engine else { return false }
+        return engine.hasTrashSession()
+    }
+
+    public func trashTarget(for version: ItemVersion) -> TrashDeletion.Target? {
+        let id = version.itemId
+        guard trashAwaitingSync[id] == nil, confirmedTrashGeneration(for: version) != nil,
+              let item = publishedItem(for: id),
+              item.organizationId == nil, item.collectionIds.isEmpty,
+              !id.isEmpty, id != ".", id != "..", !id.contains("/"), !id.contains("\\"),
+              id.rangeOfCharacter(from: .controlCharacters) == nil,
+              id == id.trimmingCharacters(in: .whitespacesAndNewlines),
+              let revision = item.revisionDate, let deletion = item.deletedDate,
+              Self.isTrashTimestamp(revision), Self.isTrashTimestamp(deletion) else { return nil }
+        return TrashDeletion.Target(version: version, revisionDate: revision, deletedDate: deletion, lockMark: lockArrivals)
+    }
+
+    private static func isTrashTimestamp(_ value: String) -> Bool {
+        let timestamp = /[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})/
+        guard value.wholeMatch(of: timestamp) != nil else { return false }
+        let style = Date.ISO8601FormatStyle(timeZoneSeparator: .colon, includingFractionalSeconds: value.contains("."))
+        return (try? style.parse(value)) != nil
+    }
+
+    public func hasCurrentTrashTarget(_ target: TrashDeletion.Target) -> Bool {
+        guard target.lockMark == lockArrivals, trashAwaitingSync[target.version.itemId] == nil,
+              confirmedTrashGeneration(for: target.version) != nil,
+              let item = publishedItem(for: target.version.itemId) else { return false }
+        return item.revisionDate?.utf8.elementsEqual(target.revisionDate.utf8) == true
+            && item.deletedDate?.utf8.elementsEqual(target.deletedDate.utf8) == true
+    }
+
+    public func containsEntireTrash(_ targets: [TrashDeletion.Target]) -> Bool {
+        guard canDeleteTrash, targets.count == deletedItems.count, let engine,
+              let epoch = try? engine.sessionEpoch(),
+              let ids = try? engine.trashedItemIds(expectedEpoch: epoch), ids.count == targets.count else {
+            return false
+        }
+        let expected = Set(targets.map { Data($0.version.itemId.utf8) })
+        return expected.count == targets.count && expected == Set(ids.map { Data($0.utf8) })
+    }
+
+    public func dismissTrashDeletion(_ deletion: TrashDeletion) {
+        if trashDeletion === deletion, deletion.isFinished { trashDeletion = nil }
+    }
+
+    private func confirmTrashDates(_ awaiting: [String: UUID]) {
+        for (id, token) in awaiting where trashAwaitingSync[id] == token {
+            trashAwaitingSync.removeValue(forKey: id)
+        }
+    }
+
+    private func trashAuthorization() -> TrashAuthorization? {
+        guard status == .unlocked, let engine, let account = sessionAccount,
+              activeEngineBaseUrl == account.baseUrl else { return nil }
+        return TrashAuthorization(
+            engine: engine, generation: sessionGeneration, account: account,
+            keychain: keychainStore, lock: userKeyLock
+        )
+    }
+
+    public func refreshTrash() async throws {
+        guard !isDeletingTrash, let authorization = trashAuthorization() else { throw FfiError.SignedOut }
+        try await refreshTrash(using: authorization)
+    }
+
+    private func refreshTrash(using authorization: TrashAuthorization) async throws {
+        while let run = refreshRun { await run.done.value }
+        guard authorization.epoch == sessionEpoch, status == .unlocked, engine === authorization.engine else {
+            throw FfiError.SignedOut
+        }
+        guard !syncInProgress else { throw VaultStoreError.syncAlreadyInProgress }
+        let session = accountSession
+        let awaitingDates = trashAwaitingSync
+        syncInProgress = true
+        confirmedWitness = nil
+        defer {
+            if session == accountSession {
+                syncInProgress = false
+                completedSyncCount &+= 1
+            }
+        }
+        let snapshot = try await runSessionBound {
+            _ = try authorization.storageWitness()
+            _ = try authorization.engine.syncTrash(expectedEpoch: authorization.engineEpoch)
+            let witness = try authorization.storageWitness()
+            let snapshot = try Self.loadUnlockedSnapshot(from: authorization.engine)
+            guard snapshot.witness == witness, try authorization.storageWitness() == witness else {
+                throw FfiError.SignedOut
+            }
+            return snapshot
+        }
+        guard authorization.epoch == sessionEpoch, status == .unlocked, engine === authorization.engine,
+              let witness = snapshot.witness, ItemReadWitness(engine: authorization.engine) == witness,
+              applyUnlockedSnapshot(snapshot) else { throw FfiError.SignedOut }
+        confirmTrashDates(awaitingDates)
+        let visible = withoutQuarantinedPasskeys(snapshot.items)
+        try? await credentialIdentitySyncService.sync(frecency: frecency) {
+            try await BlockingWork.run {
+                guard try authorization.storageWitness() == witness else { throw FfiError.SignedOut }
+                return visible
+            }
+        }
+    }
+
+    public func deleteTrashedItems(_ targets: [TrashDeletion.Target]) async -> TrashDeletion? {
+        guard canDeleteTrash, !Task.isCancelled, !targets.isEmpty, let authorization = trashAuthorization(),
+              Set(targets.map({ $0.version.itemId })).count == targets.count,
+              targets.allSatisfy({ hasCurrentTrashTarget($0) }) else { return nil }
+
+        let deletion = TrashDeletion(total: targets.count)
+        trashDeletion = deletion
+        confirmedWitness = nil
+        mutationsInFlight += 1
+        mutationSequence &+= 1
+        defer {
+            if trashDeletion === deletion { mutationsInFlight -= 1 }
+        }
+        recordUserActivity()
+
+        var removed = [TrashDeletion.Target]()
+        for target in targets {
+            guard trashDeletion === deletion, !Task.isCancelled, !deletion.cancellation.isCancelled() else { break }
+            guard hasCurrentTrashTarget(target) else {
+                deletion.record(.skipped)
+                continue
+            }
+            let outcome = await deleteTrashedItem(target, using: authorization, cancellation: deletion.cancellation)
+            if outcome == .deleted { removed.append(target) }
+            deletion.record(outcome)
+        }
+
+        guard trashDeletion === deletion, authorization.epoch == sessionEpoch, status == .unlocked else { return nil }
+        deletion.beginRefresh()
+        do {
+            try await refreshTrash(using: authorization)
+            deletion.finish(refreshed: true)
+        } catch {
+            guard trashDeletion === deletion, authorization.epoch == sessionEpoch, status == .unlocked else { return nil }
+            let current = removed.filter { hasCurrentTrashTarget($0) }
+            let ids = Set(current.map { Data($0.version.itemId.utf8) })
+            if !ids.isEmpty {
+                confirmedDeletedItems.removeAll { ids.contains(Data($0.id.utf8)) }
+                publishItemCollections(source: .readOnly)
+            }
+            deletion.finish(refreshed: false)
+        }
+        return trashDeletion === deletion ? deletion : nil
+    }
+
+    private func deleteTrashedItem(
+        _ target: TrashDeletion.Target, using authorization: TrashAuthorization, cancellation: FfiTrashCancellation
+    ) async -> FfiTrashOutcome {
+        do {
+            return try await withTaskCancellationHandler {
+                try await runSessionBound {
+                    guard authorization.matchesSession() else { return FfiTrashOutcome.unauthorized }
+                    guard !cancellation.isCancelled() else { return .stopped }
+                    let outcome = try authorization.engine.deleteTrashedItem(
+                        id: target.version.itemId, revisionDate: target.revisionDate,
+                        deletedDate: target.deletedDate, expectedEpoch: authorization.engineEpoch,
+                        cancellation: cancellation, authorization: authorization
+                    )
+                    if !authorization.matchesSession() { cancellation.cancel() }
+                    return outcome
+                }
+            } onCancel: {
+                cancellation.cancel()
+            }
+        } catch FfiError.SignedOut {
+            return .unauthorized
+        } catch {
+            return .unknown
         }
     }
 
@@ -2153,7 +2366,7 @@ public final class VaultStore {
     }
 
     private func startAutomaticRefresh(_ trigger: AutomaticRefreshTrigger) {
-        guard automaticSyncEnabled else {
+        guard automaticSyncEnabled, !isDeletingTrash else {
             return
         }
         guard bootstrapsInFlight == 0 else {

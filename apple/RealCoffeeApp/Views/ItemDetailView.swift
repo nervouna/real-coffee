@@ -166,6 +166,7 @@ struct RepromptForm: View {
 
 struct ItemDetailHeader: View {
     @Environment(\.vaultDetailAccess) private var access
+    @Environment(\.vaultCopyContext) private var menu
     @Bindable var store: VaultStore
     @Bindable var splitViewModel: VaultSplitViewModel
     let item: FfiVaultItem
@@ -257,7 +258,12 @@ struct ItemDetailHeader: View {
 
                     Button("Delete Permanently", role: .destructive) {
                         guard let access, access.canDeletePermanently else { return }
-                        deletion.stage(item, in: store, detail: access)
+                        if let menu {
+                            guard let target = menu.target(id: item.id), target.version == access.target.version else { return }
+                            menu.perform(.delete, on: target)
+                        } else {
+                            deletion.stage(item, in: store, detail: access)
+                        }
                     }
                     .disabled(access?.canDeletePermanently != true)
                 }
