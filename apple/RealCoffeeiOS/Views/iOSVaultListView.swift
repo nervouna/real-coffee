@@ -416,6 +416,7 @@ struct iOSVaultListView: View {
             #endif
         }
         .contentMargins(.horizontal, filterBar.scrollMargins, for: .scrollContent)
+        .filterResizeAnchor(for: splitViewModel.selectedSection)
         .measuringFilterInsets(filterMeasurements)
         .accessibilityIdentifier("categoryFilterBar")
         #if DEBUG
@@ -734,6 +735,20 @@ private extension View {
                 measurements.update { $0.measure(sample) }
             }
             .padding(measurements.layout.sectionPadding)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func filterResizeAnchor(for section: VaultSidebarSection) -> some View {
+        if #available(iOS 26.0, *) {
+            let anchor: UnitPoint? = switch section {
+            case .allItems: .leading
+            case .trash: .trailing
+            default: nil
+            }
+            self.defaultScrollAnchor(anchor, for: .sizeChanges)
         } else {
             self
         }
