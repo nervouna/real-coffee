@@ -24,7 +24,7 @@ final class iOSFilterSectionProbeTests: XCTestCase {
 
     @MainActor
     private func mount(
-        listWidth: CGFloat, scrollWidth: CGFloat,
+        listWidth: CGFloat, scrollWidth: CGFloat, outer: UIScrollView? = nil,
         check: @MainActor (State, UICollectionView, UIScrollView, iOSFilterSectionProbe.Marker) async throws -> Void
     ) async throws {
         let scenes = UIApplication.shared.connectedScenes
@@ -50,7 +50,12 @@ final class iOSFilterSectionProbeTests: XCTestCase {
             column: column, viewport: viewport, appliedMargins: EdgeInsets(), layout: $state.layout
         )
         scroll.addSubview(marker)
-        list.addSubview(scroll)
+        if let outer {
+            outer.addSubview(scroll)
+            list.addSubview(outer)
+        } else {
+            list.addSubview(scroll)
+        }
         window.addSubview(list)
         window.isHidden = false
         try await waitUntil { marker.layoutUpdate?.isEnabled == true }
@@ -106,6 +111,23 @@ final class iOSFilterSectionProbeTests: XCTestCase {
                 XCTAssertNil(state.layout.nativeColumn)
                 XCTAssertNil(marker.layoutUpdate)
             }
+        }
+    }
+
+    @MainActor
+    func testAnotherHorizontalScrollerStopsThePendingMeasurement() async throws {
+        let outer = UIScrollView(frame: CGRect(x: 0, y: 0, width: 320, height: 100))
+        try await mount(listWidth: 0, scrollWidth: 320, outer: outer) { state, list, _, marker in
+            let update = try XCTUnwrap(marker.layoutUpdate)
+            outer.contentSize = CGSize(width: 700, height: 100)
+            list.frame.size.width = 320
+            try await waitUntil { !update.isEnabled }
+            XCTAssertNil(marker.layoutUpdate)
+            XCTAssertNil(state.layout.nativeColumn)
+            outer.addSubview(marker)
+            try await waitUntil { state.layout.nativeColumn != nil }
+            XCTAssertEqual(state.layout.nativeColumn?.width, 320)
+            XCTAssertNil(marker.layoutUpdate)
         }
     }
 

@@ -9,6 +9,12 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
     @Binding var layout: iOSFilterBarLayout
 
     final class Marker: UIView {
+        private enum Containers {
+            case pending
+            case ambiguous
+            case ready(UIScrollView, UICollectionView)
+        }
+
         var probe: iOSFilterSectionProbe? {
             didSet { scheduleMeasurement() }
         }
@@ -74,11 +80,18 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
                 stopWaiting()
                 return
             }
-            guard let (scroller, list) = containers(in: window) else {
+            switch containers(in: window) {
+            case .pending:
                 waitForLayout()
-                return
+            case .ambiguous:
+                stopWaiting()
+            case .ready(let scroller, let list):
+                stopWaiting()
+                publish(probe, scroller: scroller, list: list)
             }
-            stopWaiting()
+        }
+
+        private func publish(_ probe: iOSFilterSectionProbe, scroller: UIScrollView, list: UICollectionView) {
             let frame = scroller.convert(scroller.bounds, to: list)
             let native = iOSFilterBarLayout.NativeColumn(
                 width: list.bounds.width, left: list.safeAreaInsets.left, right: list.safeAreaInsets.right
@@ -95,25 +108,25 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
             if next != probe.layout { probe.layout = next }
         }
 
-        private func containers(in window: UIWindow) -> (UIScrollView, UICollectionView)? {
+        private func containers(in window: UIWindow) -> Containers {
             var ancestor = superview
             var scroller: UIScrollView?
             while let view = ancestor {
                 ancestor = view.superview
                 if let list = view as? UICollectionView {
                     guard let scroller, scroller.window === window, list.window === window,
-                          scroller.bounds.width > 0, list.bounds.width > 0 else { return nil }
-                    return (scroller, list)
+                          scroller.bounds.width > 0, list.bounds.width > 0 else { return .pending }
+                    return .ready(scroller, list)
                 }
                 if let scroll = view as? UIScrollView {
                     if scroller == nil {
                         scroller = scroll
                     } else if scroll.contentSize.width > scroll.bounds.width {
-                        return nil
+                        return .ambiguous
                     }
                 }
             }
-            return nil
+            return .pending
         }
     }
 
