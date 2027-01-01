@@ -1,14 +1,24 @@
 import SwiftUI
 import UIKit
 
+@available(iOS 26.0, *)
 struct iOSFilterSectionProbe: UIViewRepresentable {
     let column: iOSFilterBarLayout.Column
+    let viewport: CGRect
     let appliedMargins: EdgeInsets
     @Binding var layout: iOSFilterBarLayout
 
     final class Marker: UIView {
-        var probe: iOSFilterSectionProbe?
+        var probe: iOSFilterSectionProbe? {
+            didSet { scheduleMeasurement() }
+        }
+        private(set) var layoutUpdate: UIUpdateLink?
         private var pending = false
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            scheduleMeasurement()
+        }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -25,8 +35,12 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
             scheduleMeasurement()
         }
 
-        func scheduleMeasurement() {
-            guard window != nil, !pending else { return }
+        private func scheduleMeasurement() {
+            guard window != nil, probe != nil else {
+                stopWaiting()
+                return
+            }
+            guard !pending else { return }
             pending = true
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -35,39 +49,71 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
             }
         }
 
+        private func waitForLayout() {
+            guard layoutUpdate == nil else { return }
+            let update = UIUpdateLink(view: self)
+            update.addAction(to: .afterCATransactionCommit) { [weak self] link, _ in
+                guard let self, layoutUpdate === link else {
+                    link.isEnabled = false
+                    return
+                }
+                scheduleMeasurement()
+            }
+            layoutUpdate = update
+            update.isEnabled = true
+        }
+
+        private func stopWaiting() {
+            layoutUpdate?.isEnabled = false
+            layoutUpdate = nil
+        }
+
         private func measure() {
-            guard let probe, let window else { return }
+            guard let probe, let window, probe.layout.column == probe.column,
+                  probe.layout.viewport == probe.viewport, probe.viewport.size.width > 0 else {
+                stopWaiting()
+                return
+            }
+            guard let (scroller, list) = containers(in: window) else {
+                waitForLayout()
+                return
+            }
+            stopWaiting()
+            let frame = scroller.convert(scroller.bounds, to: list)
+            let native = iOSFilterBarLayout.NativeColumn(
+                width: list.bounds.width, left: list.safeAreaInsets.left, right: list.safeAreaInsets.right
+            )
+            let bounds = CGRect(x: frame.minX - list.bounds.minX, y: 0, width: frame.width, height: 0)
+            let sample = iOSFilterBarLayout.Measurement(column: probe.column, expanded: true, bounds: bounds)
+            let adjusted = scroller.adjustedContentInset
+            var next = probe.layout
+            next.measureSection(sample, native: native)
+            next.measureContent(
+                adjustedLeft: adjusted.left, adjustedRight: adjusted.right,
+                applied: probe.appliedMargins, in: probe.column
+            )
+            if next != probe.layout { probe.layout = next }
+        }
+
+        private func containers(in window: UIWindow) -> (UIScrollView, UICollectionView)? {
             var ancestor = superview
             var scroller: UIScrollView?
             while let view = ancestor {
                 ancestor = view.superview
                 if let list = view as? UICollectionView {
                     guard let scroller, scroller.window === window, list.window === window,
-                          scroller.bounds.width > 0, list.bounds.width > 0 else { return }
-                    let frame = scroller.convert(scroller.bounds, to: list)
-                    let native = iOSFilterBarLayout.NativeColumn(
-                        width: list.bounds.width, left: list.safeAreaInsets.left, right: list.safeAreaInsets.right
-                    )
-                    let bounds = CGRect(x: frame.minX - list.bounds.minX, y: 0, width: frame.width, height: 0)
-                    let sample = iOSFilterBarLayout.Measurement(column: probe.column, expanded: true, bounds: bounds)
-                    let adjusted = scroller.adjustedContentInset
-                    var next = probe.layout
-                    next.measureSection(sample, native: native)
-                    next.measureContent(
-                        adjustedLeft: adjusted.left, adjustedRight: adjusted.right,
-                        applied: probe.appliedMargins, in: probe.column
-                    )
-                    if next != probe.layout { probe.layout = next }
-                    return
+                          scroller.bounds.width > 0, list.bounds.width > 0 else { return nil }
+                    return (scroller, list)
                 }
                 if let scroll = view as? UIScrollView {
                     if scroller == nil {
                         scroller = scroll
                     } else if scroll.contentSize.width > scroll.bounds.width {
-                        return
+                        return nil
                     }
                 }
             }
+            return nil
         }
     }
 
@@ -81,7 +127,6 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
 
     func updateUIView(_ marker: Marker, context: Context) {
         marker.probe = self
-        marker.scheduleMeasurement()
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: Marker, context: Context) -> CGSize? {

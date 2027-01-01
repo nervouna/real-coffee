@@ -395,10 +395,13 @@ struct iOSVaultListView: View {
             .padding(.horizontal, iOSLayout.contentInset)
             .padding(margins ?? EdgeInsets())
             .background {
-                if #available(iOS 26.0, *), let column = filterBar.column, filterBar.expanded {
-                    iOSFilterSectionProbe(column: column, appliedMargins: filterBar.scrollMargins, layout: $filterBar)
-                        .containerRelativeFrame(.horizontal)
-                        .allowsHitTesting(false)
+                if #available(iOS 26.0, *), let column = filterBar.column,
+                   let viewport = filterBar.viewport, viewport.size.width > 0 {
+                    iOSFilterSectionProbe(
+                        column: column, viewport: viewport, appliedMargins: filterBar.scrollMargins, layout: $filterBar
+                    )
+                    .containerRelativeFrame(.horizontal)
+                    .allowsHitTesting(false)
                 }
             }
             #if DEBUG
