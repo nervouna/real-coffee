@@ -1,5 +1,5 @@
 import AppKit
-import RealCoffeeKit
+@testable import RealCoffeeKit
 import Testing
 @testable import RealCoffee
 
@@ -448,13 +448,7 @@ struct VaultTrashDeletionTests {
         #expect(f.engine.trashReadIDs == ["a"])
     }
 
-    @Test(arguments: [FfiTrashOutcome.stopped, .skipped, .unknown, .deleted])
-    func trashRefreshLeavesAnAbandonedRegistrationForNormalSync(_ outcome: FfiTrashOutcome) async throws {
-        let suite = "io.damao.realcoffee.trash.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let f = try await Fixture(["a"], userDefaults: defaults)
-        defer { f.cleanup() }
+    private func stageAbandonedRegistration(_ f: Fixture) async throws {
         let handle = Data(UUID().uuidString.utf8)
         let ticket = f.store.beginPasskeyRegistration(
             userHandle: handle, attachesToExistingItem: false, now: Date(timeIntervalSince1970: 1_700_000_000)
@@ -462,7 +456,7 @@ struct VaultTrashDeletionTests {
         let result = await f.store.abandonPasskeyRegistration(ticket)
         guard case .notFound = result else {
             Issue.record("The synthetic registration must still be pending")
-            return
+            throw CancellationError()
         }
         var owner = TestFixtures.login(id: "registration", name: "Registration", username: nil, password: nil)
         owner.login?.fido2Credentials = [FfiVaultFido2Credential(
@@ -472,6 +466,103 @@ struct VaultTrashDeletionTests {
             discoverable: nil, creationDate: ticket.creationDate
         )]
         f.engine.storedItems.append(owner)
+    }
+
+    @Test(arguments: [false, true])
+    func activationAndOrdinarySyncCannotSettleOtherWritesThroughStop(_ writing: Bool) async throws {
+        let suite = "io.damao.realcoffee.trash.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let f = try await Fixture(["a", "b"], userDefaults: defaults)
+        defer {
+            f.store.automaticSyncEnabled = false
+            f.cleanup()
+        }
+        try await stageAbandonedRegistration(f)
+        f.store.automaticSyncEnabled = true
+        let gate = TrashMoveGate()
+        if writing {
+            f.engine.trashWriteGate = gate
+        } else {
+            f.engine.trashReadGate = gate
+        }
+        let before = f.engine.syncCallCount
+        let task = try f.start()
+        try await gate.waitUntilEntered()
+        let operation = try #require(f.store.trashDeletion)
+        for stopping in [false, true] {
+            if stopping { operation.stop() }
+            f.store.appDidBecomeActive()
+            await f.store.settleAutomaticSync()
+            await #expect(throws: VaultStoreError.syncAlreadyInProgress) {
+                _ = try await f.store.sync()
+            }
+            await #expect(throws: VaultStoreError.syncAlreadyInProgress) {
+                _ = try await f.store.refreshIfChanged()
+            }
+            #expect(f.store.isDeletingTrash)
+            #expect(operation.isStopping == stopping)
+            #expect(f.engine.syncCallCount == before)
+            #expect(f.engine.ordinaryDeleteCallCount == 0)
+        }
+        gate.open()
+        await task.value
+        #expect(!f.store.isDeletingTrash)
+        #expect(!operation.refreshFailed)
+        #expect(f.engine.syncCallCount == before + 1)
+        #expect(f.engine.trashSyncEpochs == [0])
+        #expect(f.engine.trashReadIDs == ["a"])
+        let sent = writing ? ["a"] : []
+        #expect(f.engine.trashWriteIDs == sent)
+        #expect(f.engine.ordinaryDeleteCallCount == 0)
+        #expect(f.store.items.map(\.id) == ["registration"])
+        f.store.appDidBecomeActive()
+        await f.store.settleAutomaticSync()
+        #expect(f.engine.syncCallCount == before + 2)
+        #expect(f.engine.ordinaryDeleteCallCount == 1)
+        #expect(f.store.items.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func trashRefreshNeverRotatesCredentialsOrRetriesAnUnauthorizedRead(_ rejected: Bool) async throws {
+        let f = try await Fixture(["a"])
+        defer { f.cleanup() }
+        let original = try #require(f.store.keychainStore.loadSessionTokens())
+        var replacement = original
+        replacement.accessToken = UUID().uuidString
+        replacement.refreshToken = UUID().uuidString
+        f.engine.sessionRefreshedBySync = replacement
+        if rejected { f.engine.syncFailure = .Api(status: 401, message: "Session expired") }
+        let before = f.engine.syncCallCount
+        let task = try f.start()
+        await task.value
+        let result = try #require(f.store.trashDeletion)
+        #expect(result.deleted == 1)
+        #expect(result.refreshFailed == rejected)
+        #expect(f.engine.trashEvents == [.read("a"), .write("a")])
+        #expect(f.engine.trashSyncEpochs == [0])
+        #expect(f.engine.syncCallCount == before + 1)
+        let storedIntact = try f.store.keychainStore.loadSessionTokens() == original
+        let engineIntact = try f.engine.exportSessionForKeystore() == original
+        #expect(storedIntact)
+        #expect(engineIntact)
+        f.engine.syncFailure = nil
+        _ = try await f.store.sync()
+        let rotatedOnRegularSync = try f.store.keychainStore.loadSessionTokens() == replacement
+        #expect(rotatedOnRegularSync)
+        #expect(f.engine.trashSyncEpochs == [0])
+        #expect(f.engine.syncCallCount == before + 2)
+        #expect(f.engine.trashWriteIDs == ["a"])
+    }
+
+    @Test(arguments: [FfiTrashOutcome.stopped, .skipped, .unknown, .deleted])
+    func trashRefreshLeavesAnAbandonedRegistrationForNormalSync(_ outcome: FfiTrashOutcome) async throws {
+        let suite = "io.damao.realcoffee.trash.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let f = try await Fixture(["a"], userDefaults: defaults)
+        defer { f.cleanup() }
+        try await stageAbandonedRegistration(f)
         f.engine.trashOutcomes["a"] = outcome
         let task = try f.start()
         await task.value

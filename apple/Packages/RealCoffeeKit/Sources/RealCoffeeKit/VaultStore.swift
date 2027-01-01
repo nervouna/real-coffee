@@ -14,6 +14,10 @@ public extension FfiVaultEngineProtocol {
         throw FfiError.InvalidInput(message: "This engine does not support editor updates.")
     }
 
+    func syncTrash(expectedEpoch: UInt64) throws -> FfiSyncSummary {
+        throw FfiError.Conflict(message: "Checked trash refresh is unavailable.")
+    }
+
     func trashedItemIds(expectedEpoch: UInt64) throws -> [String] {
         throw FfiError.Conflict(message: "Trash membership unavailable.")
     }
@@ -1498,7 +1502,7 @@ public final class VaultStore {
 
     @discardableResult
     public func refreshIfChanged() async throws -> Bool {
-        guard !syncInProgress else {
+        guard !syncInProgress, !isDeletingTrash else {
             throw VaultStoreError.syncAlreadyInProgress
         }
         refreshRunCounter &+= 1
@@ -1537,7 +1541,7 @@ public final class VaultStore {
         unchanged: (Outcome) -> Bool,
         _ operation: @escaping @Sendable (any FfiVaultEngineProtocol) throws -> Outcome
     ) async throws -> Outcome {
-        guard !syncInProgress else {
+        guard !syncInProgress, !isDeletingTrash else {
             throw VaultStoreError.syncAlreadyInProgress
         }
         let epoch = sessionEpoch
@@ -1793,7 +1797,7 @@ public final class VaultStore {
         }
         let snapshot = try await runSessionBound {
             _ = try authorization.storageWitness()
-            _ = try authorization.engine.sync()
+            _ = try authorization.engine.syncTrash(expectedEpoch: authorization.engineEpoch)
             let witness = try authorization.storageWitness()
             let snapshot = try Self.loadUnlockedSnapshot(from: authorization.engine)
             guard snapshot.witness == witness, try authorization.storageWitness() == witness else {
@@ -2358,7 +2362,7 @@ public final class VaultStore {
     }
 
     private func startAutomaticRefresh(_ trigger: AutomaticRefreshTrigger) {
-        guard automaticSyncEnabled else {
+        guard automaticSyncEnabled, !isDeletingTrash else {
             return
         }
         guard bootstrapsInFlight == 0 else {

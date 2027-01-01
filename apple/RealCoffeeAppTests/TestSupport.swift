@@ -200,6 +200,9 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     var trashWriteGateIndex = 1
     var trashOutcomes: [String: FfiTrashOutcome] = [:]
     var syncFailure: FfiError?
+    var sessionRefreshedBySync: FfiSessionTokens?
+    private(set) var trashSyncEpochs: [UInt64] = []
+    private(set) var ordinaryDeleteCallCount = 0
     var serverTrashDates: [String: (revision: String, deletion: String)] = [:]
 
     enum TrashEvent: Equatable {
@@ -403,9 +406,24 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func sync() throws -> FfiSyncSummary {
+        try sync(trashEpoch: nil)
+    }
+
+    func syncTrash(expectedEpoch: UInt64) throws -> FfiSyncSummary {
+        try sync(trashEpoch: expectedEpoch)
+    }
+
+    private func sync(trashEpoch: UInt64?) throws -> FfiSyncSummary {
         try withLock {
             guard currentStatus != .signedOut else {
                 throw FfiError.SignedOut
+            }
+            if let trashEpoch {
+                try requireUnlocked()
+                guard trashEpoch == 0, !trashAccountChanged else { throw FfiError.SignedOut }
+                trashSyncEpochs.append(trashEpoch)
+            } else if let sessionRefreshedBySync {
+                storedSessionTokens = sessionRefreshedBySync
             }
             syncCallCount += 1
             if let syncFailure { throw syncFailure }
@@ -680,6 +698,7 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
     }
 
     func deleteItem(id: String, expectedEpoch: UInt64?) throws {
+        withLock { ordinaryDeleteCallCount += 1 }
         trashMoveGate?.pass()
         if let trashMoveFailure { throw trashMoveFailure }
         try withLock {
