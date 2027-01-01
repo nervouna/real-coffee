@@ -146,6 +146,7 @@ struct iOSWatchtowerView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .listRowSpacing(iOSLayout.textGap)
             .navigationTitle("Watchtower")
             .navigationDestination(for: String.self) { itemId in
                 iOSItemDetailContainerView(

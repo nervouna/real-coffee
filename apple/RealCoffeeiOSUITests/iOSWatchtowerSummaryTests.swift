@@ -56,11 +56,6 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(below.frame.maxY - above.frame.maxY, 44)
             XCTAssertFalse(above.content.isEmpty || below.content.isEmpty)
             XCTAssertLessThanOrEqual(above.content.maxY, below.content.minY)
-            if above.frame.maxY > below.frame.minY {
-                XCTAssertEqual(above.frame, above.frame.integral)
-                XCTAssertEqual(below.frame, below.frame.integral)
-                XCTAssertEqual(above.frame.maxY - below.frame.minY, 1)
-            }
             XCTAssertLessThanOrEqual(above.frame.maxY, below.frame.minY)
         }
     }
