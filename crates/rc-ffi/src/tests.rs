@@ -2365,6 +2365,42 @@ fn dotenv_diagnostics_and_debug_contain_only_metadata() {
 }
 
 #[test]
+fn trash_session_ffi_distinguishes_a_local_unlock_from_an_attached_session() {
+    let fixture = ssh_key_engine_fixture("trash-session");
+    assert!(fixture.engine.has_trash_session());
+    let tokens = fixture
+        .engine
+        .export_session_for_keystore()
+        .unwrap()
+        .unwrap();
+    let reopened = new_engine(
+        fixture.temp.db_path_str(),
+        fixture.server.uri(),
+        "device-ssh".to_owned(),
+        "RealCoffee Test".to_owned(),
+    )
+    .unwrap();
+    fixture.rt.block_on(fixture.server.reset());
+    assert!(!reopened.has_trash_session());
+    reopened
+        .unlock_with_password(fixture.password.to_owned())
+        .unwrap();
+    assert_eq!(reopened.list_items().unwrap().len(), 1);
+    assert!(!reopened.has_trash_session());
+    reopened.attach_session(tokens).unwrap();
+    assert!(reopened.has_trash_session());
+    reopened.lock().unwrap();
+    assert!(!reopened.has_trash_session());
+    assert!(
+        fixture
+            .rt
+            .block_on(fixture.server.received_requests())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn trash_membership_ffi_reports_only_deleted_ids_and_rejects_stale_authority() {
     let fixture = ssh_key_engine_fixture("trash-membership");
     let engine = &fixture.engine;

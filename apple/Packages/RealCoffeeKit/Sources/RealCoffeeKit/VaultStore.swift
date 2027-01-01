@@ -18,6 +18,8 @@ public extension FfiVaultEngineProtocol {
         throw FfiError.Conflict(message: "Checked trash refresh is unavailable.")
     }
 
+    func hasTrashSession() -> Bool { false }
+
     func trashedItemIds(expectedEpoch: UInt64) throws -> [String] {
         throw FfiError.Conflict(message: "Trash membership unavailable.")
     }
@@ -1713,8 +1715,10 @@ public final class VaultStore {
     }
 
     public var canDeleteTrash: Bool {
-        status == .unlocked && replacingSession != sessionEpoch && !isDeletingTrash && !syncInProgress
-            && mutationsInFlight == 0 && locksInFlight == 0 && sessionAccount != nil
+        guard status == .unlocked, replacingSession != sessionEpoch, !isDeletingTrash, !syncInProgress,
+              mutationsInFlight == 0, locksInFlight == 0, let account = sessionAccount,
+              activeEngineBaseUrl == account.baseUrl, let engine else { return false }
+        return engine.hasTrashSession()
     }
 
     public func trashTarget(for version: ItemVersion) -> TrashDeletion.Target? {

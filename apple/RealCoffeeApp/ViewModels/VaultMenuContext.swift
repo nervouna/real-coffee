@@ -697,7 +697,7 @@ struct VaultMenuContext {
             canDuplicate: authorized && ItemEditorViewModel.supportsDuplicate(item, in: store),
             canMove: authorized && item.deletedDate == nil && item.organizationId == nil && item.collectionIds.isEmpty,
             inTrash: item.deletedDate != nil,
-            canDeletePermanently: store.canDeleteTrash && store.trashTarget(for: version) != nil,
+            canDeletePermanently: item.deletedDate != nil && store.canDeleteTrash && store.trashTarget(for: version) != nil,
             favorite: item.favorite,
             folderID: item.folderId,
             authorized: authorized,

@@ -100,6 +100,50 @@ struct VaultTrashDeletionTests {
     }
 
     @Test
+    func localUnlockWithoutSessionKeepsTrashReadableButCannotStageDeletion() async throws {
+        let f = try await Fixture()
+        defer { f.cleanup() }
+        try await f.store.lock()
+        try f.store.keychainStore.deleteSessionTokens()
+        f.engine.storedSessionTokens = nil
+        try await f.store.bootstrap()
+        try await f.store.unlockWithPassword(f.engine.expectedMasterPassword)
+        #expect(f.store.status == .unlocked)
+        #expect(f.store.deletedItems.map(\.id) == ["a", "b", "c"])
+        #expect(!f.store.canDeleteTrash)
+        #expect(f.menu.emptyTrashTarget == nil)
+        f.select(["a"])
+        let row = try #require(f.menu.target(id: "a"))
+        let detail = try #require(VaultDetailAccess(store: f.store, model: f.model, id: "a"))
+        #expect(!row.permits(.delete))
+        #expect(!detail.canDeletePermanently)
+        f.menu.perform(.delete, on: row)
+        #expect(f.state.pending == nil)
+        f.select(["a", "b"])
+        let selection = try #require(f.menu.batchTarget())
+        #expect(f.menu.permanentDeletionTarget(selection) == nil)
+        #expect(f.store.trashDeletion == nil)
+        #expect(f.engine.trashEvents.isEmpty)
+        try await f.signIn()
+        #expect(f.store.canDeleteTrash)
+        #expect(f.menu.emptyTrashTarget?.items.count == 3)
+        #expect(f.engine.trashEvents.isEmpty)
+    }
+
+    @Test
+    func losingTheAttachedSessionInvalidatesAnOpenTrashPrompt() async throws {
+        let f = try await Fixture()
+        defer { f.cleanup() }
+        let prompt = try f.empty()
+        f.engine.storedSessionTokens = nil
+        #expect(!prompt.isCurrent)
+        #expect(f.menu.confirm(prompt) == nil)
+        #expect(f.state.pending == nil)
+        #expect(f.store.trashDeletion == nil)
+        #expect(f.engine.trashEvents.isEmpty)
+    }
+
+    @Test
     func emptyTrashRequiresEveryStoredTrashRowButNotUnreadableActiveRows() async throws {
         let f = try await Fixture()
         defer { f.cleanup() }

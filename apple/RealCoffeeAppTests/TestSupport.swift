@@ -724,6 +724,13 @@ final class TestVaultEngine: FfiVaultEngineProtocol, @unchecked Sendable {
         return members.map { Data("\($0.id)\0\($0.revisionDate ?? "")\0\($0.deletedDate ?? "")".utf8) }
     }
 
+    func hasTrashSession() -> Bool {
+        withLock {
+            guard currentStatus == .unlocked, let tokens = storedSessionTokens else { return false }
+            return !tokens.accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
     func trashedItemIds(expectedEpoch: UInt64) throws -> [String] {
         try withLock {
             try requireUnlocked()

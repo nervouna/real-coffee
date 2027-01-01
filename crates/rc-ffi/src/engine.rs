@@ -298,6 +298,11 @@ impl FfiVaultEngine {
         Ok(items.iter().map(FfiVaultItem::from).collect())
     }
 
+    #[must_use]
+    pub fn has_trash_session(&self) -> bool {
+        self.engine.has_trash_session()
+    }
+
     pub fn trashed_item_ids(&self, expected_epoch: u64) -> Result<Vec<String>, FfiError> {
         Ok(self.engine.trashed_item_ids(expected_epoch.into())?)
     }
