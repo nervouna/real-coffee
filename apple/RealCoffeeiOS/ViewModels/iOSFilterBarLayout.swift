@@ -1,5 +1,17 @@
 import SwiftUI
 
+@MainActor
+@Observable
+final class iOSFilterBarMeasurements {
+    private(set) var layout = iOSFilterBarLayout()
+
+    func update(_ change: (inout iOSFilterBarLayout) -> Void) {
+        var next = layout
+        change(&next)
+        if layout != next { layout = next }
+    }
+}
+
 struct iOSFilterBarLayout: Equatable {
     struct Column: Equatable, Sendable {
         let width: CGFloat

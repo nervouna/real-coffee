@@ -468,7 +468,13 @@ final class iOSFilterBarLayoutTests: XCTestCase {
                       check.matches(probe.layout.expanded),
                       check.matches(probe.viewport.size.width > 0),
                       check.matches(probe.layout.viewport == probe.viewport),
-                      check.matches(marker.layoutUpdate == nil),
+                      check.matches(marker.layoutUpdate == nil) else { continue }
+                guard case .ready(let observedScroll, let observedList) = marker.containers(in: window) else {
+                    _ = check.matches(false)
+                    continue
+                }
+                guard check.matches(observedScroll === scroller),
+                      check.matches(observedList === list),
                       let native = check.found(probe.layout.nativeColumn),
                       check.matches(abs(native.width - listFrame.width) <= 1),
                       check.matches(abs(native.left - list.safeAreaInsets.left) <= 1),

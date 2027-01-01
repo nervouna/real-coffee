@@ -5,12 +5,6 @@ import XCTest
 @available(iOS 26.0, *)
 final class iOSFilterSectionProbeTests: XCTestCase {
     @MainActor
-    @Observable
-    fileprivate final class State {
-        var layout = iOSFilterBarLayout()
-    }
-
-    @MainActor
     private func waitUntil(_ ready: () -> Bool, line: UInt = #line) async throws {
         let deadline = ContinuousClock.now + .seconds(4)
         while !ready() {
@@ -25,7 +19,7 @@ final class iOSFilterSectionProbeTests: XCTestCase {
     @MainActor
     private func mount(
         listWidth: CGFloat, scrollWidth: CGFloat, outer: UIScrollView? = nil,
-        check: @MainActor (State, UICollectionView, UIScrollView, iOSFilterSectionProbe.Marker) async throws -> Void
+        check: @MainActor (iOSFilterBarMeasurements, UICollectionView, UIScrollView, iOSFilterSectionProbe.Marker) async throws -> Void
     ) async throws {
         let scenes = UIApplication.shared.connectedScenes
         let scene = try XCTUnwrap(scenes.compactMap { $0 as? UIWindowScene }.first)
@@ -38,16 +32,18 @@ final class iOSFilterSectionProbeTests: XCTestCase {
         let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: scrollWidth, height: 60))
         scroll.contentSize = CGSize(width: 800, height: 60)
         let marker = iOSFilterSectionProbe.Marker(frame: CGRect(x: 0, y: 0, width: 160, height: 36))
-        @Bindable var state = State()
+        let state = iOSFilterBarMeasurements()
         let column = iOSFilterBarLayout.Column(
             width: 320, leading: 0, trailing: 0, direction: .leftToRight, sizeClass: .compact
         )
         let viewport = CGRect(x: 0, y: 0, width: 320, height: 0)
-        state.layout.updateColumn(column)
-        state.layout.measure(.init(column: column, expanded: false, bounds: viewport.insetBy(dx: 16, dy: 0)))
-        state.layout.measure(.init(column: column, expanded: true, bounds: viewport))
+        state.update { layout in
+            layout.updateColumn(column)
+            layout.measure(.init(column: column, expanded: false, bounds: viewport.insetBy(dx: 16, dy: 0)))
+            layout.measure(.init(column: column, expanded: true, bounds: viewport))
+        }
         marker.probe = iOSFilterSectionProbe(
-            column: column, viewport: viewport, appliedMargins: EdgeInsets(), layout: $state.layout
+            column: column, viewport: viewport, appliedMargins: EdgeInsets(), measurements: state
         )
         scroll.addSubview(marker)
         if let outer {
@@ -91,6 +87,31 @@ final class iOSFilterSectionProbeTests: XCTestCase {
     }
 
     @MainActor
+    func testGeometryCallbacksKeepTheNativeColumnPublishedBetweenThem() async throws {
+        try await mount(listWidth: 320, scrollWidth: 0) { state, _, scroll, marker in
+            let probe = try XCTUnwrap(marker.probe)
+            let sample = iOSFilterBarLayout.Measurement(column: probe.column, expanded: true, bounds: probe.viewport)
+            let sectionChanged = { state.update { $0.measure(sample) } }
+            let insetsChanged = {
+                let insets = EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 6)
+                state.update { $0.setContentInsets(insets, in: probe.column) }
+            }
+            sectionChanged()
+            scroll.frame.size.width = 320
+            try await waitUntil { state.layout.nativeColumn != nil }
+            let native = try XCTUnwrap(state.layout.nativeColumn)
+            insetsChanged()
+            sectionChanged()
+            XCTAssertEqual(probe.layout.nativeColumn, native)
+            XCTAssertEqual(state.layout.nativeColumn, native)
+            XCTAssertEqual(state.layout.viewport, CGRect(x: 10, y: 0, width: 304, height: 0))
+            XCTAssertEqual(probe.layout.viewport, state.layout.viewport)
+            XCTAssertEqual(probe.layout.margins?.leading, 6)
+            XCTAssertEqual(probe.layout.margins?.trailing, 10)
+        }
+    }
+
+    @MainActor
     func testWaitingProbeCannotPopulateAReplacementColumnOrViewport() async throws {
         for replaceColumn in [true, false] {
             try await mount(listWidth: 320, scrollWidth: 0) { state, _, scroll, marker in
@@ -100,10 +121,12 @@ final class iOSFilterSectionProbeTests: XCTestCase {
                     sizeClass: replaceColumn ? .regular : .compact
                 )
                 let viewport = CGRect(x: 0, y: 0, width: replaceColumn ? 320 : 300, height: 0)
-                state.layout.updateColumn(column)
-                let card = viewport.insetBy(dx: 16, dy: 0)
-                state.layout.measure(.init(column: column, expanded: false, bounds: card))
-                state.layout.measure(.init(column: column, expanded: true, bounds: viewport))
+                state.update { layout in
+                    layout.updateColumn(column)
+                    let card = viewport.insetBy(dx: 16, dy: 0)
+                    layout.measure(.init(column: column, expanded: false, bounds: card))
+                    layout.measure(.init(column: column, expanded: true, bounds: viewport))
+                }
                 scroll.frame.size.width = 320
                 try await waitUntil { !update.isEnabled }
                 XCTAssertEqual(state.layout.column, column)

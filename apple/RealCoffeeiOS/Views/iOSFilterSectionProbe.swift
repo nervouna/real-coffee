@@ -6,10 +6,11 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
     let column: iOSFilterBarLayout.Column
     let viewport: CGRect
     let appliedMargins: EdgeInsets
-    @Binding var layout: iOSFilterBarLayout
+    let measurements: iOSFilterBarMeasurements
+    var layout: iOSFilterBarLayout { measurements.layout }
 
     final class Marker: UIView {
-        private enum Containers {
+        enum Containers {
             case pending
             case ambiguous
             case ready(UIScrollView, UICollectionView)
@@ -99,16 +100,16 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
             let bounds = CGRect(x: frame.minX - list.bounds.minX, y: 0, width: frame.width, height: 0)
             let sample = iOSFilterBarLayout.Measurement(column: probe.column, expanded: true, bounds: bounds)
             let adjusted = scroller.adjustedContentInset
-            var next = probe.layout
-            next.measureSection(sample, native: native)
-            next.measureContent(
-                adjustedLeft: adjusted.left, adjustedRight: adjusted.right,
-                applied: probe.appliedMargins, in: probe.column
-            )
-            if next != probe.layout { probe.layout = next }
+            probe.measurements.update { layout in
+                layout.measureSection(sample, native: native)
+                layout.measureContent(
+                    adjustedLeft: adjusted.left, adjustedRight: adjusted.right,
+                    applied: probe.appliedMargins, in: probe.column
+                )
+            }
         }
 
-        private func containers(in window: UIWindow) -> Containers {
+        func containers(in window: UIWindow) -> Containers {
             var ancestor = superview
             var scroller: UIScrollView?
             while let view = ancestor {
