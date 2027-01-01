@@ -409,7 +409,7 @@ struct iOSVaultListView: View {
             #if DEBUG
             .background {
                 if let pan = iOSFilterMotion.fixture?.pan,
-                   let anchor = iOSFilterPanAnchor(observation: pan, sectionMargin: margins?.leading) {
+                   let anchor = iOSFilterPanAnchor(observation: pan, sectionMargin: filterBar.nativeCardMargins?.leading) {
                     anchor.allowsHitTesting(false)
                 }
             }

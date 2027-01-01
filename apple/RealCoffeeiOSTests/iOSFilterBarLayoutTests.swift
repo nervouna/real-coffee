@@ -211,6 +211,7 @@ final class iOSFilterBarLayoutTests: XCTestCase {
             layout.updateColumn(column)
             layout.measure(.init(column: column, expanded: false, bounds: oldCard))
             layout.measure(sample)
+            XCTAssertNotNil(layout.margins)
             let native = iOSFilterBarLayout.NativeColumn(width: 382, left: 0, right: 0)
             layout.measureSection(sample, native: native, cardFrame: oldCard)
             XCTAssertNil(layout.nativeCardMargins)
@@ -322,16 +323,16 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         )
         let root = UIViewController()
         let host = UIHostingController(rootView: vault)
+        window.tintColor = .systemBlue
+        window.overrideUserInterfaceStyle = .dark
         window.rootViewController = root
         host.traitOverrides.horizontalSizeClass = .compact
         root.addChild(host)
+        host.view.frame = window.bounds
         root.view.addSubview(host.view)
         host.didMove(toParent: root)
-        window.tintColor = .systemBlue
         window.isHidden = false
 
-        host.view.frame = window.bounds
-        window.overrideUserInterfaceStyle = .dark
         try await check(window, host, model, store, tab)
     }
 
@@ -614,6 +615,7 @@ final class iOSFilterBarLayoutTests: XCTestCase {
         offset: CGFloat, section: VaultSidebarSection, card: CGRect, column: CGRect, check: inout GeometryCheck
     ) -> Placement? {
         guard let range = check.found(range),
+              let previous = check.found(previous),
               check.matches(range == previous),
               check.matches(range.lowerBound > column.minX),
               check.matches(range.upperBound < column.maxX) else { return nil }
