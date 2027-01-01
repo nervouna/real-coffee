@@ -46,6 +46,53 @@ private struct SignInControlProbe: UIViewRepresentable {
 
 final class iOSEntryLayoutTests: XCTestCase {
     @MainActor
+    func testWatchtowerSummaryCellsHaveSeparateNativeRows() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedItems = [
+            iOSTestFixtures.login(
+                id: "summary-login", name: "Northwind", username: nil, password: nil,
+                totp: " ", uri: "https://northwind.example"
+            ),
+        ]
+        harness.engine.storedLastSyncAtMs = 1_765_000_000_000
+        harness.engine.currentStatus = .unlocked
+        try await harness.store.bootstrap()
+        XCTAssertEqual(harness.store.status, .unlocked)
+        XCTAssertEqual(harness.store.items.count, 1)
+        let window = try makeWindow()
+        defer { window.isHidden = true }
+        for width in [UIUserInterfaceSizeClass.compact, .regular] {
+            let view = iOSWatchtowerView(
+                store: harness.store, splitViewModel: VaultSplitViewModel(userDefaults: harness.userDefaults),
+                clipboardBanner: ClipboardBannerController()
+            )
+            let host = mount(view, in: window, width: width, style: width == .compact ? .light : .dark)
+            if width == .compact { host.frame.size.width = window.bounds.width }
+            let groups = try await rows(in: window, expecting: [6, 1, 1, 1, 1, 1])
+            let list = try XCTUnwrap(descendant(UICollectionView.self, in: host))
+            let summary = groups[0]
+            XCTAssertEqual(list.traitCollection.horizontalSizeClass, width)
+            for cell in summary {
+                let index = try XCTUnwrap(list.indexPath(for: cell))
+                let frame = cell.convert(cell.bounds, to: list)
+                XCTAssertTrue(list.bounds.contains(frame))
+                XCTAssertGreaterThanOrEqual(frame.height, 44)
+                XCTAssertEqual(frame.minX, summary[0].frame.minX, accuracy: 1)
+                XCTAssertEqual(frame.maxX, summary[0].frame.maxX, accuracy: 1)
+                let center = CGPoint(x: frame.midX, y: frame.midY)
+                XCTAssertEqual(list.indexPathForItem(at: center), index)
+            }
+            for (above, below) in zip(summary, summary.dropFirst()) {
+                XCTAssertLessThanOrEqual(above.frame.maxY, below.frame.minY)
+                let upper = above.contentView.convert(above.contentView.bounds, to: list)
+                let lower = below.contentView.convert(below.contentView.bounds, to: list)
+                XCTAssertLessThanOrEqual(upper.maxY, lower.minY)
+            }
+        }
+    }
+
+    @MainActor
     func testBlankSignInLoadingAndInlineErrorsAtBothWidths() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }

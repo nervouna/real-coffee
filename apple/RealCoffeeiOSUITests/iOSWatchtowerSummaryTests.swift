@@ -22,17 +22,21 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
         let list = app.collectionViews.firstMatch
         XCTAssertTrue(list.cells.element(boundBy: expected.count - 1).waitForExistence(timeout: 10))
         let titles = Set(expected.map { $0.0 })
-        var rows: [(frame: CGRect, text: Set<String>)] = []
+        var rows: [(frame: CGRect, content: CGRect, text: Set<String>)] = []
         for cell in descendants(of: try list.snapshot()) where cell.elementType == .cell {
             var text = Set<String>()
+            var content = CGRect.null
             for element in descendants(of: cell) {
+                if element.elementType == .staticText {
+                    content = content.union(element.frame)
+                }
                 text.formUnion(element.label.components(separatedBy: ", "))
                 if let value = element.value as? String {
                     text.insert(value)
                 }
             }
             if !text.isDisjoint(with: titles) {
-                rows.append((cell.frame, text))
+                rows.append((cell.frame, content, text))
             }
         }
         rows.sort { $0.frame.minY < $1.frame.minY }
@@ -48,6 +52,15 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(row.frame.height, 44, title)
         }
         for (above, below) in zip(rows, rows.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(below.frame.minY - above.frame.minY, 44)
+            XCTAssertGreaterThanOrEqual(below.frame.maxY - above.frame.maxY, 44)
+            XCTAssertFalse(above.content.isEmpty || below.content.isEmpty)
+            XCTAssertLessThanOrEqual(above.content.maxY, below.content.minY)
+            if above.frame.maxY > below.frame.minY {
+                XCTAssertEqual(above.frame, above.frame.integral)
+                XCTAssertEqual(below.frame, below.frame.integral)
+                XCTAssertEqual(above.frame.maxY - below.frame.minY, 1)
+            }
             XCTAssertLessThanOrEqual(above.frame.maxY, below.frame.minY)
         }
     }
