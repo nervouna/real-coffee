@@ -138,6 +138,25 @@ final class iOSFilterSectionProbeTests: XCTestCase {
     }
 
     @MainActor
+    func testZeroWidthWrapperWithContentWaitsForItsFirstLayout() async throws {
+        let outer = UIScrollView(frame: CGRect(x: 0, y: 0, width: 0, height: 100))
+        outer.contentSize = CGSize(width: 320, height: 100)
+        try await mount(listWidth: 320, scrollWidth: 320, outer: outer) { state, list, scroll, marker in
+            let update = try XCTUnwrap(marker.layoutUpdate)
+            XCTAssertFalse(update.requiresContinuousUpdates)
+            XCTAssertEqual(outer.bounds.width, 0)
+            let original = marker.frame
+            outer.frame.size.width = 320
+            try await waitUntil { state.layout.nativeColumn != nil }
+            XCTAssertEqual(state.layout.nativeColumn?.width, list.bounds.width)
+            XCTAssertTrue(marker.superview === scroll)
+            XCTAssertEqual(marker.frame, original)
+            XCTAssertFalse(update.isEnabled)
+            XCTAssertNil(marker.layoutUpdate)
+        }
+    }
+
+    @MainActor
     func testAnotherHorizontalScrollerStopsThePendingMeasurement() async throws {
         let outer = UIScrollView(frame: CGRect(x: 0, y: 0, width: 320, height: 100))
         try await mount(listWidth: 0, scrollWidth: 320, outer: outer) { state, list, _, marker in

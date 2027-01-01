@@ -116,10 +116,11 @@ struct iOSFilterSectionProbe: UIViewRepresentable {
                 ancestor = view.superview
                 if let list = view as? UICollectionView {
                     guard let scroller, scroller.window === window, list.window === window,
-                          scroller.bounds.width > 0, list.bounds.width > 0 else { return .pending }
+                          list.bounds.width > 0 else { return .pending }
                     return .ready(scroller, list)
                 }
                 if let scroll = view as? UIScrollView {
+                    guard scroll.bounds.width > 0 else { return .pending }
                     if scroller == nil {
                         scroller = scroll
                     } else if scroll.contentSize.width > scroll.bounds.width {
