@@ -11,7 +11,7 @@ struct TrashInputHost: App {
     var body: some Scene {
         Window(Text(verbatim: fixture.run.title), id: "trash") {
             Group {
-                if fixture.ready {
+                if fixture.store.status == .unlocked {
                     MainVaultView(store: fixture.store, splitViewModel: fixture.model)
                 } else {
                     ProgressView()
@@ -30,12 +30,18 @@ struct TrashInputHost: App {
 }
 
 @MainActor
-private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObject {
+private final class TrashFixture: NSObject, NSApplicationDelegate {
+    private enum Barrier: String {
+        case foreground, window, mounted, vault, focus, menu, selection, operation, table, rows, hit
+    }
+
     let run: TrashRun
     let anchor = NSView(frame: .zero)
     let model: VaultSplitViewModel
     let store: VaultStore
-    @Published private(set) var ready = false
+    private var prepared = false
+    private var seeded = false
+    private var lastBarrier: Barrier?
     private let engine = TestVaultEngine()
     private let gate = TrashMoveGate()
     private let caller: Int32
@@ -80,6 +86,7 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
             keychainStore: KeychainStore(environment: environment, backend: TestKeychainBackend()),
             biometricAuthenticator: TestBiometricAuthenticator(available: false),
             clipboardService: ClipboardService(pasteboard: pasteboard, clearTimeoutSeconds: 0),
+            userDefaults: defaults,
             engine: backend,
             engineFactory: { _, _, _, _ in backend },
             credentialIdentitySyncService: CredentialIdentitySyncService(store: RecordingCredentialIdentityStore())
@@ -91,7 +98,8 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
     }
 
     func prepare() async {
-        guard !ready else { return }
+        guard !prepared else { return }
+        prepared = true
         do {
             _ = try await store.signIn(
                 baseUrl: "https://vault.invalid", email: "trash@example.invalid", masterPassword: UUID().uuidString
@@ -104,7 +112,6 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
         model.bindNavigation(to: store)
         model.selectedSection = .trash
         model.searchQuery = "Visible"
-        model.selectRows(["b", "c"].compactMap { store.itemVersion(for: $0) }, in: store)
         let center = NotificationCenter.default
         for name in [NSMenu.didBeginTrackingNotification, NSMenu.didEndTrackingNotification] {
             center.addObserver(self, selector: #selector(track(_:)), name: name, object: nil)
@@ -113,7 +120,6 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
         for mode in [RunLoop.Mode.common, .eventTracking, .modalPanel] {
             RunLoop.main.add(timer, forMode: mode)
         }
-        ready = true
         NSApp.activate()
     }
 
@@ -128,21 +134,34 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
 
     @objc private func sample(_ timer: Timer) {
         guard let request: TrashRequest = run.read("request"), request.id != lastRequest,
-              request.stage == current || request.stage == next.first,
-              run.validRunner(caller), run.activeHost(.current), NSApp.isActive, NSApp.modalWindow == nil,
-              let main = anchor.window, main.title == run.title, main.isVisible,
+              request.stage == current || request.stage == next.first else { return }
+        var barrier = Barrier.foreground
+        defer {
+            if lastRequest != request.id, lastBarrier != barrier {
+                try? run.write(barrier.rawValue, to: "barrier")
+                lastBarrier = barrier
+            }
+        }
+        guard run.validRunner(caller), run.activeHost(.current), NSApp.isActive, NSApp.modalWindow == nil else { return }
+        barrier = .window
+        guard let main = anchor.window, main.title == run.title, main.isVisible,
               let key = NSApp.keyWindow, key.isVisible, key.isKeyWindow, key.firstResponder != nil,
-              key.attachedSheet == nil, let state = model.presentation.menuState, state.marker.window === main,
-              store.status == .unlocked, model.navigation.isCurrent(in: store), model.selectedSection == .trash,
+              key.attachedSheet == nil else { return }
+        barrier = .mounted
+        guard let state = model.presentation.menuState, state.marker.window === main else { return }
+        barrier = .vault
+        guard store.status == .unlocked, model.navigation.isCurrent(in: store), model.selectedSection == .trash,
               model.errorMessage == nil, store.items.isEmpty, !store.showWebsiteIcons,
               board.changeCount == initialClipboard, engine.verifyMasterPasswordCallCount == 0 else { return }
         let stage = request.stage
+        barrier = .focus
         if stage.sheet {
             guard main.attachedSheet === key, key.sheetParent === main, let prompt = state.pending,
                   matches(prompt, stage: stage, sheet: key) else { return }
         } else {
             guard key === main, state.mainWindowFocused, state.pending == nil else { return }
         }
+        barrier = .menu
         if stage == .context {
             guard let menu = contextMenu, menu.item(withTitle: "Restore (2)")?.isEnabled == true,
                   menu.item(withTitle: "Delete Permanently…")?.isEnabled == true else { return }
@@ -158,8 +177,20 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
         } else if contextMenu != nil {
             return
         }
+        if stage == .filtered, !seeded {
+            barrier = .table
+            guard let table = model.navigation.viewport.scrollView?.documentView as? NSTableView,
+                  table.window === main, table.numberOfRows == 2 else { return }
+            barrier = .selection
+            let versions = ["b", "c"].compactMap { store.itemVersion(for: $0) }
+            guard versions.count == 2, model.containsRows(versions, in: store) else { return }
+            seeded = true
+            model.selectRows(versions, in: store)
+            return
+        }
+        barrier = .operation
         guard observed(stage) else { return }
-        let selectedRow = stage == .filtered ? selectedRowFrame(in: main) : nil
+        let selectedRow = stage == .filtered ? selectedRowFrame(in: main, barrier: &barrier) : nil
         guard stage != .filtered || selectedRow != nil else { return }
         do {
             if current != stage {
@@ -180,13 +211,16 @@ private final class TrashFixture: NSObject, NSApplicationDelegate, ObservableObj
         }
     }
 
-    private func selectedRowFrame(in window: NSWindow) -> CGRect? {
+    private func selectedRowFrame(in window: NSWindow, barrier: inout Barrier) -> CGRect? {
+        barrier = .table
         let items = model.filteredItems(in: store)
         guard let index = items.firstIndex(where: { $0.id == "b" }), items[index].name == "Visible b",
               let table = model.navigation.viewport.scrollView?.documentView as? NSTableView,
-              table.window === window, table.isEnabled, !table.isHiddenOrHasHiddenAncestor,
-              table.numberOfRows == 2, table.selectedRowIndexes == IndexSet([0, 1]),
+              table.window === window, table.isEnabled, !table.isHiddenOrHasHiddenAncestor else { return nil }
+        barrier = .rows
+        guard table.numberOfRows == 2, table.selectedRowIndexes == IndexSet([0, 1]),
               let content = window.contentView, let parent = content.superview else { return nil }
+        barrier = .hit
         let row = table.rect(ofRow: index)
         let center = NSPoint(x: row.midX, y: row.midY)
         guard table.visibleRect.contains(row), table.row(at: center) == index,

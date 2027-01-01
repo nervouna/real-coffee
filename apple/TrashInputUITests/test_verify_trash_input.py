@@ -1,6 +1,9 @@
+import io
+import json
 import plistlib
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -83,6 +86,20 @@ class TrashInputVerification(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 check.verify(self.root, "0")
             path.touch()
+
+    def test_only_reports_known_barriers_on_timeout(self):
+        (self.root / "test.log").touch()
+        (self.root / "checks").mkdir()
+        for category, name, visible in [
+            ("timeout", "rows", True), ("timeout", "unexpected payload", False), ("focus", "rows", False),
+        ]:
+            (self.root / "failure").write_text(json.dumps(category))
+            (self.root / "barrier").write_text(json.dumps(name))
+            messages = io.StringIO()
+            with self.subTest(category=category, name=name), redirect_stdout(messages), self.assertRaises(ValueError):
+                check.verify(self.root, "1")
+            self.assertEqual("Trash input host waiting for rows" in messages.getvalue(), visible)
+            self.assertNotIn("unexpected payload", messages.getvalue())
 
 
 if __name__ == "__main__":

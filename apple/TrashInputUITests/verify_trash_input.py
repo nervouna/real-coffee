@@ -139,6 +139,13 @@ def verify(root, status):
         category = json.loads(failure.read_text())
         if category in ("identity", "focus", "control", "timeout", "progress", "outcome"):
             print(f"Trash input stopped at {category} check")
+        barrier = root / "barrier"
+        if category == "timeout" and barrier.is_file() and not barrier.is_symlink():
+            name = json.loads(barrier.read_text())
+            if name in (
+                "foreground", "window", "mounted", "vault", "focus", "menu", "selection", "operation", "table", "rows", "hit",
+            ):
+                print(f"Trash input host waiting for {name}")
     require(checks.is_dir() and not checks.is_symlink(), "checkpoints")
     for name in CHECKS:
         marker = checks / name
