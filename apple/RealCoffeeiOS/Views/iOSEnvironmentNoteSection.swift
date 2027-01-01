@@ -2,7 +2,7 @@ import SwiftUI
 
 struct iOSEnvironmentNoteSection: View {
     let actions: iOSEnvironmentActions
-    @Environment(\.displayScale) private var scale
+    @Environment(\.pixelLength) private var pixelLength
     @Environment(\.variableSearch) private var variableSearch
     @State private var query = ""
     @FocusState private var focused: Bool
@@ -17,7 +17,7 @@ struct iOSEnvironmentNoteSection: View {
                         .foregroundStyle(.secondary)
                         .detailRow()
                 } else {
-                    LazyVStack(spacing: 1 / scale) {
+                    LazyVStack(spacing: pixelLength) {
                         ForEach(rows) { row in
                             variable(row)
                         }
@@ -28,7 +28,7 @@ struct iOSEnvironmentNoteSection: View {
     }
 
     private var searchField: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: iOSLayout.controlGap) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
@@ -52,7 +52,7 @@ struct iOSEnvironmentNoteSection: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
+                        .frame(width: iOSLayout.detailActionSize, height: iOSLayout.detailActionSize)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
@@ -67,11 +67,11 @@ struct iOSEnvironmentNoteSection: View {
         let revealed = row.value != nil
         let menu = iOSDetailRowMenu(variableIsRevealed: revealed)
         let handlers = actions.handlers(for: row)
-        return HStack(spacing: 0) {
+        return HStack(spacing: .zero) {
             iOSDetailRowTap(
                 menu: menu, title: title, spokenValue: row.accessibilityValue, handlers: handlers
             ) {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: iOSLayout.labelGap) {
                     Text(verbatim: row.name)
                         .font(.system(.footnote, design: .monospaced).weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -99,7 +99,7 @@ struct iOSEnvironmentNoteSection: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.title3.weight(.medium))
-                    .frame(width: 44, height: 44)
+                    .frame(width: iOSLayout.detailActionSize, height: iOSLayout.detailActionSize)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Actions for \(title)")

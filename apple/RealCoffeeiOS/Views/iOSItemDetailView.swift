@@ -156,13 +156,13 @@ struct iOSItemDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: .zero) {
                 heading
                 if let errorMessage = splitViewModel.errorMessage {
                     Text(errorMessage)
                         .font(.callout)
                         .foregroundStyle(.red)
-                        .padding(.top, 16)
+                        .padding(.top, iOSLayout.contentInset)
                 }
                 if access.canReadFields {
                     fieldSections(iOSItemDetailLayout(item: item))
@@ -171,7 +171,7 @@ struct iOSItemDetailView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
+            .padding(iOSLayout.contentInset)
             .environment(\.detailAccess, access)
         }
         .background(Color(uiColor: .systemGroupedBackground))
@@ -285,14 +285,17 @@ struct iOSItemDetailView: View {
     }
 
     private var heading: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: iOSLayout.controlInset) {
             iOSVaultItemIcon(store: store, item: item)
-                .font(.system(size: 25, weight: .medium))
+                .font(iOSLayout.detailIconFont)
                 .foregroundStyle(.tint)
-                .frame(width: 52, height: 52)
-                .background(Color.accentColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 15))
+                .frame(width: iOSLayout.detailIconSize, height: iOSLayout.detailIconSize)
+                .background(
+                    Color.accentColor.opacity(0.18),
+                    in: RoundedRectangle(cornerRadius: iOSLayout.detailIconRadius)
+                )
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: iOSLayout.detailHeaderGap) {
                 Text(item.name)
                     .font(.title.bold())
                     .fixedSize(horizontal: false, vertical: true)
@@ -305,9 +308,9 @@ struct iOSItemDetailView: View {
                         showsBarTitle = isAboveViewport
                     }
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) { metadata }
+                    HStack(spacing: iOSLayout.controlInset) { metadata }
                         .fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: 4) { metadata }
+                    VStack(alignment: .leading, spacing: iOSLayout.labelGap) { metadata }
                 }
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -319,7 +322,7 @@ struct iOSItemDetailView: View {
     private var metadata: some View {
         Text(iOSVaultRowAppearance.typeLabel(of: item))
         if let folderName, !folderName.isEmpty {
-            HStack(spacing: 5) {
+            HStack(spacing: iOSLayout.detailFolderGap) {
                 Image(systemName: "folder")
                     .accessibilityHidden(true)
                 Text(folderName)
@@ -465,27 +468,23 @@ struct iOSItemDetailView: View {
         }
 
         if !layout.dateLines.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: iOSLayout.textGap) {
                 ForEach(layout.dateLines, id: \.self) { line in
                     Text(line)
                 }
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
-            .padding(.horizontal, iOSDetailInsets.field)
-            .padding(.top, 10)
+            .padding(.horizontal, iOSLayout.detailFieldInset)
+            .padding(.top, iOSLayout.detailMetadataGap)
         }
     }
-}
-
-private enum iOSDetailInsets {
-    static let field: CGFloat = 19
 }
 
 struct iOSDetailGroup<Content: View>: View {
     let title: String?
     let content: Content
-    @Environment(\.displayScale) private var scale
+    @Environment(\.pixelLength) private var pixelLength
 
     init(_ title: String? = nil, @ViewBuilder content: () -> Content) {
         self.title = title
@@ -493,22 +492,25 @@ struct iOSDetailGroup<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: iOSLayout.controlGap) {
             if let title {
                 Text(title)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                     .accessibilityAddTraits(.isHeader)
-                    .padding(.horizontal, iOSDetailInsets.field)
+                    .padding(.horizontal, iOSLayout.detailFieldInset)
             }
-            VStack(spacing: 1 / scale) {
+            VStack(spacing: pixelLength) {
                 content
             }
-            .background(Color(uiColor: .separator))
-            .padding(.horizontal, iOSDetailInsets.field)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
+            .clipped()
+            .padding(.horizontal, iOSLayout.detailFieldInset)
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: iOSLayout.detailGroupRadius)
+            )
         }
-        .padding(.top, 16)
+        .padding(.top, iOSLayout.contentInset)
     }
 }
 
@@ -529,11 +531,24 @@ private extension View {
     }
 }
 
+private struct iOSDetailSeparator: View {
+    @Environment(\.pixelLength) private var pixelLength
+
+    var body: some View {
+        Rectangle()
+            .fill(Color(uiColor: .separator))
+            .frame(height: pixelLength)
+            .offset(y: pixelLength)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 extension View {
     func detailRow() -> some View {
-        frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(.vertical, 11)
-            .background(Color(uiColor: .secondarySystemGroupedBackground))
+        frame(maxWidth: .infinity, minHeight: iOSLayout.detailActionSize, alignment: .leading)
+            .padding(.vertical, iOSLayout.detailRowInset)
+            .overlay(alignment: .bottom) { iOSDetailSeparator() }
     }
 }
 
@@ -594,8 +609,8 @@ struct iOSRepromptGateSection: View {
             Text(message)
                 .font(.footnote)
                 .foregroundStyle(.red)
-                .padding(.horizontal, iOSDetailInsets.field)
-                .padding(.top, 10)
+                .padding(.horizontal, iOSLayout.detailFieldInset)
+                .padding(.top, iOSLayout.detailMetadataGap)
         }
     }
 
@@ -777,9 +792,9 @@ private struct iOSDetailAddressRow: View {
         let menu = iOSDetailRowMenu(kind: .link, value: uri)
         let handlers = iOSDetailRowMenuHandlers(copy: copyAddress)
         iOSDetailRowTap(menu: menu, title: title, spokenValue: uri, handlers: handlers) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: iOSLayout.labelGap) {
                 Text(title)
-                    .font(.footnote.weight(.semibold))
+                    .font(iOSLayout.detailLabelFont)
                     .foregroundStyle(.secondary)
                 Text(uri)
                     .foregroundStyle(menu.openURL == nil ? Color.primary : Color.accentColor)
@@ -801,13 +816,13 @@ private struct iOSPasskeyDetailRow: View {
     let onDelete: () -> Void
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: iOSLayout.detailMetadataGap) {
             Image(systemName: "person.badge.key.fill")
                 .font(.title3)
                 .foregroundStyle(.tint)
                 .frame(width: 24)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: iOSLayout.detailHeaderGap) {
                 Text(passkey.rpId ?? "Unknown Relying Party")
                     .fontWeight(.medium)
                     .textSelection(.enabled)
@@ -829,7 +844,7 @@ private struct iOSPasskeyDetailRow: View {
             if canDelete {
                 Button(role: .destructive, action: onDelete) {
                     Image(systemName: "trash")
-                        .frame(width: 44, height: 44)
+                        .frame(width: iOSLayout.detailActionSize, height: iOSLayout.detailActionSize)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
@@ -973,10 +988,10 @@ private struct iOSTotpCodeRow: View {
                         )
                     })
                 ) {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: iOSLayout.controlInset) {
+                        VStack(alignment: .leading, spacing: iOSLayout.labelGap) {
                             Text("Verification Code")
-                                .font(.footnote.weight(.semibold))
+                                .font(iOSLayout.detailLabelFont)
                                 .foregroundStyle(.secondary)
                             Text(formatTotp(totp.code))
                                 .font(.system(.title3, design: .monospaced).weight(.semibold))
@@ -1050,7 +1065,7 @@ private struct iOSSshPrivateKeyRow: View {
 
     var body: some View {
         let revealed = actions.revealedPrivateKey
-        HStack(alignment: .center, spacing: 0) {
+        HStack(alignment: .center, spacing: .zero) {
             iOSDetailRowTap(
                 menu: iOSDetailRowMenu(value: revealed ?? hiddenValueMask, isSecret: true, isRevealed: revealed != nil),
                 title: "Private Key",
@@ -1062,9 +1077,9 @@ private struct iOSSshPrivateKeyRow: View {
                     }
                 })
             ) {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: iOSLayout.labelGap) {
                     Text("Private Key")
-                        .font(.footnote.weight(.semibold))
+                        .font(iOSLayout.detailLabelFont)
                         .foregroundStyle(.secondary)
                     Text(revealed ?? hiddenValueMask)
                         .font(.system(.body, design: .monospaced))
@@ -1102,7 +1117,7 @@ struct iOSRevealButton: View {
             Image(systemName: isRevealed ? "eye.slash" : "eye")
                 .font(.title3.weight(.medium))
                 .foregroundStyle(.tint)
-                .frame(width: 44, height: 44)
+                .frame(width: iOSLayout.detailActionSize, height: iOSLayout.detailActionSize)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
@@ -1115,9 +1130,9 @@ private struct iOSPlainDetailRow: View {
     let value: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: iOSLayout.labelGap) {
             Text(label)
-                .font(.footnote.weight(.semibold))
+                .font(iOSLayout.detailLabelFont)
                 .foregroundStyle(.secondary)
             Text(value)
                 .font(.body)
@@ -1175,17 +1190,17 @@ private struct iOSDetailFieldRow: View {
 
     var body: some View {
         let visible = menu.visibleValue(presentation.displayed, access: access?.scope)
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 0) {
+        VStack(alignment: .leading, spacing: iOSLayout.detailNoteGap) {
+            HStack(alignment: .center, spacing: .zero) {
                 iOSDetailRowTap(
                     menu: menu,
                     title: label,
                     spokenValue: visible ?? "hidden",
                     handlers: handlers
                 ) {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: iOSLayout.labelGap) {
                         Text(label)
-                            .font(.footnote.weight(.semibold))
+                            .font(iOSLayout.detailLabelFont)
                             .foregroundStyle(.secondary)
                         Text(visible ?? hiddenValueMask)
                             .font(monospace ? .system(.body, design: .monospaced) : .body)
@@ -1195,10 +1210,10 @@ private struct iOSDetailFieldRow: View {
 
                 if let badge {
                     Text(badge)
-                        .font(.footnote.weight(.semibold))
+                        .font(iOSLayout.detailLabelFont)
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, iOSLayout.controlGap)
+                        .padding(.vertical, iOSLayout.textGap)
                         .background(.quaternary, in: Capsule())
                         .accessibilityIdentifier("card-brand-badge")
                 }
