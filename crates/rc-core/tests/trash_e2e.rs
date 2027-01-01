@@ -44,9 +44,7 @@ async fn remove_confirmed_note(
         .await?)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires live local Vaultwarden container; run ./scripts/test-e2e.sh --core"]
-async fn checked_trash_reconciles_two_clients_on_each_side_of_the_final_read() -> TestResult {
+async fn disposable_clients() -> TestResult<(VaultEngine, VaultEngine)> {
     let base = ServerUrl::parse_loopback_http(&std::env::var("RC_VW_URL")?)?;
     if !base.is_loopback_http() {
         return Err("trash check requires the disposable loopback server".into());
@@ -85,6 +83,13 @@ async fn checked_trash_reconciles_two_clients_on_each_side_of_the_final_read() -
             SignInOutcome::Unlocked
         );
     }
+    Ok((writer, peer))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires live local Vaultwarden container; run ./scripts/test-e2e.sh --core"]
+async fn checked_trash_reconciles_two_clients_on_each_side_of_the_final_read() -> TestResult {
+    let (writer, peer) = disposable_clients().await?;
     let first = create_trashed_note(&writer).await?;
     let restored = create_trashed_note(&writer).await?;
     let retrash = create_trashed_note(&writer).await?;
