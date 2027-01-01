@@ -115,6 +115,21 @@ class LintForbiddenTest(unittest.TestCase):
         self.assertEqual(self.run_rules({path: source}), [(path, 9, "ios-layout-literal")])
         self.assertEqual(lint_no_comments.scan_swift(source), [1, 7, 8, 9, 11])
 
+    def test_ios_layout_checks_code_inside_swift_string_interpolation(self) -> None:
+        path = "apple/RealCoffeeiOS/Views/Amount.swift"
+        source = "\n".join([
+            r'Text("Price \(Text("USD").font(.system(size: 12)))")',
+            r'Text(#"Price \#(Text("USD").font(Font.system(size: 13)))"#)',
+            r'Text("Outer \(Text("Inner \(Text("USD").font(.system(size: 14)))"))")',
+            r'Text(#"Price \(Text("USD").font(.system(size: 12)))"#)',
+            r'Text("Price \\(.padding(8))")',
+            r'Text("Price \(Text(".padding(4)").font(.system(size: size)))")',
+            r'Text("Total \(formatted(amount))").padding(.bottom, 4)',
+        ])
+        expected = [(path, line, "ios-layout-literal") for line in (1, 2, 3, 7)]
+        self.assertEqual(self.run_rules({path: source}), expected)
+        self.assertEqual(lint_no_comments.scan_swift(source), [])
+
     def test_ios_layout_scope(self) -> None:
         paths = (
             "apple/RealCoffeeiOS/iOSLayout.swift",

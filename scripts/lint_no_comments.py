@@ -398,6 +398,8 @@ def scan_swift(
             if text[i] == "\\" and text[i + 1 : i + 1 + hashes] == "#" * hashes:
                 after = i + 1 + hashes
                 if after < n and text[after] == "(":
+                    if code is not None:
+                        code[after] = "("
                     i = after + 1
                     stack.append(("code", 0, False, 1))
                     continue
@@ -450,7 +452,7 @@ def scan_swift(
                     i += 1
             continue
 
-        if code is not None and len(stack) == 1:
+        if code is not None:
             code[i] = ch
 
         if ch == "(":
