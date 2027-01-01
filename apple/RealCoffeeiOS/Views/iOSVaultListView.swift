@@ -22,13 +22,15 @@ struct iOSVaultListView: View {
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.scenePhase) private var scenePhase
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State private var filterBar = iOSFilterBarLayout()
+    @State private var filterMeasurements = iOSFilterBarMeasurements()
     @State private var listAppearances = 0
     @State private var deletion = iOSListDeletion()
     @State private var environmentImport: iOSEnvironmentImport?
     @State private var variableSearch = iOSVariableSearch()
     @State private var showsSearch = false
     @State private var isDropTarget = false
+
+    private var filterBar: iOSFilterBarLayout { filterMeasurements.layout }
 
     private var isActive: Bool {
         selectedTab == .vault && scenePhase == .active && !lifecycleCoordinator.isPrivacyCoverVisible
@@ -117,10 +119,14 @@ struct iOSVaultListView: View {
                 splitViewModel.closeExpiredVaultItem(store: store)
             }
             .onChange(of: layoutDirection) {
-                filterBar.invalidateIfNeeded(sizeClass: horizontalSizeClass, direction: layoutDirection)
+                filterMeasurements.update {
+                    $0.invalidateIfNeeded(sizeClass: horizontalSizeClass, direction: layoutDirection)
+                }
             }
             .onChange(of: horizontalSizeClass) {
-                filterBar.invalidateIfNeeded(sizeClass: horizontalSizeClass, direction: layoutDirection)
+                filterMeasurements.update {
+                    $0.invalidateIfNeeded(sizeClass: horizontalSizeClass, direction: layoutDirection)
+                }
                 guard selectedTab == .vault else { return }
                 cancelPendingInput()
                 if splitViewModel.presentedEditorMode == nil, let id = splitViewModel.openVaultItemId {
@@ -264,7 +270,7 @@ struct iOSVaultListView: View {
                 direction: layoutDirection, sizeClass: horizontalSizeClass
             )
         } action: { column in
-            filterBar.updateColumn(column)
+            filterMeasurements.update { $0.updateColumn(column) }
         }
         .moveToTrashConfirmation(splitViewModel, store: store, origin: .list)
         .modifier(PermanentDeletionDialog(deletion: deletion, store: store, splitViewModel: splitViewModel))
@@ -319,17 +325,11 @@ struct iOSVaultListView: View {
     private var categoryFilterBar: some View {
         ScrollViewReader { proxy in
             categoryChipScroller
-                .onChange(of: filterBar.viewport, initial: true) { _, _ in
+                .onChange(of: filterBar, initial: true) { _, _ in
                     revealSelectedChip(proxy)
-                }
-                .onChange(of: filterBar.scrollMargins) {
-                    revealSelectedChip(proxy)
-                }
-                .onChange(of: filterBar.column) {
-                    if #unavailable(iOS 26.0) { revealSelectedChip(proxy) }
                 }
                 .onChange(of: splitViewModel.selectedSection) { _, _ in
-                    revealSelectedChip(proxy)
+                    revealSelectedChip(proxy, animation: .default)
                 }
                 .onChange(of: listAppearances) { _, _ in
                     revealSelectedChip(proxy)
@@ -340,13 +340,14 @@ struct iOSVaultListView: View {
         }
     }
 
-    private func revealSelectedChip(_ proxy: ScrollViewProxy) {
-        if #available(iOS 26.0, *), filterBar.viewport == nil { return }
+    private func revealSelectedChip(_ proxy: ScrollViewProxy, animation: Animation? = nil) {
+        let measured = filterBar
+        if #available(iOS 26.0, *), measured.viewport == nil || measured.nativeColumn == nil { return }
         let selected = splitViewModel.selectedSection
         guard visibleChips.contains(where: { $0.section == selected }) else { return }
         Task { @MainActor in
-            guard splitViewModel.selectedSection == selected else { return }
-            withAnimation {
+            guard splitViewModel.selectedSection == selected, filterBar == measured else { return }
+            withAnimation(animation) {
                 proxy.scrollTo(selected, anchor: .center)
             }
             #if DEBUG
@@ -395,28 +396,33 @@ struct iOSVaultListView: View {
             .padding(.horizontal, iOSLayout.contentInset)
             .padding(margins ?? EdgeInsets())
             .background {
-                if #available(iOS 26.0, *), let column = filterBar.column, filterBar.expanded {
-                    iOSFilterSectionProbe(column: column, appliedMargins: filterBar.scrollMargins, layout: $filterBar)
-                        .containerRelativeFrame(.horizontal)
-                        .allowsHitTesting(false)
+                if #available(iOS 26.0, *), let column = filterBar.column,
+                   let viewport = filterBar.viewport, viewport.size.width > 0 {
+                    iOSFilterSectionProbe(
+                        column: column, viewport: viewport, appliedMargins: filterBar.scrollMargins,
+                        measurements: filterMeasurements
+                    )
+                    .containerRelativeFrame(.horizontal)
+                    .allowsHitTesting(false)
                 }
             }
             #if DEBUG
             .background {
                 if let pan = iOSFilterMotion.fixture?.pan,
-                   let anchor = iOSFilterPanAnchor(observation: pan, sectionMargin: margins?.leading) {
+                   let anchor = iOSFilterPanAnchor(observation: pan, sectionMargin: filterBar.nativeCardMargins?.leading) {
                     anchor.allowsHitTesting(false)
                 }
             }
             #endif
         }
         .contentMargins(.horizontal, filterBar.scrollMargins, for: .scrollContent)
-        .measuringFilterInsets($filterBar)
+        .filterResizeAnchor(for: splitViewModel.selectedSection)
+        .measuringFilterInsets(filterMeasurements)
         .accessibilityIdentifier("categoryFilterBar")
         #if DEBUG
         .modifier(iOSFilterMotionObservation())
         #endif
-        .measuringFilterBar($filterBar)
+        .measuringFilterBar(filterMeasurements)
     }
 
     private var sortMenu: some View {
@@ -718,30 +724,44 @@ private extension View {
     }
 
     @ViewBuilder
-    func measuringFilterBar(_ layout: Binding<iOSFilterBarLayout>) -> some View {
-        if #available(iOS 26.0, *), let column = layout.wrappedValue.column {
-            let expanded = layout.wrappedValue.expanded
+    func measuringFilterBar(_ measurements: iOSFilterBarMeasurements) -> some View {
+        if #available(iOS 26.0, *), let column = measurements.layout.column {
+            let expanded = measurements.layout.expanded
             self.onGeometryChange(for: iOSFilterBarLayout.Measurement.self) { proxy in
                 let frame = proxy.frame(in: .named(iOSVaultListView.listSpace))
                 let bounds = CGRect(x: frame.minX, y: 0, width: frame.width, height: 0)
                 return iOSFilterBarLayout.Measurement(column: column, expanded: expanded, bounds: bounds)
             } action: { sample in
-                layout.wrappedValue.measure(sample)
+                measurements.update { $0.measure(sample) }
             }
-            .padding(layout.wrappedValue.sectionPadding)
+            .padding(measurements.layout.sectionPadding)
         } else {
             self
         }
     }
 
     @ViewBuilder
-    func measuringFilterInsets(_ layout: Binding<iOSFilterBarLayout>) -> some View {
-        if #available(iOS 26.0, *), let column = layout.wrappedValue.column, layout.wrappedValue.expanded {
+    func filterResizeAnchor(for section: VaultSidebarSection) -> some View {
+        if #available(iOS 26.0, *) {
+            let anchor: UnitPoint? = switch section {
+            case .allItems: .leading
+            case .trash: .trailing
+            default: nil
+            }
+            self.defaultScrollAnchor(anchor, for: .sizeChanges)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func measuringFilterInsets(_ measurements: iOSFilterBarMeasurements) -> some View {
+        if #available(iOS 26.0, *), let column = measurements.layout.column, measurements.layout.expanded {
             self.onScrollGeometryChange(for: EdgeInsets.self) { geometry in
                 let insets = geometry.contentInsets
                 return EdgeInsets(top: 0, leading: insets.leading, bottom: 0, trailing: insets.trailing)
             } action: { _, insets in
-                layout.wrappedValue.setContentInsets(insets, in: column)
+                measurements.update { $0.setContentInsets(insets, in: column) }
             }
         } else {
             self
