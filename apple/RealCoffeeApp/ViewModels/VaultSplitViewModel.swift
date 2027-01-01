@@ -105,7 +105,11 @@ struct VaultDetailAccess {
 
     var canDeletePermanently: Bool {
         guard let store, isCurrent else { return false }
+        #if os(macOS)
+        return store.canDeleteTrash && store.trashTarget(for: target.version) != nil
+        #else
         return store.confirmedTrashGeneration(for: target.version) != nil
+        #endif
     }
 
     func belongs(to model: VaultSplitViewModel) -> Bool {
@@ -214,6 +218,7 @@ final class VaultSplitViewModel {
     }
 
     func clearNavigation() {
+        errorMessage = nil
         navigation.clear()
         retireNavigationActions()
         selectedItemId = nil
@@ -380,7 +385,28 @@ final class VaultSplitViewModel {
             }
         }
     }
+    #if os(macOS)
+    private struct IncompleteDeletion: Error {
+        let result: TrashDeletion?
+    }
+
+    private var failedDeletion: TrashDeletion?
+    private var commandError: String?
+    var errorMessage: String? {
+        get {
+            if let failedDeletion, detailStore?.trashDeletion === failedDeletion {
+                return "Deletion was not confirmed. Check Trash before trying again."
+            }
+            return commandError
+        }
+        set {
+            failedDeletion = nil
+            commandError = newValue
+        }
+    }
+    #else
     var errorMessage: String?
+    #endif
     private(set) var trashTarget: TrashTarget?
     @ObservationIgnored private var trashSequence: UInt64 = 0
     var repromptPassword: String = ""
@@ -539,6 +565,10 @@ final class VaultSplitViewModel {
         if navigation.isBound, !navigation.isCurrent(in: store) { clearNavigation() }
         #endif
         guard detailStore !== store else { return }
+        #if os(macOS)
+        if detailStore != nil { errorMessage = nil }
+        detailStore?.trashDeletion?.stop()
+        #endif
         let initialBinding = detailStoreEpoch == 0
         detailStoreEpoch &+= 1
         presentedEditorMode?.draft.bind(to: store)
@@ -1298,7 +1328,20 @@ final class VaultSplitViewModel {
 
     func softDelete(id: String, store: VaultStore) async {
         await moveTrashItem(id: id, store: store, restoring: false) {
+            #if os(macOS)
+            guard let version = store.itemVersion(for: id) else { return }
+            try await store.softDeleteItem(id: id, awaitingSync: true)
+            guard store.isCurrentSession(of: version), detailStore === store else { return }
+            do {
+                try await store.refreshTrash()
+            } catch {
+                if store.isCurrentSession(of: version), detailStore === store {
+                    errorMessage = "Moved to Trash. Sync the vault before deleting permanently."
+                }
+            }
+            #else
             try await store.softDeleteItem(id: id)
+            #endif
         }
     }
 
@@ -1309,9 +1352,18 @@ final class VaultSplitViewModel {
     }
 
     func deletePermanently(id: String, store: VaultStore) async {
+        #if os(macOS)
+        guard store.canDeleteTrash, let version = store.itemVersion(for: id),
+              let target = store.trashTarget(for: version) else { return }
+        await moveTrashItem(id: id, store: store, restoring: false) {
+            let result = await store.deleteTrashedItems([target])
+            guard result?.deleted == 1 else { throw IncompleteDeletion(result: result) }
+        }
+        #else
         await moveTrashItem(id: id, store: store, restoring: false) {
             try await store.deleteItem(id: id)
         }
+        #endif
     }
 
     private func moveTrashItem(
@@ -1346,6 +1398,14 @@ final class VaultSplitViewModel {
             } else if selectedItemId == optimistic {
                 return
             }
+            #if os(macOS)
+            if let incomplete = error as? IncompleteDeletion {
+                if let result = incomplete.result, result.failed > 0 || result.unknown > 0 {
+                    failedDeletion = result
+                }
+                return
+            }
+            #endif
             if errorMessage == nil {
                 errorMessage = AuthViewModel.describeError(error)
             }

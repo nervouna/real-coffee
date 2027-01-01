@@ -21,6 +21,7 @@ targets:
       - path: RealCoffeeApp/ViewModels/VaultMenuContext.swift
       - path: RealCoffeeApp/ViewModels/VaultNavigation.swift
       - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
+      - path: RealCoffeeApp/ViewModels/VaultTrashDeletion.swift
       - path: RealCoffeeApp/Views/EnvironmentNoteSection.swift
       - path: RealCoffeeApp/Views/GeneratorView.swift
       - path: RealCoffeeApp/Views/ItemDetailView.swift

@@ -173,6 +173,11 @@ if [[ "${run_extension}" == true ]]; then
   fi
 fi
 
+if [[ "${run_core}" == true ]]; then
+  reset_harness
+  "${DEADLINE}" "${CORE_E2E_DEADLINE_SECONDS}" -- cargo test -p rc-core --test trash_e2e -- --ignored --nocapture
+fi
+
 if [[ "${run_interop}" == true ]]; then
   if [[ "${run_core}" == true || "${run_extension}" == true ]]; then
     reset_harness

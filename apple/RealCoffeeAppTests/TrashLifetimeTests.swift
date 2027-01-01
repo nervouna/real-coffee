@@ -19,7 +19,9 @@ struct TrashLifetimeTests {
         harness.engine.storedItems = [
             TestFixtures.login(id: "one", name: "First"),
             TestFixtures.login(id: "two", name: "Second"),
-            TestFixtures.login(id: "trash", name: "Deleted", deletedDate: "2026-12-05T01:00:00Z"),
+            TestFixtures.login(
+                id: "trash", name: "Deleted", revisionDate: "2026-12-05T00:00:00Z", deletedDate: "2026-12-05T01:00:00Z"
+            ),
         ]
         _ = try await harness.store.signIn(
             baseUrl: "https://vault.example",

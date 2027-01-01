@@ -2,8 +2,8 @@ use crate::error::FfiError;
 use crate::types::{
     FfiAssertPasskeyOutcome, FfiAssertPasskeyRequest, FfiCreatePasskeyOutcome,
     FfiCreatePasskeyRequest, FfiSessionTokens, FfiSignInOutcome, FfiSyncIfChangedOutcome,
-    FfiSyncSummary, FfiTwoFactorProvider, FfiVaultFolder, FfiVaultItem, FfiVaultPasskeyEntry,
-    FfiVaultProfile, FfiVaultStatus, NewFfiVaultItem,
+    FfiSyncSummary, FfiTrashOutcome, FfiTwoFactorProvider, FfiVaultFolder, FfiVaultItem,
+    FfiVaultPasskeyEntry, FfiVaultProfile, FfiVaultStatus, NewFfiVaultItem,
 };
 use rc_core::api::{
     AuthSession, DeviceType, ServerUrl, TwoFactorAuth, TwoFactorProvider, VaultwardenClient,
@@ -13,10 +13,38 @@ use rc_core::model::{NewVaultItem, VaultItem};
 use rc_core::passkey::{VaultAssertPasskeySpec, VaultCreatePasskeySpec};
 use rc_core::secret::{SecretBytes, SecretString};
 use rc_core::storage::VaultStorage;
-use rc_core::vault::{DeviceInfo, SessionEpoch, VaultEngine};
+use rc_core::vault::{DeviceInfo, SessionEpoch, TrashCancellation, VaultEngine};
 use serde_json::Map;
 use std::future::Future;
 use std::sync::Arc;
+
+#[uniffi::export(callback_interface)]
+pub trait FfiTrashAuthorization: Send + Sync {
+    fn is_current(&self) -> bool;
+}
+
+#[derive(Default, uniffi::Object)]
+pub struct FfiTrashCancellation {
+    batch: TrashCancellation,
+}
+
+#[uniffi::export]
+impl FfiTrashCancellation {
+    #[uniffi::constructor]
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn cancel(&self) {
+        self.batch.cancel();
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.batch.is_cancelled()
+    }
+}
 
 #[derive(uniffi::Object)]
 pub struct FfiVaultEngine {
@@ -241,6 +269,11 @@ impl FfiVaultEngine {
         Ok(FfiSyncSummary::from(summary))
     }
 
+    pub fn sync_trash(&self, expected_epoch: u64) -> Result<FfiSyncSummary, FfiError> {
+        let summary = self.block_on(self.engine.sync_trash(expected_epoch.into()))?;
+        Ok(FfiSyncSummary::from(summary))
+    }
+
     pub fn sync_if_changed(&self) -> Result<FfiSyncIfChangedOutcome, FfiError> {
         let outcome = self.block_on(self.engine.sync_if_changed())?;
         Ok(FfiSyncIfChangedOutcome::from(outcome))
@@ -263,6 +296,15 @@ impl FfiVaultEngine {
     pub fn list_deleted_items(&self) -> Result<Vec<FfiVaultItem>, FfiError> {
         let items = self.engine.list_deleted_items()?;
         Ok(items.iter().map(FfiVaultItem::from).collect())
+    }
+
+    #[must_use]
+    pub fn has_trash_session(&self) -> bool {
+        self.engine.has_trash_session()
+    }
+
+    pub fn trashed_item_ids(&self, expected_epoch: u64) -> Result<Vec<String>, FfiError> {
+        Ok(self.engine.trashed_item_ids(expected_epoch.into())?)
     }
 
     #[must_use]
@@ -377,6 +419,26 @@ impl FfiVaultEngine {
             self.engine
                 .delete_item(&id, expected_epoch.map(SessionEpoch::from)),
         )
+    }
+
+    pub fn delete_trashed_item(
+        &self,
+        id: String,
+        revision_date: String,
+        deleted_date: String,
+        expected_epoch: u64,
+        cancellation: Arc<FfiTrashCancellation>,
+        authorization: Box<dyn FfiTrashAuthorization>,
+    ) -> Result<FfiTrashOutcome, FfiError> {
+        self.block_on(self.engine.delete_trashed_item(
+            &id,
+            &revision_date,
+            &deleted_date,
+            SessionEpoch::from(expected_epoch),
+            &cancellation.batch,
+            || authorization.is_current(),
+        ))
+        .map(FfiTrashOutcome::from)
     }
 
     pub fn create_folder(

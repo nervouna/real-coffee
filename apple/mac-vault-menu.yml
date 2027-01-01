@@ -22,6 +22,7 @@ targets:
       - path: RealCoffeeApp/ViewModels/VaultMenuContext.swift
       - path: RealCoffeeApp/ViewModels/VaultNavigation.swift
       - path: RealCoffeeApp/ViewModels/VaultSplitViewModel.swift
+      - path: RealCoffeeApp/ViewModels/VaultTrashDeletion.swift
       - path: RealCoffeeApp/Views/EnvironmentNoteSection.swift
       - path: RealCoffeeApp/Views/EnvironmentSourceEditor.swift
       - path: RealCoffeeApp/Views/GeneratorView.swift
@@ -37,6 +38,7 @@ targets:
       - path: RealCoffeeApp/Views/VaultImportBridge.swift
       - path: RealCoffeeApp/Views/VaultItemIcon.swift
       - path: RealCoffeeApp/Views/VaultRowLabel.swift
+      - path: RealCoffeeApp/Views/VaultTrashActions.swift
       - path: RealCoffeeApp/Views/VaultViewport.swift
       - path: RealCoffeeApp/Views/WatchtowerView.swift
     dependencies:

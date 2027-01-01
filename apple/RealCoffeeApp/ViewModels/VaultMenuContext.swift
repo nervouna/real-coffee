@@ -277,7 +277,7 @@ struct VaultMenuPrompt: Equatable {
         case signOut
         case trash(VaultMenuTarget)
         case trashSelection(VaultBatchTarget)
-        case delete(VaultMenuTarget)
+        case delete(VaultTrashRequest)
         case deleteFolder(VaultFolderTarget, VaultStore.FolderMembership)
     }
 
@@ -297,7 +297,9 @@ struct VaultMenuPrompt: Equatable {
         switch action {
         case .signOut:
             return true
-        case .trash(let target), .delete(let target):
+        case .delete(let request):
+            return request.isCurrent(in: store, model: model)
+        case .trash(let target):
             return target.isCurrent(in: store, model: model)
         case .trashSelection(let target):
             return target.isCurrent(in: store, model: model) && target.changes(for: .trash).count == target.count
@@ -418,7 +420,8 @@ struct VaultMenuContext {
     var canLock: Bool { mainWindowReady }
 
     var isAvailable: Bool {
-        mainWindowReady && model.presentation.windowPhase == .ready && !state.writing && !model.isVerifyingReprompt
+        mainWindowReady && model.presentation.windowPhase == .ready && !state.writing
+            && !store.isDeletingTrash && !model.isVerifyingReprompt
     }
 
     var editingText: Bool {
@@ -694,7 +697,7 @@ struct VaultMenuContext {
             canDuplicate: authorized && ItemEditorViewModel.supportsDuplicate(item, in: store),
             canMove: authorized && item.deletedDate == nil && item.organizationId == nil && item.collectionIds.isEmpty,
             inTrash: item.deletedDate != nil,
-            canDeletePermanently: store.confirmedTrashGeneration(for: version) != nil,
+            canDeletePermanently: item.deletedDate != nil && store.canDeleteTrash && store.trashTarget(for: version) != nil,
             favorite: item.favorite,
             folderID: item.folderId,
             authorized: authorized,
@@ -812,7 +815,8 @@ struct VaultMenuContext {
         case .trash:
             request(.trash(target))
         case .delete:
-            request(.delete(target))
+            guard let request = VaultTrashRequest(.item(target, folderScope), menu: self) else { return nil }
+            requestPermanentDeletion(request, event: event)
         case .move(let id):
             guard let id else { return move(target, to: nil) }
             guard let folder = folderTarget(for: [.folder(id: id)]) else { return nil }
@@ -869,6 +873,16 @@ struct VaultMenuContext {
         request(.trashSelection(target))
     }
 
+    func requestPermanentDeletion(_ target: VaultTrashRequest, event: NSEvent? = nil) {
+        if let event, event.type == .keyDown {
+            guard !event.isARepeat, !event.modifierFlags.contains(.command),
+                  event.windowNumber == 0 || event.windowNumber == state.marker.window?.windowNumber,
+                  VaultCopyFocus.allows(state.marker.window?.firstResponder) else { return }
+        }
+        guard canManageFolders, target.isCurrent(in: store, model: model) else { return }
+        request(.delete(target))
+    }
+
     private func request(_ action: VaultMenuPrompt.Action) {
         let prompt = VaultMenuPrompt(action: action, session: session, store: store, model: model)
         state.latest = prompt.id
@@ -885,8 +899,8 @@ struct VaultMenuContext {
             return resolve(target).map { "Move \"\($0.name)\" to Trash?" }
         case .trashSelection(let target):
             return target.count == 1 ? "Move 1 item to Trash?" : "Move \(target.count) items to Trash?"
-        case .delete(let target):
-            return resolve(target).map { "Permanently delete \"\($0.name)\"?" }
+        case .delete(let request):
+            return request.title(in: store)
         case .deleteFolder(let target, _):
             return "Delete folder \"\(target.choice.title)\"?"
         }
@@ -933,8 +947,10 @@ struct VaultMenuContext {
             return deleteFolder(prompt)
         case .trashSelection(let target):
             return submitBatch(.trash, on: target, confirmation: prompt)
-        case .trash(let target), .delete(let target):
-            return model.dispatchRemoval(of: target.version, store: store, permanent: target.inTrash) {
+        case .delete(let request):
+            return deleteConfirmedTrash(request, prompt: prompt)
+        case .trash(let target):
+            return model.dispatchRemoval(of: target.version, store: store, permanent: false) {
                 state.latest == prompt.id && isAvailable && resolve(target) != nil
             }
         }

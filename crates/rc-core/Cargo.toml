@@ -36,11 +36,15 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "test-util", "time"] }
 wiremock.workspace = true
 
 [[test]]
 name = "vaultwarden_e2e"
+required-features = ["native"]
+
+[[test]]
+name = "trash_e2e"
 required-features = ["native"]
 
 [[test]]

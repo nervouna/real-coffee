@@ -76,6 +76,11 @@ struct VaultBatchTarget: Equatable {
     var inTrash: Bool { rows.first?.inTrash == true }
     var canMove: Bool { rows.allSatisfy { $0.personal && !$0.inTrash && !$0.requiresReprompt } }
 
+    var trashedVersions: [VaultStore.ItemVersion] {
+        guard rows.allSatisfy({ $0.personal && $0.inTrash }) else { return [] }
+        return rows.map(\.version)
+    }
+
     @MainActor
     fileprivate init?(menu: VaultMenuContext, versions: [VaultStore.ItemVersion]) {
         scope = menu.folderScope
@@ -105,7 +110,7 @@ struct VaultBatchTarget: Equatable {
         case .trash:
             return inTrash ? [] : rows.map(\.version)
         case .restore:
-            return inTrash ? rows.map(\.version) : []
+            return trashedVersions
         }
     }
 
@@ -305,8 +310,13 @@ extension VaultMenuContext {
             completed[version] = published
         }
         guard ownsSelection, store.isCurrentSession(of: first) else { return }
+        if case .trash = command, !completed.isEmpty { needsSync = true }
         if needsSync, !Task.isCancelled, !store.syncInProgress {
-            needsSync = (try? await store.sync()) == nil
+            if case .trash = command {
+                needsSync = (try? await store.refreshTrash()) == nil
+            } else {
+                needsSync = (try? await store.sync()) == nil
+            }
         }
         guard ownsSelection, store.isCurrentSession(of: first) else { return }
         if completed.count != changes.count, attempted || createdFolder {
@@ -315,6 +325,8 @@ extension VaultMenuContext {
             let outcome = "\(completed.count) of \(changes.count) \(noun) confirmed."
             let next = needsSync ? "Sync the vault before trying again." : "Check the vault before trying again."
             state.batchFailure = (first, "\(prefix)\(outcome) \(next)")
+        } else if case .trash = command, needsSync {
+            state.batchFailure = (first, "Moved to Trash. Sync the vault before deleting permanently.")
         }
         guard attempted, epoch == model.detailRevealEpoch, case .multiple(let versions) = model.listSelection else {
             return
@@ -341,7 +353,7 @@ extension VaultMenuContext {
             item.folderId = folder?.choice.id
             verifyDestination = true
         case .trash:
-            try await store.softDeleteItem(id: id)
+            try await store.softDeleteItem(id: id, awaitingSync: true)
             guard store.isCurrentSession(of: version), let current = store.itemVersion(for: id),
                   store.confirmedTrashGeneration(for: current) != nil else { return nil }
             return current
