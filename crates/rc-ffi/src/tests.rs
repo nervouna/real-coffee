@@ -2488,3 +2488,38 @@ fn checked_trash_ffi_preserves_cancellation_epoch_and_single_item_outcomes() {
         3
     );
 }
+
+#[test]
+fn trash_sync_ffi_requires_the_original_unlock_and_returns_the_full_summary() {
+    let fixture = ssh_key_engine_fixture("checked-trash-sync");
+    let engine = &fixture.engine;
+    let epoch = engine.session_epoch().unwrap();
+    fixture.rt.block_on(fixture.server.reset());
+    let store = rc_core::storage::VaultStorage::open(fixture.temp.db_path()).unwrap();
+    let mut response = store.load_sync_response().unwrap().unwrap();
+    response.ciphers.clear();
+    fixture.rt.block_on(
+        Mock::given(method("GET"))
+            .and(path("/api/sync"))
+            .and(header("authorization", "Bearer jwt-ssh-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&fixture.server),
+    );
+    let summary = engine.sync_trash(epoch).unwrap();
+    assert_eq!(summary.ciphers, 0);
+    assert_eq!(engine.list_items().unwrap().len(), 0);
+    engine.lock().unwrap();
+    assert!(matches!(
+        engine.sync_trash(epoch),
+        Err(FfiError::VaultLocked)
+    ));
+    assert_eq!(
+        fixture
+            .rt
+            .block_on(fixture.server.received_requests())
+            .unwrap()
+            .len(),
+        1
+    );
+}

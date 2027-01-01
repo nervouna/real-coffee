@@ -916,3 +916,25 @@ async fn a_lost_reply_and_a_client_timeout_are_unknown_without_a_second_attempt(
         assert_eq!(cached(&engine, CARD), original);
     }
 }
+
+#[tokio::test]
+async fn credential_replacement_during_trash_sync_rejects_the_old_response() {
+    let server = MockServer::start().await;
+    let engine = fixture(&server).await;
+    let epoch = engine.session_epoch().unwrap();
+    let mut response = engine.storage().load_sync_response().unwrap().unwrap();
+    response.ciphers.clear();
+    let gate = delayed(
+        &server,
+        "GET",
+        "/api/sync",
+        ResponseTemplate::new(200).set_body_json(response),
+    )
+    .await;
+    let mut pending = pin!(engine.sync_trash(epoch));
+    wait_for_request(&gate, pending.as_mut()).await;
+    engine.attach_session(&peer_session()).unwrap();
+    assert!(matches!(pending.await, Err(CoreError::SignedOut)));
+    assert_eq!(engine.storage().list_ciphers().unwrap().len(), 3);
+    assert_eq!(request_count(&server).await, 1);
+}

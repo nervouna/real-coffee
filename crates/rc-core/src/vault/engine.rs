@@ -656,7 +656,11 @@ impl VaultEngine {
 
     fn begin_sync(&self) -> Result<PendingSync, CoreError> {
         let guard = self.read_state()?;
-        let account = signed_in_account(&guard)?;
+        self.capture_sync(&guard)
+    }
+
+    fn capture_sync(&self, guard: &InnerState) -> Result<PendingSync, CoreError> {
+        let account = signed_in_account(guard)?;
         if account.server_url.as_deref() != Some(server_identity(self.client.base_url()).as_str()) {
             return Err(CoreError::SignedOut);
         }
@@ -755,8 +759,18 @@ impl VaultEngine {
             Err(err) => return Err(err),
         };
 
-        let synced_at_ms = now_epoch_ms();
         let mut guard = self.write_state()?;
+        self.apply_sync(&mut guard, &pending, &sync_response, revision)
+    }
+
+    fn apply_sync(
+        &self,
+        guard: &mut InnerState,
+        pending: &PendingSync,
+        sync_response: &SyncResponse,
+        revision: Option<i64>,
+    ) -> Result<SyncSummary, CoreError> {
+        let synced_at_ms = now_epoch_ms();
         if guard.epoch != pending.epoch || matches!(guard.session, SessionState::SignedOut) {
             return Err(CoreError::SignedOut);
         }
@@ -766,7 +780,7 @@ impl VaultEngine {
             ));
         }
         self.storage.apply_sync_at_version(
-            &sync_response,
+            sync_response,
             synced_at_ms,
             revision,
             pending.data_version,

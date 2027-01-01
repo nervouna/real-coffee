@@ -1,6 +1,7 @@
 use super::{
-    InnerState, ItemWrite, SessionEpoch, VaultEngine, server_identity, signed_in_account,
-    unlocked_key_expecting, unlocked_tokens, valid_resource_id,
+    InnerState, ItemWrite, SessionEpoch, SyncSummary, VaultEngine, server_identity,
+    signed_in_account, sync_account_with_profile, unlocked_key_expecting, unlocked_tokens,
+    valid_resource_id,
 };
 use crate::error::CoreError;
 use crate::model::{Cipher, CredentialDate};
@@ -123,6 +124,24 @@ impl VaultEngine {
         let guard = self.read_state()?;
         let account = self.trash_account(&guard, expected_epoch)?;
         self.storage.trashed_item_ids(account)
+    }
+
+    pub async fn sync_trash(&self, expected_epoch: SessionEpoch) -> Result<SyncSummary, CoreError> {
+        let (pending, authority) = {
+            let guard = self.read_state()?;
+            unlocked_key_expecting(&guard, Some(expected_epoch))?;
+            (self.capture_sync(&guard)?, guard.trash_authority.clone())
+        };
+        let response = self.client.sync_trash(&pending.access).await?;
+        let profile = response.profile.as_ref().ok_or(CoreError::SignedOut)?;
+        let mut account = pending.account.clone();
+        sync_account_with_profile(&mut account, profile)?;
+        let mut guard = self.write_state()?;
+        unlocked_key_expecting(&guard, Some(expected_epoch))?;
+        if account != pending.account || !Arc::ptr_eq(&authority, &guard.trash_authority) {
+            return Err(CoreError::SignedOut);
+        }
+        self.apply_sync(&mut guard, &pending, &response, None)
     }
 
     pub async fn delete_trashed_item(

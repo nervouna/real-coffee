@@ -314,7 +314,7 @@ impl VaultwardenClient {
         &self,
         method: reqwest::Method,
         access_token: &SecretString,
-        id: &str,
+        segments: &[&str],
     ) -> Result<reqwest::Response, CoreError> {
         let http = self.trash_http.get_or_init(|| {
             Self::http_builder()
@@ -323,7 +323,7 @@ impl VaultwardenClient {
                 .map_err(map_transport_error)
         });
         let token = validate_access_token(access_token)?;
-        let url = self.base_url.endpoint(&["api", "ciphers", id])?;
+        let url = self.base_url.endpoint(segments)?;
         let response = http
             .as_ref()
             .map_err(Clone::clone)?
@@ -342,13 +342,13 @@ impl VaultwardenClient {
         Ok(response)
     }
 
-    pub(crate) async fn read_trash_cipher(
+    async fn read_trash<T: DeserializeOwned>(
         &self,
         access_token: &SecretString,
-        id: &str,
-    ) -> Result<Cipher, CoreError> {
+        segments: &[&str],
+    ) -> Result<T, CoreError> {
         let response = self
-            .trash_request(reqwest::Method::GET, access_token, id)
+            .trash_request(reqwest::Method::GET, access_token, segments)
             .await?;
         if response.status() != StatusCode::OK {
             return Err(CoreError::Conflict("unexpected trash response".to_owned()));
@@ -358,13 +358,37 @@ impl VaultwardenClient {
             .map_err(|_| CoreError::Serialization("invalid trash response".to_owned()))
     }
 
+    pub(crate) async fn sync_trash(
+        &self,
+        access_token: &SecretString,
+    ) -> Result<SyncResponse, CoreError> {
+        match self.read_trash(access_token, &["api", "sync"]).await {
+            Err(CoreError::Api {
+                status: 401 | 403, ..
+            }) => Err(CoreError::Auth("trash refresh rejected".to_owned())),
+            result => result,
+        }
+    }
+
+    pub(crate) async fn read_trash_cipher(
+        &self,
+        access_token: &SecretString,
+        id: &str,
+    ) -> Result<Cipher, CoreError> {
+        self.read_trash(access_token, &["api", "ciphers", id]).await
+    }
+
     pub(crate) async fn delete_trash_cipher(
         &self,
         access_token: &SecretString,
         id: &str,
     ) -> Result<(), CoreError> {
         let response = self
-            .trash_request(reqwest::Method::DELETE, access_token, id)
+            .trash_request(
+                reqwest::Method::DELETE,
+                access_token,
+                &["api", "ciphers", id],
+            )
             .await?;
         if !matches!(response.status(), StatusCode::OK | StatusCode::NO_CONTENT) {
             return Err(CoreError::Network("unconfirmed trash deletion".to_owned()));

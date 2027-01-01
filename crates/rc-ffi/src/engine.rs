@@ -269,6 +269,11 @@ impl FfiVaultEngine {
         Ok(FfiSyncSummary::from(summary))
     }
 
+    pub fn sync_trash(&self, expected_epoch: u64) -> Result<FfiSyncSummary, FfiError> {
+        let summary = self.block_on(self.engine.sync_trash(expected_epoch.into()))?;
+        Ok(FfiSyncSummary::from(summary))
+    }
+
     pub fn sync_if_changed(&self) -> Result<FfiSyncIfChangedOutcome, FfiError> {
         let outcome = self.block_on(self.engine.sync_if_changed())?;
         Ok(FfiSyncIfChangedOutcome::from(outcome))

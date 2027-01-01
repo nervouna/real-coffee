@@ -137,3 +137,122 @@ async fn a_refresh_reply_after_a_peer_switch_does_not_resume_the_sync() {
     assert_eq!(engine.export_session_for_keystore().unwrap(), before);
     assert_preserved(&peer);
 }
+
+async fn trash_response(server: &MockServer, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(SYNC))
+        .and(header("authorization", "Bearer token-access-1"))
+        .and(wiremock::matchers::headers(
+            "cache-control",
+            vec!["no-cache", "no-store"],
+        ))
+        .respond_with(response)
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn trash_sync_reads_one_fresh_snapshot_without_a_revision_probe() {
+    let server = MockServer::start().await;
+    let dir = TempVaultDir::new("trash-sync");
+    let engine = fixture(&server, &dir).await;
+    let epoch = engine.session_epoch().unwrap();
+    let tokens = engine.export_session_for_keystore().unwrap();
+    let mut response = engine.storage().load_sync_response().unwrap().unwrap();
+    response.ciphers.remove(0);
+    trash_response(&server, ResponseTemplate::new(200).set_body_json(response)).await;
+    let summary = engine.sync_trash(epoch).await.unwrap();
+    assert_eq!(summary.ciphers, 2);
+    assert_eq!(summary.folders, 1);
+    assert_eq!(engine.storage().list_ciphers().unwrap().len(), 2);
+    assert_eq!(engine.storage().remote_revision_ms().unwrap(), None);
+    assert_eq!(engine.export_session_for_keystore().unwrap(), tokens);
+    assert_eq!(request_count(&server).await, 1);
+}
+
+#[tokio::test]
+async fn trash_sync_never_refreshes_credentials_or_retries_a_denied_request() {
+    let server = MockServer::start().await;
+    let dir = TempVaultDir::new("trash-auth");
+    let engine = fixture(&server, &dir).await;
+    let epoch = engine.session_epoch().unwrap();
+    let tokens = engine.export_session_for_keystore().unwrap();
+    assert!(tokens.as_ref().unwrap().refresh_token.is_some());
+    trash_response(&server, ResponseTemplate::new(401)).await;
+    assert!(matches!(
+        engine.sync_trash(epoch).await,
+        Err(CoreError::Auth(_))
+    ));
+    assert_eq!(request_count(&server).await, 1);
+    assert_eq!(engine.export_session_for_keystore().unwrap(), tokens);
+    assert_eq!(engine.last_sync_at_ms().unwrap(), Some(1_000));
+    assert_eq!(engine.storage().list_ciphers().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn trash_sync_refuses_a_locked_session_or_different_account_before_network_and_commit() {
+    for replace in [false, true] {
+        let server = MockServer::start().await;
+        let dir = TempVaultDir::new("trash-sync-replaced");
+        let engine = fixture(&server, &dir).await;
+        let epoch = engine.session_epoch().unwrap();
+        let peer = VaultStorage::open(dir.db_path()).unwrap();
+        let mut response = engine.storage().load_sync_response().unwrap().unwrap();
+        response.ciphers.clear();
+        let gate = delayed(
+            &server,
+            "GET",
+            SYNC,
+            ResponseTemplate::new(200).set_body_json(response),
+        )
+        .await;
+        let mut pending = pin!(engine.sync_trash(epoch));
+        wait_for_request(&gate, pending.as_mut()).await;
+        if replace {
+            change_owner(&peer);
+            assert!(matches!(pending.await, Err(CoreError::SignedOut)));
+            assert!(matches!(
+                engine.sync_trash(epoch).await,
+                Err(CoreError::SignedOut)
+            ));
+            assert_preserved(&peer);
+        } else {
+            engine.lock().unwrap();
+            assert!(matches!(pending.await, Err(CoreError::VaultLocked)));
+            assert!(matches!(
+                engine.sync_trash(engine.session_epoch().unwrap()).await,
+                Err(CoreError::VaultLocked)
+            ));
+            engine
+                .unlock_with_password(&SecretString::new(EPOCH_PASSWORD))
+                .unwrap();
+            assert!(matches!(
+                engine.sync_trash(epoch).await,
+                Err(CoreError::VaultLocked)
+            ));
+            assert_eq!(engine.last_sync_at_ms().unwrap(), Some(1_000));
+            assert_eq!(engine.storage().list_ciphers().unwrap().len(), 3);
+        }
+        assert_eq!(request_count(&server).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn trash_sync_rejects_a_different_profile_without_overwriting_the_cache() {
+    let server = MockServer::start().await;
+    let dir = TempVaultDir::new("trash-sync-profile");
+    let engine = fixture(&server, &dir).await;
+    let epoch = engine.session_epoch().unwrap();
+    let mut response = engine.storage().load_sync_response().unwrap().unwrap();
+    response.profile.as_mut().unwrap().id = "other".to_owned();
+    response.ciphers.clear();
+    trash_response(&server, ResponseTemplate::new(200).set_body_json(response)).await;
+    assert!(matches!(
+        engine.sync_trash(epoch).await,
+        Err(CoreError::SignedOut)
+    ));
+    assert_eq!(engine.last_sync_at_ms().unwrap(), Some(1_000));
+    assert_eq!(engine.storage().list_ciphers().unwrap().len(), 3);
+    assert_eq!(request_count(&server).await, 1);
+}
