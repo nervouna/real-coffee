@@ -49,6 +49,15 @@ final class iOSGeneratorMetricsTests: XCTestCase {
                font.pointSize > size, view.bounds.height > height, view.bounds.width > 0,
                previous == view.bounds.size {
                 XCTAssertEqual(font, UIFont.monospacedSystemFont(ofSize: font.pointSize, weight: .regular))
+                let rendered = try XCTUnwrap(view.attributedText)
+                XCTAssertGreaterThan(rendered.length, 0)
+                let range = NSRange(location: 0, length: rendered.length)
+                rendered.enumerateAttribute(.font, in: range) { attribute, _, _ in
+                    XCTAssertEqual(attribute as? UIFont, font)
+                }
+                rendered.enumerateAttribute(.paragraphStyle, in: range) { attribute, _, _ in
+                    XCTAssertEqual((attribute as? NSParagraphStyle)?.lineBreakMode, .byCharWrapping)
+                }
                 XCTAssertTrue(view.isSelectable)
                 XCTAssertFalse(view.isEditable)
                 XCTAssertFalse(view.isScrollEnabled)

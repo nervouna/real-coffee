@@ -239,15 +239,18 @@ private struct GeneratorOutputText: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        let fontChanged = view.font != font
-        guard view.text != value || fontChanged else { return }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byCharWrapping
-        view.attributedText = NSAttributedString(
-            string: value,
-            attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph]
-        )
-        if fontChanged { view.invalidateIntrinsicContentSize() }
+        if view.text != value {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byCharWrapping
+            view.attributedText = NSAttributedString(
+                string: value,
+                attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph]
+            )
+        }
+        if view.font != font {
+            view.font = font
+            view.invalidateIntrinsicContentSize()
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
