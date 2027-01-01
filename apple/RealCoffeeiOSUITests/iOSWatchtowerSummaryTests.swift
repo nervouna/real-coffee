@@ -21,26 +21,34 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
         ]
         let list = app.collectionViews.firstMatch
         XCTAssertTrue(list.cells.element(boundBy: expected.count - 1).waitForExistence(timeout: 10))
-        let cells = descendants(of: try list.snapshot()).filter { $0.elementType == .cell }
-        let rows = cells.sorted { $0.frame.minY < $1.frame.minY }.prefix(expected.count)
-        XCTAssertEqual(rows.count, expected.count)
-        let first = try XCTUnwrap(rows.first)
-        for (row, pair) in zip(rows, expected) {
-            let (title, count) = pair
-            XCTAssertEqual(row.frame.minX, first.frame.minX, accuracy: 1, title)
-            XCTAssertEqual(row.frame.maxX, first.frame.maxX, accuracy: 1, title)
-            XCTAssertGreaterThanOrEqual(row.frame.height, 44, title)
-            let elements = descendants(of: row)
+        let titles = Set(expected.map { $0.0 })
+        var rows: [(frame: CGRect, text: Set<String>)] = []
+        for cell in descendants(of: try list.snapshot()) where cell.elementType == .cell {
             var text = Set<String>()
-            for element in elements {
+            for element in descendants(of: cell) {
                 text.formUnion(element.label.components(separatedBy: ", "))
                 if let value = element.value as? String {
                     text.insert(value)
                 }
             }
-            XCTAssertTrue(text.contains(title), title)
-            let numbers = text.filter { Int($0) != nil }
+            if !text.isDisjoint(with: titles) {
+                rows.append((cell.frame, text))
+            }
+        }
+        rows.sort { $0.frame.minY < $1.frame.minY }
+        XCTAssertEqual(rows.count, expected.count)
+        let first = try XCTUnwrap(rows.first)
+        for (row, pair) in zip(rows, expected) {
+            let (title, count) = pair
+            XCTAssertEqual(row.text.intersection(titles), Set([title]), title)
+            let numbers = row.text.filter { Int($0) != nil }
             XCTAssertEqual(numbers, Set([count]), title)
+            XCTAssertEqual(row.frame.minX, first.frame.minX, accuracy: 1, title)
+            XCTAssertEqual(row.frame.maxX, first.frame.maxX, accuracy: 1, title)
+            XCTAssertGreaterThanOrEqual(row.frame.height, 44, title)
+        }
+        for (above, below) in zip(rows, rows.dropFirst()) {
+            XCTAssertLessThanOrEqual(above.frame.maxY, below.frame.minY)
         }
     }
 
