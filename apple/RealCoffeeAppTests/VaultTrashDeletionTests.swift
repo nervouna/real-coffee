@@ -54,7 +54,8 @@ struct VaultTrashDeletionTests {
         }
 
         func replaceTokens(inEngine: Bool = false) throws -> FfiSessionTokens {
-            var replacement = try #require(store.keychainStore.loadSessionTokens())
+            let tokens = try store.keychainStore.loadSessionTokens()
+            var replacement = try #require(tokens)
             replacement.accessToken = UUID().uuidString
             replacement.refreshToken = UUID().uuidString
             try store.keychainStore.saveSessionTokens(replacement)
@@ -571,7 +572,8 @@ struct VaultTrashDeletionTests {
     func trashRefreshNeverRotatesCredentialsOrRetriesAnUnauthorizedRead(_ rejected: Bool) async throws {
         let f = try await Fixture(["a"])
         defer { f.cleanup() }
-        let original = try #require(f.store.keychainStore.loadSessionTokens())
+        let tokens = try f.store.keychainStore.loadSessionTokens()
+        let original = try #require(tokens)
         var replacement = original
         replacement.accessToken = UUID().uuidString
         replacement.refreshToken = UUID().uuidString
