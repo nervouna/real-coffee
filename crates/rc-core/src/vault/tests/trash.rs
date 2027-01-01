@@ -33,7 +33,7 @@ fn cached(engine: &VaultEngine, id: &str) -> Cipher {
 async fn remove(
     engine: &VaultEngine,
     id: &str,
-    cancelled: &AtomicBool,
+    cancelled: &TrashCancellation,
 ) -> Result<TrashOutcome, CoreError> {
     engine
         .delete_trashed_item(
@@ -152,7 +152,7 @@ async fn trash_membership_refuses_a_different_account_on_the_shared_connection()
 async fn a_protected_personal_item_needs_the_same_reprompt_metadata_and_a_fresh_read() {
     let server = MockServer::start().await;
     let engine = fixture(&server).await;
-    let flag = AtomicBool::new(false);
+    let flag = TrashCancellation::default();
     let mut item = cached(&engine, LOGIN);
     item.reprompt = Some(1);
     item.extra.insert(
@@ -186,7 +186,7 @@ async fn a_protected_personal_item_needs_the_same_reprompt_metadata_and_a_fresh_
 async fn malformed_or_stale_trash_targets_never_leave_the_device() {
     let server = MockServer::start().await;
     let engine = fixture(&server).await;
-    let flag = AtomicBool::new(false);
+    let flag = TrashCancellation::default();
     let epoch = engine.session_epoch().unwrap();
     for id in [
         "",
@@ -233,7 +233,7 @@ async fn malformed_or_stale_trash_targets_never_leave_the_device() {
 async fn missing_changed_restored_denied_and_unverifiable_items_do_not_authorize_deletion() {
     let server = MockServer::start().await;
     let engine = fixture(&server).await;
-    let flag = AtomicBool::new(false);
+    let flag = TrashCancellation::default();
     let original = cached(&engine, LOGIN);
     for (field, value) in [
         ("id", json!(CARD)),
@@ -276,8 +276,9 @@ async fn missing_changed_restored_denied_and_unverifiable_items_do_not_authorize
         (404, TrashOutcome::Skipped),
         (500, TrashOutcome::Failed),
     ] {
+        let attempt = TrashCancellation::default();
         answer(&server, "GET", FIRST, ResponseTemplate::new(status)).await;
-        assert_eq!(remove(&engine, LOGIN, &flag).await.unwrap(), expected);
+        assert_eq!(remove(&engine, LOGIN, &attempt).await.unwrap(), expected);
         assert_eq!(requests(&server).await, [format!("GET {FIRST}")]);
         server.reset().await;
     }
@@ -304,7 +305,7 @@ async fn an_unsuccessful_delete_never_replays_follows_a_redirect_or_refreshes_cr
         allow_read(&server, &engine).await;
         let response = ResponseTemplate::new(status).insert_header("location", SECOND);
         answer(&server, "DELETE", FIRST, response).await;
-        let flag = AtomicBool::new(false);
+        let flag = TrashCancellation::default();
         assert_eq!(remove(&engine, LOGIN, &flag).await.unwrap(), expected);
         assert_eq!(
             requests(&server).await,
@@ -322,7 +323,7 @@ async fn losing_shared_authority_during_the_read_prevents_the_delete() {
     let epoch = engine.session_epoch().unwrap();
     let read = ResponseTemplate::new(200).set_body_json(cached(&engine, LOGIN));
     let gate = delayed(&server, "GET", FIRST, read).await;
-    let cancelled = AtomicBool::new(false);
+    let cancelled = TrashCancellation::default();
     let current = AtomicBool::new(true);
     let checked = AtomicBool::new(false);
     let check = || {
@@ -348,11 +349,11 @@ async fn a_provider_can_cancel_or_change_the_session_or_item_before_submission()
     let server = MockServer::start().await;
     let engine = Arc::new(fixture(&server).await);
     let epoch = engine.session_epoch().unwrap();
-    let cancelled = AtomicBool::new(false);
+    let cancelled = TrashCancellation::default();
     allow_read(&server, &engine).await;
     let stopped = engine
         .delete_trashed_item(LOGIN, REVISION, DELETED, epoch, &cancelled, || {
-            cancelled.store(true, Ordering::Release);
+            cancelled.cancel();
             true
         })
         .await
@@ -362,7 +363,7 @@ async fn a_provider_can_cancel_or_change_the_session_or_item_before_submission()
     server.reset().await;
 
     for lock in [false, true] {
-        let cancelled = AtomicBool::new(false);
+        let cancelled = TrashCancellation::default();
         allow_read(&server, &engine).await;
         let other = engine.clone();
         let (start, signal) = std::sync::mpsc::channel();
@@ -403,7 +404,7 @@ async fn stopping_a_read_prevents_the_write_and_stopping_a_write_blocks_the_next
     for during_write in [false, true] {
         let server = MockServer::start().await;
         let engine = fixture(&server).await;
-        let flag = AtomicBool::new(false);
+        let flag = TrashCancellation::default();
         let gate = if during_write {
             allow_read(&server, &engine).await;
             delayed(&server, "DELETE", FIRST, ResponseTemplate::new(204)).await
@@ -417,7 +418,7 @@ async fn stopping_a_read_prevents_the_write_and_stopping_a_write_blocks_the_next
             remove(&engine, CARD, &flag).await,
             Err(CoreError::Conflict(_))
         ));
-        flag.store(true, Ordering::Release);
+        flag.cancel();
         let outcome = pending.await.unwrap();
         assert_eq!(
             outcome,
@@ -462,9 +463,9 @@ fn peer_session() -> AuthSession {
 async fn locking_replacing_tokens_or_signing_out_during_the_read_stops_the_write() {
     let server = MockServer::start().await;
     let engine = fixture(&server).await;
-    let flag = AtomicBool::new(false);
     let read = ResponseTemplate::new(200).set_body_json(cached(&engine, LOGIN));
     {
+        let flag = TrashCancellation::default();
         let gate = delayed(&server, "GET", FIRST, read.clone()).await;
         let mut pending = pin!(remove(&engine, LOGIN, &flag));
         wait_for_request(&gate, pending.as_mut()).await;
@@ -472,12 +473,14 @@ async fn locking_replacing_tokens_or_signing_out_during_the_read_stops_the_write
         assert!(matches!(pending.await, Err(CoreError::VaultLocked)));
     }
     {
+        let flag = TrashCancellation::default();
         let gate = delayed(&server, "GET", FIRST, read.clone()).await;
         let mut pending = pin!(remove(&engine, LOGIN, &flag));
         wait_for_request(&gate, pending.as_mut()).await;
         engine.attach_session(&peer_session()).unwrap();
         assert_eq!(pending.await.unwrap(), TrashOutcome::Unauthorized);
     }
+    let flag = TrashCancellation::default();
     let gate = delayed(&server, "GET", FIRST, read).await;
     let mut pending = pin!(remove(&engine, LOGIN, &flag));
     wait_for_request(&gate, pending.as_mut()).await;
@@ -487,18 +490,129 @@ async fn locking_replacing_tokens_or_signing_out_during_the_read_stops_the_write
 }
 
 #[tokio::test]
+async fn a_refused_delete_after_token_replacement_stops_before_any_later_read() {
+    for (status, expected) in [
+        (403_u16, TrashOutcome::Unauthorized),
+        (429, TrashOutcome::Unauthorized),
+        (504, TrashOutcome::Unknown),
+    ] {
+        let server = MockServer::start().await;
+        let engine = fixture(&server).await;
+        let original = cached(&engine, LOGIN);
+        let batch = TrashCancellation::default();
+        allow_read(&server, &engine).await;
+        let gate = delayed(&server, "DELETE", FIRST, ResponseTemplate::new(status)).await;
+        let mut pending = pin!(remove(&engine, LOGIN, &batch));
+        wait_for_request(&gate, pending.as_mut()).await;
+        engine.attach_session(&peer_session()).unwrap();
+        assert_eq!(pending.await.unwrap(), expected);
+        assert!(batch.is_cancelled());
+        assert_eq!(cached(&engine, LOGIN), original);
+        assert_eq!(
+            remove(&engine, CARD, &batch).await.unwrap(),
+            TrashOutcome::Stopped
+        );
+        assert_eq!(
+            requests(&server).await,
+            [format!("GET {FIRST}"), format!("DELETE {FIRST}")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn changing_tokens_between_items_even_temporarily_invalidates_the_batch() {
+    for restore_original in [false, true] {
+        let server = MockServer::start().await;
+        let engine = fixture(&server).await;
+        let batch = TrashCancellation::default();
+        let tokens = engine.export_session_for_keystore().unwrap().unwrap();
+        allow_read(&server, &engine).await;
+        answer(&server, "DELETE", FIRST, ResponseTemplate::new(204)).await;
+        assert_eq!(
+            remove(&engine, LOGIN, &batch).await.unwrap(),
+            TrashOutcome::Deleted
+        );
+        engine.attach_session(&peer_session()).unwrap();
+        if restore_original {
+            let mut original = peer_session();
+            original.access_token = tokens.access_token;
+            original.refresh_token = tokens.refresh_token;
+            original.token_type = tokens.token_type;
+            original.two_factor_token = tokens.two_factor_token;
+            engine.attach_session(&original).unwrap();
+        }
+        assert_eq!(
+            remove(&engine, CARD, &batch).await.unwrap(),
+            TrashOutcome::Unauthorized
+        );
+        assert!(batch.is_cancelled());
+        assert_eq!(
+            requests(&server).await,
+            [format!("GET {FIRST}"), format!("DELETE {FIRST}")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_same_credentials_on_another_engine_or_unlock_cannot_reuse_a_batch() {
+    let server = MockServer::start().await;
+    let source = fixture(&server).await;
+    let engine = peer_engine(&source, test_client(&server));
+    let other = peer_engine(&source, test_client(&server));
+    assert_eq!(
+        engine.session_epoch().unwrap(),
+        other.session_epoch().unwrap()
+    );
+    Mock::given(method("GET"))
+        .and(path(SECOND))
+        .and(header("authorization", "Bearer synthetic-peer"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let batch = TrashCancellation::default();
+    assert_eq!(
+        remove(&engine, CARD, &batch).await.unwrap(),
+        TrashOutcome::Skipped
+    );
+    engine.attach_session(&peer_session()).unwrap();
+    assert_eq!(
+        remove(&engine, CARD, &batch).await.unwrap(),
+        TrashOutcome::Skipped
+    );
+    assert_eq!(
+        remove(&other, CARD, &batch).await.unwrap(),
+        TrashOutcome::Unauthorized
+    );
+    assert!(batch.is_cancelled());
+
+    let next = TrashCancellation::default();
+    assert_eq!(
+        remove(&engine, CARD, &next).await.unwrap(),
+        TrashOutcome::Skipped
+    );
+    relock(&engine);
+    assert_eq!(
+        remove(&engine, CARD, &next).await.unwrap(),
+        TrashOutcome::Unauthorized
+    );
+    assert!(next.is_cancelled());
+    assert_eq!(requests(&server).await, vec![format!("GET {SECOND}"); 3]);
+}
+
+#[tokio::test]
 async fn a_confirmed_delete_after_token_replacement_counts_once_and_stops_the_batch() {
     let server = MockServer::start().await;
     let engine = fixture(&server).await;
     let original = cached(&engine, LOGIN);
     allow_read(&server, &engine).await;
     let gate = delayed(&server, "DELETE", FIRST, ResponseTemplate::new(204)).await;
-    let flag = AtomicBool::new(false);
+    let flag = TrashCancellation::default();
     let mut pending = pin!(remove(&engine, LOGIN, &flag));
     wait_for_request(&gate, pending.as_mut()).await;
     engine.attach_session(&peer_session()).unwrap();
     assert_eq!(pending.await.unwrap(), TrashOutcome::Deleted);
-    assert!(flag.load(Ordering::Acquire));
+    assert!(flag.is_cancelled());
     assert_eq!(cached(&engine, LOGIN), original);
     assert_eq!(
         remove(&engine, CARD, &flag).await.unwrap(),
@@ -517,7 +631,7 @@ async fn a_late_delete_reply_cannot_commit_across_a_lock_or_a_sign_out() {
         let engine = fixture(&server).await;
         allow_read(&server, &engine).await;
         let gate = delayed(&server, "DELETE", FIRST, ResponseTemplate::new(204)).await;
-        let flag = AtomicBool::new(false);
+        let flag = TrashCancellation::default();
         let mut pending = pin!(remove(&engine, LOGIN, &flag));
         wait_for_request(&gate, pending.as_mut()).await;
         if sign_out {
@@ -565,7 +679,7 @@ async fn a_peer_account_switch_or_item_change_prevents_a_write_or_late_cache_rem
             )
             .await
         };
-        let flag = AtomicBool::new(false);
+        let flag = TrashCancellation::default();
         let mut pending = pin!(remove(&engine, LOGIN, &flag));
         wait_for_request(&gate, pending.as_mut()).await;
         if switch_account {
@@ -664,7 +778,7 @@ async fn a_restore_or_retrash_while_the_previous_delete_is_in_flight_survives() 
         let remote = serve_card(&server, cached(&engine, CARD)).await;
         allow_read(&server, &engine).await;
         let gate = delayed(&server, "DELETE", FIRST, ResponseTemplate::new(204)).await;
-        let flag = AtomicBool::new(false);
+        let flag = TrashCancellation::default();
         let mut pending = pin!(remove(&engine, LOGIN, &flag));
         wait_for_request(&gate, pending.as_mut()).await;
         peer.restore_item(CARD, None).await.unwrap();
@@ -713,7 +827,7 @@ async fn the_unconditional_server_delete_can_remove_a_restore_after_the_last_rea
     let snapshot =
         ResponseTemplate::new(200).set_body_json(remote.lock().unwrap().as_ref().unwrap());
     let gate = delayed(&server, "GET", SECOND, snapshot).await;
-    let flag = AtomicBool::new(false);
+    let flag = TrashCancellation::default();
     let mut pending = pin!(remove(&engine, CARD, &flag));
     wait_for_request(&gate, pending.as_mut()).await;
     peer.restore_item(CARD, None).await.unwrap();
@@ -777,7 +891,7 @@ async fn a_lost_reply_and_a_client_timeout_are_unknown_without_a_second_attempt(
         let url = format!("http://{}", listener.local_addr().unwrap());
         let client = VaultwardenClient::new(ServerUrl::parse_loopback_http(&url).unwrap()).unwrap();
         let engine = peer_engine(&source, client);
-        let cancelled = AtomicBool::new(false);
+        let cancelled = TrashCancellation::default();
         let mut pending = pin!(remove(&engine, CARD, &cancelled));
         let connection = tokio::select! {
             socket = hold_delete(&listener, &original) => socket,

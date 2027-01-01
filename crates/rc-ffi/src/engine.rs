@@ -13,11 +13,10 @@ use rc_core::model::{NewVaultItem, VaultItem};
 use rc_core::passkey::{VaultAssertPasskeySpec, VaultCreatePasskeySpec};
 use rc_core::secret::{SecretBytes, SecretString};
 use rc_core::storage::VaultStorage;
-use rc_core::vault::{DeviceInfo, SessionEpoch, VaultEngine};
+use rc_core::vault::{DeviceInfo, SessionEpoch, TrashCancellation, VaultEngine};
 use serde_json::Map;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[uniffi::export(callback_interface)]
 pub trait FfiTrashAuthorization: Send + Sync {
@@ -26,7 +25,7 @@ pub trait FfiTrashAuthorization: Send + Sync {
 
 #[derive(Default, uniffi::Object)]
 pub struct FfiTrashCancellation {
-    cancelled: AtomicBool,
+    batch: TrashCancellation,
 }
 
 #[uniffi::export]
@@ -38,12 +37,12 @@ impl FfiTrashCancellation {
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.batch.cancel();
     }
 
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.batch.is_cancelled()
     }
 }
 
@@ -426,7 +425,7 @@ impl FfiVaultEngine {
             &revision_date,
             &deleted_date,
             SessionEpoch::from(expected_epoch),
-            &cancellation.cancelled,
+            &cancellation.batch,
             || authorization.is_current(),
         ))
         .map(FfiTrashOutcome::from)

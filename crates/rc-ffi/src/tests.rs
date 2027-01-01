@@ -2458,9 +2458,15 @@ fn checked_trash_ffi_preserves_cancellation_epoch_and_single_item_outcomes() {
                 .await;
         }
     });
+    let denied = FfiTrashCancellation::new();
     assert_eq!(
-        delete(epoch, FfiTrashCancellation::new(), false).unwrap(),
+        delete(epoch, denied.clone(), false).unwrap(),
         FfiTrashOutcome::Unauthorized
+    );
+    assert!(denied.is_cancelled());
+    assert_eq!(
+        delete(epoch, denied, true).unwrap(),
+        FfiTrashOutcome::Stopped
     );
     assert!(store.get_cipher(&item.id).unwrap().is_some());
     let running = FfiTrashCancellation::new();

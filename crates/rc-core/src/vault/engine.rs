@@ -30,12 +30,12 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 mod trash;
-pub use trash::TrashOutcome;
+pub use trash::{TrashCancellation, TrashOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultStatus {
@@ -105,7 +105,7 @@ impl std::fmt::Debug for SessionTokens {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct AuthTokens {
     access_token: SecretString,
     token_type: String,
@@ -164,6 +164,7 @@ impl From<SessionEpoch> for u64 {
 struct InnerState {
     epoch: u64,
     session_epoch: u64,
+    trash_authority: Arc<()>,
     session: SessionState,
 }
 
@@ -263,6 +264,7 @@ impl VaultEngine {
             state: RwLock::new(InnerState {
                 epoch: 0,
                 session_epoch: 0,
+                trash_authority: Arc::new(()),
                 session: initial_session,
             }),
             write_generation: AtomicU64::new(0),
@@ -483,6 +485,7 @@ impl VaultEngine {
         self.record_local_write();
         guard.epoch = guard.epoch.wrapping_add(1);
         guard.session_epoch = guard.session_epoch.wrapping_add(1);
+        guard.trash_authority = Arc::new(());
         guard.session = SessionState::Unlocked {
             account,
             auth: Some(auth),
@@ -497,7 +500,10 @@ impl VaultEngine {
         match &mut guard.session {
             SessionState::SignedOut => Err(CoreError::SignedOut),
             SessionState::Locked { auth, .. } | SessionState::Unlocked { auth, .. } => {
-                *auth = Some(new_auth);
+                if auth.as_ref() != Some(&new_auth) {
+                    *auth = Some(new_auth);
+                    guard.trash_authority = Arc::new(());
+                }
                 Ok(())
             }
         }
@@ -614,6 +620,7 @@ impl VaultEngine {
     pub fn lock(&self) -> Result<(), CoreError> {
         let mut guard = self.write_state()?;
         guard.session_epoch = guard.session_epoch.wrapping_add(1);
+        guard.trash_authority = Arc::new(());
         let prev = std::mem::replace(&mut guard.session, SessionState::SignedOut);
         match prev {
             SessionState::Unlocked {
@@ -637,6 +644,7 @@ impl VaultEngine {
         let mut guard = self.write_state()?;
         guard.epoch = guard.epoch.wrapping_add(1);
         guard.session_epoch = guard.session_epoch.wrapping_add(1);
+        guard.trash_authority = Arc::new(());
         let prev = std::mem::replace(&mut guard.session, SessionState::SignedOut);
         drop(prev);
         self.storage.clear_all()?;
@@ -740,7 +748,11 @@ impl VaultEngine {
         if let Some(profile) = &sync_response.profile {
             match &mut guard.session {
                 SessionState::Locked { account, .. } | SessionState::Unlocked { account, .. } => {
+                    let previous = account.clone();
                     sync_account_with_profile(account, profile)?;
+                    if *account != previous {
+                        guard.trash_authority = Arc::new(());
+                    }
                 }
                 SessionState::SignedOut => {}
             }
@@ -1521,6 +1533,7 @@ impl VaultEngine {
                         auth.as_ref().and_then(|prev| prev.two_factor_token.clone());
                 }
                 *auth = Some(new_auth);
+                guard.trash_authority = Arc::new(());
             }
         }
         Ok(new_access)

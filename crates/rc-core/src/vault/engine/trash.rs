@@ -6,8 +6,8 @@ use crate::error::CoreError;
 use crate::model::{Cipher, CredentialDate};
 use crate::storage::AccountRecord;
 use regex::Regex;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrashOutcome {
@@ -17,6 +17,31 @@ pub enum TrashOutcome {
     Unknown,
     Stopped,
     Unauthorized,
+}
+
+#[derive(Default)]
+pub struct TrashCancellation {
+    stopped: AtomicBool,
+    authority: OnceLock<Arc<()>>,
+}
+
+impl TrashCancellation {
+    pub fn cancel(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn require_current(&self, state: &InnerState) -> Result<(), CoreError> {
+        let original = self.authority.get_or_init(|| state.trash_authority.clone());
+        if !Arc::ptr_eq(original, &state.trash_authority) {
+            return Err(CoreError::Auth("trash authorization changed".to_owned()));
+        }
+        Ok(())
+    }
 }
 
 struct ActiveDeletion<'a>(&'a AtomicBool);
@@ -66,8 +91,13 @@ fn valid_timestamp(value: &str) -> bool {
         && TIME.as_ref().is_some_and(|pattern| pattern.is_match(time))
 }
 
-fn require_authority(guard: &InnerState, write: &ItemWrite) -> Result<(), CoreError> {
+fn require_authority(
+    guard: &InnerState,
+    write: &ItemWrite,
+    batch: &TrashCancellation,
+) -> Result<(), CoreError> {
     unlocked_key_expecting(guard, Some(write.session))?;
+    batch.require_current(guard)?;
     let (access, refresh) = unlocked_tokens(guard)?;
     if guard.epoch != write.epoch || access != write.access || refresh != write.refresh {
         return Err(CoreError::Auth("trash authorization changed".to_owned()));
@@ -101,10 +131,10 @@ impl VaultEngine {
         revision_date: &str,
         deleted_date: &str,
         expected_epoch: SessionEpoch,
-        cancelled: &AtomicBool,
+        batch: &TrashCancellation,
         authorization: impl FnOnce() -> bool + Send,
     ) -> Result<TrashOutcome, CoreError> {
-        if cancelled.load(Ordering::Acquire) {
+        if batch.is_cancelled() {
             return Ok(TrashOutcome::Stopped);
         }
         if !valid_resource_id(id)
@@ -125,9 +155,9 @@ impl VaultEngine {
             deletion: deleted_date,
         };
         let result = self
-            .checked_trash_deletion(&target, expected_epoch, cancelled, authorization)
+            .checked_trash_deletion(&target, expected_epoch, batch, authorization)
             .await;
-        match result {
+        let outcome = match result {
             Err(
                 CoreError::NotFound(_)
                 | CoreError::Conflict(_)
@@ -145,19 +175,27 @@ impl VaultEngine {
             ) => Ok(TrashOutcome::Unauthorized),
             Err(CoreError::Network(_) | CoreError::Api { .. }) => Ok(TrashOutcome::Failed),
             other => other,
+        };
+        if matches!(
+            outcome,
+            Err(_) | Ok(TrashOutcome::Unauthorized | TrashOutcome::Unknown)
+        ) {
+            batch.cancel();
         }
+        outcome
     }
 
     async fn checked_trash_deletion(
         &self,
         target: &TrashTarget<'_>,
         expected_epoch: SessionEpoch,
-        cancelled: &AtomicBool,
+        batch: &TrashCancellation,
         authorization: impl FnOnce() -> bool + Send,
     ) -> Result<TrashOutcome, CoreError> {
         let write = {
             let guard = self.read_state()?;
             self.trash_account(&guard, expected_epoch)?;
+            batch.require_current(&guard)?;
             self.prepare_item_write(&guard, Some(target.id), None)?
         };
         let original = write.pending.original()?;
@@ -168,12 +206,13 @@ impl VaultEngine {
             .client
             .read_trash_cipher(&write.access, target.id)
             .await;
-        if cancelled.load(Ordering::Acquire) {
+        if batch.is_cancelled() {
             return Ok(TrashOutcome::Stopped);
         }
         {
             let guard = self.read_state()?;
-            require_authority(&guard, &write)?;
+            require_authority(&guard, &write, batch)?;
+            self.storage.check_account(signed_in_account(&guard)?)?;
             let remote = read?;
             if !target.matches(&remote)
                 || remote.edit != Some(true)
@@ -185,47 +224,53 @@ impl VaultEngine {
         if !authorization() {
             return Ok(TrashOutcome::Unauthorized);
         }
-        if cancelled.load(Ordering::Acquire) {
+        if batch.is_cancelled() {
             return Ok(TrashOutcome::Stopped);
         }
         {
             let guard = self.read_state()?;
-            require_authority(&guard, &write)?;
+            require_authority(&guard, &write, batch)?;
             self.storage.require_cipher_write(&write.pending)?;
         }
-        if cancelled.load(Ordering::Acquire) {
+        if batch.is_cancelled() {
             return Ok(TrashOutcome::Stopped);
         }
-        match self
+        let Err(error) = self
             .client
             .delete_trash_cipher(&write.access, target.id)
             .await
-        {
-            Ok(()) => self.commit_trash_deletion(&write, cancelled),
-            Err(
-                error @ CoreError::Api {
-                    status: 400..=407 | 409..=499,
-                    ..
-                },
-            ) => Err(error),
-            Err(_) => Ok(TrashOutcome::Unknown),
+        else {
+            return self.commit_trash_deletion(&write, batch);
+        };
+        let guard = self.read_state()?;
+        let authority = require_authority(&guard, &write, batch)
+            .and_then(|()| self.storage.check_account(signed_in_account(&guard)?));
+        match error {
+            CoreError::Api {
+                status: 400..=407 | 409..=499,
+                ..
+            } => {
+                authority?;
+                Err(error)
+            }
+            _ => Ok(TrashOutcome::Unknown),
         }
     }
 
     fn commit_trash_deletion(
         &self,
         write: &ItemWrite,
-        cancelled: &AtomicBool,
+        batch: &TrashCancellation,
     ) -> Result<TrashOutcome, CoreError> {
         let guard = self.read_state()?;
         if guard.epoch != write.epoch {
             return Err(CoreError::SignedOut);
         }
         self.record_local_write();
-        match require_authority(&guard, write) {
+        match require_authority(&guard, write, batch) {
             Ok(()) => {}
             Err(CoreError::Auth(_)) => {
-                cancelled.store(true, Ordering::Release);
+                batch.cancel();
                 return Ok(TrashOutcome::Deleted);
             }
             Err(error) => return Err(error),

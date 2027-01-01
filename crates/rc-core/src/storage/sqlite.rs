@@ -475,6 +475,11 @@ impl VaultStorage {
         }))
     }
 
+    pub(crate) fn check_account(&self, account: &AccountRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        require_account(&conn, account)
+    }
+
     pub fn data_version(&self) -> Result<i64, CoreError> {
         let conn = self.lock_conn()?;
         read_data_version(&conn)
