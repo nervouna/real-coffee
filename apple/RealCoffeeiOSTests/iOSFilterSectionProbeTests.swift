@@ -6,7 +6,7 @@ import XCTest
 final class iOSFilterSectionProbeTests: XCTestCase {
     @MainActor
     @Observable
-    private final class State {
+    fileprivate final class State {
         var layout = iOSFilterBarLayout()
     }
 
