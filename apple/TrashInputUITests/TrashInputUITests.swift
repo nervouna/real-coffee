@@ -79,7 +79,7 @@ final class TrashInputUITests: XCTestCase {
         let screenRow = row.offsetBy(dx: bounds.minX, dy: bounds.minY)
         let center = CGPoint(x: screenRow.midX, y: screenRow.midY)
         XCTAssertEqual(response.rowCenter(in: bounds, matching: [screenRow]), center)
-        XCTAssertEqual(response.rowCenter(in: bounds, matching: [screenRow, screenRow]), center)
+        XCTAssertNil(response.rowCenter(in: bounds, matching: [screenRow, screenRow]))
         XCTAssertNil(response.rowCenter(in: bounds, matching: []))
         XCTAssertNil(response.rowCenter(in: bounds, matching: [screenRow, screenRow.offsetBy(dx: 0, dy: 1)]))
         XCTAssertNil(response.rowCenter(in: bounds, matching: [screenRow.offsetBy(dx: 0, dy: row.height)]))
@@ -220,10 +220,13 @@ private final class TrashTrial {
             }
         }
         let matches = matchingRows()
-        guard let frame = matches.first?.frame else { throw InputFailure.rowMissing }
+        guard let row = matches.first else { throw InputFailure.rowMissing }
+        guard matches.count == 1 else { throw InputFailure.rowAmbiguous }
+        let frame = row.frame
         guard let center = receipt.rowCenter(in: bounds, matching: matches.map(\.frame)) else {
-            throw InputFailure.rowAmbiguous
+            throw InputFailure.rowBounds
         }
+        let labels = row.staticTexts.matching(NSPredicate(format: "value == %@", title))
         let tableTypes: [XCUIElement.ElementType] = [.table, .outline]
         let tables = window.descendants(matching: .any).matching(
             NSPredicate(format: "elementType IN %@", tableTypes.map(\.rawValue) as NSArray)
@@ -243,14 +246,11 @@ private final class TrashTrial {
         )
         try await require(stage) {
             let current = matchingRows()
-            guard self.window.frame == bounds, current.first?.frame == frame,
+            guard current.count == 1, current.first?.frame == frame, row.frame == frame, self.window.frame == bounds,
                   receipt.rowCenter(in: bounds, matching: current.map(\.frame)) == center else {
                 throw InputFailure.rowChanged
             }
-            let predicate = NSPredicate(format: "value == %@", title)
-            let titles = current.flatMap { row in
-                row.staticTexts.matching(predicate).allElementsBoundByAccessibilityElement
-            }.filter(\.isHittable)
+            let titles = labels.allElementsBoundByAccessibilityElement.filter(\.isHittable)
             guard !titles.isEmpty else { throw InputFailure.rowLabel }
             guard titles.allSatisfy(\.isEnabled) else { throw InputFailure.rowDisabled }
             guard titles.allSatisfy({ !$0.frame.isEmpty && frame.contains($0.frame) }) else {

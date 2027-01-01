@@ -51,9 +51,9 @@ struct TrashReceipt: Codable {
     }
 
     func rowCenter(in window: CGRect, matching frames: [CGRect]) -> CGPoint? {
-        guard let selectedRow, !selectedRow.isEmpty, !window.isEmpty, let first = frames.first,
-              frames.allSatisfy({ $0 == first }), window.contains(first),
-              matchesRow(first.offsetBy(dx: -window.minX, dy: -window.minY)) else { return nil }
+        guard let selectedRow, !selectedRow.isEmpty, !window.isEmpty,
+              frames.count == 1, let row = frames.first, window.contains(row),
+              matchesRow(row.offsetBy(dx: -window.minX, dy: -window.minY)) else { return nil }
         return CGPoint(x: window.minX + selectedRow.midX, y: window.minY + selectedRow.midY)
     }
 
