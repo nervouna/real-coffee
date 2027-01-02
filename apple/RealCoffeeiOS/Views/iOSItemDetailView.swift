@@ -63,6 +63,9 @@ struct iOSItemDetailContainerView: View {
                 )
                 .environment(\.vaultDetailAccess, access.scope)
                 .id(access.scope.target)
+                #if DEBUG
+                .modifier(iOSCardFixtureLayout())
+                #endif
             } else if currentItem == nil {
                 ContentUnavailableView(
                     "Item Unavailable",
@@ -862,14 +865,15 @@ private struct iOSCardDetailSection: View {
     let card: FfiVaultCard
 
     var body: some View {
-        let values = [card.cardholderName, card.number, card.brand, card.expMonth, card.expYear, card.code]
+        let brand = iOSCardBrand(card.brand, hasNumber: card.number?.isEmpty == false)
+        let values = [card.cardholderName, card.number, brand?.name, card.expMonth, card.expYear, card.code]
         if values.contains(where: { $0?.isEmpty == false }) {
-            iOSDetailGroup { rows }
+            iOSDetailGroup { rows(brand: brand) }
         }
     }
 
     @ViewBuilder
-    private var rows: some View {
+    private func rows(brand: iOSCardBrand?) -> some View {
         if let name = card.cardholderName, !name.isEmpty {
             iOSDetailFieldRow(label: "Cardholder", value: name, isSecret: false) {
                 clipboardBanner.copySensitive($0, label: "Cardholder", forItemId: item.id, store: store)
@@ -881,15 +885,15 @@ private struct iOSCardDetailSection: View {
                 value: number,
                 isSecret: true,
                 monospace: true,
-                badge: card.brand.flatMap { $0.isEmpty ? nil : $0 },
+                cardBrand: brand,
                 format: CardNumberGrouping.grouped,
                 largeType: access?.largeTypeAction("card-number")
             ) {
                 clipboardBanner.copySensitive($0, label: "Card Number", forItemId: item.id, store: store)
             }
         }
-        if let brand = iOSCardBrandFallback.brandRow(brand: card.brand, number: card.number) {
-            iOSPlainDetailRow(label: "Brand", value: brand)
+        if let name = brand?.brandRow {
+            iOSPlainDetailRow(label: "Brand", value: name)
         }
         let expiration = [card.expMonth, card.expYear]
             .compactMap { $0 }
@@ -1149,7 +1153,7 @@ private struct iOSDetailFieldRow: View {
     let isSecret: Bool
     var isCopyable: Bool = true
     var monospace: Bool = false
-    var badge: String?
+    var cardBrand: iOSCardBrand?
     var weakStrength: FfiPasswordStrength?
     var note: String?
     var format: (String) -> String = { $0 }
@@ -1191,7 +1195,7 @@ private struct iOSDetailFieldRow: View {
     var body: some View {
         let visible = menu.visibleValue(presentation.displayed, access: access?.scope)
         VStack(alignment: .leading, spacing: iOSLayout.detailNoteGap) {
-            HStack(alignment: .center, spacing: .zero) {
+            HStack(alignment: .center, spacing: cardBrand?.image == nil ? .zero : iOSLayout.labelGap) {
                 iOSDetailRowTap(
                     menu: menu,
                     title: label,
@@ -1208,14 +1212,8 @@ private struct iOSDetailFieldRow: View {
                     }
                 }
 
-                if let badge {
-                    Text(badge)
-                        .font(iOSLayout.detailLabelFont)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, iOSLayout.controlGap)
-                        .padding(.vertical, iOSLayout.textGap)
-                        .background(.quaternary, in: Capsule())
-                        .accessibilityIdentifier("card-brand-badge")
+                if let cardBrand, let image = cardBrand.image {
+                    iOSCardMark(name: cardBrand.name, image: image)
                 }
 
                 if isSecret {

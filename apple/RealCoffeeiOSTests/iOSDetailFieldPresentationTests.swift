@@ -10,8 +10,10 @@ struct iOSDetailFieldPresentationTests {
     @Test
     func theDisplayedNumberIsGroupedAndTheCopiedValueIsTheStoredOne() {
         let presentation = iOSDetailFieldPresentation(value: Self.stored, format: CardNumberGrouping.grouped)
-        #expect(presentation.displayed == "4111 1111 1111 4242")
-        #expect(presentation.copied == Self.stored)
+        let grouped = presentation.displayed == "4111 1111 1111 4242"
+        let unchanged = presentation.copied == Self.stored
+        #expect(grouped)
+        #expect(unchanged)
     }
 
     @Test
@@ -29,20 +31,32 @@ struct iOSDetailFieldPresentationTests {
         let banner = ClipboardBannerController()
         let presentation = iOSDetailFieldPresentation(value: Self.stored, format: CardNumberGrouping.grouped)
         banner.copySensitive(presentation.copied, label: "Card Number", store: harness.store)
-        #expect(harness.pasteboard.string == Self.stored)
-        #expect(harness.pasteboard.string != presentation.displayed)
+        let unchanged = harness.pasteboard.string == Self.stored
+        let distinct = harness.pasteboard.string != presentation.displayed
+        #expect(unchanged)
+        #expect(distinct)
     }
 
     @Test
+    @MainActor
     func aCardWithABrandAndNoNumberShowsTheBrandRow() {
-        #expect(iOSCardBrandFallback.brandRow(brand: "Visa", number: nil) == "Visa")
-        #expect(iOSCardBrandFallback.brandRow(brand: "Visa", number: "") == "Visa")
+        for number: String? in [nil, ""] {
+            let brand = iOSCardBrand("Visa", hasNumber: number?.isEmpty == false)
+            #expect(brand?.brandRow == "Visa")
+            #expect(brand?.image == nil)
+        }
     }
 
     @Test
-    func aCardWithANumberOrWithoutABrandShowsNoBrandRow() {
-        #expect(iOSCardBrandFallback.brandRow(brand: "Visa", number: Self.stored) == nil)
-        #expect(iOSCardBrandFallback.brandRow(brand: nil, number: nil) == nil)
-        #expect(iOSCardBrandFallback.brandRow(brand: "", number: "") == nil)
+    @MainActor
+    func aCardWithAMarkOrWithoutABrandShowsNoBrandRow() {
+        let card = iOSCardBrand("Visa", hasNumber: true)
+        #expect(card?.image != nil)
+        #expect(card?.brandRow == nil)
+        for hasNumber in [true, false] {
+            for stored: String? in [nil, "", "  \n"] {
+                #expect(iOSCardBrand(stored, hasNumber: hasNumber) == nil)
+            }
+        }
     }
 }

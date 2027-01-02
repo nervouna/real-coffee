@@ -2,6 +2,7 @@
 import AuthenticationServices
 import Foundation
 import RealCoffeeKit
+import SwiftUI
 
 enum iOSUITestFixture {
     static let launchArgument = "-rcUITestFixture"
@@ -108,6 +109,15 @@ enum iOSUITestFixture {
               var item = items().first(where: { $0.name == loginName })
         else {
             return nil
+        }
+        if variant.hasPrefix("-rcDetail-card-"), var card = items().first(where: { $0.name == cardName }) {
+            switch variant {
+            case "-rcDetail-card-unknown": card.card?.brand = "Local Visa Alternative"
+            case "-rcDetail-card-gated": card.reprompt = 1
+            case "-rcDetail-card-narrow": card.card?.brand = "UnionPay"
+            default: return nil
+            }
+            return card
         }
         item.name = "Northwind"
         item.folderId = "personal"
@@ -257,6 +267,19 @@ enum iOSUITestFixture {
                 deletedDate: nil
             ),
         ]
+    }
+}
+
+struct iOSCardFixtureLayout: ViewModifier {
+    func body(content: Content) -> some View {
+        if iOSUITestFixture.isActive && CommandLine.arguments.contains("-rcDetail-card-narrow") {
+            content
+                .frame(width: 320)
+                .dynamicTypeSize(.accessibility2)
+                .environment(\.colorScheme, .dark)
+        } else {
+            content
+        }
     }
 }
 

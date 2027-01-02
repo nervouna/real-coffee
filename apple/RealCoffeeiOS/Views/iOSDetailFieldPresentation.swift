@@ -12,10 +12,3 @@ struct iOSDetailFieldPresentation {
         value
     }
 }
-
-enum iOSCardBrandFallback {
-    static func brandRow(brand: String?, number: String?) -> String? {
-        guard let brand, !brand.isEmpty, number?.isEmpty ?? true else { return nil }
-        return brand
-    }
-}

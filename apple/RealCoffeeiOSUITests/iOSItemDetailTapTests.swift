@@ -150,43 +150,105 @@ final class iOSItemDetailTapTests: XCTestCase {
         return button
     }
 
-    func testCardNumberIsGroupedAndBrandIsABadgeOnTheNumberRow() {
+    @MainActor
+    func testCardNumberIsGroupedAndKeepsItsNetworkMarkWhenRevealed() throws {
         openItem("Fixture Card")
+        try checkCardMark("Visa", width: app.frame.width)
+    }
+
+    @MainActor
+    func testNarrowCardKeepsTheStoredNetworkAtAccessibilitySizeInDarkMode() throws {
+        openItem("Fixture Card", fixture: "card-narrow")
+        try checkCardMark("UnionPay", width: 320)
+    }
+
+    @MainActor
+    private func checkCardMark(_ expected: String, width: CGFloat) throws {
         let number = app.buttons["Number"]
         XCTAssertTrue(isPresent(number, within: 10))
-        let badge = app.staticTexts["card-brand-badge"]
-        XCTAssertTrue(badge.exists)
-        let expectedBrand = "Visa"
-        XCTAssertTrue(badge.label == expectedBrand)
+        let mark = app.images["card-network-mark"]
+        XCTAssertTrue(mark.exists)
+        XCTAssertEqual(mark.label, expected)
+        XCTAssertFalse(app.staticTexts["card-brand-badge"].exists)
         XCTAssertFalse(app.buttons["Brand"].exists)
         XCTAssertFalse(app.staticTexts["Brand"].exists)
-        XCTAssertTrue(badge.frame.minX > number.frame.midX)
-        attachScreenshot("card-number-hidden")
-        XCTAssertFalse(app.staticTexts["4111 1111 1111 4242"].exists)
+        let grouped = "4111 1111 1111 4242"
+        XCTAssertTrue(number.value as? String == "hidden")
+        XCTAssertFalse(try hasStaticText(grouped))
         let numberFrame = number.frame
-        let badgeFrame = badge.frame
-        XCTAssertEqual(numberFrame.minX, app.frame.minX + 35, accuracy: 1)
-        XCTAssertGreaterThanOrEqual(numberFrame.height, 44)
-        XCTAssertGreaterThanOrEqual(badgeFrame.minX, numberFrame.maxX)
-        XCTAssertEqual(badgeFrame.midY, numberFrame.midY, accuracy: 1)
-        let top = max(numberFrame.minY, badgeFrame.minY)
-        let bottom = min(numberFrame.maxY, badgeFrame.maxY)
-        let trailingEdge = max(numberFrame.maxX, badgeFrame.maxX)
+        let markFrame = mark.frame
+        let top = max(numberFrame.minY, markFrame.minY)
+        let bottom = min(numberFrame.maxY, markFrame.maxY)
         let buttons = app.buttons.matching(identifier: "Reveal").allElementsBoundByAccessibilityElement
         let rowButtons = buttons.filter { button in
             let frame = button.frame
-            return frame.minX >= trailingEdge && frame.midY > top && frame.midY < bottom
+            return frame.minX >= markFrame.maxX && frame.midY > top && frame.midY < bottom
         }
         guard let reveal = gestureTarget(rowButtons) else { return }
-        XCTAssertEqual(reveal.frame.midY, numberFrame.midY, accuracy: 1)
-        XCTAssertEqual(reveal.frame.maxX, app.frame.maxX - 35, accuracy: 1)
-        XCTAssertGreaterThanOrEqual(reveal.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(reveal.frame.height, 44)
+        func checkGeometry(_ eye: XCUIElement) {
+            let field = number.frame
+            let logo = mark.frame
+            XCTAssertTrue(app.frame.contains(field) && app.frame.contains(logo) && app.frame.contains(eye.frame))
+            XCTAssertEqual(field.minX, app.frame.midX - width / 2 + 35, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(field.height, 44)
+            XCTAssertGreaterThanOrEqual(field.width, 150)
+            XCTAssertGreaterThanOrEqual(logo.minX, field.maxX)
+            XCTAssertEqual(logo.midY, field.midY, accuracy: 1)
+            XCTAssertEqual(logo.width, 45, accuracy: 1)
+            XCTAssertEqual(logo.height, 30, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(eye.frame.minX, logo.maxX)
+            XCTAssertEqual(eye.frame.midY, field.midY, accuracy: 1)
+            XCTAssertEqual(eye.frame.maxX, app.frame.midX + width / 2 - 35, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(eye.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(eye.frame.height, 44)
+            XCTAssertTrue(eye.isHittable && number.isHittable)
+        }
+        checkGeometry(reveal)
         reveal.tap()
-        XCTAssertTrue(app.staticTexts["4111 1111 1111 4242"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.staticTexts["4111111111114242"].exists)
-        XCTAssertTrue(badge.label == expectedBrand)
-        attachScreenshot("card-number-revealed")
+        let hide = app.buttons["Hide"]
+        XCTAssertTrue(hide.waitForExistence(timeout: 5))
+        XCTAssertTrue(number.value as? String == grouped)
+        XCTAssertTrue(try hasStaticText(grouped))
+        XCTAssertFalse(try hasStaticText("4111111111114242"))
+        XCTAssertEqual(mark.label, expected)
+        checkGeometry(hide)
+        if width == 320 {
+            XCTAssertGreaterThan(number.frame.height, 100)
+        }
+        hide.tap()
+        XCTAssertTrue(number.value as? String == "hidden")
+    }
+
+    @MainActor
+    private func hasStaticText(_ value: String) throws -> Bool {
+        var pending = [try app.snapshot()]
+        while let item = pending.popLast() {
+            if item.elementType == .staticText && item.label == value { return true }
+            pending.append(contentsOf: item.children)
+        }
+        return false
+    }
+
+    func testUnknownStoredBrandKeepsItsNameWithoutInferringFromTheNumber() {
+        openItem("Fixture Card", fixture: "card-unknown")
+        let brand = app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH 'Brand' AND label CONTAINS 'Local Visa Alternative'")
+        ).element
+        XCTAssertTrue(isPresent(brand, within: 10))
+        let number = app.buttons["Number"]
+        XCTAssertTrue(number.isHittable)
+        XCTAssertTrue(number.value as? String == "hidden")
+        XCTAssertLessThanOrEqual(number.frame.maxY, brand.frame.minY)
+        XCTAssertFalse(app.images["card-network-mark"].exists)
+    }
+
+    func testRepromptProtectsTheCardMarkAndNumberActions() {
+        openItem("Fixture Card", fixture: "card-gated")
+        XCTAssertTrue(isPresent(app.secureTextFields["Master Password"], within: 10))
+        XCTAssertFalse(app.buttons["Number"].exists)
+        XCTAssertFalse(app.images["card-network-mark"].exists)
+        XCTAssertFalse(app.buttons["Reveal"].exists)
+        XCTAssertFalse(app.buttons["Edit"].exists)
     }
 
     func testCardWithoutANumberShowsItsBrandRow() {
@@ -198,6 +260,7 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertFalse(app.buttons["Number"].exists)
         XCTAssertFalse(app.staticTexts["Number"].exists)
         XCTAssertFalse(app.staticTexts["card-brand-badge"].exists)
+        XCTAssertFalse(app.images["card-network-mark"].exists)
         attachScreenshot("card-without-number-brand-row")
     }
 
@@ -207,6 +270,20 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertTrue(isPresent(number, within: 10))
         number.tap()
         XCTAssertTrue(app.staticTexts["Card Number copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(number.value as? String == "hidden")
+        guard let target = gestureTarget(app.buttons.matching(identifier: "Number").allElementsBoundByAccessibilityElement)
+        else { return }
+        target.press(forDuration: 1)
+        let show = app.buttons["Show in Large Type"]
+        XCTAssertTrue(show.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Copy"].exists)
+        show.tap()
+        let largeType = app.navigationBars["Number"]
+        XCTAssertTrue(largeType.waitForExistence(timeout: 5))
+        largeType.buttons["Done"].tap()
+        XCTAssertTrue(number.waitForExistence(timeout: 5))
+        XCTAssertTrue(number.value as? String == "hidden")
+        XCTAssertTrue(app.images["card-network-mark"].exists)
     }
 
     func testSecureNoteScreenshot() {
