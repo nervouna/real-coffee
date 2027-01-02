@@ -475,9 +475,6 @@ private extension iOSSelectedChipVisibleTests {
                 self.assertTrue(result.is_dir())
                 report.assert_called_once_with(result, self.tests, self.ui, True, b"private")
                 self.assertEqual(set(self.outputs.read_text().splitlines()), {"review=true", "width=402"})
-                with patch("hosted_apple.captures") as captures:
-                    self.assertEqual(apple.review(apple.primary_result()), 0)
-                    captures.assert_called_once_with(result)
         self.assertNotIn("private", self.output.getvalue())
 
     def test_ios_review_never_falls_back_to_unverified_nodes(self):
@@ -1041,7 +1038,7 @@ private extension iOSSelectedChipVisibleTests {
         cases = self.tests[-1]["children"]
         other = next(case for case in cases if case["nodeIdentifier"].startswith("iOSItemDetailTapTests/"))
         other["result"] = "Failed"
-        required = set(apple.capture_cases(self.ui).values())
+        required = apple.filter_edge_cases(self.ui)
         filters = [case for case in cases if case["nodeIdentifier"] in required]
         self.assertEqual(len(filters), 2)
         for case in filters:
@@ -1071,7 +1068,7 @@ private extension iOSSelectedChipVisibleTests {
         self.check_review(65, False)
 
     def test_ambiguous_filter_case_blocks_review_even_when_both_variants_pass(self):
-        extra, = apple.CAPTURES["filter-bar-scrolled"].difference(self.ui)
+        extra, = apple.FILTER_EDGE_CASES["scroll"].difference(self.ui)
         cases = self.tests[-1]["children"]
         cases.append({"nodeType": "Test Case", "nodeIdentifier": extra, "result": "Passed"})
         with patch("hosted_apple.ui_cases", return_value=self.ui | {extra}):
@@ -1079,11 +1076,15 @@ private extension iOSSelectedChipVisibleTests {
             cases[-2]["result"] = "Failed"
             self.check_review(65, False)
 
-    def test_incomplete_capture_step_fails_separately_without_private_details(self):
-        with patch("hosted_apple.captures", side_effect=FileNotFoundError("private")):
-            self.assertNotEqual(apple.review(Path("synthetic")), 0)
-        self.assertIn("Incomplete filter bar evidence", self.output.getvalue())
-        self.assertNotIn("private", self.output.getvalue())
+    def test_each_filter_edge_is_required_even_if_absent_from_discovery(self):
+        for missing in apple.filter_edge_cases(self.ui):
+            remaining = [case for case in self.tests[-1]["children"] if case["nodeIdentifier"] != missing]
+            with (
+                self.subTest(missing=missing),
+                patch("hosted_apple.ui_cases", return_value=self.ui - {missing}),
+                patch.dict(self.tests[-1], children=remaining),
+            ):
+                self.check_review(0, False)
 
     def test_current_cases_including_new_methods_must_all_run(self):
         apple.check_results("RealCoffeeiOS", self.tests)
@@ -1176,107 +1177,17 @@ private extension iOSSelectedChipVisibleTests {
                 with self.assertRaisesRegex(apple.EvidenceError, "Missing "):
                     apple.check_results("RealCoffee", self.mac)
 
-    def test_failed_command_with_complete_results_never_publishes_captures(self):
-        with patch("hosted_apple.captures") as captures:
-            self.assertEqual(apple.finish("RealCoffeeiOS", Path("failed"), 65, nodes=self.tests), 65)
-            captures.assert_not_called()
+    def test_filter_edges_run_without_screenshots(self):
+        source = (apple.ROOT / "apple" / apple.UI / "iOSFilterBarEdgeTests.swift").read_text()
+        self.assertNotIn("screenshot(", source)
+        self.assertNotIn("XCTAttachment", source)
+        with patch("subprocess.run") as command:
+            self.check_review(0, True)
+            self.check_review(65, False)
+            command.assert_not_called()
 
     def test_collection_preserves_failed_command_even_when_results_are_missing(self):
         with patch("hosted_apple.collect", side_effect=FileNotFoundError("private value")):
             self.assertEqual(apple.finish("RealCoffeeiOS", Path("missing"), 65), 65)
             self.assertNotEqual(apple.finish("RealCoffeeiOS", Path("missing"), 0), 0)
         self.assertNotIn("private value", self.output.getvalue())
-
-
-class AttachmentTests(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.output = io.StringIO()
-        report = patch("hosted_apple.report", self.output.write)
-        report.start()
-        self.addCleanup(report.stop)
-        self.suffix = "_0_BCF7BE1B-06FD-4D53-B1AE-0227DBB4B0E6.png"
-        self.case = "iOSFilterBarEdgeTests/testFirstChipRestsInsetFromTheListCardLikeBefore()"
-        self.good = {
-            "suggestedHumanReadableName": "review-filter-bar-rest.png",
-            "exportedFileName": "sample.png",
-            "isAssociatedWithFailure": False,
-        }
-        (self.root / "sample.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-        (self.root / "link.png").symlink_to(self.root / "sample.png")
-
-    def selected(self, case, *attachments):
-        manifest = [{"testIdentifier": case, "attachments": list(attachments)}]
-        (self.root / "manifest.json").write_text(json.dumps(manifest))
-        return apple.select_capture(self.root, self.case, "filter-bar-rest")
-
-    def test_only_exact_test_and_capture_pair_is_eligible(self):
-        original = {**self.good, "suggestedHumanReadableName": "filter-bar-rest.png", "exportedFileName": "full.png"}
-        self.assertEqual(self.selected(self.case, original, self.good), self.root / "sample.png")
-        with self.assertRaises(ValueError):
-            self.selected(self.case, original)
-        with self.assertRaises(ValueError):
-            self.selected(self.case, self.good, self.good)
-        with self.assertRaises(ValueError):
-            self.selected("Generator/testOther()", self.good)
-
-    def test_xcode_indexed_names_bind_both_strips_to_their_own_case(self):
-        for name, case in apple.capture_cases(apple.ui_cases()).items():
-            with self.subTest(name=name):
-                original = {"suggestedHumanReadableName": name + self.suffix, "exportedFileName": "full.png"}
-                filename = "20568501-623A-4694-AC80-A9A2416B2A26.png"
-                item = {
-                    **self.good,
-                    "suggestedHumanReadableName": f"review-{name}{self.suffix}",
-                    "exportedFileName": filename,
-                    "deviceName": "private",
-                }
-                manifest = [{"testIdentifier": case, "attachments": [original, item]}]
-                self.assertEqual(apple.capture_filename(manifest, case, name), filename)
-                with self.assertRaises(apple.EvidenceError):
-                    apple.capture_filename(manifest * 2, case, name)
-                with self.assertRaises(apple.EvidenceError):
-                    apple.capture_filename(manifest, "Other/testPrivate()", name)
-        self.assertIn("indexed=1", self.output.getvalue())
-        self.assertNotIn("private", self.output.getvalue())
-        self.assertNotIn(self.suffix, self.output.getvalue())
-
-    def test_rejects_ambiguous_and_failed_indexed_attachments(self):
-        item = {**self.good, "suggestedHumanReadableName": "review-filter-bar-rest" + self.suffix}
-        self.assertEqual(self.selected(self.case, item), self.root / "sample.png")
-        with self.assertRaises(apple.EvidenceError):
-            self.selected(self.case, {**self.good, "exportedFileName": "another.png"}, item)
-        with self.assertRaises(apple.EvidenceError):
-            self.selected(self.case, {**item, "suggestedHumanReadableName": "review-filter-bar-scrolled" + self.suffix})
-        with self.assertRaises(apple.EvidenceError):
-            self.selected(self.case, item, {**self.good, "suggestedHumanReadableName": "private"})
-        with self.assertRaises(apple.EvidenceError):
-            self.selected(self.case, {**item, "isAssociatedWithFailure": True})
-        with self.assertRaises(apple.EvidenceError):
-            self.selected(self.case, {**item, "exportedFileName": "../sample.png"})
-
-    def test_unknown_suffixes_are_rejected_with_bounded_diagnostics(self):
-        for suffix in ("_0_private.png", "_x" + self.suffix[2:], self.suffix + ".png", "-private" + self.suffix):
-            item = {**self.good, "suggestedHumanReadableName": "review-filter-bar-rest" + suffix}
-            with self.subTest(suffix=suffix), self.assertRaises(apple.EvidenceError):
-                self.selected(self.case, item)
-        with self.assertRaises(apple.EvidenceError):
-            self.selected(self.case, *([item] * 100))
-        self.assertIn("attachments=99+ exact=0 indexed=0 unknown_suffix=99+", self.output.getvalue())
-        self.assertNotIn("private", self.output.getvalue())
-
-    def test_rejects_recordings_failure_attachments_links_and_path_traversal(self):
-        for change in (
-            {"exportedFileName": "link.png"},
-            {"exportedFileName": "../sample.png"},
-            {"exportedFileName": "movie.mp4"},
-            {"suggestedHumanReadableName": "review-filter-bar-rest-secret.png"},
-            {"isAssociatedWithFailure": True},
-        ):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                self.selected(self.case, {**self.good, **change})
-        (self.root / "sample.png").write_bytes(b"private value")
-        with self.assertRaises(ValueError):
-            self.selected(self.case, self.good)
