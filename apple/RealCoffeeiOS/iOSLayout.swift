@@ -13,4 +13,5 @@ enum iOSLayout {
     static let chipFont = Font.subheadline.weight(.medium)
     static let symbolInset: CGFloat = 1
     static let listIconWidth: CGFloat = 28
+    static let watchtowerColumnWidth: CGFloat = 84
 }
