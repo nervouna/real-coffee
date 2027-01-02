@@ -12,7 +12,7 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
     }
 
     private func requirePresence(_ element: XCUIElement) {
-        XCTAssertTrue(element.exists || element.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(element, within: 10))
     }
 
     private func boundElement(_ query: XCUIElementQuery, timeout: TimeInterval? = nil) throws -> XCUIElement {
@@ -35,7 +35,12 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
 
     private func scrollBarToEnd() throws -> XCUIElement {
         let bar = try filterBar()
-        for _ in 0..<4 { bar.swipeLeft() }
+        let last = chip("Trash", in: bar)
+        for _ in 0..<4 {
+            bar.swipeLeft()
+            if isFullyVisible(last, in: bar.frame) { return bar }
+        }
+        XCTFail("Trailing chip did not come into view")
         return bar
     }
 
@@ -46,14 +51,17 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         target.tap()
     }
 
-    private func isFullyVisible(_ element: XCUIElement, in bar: XCUIElement) -> Bool {
+    private func isFullyVisible(_ element: XCUIElement, in bounds: CGRect) -> Bool {
+        guard element.exists else { return false }
+        let frame = element.frame
+        return !frame.isEmpty && frame.minX >= bounds.minX && frame.maxX <= bounds.maxX && element.isHittable
+    }
+
+    private func waitForFullyVisibleChip(_ element: XCUIElement, in bar: XCUIElement) -> Bool {
         let bounds = bar.frame
         let deadline = Date().addingTimeInterval(5)
         repeat {
-            let frame = element.frame
-            if frame.minX >= bounds.minX && frame.maxX <= bounds.maxX && element.isHittable {
-                return true
-            }
+            if isFullyVisible(element, in: bounds) { return true }
             Thread.sleep(forTimeInterval: 0.25)
         } while Date() < deadline
         return false
@@ -63,7 +71,7 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         let bar = try filterBar()
         let target = chip(title, in: bar)
         if waitForChip { requirePresence(target) }
-        XCTAssertTrue(isFullyVisible(target, in: bar))
+        XCTAssertTrue(waitForFullyVisibleChip(target, in: bar))
     }
 
     private func openItemAndGoBack(_ name: String) {
@@ -113,14 +121,18 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         launchFixture(long: true)
         let initialBar = try scrollBarToEnd()
         let trash = chip("Trash", in: initialBar)
-        XCTAssertTrue(isFullyVisible(trash, in: initialBar))
+        XCTAssertTrue(waitForFullyVisibleChip(trash, in: initialBar))
         trash.tap()
         let trashedNote = app.staticTexts["Filler Note 16"]
         requirePresence(trashedNote)
 
         let bar = try filterBar()
-        for _ in 0..<4 { bar.swipeRight() }
-        XCTAssertTrue(isFullyVisible(chip("All", in: bar), in: bar))
+        let first = chip("All", in: bar)
+        for _ in 0..<4 {
+            bar.swipeRight()
+            if isFullyVisible(first, in: bar.frame) { break }
+        }
+        XCTAssertTrue(waitForFullyVisibleChip(first, in: bar))
         XCTAssertFalse(chip("Trash", in: bar).frame.intersects(bar.frame))
         XCTAssertTrue(trashedNote.isHittable)
 
@@ -178,28 +190,47 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         launchFixture(long: true)
         try selectChip("Notes")
         XCTAssertTrue(waitForEitherFillerNote())
-        let list = try boundElement(app.collectionViews)
-        for _ in 0..<6 { list.swipeUp() }
-        for _ in 0..<8 { list.swipeDown() }
-        let bar = try filterBar()
-        requirePresence(bar)
-        XCTAssertTrue(isFullyVisible(chip("Notes", in: bar), in: bar))
+        try scrollPastFilterBar()
+        try returnToFilterBar()
     }
 
     private func launchLongFixtureWithNotesSelectedAndListScrolledDown() throws {
         launchFixture(long: true)
         try selectChip("Notes")
         requirePresence(app.staticTexts["Filler Note 1"])
+        try scrollPastFilterBar()
+    }
+
+    private func scrollPastFilterBar() throws {
         let list = try boundElement(app.collectionViews)
-        for _ in 0..<6 { list.swipeUp() }
+        let bar = app.scrollViews["categoryFilterBar"]
+        let note = app.staticTexts["Filler Note 15"]
+        XCTAssertTrue(bar.exists)
+        for _ in 0..<6 {
+            list.swipeUp()
+            let pastBar = !bar.exists || bar.frame.maxY <= app.navigationBars["Vault"].frame.maxY
+            if pastBar && note.exists && note.isHittable { return }
+        }
+        XCTFail("The filter bar did not leave the viewport with note 15 reachable")
+    }
+
+    private func returnToFilterBar() throws {
+        let list = try boundElement(app.collectionViews)
+        let bar = app.scrollViews["categoryFilterBar"]
+        let navigation = app.navigationBars["Vault"]
+        for _ in 0..<8 {
+            if bar.exists && bar.frame.minY >= navigation.frame.maxY { break }
+            list.swipeDown()
+        }
+        let returned = try filterBar()
+        XCTAssertGreaterThanOrEqual(returned.frame.minY, navigation.frame.maxY)
+        XCTAssertTrue(waitForFullyVisibleChip(chip("Notes", in: returned), in: returned))
     }
 
     func testSelectedChipStaysOnScreenAfterOpeningAnItemFromTheScrolledListAndGoingBack() throws {
         try launchLongFixtureWithNotesSelectedAndListScrolledDown()
         openItemAndGoBack("Filler Note 15")
-        let list = try boundElement(app.collectionViews)
-        for _ in 0..<8 { list.swipeDown() }
-        try assertVisibleChip("Notes")
+        try returnToFilterBar()
     }
 
     func testSelectedChipStaysOnScreenAfterTabSwitchWhileTheListIsScrolled() throws {
@@ -207,8 +238,6 @@ final class iOSSelectedChipVisibleTests: XCTestCase {
         app.tabBars.buttons["Settings"].tap()
         requirePresence(app.navigationBars["Settings"])
         app.tabBars.buttons["Vault"].tap()
-        let list = try boundElement(app.collectionViews)
-        for _ in 0..<8 { list.swipeDown() }
-        try assertVisibleChip("Notes")
+        try returnToFilterBar()
     }
 }

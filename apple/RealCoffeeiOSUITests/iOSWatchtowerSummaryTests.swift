@@ -8,33 +8,35 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
         app.launchArguments = ["-rcUITestFixture", fixture]
         app.launch()
         let tab = app.tabBars.buttons["Watchtower"]
-        XCTAssertTrue(tab.waitForExistence(timeout: 20))
+        XCTAssertTrue(isPresent(tab, within: 20))
         tab.tap()
-        XCTAssertTrue(app.navigationBars["Watchtower"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.collectionViews.firstMatch.cells.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.navigationBars["Watchtower"], within: 10))
+        XCTAssertTrue(isPresent(app.collectionViews.firstMatch.cells.firstMatch, within: 10))
         return app
     }
 
     @MainActor
     func testReadOnlySummaryKeepsZeroValuesWithTheirLabels() throws {
         let app = openWatchtower("-rcDetail-long")
-        try checkValues(in: app, expected: ["1", "0", "0", "1", "0", "0"])
+        try checkOverview(in: app, expected: ["1", "0", "0", "1", "0", "0"])
     }
 
     @MainActor
     func testPopulatedSummaryPairsAllSixAccessibleValuesWithTheirLabels() throws {
         let app = openWatchtower("-rcWatchtower")
-        try checkValues(in: app, expected: ["6", "2", "3", "4", "1", "5"])
+        try checkOverview(in: app, expected: ["6", "2", "3", "4", "1", "5"])
     }
 
     @MainActor
-    private func checkValues(in app: XCUIApplication, expected: [String]) throws {
+    private func checkOverview(in app: XCUIApplication, expected: [String]) throws {
         let labels = [
             "Total Logins", "Weak Passwords", "Logins with Reused Passwords",
             "Missing 2FA", "Passwords at least 365 days old", "Unsecured HTTP Sites",
         ]
-        let (cell, metrics) = try overview(in: app.collectionViews.firstMatch)
-        let measurements = descendants(of: cell).filter { element in
+        let list = app.collectionViews.firstMatch
+        let (cell, metrics) = try overview(in: list)
+        let contents = descendants(of: cell)
+        let measurements = contents.filter { element in
             guard let value = element.value as? String else { return false }
             return Int(value) != nil
         }
@@ -50,6 +52,35 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
             XCTAssertTrue(metric.label == labels[index], "Accessible label at position \(index)")
             XCTAssertTrue(metric.value as? String == expected[index], "Accessible value at position \(index)")
         }
+        let frames = metrics.map { $0.frame }
+        let affordances: Set<XCUIElement.ElementType> = [.button, .link, .image]
+        XCTAssertFalse(contents.contains { affordances.contains($0.elementType) })
+        XCTAssertTrue(app.frame.contains(cell.frame))
+        XCTAssertLessThan(cell.frame.height, 6 * 44)
+        for (index, frame) in frames.enumerated() {
+            XCTAssertFalse(frame.isEmpty, "Empty metric at position \(index)")
+            XCTAssertGreaterThanOrEqual(frame.height, 40, "Metric height at position \(index)")
+        }
+        for index in 0..<3 {
+            let upper = frames[index]
+            let lower = frames[index + 3]
+            XCTAssertEqual(upper.midX, lower.midX, accuracy: 1)
+            XCTAssertEqual(upper.midY, frames[0].midY, accuracy: 1)
+            XCTAssertEqual(lower.midY, frames[3].midY, accuracy: 1)
+            XCTAssertLessThan(upper.maxY, lower.minY)
+            if index > 0 {
+                XCTAssertLessThan(frames[index - 1].maxX, upper.minX)
+                XCTAssertLessThan(frames[index + 2].maxX, lower.minX)
+            }
+        }
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let point = origin.withOffset(CGVector(dx: frames[1].midX - app.frame.minX, dy: frames[1].midY - app.frame.minY))
+        XCTAssertTrue(frames[1].contains(point.screenPoint))
+        point.tap()
+        XCTAssertTrue(app.navigationBars["Watchtower"].exists)
+        let (updated, current) = try overview(in: list)
+        XCTAssertEqual(current.map { $0.frame }, frames)
+        XCTAssertEqual(updated.frame, cell.frame)
     }
 
     @MainActor
@@ -71,45 +102,6 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
             let matches = metrics.filter { $0.identifier == "watchtowerMetric\(index)" }
             XCTAssertEqual(matches.count, 1, "Metric count at position \(index)")
             return try XCTUnwrap(matches.first)
-        }
-    }
-
-    @MainActor
-    func testOverviewIsOneReadOnlySurfaceWithTwoRowsOfThreeMetrics() throws {
-        for fixture in ["-rcDetail-long", "-rcWatchtower"] {
-            let app = openWatchtower(fixture)
-            let list = app.collectionViews.firstMatch
-            let (cell, metrics) = try overview(in: list)
-            let frames = metrics.map { $0.frame }
-            let affordances: Set<XCUIElement.ElementType> = [.button, .link, .image]
-            XCTAssertFalse(descendants(of: cell).contains { affordances.contains($0.elementType) })
-            XCTAssertTrue(app.frame.contains(cell.frame))
-            XCTAssertLessThan(cell.frame.height, 6 * 44)
-            for (index, frame) in frames.enumerated() {
-                XCTAssertFalse(frame.isEmpty, "Empty metric at position \(index)")
-                XCTAssertGreaterThanOrEqual(frame.height, 40, "Metric height at position \(index)")
-            }
-            for index in 0..<3 {
-                let upper = frames[index]
-                let lower = frames[index + 3]
-                XCTAssertEqual(upper.midX, lower.midX, accuracy: 1)
-                XCTAssertEqual(upper.midY, frames[0].midY, accuracy: 1)
-                XCTAssertEqual(lower.midY, frames[3].midY, accuracy: 1)
-                XCTAssertLessThan(upper.maxY, lower.minY)
-                if index > 0 {
-                    XCTAssertLessThan(frames[index - 1].maxX, upper.minX)
-                    XCTAssertLessThan(frames[index + 2].maxX, lower.minX)
-                }
-            }
-            let origin = app.coordinate(withNormalizedOffset: .zero)
-            let point = origin.withOffset(CGVector(dx: frames[1].midX - app.frame.minX, dy: frames[1].midY - app.frame.minY))
-            XCTAssertTrue(frames[1].contains(point.screenPoint))
-            point.tap()
-            XCTAssertTrue(app.navigationBars["Watchtower"].exists)
-            let (updated, current) = try overview(in: list)
-            XCTAssertEqual(current.map { $0.frame }, frames)
-            XCTAssertEqual(updated.frame, cell.frame)
-            app.terminate()
         }
     }
 
@@ -138,17 +130,17 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
             XCTAssertTrue(row.isHittable)
             row.tap()
             let bar = app.navigationBars[name]
-            XCTAssertTrue(bar.waitForExistence(timeout: 10))
+            XCTAssertTrue(isPresent(bar, within: 10))
             if name == "Birch" {
-                XCTAssertTrue(app.secureTextFields["Master Password"].waitForExistence(timeout: 5))
+                XCTAssertTrue(isPresent(app.secureTextFields["Master Password"], within: 5))
                 XCTAssertFalse(app.buttons["Reveal"].exists)
                 XCTAssertFalse(bar.buttons["Edit"].exists)
             } else {
-                XCTAssertTrue(app.buttons["Reveal"].waitForExistence(timeout: 5))
+                XCTAssertTrue(isPresent(app.buttons["Reveal"], within: 5))
                 XCTAssertTrue(bar.buttons["Edit"].exists)
             }
             bar.buttons.firstMatch.tap()
-            XCTAssertTrue(app.navigationBars["Watchtower"].waitForExistence(timeout: 10))
+            XCTAssertTrue(isPresent(app.navigationBars["Watchtower"], within: 10))
         }
     }
 

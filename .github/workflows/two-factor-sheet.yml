@@ -47,6 +47,7 @@ jobs:
           nice -n 15 xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS \
             -destination "id=$PRIMARY" -jobs 2 -parallel-testing-enabled NO \
             -only-testing:RealCoffeeiOSTests/iOSTwoFactorSheetTests/testTwoFactorSheet \
+            'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) TWO_FACTOR_SHEET_REVIEW' \
             -resultBundlePath "$RUNNER_TEMP/challenge.xcresult" CODE_SIGNING_ALLOWED=NO \
             > "$RUNNER_TEMP/challenge.log" 2>&1 || status=$?
           python3 - "$RUNNER_TEMP/challenge.log" <<'PYTHON'

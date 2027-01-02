@@ -29,12 +29,11 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         window.rootViewController = UIHostingController(rootView: sheet)
         window.makeKeyAndVisible()
         try await waitUntil { self.field(in: window)?.isFirstResponder == true }
+        XCTAssertTrue(auth.twoFactorCode.isEmpty)
+        try await checkAppearances(window, state: "empty")
         let entry = try XCTUnwrap(field(in: window))
-        checkDigitBounds(entry, in: window, columns: 6)
         XCTAssertEqual(entry.keyboardType, .numberPad)
         XCTAssertEqual(entry.textContentType, .oneTimeCode)
-        XCTAssertTrue(auth.twoFactorCode.isEmpty)
-        try await capture(window, state: "empty")
 
         let challengeEpoch = harness.store.sessionEpoch
         entry.insertText("9a9 9-99")
@@ -67,12 +66,13 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         XCTAssertEqual(field(in: window)?.text, "")
         XCTAssertEqual(harness.store.status, .signedOut)
         XCTAssertEqual(harness.store.sessionEpoch, challengeEpoch &+ 1)
-        try await capture(window, state: "rejected")
+        try await checkAppearances(window, state: "rejected")
 
         sheet.selectProvider(.email)
-        window.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
-        try await settle(window)
-        let retry = try XCTUnwrap(field(in: window))
+        XCTAssertTrue(auth.selectedTwoFactorProvider == .email)
+        let size = UIContentSizeCategory.accessibilityExtraExtraExtraLarge
+        window.traitOverrides.preferredContentSizeCategory = size
+        let retry = try await focusedField(in: window, style: .dark, size: size)
         checkDigitBounds(retry, in: window, columns: 3)
         XCTAssertTrue(retry.isFirstResponder)
         XCTAssertEqual(retry.keyboardType, .numberPad)
@@ -116,21 +116,43 @@ final class iOSTwoFactorSheetTests: XCTestCase {
     }
 
     @MainActor
-    private func settle(_ window: UIWindow) async throws {
-        window.layoutIfNeeded()
-        try await Task.sleep(for: .milliseconds(500))
-        window.layoutIfNeeded()
+    private func focusedField(
+        in window: UIWindow, style: UIUserInterfaceStyle, size: UIContentSizeCategory,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> UITextField {
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        var previous: UITextField?
+        var previousFrame = CGRect.null
+        repeat {
+            window.layoutIfNeeded()
+            if let current = field(in: window), current.window === window, current.isFirstResponder,
+               current.traitCollection.userInterfaceStyle == style,
+               current.traitCollection.preferredContentSizeCategory == size {
+                let frame = current.convert(current.bounds, to: window)
+                if current === previous, !frame.isEmpty, frame == previousFrame { return current }
+                previous = current
+                previousFrame = frame
+            } else {
+                previous = nil
+            }
+            try await ContinuousClock().sleep(until: min(deadline, .now + .milliseconds(25)))
+        } while ContinuousClock.now < deadline
+        XCTFail("Verification field did not settle with focus and the requested traits", file: file, line: line)
+        throw CancellationError()
     }
 
     @MainActor
-    private func capture(_ window: UIWindow, state: String) async throws {
+    private func checkAppearances(_ window: UIWindow, state: String) async throws {
         for style in [UIUserInterfaceStyle.light, .dark] {
             window.overrideUserInterfaceStyle = style
-            try await settle(window)
+            let entry = try await focusedField(
+                in: window, style: style, size: window.traitCollection.preferredContentSizeCategory
+            )
             XCTAssertEqual(window.traitCollection.userInterfaceStyle, style)
-            let entry = try XCTUnwrap(field(in: window))
             XCTAssertEqual(entry.text, "")
             XCTAssertTrue(entry.isFirstResponder)
+            checkDigitBounds(entry, in: window, columns: 6)
+            #if TWO_FACTOR_SHEET_REVIEW
             let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
                 XCTAssertTrue(window.drawHierarchy(in: window.bounds, afterScreenUpdates: true))
             }
@@ -139,6 +161,7 @@ final class iOSTwoFactorSheetTests: XCTestCase {
             attachment.name = "two-factor-\(state)-\(appearance)"
             attachment.lifetime = .keepAlways
             add(attachment)
+            #endif
         }
     }
 }

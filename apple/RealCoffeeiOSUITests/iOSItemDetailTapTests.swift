@@ -1,6 +1,6 @@
 import XCTest
 
-private func isPresent(_ element: XCUIElement, within timeout: TimeInterval) -> Bool {
+func isPresent(_ element: XCUIElement, within timeout: TimeInterval) -> Bool {
     let clock = ProcessInfo.processInfo
     let deadline = clock.systemUptime + timeout
     if element.exists { return clock.systemUptime <= deadline }
@@ -69,20 +69,13 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertTrue(isPresent(app.navigationBars[name], within: 10))
     }
 
-    private func attachScreenshot(_ name: String) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
-
     func testTappingAUsernameRowCopiesItAndShowsTheBanner() {
         openItem("Fixture Login")
         let username = app.buttons["Username"]
         XCTAssertTrue(isPresent(username, within: 10))
         XCTAssertFalse(app.staticTexts["Username copied"].exists)
         username.tap()
-        XCTAssertTrue(app.staticTexts["Username copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["Username copied"], within: 5))
     }
 
     func testTappingTheEyeRevealsThePasswordWithoutCopying() {
@@ -90,7 +83,7 @@ final class iOSItemDetailTapTests: XCTestCase {
         let reveal = app.buttons["Reveal"]
         XCTAssertTrue(isPresent(reveal, within: 10))
         reveal.tap()
-        XCTAssertTrue(app.staticTexts["Str0ng!Pass#99"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["Str0ng!Pass#99"], within: 5))
         let banner = app.staticTexts["Password copied"]
         XCTAssertFalse(banner.waitForExistence(timeout: 2))
         XCTAssertTrue(app.buttons["Hide"].exists)
@@ -101,7 +94,7 @@ final class iOSItemDetailTapTests: XCTestCase {
         let edit = app.navigationBars["Fixture Login"].buttons["Edit"]
         XCTAssertTrue(isPresent(edit, within: 10))
         edit.tap()
-        XCTAssertTrue(app.navigationBars["Edit Item"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.navigationBars["Edit Item"], within: 10))
     }
 
     func testToolbarShowsTwoIconsForFavoriteOffAndOn() {
@@ -111,22 +104,8 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertTrue(isPresent(add, within: 10))
         XCTAssertTrue(bar.buttons["Edit"].exists)
         XCTAssertEqual(bar.staticTexts.matching(identifier: "Edit").count, 0)
-        attachScreenshot("toolbar-favorite-off")
         add.tap()
-        XCTAssertTrue(bar.buttons["Remove from Favorites"].waitForExistence(timeout: 10))
-        attachScreenshot("toolbar-favorite-on")
-    }
-
-    func testLoginScreenshot() {
-        openItem("Fixture Login")
-        XCTAssertTrue(isPresent(app.buttons["Website"].firstMatch, within: 10))
-        attachScreenshot("login")
-    }
-
-    func testCardScreenshot() {
-        openItem("Fixture Card")
-        XCTAssertTrue(isPresent(app.buttons["Number"], within: 10))
-        attachScreenshot("card")
+        XCTAssertTrue(isPresent(bar.buttons["Remove from Favorites"], within: 10))
     }
 
     private func gestureTarget(_ buttons: [XCUIElement]) -> XCUIElement? {
@@ -161,7 +140,6 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertFalse(app.buttons["Brand"].exists)
         XCTAssertFalse(app.staticTexts["Brand"].exists)
         XCTAssertTrue(badge.frame.minX > number.frame.midX)
-        attachScreenshot("card-number-hidden")
         XCTAssertFalse(app.staticTexts["4111 1111 1111 4242"].exists)
         let numberFrame = number.frame
         let badgeFrame = badge.frame
@@ -183,10 +161,9 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(reveal.frame.width, 44)
         XCTAssertGreaterThanOrEqual(reveal.frame.height, 44)
         reveal.tap()
-        XCTAssertTrue(app.staticTexts["4111 1111 1111 4242"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["4111 1111 1111 4242"], within: 5))
         XCTAssertFalse(app.staticTexts["4111111111114242"].exists)
         XCTAssertTrue(badge.label == expectedBrand)
-        attachScreenshot("card-number-revealed")
     }
 
     func testCardWithoutANumberShowsItsBrandRow() {
@@ -198,7 +175,6 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertFalse(app.buttons["Number"].exists)
         XCTAssertFalse(app.staticTexts["Number"].exists)
         XCTAssertFalse(app.staticTexts["card-brand-badge"].exists)
-        attachScreenshot("card-without-number-brand-row")
     }
 
     func testTappingTheNumberRowShowsTheCopiedBanner() {
@@ -206,44 +182,24 @@ final class iOSItemDetailTapTests: XCTestCase {
         let number = app.buttons["Number"]
         XCTAssertTrue(isPresent(number, within: 10))
         number.tap()
-        XCTAssertTrue(app.staticTexts["Card Number copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["Card Number copied"], within: 5))
     }
 
-    func testSecureNoteScreenshot() {
-        openItem("Fixture Note")
-        XCTAssertTrue(isPresent(app.staticTexts["Secure Note"], within: 10))
-        attachScreenshot("note")
-    }
-
-    func testLoginStatesNameAndTypeOnce() {
+    func testLoginSummaryShowsOneNameAndTypeWithoutDetails() {
         openItem("Fixture Login")
-        assertNameAndTypeOnce(name: "Fixture Login", type: "Login")
+        XCTAssertTrue(isPresent(app.buttons["Website"].firstMatch, within: 10))
+        assertSummary(name: "Fixture Login", type: "Login")
     }
 
-    func testCardStatesNameAndTypeOnce() {
+    func testCardSummaryShowsOneNameAndTypeWithoutDetails() {
         openItem("Fixture Card")
         XCTAssertTrue(isPresent(app.buttons["Number"], within: 10))
-        assertNameAndTypeOnce(name: "Fixture Card", type: "Card")
+        assertSummary(name: "Fixture Card", type: "Card")
     }
 
-    func testSecureNoteStatesNameAndTypeOnce() {
+    func testSecureNoteSummaryShowsOneNameAndTypeWithoutDetails() {
         openItem("Fixture Note")
-        assertNameAndTypeOnce(name: "Fixture Note", type: "Secure Note")
-    }
-
-    func testLoginShowsNoDetailsSection() {
-        openItem("Fixture Login")
-        assertNoDetailsSection(type: "Login")
-    }
-
-    func testCardShowsNoDetailsSection() {
-        openItem("Fixture Card")
-        assertNoDetailsSection(type: "Card")
-    }
-
-    func testSecureNoteShowsNoDetailsSection() {
-        openItem("Fixture Note")
-        assertNoDetailsSection(type: "Secure Note")
+        assertSummary(name: "Fixture Note", type: "Secure Note")
     }
 
     func testLoginWithDatesShowsUpdatedAndCreatedFootnote() {
@@ -257,7 +213,6 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertTrue(isPresent(created, within: 10))
         XCTAssertFalse(app.staticTexts["Details"].exists)
         XCTAssertFalse(app.otherElements["Details"].exists)
-        attachScreenshot("login-dates")
     }
 
     func testCardWithoutDatesShowsNoFootnote() {
@@ -270,15 +225,14 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Created'")).firstMatch.exists)
     }
 
-    private func assertNoDetailsSection(type: String) {
-        XCTAssertTrue(isPresent(app.staticTexts[type], within: 10))
+    private func assertSummary(name: String, type: String) {
+        assertNameAndTypeOnce(name: name, type: type)
         XCTAssertFalse(app.staticTexts["Details"].exists)
         XCTAssertFalse(app.otherElements["Details"].exists)
     }
 
     private func assertNameAndTypeOnce(name: String, type: String) {
         XCTAssertTrue(isPresent(app.staticTexts[type], within: 10))
-        XCTAssertGreaterThan(app.staticTexts.matching(identifier: name).count, 0)
         XCTAssertEqual(app.navigationBars[name].staticTexts.matching(identifier: name).count, 0)
         XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1)
         XCTAssertTrue(app.staticTexts[name].isHittable)
@@ -388,13 +342,13 @@ extension iOSItemDetailTapTests {
         XCTAssertEqual(second.frame.midY - first.frame.midY, 66, accuracy: 3)
         XCTAssertTrue(second.isHittable)
         second.tap()
-        XCTAssertTrue(app.staticTexts["URL copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["URL copied"], within: 5))
         let notes = app.buttons["Notes"]
         XCTAssertEqual(notes.frame.minX, first.frame.minX, accuracy: 1)
         XCTAssertGreaterThan(notes.frame.minY, second.frame.maxY)
         XCTAssertFalse(app.navigationBars[name].staticTexts[name].exists)
         app.swipeUp()
-        XCTAssertTrue(app.navigationBars[name].staticTexts[name].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.navigationBars[name].staticTexts[name], within: 10))
         XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1)
         let footer = date("Created and updated ")
         for _ in 0..<6 where !footer.isHittable {
@@ -411,26 +365,26 @@ extension iOSItemDetailTapTests {
         let password = passwords.element
         XCTAssertTrue(isPresent(password, within: 10))
         password.tap()
-        XCTAssertTrue(app.staticTexts["Password copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["Password copied"], within: 5))
         let rows = passwords.allElementsBoundByAccessibilityElement
         guard let row = gestureTarget(rows) else { return }
         let maskedAfterCopy = row.value as? String == "hidden"
         XCTAssertTrue(maskedAfterCopy)
         row.press(forDuration: 1)
         let show = app.buttons["Show in Large Type"]
-        XCTAssertTrue(show.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(show, within: 5))
         XCTAssertTrue(app.buttons["Copy"].exists)
         show.tap()
         let largeType = app.navigationBars["Password"]
-        XCTAssertTrue(largeType.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(largeType, within: 5))
         largeType.buttons["Done"].tap()
-        XCTAssertTrue(app.buttons["Reveal"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.buttons["Reveal"], within: 5))
         let maskedAfterDismissal = password.value as? String == "hidden"
         XCTAssertTrue(maskedAfterDismissal)
     }
 
     private func assertProtectedFieldsAreAbsent() {
-        XCTAssertTrue(app.secureTextFields["Master Password"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.secureTextFields["Master Password"], within: 10))
         assertNameAndTypeOnce(name: "Northwind", type: "Login")
         for name in ["Username", "Password", "Verification Code", "Website", "Reveal", "Hide", "Edit"] {
             XCTAssertFalse(app.buttons[name].exists)
@@ -449,7 +403,6 @@ extension iOSItemDetailTapTests {
 
     private func assertConfirmationButtons(destructive title: String) {
         let cancelCount = app.buttons.matching(identifier: "Cancel").count
-        XCTAssertGreaterThan(cancelCount, 0)
         XCTAssertEqual(cancelCount, 1)
         let cancel = app.buttons["Cancel"]
         let destructive = app.buttons[title]
@@ -462,9 +415,9 @@ extension iOSItemDetailTapTests {
     private func requestTrash() {
         app.navigationBars["Northwind"].buttons["More"].tap()
         let trash = app.buttons["Move to Trash"].firstMatch
-        XCTAssertTrue(trash.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(trash, within: 5))
         trash.tap()
-        XCTAssertTrue(app.staticTexts["You can restore it from Trash."].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["You can restore it from Trash."], within: 5))
         assertConfirmationButtons(destructive: "Move to Trash")
     }
 
@@ -479,14 +432,14 @@ extension iOSItemDetailTapTests {
         field.typeText("MasterPassword!2026")
         app.buttons["Unlock"].tap()
         let reveal = app.buttons["Reveal"]
-        XCTAssertTrue(reveal.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(reveal, within: 10))
         XCTAssertTrue(app.buttons["Verification Code"].exists)
         XCTAssertTrue(date("Created ").exists)
         XCTAssertTrue(app.buttons["Edit"].exists)
         reveal.tap()
-        XCTAssertTrue(app.staticTexts["vK9#mQ2$xL7!pR4&wZ8^nB3*"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["vK9#mQ2$xL7!pR4&wZ8^nB3*"], within: 5))
         app.navigationBars["Northwind"].buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["Vault"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.navigationBars["Vault"], within: 10))
         selectItem("Northwind")
         assertProtectedFieldsAreAbsent()
     }
@@ -496,11 +449,11 @@ extension iOSItemDetailTapTests {
         XCTAssertFalse(app.buttons["Move to Trash"].exists)
         requestTrash()
         app.buttons["Cancel"].tap()
-        XCTAssertTrue(app.navigationBars["Northwind"].buttons["Edit"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.navigationBars["Northwind"].buttons["Edit"], within: 5))
         XCTAssertFalse(app.staticTexts["In Trash"].exists)
         requestTrash()
         app.buttons["Move to Trash"].firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["In Trash"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.staticTexts["In Trash"], within: 10))
         XCTAssertTrue(date("Deleted ").exists)
         XCTAssertFalse(app.buttons["Edit"].exists)
         let more = app.navigationBars["Northwind"].buttons["More"]
@@ -508,13 +461,13 @@ extension iOSItemDetailTapTests {
         XCTAssertFalse(app.buttons["Move to Trash"].exists)
         app.buttons["Delete Permanently"].tap()
         let warning = app.staticTexts["This item will be permanently removed and cannot be recovered."]
-        XCTAssertTrue(warning.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(warning, within: 5))
         assertConfirmationButtons(destructive: "Delete Permanently")
         app.buttons["Cancel"].tap()
         XCTAssertTrue(app.staticTexts["In Trash"].exists)
         more.tap()
         app.buttons["Restore Item"].tap()
-        XCTAssertTrue(app.navigationBars["Northwind"].buttons["Edit"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.navigationBars["Northwind"].buttons["Edit"], within: 10))
         XCTAssertFalse(app.staticTexts["In Trash"].exists)
         XCTAssertFalse(date("Deleted ").exists)
     }

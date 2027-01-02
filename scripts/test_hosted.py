@@ -1123,11 +1123,11 @@ private extension iOSSelectedChipVisibleTests {
         self.assertNotIn("999999", output)
 
     def test_xctest_output_supplements_only_the_matching_case_and_preserves_exit(self):
-        name = "iOSItemDetailTapTests/testCardScreenshot()"
+        name = "iOSItemDetailTapTests/testCardSummaryShowsOneNameAndTypeWithoutDetails()"
         cases = self.tests[-1]["children"]
         case = next(item for item in cases if item["nodeIdentifier"] == name)
         case.update(result="Failed", durationInSeconds=-1)
-        identifier = "-[RealCoffeeiOSUITests.iOSItemDetailTapTests testCardScreenshot]"
+        identifier = "-[RealCoffeeiOSUITests.iOSItemDetailTapTests testCardSummaryShowsOneNameAndTypeWithoutDetails]"
         console = (
             "/Users/private/Other.swift:2: error: -[private testOther] : Timed out\n"
             f"/Users/private/iOSItemDetailTapTests.swift:17: error: {identifier} : XCTAssertTrue failed - private\n"

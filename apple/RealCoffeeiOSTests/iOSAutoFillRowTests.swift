@@ -41,14 +41,14 @@ final class iOSAutoFillRowTests: XCTestCase {
         try await settle(window)
         XCTAssertTrue(helper.hasCheckedStatus)
         XCTAssertTrue(helper.isEnabled)
-        try measure(form, state: "enabled", rows: 3, capture: true)
+        try measure(form, state: "enabled", rows: 3, checkBounds: true)
 
         continuation.yield(false)
         await helper.refreshStatus()
         try await settle(window)
         XCTAssertFalse(helper.isEnabled)
         XCTAssertTrue(helper.canRequestTurnOn)
-        try measure(form, state: "disabled", rows: 4, capture: true)
+        try measure(form, state: "disabled", rows: 4, checkBounds: true)
 
         let unavailable = AutoFillSettingsHelper(
             fetchIsEnabled: { false },
@@ -107,7 +107,7 @@ final class iOSAutoFillRowTests: XCTestCase {
     }
 
     @MainActor
-    private func measure(_ form: UICollectionView, state: String, rows: Int, capture: Bool = false) throws {
+    private func measure(_ form: UICollectionView, state: String, rows: Int, checkBounds: Bool = false) throws {
         let sections = (0..<form.numberOfSections).filter { form.numberOfItems(inSection: $0) > 0 }
         let section = try XCTUnwrap(sections.dropLast().last)
         let count = form.numberOfItems(inSection: section)
@@ -119,9 +119,10 @@ final class iOSAutoFillRowTests: XCTestCase {
         let gaps = zip(frames, frames.dropFirst()).map { Int(($1.minY - $0.maxY).rounded()) }
         print("AutoFill \(state) heights=\(heights) gaps=\(gaps)")
         let last = try XCTUnwrap(frames.last)
-        if capture {
+        if checkBounds {
             let rect = frames.reduce(CGRect.null) { $0.union($1) }
             XCTAssertTrue(form.bounds.contains(rect))
+            #if AUTOFILL_ROW_REVIEW
             let image = UIGraphicsImageRenderer(bounds: rect).image { _ in
                 XCTAssertTrue(form.drawHierarchy(in: form.bounds, afterScreenUpdates: true))
             }
@@ -129,6 +130,7 @@ final class iOSAutoFillRowTests: XCTestCase {
             attachment.name = "autofill-\(state)"
             attachment.lifetime = .keepAlways
             add(attachment)
+            #endif
         }
         XCTAssertEqual(count, rows)
         XCTAssertGreaterThanOrEqual(last.height, 44)
