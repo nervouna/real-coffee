@@ -14,6 +14,7 @@ final class AutoFillSettingsHelper {
     private(set) var isOpeningSettings: Bool = false
     private(set) var lastErrorMessage: String?
 
+    @ObservationIgnored private var latestRefresh = UUID()
     private let fetchIsEnabled: @Sendable () async -> Bool
     private let requestTurnOn: (@Sendable () async -> Bool)?
     private let openCredentialSettings: @Sendable () async throws -> Void
@@ -40,12 +41,18 @@ final class AutoFillSettingsHelper {
     }
 
     func refreshStatus() async {
+        await refreshStatus(didEnable: false)
+    }
+
+    private func refreshStatus(didEnable: Bool) async {
+        let request = UUID()
+        latestRefresh = request
         isRefreshing = true
-        defer {
-            isRefreshing = false
-            hasCheckedStatus = true
-        }
-        isEnabled = await fetchIsEnabled()
+        let enabled = await fetchIsEnabled()
+        guard latestRefresh == request else { return }
+        isEnabled = enabled || didEnable
+        isRefreshing = false
+        hasCheckedStatus = true
     }
 
     @discardableResult
@@ -58,10 +65,7 @@ final class AutoFillSettingsHelper {
         defer { isRequestingTurnOn = false }
 
         let didEnable = await requestTurnOn()
-        await refreshStatus()
-        if didEnable {
-            isEnabled = true
-        }
+        await refreshStatus(didEnable: didEnable)
         return isEnabled
     }
 

@@ -70,10 +70,11 @@ final class iOSAutoFillRowTests: XCTestCase {
     ) async throws -> UICollectionView {
         let settings = iOSSettingsView(
             store: harness.store,
-            splitViewModel: VaultSplitViewModel(),
+            splitViewModel: VaultSplitViewModel(userDefaults: harness.userDefaults),
             lifecycleCoordinator: iOSAppLifecycleCoordinator(store: harness.store, userDefaults: harness.userDefaults),
             clipboardBanner: ClipboardBannerController(),
-            autoFillHelper: helper
+            autoFillHelper: helper,
+            initialPage: .autoFill
         )
         window.rootViewController = UIHostingController(rootView: settings)
         window.isHidden = false
@@ -92,8 +93,9 @@ final class iOSAutoFillRowTests: XCTestCase {
 
     @MainActor
     private func collection(in view: UIView) -> UICollectionView? {
-        if let list = view as? UICollectionView { return list }
-        for child in view.subviews {
+        guard !view.isHidden, view.alpha > 0 else { return nil }
+        if let list = view as? UICollectionView, list.bounds.height > 300 { return list }
+        for child in view.subviews.reversed() {
             if let list = collection(in: child) { return list }
         }
         return nil
@@ -109,7 +111,8 @@ final class iOSAutoFillRowTests: XCTestCase {
     @MainActor
     private func measure(_ form: UICollectionView, state: String, rows: Int, capture: Bool = false) throws {
         let sections = (0..<form.numberOfSections).filter { form.numberOfItems(inSection: $0) > 0 }
-        let section = try XCTUnwrap(sections.dropLast().last)
+        XCTAssertEqual(sections.count, 1)
+        let section = try XCTUnwrap(sections.first)
         let count = form.numberOfItems(inSection: section)
         let frames = try (0..<count).map { item in
             let path = IndexPath(item: item, section: section)
@@ -139,6 +142,85 @@ final class iOSAutoFillRowTests: XCTestCase {
         }
         for (upper, lower) in zip(frames, frames.dropFirst()) {
             XCTAssertEqual(upper.maxY, lower.minY, accuracy: 1)
+        }
+    }
+}
+
+extension iOSAutoFillRowTests {
+    @MainActor
+    func testSettingsRowsAndStatusSummaryAtNarrowWidthAndLargerText() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        harness.engine.storedLastSyncAtMs = 1_765_000_000_000
+        _ = try await harness.store.signIn(
+            baseUrl: "https://vault.invalid", email: "a@example.invalid", masterPassword: UUID().uuidString
+        )
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = UIWindow(windowScene: try XCTUnwrap(scenes.first))
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        let cases: [(iOSSettingsView.Page?, [Int])] = [
+            (nil, [5, 1, 1]), (.account, [7]), (.security, [3]), (.vault, [2]), (.clipboard, [3]), (.autoFill, [4]),
+        ]
+        var normalSummary: CGFloat?
+        for size in [UIContentSizeCategory.large, .accessibilityLarge] {
+            window.traitOverrides.preferredContentSizeCategory = size
+            for (page, expected) in cases {
+                let helper = AutoFillSettingsHelper(
+                    fetchIsEnabled: { false }, requestTurnOn: { false }, openCredentialSettings: {}
+                )
+                let content = iOSSettingsView(
+                    store: harness.store, splitViewModel: VaultSplitViewModel(userDefaults: harness.userDefaults),
+                    lifecycleCoordinator: iOSAppLifecycleCoordinator(store: harness.store, userDefaults: harness.userDefaults),
+                    clipboardBanner: ClipboardBannerController(), autoFillHelper: helper, initialPage: page
+                )
+                let root = UIViewController()
+                window.rootViewController = root
+                let host = UIHostingController(rootView: content)
+                host.traitOverrides.horizontalSizeClass = .compact
+                root.addChild(host)
+                host.view.frame = CGRect(x: 0, y: 0, width: 320, height: 568)
+                root.view.addSubview(host.view)
+                host.didMove(toParent: root)
+                window.isHidden = false
+                try await settle(window)
+                let form = try XCTUnwrap(collection(in: host.view))
+                XCTAssertTrue(helper.hasCheckedStatus)
+                XCTAssertFalse(helper.isEnabled)
+                XCTAssertEqual(form.traitCollection.preferredContentSizeCategory, size)
+                XCTAssertEqual(form.bounds.width, 320, accuracy: 1)
+                let sections = (0..<form.numberOfSections).filter { form.numberOfItems(inSection: $0) > 0 }
+                XCTAssertEqual(sections.map { form.numberOfItems(inSection: $0) }, expected, page?.rawValue ?? "Settings")
+                @MainActor func visible(_ row: UICollectionViewCell) -> Bool {
+                    form.bounds.inset(by: form.adjustedContentInset).insetBy(dx: -1, dy: -1).contains(row.frame)
+                }
+                var frames = [CGRect]()
+                for section in sections {
+                    for item in 0..<form.numberOfItems(inSection: section) {
+                        let path = IndexPath(item: item, section: section)
+                        if form.cellForItem(at: path).map({ visible($0) }) != true {
+                            form.scrollToItem(at: path, at: .centeredVertically, animated: false)
+                            try await settle(window)
+                        }
+                        let row = try XCTUnwrap(form.cellForItem(at: path))
+                        XCTAssertTrue(visible(row))
+                        XCTAssertGreaterThanOrEqual(row.frame.height, 44)
+                        if let previous = frames.last { XCTAssertLessThanOrEqual(previous.maxY, row.frame.minY) }
+                        frames.append(row.frame)
+                    }
+                }
+                if page == nil {
+                    let summary = try XCTUnwrap(frames.dropFirst(4).first)
+                    if size == .large {
+                        normalSummary = summary.height
+                    } else {
+                        XCTAssertGreaterThan(summary.height, try XCTUnwrap(normalSummary))
+                        XCTAssertGreaterThan(summary.height, try XCTUnwrap(frames.first).height)
+                    }
+                }
+            }
         }
     }
 }
