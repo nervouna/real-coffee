@@ -5,7 +5,6 @@ struct iOSGeneratorView: View {
     @Bindable var store: VaultStore
     var clipboardBanner: ClipboardBannerController?
     @State private var viewModel: GeneratorViewModel
-    @ScaledMetric(relativeTo: .title3) private var outputFontSize = iOSLayout.generatorOutputFontSize
     var onInsert: ((String) -> Void)?
     @Environment(\.dismiss) private var dismiss
 
@@ -23,19 +22,6 @@ struct iOSGeneratorView: View {
         _viewModel = State(initialValue: model)
     }
 
-    private var longestValueLength: Int {
-        switch viewModel.mode {
-        case .password:
-            return GeneratorViewModel.lengthRange.upperBound
-        case .passphrase:
-            let words = GeneratorViewModel.wordCountRange.upperBound
-            let longestWordLength = 9
-            let separators = words - 1
-            let extraDigit = 1
-            return words * longestWordLength + separators + extraDigit
-        }
-    }
-
     var body: some View {
         NavigationStack {
             VStack(spacing: iOSLayout.generatorSectionGap) {
@@ -48,8 +34,10 @@ struct iOSGeneratorView: View {
                 .padding(.horizontal)
                 .onChange(of: viewModel.mode) { _, _ in viewModel.regenerate() }
 
-                outputCard
-                    .padding(.horizontal)
+                GeneratorOutputCard(
+                    store: store, viewModel: viewModel, clipboardBanner: clipboardBanner, onInsert: insertion
+                )
+                .padding(.horizontal)
 
                 Form {
                     if let errorMessage = viewModel.errorMessage {
@@ -81,67 +69,12 @@ struct iOSGeneratorView: View {
         }
     }
 
-    private var outputCard: some View {
-        VStack(alignment: .leading, spacing: iOSLayout.generatorContentGap) {
-            HStack {
-                Text("Generated Output")
-                Spacer()
-                if let assessment = viewModel.assessment {
-                    Text("\(viewModel.generatedValue.count) characters")
-                    StrengthBadge(strength: assessment.strength)
-                }
-            }
-            .font(iOSLayout.statusCaption)
-            .foregroundStyle(.secondary)
-
-            GeneratorOutputText(
-                value: viewModel.generatedValue,
-                reservedLength: longestValueLength,
-                font: .monospacedSystemFont(ofSize: outputFontSize, weight: .regular)
-            )
-            .fixedSize(horizontal: false, vertical: true)
-
-            HStack {
-                Button {
-                    viewModel.regenerate()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: iOSLayout.minimumControlHeight, height: iOSLayout.minimumControlHeight)
-                }
-                .accessibilityLabel("Regenerate")
-
-                Spacer()
-
-                Button {
-                    if let clipboardBanner {
-                        clipboardBanner.copySensitive(
-                            viewModel.generatedValue,
-                            label: viewModel.mode.title,
-                            store: store
-                        )
-                    } else {
-                        viewModel.copy(using: store)
-                    }
-                } label: {
-                    Label("Copy \(viewModel.mode.title)", systemImage: "doc.on.doc")
-                }
-                .disabled(viewModel.generatedValue.isEmpty)
-
-                if let onInsert {
-                    Button("Use Password") {
-                        onInsert(viewModel.generatedValue)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                }
-            }
+    private var insertion: ((String) -> Void)? {
+        guard let onInsert else { return nil }
+        return { value in
+            onInsert(value)
+            dismiss()
         }
-        .padding(.horizontal, iOSLayout.contentInset)
-        .padding(.vertical, iOSLayout.controlGap)
-        .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: iOSLayout.generatorOutputRadius)
-        )
     }
 
     private var passwordControls: some View {
@@ -151,11 +84,11 @@ struct iOSGeneratorView: View {
                 value: Binding(get: { viewModel.length }, set: { viewModel.setPasswordLength($0) }),
                 range: GeneratorViewModel.lengthRange
             )
-            classRow("Uppercase (A-Z)", group: .uppercase)
-            classRow("Lowercase (a-z)", group: .lowercase)
-            classRow("Digits (0-9)", group: .digits)
-            classRow("Symbols (!@#$%^&*)", group: .symbols)
-            Toggle("Exclude ambiguous (0, O, 1, l, I)", isOn: $viewModel.excludeAmbiguous)
+            classRow("Uppercase", group: .uppercase)
+            classRow("Lowercase", group: .lowercase)
+            classRow("Digits", group: .digits)
+            classRow("Symbols", group: .symbols)
+            Toggle("Exclude ambiguous", isOn: $viewModel.excludeAmbiguous)
         }
         .onChange(of: viewModel.passwordOptions()) { _, _ in viewModel.regenerate() }
     }
@@ -193,7 +126,9 @@ struct iOSGeneratorView: View {
                 Text(title)
                     .foregroundStyle(count == 0 ? .secondary : .primary)
             }
+            .accessibilityLabel(Text(title))
             .accessibilityValue(state)
+            .accessibilityIdentifier("generator\(title)Stepper")
             Text(state)
                 .font(iOSLayout.statusCaption.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -221,13 +156,80 @@ struct iOSGeneratorView: View {
     }
 }
 
+struct GeneratorOutputCard: View {
+    let store: VaultStore
+    let viewModel: GeneratorViewModel
+    let clipboardBanner: ClipboardBannerController?
+    let onInsert: ((String) -> Void)?
+    @ScaledMetric(relativeTo: .title3) private var outputFontSize = iOSLayout.generatorOutputFontSize
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: iOSLayout.generatorContentGap) {
+            GeneratorOutputText(
+                value: viewModel.generatedValue,
+                mode: viewModel.mode,
+                font: .monospacedSystemFont(ofSize: outputFontSize, weight: .regular)
+            )
+            .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: iOSLayout.controlGap) {
+                if let assessment = viewModel.assessment {
+                    StrengthBadge(strength: assessment.strength)
+                }
+                Spacer()
+                Button(action: viewModel.regenerate) {
+                    Image(systemName: "arrow.clockwise")
+                        .frame(width: iOSLayout.minimumControlHeight, height: iOSLayout.minimumControlHeight)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Regenerate")
+
+                Button(action: copy) {
+                    Label("Copy \(viewModel.mode.title)", systemImage: "doc.on.doc")
+                        .labelStyle(.iconOnly)
+                        .frame(width: iOSLayout.minimumControlHeight, height: iOSLayout.minimumControlHeight)
+                        .contentShape(Rectangle())
+                }
+                .disabled(viewModel.generatedValue.isEmpty)
+            }
+
+            if onInsert != nil {
+                Button(action: insert) {
+                    Text("Use Password")
+                        .fontWeight(.semibold)
+                        .frame(maxWidth: .infinity, minHeight: iOSLayout.minimumControlHeight)
+                        .contentShape(Rectangle())
+                }
+            }
+        }
+        .padding(.horizontal, iOSLayout.contentInset)
+        .padding(.vertical, iOSLayout.controlGap)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: iOSLayout.generatorOutputRadius)
+        )
+    }
+
+    func insert() {
+        onInsert?(viewModel.generatedValue)
+    }
+
+    func copy() {
+        if let clipboardBanner {
+            clipboardBanner.copySensitive(viewModel.generatedValue, label: viewModel.mode.title, store: store)
+        } else {
+            viewModel.copy(using: store)
+        }
+    }
+}
+
 private struct GeneratorOutputText: UIViewRepresentable {
     let value: String
-    let reservedLength: Int
+    let mode: GeneratorViewModel.Mode
     let font: UIFont
 
     func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
+        let view = UITextView(usingTextLayoutManager: false)
         view.isEditable = false
         view.isSelectable = true
         view.isScrollEnabled = false
@@ -246,18 +248,37 @@ private struct GeneratorOutputText: UIViewRepresentable {
                 string: value,
                 attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph]
             )
+            view.accessibilityValue = value
         }
         if view.font != font {
             view.font = font
             view.invalidateIntrinsicContentSize()
         }
+        let limit = mode == .password ? 1 : 0
+        if view.textContainer.maximumNumberOfLines != limit {
+            view.textContainer.maximumNumberOfLines = limit
+            view.invalidateIntrinsicContentSize()
+        }
+        let lineBreak: NSLineBreakMode = mode == .password ? .byTruncatingMiddle : .byCharWrapping
+        if view.textContainer.lineBreakMode != lineBreak {
+            view.textContainer.lineBreakMode = lineBreak
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite else { return nil }
+        let lineHeight = ceil(font.lineHeight)
+        if mode == .password {
+            return CGSize(width: width, height: lineHeight)
+        }
+        let words = GeneratorViewModel.wordCountRange.upperBound
+        let longestWordLength = 9
+        let separators = words - 1
+        let extraDigit = 1
+        let reservedLength = words * longestWordLength + separators + extraDigit
         let characterWidth = ("W" as NSString).size(withAttributes: [.font: font]).width
         let columns = max(1, floor((width - iOSLayout.generatorWrapAllowance) / characterWidth))
         let lines = ceil(CGFloat(reservedLength) / columns)
-        return CGSize(width: width, height: lines * ceil(font.lineHeight))
+        return CGSize(width: width, height: lines * lineHeight)
     }
 }

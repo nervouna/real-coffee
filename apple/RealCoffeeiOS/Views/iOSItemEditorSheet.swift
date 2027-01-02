@@ -267,6 +267,7 @@ struct iOSItemEditorSheet: View {
                 } label: {
                     Image(systemName: "wand.and.stars")
                 }
+                .accessibilityLabel("Generate Password")
                 .buttonStyle(.borderless)
             }
             TextField("TOTP Secret or otpauth:// URI", text: $viewModel.loginTotp)
@@ -315,6 +316,7 @@ struct iOSItemEditorSheet: View {
                 } label: {
                     Image(systemName: "wand.and.stars")
                 }
+                .accessibilityLabel("Generate Password")
                 .buttonStyle(.borderless)
             }
             TextField("Key ID", text: $viewModel.loginUsername)

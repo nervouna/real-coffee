@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 final class iOSGeneratorStableLayoutTests: XCTestCase {
@@ -159,7 +160,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         var passwordSegments = [any XCUIElementSnapshot]()
         var sliders = [any XCUIElementSnapshot]()
         var numbers = [any XCUIElementSnapshot]()
-        var headers = [any XCUIElementSnapshot]()
+        var obsoleteLabels = [any XCUIElementSnapshot]()
+        var strengths = [any XCUIElementSnapshot]()
+        var copies = [any XCUIElementSnapshot]()
         var outputs = [any XCUIElementSnapshot]()
         var buttons = [any XCUIElementSnapshot]()
 
@@ -183,8 +186,12 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
                     sliders.append(element)
                 case .staticText where element.identifier == Setting.length.number || element.identifier == Setting.words.number:
                     numbers.append(element)
-                case .staticText where Self.matches(element, "Generated Output"):
-                    headers.append(element)
+                case .staticText where Self.matches(element, "Generated Output") || element.label.hasSuffix(" characters"):
+                    obsoleteLabels.append(element)
+                case .staticText where ["Very Weak", "Weak", "Fair", "Strong", "Very Strong"].contains(element.label):
+                    strengths.append(element)
+                case .button where Self.matches(element, "Copy Password") || Self.matches(element, "Copy Passphrase"):
+                    copies.append(element)
                 case .textView where element.identifier == "generatorOutput":
                     outputs.append(element)
                 case .button where Self.matches(element, "Regenerate"):
@@ -204,16 +211,31 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     @MainActor
     private struct GeneratedOutput {
         let appFrame: CGRect
-        let header: CGFloat
+        let frame: CGRect
+        let copyButton: any XCUIElementSnapshot
         let value: String
         let regenerateButton: any XCUIElementSnapshot
 
         init(_ snapshot: GeneratorSnapshot) throws {
             appFrame = snapshot.frame
-            header = try snapshot.single(snapshot.headers, "Generated Output").frame.minY
+            XCTAssertTrue(snapshot.obsoleteLabels.isEmpty)
             let output = try snapshot.single(snapshot.outputs, "generatorOutput")
+            frame = output.frame
             value = try XCTUnwrap(output.value as? String)
             regenerateButton = try snapshot.single(snapshot.buttons, "Regenerate")
+            copyButton = try snapshot.single(snapshot.copies, "Copy")
+            let badge = try snapshot.single(snapshot.strengths, "Strength")
+            XCTAssertFalse(frame.isEmpty)
+            XCTAssertTrue(appFrame.contains(frame))
+            for control in [regenerateButton, copyButton, badge] {
+                XCTAssertFalse(control.frame.isEmpty)
+                XCTAssertTrue(appFrame.contains(control.frame))
+                XCTAssertGreaterThanOrEqual(control.frame.minY, frame.maxY)
+            }
+            XCTAssertLessThanOrEqual(badge.frame.maxX, regenerateButton.frame.minX)
+            XCTAssertLessThanOrEqual(regenerateButton.frame.maxX, copyButton.frame.minX)
+            XCTAssertEqual(copyButton.frame.width, 44, accuracy: 0.5)
+            XCTAssertTrue(copyButton.isEnabled)
         }
 
         func coordinateOffset(x: CGFloat, y: CGFloat) -> CGVector {
@@ -272,13 +294,25 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             switch setting {
             case .length:
                 XCTAssertEqual(output.value.count, measured)
+                XCTAssertEqual(output.copyButton.label, "Copy Password")
+                let font = UIFont.monospacedSystemFont(ofSize: 20, weight: .regular)
+                XCTAssertEqual(output.frame.height, ceil(font.lineHeight), accuracy: 0.5)
             case .words:
+                XCTAssertEqual(output.copyButton.label, "Copy Passphrase")
                 XCTAssertEqual(output.value.split(separator: "_").count, measured)
             }
         }
 
         var offsets: (slider: CGFloat, number: CGFloat, height: CGFloat) {
-            (slider.minY - output.header, number.minY - output.header, slider.height)
+            (slider.minY - output.frame.minY, number.minY - output.frame.minY, slider.height)
+        }
+
+        func assertPinned(to original: SliderLayout) {
+            XCTAssertEqual(output.frame, original.output.frame)
+            XCTAssertEqual(output.regenerateButton.frame, original.output.regenerateButton.frame)
+            XCTAssertEqual(output.copyButton.frame, original.output.copyButton.frame)
+            XCTAssertEqual(slider.minY, original.slider.minY, accuracy: 0.5)
+            XCTAssertEqual(number.minY, original.number.minY, accuracy: 0.5)
         }
 
         func moveSlider(in app: XCUIApplication, to target: Int, gesture: Gesture, scenario: EndpointCase) {
@@ -383,10 +417,12 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         let initial = try controls(.length)
         recordPhase("length minimum")
         let minimum = try setEndpoint(8, from: initial, scenario: .length)
+        minimum.assertPinned(to: initial)
         let short = minimum.offsets
 
         recordPhase("length maximum")
         var layout = try setEndpoint(128, from: minimum, scenario: .length)
+        layout.assertPinned(to: minimum)
         let long = layout.offsets
         XCTAssertEqual(long.slider, short.slider, accuracy: 0.5)
         XCTAssertEqual(long.number, short.number, accuracy: 0.5)
@@ -399,6 +435,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             let snapshot = try regenerate(button, from: layout.output)
             layout = try SliderLayout(snapshot, setting: .length)
             XCTAssertEqual(layout.value, 128)
+            layout.assertPinned(to: minimum)
             let changed = layout.output.value != previous
             XCTAssertTrue(changed, "regeneration \(attempt)")
             let after = layout.offsets
@@ -413,11 +450,13 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
     func testPassphraseControlsStayPutAcrossRegenerations() throws {
         try launchGenerator("passphrase controls")
         let initial = try controls(.words)
-        let header = initial.output.header
+        let header = initial.output.frame.minY
         let rest = initial.slider.minY - header
         let minimum = try setEndpoint(3, from: initial, scenario: .passphrase)
+        minimum.assertPinned(to: initial)
         XCTAssertEqual(minimum.slider.minY - header, rest, accuracy: 0.5)
         var layout = try setEndpoint(20, from: minimum, scenario: .passphrase)
+        layout.assertPinned(to: initial)
         XCTAssertEqual(layout.slider.minY - header, rest, accuracy: 0.5)
         let button = try boundButton(app.buttons.matching(identifier: "Regenerate"))
         for attempt in 1...20 {
@@ -426,6 +465,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             let snapshot = try regenerate(button, from: layout.output)
             layout = try SliderLayout(snapshot, setting: .words)
             XCTAssertEqual(layout.value, 20)
+            layout.assertPinned(to: initial)
             let changed = layout.output.value != previous
             XCTAssertTrue(changed, "regeneration \(attempt)")
             let after = layout.slider.minY - header
@@ -452,7 +492,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         recordPhase("slider discover")
         let initial = try controls(.length)
         recordPhase("slider initial-adjustment")
-        let restY = try setEndpoint(8, from: initial, scenario: .slider).slider.minY
+        let minimum = try setEndpoint(8, from: initial, scenario: .slider)
+        minimum.assertPinned(to: initial)
+        let restY = minimum.slider.minY
         recordPhase("slider minimum-ready")
         let slider = app.sliders[Setting.length.slider]
         var intermediateLengths = Set<Int>()
@@ -466,6 +508,7 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             if position > 0 && position < 1 {
                 intermediateLengths.insert(layout.value)
             }
+            layout.assertPinned(to: minimum)
             XCTAssertEqual(layout.slider.minY, restY, accuracy: 0.5)
         }
         XCTAssertGreaterThan(intermediateLengths.count, 1)
@@ -480,7 +523,21 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         XCTAssertTrue(app.tabBars.buttons["Generator"].isSelected)
         XCTAssertEqual(app.steppers.count, 4)
         XCTAssertEqual(app.sliders.count, 1)
-        XCTAssertTrue(app.switches["Exclude ambiguous (0, O, 1, l, I)"].isHittable)
+        XCTAssertTrue(app.switches["Exclude ambiguous"].isHittable)
+        for title in ["Uppercase", "Lowercase", "Digits", "Symbols"] {
+            let control = app.steppers["generator\(title)Stepper"]
+            XCTAssertEqual(control.label, title)
+            XCTAssertEqual(control.value as? String, "At least 1")
+        }
+        let uppercase = app.steppers["generatorUppercaseStepper"]
+        for (action, state) in [
+            ("Decrement", "Off"), ("Increment", "At least 1"), ("Increment", "At least 2"), ("Decrement", "At least 1"),
+        ] {
+            let button = uppercase.buttons[action]
+            XCTAssertTrue(button.isHittable)
+            button.tap()
+            XCTAssertEqual(uppercase.value as? String, state)
+        }
         assertPinned(copy: "Copy Password", option: app.steppers.firstMatch)
         app.segmentedControls.buttons["Passphrase"].tap()
         let capitalize = app.switches["Capitalize words"]
