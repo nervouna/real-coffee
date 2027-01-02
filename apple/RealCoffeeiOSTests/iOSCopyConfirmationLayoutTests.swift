@@ -61,6 +61,7 @@ final class iOSCopyConfirmationLayoutTests: XCTestCase {
         let root = UIViewController()
         window.rootViewController = root
         window.isHidden = false
+        root.view.layoutIfNeeded()
         for width: CGFloat in [320, 834] {
             let normal = try await reservedHeight(width: width, size: .large, store: harness.store, root: root)
             let large = try await reservedHeight(width: width, size: .accessibility2, store: harness.store, root: root)
@@ -76,20 +77,25 @@ final class iOSCopyConfirmationLayoutTests: XCTestCase {
         defer { banner.dismiss() }
         let bottom: CGFloat = width == 320 ? 34 : 20
         let height: CGFloat = 640
+        let baseline = CGSize(width: width, height: height - bottom)
         var available = CGSize.zero
         let content = Color.clear
-            .onGeometryChange(for: CGSize.self) { proxy in
-                CGSize(width: proxy.size.width, height: proxy.size.height - proxy.safeAreaInsets.bottom)
-            } action: { frame in
-                available = frame
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Color.clear.frame(height: 1)
+                    .onGeometryChange(for: CGSize.self) { proxy in
+                        let edge = proxy.frame(in: .named("confirmationHost"))
+                        return CGSize(width: edge.width, height: edge.maxY)
+                    } action: { frame in
+                        available = frame
+                    }
             }
             .modifier(ClipboardCountdownBanner(store: store, controller: banner))
-            .safeAreaPadding(.bottom, bottom)
+            .coordinateSpace(name: "confirmationHost")
             .dynamicTypeSize(size)
         let host = UIHostingController(rootView: content)
-        host.safeAreaRegions = []
         root.addChild(host)
-        host.view.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        host.additionalSafeAreaInsets.bottom = bottom
+        host.view.frame = CGRect(x: 0, y: root.view.safeAreaInsets.top, width: width, height: height)
         root.view.addSubview(host.view)
         host.didMove(toParent: root)
         defer {
@@ -97,29 +103,41 @@ final class iOSCopyConfirmationLayoutTests: XCTestCase {
             host.view.removeFromSuperview()
             host.removeFromParent()
         }
-        try await waitUntil { available == CGSize(width: width, height: height - bottom) }
+        @MainActor
+        func measurement() -> String {
+            "Width \(width), size \(size), bottom \(host.view.safeAreaInsets.bottom), safe edge \(available)"
+        }
+        try await waitUntil(detail: measurement()) {
+            host.view.safeAreaInsets.bottom == bottom && available == baseline
+        }
         store.clipboardClearTimeoutSeconds = 30
         banner.showSensitiveCopy(label: "Card Number", store: store, now: .now)
         let minimum = iOSLayout.minimumControlHeight + iOSLayout.bannerInsets.top
             + iOSLayout.bannerInsets.bottom + iOSLayout.controlGap
-        try await waitUntil { available.height <= height - bottom - minimum }
+        try await waitUntil(detail: measurement()) {
+            available.width == width && available.height > 0 && available.height <= baseline.height - minimum
+        }
         try await Task.sleep(for: .milliseconds(300))
-        XCTAssertGreaterThan(available.height, 0)
-        let reserved = height - bottom - available.height
-        XCTAssertGreaterThanOrEqual(reserved, minimum)
+        XCTAssertEqual(available.width, width, measurement())
+        XCTAssertGreaterThan(available.height, 0, measurement())
+        let reserved = baseline.height - available.height
+        XCTAssertGreaterThanOrEqual(reserved, minimum, measurement())
         banner.dismiss()
-        try await waitUntil { available == CGSize(width: width, height: height - bottom) }
+        try await waitUntil(detail: measurement()) {
+            host.view.safeAreaInsets.bottom == bottom && available == baseline
+        }
         return reserved
     }
 
     @MainActor
     private func waitUntil(
+        detail: @autoclosure () -> String = "",
         file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool
     ) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while !condition() {
             guard ContinuousClock.now < deadline else {
-                XCTFail("Clipboard confirmation did not reach the expected state", file: file, line: line)
+                XCTFail("Clipboard confirmation did not reach the expected state. \(detail())", file: file, line: line)
                 throw CancellationError()
             }
             try await Task.sleep(for: .milliseconds(30))

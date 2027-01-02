@@ -367,6 +367,7 @@ extension iOSItemDetailTapTests {
 
     func testLongHeadingAndNotesScrollWithoutEmptySignInOrWebsiteRows() {
         let name = "Northwind design and engineering shared services in Singapore"
+        app.launchArguments.append("-rcLongCopyTimer")
         openItem(name, fixture: "long")
         assertNameAndTypeOnce(name: name, type: "Login")
         let heading = app.staticTexts[name]
@@ -382,27 +383,48 @@ extension iOSItemDetailTapTests {
         XCTAssertEqual(websites.count, 2)
         let first = websites.element(boundBy: 0)
         let second = websites.element(boundBy: 1)
-        XCTAssertEqual(first.value as? String, "https://northwind.example")
-        XCTAssertEqual(second.value as? String, "ssh://build.example.com")
+        XCTAssertTrue(first.value as? String == "https://northwind.example", detailLocation())
+        XCTAssertTrue(second.value as? String == "ssh://build.example.com", detailLocation())
         XCTAssertEqual(first.frame.minY - app.staticTexts["Login"].frame.maxY, 27, accuracy: 5)
         XCTAssertEqual(second.frame.midY - first.frame.midY, 66, accuracy: 3)
-        XCTAssertTrue(second.isHittable)
+        XCTAssertTrue(second.isHittable, detailLocation())
         second.tap()
-        XCTAssertTrue(app.staticTexts["URL copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["URL copied"], within: 5), detailLocation())
+        let confirmation = app.otherElements["clipboardConfirmation"]
+        XCTAssertTrue(confirmation.exists, detailLocation())
         let notes = app.buttons["Notes"]
-        XCTAssertEqual(notes.frame.minX, first.frame.minX, accuracy: 1)
-        XCTAssertGreaterThan(notes.frame.minY, second.frame.maxY)
-        XCTAssertFalse(app.navigationBars[name].staticTexts[name].exists)
-        app.swipeUp()
-        XCTAssertTrue(app.navigationBars[name].staticTexts[name].waitForExistence(timeout: 10))
-        XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1)
+        let initial = notes.frame
+        XCTAssertEqual(initial.minX, first.frame.minX, accuracy: 1, detailLocation())
+        XCTAssertGreaterThan(initial.minY, second.frame.maxY, detailLocation())
+        let bar = app.navigationBars[name]
+        let title = bar.staticTexts[name]
+        XCTAssertFalse(title.exists, detailLocation())
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let bounds = app.frame
+        let x = initial.midX - bounds.minX
+        let start = origin.withOffset(CGVector(dx: x, dy: confirmation.frame.minY - bounds.minY - 64))
+        let end = origin.withOffset(CGVector(dx: x, dy: bar.frame.maxY - bounds.minY + 24))
+        XCTAssertGreaterThan(start.screenPoint.y - end.screenPoint.y, heading.frame.maxY - bounds.minY, detailLocation())
+        func scrollNotes() {
+            XCTAssertTrue(notes.frame.contains(start.screenPoint), detailLocation())
+            XCTAssertLessThan(start.screenPoint.y, confirmation.frame.minY, detailLocation())
+            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.1)
+        }
+        scrollNotes()
+        XCTAssertLessThan(notes.frame.minY, initial.minY, detailLocation())
+        XCTAssertTrue(isPresent(title, within: 10), detailLocation())
+        XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1, detailLocation())
         let footer = date("Created and updated ")
         for _ in 0..<6 where !footer.isHittable {
-            app.swipeUp()
+            scrollNotes()
         }
-        XCTAssertTrue(footer.isHittable)
-        XCTAssertEqual(footer.frame.minX, notes.frame.minX, accuracy: 1)
-        XCTAssertEqual(footer.frame.minY - notes.frame.maxY, 21, accuracy: 3)
+        XCTAssertTrue(footer.isHittable, detailLocation())
+        XCTAssertEqual(footer.frame.minX, notes.frame.minX, accuracy: 1, detailLocation())
+        XCTAssertEqual(footer.frame.minY - notes.frame.maxY, 21, accuracy: 3, detailLocation())
+    }
+
+    private func detailLocation(line: UInt = #line) -> String {
+        "\(#fileID):\(line)"
     }
 
     func testPasswordTapAndLongPressKeepTheValueMaskedOutsideLargeType() {
