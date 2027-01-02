@@ -1,3 +1,4 @@
+import CoreText
 import RealCoffeeKit
 import SwiftUI
 
@@ -270,13 +271,69 @@ struct GeneratorOutputCard: View {
     }
 }
 
+private final class PasswordGlyphs: NSObject, NSLayoutManagerDelegate {
+    var omitted = 0..<0
+
+    func layoutManager(
+        _ manager: NSLayoutManager, shouldGenerateGlyphs glyphs: UnsafePointer<CGGlyph>,
+        properties: UnsafePointer<NSLayoutManager.GlyphProperty>, characterIndexes: UnsafePointer<Int>,
+        font: UIFont, forGlyphRange range: NSRange
+    ) -> Int {
+        guard !omitted.isEmpty else { return 0 }
+        var character: UniChar = 0x2026
+        var ellipsis = CGGlyph()
+        guard CTFontGetGlyphsForCharacters(font as CTFont, &character, &ellipsis, 1) else { return 0 }
+        var display = Array(UnsafeBufferPointer(start: glyphs, count: range.length))
+        var flags = Array(UnsafeBufferPointer(start: properties, count: range.length))
+        for i in display.indices where omitted.contains(characterIndexes[i]) {
+            if characterIndexes[i] == omitted.lowerBound {
+                display[i] = ellipsis
+            } else {
+                flags[i].insert(.null)
+            }
+        }
+        manager.setGlyphs(display, properties: flags, characterIndexes: characterIndexes, font: font, forGlyphRange: range)
+        return range.length
+    }
+}
+
+private final class GeneratorTextView: UITextView {
+    let passwordGlyphs = PasswordGlyphs()
+
+    override func layoutSubviews() {
+        let omitted = omittedCharacters()
+        if omitted != passwordGlyphs.omitted {
+            passwordGlyphs.omitted = omitted
+            layoutManager.invalidateGlyphs(
+                forCharacterRange: NSRange(location: 0, length: textStorage.length),
+                changeInLength: 0, actualCharacterRange: nil
+            )
+        }
+        super.layoutSubviews()
+    }
+
+    private func omittedCharacters() -> Range<Int> {
+        guard textContainer.maximumNumberOfLines == 1, bounds.width > 0, let font else { return 0..<0 }
+        let attributes: [NSAttributedString.Key: Any] = [.font: font]
+        let width = bounds.width
+        let count = textStorage.length
+        guard (textStorage.string as NSString).size(withAttributes: attributes).width > width else { return 0..<0 }
+        let advance = ("W" as NSString).size(withAttributes: attributes).width
+        let ellipsis = ("…" as NSString).size(withAttributes: attributes).width
+        let visible = min(count - 1, max(0, Int((width - ellipsis) / advance)))
+        let suffix = visible / 2
+        return (visible - suffix)..<(count - suffix)
+    }
+}
+
 private struct GeneratorOutputText: UIViewRepresentable {
     let value: String
     let mode: GeneratorViewModel.Mode
     let font: UIFont
 
     func makeUIView(context: Context) -> UITextView {
-        let view = UITextView(usingTextLayoutManager: false)
+        let view = GeneratorTextView(usingTextLayoutManager: false)
+        view.layoutManager.delegate = view.passwordGlyphs
         view.isEditable = false
         view.isSelectable = true
         view.isScrollEnabled = false
@@ -294,7 +351,7 @@ private struct GeneratorOutputText: UIViewRepresentable {
             paragraph.lineBreakMode = lineBreak
             view.attributedText = NSAttributedString(
                 string: value,
-                attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph]
+                attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph, .ligature: 0]
             )
             view.accessibilityValue = value
         }
@@ -310,6 +367,7 @@ private struct GeneratorOutputText: UIViewRepresentable {
         if view.textContainer.lineBreakMode != lineBreak {
             view.textContainer.lineBreakMode = lineBreak
         }
+        view.setNeedsLayout()
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {

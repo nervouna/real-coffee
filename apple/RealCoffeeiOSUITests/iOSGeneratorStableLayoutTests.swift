@@ -530,13 +530,24 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
             XCTAssertEqual(control.value as? String, "At least 1")
         }
         let uppercase = app.steppers["generatorUppercaseStepper"]
-        for (action, state) in [
-            ("Decrement", "Off"), ("Increment", "At least 1"), ("Increment", "At least 2"), ("Decrement", "At least 1"),
+        let frame = uppercase.frame
+        XCTAssertFalse(frame.isEmpty)
+        XCTAssertTrue(app.frame.contains(frame))
+        for (fraction, before, after) in [
+            (0.25, "At least 1", "Off"), (0.75, "Off", "At least 1"),
+            (0.75, "At least 1", "At least 2"), (0.25, "At least 2", "At least 1"),
         ] {
-            let button = uppercase.buttons[action]
-            XCTAssertTrue(button.isHittable)
-            button.tap()
-            XCTAssertEqual(uppercase.value as? String, state)
+            let control = try uppercase.snapshot()
+            XCTAssertTrue(control.isEnabled)
+            XCTAssertTrue(uppercase.isHittable)
+            XCTAssertEqual(control.frame, frame)
+            XCTAssertEqual(control.value as? String, before)
+            let target = uppercase.coordinate(withNormalizedOffset: CGVector(dx: fraction, dy: 0.5))
+            let point = target.screenPoint
+            XCTAssertEqual(point.x, frame.minX + frame.width * fraction, accuracy: 0.5)
+            XCTAssertEqual(point.y, frame.midY, accuracy: 0.5)
+            target.tap()
+            XCTAssertEqual(uppercase.value as? String, after)
         }
         assertPinned(copy: "Copy Password", option: app.steppers.firstMatch)
         app.segmentedControls.buttons["Passphrase"].tap()

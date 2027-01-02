@@ -1,3 +1,4 @@
+import CoreText
 import SwiftUI
 import XCTest
 @testable import RealCoffeeiOS
@@ -51,6 +52,63 @@ final class iOSGeneratorMetricsTests: XCTestCase {
     }
 
     @MainActor
+    func testMountedUppercaseStepperReceivesBothTapTargetsAcrossStateChanges() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        let window = try makeWindow()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        window.traitOverrides.preferredContentSizeCategory = .large
+        let generator = iOSGeneratorView(store: harness.store, defaults: harness.userDefaults)
+        window.rootViewController = UIHostingController(rootView: generator)
+        window.isHidden = false
+
+        func uppercase(in view: UIView) -> UIStepper? {
+            if let stepper = view as? UIStepper, stepper.accessibilityIdentifier == "generatorUppercaseStepper" {
+                return stepper
+            }
+            for child in view.subviews {
+                if let stepper = uppercase(in: child) { return stepper }
+            }
+            return nil
+        }
+
+        for (before, after) in [(1, 0), (0, 1), (1, 2), (2, 1)] {
+            let deadline = ContinuousClock.now + .seconds(4)
+            let state = before == 0 ? "Off" : "At least \(before)"
+            var control: UIStepper?
+            repeat {
+                try await Task.sleep(for: .milliseconds(50))
+                window.layoutIfNeeded()
+                if let stepper = uppercase(in: window), stepper.accessibilityValue == state, !stepper.bounds.isEmpty {
+                    control = stepper
+                    break
+                }
+            } while ContinuousClock.now < deadline
+            let stepper = try XCTUnwrap(control)
+            XCTAssertTrue(stepper.isEnabled)
+            XCTAssertEqual(stepper.value, Double(before))
+            XCTAssertTrue((stepper.minimumValue...stepper.maximumValue).contains(Double(after)))
+            let frame = stepper.convert(stepper.bounds, to: window)
+            XCTAssertTrue(window.bounds.contains(frame))
+            let x = frame.minX + frame.width * (before > after ? 0.25 : 0.75)
+            let target = try XCTUnwrap(window.hitTest(CGPoint(x: x, y: frame.midY), with: nil))
+            XCTAssertTrue(target === stepper || target.isDescendant(of: stepper))
+            var hit: UIView? = target
+            while let view = hit, view !== stepper {
+                if let button = view as? UIControl {
+                    XCTAssertTrue(button.isEnabled)
+                }
+                hit = view.superview
+            }
+            stepper.value = Double(after)
+            stepper.sendActions(for: .valueChanged)
+        }
+    }
+
+    @MainActor
     func testMountedPreviewAtBothPhoneWidthsPreservesTheFullValue() async throws {
         for width: CGFloat in [402, 440] {
             try await checkPreview(width: width)
@@ -96,9 +154,8 @@ final class iOSGeneratorMetricsTests: XCTestCase {
                 let value = model.generatedValue
                 XCTAssertEqual(value.count, length)
                 XCTAssertEqual(text.bounds.width, width - 4 * iOSLayout.contentInset, accuracy: 0.5)
-                try assertPassword(text, value: value)
+                let hidden = try assertPassword(text, value: value)
                 if category == .large {
-                    let hidden = text.layoutManager.truncatedGlyphRange(inLineFragmentForGlyphAt: 0)
                     XCTAssertEqual(hidden.length > 0, length > 24)
                 }
                 let frame = text.convert(text.bounds, to: host.view)
@@ -152,7 +209,8 @@ final class iOSGeneratorMetricsTests: XCTestCase {
     }
 
     @MainActor
-    private func assertPassword(_ view: UITextView, value: String) throws {
+    @discardableResult
+    private func assertPassword(_ view: UITextView, value: String) throws -> NSRange {
         XCTAssertTrue(view.text == value)
         XCTAssertTrue(view.accessibilityValue == value)
         let font = try XCTUnwrap(view.font)
@@ -167,7 +225,9 @@ final class iOSGeneratorMetricsTests: XCTestCase {
         XCTAssertLessThanOrEqual(used.maxY, view.bounds.height + 0.5)
         XCTAssertLessThanOrEqual(used.maxX, view.bounds.width + 0.5)
         guard manager.numberOfGlyphs > 0 else { throw CancellationError() }
-        let hidden = manager.truncatedGlyphRange(inLineFragmentForGlyphAt: 0)
+        XCTAssertEqual(manager.truncatedGlyphRange(inLineFragmentForGlyphAt: 0).length, 0)
+        XCTAssertEqual(manager.glyphRange(for: container), NSRange(location: 0, length: value.utf16.count))
+        let hidden = try assertRenderedGlyphs(manager, font: font, value: value)
         let width = (value as NSString).size(withAttributes: [.font: font]).width
         if width <= view.bounds.width {
             XCTAssertEqual(hidden.length, 0)
@@ -176,7 +236,43 @@ final class iOSGeneratorMetricsTests: XCTestCase {
             XCTAssertGreaterThan(hidden.length, 0)
             XCTAssertGreaterThan(hidden.location, 0)
             XCTAssertLessThan(NSMaxRange(hidden), manager.numberOfGlyphs)
+            XCTAssertLessThanOrEqual(abs(hidden.location - (manager.numberOfGlyphs - NSMaxRange(hidden))), 1)
         }
+        return hidden
+    }
+
+    @MainActor
+    private func assertRenderedGlyphs(_ manager: NSLayoutManager, font: UIFont, value: String) throws -> NSRange {
+        let characters = Array((value + "…").utf16)
+        var expected = [CGGlyph](repeating: 0, count: characters.count)
+        XCTAssertTrue(CTFontGetGlyphsForCharacters(font as CTFont, characters, &expected, characters.count))
+        let ellipsis = expected.removeLast()
+        guard manager.numberOfGlyphs == expected.count else {
+            XCTFail("Unexpected glyph count")
+            throw CancellationError()
+        }
+        var hidden = NSRange()
+        var lastX = -CGFloat.infinity
+        for index in expected.indices {
+            if manager.propertyForGlyph(at: index).contains(.null) {
+                XCTAssertGreaterThan(hidden.length, 0)
+                XCTAssertEqual(index, NSMaxRange(hidden))
+                hidden.length += 1
+                continue
+            }
+            XCTAssertFalse(manager.notShownAttribute(forGlyphAt: index))
+            let x = manager.location(forGlyphAt: index).x
+            XCTAssertGreaterThan(x, lastX)
+            lastX = x
+            let actual = manager.cgGlyph(at: index)
+            if actual == ellipsis {
+                XCTAssertEqual(hidden.length, 0)
+                hidden = NSRange(location: index, length: 1)
+            } else {
+                XCTAssertTrue(actual == expected[index])
+            }
+        }
+        return hidden
     }
 
     private struct OutputSamples {
