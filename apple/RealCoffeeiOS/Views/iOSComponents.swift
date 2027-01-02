@@ -39,7 +39,7 @@ struct ClipboardCountdownBanner: ViewModifier {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     func body(content: Content) -> some View {
-        VStack(spacing: 0) {
+        VStack(spacing: .zero) {
             content
             if controller.isVisible, let label = controller.copiedLabel {
                 TimelineView(.periodic(from: .now, by: 1.0)) { context in
