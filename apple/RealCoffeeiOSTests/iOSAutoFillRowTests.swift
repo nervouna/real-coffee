@@ -193,34 +193,58 @@ extension iOSAutoFillRowTests {
                 XCTAssertEqual(form.bounds.width, 320, accuracy: 1)
                 let sections = (0..<form.numberOfSections).filter { form.numberOfItems(inSection: $0) > 0 }
                 XCTAssertEqual(sections.map { form.numberOfItems(inSection: $0) }, expected, page?.rawValue ?? "Settings")
-                @MainActor func visible(_ row: UICollectionViewCell) -> Bool {
-                    form.bounds.inset(by: form.adjustedContentInset).insetBy(dx: -1, dy: -1).contains(row.frame)
-                }
-                var frames = [CGRect]()
-                for section in sections {
-                    for item in 0..<form.numberOfItems(inSection: section) {
-                        let path = IndexPath(item: item, section: section)
-                        if form.cellForItem(at: path).map({ visible($0) }) != true {
-                            form.scrollToItem(at: path, at: .centeredVertically, animated: false)
-                            try await settle(window)
-                        }
-                        let row = try XCTUnwrap(form.cellForItem(at: path))
-                        XCTAssertTrue(visible(row))
-                        XCTAssertGreaterThanOrEqual(row.frame.height, 44)
-                        if let previous = frames.last { XCTAssertLessThanOrEqual(previous.maxY, row.frame.minY) }
-                        frames.append(row.frame)
-                    }
-                }
+                let context = "\(page?.rawValue ?? "Settings") \(size.rawValue)"
+                let heights = try await measureRows(in: form, sections: sections, window: window, context: context)
                 if page == nil {
-                    let summary = try XCTUnwrap(frames.dropFirst(4).first)
+                    let summary = try XCTUnwrap(heights.dropFirst(4).first)
                     if size == .large {
-                        normalSummary = summary.height
+                        normalSummary = summary
                     } else {
-                        XCTAssertGreaterThan(summary.height, try XCTUnwrap(normalSummary))
-                        XCTAssertGreaterThan(summary.height, try XCTUnwrap(frames.first).height)
+                        XCTAssertGreaterThan(summary, try XCTUnwrap(normalSummary), context)
+                        XCTAssertGreaterThan(summary, try XCTUnwrap(heights.first), context)
                     }
                 }
             }
         }
+    }
+
+    @MainActor
+    private func measureRows(
+        in form: UICollectionView, sections: [Int], window: UIWindow, context: String
+    ) async throws -> [CGFloat] {
+        @MainActor func visible(_ row: UICollectionViewCell) -> Bool {
+            form.bounds.inset(by: form.adjustedContentInset).insetBy(dx: -1, dy: -1).contains(row.frame)
+        }
+        var previous: IndexPath?
+        var heights = [CGFloat]()
+        for section in sections {
+            for item in 0..<form.numberOfItems(inSection: section) {
+                let path = IndexPath(item: item, section: section)
+                let location = "\(context) section \(section) row \(item)"
+                if form.cellForItem(at: path).map({ visible($0) }) != true {
+                    form.scrollToItem(at: path, at: .centeredVertically, animated: false)
+                    try await settle(window)
+                }
+                let row = try XCTUnwrap(form.cellForItem(at: path), location)
+                XCTAssertTrue(visible(row), location)
+                XCTAssertGreaterThanOrEqual(row.frame.height, 44, location)
+                let center = CGPoint(x: row.frame.midX, y: row.frame.midY)
+                XCTAssertEqual(form.indexPathForItem(at: center), path, location)
+                if let previous {
+                    let upper = try XCTUnwrap(form.layoutAttributesForItem(at: previous), location).frame
+                    let lower = try XCTUnwrap(form.layoutAttributesForItem(at: path), location).frame
+                    XCTAssertLessThanOrEqual(upper.maxY, lower.minY, "\(location) after \(previous)")
+                    if let neighbor = form.cellForItem(at: previous) {
+                        let scale = form.traitCollection.displayScale
+                        XCTAssertLessThanOrEqual(
+                            (neighbor.frame.maxY * scale).rounded(), (row.frame.minY * scale).rounded(), location
+                        )
+                    }
+                }
+                previous = path
+                heights.append(row.frame.height)
+            }
+        }
+        return heights
     }
 }

@@ -264,6 +264,8 @@ struct iOSSettingsView: View {
                 if busy { ProgressView() }
             }
         }
+        .accessibilityLabel(title)
+        .accessibilityValue(busy ? "In progress" : "")
         .disabled(busy)
     }
 
