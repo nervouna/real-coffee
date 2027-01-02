@@ -2,6 +2,7 @@
 import AuthenticationServices
 import Foundation
 import RealCoffeeKit
+import UIKit
 
 enum iOSUITestFixture {
     static let launchArgument = "-rcUITestFixture"
@@ -58,6 +59,11 @@ enum iOSUITestFixture {
             engine.storedFolders = [
                 FfiVaultFolder(id: "personal", name: "Personal", creationDate: nil, revisionDate: nil)
             ]
+        } else if let name = ProcessInfo.processInfo.environment["RC_UI_TEST_FIELD_NAME"],
+                  var note = items().first(where: { $0.cipherType == .secureNote }) {
+            note.notes = nil
+            note.fields = [FfiVaultField(name: name, fieldType: .hidden, value: UUID().uuidString, linkedId: nil)]
+            engine.storedItems = [note]
         } else if CommandLine.arguments.contains("-rcWatchtower") {
             engine.storedItems = watchtowerItems()
         } else if CommandLine.arguments.contains("-rcEnvironmentNote"),
@@ -80,6 +86,12 @@ enum iOSUITestFixture {
             storagePaths: StoragePaths(baseDirectory: tempRoot, source: .custom)
         )
         let defaults = UserDefaults(suiteName: "io.damao.realcoffee.uitest") ?? .standard
+        let clipboard = ClipboardService(pasteboard: .withUniqueName())
+        if CommandLine.arguments.contains("-rcLongCopyTimer") {
+            clipboard.clearTimeoutSeconds = 120
+        } else if CommandLine.arguments.contains("-rcUntimedCopy") {
+            clipboard.clearTimeoutSeconds = 0
+        }
         let store = VaultStore(
             environment: environment,
             keychainStore: KeychainStore(
@@ -88,6 +100,7 @@ enum iOSUITestFixture {
                 backend: FixtureKeychainBackend()
             ),
             biometricAuthenticator: FixtureBiometricAuthenticator(),
+            clipboardService: clipboard,
             userDefaults: defaults,
             engine: engine,
             engineFactory: { _, _, _, _ in engine },

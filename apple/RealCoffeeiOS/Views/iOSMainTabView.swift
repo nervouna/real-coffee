@@ -18,6 +18,7 @@ struct iOSMainTabView: View {
     }
 
     var body: some View {
+        let confirmation = ClipboardCountdownBanner(store: store, controller: clipboardBanner)
         TabView(selection: tabSelection) {
             iOSVaultListView(
                 store: store,
@@ -26,6 +27,7 @@ struct iOSMainTabView: View {
                 lifecycleCoordinator: lifecycleCoordinator,
                 selectedTab: $selectedTab
             )
+            .modifier(confirmation)
             .tabItem {
                 Label("Vault", systemImage: "lock.rectangle.stack")
             }
@@ -35,6 +37,7 @@ struct iOSMainTabView: View {
                 store: store,
                 clipboardBanner: clipboardBanner
             )
+            .modifier(confirmation)
             .tabItem {
                 Label("Generator", systemImage: "wand.and.stars")
             }
@@ -46,6 +49,7 @@ struct iOSMainTabView: View {
                 clipboardBanner: clipboardBanner
             )
             .id(store.sessionEpoch)
+            .modifier(confirmation)
             .tabItem {
                 Label("Watchtower", systemImage: "shield.lefthalf.filled")
             }
@@ -57,6 +61,7 @@ struct iOSMainTabView: View {
                 lifecycleCoordinator: lifecycleCoordinator,
                 clipboardBanner: clipboardBanner
             )
+            .modifier(confirmation)
             .tabItem {
                 Label("Settings", systemImage: "gearshape")
             }
@@ -68,9 +73,5 @@ struct iOSMainTabView: View {
         .onDisappear {
             if store.status != .unlocked { watchtower.closeLockedVault() }
         }
-        .safeAreaInset(edge: .bottom) {
-            ClipboardCountdownBanner(store: store, controller: clipboardBanner)
-        }
-        .animation(.easeInOut(duration: 0.2), value: clipboardBanner.isVisible)
     }
 }
