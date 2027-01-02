@@ -13,6 +13,8 @@ extension iOSLayout {
     static let detailNoteGap: CGFloat = 6
     static let detailMetadataGap: CGFloat = 10
     static let detailActionSize: CGFloat = 44
+    static let cardMarkSize = CGSize(width: 45, height: 30)
+    static let cardMarkRadius: CGFloat = 4
 
     static let largeTypeInset: CGFloat = 20
     static let largeTypeCellWidth: CGFloat = 40
