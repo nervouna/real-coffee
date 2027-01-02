@@ -15,7 +15,7 @@ final class iOSWebsiteIconSettingsTests: XCTestCase {
         control.coordinate(withNormalizedOffset: offset).tap()
         XCTAssertEqual(control.value as? String, changed)
         app.navigationBars["Vault"].buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.navigationBars["Settings"], within: 10))
         app.tabBars.buttons["Vault"].tap()
         XCTAssertTrue(app.navigationBars["Vault"].waitForExistence(timeout: 10))
         let returned = iconSetting(in: app)
@@ -31,7 +31,7 @@ final class iOSWebsiteIconSettingsTests: XCTestCase {
         tab.tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
         app.buttons["settings.Vault"].tap()
-        XCTAssertTrue(app.navigationBars["Vault"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.navigationBars["Vault"], within: 10))
         let control = app.switches["Show website icons"]
         if !control.exists || !control.isHittable || control.frame.maxY > tab.frame.minY {
             app.collectionViews.firstMatch.swipeUp(velocity: .slow)

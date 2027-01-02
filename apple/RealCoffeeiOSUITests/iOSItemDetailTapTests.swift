@@ -1,6 +1,6 @@
 import XCTest
 
-private func isPresent(_ element: XCUIElement, within timeout: TimeInterval) -> Bool {
+func isPresent(_ element: XCUIElement, within timeout: TimeInterval) -> Bool {
     let clock = ProcessInfo.processInfo
     let deadline = clock.systemUptime + timeout
     if element.exists { return clock.systemUptime <= deadline }

@@ -8,10 +8,10 @@ final class iOSSettingsNavigationTests: XCTestCase {
         app.launchArguments = ["-rcUITestFixture", "-rcSettingsSyncRetry"]
         app.launch()
         let settings = app.tabBars.buttons["Settings"]
-        XCTAssertTrue(settings.waitForExistence(timeout: 20))
+        XCTAssertTrue(isPresent(settings, within: 20))
         settings.tap()
         let root = app.navigationBars["Settings"]
-        XCTAssertTrue(root.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(root, within: 10))
         XCTAssertTrue(settings.isSelected)
         return app
     }
@@ -30,7 +30,7 @@ final class iOSSettingsNavigationTests: XCTestCase {
             XCTAssertFalse(hasText("Last Sync", in: app))
             XCTAssertFalse(app.buttons["Sync AutoFill Passwords"].exists)
             tap(app.buttons["Sync Vault Now"])
-            XCTAssertTrue(app.staticTexts["Vault synced."].waitForExistence(timeout: 10))
+            XCTAssertTrue(isPresent(app.staticTexts["Vault synced."], within: 10))
             XCTAssertTrue(hasText("Last Sync", in: app))
         }
 
@@ -49,9 +49,9 @@ final class iOSSettingsNavigationTests: XCTestCase {
             XCTAssertFalse(hasText("Not Enabled", in: app))
             tap(sync)
             let failure = app.staticTexts["AutoFill sync unavailable."]
-            XCTAssertTrue(failure.waitForExistence(timeout: 5))
+            XCTAssertTrue(isPresent(failure, within: 5))
             tap(sync)
-            XCTAssertTrue(app.staticTexts["AutoFill credential store synced."].waitForExistence(timeout: 5))
+            XCTAssertTrue(isPresent(app.staticTexts["AutoFill credential store synced."], within: 5))
             XCTAssertFalse(failure.exists)
         }
         assertSummary("Enabled", in: app)
@@ -96,7 +96,7 @@ final class iOSSettingsNavigationTests: XCTestCase {
         let title = NSPredicate(format: "label == %@", "Sign out of this account?")
         let confirmation = app.descendants(matching: .any).matching(title).firstMatch
         let warning = app.staticTexts["Local encrypted vault data and saved biometric keys on this device will be cleared."]
-        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(confirmation, within: 5))
         XCTAssertTrue(warning.exists)
         let cancel = app.buttons["Cancel"]
         tap(cancel)
@@ -106,7 +106,7 @@ final class iOSSettingsNavigationTests: XCTestCase {
         XCTAssertTrue(root.exists)
         XCTAssertTrue(settings.isSelected)
         tap(lock)
-        XCTAssertTrue(app.navigationBars["Locked"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.navigationBars["Locked"], within: 10))
         XCTAssertTrue(app.staticTexts["Vault Locked"].exists)
         XCTAssertFalse(root.exists)
     }
@@ -116,16 +116,16 @@ final class iOSSettingsNavigationTests: XCTestCase {
         let link = app.buttons["settings." + title]
         tap(link)
         let bar = app.navigationBars[title]
-        XCTAssertTrue(bar.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(bar, within: 10))
         check()
         tap(bar.buttons.firstMatch)
-        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.navigationBars["Settings"], within: 10))
     }
 
     @MainActor
     private func assertSummary(_ status: String, in app: XCUIApplication) {
         let match = NSPredicate(format: "identifier == %@ AND value == %@", "settings.AutoFill", status)
-        XCTAssertTrue(app.buttons.matching(match).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.buttons.matching(match).firstMatch, within: 5))
         let summary = app.buttons["settings.AutoFill"]
         XCTAssertEqual(summary.label, "AutoFill")
         XCTAssertEqual(summary.value as? String, status)
@@ -133,7 +133,7 @@ final class iOSSettingsNavigationTests: XCTestCase {
 
     @MainActor
     private func tap(_ button: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(button.exists || button.waitForExistence(timeout: 5), file: file, line: line)
+        XCTAssertTrue(isPresent(button, within: 5), file: file, line: line)
         XCTAssertTrue(button.isEnabled, file: file, line: line)
         XCTAssertTrue(button.isHittable, file: file, line: line)
         button.tap()
