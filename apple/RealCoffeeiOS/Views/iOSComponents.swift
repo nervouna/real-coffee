@@ -65,8 +65,17 @@ struct ClipboardCountdownBanner: ViewModifier {
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: iOSLayout.textGap) {
-                    Text("\(label) copied")
-                        .font(.subheadline.weight(.semibold))
+                    let name = label.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    let message = Text("\(label) copied")
+                    ViewThatFits(in: .horizontal) {
+                        Text("\(name) copied")
+                            .lineLimit(1)
+                            .accessibilityLabel(message)
+                        Text("Copied: \(name)")
+                            .lineLimit(2)
+                            .accessibilityLabel(message)
+                    }
+                    .font(.subheadline.weight(.semibold))
                     if let remaining {
                         Text("Clipboard clears in \(remaining)s")
                             .font(iOSLayout.statusCaption.monospacedDigit())

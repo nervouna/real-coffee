@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 final class iOSCopyConfirmationTests: XCTestCase {
@@ -44,6 +45,31 @@ final class iOSCopyConfirmationTests: XCTestCase {
     }
 
     @MainActor
+    func testLongCustomFieldAtAccessibilitySizeLeavesBothActionsAboveTheTabs() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let name = Array(repeating: "Northwind", count: 8).joined(separator: "\n") + "\nReference"
+        app.launchArguments = [
+            "-rcUITestFixture", "-rcLongCopyTimer",
+            "-UIPreferredContentSizeCategoryName", UIContentSizeCategory.accessibilityLarge.rawValue,
+        ]
+        app.launchEnvironment["RC_UI_TEST_FIELD_NAME"] = name
+        app.launch()
+        guard let note = boundVaultRow(named: "Fixture Note", in: app) else { return }
+        note.cell.staticTexts["Fixture Note"].tap()
+        let field = app.buttons[name]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        let confirmation = app.otherElements["clipboardConfirmation"]
+        for action in ["Dismiss copy confirmation", "Clear"] {
+            XCTAssertTrue(field.isHittable)
+            field.tap()
+            assertConfirmation("\(name) copied", in: app, stacked: true)
+            app.buttons[action].tap()
+            XCTAssertTrue(confirmation.waitForNonExistence(timeout: 5))
+        }
+    }
+
+    @MainActor
     func testUntimedCopyHasDismissOnlyAndDisappears() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -76,7 +102,7 @@ final class iOSCopyConfirmationTests: XCTestCase {
     }
 
     @MainActor
-    private func assertConfirmation(_ message: String, in app: XCUIApplication) {
+    private func assertConfirmation(_ message: String, in app: XCUIApplication, stacked: Bool = false) {
         let title = app.staticTexts[message]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         let countdown = app.staticTexts.matching(
@@ -101,6 +127,9 @@ final class iOSCopyConfirmationTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(bounds.width, 44)
             XCTAssertGreaterThanOrEqual(bounds.height, 44)
             XCTAssertTrue(frame.contains(bounds))
+            if stacked {
+                XCTAssertGreaterThanOrEqual(bounds.minY, countdown.frame.maxY)
+            }
             XCTAssertGreaterThanOrEqual(bar.minY - bounds.maxY, 7)
         }
         XCTAssertFalse(clear.frame.intersects(dismiss.frame))

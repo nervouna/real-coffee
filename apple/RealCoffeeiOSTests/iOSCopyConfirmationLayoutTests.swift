@@ -55,13 +55,8 @@ final class iOSCopyConfirmationLayoutTests: XCTestCase {
     func testConfirmationReservesSpaceAboveTheSafeEdgeWithoutATabBar() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let window = UIWindow(windowScene: try XCTUnwrap(scenes.first))
+        let (window, root) = try makeHost()
         defer { window.isHidden = true }
-        let root = UIViewController()
-        window.rootViewController = root
-        window.isHidden = false
-        root.view.layoutIfNeeded()
         for width: CGFloat in [320, 834] {
             let normal = try await reservedHeight(width: width, size: .large, store: harness.store, root: root)
             let large = try await reservedHeight(width: width, size: .accessibility2, store: harness.store, root: root)
@@ -70,8 +65,39 @@ final class iOSCopyConfirmationLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testLongMultilineNameKeepsContentVisibleAtNarrowAccessibilitySize() async throws {
+        let harness = iOSTestStoreHarness.make()
+        defer { harness.cleanup() }
+        let (window, root) = try makeHost()
+        defer { window.isHidden = true }
+        let twoLines = "Synthetic field\nReference"
+        let manyLines = Array(repeating: twoLines, count: 32).joined(separator: "\n")
+        for timeout: TimeInterval in [30, 0] {
+            let short = try await reservedHeight(
+                width: 320, size: .accessibility2, store: harness.store, root: root, label: twoLines, timeout: timeout
+            )
+            let long = try await reservedHeight(
+                width: 320, size: .accessibility2, store: harness.store, root: root, label: manyLines, timeout: timeout
+            )
+            XCTAssertEqual(long, short, accuracy: 1)
+        }
+    }
+
+    @MainActor
+    private func makeHost() throws -> (UIWindow, UIViewController) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = UIWindow(windowScene: try XCTUnwrap(scenes.first))
+        let root = UIViewController()
+        window.rootViewController = root
+        window.isHidden = false
+        root.view.layoutIfNeeded()
+        return (window, root)
+    }
+
+    @MainActor
     private func reservedHeight(
-        width: CGFloat, size: DynamicTypeSize, store: VaultStore, root: UIViewController
+        width: CGFloat, size: DynamicTypeSize, store: VaultStore, root: UIViewController,
+        label: String = "Card Number", timeout: TimeInterval = 30
     ) async throws -> CGFloat {
         let banner = ClipboardBannerController()
         defer { banner.dismiss() }
@@ -110,8 +136,8 @@ final class iOSCopyConfirmationLayoutTests: XCTestCase {
         try await waitUntil(detail: measurement()) {
             host.view.safeAreaInsets.bottom == bottom && available == baseline
         }
-        store.clipboardClearTimeoutSeconds = 30
-        banner.showSensitiveCopy(label: "Card Number", store: store, now: .now)
+        store.clipboardClearTimeoutSeconds = timeout
+        banner.showSensitiveCopy(label: label, store: store, now: .now)
         let minimum = iOSLayout.minimumControlHeight + iOSLayout.bannerInsets.top
             + iOSLayout.bannerInsets.bottom + iOSLayout.controlGap
         try await waitUntil(detail: measurement()) {
