@@ -46,7 +46,7 @@ private struct SignInControlProbe: UIViewRepresentable {
 
 final class iOSEntryLayoutTests: XCTestCase {
     @MainActor
-    func testWatchtowerSummaryCellsHaveSeparateNativeRows() async throws {
+    func testWatchtowerOverviewAndFindingsOccupySeparateNativeSections() async throws {
         let harness = iOSTestStoreHarness.make()
         defer { harness.cleanup() }
         harness.engine.storedItems = [
@@ -67,27 +67,38 @@ final class iOSEntryLayoutTests: XCTestCase {
                 store: harness.store, splitViewModel: VaultSplitViewModel(userDefaults: harness.userDefaults),
                 clipboardBanner: ClipboardBannerController()
             )
-            let host = mount(view, in: window, width: width, style: width == .compact ? .light : .dark)
+            let style: UIUserInterfaceStyle = width == .compact ? .light : .dark
+            let host = mount(view, in: window, width: width, style: style)
             if width == .compact { host.frame.size.width = window.bounds.width }
-            let groups = try await rows(in: window, expecting: [6, 1, 1, 1, 1, 1])
+            let groups = try await rows(in: window, expecting: [1, 1, 1, 1, 1, 1])
             let list = try XCTUnwrap(descendant(UICollectionView.self, in: host))
-            let summary = groups[0]
             XCTAssertEqual(list.traitCollection.horizontalSizeClass, width)
-            for cell in summary {
+            XCTAssertEqual(list.traitCollection.userInterfaceStyle, style)
+            let cells = try groups.map { try XCTUnwrap($0.first) }
+            XCTAssertEqual(cells.count, 6)
+            let overview = try XCTUnwrap(cells.first)
+            XCTAssertGreaterThan(overview.bounds.height, 2 * 44)
+            XCTAssertLessThan(overview.bounds.height, 6 * 44)
+            for cell in cells {
                 let index = try XCTUnwrap(list.indexPath(for: cell))
                 let frame = cell.convert(cell.bounds, to: list)
+                XCTAssertFalse(frame.isEmpty)
                 XCTAssertTrue(list.bounds.contains(frame))
                 XCTAssertGreaterThanOrEqual(frame.height, 44)
-                XCTAssertEqual(frame.minX, summary[0].frame.minX, accuracy: 1)
-                XCTAssertEqual(frame.maxX, summary[0].frame.maxX, accuracy: 1)
+                XCTAssertEqual(frame.minX, overview.frame.minX, accuracy: 1)
+                XCTAssertEqual(frame.maxX, overview.frame.maxX, accuracy: 1)
                 let center = CGPoint(x: frame.midX, y: frame.midY)
                 XCTAssertEqual(list.indexPathForItem(at: center), index)
             }
-            for (above, below) in zip(summary, summary.dropFirst()) {
-                XCTAssertLessThanOrEqual(above.frame.maxY, below.frame.minY)
+            for (above, below) in zip(cells, cells.dropFirst()) {
+                let earlier = try XCTUnwrap(list.indexPath(for: above))
+                let later = try XCTUnwrap(list.indexPath(for: below))
+                XCTAssertLessThan(earlier.section, later.section)
+                XCTAssertLessThan(above.frame.maxY, below.frame.minY)
                 let upper = above.contentView.convert(above.contentView.bounds, to: list)
                 let lower = below.contentView.convert(below.contentView.bounds, to: list)
-                XCTAssertLessThanOrEqual(upper.maxY, lower.minY)
+                XCTAssertFalse(upper.isEmpty || lower.isEmpty)
+                XCTAssertLessThan(upper.maxY, lower.minY)
             }
         }
     }
