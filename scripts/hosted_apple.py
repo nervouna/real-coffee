@@ -3,7 +3,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -32,9 +31,9 @@ ENVIRONMENT_STAGES = {
         "value", "return", "remask", "clipboard", "empty", "multiple",
     },
 }
-CAPTURES = {
-    "filter-bar-rest": {"iOSFilterBarEdgeTests/testFirstChipRestsInsetFromTheListCardLikeBefore()"},
-    "filter-bar-scrolled": {
+FILTER_EDGE_CASES = {
+    "rest": {"iOSFilterBarEdgeTests/testFirstChipRestsInsetFromTheListCardLikeBefore()"},
+    "scroll": {
         "iOSFilterBarEdgeTests/testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge()",
         "iOSFilterBarEdgeTests/testFilterBarMatchesExpectedEdgesAndChipsScroll()",
     },
@@ -49,13 +48,13 @@ class UnrelatedUIFailures(EvidenceError):
     pass
 
 
-def capture_cases(expected):
-    selected = {}
-    for name, allowed in CAPTURES.items():
+def filter_edge_cases(expected):
+    selected = set()
+    for name, allowed in FILTER_EDGE_CASES.items():
         matches = expected.intersection(allowed)
         if len(matches) != 1:
-            raise EvidenceError(f"Missing or ambiguous case for {name}")
-        selected[name] = matches.pop()
+            raise EvidenceError(f"Missing or ambiguous filter bar case for {name}")
+        selected.update(matches)
     return selected
 
 
@@ -356,7 +355,7 @@ def check_results(scheme, nodes, console=""):
             actual = Counter(case.get("nodeIdentifier") for case in cases)
             if actual != Counter(expected) or passed + counts["Failed"] != len(expected):
                 raise EvidenceError("Incomplete UI target")
-            required = set(capture_cases(expected).values())
+            required = filter_edge_cases(expected)
             for case in cases:
                 if case["result"] == "Passed":
                     require_consistent_pass(case, target)
@@ -375,86 +374,6 @@ def check_results(scheme, nodes, console=""):
 
 
 XCODE_PNG_SUFFIX = re.compile(r"_[0-9]{1,9}_[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\.png")
-
-
-def bounded_count(count):
-    return str(count) if count < 100 else "99+"
-
-
-def capture_filename(manifest, case, name):
-    if case not in CAPTURES.get(name, ()):
-        raise EvidenceError("Unexpected filter bar case")
-    if len(manifest) != 1 or manifest[0]["testIdentifier"] != case:
-        raise EvidenceError(f"Unexpected {name} test identifier or entry count={bounded_count(len(manifest))}")
-    attachments = manifest[0]["attachments"]
-    expected = f"review-{name}"
-    selected = []
-    counts = Counter()
-    for item in attachments:
-        label = item["suggestedHumanReadableName"]
-        if not label.startswith(expected):
-            continue
-        suffix = label[len(expected):]
-        if suffix in ("", ".png"):
-            counts["exact"] += 1
-        elif XCODE_PNG_SUFFIX.fullmatch(suffix):
-            counts["indexed"] += 1
-        else:
-            counts["unknown_suffix"] += 1
-            continue
-        selected.append(item)
-    report(
-        f"{name} attachments={bounded_count(len(attachments))} exact={bounded_count(counts['exact'])} "
-        f"indexed={bounded_count(counts['indexed'])} unknown_suffix={bounded_count(counts['unknown_suffix'])}"
-    )
-    if len(selected) != 1:
-        raise EvidenceError(f"Missing or ambiguous {name}")
-    item = selected[0]
-    filename = item["exportedFileName"]
-    if item.get("isAssociatedWithFailure") is not False or not re.fullmatch(r"[\w-]+\.png", filename):
-        raise EvidenceError("Rejected attachment")
-    filenames = [attachment["exportedFileName"].casefold() for attachment in attachments]
-    if filenames.count(filename.casefold()) != 1:
-        raise EvidenceError("Ambiguous attachment file")
-    return filename
-
-
-def select_capture(directory, case, name):
-    manifest = json.loads((directory / "manifest.json").read_text())
-    source = directory / capture_filename(manifest, case, name)
-    if source.is_symlink() or not source.is_file() or source.stat().st_size > 2_000_000:
-        raise EvidenceError("Rejected file")
-    with source.open("rb") as stream:
-        if stream.read(8) != b"\x89PNG\r\n\x1a\n":
-            raise EvidenceError("Rejected format")
-    return source
-
-
-def captures(result):
-    for name, case in capture_cases(ui_cases()).items():
-        with tempfile.TemporaryDirectory() as temp:
-            directory = Path(temp) / "export"
-            subprocess.run([
-                "xcrun", "xcresulttool", "export", "attachments", "--path", result,
-                "--test-id", case, "--output-path", directory,
-            ], check=True, capture_output=True)
-            source = select_capture(directory, case, name)
-            destination = Path(os.environ["REVIEW_DIR"]) / f"{name}.png"
-            subprocess.run(["swift", "scripts/filter_capture.swift", source, destination],
-                           check=True, capture_output=True)
-            report(f"Collected {name}.png")
-
-
-def review(result):
-    try:
-        captures(result)
-    except EvidenceError as error:
-        report(str(error))
-        return 1
-    except (OSError, subprocess.SubprocessError, AttributeError, KeyError, TypeError, ValueError):
-        report("Incomplete filter bar evidence")
-        return 1
-    return 0
 
 
 def collect(scheme, result, status, console, nodes):
@@ -516,8 +435,6 @@ def run_macos():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["review"]:
-        sys.exit(review(primary_result()))
     if sys.argv[1:] == ["RealCoffee"]:
         sys.exit(run_macos())
     sys.exit(1)
