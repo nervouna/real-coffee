@@ -15,18 +15,6 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         app.launch()
     }
 
-    private func attachScreenshot(_ name: String) {
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
-
-        let review = XCTAttachment(data: filterBar().screenshot().pngRepresentation, uniformTypeIdentifier: "public.png")
-        review.name = "review-\(name)"
-        review.lifetime = .keepAlways
-        add(review)
-    }
-
     private func filterBar() -> XCUIElement {
         let bar = app.scrollViews["categoryFilterBar"]
         XCTAssertTrue(bar.waitForExistence(timeout: 20))
@@ -168,7 +156,6 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTAssertLessThanOrEqual(leading, 17)
         XCTAssertEqual(count.frame.minX, card.minX + 16, accuracy: 1)
         XCTAssertLessThan(count.frame.width, card.width / 2)
-        attachScreenshot("filter-bar-rest")
     }
 
     @MainActor
@@ -214,7 +201,6 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTContext.runActivity(named: "Filter finger \(final.finger)") { _ in }
         #endif
         XCTAssertLessThan(scrolledFrame.minX, restX)
-        attachScreenshot("filter-bar-scrolled")
         for _ in 0..<4 { bar.swipeLeft() }
         let last = bar.buttons.element(boundBy: bar.buttons.count - 1)
         XCTAssertEqual(last.frame.maxX, firstItemRow().frame.maxX - 16, accuracy: 1)
