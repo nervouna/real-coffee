@@ -1133,10 +1133,10 @@ private extension iOSSelectedChipVisibleTests {
             f"/Users/private/iOSItemDetailTapTests.swift:17: error: {identifier} : XCTAssertTrue failed - private\n"
             f"Test Case '{identifier}' failed (12.456 seconds).\n"
         )
-        with patch("hosted_apple.captures") as captures:
+        with patch("subprocess.run") as command:
             with patch("sys.stdout", new_callable=io.StringIO) as log:
                 self.assertEqual(apple.finish("RealCoffeeiOS", Path("failed"), 65, console, nodes=self.tests), 65)
-            captures.assert_not_called()
+            command.assert_not_called()
         output = self.output.getvalue() + log.getvalue()
         self.assertIn(f"{name} Failed duration=12.456s failure=assertion at iOSItemDetailTapTests.swift:17", output)
         self.assertNotIn("private", output)
