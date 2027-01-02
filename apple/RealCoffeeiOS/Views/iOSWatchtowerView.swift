@@ -6,20 +6,15 @@ struct iOSWatchtowerView: View {
     @Bindable var splitViewModel: VaultSplitViewModel
     @Bindable var clipboardBanner: ClipboardBannerController
 
-    private var summary: WatchtowerAuditSummary {
-        WatchtowerAuditSummary.build(from: store.items, report: store.watchtowerReport)
-    }
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
+        let summary = WatchtowerAuditSummary.build(from: store.items, report: store.watchtowerReport)
+        let groupCount = summary.reusedPasswordGroups.count
         NavigationStack {
             List {
                 Section("Summary") {
-                    LabeledContent("Total Logins", value: "\(summary.totalLogins)")
-                    LabeledContent("Weak Passwords", value: "\(summary.weakPasswords.count)")
-                    LabeledContent("Reused Passwords", value: "\(summary.reusedItemCount)")
-                    LabeledContent("Missing 2FA", value: "\(summary.missingTwoFactor.count)")
-                    LabeledContent("Old Passwords (> 1 year)", value: "\(summary.oldPasswords.count)")
-                    LabeledContent("Unsecured HTTP Sites", value: "\(summary.httpFindings.count)")
+                    WatchtowerOverview(summary: summary)
                 }
 
                 Section("Weak Passwords (\(summary.weakPasswords.count))") {
@@ -29,7 +24,7 @@ struct iOSWatchtowerView: View {
                     } else {
                         ForEach(summary.weakPasswords, id: \.itemId) { finding in
                             NavigationLink(value: finding.itemId) {
-                                HStack {
+                                weakFindingLayout {
                                     VStack(alignment: .leading, spacing: iOSLayout.textGap) {
                                         Text(finding.itemName)
                                             .fontWeight(.medium)
@@ -37,15 +32,16 @@ struct iOSWatchtowerView: View {
                                             .font(iOSLayout.statusCaption)
                                             .foregroundStyle(.secondary)
                                     }
-                                    Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     StrengthBadge(strength: finding.assessment.strength)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                             }
                         }
                     }
                 }
 
-                Section("Reused Passwords (\(summary.reusedPasswordGroups.count))") {
+                Section("Reused Passwords (\(groupCount) \(groupCount == 1 ? "group" : "groups"))") {
                     if summary.reusedPasswordGroups.isEmpty {
                         Text("No reused passwords detected.")
                             .foregroundStyle(.secondary)
@@ -108,7 +104,7 @@ struct iOSWatchtowerView: View {
 
                 Section("Old Passwords (\(summary.oldPasswords.count))") {
                     if summary.oldPasswords.isEmpty {
-                        Text("No passwords older than 1 year.")
+                        Text("No passwords at least \(WatchtowerAuditSummary.oldPasswordThresholdDays) days old.")
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(summary.oldPasswords) { finding in
@@ -146,7 +142,7 @@ struct iOSWatchtowerView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .listRowSpacing(iOSLayout.textGap)
+            .listSectionSpacing(iOSLayout.contentInset)
             .navigationTitle("Watchtower")
             .navigationDestination(for: String.self) { itemId in
                 iOSItemDetailContainerView(
@@ -157,6 +153,12 @@ struct iOSWatchtowerView: View {
                 )
             }
         }
+    }
+
+    private var weakFindingLayout: AnyLayout {
+        dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: iOSLayout.labelGap))
+            : AnyLayout(HStackLayout(spacing: iOSLayout.controlGap))
     }
 
     private func reasonsText(_ finding: FfiWeakPasswordFinding) -> String {

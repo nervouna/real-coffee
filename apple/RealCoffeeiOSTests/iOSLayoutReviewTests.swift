@@ -619,8 +619,10 @@ private final class LayoutFixture {
             store: store, splitViewModel: VaultSplitViewModel(userDefaults: defaults), clipboardBanner: banner
         ))
         let summary = try form(in: watchtower)
-        try expectLayout(summary.visibleCells.count >= 6 && summary.numberOfSections >= 6)
-        try expectLayout(rowCounts(in: summary).first == 6 && visibleRowCounts(in: summary).first == 6)
+        try expectLayout(rowCounts(in: summary) == [1, 1, 1, 1, 1, 1])
+        try expectLayout(visibleRowCounts(in: summary).first == 1)
+        let overview = try XCTUnwrap(summary.visibleCells.min { $0.frame.minY < $1.frame.minY })
+        try expectLayout(overview.frame.height > 88 && overview.frame.height < 6 * 44)
         try await record("watchtower", root: watchtower, title: "Watchtower")
         for state in ["checking", "enabled", "disabled", "unavailable"] {
             begin("settings", variant: state)

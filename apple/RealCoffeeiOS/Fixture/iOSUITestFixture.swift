@@ -59,6 +59,8 @@ enum iOSUITestFixture {
             engine.storedFolders = [
                 FfiVaultFolder(id: "personal", name: "Personal", creationDate: nil, revisionDate: nil)
             ]
+        } else if CommandLine.arguments.contains("-rcWatchtower") {
+            engine.storedItems = watchtowerItems()
         } else if CommandLine.arguments.contains("-rcEnvironmentNote"),
                   let ordinary = items().first(where: { $0.cipherType == .secureNote }),
                   let login = items().first(where: { $0.cipherType == .login }) {
@@ -154,6 +156,29 @@ enum iOSUITestFixture {
             return nil
         }
         return item
+    }
+
+    static func watchtowerItems() -> [FfiVaultItem] {
+        guard let login = items().first(where: { $0.cipherType == .login }) else { return [] }
+        let shared = "UniqueEnough!Reused#9482"
+        let examples: [(String, String?)] = [
+            ("Ash", "password"), ("Birch", "letmein"), ("Cedar", shared),
+            ("Elm", shared), ("Pine", shared), ("Willow", nil),
+        ]
+        return examples.map { name, sample in
+            var item = login
+            item.id = "fixture-\(name)"
+            item.name = name
+            item.revisionDate = name == "Ash" ? "2020-01-01T00:00:00Z" : nil
+            item.reprompt = name == "Birch" ? 1 : nil
+            item.login?.username = nil
+            item.login?.password = sample
+            item.login?.totp = ["Pine", "Willow"].contains(name) ? "JBSWY3DPEHPK3PXP" : nil
+            item.login?.uris = name == "Willow" ? [] : [
+                FfiVaultLoginUri(uri: "http://example.invalid", matchType: nil)
+            ]
+            return item
+        }
     }
 
     static func items() -> [FfiVaultItem] {
