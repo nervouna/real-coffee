@@ -405,8 +405,10 @@ extension iOSItemDetailTapTests {
         let start = origin.withOffset(CGVector(dx: x, dy: confirmation.frame.minY - bounds.minY - 64))
         let end = origin.withOffset(CGVector(dx: x, dy: bar.frame.maxY - bounds.minY + 24))
         XCTAssertGreaterThan(start.screenPoint.y - end.screenPoint.y, heading.frame.maxY - bounds.minY, detailLocation())
+        var beforeDrag = initial
         func scrollNotes() {
-            XCTAssertTrue(notes.frame.contains(start.screenPoint), detailLocation())
+            beforeDrag = notes.frame
+            XCTAssertTrue(beforeDrag.contains(start.screenPoint), detailLocation())
             XCTAssertLessThan(start.screenPoint.y, confirmation.frame.minY, detailLocation())
             start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.1)
         }
@@ -415,12 +417,26 @@ extension iOSItemDetailTapTests {
         XCTAssertTrue(isPresent(title, within: 10), detailLocation())
         XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1, detailLocation())
         let footer = date("Created and updated ")
-        for _ in 0..<6 where !footer.isHittable {
+        for _ in 0..<6 {
+            if footer.isHittable, footer.frame.maxY <= confirmation.frame.minY { break }
             scrollNotes()
         }
+        XCTAssertTrue(confirmation.exists, detailLocation())
+        XCTAssertTrue(app.staticTexts["URL copied"].exists, detailLocation())
+        XCTAssertTrue(footer.exists, detailLocation())
+        let notesFrame = notes.frame
+        let dateFrame = footer.frame
+        let bannerFrame = confirmation.frame
+        let remaining = dateFrame.maxY - bannerFrame.minY
+        if remaining > 0 {
+            XCTAssertLessThan(notesFrame.maxY, beforeDrag.maxY, detailLocation())
+        }
+        XCTAssertFalse(bannerFrame.isEmpty, detailLocation())
+        XCTAssertFalse(dateFrame.isEmpty, detailLocation())
+        XCTAssertLessThanOrEqual(remaining, 0, detailLocation())
         XCTAssertTrue(footer.isHittable, detailLocation())
-        XCTAssertEqual(footer.frame.minX, notes.frame.minX, accuracy: 1, detailLocation())
-        XCTAssertEqual(footer.frame.minY - notes.frame.maxY, 21, accuracy: 3, detailLocation())
+        XCTAssertEqual(dateFrame.minX, notesFrame.minX, accuracy: 1, detailLocation())
+        XCTAssertEqual(dateFrame.minY - notesFrame.maxY, 21, accuracy: 3, detailLocation())
     }
 
     private func detailLocation(line: UInt = #line) -> String {
