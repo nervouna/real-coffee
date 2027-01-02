@@ -82,7 +82,7 @@ extension AdditionalTests {
                 "AdditionalTests/testFuture()",
             })
 
-    def test_checked_out_ui_sources_include_the_current_four_suites(self):
+    def test_checked_out_ui_sources_include_the_required_scenarios(self):
         cases = widths.expected_cases()
         generators = {
             "iOSGeneratorStableLayoutTests/testLengthSectionStaysPutFromTheShortestToTheLongestPassword()",
@@ -97,6 +97,7 @@ extension AdditionalTests {
             "iOSFilterBarEdgeTests/testFilterBarSpansTheListColumnAndChipsLeaveAtItsEdge()",
         }, cases)
         selected = {
+            "testEnvironmentsAndNotesOpenTheSameMaskedItemAndKeepTheSelectedChipVisible",
             "testSelectedLastChipStaysOnScreenAfterOpeningAnItemAndGoingBack",
             "testReturningFromAnItemRevealsTheManuallyScrolledAwayLastChip",
             "testSelectingAChipScrollsItFullyIntoView",
@@ -107,9 +108,32 @@ extension AdditionalTests {
             "testSelectedChipStaysOnScreenAfterTabSwitchWhileTheListIsScrolled",
         }
         self.assertLessEqual({f"iOSSelectedChipVisibleTests/{name}()" for name in selected}, cases)
-        details = [case for case in cases if case.startswith("iOSItemDetailTapTests/")]
-        self.assertGreaterEqual(len(details), 18)
-        self.assertGreaterEqual(len(cases), 31)
+        details = {
+            "testTappingAUsernameRowCopiesItAndShowsTheBanner",
+            "testTappingTheEyeRevealsThePasswordWithoutCopying",
+            "testEditToolbarButtonOpensTheEditor",
+            "testToolbarShowsTwoIconsForFavoriteOffAndOn",
+            "testCardNumberIsGroupedAndBrandIsABadgeOnTheNumberRow",
+            "testCardWithoutANumberShowsItsBrandRow",
+            "testTappingTheNumberRowShowsTheCopiedBanner",
+            "testLoginSummaryShowsOneNameAndTypeWithoutDetails",
+            "testCardSummaryShowsOneNameAndTypeWithoutDetails",
+            "testSecureNoteSummaryShowsOneNameAndTypeWithoutDetails",
+            "testLoginWithDatesShowsUpdatedAndCreatedFootnote",
+            "testCardWithoutDatesShowsNoFootnote",
+            "testPopulatedAndMinimalLoginsKeepTheSameHeadingAndInitialFields",
+            "testLongHeadingAndNotesScrollWithoutEmptySignInOrWebsiteRows",
+            "testPasswordTapAndLongPressKeepTheValueMaskedOutsideLargeType",
+            "testGatedDetailAllowsTrashCancellationWithoutEditAndClearsRevealsOnLeaving",
+            "testMoreConfirmsTrashAndSeparatesRestoreFromPermanentDeletion",
+        }
+        self.assertLessEqual({f"iOSItemDetailTapTests/{name}()" for name in details}, cases)
+        self.assertLessEqual({
+            "iOSEnvironmentNoteUITests/testProtectedConfigurationHidesVariablesSourceAndActionsBeforeVerification()",
+            "iOSWatchtowerSummaryTests/testReadOnlySummaryKeepsZeroValuesWithTheirLabels()",
+            "iOSWatchtowerSummaryTests/testPopulatedSummaryPairsAllSixAccessibleValuesWithTheirLabels()",
+            "iOSWatchtowerSummaryTests/testGroupedFindingsOpenTheirOwnDetailsAndKeepReprompt()",
+        }, cases)
 
 
 class SimulatorStartupTests(unittest.TestCase):

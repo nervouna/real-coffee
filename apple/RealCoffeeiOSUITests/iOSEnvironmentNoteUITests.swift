@@ -11,7 +11,7 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
 
     private func row(_ name: String) -> XCUIElement {
         let result = app.cells.containing(.staticText, identifier: name).element
-        XCTAssertTrue(result.waitForExistence(timeout: 20))
+        XCTAssertTrue(isPresent(result, within: 20))
         return result
     }
 
@@ -32,14 +32,14 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         row("Workspace").tap()
         let firstIdentifier = "REGION, line 2"
         let first = app.buttons[firstIdentifier]
-        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(first, within: 10))
         XCTAssertTrue(app.staticTexts["Secure Note"].exists)
         XCTAssertTrue(app.buttons["Team"].exists)
         let maskedBeforeCopy = first.value as? String == "Hidden value"
         XCTAssertTrue(maskedBeforeCopy)
         assertMasked()
         first.tap()
-        XCTAssertTrue(app.staticTexts["Value copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["Value copied"], within: 5))
         let matches = app.buttons.matching(identifier: firstIdentifier).allElementsBoundByAccessibilityElement
         guard matches.count == 1, let target = matches.first else {
             XCTFail("Expected exactly one variable row after copying")
@@ -58,22 +58,22 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         XCTAssertTrue(maskedAfterCopy)
         target.press(forDuration: 1)
         let assignment = app.buttons["Copy KEY=VALUE"]
-        XCTAssertTrue(assignment.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(assignment, within: 5))
         XCTAssertTrue(app.buttons["Copy Value"].exists)
         XCTAssertTrue(app.buttons["Reveal"].exists)
         assertMasked()
         assignment.tap()
-        XCTAssertTrue(app.staticTexts["Assignment copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["Assignment copied"], within: 5))
         app.buttons["Actions for REGION, line 2"].tap()
-        XCTAssertTrue(assignment.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(assignment, within: 5))
         app.buttons["Copy Value"].tap()
-        XCTAssertTrue(app.staticTexts["Value copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["Value copied"], within: 5))
         app.navigationBars["Workspace"].buttons["More"].tap()
         let copyAll = app.buttons["Copy All"]
-        XCTAssertTrue(copyAll.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(copyAll, within: 5))
         XCTAssertTrue(app.buttons["Move to Trash"].exists)
         copyAll.tap()
-        XCTAssertTrue(app.staticTexts["Configuration copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["Configuration copied"], within: 5))
         assertMasked()
     }
 
@@ -81,9 +81,9 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         app.launch()
         row("Workspace").tap()
         let reveal = app.buttons["Reveal REGION, line 4"]
-        XCTAssertTrue(reveal.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(reveal, within: 10))
         reveal.tap()
-        XCTAssertTrue(app.buttons["Hide REGION, line 4"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.buttons["Hide REGION, line 4"], within: 5))
         let selectedValueRevealed = app.buttons["REGION, line 4"].value as? String == "delta-value"
         XCTAssertTrue(selectedValueRevealed)
         let firstValueMasked = app.buttons["REGION, line 2"].value as? String == "Hidden value"
@@ -99,7 +99,7 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         app.buttons["Clear variable search"].tap()
         find.tap()
         find.typeText("mountain")
-        XCTAssertTrue(app.staticTexts["No matching variables"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["No matching variables"], within: 5))
         XCTAssertFalse(app.buttons["REGION, line 2"].exists)
         assertMasked()
     }
@@ -109,18 +109,18 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         app.launch()
         row("Workspace").tap()
         let find = app.textFields["Find Variable"]
-        XCTAssertTrue(find.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(find, within: 10))
         find.tap()
         find.typeText("empty")
         XCTAssertTrue(app.buttons["REGION, line 2"].waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.buttons["EMPTY"].exists)
         app.navigationBars["Workspace"].buttons["More"].tap()
         let export = app.buttons["Export .env"]
-        XCTAssertTrue(export.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(export, within: 5))
         XCTAssertTrue(app.buttons["Copy All"].exists)
         export.tap()
         let warning = app.alerts["Export .env?"]
-        XCTAssertTrue(warning.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(warning, within: 5))
         let plaintext = NSPredicate(format: "label CONTAINS %@", "All variables will be saved in plaintext")
         XCTAssertTrue(warning.staticTexts.matching(plaintext).firstMatch.exists)
         XCTAssertTrue(warning.buttons["Continue to Files"].exists)
@@ -130,21 +130,25 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         assertMasked()
     }
 
-    func testProtectedConfigurationDoesNotOfferVariablesOrCopyAllBeforeVerification() {
+    func testProtectedConfigurationHidesVariablesSourceAndActionsBeforeVerification() {
         app.launchArguments.append("-rcEnvironmentReprompt")
         app.launch()
         let workspace = row("Workspace")
         XCTAssertFalse(workspace.staticTexts["3 variables"].exists)
         workspace.tap()
-        XCTAssertTrue(app.secureTextFields["Master Password"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.secureTextFields["Master Password"], within: 10))
         XCTAssertFalse(app.textFields["Find Variable"].exists)
         XCTAssertFalse(app.buttons["REGION, line 2"].exists)
         XCTAssertFalse(app.buttons["Team"].exists)
         XCTAssertFalse(app.staticTexts["Variables"].exists)
-        app.navigationBars["Workspace"].buttons["More"].tap()
-        XCTAssertTrue(app.buttons["Move to Trash"].waitForExistence(timeout: 5))
+        let bar = app.navigationBars["Workspace"]
+        XCTAssertFalse(bar.buttons["Edit"].exists)
+        bar.buttons["More"].tap()
+        XCTAssertTrue(isPresent(app.buttons["Move to Trash"], within: 5))
         XCTAssertFalse(app.buttons["Copy All"].exists)
         XCTAssertFalse(app.buttons["Export .env"].exists)
+        XCTAssertFalse(app.buttons["View Source"].exists)
+        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "environmentSource").firstMatch.exists)
         assertMasked()
     }
 
@@ -222,7 +226,7 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         app.launch()
         let login = row("Fixture Login")
         let filters = app.scrollViews["categoryFilterBar"]
-        XCTAssertTrue(filters.waitForExistence(timeout: 20))
+        XCTAssertTrue(isPresent(filters, within: 20))
         let notes = filters.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Notes'")).element
         notes.tap()
         XCTAssertFalse(login.exists)
@@ -235,7 +239,7 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         app.launch()
         let plain = row("Fixture Note")
         let filters = app.scrollViews["categoryFilterBar"]
-        XCTAssertTrue(filters.waitForExistence(timeout: 20))
+        XCTAssertTrue(isPresent(filters, within: 20))
         filters.swipeLeft()
         let environments = filters.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Environments'")).element
         XCTAssertTrue(environments.isHittable)
@@ -249,8 +253,8 @@ final class iOSEnvironmentNoteUITests: XCTestCase {
         app.launch()
         row("Fixture Note").swipeLeft()
         let copy = app.buttons["Copy"]
-        XCTAssertTrue(copy.waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(copy, within: 5))
         copy.tap()
-        XCTAssertTrue(app.staticTexts["Notes copied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(isPresent(app.staticTexts["Notes copied"], within: 5))
     }
 }

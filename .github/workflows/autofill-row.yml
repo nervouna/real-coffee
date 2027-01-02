@@ -48,6 +48,7 @@ jobs:
           nice -n 15 xcodebuild test -project apple/RealCoffee.xcodeproj -scheme RealCoffeeiOS \
             -destination "id=$PRIMARY" -jobs 2 -parallel-testing-enabled NO \
             -only-testing:RealCoffeeiOSTests/iOSAutoFillRowTests/testAutoFillRows \
+            'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) AUTOFILL_ROW_REVIEW' \
             -resultBundlePath "$RUNNER_TEMP/rows.xcresult" CODE_SIGNING_ALLOWED=NO \
             > "$RUNNER_TEMP/rows.log" 2>&1 || status=$?
           grep -E '^AutoFill (checking|enabled|disabled|unavailable) heights=\[[0-9, ]+\] gaps=\[[-0-9, ]*\]$|iOSAutoFillRowTests.swift:[0-9]+(:[0-9]+)?: error:|^Test Case .*iOSAutoFillRowTests.*(passed|failed)' "$RUNNER_TEMP/rows.log" || true

@@ -17,7 +17,7 @@ final class iOSFilterBarEdgeTests: XCTestCase {
 
     private func filterBar() -> XCUIElement {
         let bar = app.scrollViews["categoryFilterBar"]
-        XCTAssertTrue(bar.waitForExistence(timeout: 20))
+        XCTAssertTrue(isPresent(bar, within: 20))
         return bar
     }
 
@@ -103,13 +103,13 @@ final class iOSFilterBarEdgeTests: XCTestCase {
 
     private func listColumn() -> XCUIElement {
         let list = app.collectionViews.firstMatch
-        XCTAssertTrue(list.waitForExistence(timeout: 20))
+        XCTAssertTrue(isPresent(list, within: 20))
         return list
     }
 
     private func firstItemRow() -> XCUIElement {
         let row = app.cells.element(boundBy: 1)
-        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(row, within: 10))
         return row
     }
 
@@ -143,18 +143,16 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         launchFixture()
         let bar = filterBar()
         let first = bar.buttons.firstMatch
-        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(first, within: 10))
         XCTAssertEqual(first.frame.minX, firstItemRow().frame.minX + 16, accuracy: 1)
         let count = app.staticTexts["vaultItemCount"]
-        XCTAssertTrue(count.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(count, within: 10))
         XCTAssertEqual(app.staticTexts.matching(identifier: "vaultItemCount").count, 1)
         XCTAssertTrue(count.label.lowercased() == "4 items")
         let card = firstItemRow().frame
         XCTAssertFalse(count.frame.isEmpty)
         let leading = count.frame.minX - card.minX
-        XCTAssertGreaterThanOrEqual(leading, 15)
-        XCTAssertLessThanOrEqual(leading, 17)
-        XCTAssertEqual(count.frame.minX, card.minX + 16, accuracy: 1)
+        XCTAssertEqual(leading, 16, accuracy: 1)
         XCTAssertLessThan(count.frame.width, card.width / 2)
     }
 
@@ -170,7 +168,7 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTAssertEqual(bar.frame.minX, expectedFrame.minX, accuracy: 1)
         XCTAssertEqual(bar.frame.maxX, expectedFrame.maxX, accuracy: 1)
         let leadingButton = bar.buttons.firstMatch
-        XCTAssertTrue(leadingButton.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(leadingButton, within: 10))
         let allChips = bar.buttons.containing(NSPredicate(format: "label BEGINSWITH %@", "All"))
         let matches = allChips.allElementsBoundByAccessibilityElement
         XCTAssertEqual(matches.count, 1)
@@ -201,8 +199,12 @@ final class iOSFilterBarEdgeTests: XCTestCase {
         XCTContext.runActivity(named: "Filter finger \(final.finger)") { _ in }
         #endif
         XCTAssertLessThan(scrolledFrame.minX, restX)
-        for _ in 0..<4 { bar.swipeLeft() }
         let last = bar.buttons.element(boundBy: bar.buttons.count - 1)
+        let edge = firstItemRow().frame.maxX - 16
+        for _ in 0..<4 {
+            bar.swipeLeft()
+            if abs(last.frame.maxX - edge) <= 1 { break }
+        }
         XCTAssertEqual(last.frame.maxX, firstItemRow().frame.maxX - 16, accuracy: 1)
     }
 }

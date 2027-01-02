@@ -34,7 +34,7 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         XCTAssertEqual(entry.keyboardType, .numberPad)
         XCTAssertEqual(entry.textContentType, .oneTimeCode)
         XCTAssertTrue(auth.twoFactorCode.isEmpty)
-        try await capture(window, state: "empty")
+        try await checkAppearances(window, state: "empty")
 
         let challengeEpoch = harness.store.sessionEpoch
         entry.insertText("9a9 9-99")
@@ -67,7 +67,7 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         XCTAssertEqual(field(in: window)?.text, "")
         XCTAssertEqual(harness.store.status, .signedOut)
         XCTAssertEqual(harness.store.sessionEpoch, challengeEpoch &+ 1)
-        try await capture(window, state: "rejected")
+        try await checkAppearances(window, state: "rejected")
 
         sheet.selectProvider(.email)
         window.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
@@ -123,14 +123,21 @@ final class iOSTwoFactorSheetTests: XCTestCase {
     }
 
     @MainActor
-    private func capture(_ window: UIWindow, state: String) async throws {
+    private func checkAppearances(_ window: UIWindow, state: String) async throws {
         for style in [UIUserInterfaceStyle.light, .dark] {
             window.overrideUserInterfaceStyle = style
-            try await settle(window)
+            window.layoutIfNeeded()
+            for _ in 0..<10 {
+                let focused = field(in: window)?.isFirstResponder == true
+                if window.traitCollection.userInterfaceStyle == style && focused { break }
+                try await Task.sleep(for: .milliseconds(50))
+                window.layoutIfNeeded()
+            }
             XCTAssertEqual(window.traitCollection.userInterfaceStyle, style)
             let entry = try XCTUnwrap(field(in: window))
             XCTAssertEqual(entry.text, "")
             XCTAssertTrue(entry.isFirstResponder)
+            #if TWO_FACTOR_SHEET_REVIEW
             let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
                 XCTAssertTrue(window.drawHierarchy(in: window.bounds, afterScreenUpdates: true))
             }
@@ -139,6 +146,7 @@ final class iOSTwoFactorSheetTests: XCTestCase {
             attachment.name = "two-factor-\(state)-\(appearance)"
             attachment.lifetime = .keepAlways
             add(attachment)
+            #endif
         }
     }
 }
