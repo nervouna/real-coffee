@@ -23,6 +23,17 @@ enum iOSUITestFixture {
         CommandLine.arguments.contains(longLaunchArgument)
     }
 
+    private static let identities = FixtureCredentialIdentityStore()
+
+    @MainActor
+    static func settingsHelper() -> AutoFillSettingsHelper {
+        AutoFillSettingsHelper(
+            fetchIsEnabled: { await identities.state().isEnabled },
+            requestTurnOn: { await identities.enable() },
+            openCredentialSettings: {}
+        )
+    }
+
     static func filler() -> [FfiVaultItem] {
         let trashedNoteIndex = 16
         return (1...trashedNoteIndex).map { index in
@@ -91,7 +102,7 @@ enum iOSUITestFixture {
             userDefaults: defaults,
             engine: engine,
             engineFactory: { _, _, _, _ in engine },
-            credentialIdentitySyncService: CredentialIdentitySyncService(store: FixtureCredentialIdentityStore())
+            credentialIdentitySyncService: CredentialIdentitySyncService(store: identities)
         )
         return (store, defaults)
     }
@@ -324,12 +335,26 @@ private struct FixtureBiometricAuthenticator: BiometricAuthenticator {
     func authenticate(reason: String, allowDevicePasscodeFallback: Bool) async throws {}
 }
 
-private struct FixtureCredentialIdentityStore: CredentialIdentityStoreClient {
-    func state() async -> CredentialIdentityStoreState {
-        CredentialIdentityStoreState(isEnabled: false, supportsIncrementalUpdates: false)
+private actor FixtureCredentialIdentityStore: CredentialIdentityStoreClient {
+    private var enabled = false
+    private var failNextWrite = false
+
+    func enable() -> Bool {
+        enabled = true
+        failNextWrite = CommandLine.arguments.contains("-rcSettingsSyncRetry")
+        return enabled
     }
 
-    func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {}
+    func state() async -> CredentialIdentityStoreState {
+        CredentialIdentityStoreState(isEnabled: enabled, supportsIncrementalUpdates: false)
+    }
+
+    func replaceCredentialIdentities(_ identities: sending [any ASCredentialIdentity]) async throws {
+        if failNextWrite {
+            failNextWrite = false
+            throw FfiError.InvalidInput(message: "AutoFill sync unavailable.")
+        }
+    }
 
     func removeAllCredentialIdentities() async throws {}
 }

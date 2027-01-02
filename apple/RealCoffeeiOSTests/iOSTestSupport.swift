@@ -141,7 +141,8 @@ struct iOSTestStoreHarness {
         engine: iOSTestVaultEngine = iOSTestVaultEngine(),
         keychainBackend: iOSTestKeychainBackend = iOSTestKeychainBackend(),
         biometrics: iOSTestBiometricAuthenticator = iOSTestBiometricAuthenticator(),
-        defaultsSuiteName: String? = nil
+        defaultsSuiteName: String? = nil,
+        identityStore: any CredentialIdentityStoreClient = iOSTestCredentialIdentityStoreClient()
     ) -> iOSTestStoreHarness {
         let suiteName = defaultsSuiteName ?? "io.damao.realcoffee.iostest.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard
@@ -170,9 +171,7 @@ struct iOSTestStoreHarness {
             userDefaults: defaults,
             engine: engine,
             engineFactory: { _, _, _, _ in engine },
-            credentialIdentitySyncService: CredentialIdentitySyncService(
-                store: iOSTestCredentialIdentityStoreClient()
-            )
+            credentialIdentitySyncService: CredentialIdentitySyncService(store: identityStore)
         )
         return iOSTestStoreHarness(
             store: store,

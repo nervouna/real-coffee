@@ -1097,43 +1097,41 @@ private final class LayoutFixture {
             requestTurnOn: state == "unavailable" ? nil : request,
             openCredentialSettings: {}
         )
-        let root = try await mount(iOSSettingsView(
-            store: store, splitViewModel: VaultSplitViewModel(userDefaults: defaults),
-            lifecycleCoordinator: lifecycle, clipboardBanner: banner, autoFillHelper: helper
-        ))
+        @MainActor func show(
+            _ page: iOSSettingsView.Page?, rows: [Int]
+        ) async throws -> UIHostingController<iOSSettingsView> {
+            let root = try await mount(iOSSettingsView(
+                store: store, splitViewModel: VaultSplitViewModel(userDefaults: defaults),
+                lifecycleCoordinator: lifecycle, clipboardBanner: banner, autoFillHelper: helper, initialPage: page
+            ))
+            let list = try form(in: root)
+            try expectLayout(rowCounts(in: list) == rows)
+            let visible = list.bounds.inset(by: list.adjustedContentInset).insetBy(dx: -1, dy: -1)
+            for section in 0..<list.numberOfSections {
+                for item in 0..<list.numberOfItems(inSection: section) {
+                    let path = IndexPath(item: item, section: section)
+                    let cell = try XCTUnwrap(list.cellForItem(at: path))
+                    try expectLayout(visible.contains(cell.frame))
+                }
+            }
+            return root
+        }
+
+        if state == "disabled" {
+            let top = try await show(nil, rows: [5, 1, 1])
+            if destination.phone {
+                try await record("settings-top", root: top, title: "Settings")
+            }
+            _ = try await show(.account, rows: [3])
+            _ = try await show(.security, rows: [3])
+            _ = try await show(.vault, rows: [2])
+            _ = try await show(.clipboard, rows: [3])
+        }
+        let autoFillRows = state == "disabled" || state == "checking" ? 4 : 3
+        let root = try await show(.autoFill, rows: [autoFillRows])
         try expectLayout(helper.isRefreshing == (state == "checking") && helper.hasCheckedStatus == (state != "checking"))
         try expectLayout(helper.isEnabled == (state == "enabled"))
-        let form = try form(in: root)
-        let sections = (0..<form.numberOfSections).filter { form.numberOfItems(inSection: $0) > 0 }
-        let autoFillRows = state == "disabled" || state == "checking" ? 4 : 3
-        try expectLayout(rowCounts(in: form) == [4, 3, 2, 3, autoFillRows, 1])
-        let paths = sections.flatMap { section in
-            (0..<form.numberOfItems(inSection: section)).map { IndexPath(item: $0, section: section) }
-        }
-        var covered = Set<IndexPath>()
-        @MainActor func visibleRows() -> Set<IndexPath> {
-            let visible = form.bounds.inset(by: form.adjustedContentInset).insetBy(dx: -1, dy: -1)
-            return Set(paths.filter { path in
-                guard let cell = form.cellForItem(at: path) else { return false }
-                return visible.contains(cell.frame)
-            })
-        }
-        if destination.phone {
-            if state == "disabled" {
-                covered = visibleRows()
-                try await record("settings-top", root: root, title: "Settings")
-            }
-            let bottom = form.contentSize.height - form.bounds.height + form.adjustedContentInset.bottom
-            form.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
-            try await settlePresentation()
-        } else if let last = paths.last, !visibleRows().contains(last) {
-            form.scrollToItem(at: last, at: .bottom, animated: false)
-            try await settlePresentation()
-        }
-        covered.formUnion(visibleRows())
-        try expectLayout(Set(paths.suffix(autoFillRows + 1)).isSubset(of: covered))
-        if state == "disabled" { try expectLayout(covered == Set(paths)) }
-        try await record("settings-" + state, root: root, title: "Settings")
+        try await record("settings-" + state, root: root, title: "AutoFill")
     }
 
     private func mount<Content: View>(
