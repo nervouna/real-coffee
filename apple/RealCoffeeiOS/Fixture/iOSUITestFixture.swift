@@ -2,6 +2,7 @@
 import AuthenticationServices
 import Foundation
 import RealCoffeeKit
+import UIKit
 
 enum iOSUITestFixture {
     static let launchArgument = "-rcUITestFixture"
@@ -78,6 +79,12 @@ enum iOSUITestFixture {
             storagePaths: StoragePaths(baseDirectory: tempRoot, source: .custom)
         )
         let defaults = UserDefaults(suiteName: "io.damao.realcoffee.uitest") ?? .standard
+        let clipboard = ClipboardService(pasteboard: .withUniqueName())
+        if CommandLine.arguments.contains("-rcLongCopyTimer") {
+            clipboard.clearTimeoutSeconds = 120
+        } else if CommandLine.arguments.contains("-rcUntimedCopy") {
+            clipboard.clearTimeoutSeconds = 0
+        }
         let store = VaultStore(
             environment: environment,
             keychainStore: KeychainStore(
@@ -86,6 +93,7 @@ enum iOSUITestFixture {
                 backend: FixtureKeychainBackend()
             ),
             biometricAuthenticator: FixtureBiometricAuthenticator(),
+            clipboardService: clipboard,
             userDefaults: defaults,
             engine: engine,
             engineFactory: { _, _, _, _ in engine },

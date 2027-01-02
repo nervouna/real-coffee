@@ -33,62 +33,87 @@ struct StrengthBadge: View {
     }
 }
 
-struct ClipboardCountdownBanner: View {
-    @Bindable var store: VaultStore
-    @Bindable var controller: ClipboardBannerController
+struct ClipboardCountdownBanner: ViewModifier {
+    let store: VaultStore
+    let controller: ClipboardBannerController
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    var body: some View {
-        if controller.isVisible, let label = controller.copiedLabel {
-            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                let remaining = controller.remainingSeconds(at: context.date)
-                HStack(spacing: iOSLayout.controlInset) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-
-                    VStack(alignment: .leading, spacing: iOSLayout.textGap) {
-                        Text("\(label) copied")
-                            .font(.subheadline.weight(.semibold))
-                        if let remaining {
-                            Text("Clipboard clears in \(remaining)s")
-                                .font(iOSLayout.statusCaption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Copied to clipboard")
-                                .font(iOSLayout.statusCaption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Spacer()
-
-                    if remaining != nil {
-                        Button("Clear") {
-                            controller.clearClipboardNow(store: store)
-                        }
-                        .font(iOSLayout.statusCaption.weight(.semibold))
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    Button {
-                        controller.dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(iOSLayout.statusCaption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderless)
+    func body(content: Content) -> some View {
+        content.safeAreaInset(edge: .bottom, spacing: .zero) {
+            if controller.isVisible, let label = controller.copiedLabel {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    confirmation(label: label, remaining: controller.remainingSeconds(at: context.date))
                 }
-                .padding(iOSLayout.bannerInsets)
-                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: iOSLayout.bannerRadius))
-                .overlay(
-                    RoundedRectangle(cornerRadius: iOSLayout.bannerRadius)
-                        .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
                 .padding(.horizontal, iOSLayout.contentInset)
                 .padding(.bottom, iOSLayout.controlGap)
+                .transition(.opacity)
             }
-            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
+        .animation(.easeInOut(duration: 0.2), value: controller.isVisible)
+    }
+
+    private func confirmation(label: String, remaining: Int?) -> some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .trailing, spacing: iOSLayout.controlGap))
+            : AnyLayout(HStackLayout(spacing: iOSLayout.controlGap))
+        return layout {
+            HStack(spacing: iOSLayout.controlGap) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: iOSLayout.textGap) {
+                    Text("\(label) copied")
+                        .font(.subheadline.weight(.semibold))
+                    if let remaining {
+                        Text("Clipboard clears in \(remaining)s")
+                            .font(iOSLayout.statusCaption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Copied to clipboard")
+                            .font(iOSLayout.statusCaption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: iOSLayout.controlGap) {
+                if remaining != nil {
+                    Button {
+                        controller.clearClipboardNow(store: store)
+                    } label: {
+                        Text("Clear")
+                            .padding(.horizontal, iOSLayout.controlGap)
+                            .padding(.vertical, iOSLayout.labelGap)
+                            .background(.quaternary, in: Capsule())
+                            .frame(minWidth: iOSLayout.minimumControlHeight, minHeight: iOSLayout.minimumControlHeight)
+                            .contentShape(Rectangle())
+                    }
+                }
+
+                Button {
+                    controller.dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .frame(minWidth: iOSLayout.minimumControlHeight, minHeight: iOSLayout.minimumControlHeight)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Dismiss copy confirmation")
+            }
+            .buttonStyle(.borderless)
+            .font(iOSLayout.statusCaption.weight(.semibold))
+            .fixedSize()
+        }
+        .padding(iOSLayout.bannerInsets)
+        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: iOSLayout.bannerRadius))
+        .overlay(
+            RoundedRectangle(cornerRadius: iOSLayout.bannerRadius)
+                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("clipboardConfirmation")
     }
 }
