@@ -28,7 +28,9 @@ final class iOSGeneratorMetricsTests: XCTestCase {
         host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         root.view.addSubview(host.view)
         host.didMove(toParent: root)
-        window.isHidden = false
+        UIView.performWithoutAnimation {
+            window.isHidden = false
+        }
 
         let initial = try await output(in: host.view, window: window, category: .large)
         let value = try XCTUnwrap(initial.text)
@@ -79,7 +81,9 @@ final class iOSGeneratorMetricsTests: XCTestCase {
         host.view.frame = CGRect(x: 0, y: 0, width: width, height: 1200)
         root.view.addSubview(host.view)
         host.didMove(toParent: root)
-        window.isHidden = false
+        UIView.performWithoutAnimation {
+            window.isHidden = false
+        }
 
         for category in [UIContentSizeCategory.large, .accessibilityMedium] {
             window.traitOverrides.preferredContentSizeCategory = category
@@ -121,7 +125,9 @@ final class iOSGeneratorMetricsTests: XCTestCase {
             for count in [3, 20] {
                 model.wordCount = count
                 model.regenerate()
-                let text = try await output(in: host.view, window: window, category: category, expected: model.generatedValue)
+                let text = try await output(
+                    in: host.view, window: window, category: category, expected: model.generatedValue, lineBreak: .byCharWrapping
+                )
                 XCTAssertEqual(model.generatedValue.split(separator: "_").count, count)
                 XCTAssertTrue(text.text == model.generatedValue)
                 XCTAssertTrue(text.accessibilityValue == model.generatedValue)
@@ -243,11 +249,12 @@ final class iOSGeneratorMetricsTests: XCTestCase {
     @MainActor
     private func output(
         in host: UIView, window: UIWindow, category: UIContentSizeCategory, expected: String? = nil,
-        largerThan size: CGFloat = 0, tallerThan height: CGFloat = 0,
+        lineBreak: NSLineBreakMode = .byTruncatingMiddle, largerThan size: CGFloat = 0, tallerThan height: CGFloat = 0,
         file: StaticString = #filePath, line: UInt = #line
     ) async throws -> UITextView {
         let deadline = ContinuousClock.now + .seconds(4)
         var samples = OutputSamples()
+        var observations = 0
         host.setNeedsLayout()
         repeat {
             window.layoutIfNeeded()
@@ -257,7 +264,9 @@ final class iOSGeneratorMetricsTests: XCTestCase {
             let stable = samples.stable(
                 view, in: host, window: window, category: category, largerThan: size, tallerThan: height
             )
-            if stable, let view, let font = view.font, ContinuousClock.now < deadline {
+            guard ContinuousClock.now < deadline else { break }
+            observations += 1
+            if stable, let view, let font = view.font {
                 XCTAssertEqual(font, UIFont.monospacedSystemFont(ofSize: font.pointSize, weight: .regular))
                 let rendered = try XCTUnwrap(view.attributedText)
                 XCTAssertGreaterThan(rendered.length, 0)
@@ -266,7 +275,7 @@ final class iOSGeneratorMetricsTests: XCTestCase {
                     XCTAssertEqual(attribute as? UIFont, font)
                 }
                 rendered.enumerateAttribute(.paragraphStyle, in: range) { attribute, _, _ in
-                    XCTAssertEqual((attribute as? NSParagraphStyle)?.lineBreakMode, .byCharWrapping)
+                    XCTAssertEqual((attribute as? NSParagraphStyle)?.lineBreakMode, lineBreak)
                 }
                 XCTAssertTrue(view.isSelectable)
                 XCTAssertFalse(view.isEditable)
@@ -275,6 +284,7 @@ final class iOSGeneratorMetricsTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(50))
         } while ContinuousClock.now < deadline
+        XCTAssertGreaterThanOrEqual(observations, 2, "Too few observations within the layout deadline")
         let view = try XCTUnwrap(outputView(in: host))
         XCTAssertTrue(host.window === window && view.window === window)
         if let expected { XCTAssertTrue(view.text == expected) }

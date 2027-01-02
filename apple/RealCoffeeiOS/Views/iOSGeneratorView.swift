@@ -121,19 +121,22 @@ struct iOSGeneratorView: View {
             set: { viewModel.setCount($0, for: group) }
         )
         let state = count == 0 ? "Off" : "At least \(count)"
-        return VStack(alignment: .leading, spacing: .zero) {
-            Stepper(value: selection, in: viewModel.countRange(for: group)) {
+        return HStack {
+            VStack(alignment: .leading, spacing: .zero) {
                 Text(title)
                     .foregroundStyle(count == 0 ? .secondary : .primary)
+                Text(state)
+                    .font(iOSLayout.statusCaption.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
-            .accessibilityLabel(Text(title))
-            .accessibilityValue(state)
-            .accessibilityIdentifier("generator\(title)Stepper")
-            Text(state)
-                .font(iOSLayout.statusCaption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
+            .accessibilityHidden(true)
+            Spacer()
+            GeneratorCountStepper(
+                title: title, state: state, selection: selection, range: viewModel.countRange(for: group)
+            )
+            .fixedSize()
         }
+        .frame(minHeight: iOSLayout.minimumControlHeight)
         .listRowInsets(iOSLayout.generatorStepperInsets)
     }
 
@@ -153,6 +156,50 @@ struct iOSGeneratorView: View {
             Toggle("Include a number", isOn: $viewModel.includeNumber)
         }
         .onChange(of: viewModel.passphraseOptions()) { _, _ in viewModel.regenerate() }
+    }
+}
+
+private struct GeneratorCountStepper: UIViewRepresentable {
+    let title: String
+    let state: String
+    let selection: Binding<Int>
+    let range: ClosedRange<Int>
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var selection: Binding<Int>
+
+        init(selection: Binding<Int>) {
+            self.selection = selection
+        }
+
+        @objc func changed(_ sender: UIStepper) {
+            selection.wrappedValue = Int(sender.value)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(selection: selection)
+    }
+
+    func makeUIView(context: Context) -> UIStepper {
+        let stepper = UIStepper()
+        stepper.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .valueChanged)
+        return stepper
+    }
+
+    func updateUIView(_ stepper: UIStepper, context: Context) {
+        context.coordinator.selection = selection
+        if stepper.minimumValue > Double(range.lowerBound) {
+            stepper.minimumValue = Double(range.lowerBound)
+        }
+        stepper.maximumValue = Double(max(range.lowerBound + 1, range.upperBound))
+        stepper.minimumValue = Double(range.lowerBound)
+        stepper.value = Double(selection.wrappedValue)
+        stepper.isEnabled = context.environment.isEnabled && range.lowerBound < range.upperBound
+        stepper.accessibilityIdentifier = "generator\(title)Stepper"
+        stepper.accessibilityLabel = title
+        stepper.accessibilityValue = state
     }
 }
 
@@ -241,9 +288,10 @@ private struct GeneratorOutputText: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        if view.text != value {
+        let lineBreak: NSLineBreakMode = mode == .password ? .byTruncatingMiddle : .byCharWrapping
+        if view.text != value || view.textContainer.lineBreakMode != lineBreak {
             let paragraph = NSMutableParagraphStyle()
-            paragraph.lineBreakMode = .byCharWrapping
+            paragraph.lineBreakMode = lineBreak
             view.attributedText = NSAttributedString(
                 string: value,
                 attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph]
@@ -259,7 +307,6 @@ private struct GeneratorOutputText: UIViewRepresentable {
             view.textContainer.maximumNumberOfLines = limit
             view.invalidateIntrinsicContentSize()
         }
-        let lineBreak: NSLineBreakMode = mode == .password ? .byTruncatingMiddle : .byCharWrapping
         if view.textContainer.lineBreakMode != lineBreak {
             view.textContainer.lineBreakMode = lineBreak
         }
