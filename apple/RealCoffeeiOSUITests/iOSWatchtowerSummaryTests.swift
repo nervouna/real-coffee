@@ -33,15 +33,34 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
             "Total Logins", "Weak Passwords", "Logins with Reused Passwords",
             "Missing 2FA", "Passwords at least 365 days old", "Unsecured HTTP Sites",
         ]
-        let elements = descendants(of: try app.collectionViews.firstMatch.snapshot())
-        let metrics = try orderedMetrics(in: elements)
+        let (cell, metrics) = try overview(in: app.collectionViews.firstMatch)
+        let measurements = descendants(of: cell).filter { element in
+            guard let value = element.value as? String else { return false }
+            return Int(value) != nil
+        }
+        XCTAssertEqual(measurements.count, labels.count, "Expected six numeric values in the overview")
         XCTAssertEqual(metrics.count, labels.count)
         XCTAssertEqual(metrics.count, expected.count)
         for (index, metric) in metrics.enumerated() {
+            let matches = measurements.filter { $0.label == labels[index] }
+            XCTAssertEqual(matches.count, 1, "Accessible measurement count at position \(index)")
+            let measurement = try XCTUnwrap(matches.first)
+            XCTAssertTrue(measurement.identifier == metric.identifier, "Metric identity at position \(index)")
+            XCTAssertEqual(measurement.frame, metric.frame)
             XCTAssertTrue(metric.label == labels[index], "Accessible label at position \(index)")
             XCTAssertTrue(metric.value as? String == expected[index], "Accessible value at position \(index)")
-            XCTAssertEqual(elements.filter { $0.label == labels[index] }.count, 1, "Label count at position \(index)")
         }
+    }
+
+    @MainActor
+    private func overview(in list: XCUIElement) throws -> (any XCUIElementSnapshot, [any XCUIElementSnapshot]) {
+        let elements = descendants(of: try list.snapshot())
+        let metrics = try orderedMetrics(in: elements)
+        let cells = elements.filter { cell in
+            cell.elementType == .cell && metrics.allSatisfy { cell.frame.contains($0.frame) }
+        }
+        XCTAssertEqual(cells.count, 1, "All metrics must share a single native cell")
+        return (try XCTUnwrap(cells.first), metrics)
     }
 
     @MainActor
@@ -60,13 +79,8 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
         for fixture in ["-rcDetail-long", "-rcWatchtower"] {
             let app = openWatchtower(fixture)
             let list = app.collectionViews.firstMatch
-            let elements = descendants(of: try list.snapshot())
-            let frames = try orderedMetrics(in: elements).map { $0.frame }
-            let cells = elements.filter { cell in
-                cell.elementType == .cell && frames.allSatisfy { cell.frame.contains($0) }
-            }
-            XCTAssertEqual(cells.count, 1, "All metrics must share a single native cell")
-            let cell = try XCTUnwrap(cells.first)
+            let (cell, metrics) = try overview(in: list)
+            let frames = metrics.map { $0.frame }
             let affordances: Set<XCUIElement.ElementType> = [.button, .link, .image]
             XCTAssertFalse(descendants(of: cell).contains { affordances.contains($0.elementType) })
             XCTAssertTrue(app.frame.contains(cell.frame))
@@ -92,10 +106,9 @@ final class iOSWatchtowerSummaryTests: XCTestCase {
             XCTAssertTrue(frames[1].contains(point.screenPoint))
             point.tap()
             XCTAssertTrue(app.navigationBars["Watchtower"].exists)
-            let updated = descendants(of: try list.snapshot())
-            let currentFrames = try orderedMetrics(in: updated).map { $0.frame }
-            XCTAssertEqual(currentFrames, frames)
-            XCTAssertTrue(updated.contains { $0.elementType == .cell && $0.frame == cell.frame })
+            let (updated, current) = try overview(in: list)
+            XCTAssertEqual(current.map { $0.frame }, frames)
+            XCTAssertEqual(updated.frame, cell.frame)
             app.terminate()
         }
     }
