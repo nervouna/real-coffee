@@ -72,6 +72,9 @@ final class iOSGeneratorStableLayoutTests: XCTestCase {
         recordPhase(phase, checkpoint: "tab found")
         tab.tap()
         recordPhase(phase, checkpoint: "tab tapped")
+        XCTAssertEqual(app.state, .runningForeground)
+        XCTAssertTrue(app.navigationBars["Generator"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.state, .runningForeground)
     }
 
     private enum Gesture: String {

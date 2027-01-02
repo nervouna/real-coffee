@@ -17,6 +17,8 @@ final class iOSGeneratorInsertionTests: XCTestCase {
         XCTAssertTrue(generate.waitForExistence(timeout: 10))
         XCTAssertTrue(generate.isHittable)
         generate.tap()
+        XCTAssertEqual(app.state, .runningForeground)
+        XCTAssertTrue(app.navigationBars["Generator"].waitForExistence(timeout: 10))
         let slider = app.sliders["generatorLengthSlider"]
         XCTAssertTrue(slider.waitForExistence(timeout: 10))
         slider.adjust(toNormalizedSliderPosition: 0.75)

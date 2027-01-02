@@ -297,27 +297,30 @@ private final class PasswordGlyphs: NSObject, NSLayoutManagerDelegate {
     }
 }
 
-private final class GeneratorTextView: UITextView {
+private final class GeneratorOutputHost: UIView {
+    let textView = UITextView(usingTextLayoutManager: false)
     let passwordGlyphs = PasswordGlyphs()
 
     override func layoutSubviews() {
+        super.layoutSubviews()
+        textView.frame = bounds
         let omitted = omittedCharacters()
         if omitted != passwordGlyphs.omitted {
             passwordGlyphs.omitted = omitted
-            layoutManager.invalidateGlyphs(
-                forCharacterRange: NSRange(location: 0, length: textStorage.length),
+            textView.layoutManager.invalidateGlyphs(
+                forCharacterRange: NSRange(location: 0, length: textView.textStorage.length),
                 changeInLength: 0, actualCharacterRange: nil
             )
         }
-        super.layoutSubviews()
     }
 
     private func omittedCharacters() -> Range<Int> {
-        guard textContainer.maximumNumberOfLines == 1, bounds.width > 0, let font else { return 0..<0 }
+        let width = textView.bounds.width
+        guard textView.textContainer.maximumNumberOfLines == 1, width > 0, let font = textView.font else { return 0..<0 }
         let attributes: [NSAttributedString.Key: Any] = [.font: font]
-        let width = bounds.width
-        let count = textStorage.length
-        guard (textStorage.string as NSString).size(withAttributes: attributes).width > width else { return 0..<0 }
+        let text = textView.textStorage.string as NSString
+        let count = text.length
+        guard text.size(withAttributes: attributes).width > width else { return 0..<0 }
         let advance = ("W" as NSString).size(withAttributes: attributes).width
         let ellipsis = ("…" as NSString).size(withAttributes: attributes).width
         let visible = min(count - 1, max(0, Int((width - ellipsis) / advance)))
@@ -331,9 +334,11 @@ private struct GeneratorOutputText: UIViewRepresentable {
     let mode: GeneratorViewModel.Mode
     let font: UIFont
 
-    func makeUIView(context: Context) -> UITextView {
-        let view = GeneratorTextView(usingTextLayoutManager: false)
-        view.layoutManager.delegate = view.passwordGlyphs
+    func makeUIView(context: Context) -> GeneratorOutputHost {
+        let host = GeneratorOutputHost()
+        let view = host.textView
+        host.addSubview(view)
+        view.layoutManager.delegate = host.passwordGlyphs
         view.isEditable = false
         view.isSelectable = true
         view.isScrollEnabled = false
@@ -341,10 +346,11 @@ private struct GeneratorOutputText: UIViewRepresentable {
         view.textContainerInset = .zero
         view.textContainer.lineFragmentPadding = .zero
         view.accessibilityIdentifier = "generatorOutput"
-        return view
+        return host
     }
 
-    func updateUIView(_ view: UITextView, context: Context) {
+    func updateUIView(_ host: GeneratorOutputHost, context: Context) {
+        let view = host.textView
         let lineBreak: NSLineBreakMode = mode == .password ? .byTruncatingMiddle : .byCharWrapping
         if view.text != value || view.textContainer.lineBreakMode != lineBreak {
             let paragraph = NSMutableParagraphStyle()
@@ -367,10 +373,10 @@ private struct GeneratorOutputText: UIViewRepresentable {
         if view.textContainer.lineBreakMode != lineBreak {
             view.textContainer.lineBreakMode = lineBreak
         }
-        view.setNeedsLayout()
+        host.setNeedsLayout()
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: GeneratorOutputHost, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite else { return nil }
         let lineHeight = ceil(font.lineHeight)
         if mode == .password {
