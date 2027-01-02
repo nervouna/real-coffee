@@ -99,16 +99,36 @@ final class iOSSettingsNavigationTests: XCTestCase {
         XCTAssertTrue(isPresent(confirmation, within: 5))
         XCTAssertTrue(warning.exists)
         let cancel = app.buttons["Cancel"]
-        tap(cancel)
+        let clock = ProcessInfo.processInfo
+        let cancelBy = clock.systemUptime + 5
+        XCTAssertTrue(isPresent(cancel, within: cancelBy - clock.systemUptime))
+        XCTAssertTrue(satisfies(cancel, \.isEnabled, by: cancelBy))
+        XCTAssertTrue(satisfies(cancel, \.isHittable, by: cancelBy))
+        cancel.tap()
         XCTAssertTrue(confirmation.waitForNonExistence(timeout: 5))
         XCTAssertFalse(warning.exists)
         XCTAssertFalse(cancel.exists)
         XCTAssertTrue(root.exists)
         XCTAssertTrue(settings.isSelected)
-        tap(lock)
+        let lockBy = clock.systemUptime + 5
+        XCTAssertTrue(isPresent(lock, within: lockBy - clock.systemUptime))
+        XCTAssertTrue(satisfies(lock, \.isEnabled, by: lockBy))
+        XCTAssertTrue(satisfies(lock, \.isHittable, by: lockBy))
+        lock.tap()
         XCTAssertTrue(isPresent(app.navigationBars["Locked"], within: 10))
         XCTAssertTrue(app.staticTexts["Vault Locked"].exists)
         XCTAssertFalse(root.exists)
+    }
+
+    @MainActor
+    private func satisfies(
+        _ button: XCUIElement, _ property: KeyPath<XCUIElement, Bool>, by deadline: TimeInterval
+    ) -> Bool {
+        let clock = ProcessInfo.processInfo
+        if button[keyPath: property] { return clock.systemUptime <= deadline }
+        let remaining = deadline - clock.systemUptime
+        guard remaining > 0 else { return false }
+        return button.wait(for: property, toEqual: true, timeout: remaining) && clock.systemUptime <= deadline
     }
 
     @MainActor
