@@ -2,12 +2,12 @@
 
 Cross-platform Vaultwarden client (shared Rust core + native macOS, Chrome MV3, iOS, Android shells).
 
-Use [deliver](.agents/skills/deliver/SKILL.md) in Persistent mode for development.
+Use [deliver](.agents/skills/deliver/SKILL.md) in Persistent mode for both interactive and scheduled development.
 
 ## How This Repo Moves
 
 - Codex maintains this repository. On 2026-12-07 the owner handed over technical and product decisions, except those the roadmap (#168) reserves for them: their real vault and the builds installed on their devices, security semantics, accounts, signing and money, and store submissions.
-- Resume from the roadmap (#168), delivery log (#170) and open PRs. Keep the local schedule paused. The `paused` label on #170 stops unattended work. Record owner-only steps and the working default in #24. Continue independent work while checks or decisions are pending.
+- Resume from the roadmap (#168), delivery log (#170) and open PRs. The owner controls the schedule. Scheduled runs must pass the exclusive preflight in `scripts/driver.py`. The `paused` label on #170 stops unattended work. Record owner-only steps and the working default in #24. Continue independent work while checks or decisions are pending.
 - In an interactive session the person typing is the owner, and what they say comes first.
 - The repository is public: an unfixed security hole in a released build is described in issues, PRs and commits only as far as its fix needs, and a P0 or P1 hole goes to a draft security advisory.
 
