@@ -35,11 +35,12 @@ struct WatchtowerOverview: View {
     }
 
     private func grid(columns: Int) -> some View {
-        Grid(horizontalSpacing: iOSLayout.controlGap, verticalSpacing: iOSLayout.contentInset) {
+        VStack(spacing: iOSLayout.contentInset) {
             ForEach(0..<(metrics.count / columns), id: \.self) { row in
-                GridRow(alignment: .top) {
+                HStack(alignment: .top, spacing: iOSLayout.controlGap) {
                     ForEach(0..<columns, id: \.self) { column in
-                        let metric = metrics[row * columns + column]
+                        let index = row * columns + column
+                        let metric = metrics[index]
                         VStack(spacing: iOSLayout.textGap) {
                             Text(metric.value)
                                 .font(.system(.title2, design: .rounded).weight(.bold).monospacedDigit())
@@ -49,13 +50,18 @@ struct WatchtowerOverview: View {
                         }
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                        .frame(minWidth: columns == 1 ? nil : columnWidth, maxWidth: .infinity)
+                        .frame(
+                            minWidth: columns == 1 ? nil : columnWidth,
+                            maxWidth: .infinity, minHeight: iOSLayout.minimumControlHeight
+                        )
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(Text(metric.label))
-                        .accessibilityValue(Text(metric.value))
+                        .accessibilityLabel(Text(verbatim: metric.label))
+                        .accessibilityValue(Text(verbatim: metric.value))
                         .accessibilityAddTraits(.isStaticText)
+                        .accessibilityIdentifier("watchtowerMetric\(index)")
                     }
                 }
+                .accessibilityElement(children: .contain)
             }
         }
     }
