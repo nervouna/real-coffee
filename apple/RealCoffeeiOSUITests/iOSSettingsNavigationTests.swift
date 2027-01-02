@@ -86,20 +86,28 @@ final class iOSSettingsNavigationTests: XCTestCase {
         let app = openSettings()
         let settings = app.tabBars.buttons["Settings"]
         let root = app.navigationBars["Settings"]
-        let lock = app.buttons["Lock Vault"]
-        let signOut = app.buttons["Sign Out"]
+        let form = app.collectionViews.containing(.button, identifier: "settings.Account").element
+        let lock = form.buttons["Lock Vault"]
+        let signOut = form.buttons["Sign Out"]
         XCTAssertTrue(lock.isHittable)
         XCTAssertTrue(signOut.isHittable)
         XCTAssertLessThan(lock.frame.maxY, signOut.frame.minY)
-        signOut.tap()
-        let confirmation = app.staticTexts["Sign out of this account?"]
+        tap(signOut)
+        let title = NSPredicate(format: "label == %@", "Sign out of this account?")
+        let confirmation = app.descendants(matching: .any).matching(title).firstMatch
+        let warning = app.staticTexts["Local encrypted vault data and saved biometric keys on this device will be cleared."]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
-        tap(app.buttons["Cancel"])
+        XCTAssertTrue(warning.exists)
+        let cancel = app.buttons["Cancel"]
+        tap(cancel)
         XCTAssertTrue(confirmation.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(warning.exists)
+        XCTAssertFalse(cancel.exists)
         XCTAssertTrue(root.exists)
         XCTAssertTrue(settings.isSelected)
         tap(lock)
         XCTAssertTrue(app.navigationBars["Locked"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Vault Locked"].exists)
         XCTAssertFalse(root.exists)
     }
 

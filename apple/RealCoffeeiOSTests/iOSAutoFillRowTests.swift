@@ -231,11 +231,14 @@ extension iOSAutoFillRowTests {
                 let center = CGPoint(x: row.frame.midX, y: row.frame.midY)
                 XCTAssertEqual(form.indexPathForItem(at: center), path, location)
                 if let previous {
-                    let upper = try XCTUnwrap(form.layoutAttributesForItem(at: previous), location).frame
-                    let lower = try XCTUnwrap(form.layoutAttributesForItem(at: path), location).frame
-                    XCTAssertLessThanOrEqual(upper.maxY, lower.minY, "\(location) after \(previous)")
+                    let upper = try XCTUnwrap(form.layoutAttributesForItem(at: previous), location)
+                    let lower = try XCTUnwrap(form.layoutAttributesForItem(at: path), location)
+                    let scale = form.traitCollection.displayScale
+                    XCTAssertGreaterThan(scale, 0)
+                    let bottom = upper.center.y * scale + upper.size.height * scale / 2
+                    let top = lower.center.y * scale - lower.size.height * scale / 2
+                    XCTAssertLessThanOrEqual(bottom, top, "\(location) after \(previous)")
                     if let neighbor = form.cellForItem(at: previous) {
-                        let scale = form.traitCollection.displayScale
                         XCTAssertLessThanOrEqual(
                             (neighbor.frame.maxY * scale).rounded(), (row.frame.minY * scale).rounded(), location
                         )
