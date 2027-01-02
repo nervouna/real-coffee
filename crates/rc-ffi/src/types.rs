@@ -20,7 +20,7 @@ use rc_core::totp::TotpCode;
 use rc_core::uri::UriMatchMode;
 use rc_core::vault::{
     SessionTokens, SignInOutcome as CoreSignInOutcome, SyncIfChangedOutcome, SyncSummary,
-    VaultStatus,
+    TrashOutcome, VaultStatus,
 };
 use rc_core::watchtower::{
     ExpiringCredential, PasswordAssessment, PasswordStrength, ReusedPasswordGroup,
@@ -60,6 +60,29 @@ pub enum FfiItemChange {
     Unchanged,
     MetadataOnly,
     Content,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTrashOutcome {
+    Deleted,
+    Skipped,
+    Failed,
+    Unknown,
+    Stopped,
+    Unauthorized,
+}
+
+impl From<TrashOutcome> for FfiTrashOutcome {
+    fn from(value: TrashOutcome) -> Self {
+        match value {
+            TrashOutcome::Deleted => Self::Deleted,
+            TrashOutcome::Skipped => Self::Skipped,
+            TrashOutcome::Failed => Self::Failed,
+            TrashOutcome::Unknown => Self::Unknown,
+            TrashOutcome::Stopped => Self::Stopped,
+            TrashOutcome::Unauthorized => Self::Unauthorized,
+        }
+    }
 }
 
 impl From<CipherType> for FfiCipherType {

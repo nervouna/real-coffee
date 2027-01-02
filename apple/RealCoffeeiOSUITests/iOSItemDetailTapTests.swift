@@ -1,10 +1,18 @@
 import XCTest
 
+private func isPresent(_ element: XCUIElement, within timeout: TimeInterval) -> Bool {
+    let clock = ProcessInfo.processInfo
+    let deadline = clock.systemUptime + timeout
+    if element.exists { return clock.systemUptime <= deadline }
+    let remaining = deadline - clock.systemUptime
+    return remaining > 0 && element.waitForExistence(timeout: remaining) && clock.systemUptime <= deadline
+}
+
 func boundVaultRow(
     named name: String, in app: XCUIApplication
 ) -> (cell: XCUIElement, frame: CGRect, titleFrame: CGRect)? {
     let rows = app.cells.containing(.staticText, identifier: name)
-    XCTAssertTrue(rows.element.waitForExistence(timeout: 20))
+    XCTAssertTrue(isPresent(rows.element, within: 20))
     let cells = rows.allElementsBoundByAccessibilityElement
     guard cells.count == 1, let cell = cells.first else {
         XCTFail("Expected one vault cell")
@@ -58,7 +66,7 @@ final class iOSItemDetailTapTests: XCTestCase {
         let point = target.screenPoint
         XCTAssertTrue(row.frame.contains(point) && row.titleFrame.contains(point))
         target.tap()
-        XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.navigationBars[name], within: 10))
     }
 
     private func attachScreenshot(_ name: String) {
@@ -71,7 +79,7 @@ final class iOSItemDetailTapTests: XCTestCase {
     func testTappingAUsernameRowCopiesItAndShowsTheBanner() {
         openItem("Fixture Login")
         let username = app.buttons["Username"]
-        XCTAssertTrue(username.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(username, within: 10))
         XCTAssertFalse(app.staticTexts["Username copied"].exists)
         username.tap()
         XCTAssertTrue(app.staticTexts["Username copied"].waitForExistence(timeout: 5))
@@ -80,7 +88,7 @@ final class iOSItemDetailTapTests: XCTestCase {
     func testTappingTheEyeRevealsThePasswordWithoutCopying() {
         openItem("Fixture Login")
         let reveal = app.buttons["Reveal"]
-        XCTAssertTrue(reveal.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(reveal, within: 10))
         reveal.tap()
         XCTAssertTrue(app.staticTexts["Str0ng!Pass#99"].waitForExistence(timeout: 5))
         let banner = app.staticTexts["Password copied"]
@@ -91,7 +99,7 @@ final class iOSItemDetailTapTests: XCTestCase {
     func testEditToolbarButtonOpensTheEditor() {
         openItem("Fixture Login")
         let edit = app.navigationBars["Fixture Login"].buttons["Edit"]
-        XCTAssertTrue(edit.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(edit, within: 10))
         edit.tap()
         XCTAssertTrue(app.navigationBars["Edit Item"].waitForExistence(timeout: 10))
     }
@@ -100,7 +108,7 @@ final class iOSItemDetailTapTests: XCTestCase {
         openItem("Fixture Login")
         let bar = app.navigationBars["Fixture Login"]
         let add = bar.buttons["Add to Favorites"]
-        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(add, within: 10))
         XCTAssertTrue(bar.buttons["Edit"].exists)
         XCTAssertEqual(bar.staticTexts.matching(identifier: "Edit").count, 0)
         attachScreenshot("toolbar-favorite-off")
@@ -111,13 +119,13 @@ final class iOSItemDetailTapTests: XCTestCase {
 
     func testLoginScreenshot() {
         openItem("Fixture Login")
-        XCTAssertTrue(app.buttons["Website"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.buttons["Website"].firstMatch, within: 10))
         attachScreenshot("login")
     }
 
     func testCardScreenshot() {
         openItem("Fixture Card")
-        XCTAssertTrue(app.buttons["Number"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.buttons["Number"], within: 10))
         attachScreenshot("card")
     }
 
@@ -145,7 +153,7 @@ final class iOSItemDetailTapTests: XCTestCase {
     func testCardNumberIsGroupedAndBrandIsABadgeOnTheNumberRow() {
         openItem("Fixture Card")
         let number = app.buttons["Number"]
-        XCTAssertTrue(number.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(number, within: 10))
         let badge = app.staticTexts["card-brand-badge"]
         XCTAssertTrue(badge.exists)
         let expectedBrand = "Visa"
@@ -157,6 +165,10 @@ final class iOSItemDetailTapTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["4111 1111 1111 4242"].exists)
         let numberFrame = number.frame
         let badgeFrame = badge.frame
+        XCTAssertEqual(numberFrame.minX, app.frame.minX + 35, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(numberFrame.height, 44)
+        XCTAssertGreaterThanOrEqual(badgeFrame.minX, numberFrame.maxX)
+        XCTAssertEqual(badgeFrame.midY, numberFrame.midY, accuracy: 1)
         let top = max(numberFrame.minY, badgeFrame.minY)
         let bottom = min(numberFrame.maxY, badgeFrame.maxY)
         let trailingEdge = max(numberFrame.maxX, badgeFrame.maxX)
@@ -166,6 +178,10 @@ final class iOSItemDetailTapTests: XCTestCase {
             return frame.minX >= trailingEdge && frame.midY > top && frame.midY < bottom
         }
         guard let reveal = gestureTarget(rowButtons) else { return }
+        XCTAssertEqual(reveal.frame.midY, numberFrame.midY, accuracy: 1)
+        XCTAssertEqual(reveal.frame.maxX, app.frame.maxX - 35, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(reveal.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(reveal.frame.height, 44)
         reveal.tap()
         XCTAssertTrue(app.staticTexts["4111 1111 1111 4242"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["4111111111114242"].exists)
@@ -178,7 +194,7 @@ final class iOSItemDetailTapTests: XCTestCase {
         let brand = app.staticTexts.matching(
             NSPredicate(format: "label BEGINSWITH 'Brand' AND label CONTAINS 'Mastercard'")
         ).firstMatch
-        XCTAssertTrue(brand.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(brand, within: 10))
         XCTAssertFalse(app.buttons["Number"].exists)
         XCTAssertFalse(app.staticTexts["Number"].exists)
         XCTAssertFalse(app.staticTexts["card-brand-badge"].exists)
@@ -188,14 +204,14 @@ final class iOSItemDetailTapTests: XCTestCase {
     func testTappingTheNumberRowShowsTheCopiedBanner() {
         openItem("Fixture Card")
         let number = app.buttons["Number"]
-        XCTAssertTrue(number.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(number, within: 10))
         number.tap()
         XCTAssertTrue(app.staticTexts["Card Number copied"].waitForExistence(timeout: 5))
     }
 
     func testSecureNoteScreenshot() {
         openItem("Fixture Note")
-        XCTAssertTrue(app.staticTexts["Secure Note"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.staticTexts["Secure Note"], within: 10))
         attachScreenshot("note")
     }
 
@@ -206,7 +222,7 @@ final class iOSItemDetailTapTests: XCTestCase {
 
     func testCardStatesNameAndTypeOnce() {
         openItem("Fixture Card")
-        XCTAssertTrue(app.buttons["Number"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.buttons["Number"], within: 10))
         assertNameAndTypeOnce(name: "Fixture Card", type: "Card")
     }
 
@@ -237,8 +253,8 @@ final class iOSItemDetailTapTests: XCTestCase {
         for _ in 0..<5 where !updated.exists || !created.exists {
             app.swipeUp()
         }
-        XCTAssertTrue(updated.waitForExistence(timeout: 10))
-        XCTAssertTrue(created.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(updated, within: 10))
+        XCTAssertTrue(isPresent(created, within: 10))
         XCTAssertFalse(app.staticTexts["Details"].exists)
         XCTAssertFalse(app.otherElements["Details"].exists)
         attachScreenshot("login-dates")
@@ -246,7 +262,7 @@ final class iOSItemDetailTapTests: XCTestCase {
 
     func testCardWithoutDatesShowsNoFootnote() {
         openItem("Fixture Card")
-        XCTAssertTrue(app.buttons["Number"].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.buttons["Number"], within: 10))
         app.swipeUp()
         XCTAssertFalse(app.staticTexts["Details"].exists)
         XCTAssertFalse(app.otherElements["Details"].exists)
@@ -255,13 +271,13 @@ final class iOSItemDetailTapTests: XCTestCase {
     }
 
     private func assertNoDetailsSection(type: String) {
-        XCTAssertTrue(app.staticTexts[type].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.staticTexts[type], within: 10))
         XCTAssertFalse(app.staticTexts["Details"].exists)
         XCTAssertFalse(app.otherElements["Details"].exists)
     }
 
     private func assertNameAndTypeOnce(name: String, type: String) {
-        XCTAssertTrue(app.staticTexts[type].waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(app.staticTexts[type], within: 10))
         XCTAssertGreaterThan(app.staticTexts.matching(identifier: name).count, 0)
         XCTAssertEqual(app.navigationBars[name].staticTexts.matching(identifier: name).count, 0)
         XCTAssertEqual(app.staticTexts.matching(identifier: name).count, 1)
@@ -291,7 +307,7 @@ extension iOSItemDetailTapTests {
         let username = app.buttons["Username"]
         let password = app.buttons["Password"]
         let reveal = app.buttons["Reveal"]
-        XCTAssertTrue(username.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(username, within: 10))
         assertNameAndTypeOnce(name: "Northwind", type: "Login")
         XCTAssertFalse(bar.staticTexts["Northwind"].exists)
         XCTAssertTrue(app.staticTexts["Personal"].exists)
@@ -355,6 +371,8 @@ extension iOSItemDetailTapTests {
         assertNameAndTypeOnce(name: name, type: "Login")
         let heading = app.staticTexts[name]
         XCTAssertGreaterThan(heading.frame.height, 40)
+        XCTAssertEqual(heading.frame.minX, app.frame.minX + 16 + 52 + 12, accuracy: 1)
+        XCTAssertLessThanOrEqual(heading.frame.maxX, app.frame.maxX - 16)
         XCTAssertFalse(app.staticTexts["Personal"].exists)
         XCTAssertFalse(app.buttons["Username"].exists)
         XCTAssertFalse(app.buttons["Password"].exists)
@@ -391,7 +409,7 @@ extension iOSItemDetailTapTests {
         openItem("Fixture Login")
         let passwords = app.buttons.matching(identifier: "Password")
         let password = passwords.element
-        XCTAssertTrue(password.waitForExistence(timeout: 10))
+        XCTAssertTrue(isPresent(password, within: 10))
         password.tap()
         XCTAssertTrue(app.staticTexts["Password copied"].waitForExistence(timeout: 5))
         let rows = passwords.allElementsBoundByAccessibilityElement

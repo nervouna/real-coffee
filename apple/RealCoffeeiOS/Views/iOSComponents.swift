@@ -6,9 +6,9 @@ struct StrengthBadge: View {
 
     var body: some View {
         Text(label)
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+            .font(iOSLayout.statusCaption.weight(.semibold))
+            .padding(.horizontal, iOSLayout.controlGap)
+            .padding(.vertical, iOSLayout.badgeVerticalInset)
             .background(color.opacity(0.16), in: Capsule())
             .foregroundStyle(color)
     }
@@ -41,20 +41,20 @@ struct ClipboardCountdownBanner: View {
         if controller.isVisible, let label = controller.copiedLabel {
             TimelineView(.periodic(from: .now, by: 1.0)) { context in
                 let remaining = controller.remainingSeconds(at: context.date)
-                HStack(spacing: 12) {
+                HStack(spacing: iOSLayout.controlInset) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: iOSLayout.textGap) {
                         Text("\(label) copied")
                             .font(.subheadline.weight(.semibold))
                         if let remaining {
                             Text("Clipboard clears in \(remaining)s")
-                                .font(.caption.monospacedDigit())
+                                .font(iOSLayout.statusCaption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         } else {
                             Text("Copied to clipboard")
-                                .font(.caption)
+                                .font(iOSLayout.statusCaption)
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -65,7 +65,7 @@ struct ClipboardCountdownBanner: View {
                         Button("Clear") {
                             controller.clearClipboardNow(store: store)
                         }
-                        .font(.caption.weight(.semibold))
+                        .font(iOSLayout.statusCaption.weight(.semibold))
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
@@ -74,20 +74,19 @@ struct ClipboardCountdownBanner: View {
                         controller.dismiss()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
+                            .font(iOSLayout.statusCaption.weight(.semibold))
                     }
                     .buttonStyle(.borderless)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .padding(iOSLayout.bannerInsets)
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: iOSLayout.bannerRadius))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14)
+                    RoundedRectangle(cornerRadius: iOSLayout.bannerRadius)
                         .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
                 )
                 .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
+                .padding(.horizontal, iOSLayout.contentInset)
+                .padding(.bottom, iOSLayout.controlGap)
             }
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }

@@ -30,6 +30,7 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         window.makeKeyAndVisible()
         try await waitUntil { self.field(in: window)?.isFirstResponder == true }
         let entry = try XCTUnwrap(field(in: window))
+        checkDigitBounds(entry, in: window, columns: 6)
         XCTAssertEqual(entry.keyboardType, .numberPad)
         XCTAssertEqual(entry.textContentType, .oneTimeCode)
         XCTAssertTrue(auth.twoFactorCode.isEmpty)
@@ -72,6 +73,7 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         window.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
         try await settle(window)
         let retry = try XCTUnwrap(field(in: window))
+        checkDigitBounds(retry, in: window, columns: 3)
         XCTAssertTrue(retry.isFirstResponder)
         XCTAssertEqual(retry.keyboardType, .numberPad)
         retry.insertText("12 34-56 78")
@@ -81,6 +83,15 @@ final class iOSTwoFactorSheetTests: XCTestCase {
         XCTAssertEqual(harness.engine.lastTwoFactorCode, "123456")
         XCTAssertEqual(harness.engine.syncCallCount, 1)
         XCTAssertEqual(harness.store.sessionEpoch, challengeEpoch &+ 2)
+    }
+
+    @MainActor
+    private func checkDigitBounds(_ field: UITextField, in window: UIWindow, columns: CGFloat) {
+        let frame = field.convert(field.bounds, to: window)
+        XCTAssertGreaterThan(frame.width, 0)
+        XCTAssertGreaterThan(frame.height, 0)
+        XCTAssertLessThanOrEqual(frame.width, columns * 72 + (columns - 1) * 8 + 1)
+        XCTAssertEqual(frame.midX, window.bounds.midX, accuracy: 1)
     }
 
     @MainActor

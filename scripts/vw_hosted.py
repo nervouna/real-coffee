@@ -26,6 +26,7 @@ CORE = (
     "argon2id_registration_sign_in_and_sync_roundtrip",
     "folder_changes_preserve_items_on_independent_readback",
 )
+TRASH = ("checked_trash_reconciles_two_clients_on_each_side_of_the_final_read",)
 INTEROP = (
     "rc_core_writes_are_read_by_official_cli",
     "pbkdf2_account_reads_official_cli_items",
@@ -198,8 +199,9 @@ def e2e_complete(output, emit):
         r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
         r"(\d+) measured; (\d+) filtered out;", output, re.M
     )
-    complete = len(rust) == 2
-    for index, (suite, cases) in enumerate((("vaultwarden_e2e", CORE), ("interop_e2e", INTEROP))):
+    suites = (("vaultwarden_e2e", CORE), ("trash_e2e", TRASH), ("interop_e2e", INTEROP))
+    complete = len(rust) == len(suites)
+    for index, (suite, cases) in enumerate(suites):
         if index >= len(rust):
             emit(f"{suite} missing result")
             complete = False

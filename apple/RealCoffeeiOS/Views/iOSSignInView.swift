@@ -17,6 +17,7 @@ struct iOSSignInView: View {
     @Bindable var store: VaultStore
     @Bindable var authViewModel: AuthViewModel
     let userDefaults: UserDefaults
+    @ScaledMetric(relativeTo: .title) private var symbolSize = iOSLayout.signInSymbolSize
     @State private var revealPassword = false
     @FocusState private var focusedField: SignInFocusField?
 
@@ -72,19 +73,19 @@ struct iOSSignInView: View {
         NavigationStack {
             Form {
                 Section {
-                    VStack(spacing: 8) {
+                    VStack(spacing: iOSLayout.controlGap) {
                         Image(systemName: "cup.and.saucer.fill")
-                            .font(.system(size: 44))
+                            .font(.system(size: symbolSize))
                             .foregroundStyle(.tint)
                         Text("Real Coffee")
-                            .font(.title.weight(.semibold))
+                            .font(iOSLayout.entryTitle)
                         Text("Sign in to your Vaultwarden or Bitwarden server")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, iOSLayout.controlGap)
                     .listRowBackground(Color.clear)
                 }
 
@@ -153,7 +154,7 @@ struct iOSSignInView: View {
                     Button {
                         submitSignIn()
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: iOSLayout.controlGap) {
                             Spacer()
                             if authViewModel.isLoading {
                                 ProgressView()
@@ -336,8 +337,8 @@ struct iOSTwoFactorChallengeSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    VStack(spacing: 16) {
-                        VStack(spacing: 4) {
+                    VStack(spacing: iOSLayout.contentInset) {
+                        VStack(spacing: iOSLayout.labelGap) {
                             Text("Verification code")
                                 .font(.title2.weight(.semibold))
                             Text(authViewModel.email)
@@ -410,7 +411,7 @@ struct iOSTwoFactorChallengeSheet: View {
             .onSubmit(submitTwoFactor)
 
         if keyboard == .numberPad {
-            VStack(spacing: 8) {
+            VStack(spacing: iOSLayout.controlGap) {
                 if dynamicTypeSize.isAccessibilitySize {
                     digitRow(0..<3)
                     digitRow(3..<6)
@@ -421,7 +422,7 @@ struct iOSTwoFactorChallengeSheet: View {
             .accessibilityHidden(true)
             .overlay {
                 field
-                    .font(.system(.largeTitle, design: .monospaced))
+                    .font(iOSLayout.digitFont)
                     .foregroundStyle(.clear)
                     .tint(.clear)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -438,18 +439,21 @@ struct iOSTwoFactorChallengeSheet: View {
 
     private func digitRow(_ positions: Range<Int>) -> some View {
         let digits = Array(authViewModel.twoFactorCode)
-        return HStack(spacing: 8) {
+        return HStack(spacing: iOSLayout.controlGap) {
             ForEach(positions, id: \.self) { index in
                 let active = codeFocused && index == digits.count
                 Text(index < digits.count ? String(digits[index]) : " ")
-                    .font(.system(.largeTitle, design: .monospaced, weight: .medium))
+                    .font(iOSLayout.digitFont.weight(.medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.5)
-                    .frame(maxWidth: 72, minHeight: 44)
-                    .padding(.vertical, 8)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 12))
+                    .frame(maxWidth: iOSLayout.digitWidth, minHeight: iOSLayout.minimumControlHeight)
+                    .padding(.vertical, iOSLayout.controlGap)
+                    .background(
+                        Color(uiColor: .secondarySystemGroupedBackground),
+                        in: .rect(cornerRadius: iOSLayout.digitRadius)
+                    )
                     .overlay {
-                        RoundedRectangle(cornerRadius: 12)
+                        RoundedRectangle(cornerRadius: iOSLayout.digitRadius)
                             .strokeBorder(active ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: active ? 2 : 1)
                     }
             }

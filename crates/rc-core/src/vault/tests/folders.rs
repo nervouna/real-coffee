@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::{Folder, VaultFolder};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::time::Duration;
 use wiremock::MockGuard;
 
@@ -10,29 +10,6 @@ const LOGIN: &str = "cipher-login-1";
 
 fn cached(engine: &VaultEngine) -> Folder {
     engine.storage().get_folder(TARGET).unwrap().unwrap()
-}
-
-async fn wait_for_request<F: Future>(guard: &MockGuard, request: Pin<&mut F>) {
-    tokio::select! {
-        biased;
-        () = guard.wait_until_satisfied() => {}
-        _ = request => panic!("request finished before the competing operation"),
-        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("no request received"),
-    }
-}
-
-async fn delayed(
-    server: &MockServer,
-    verb: &'static str,
-    route: &'static str,
-    response: ResponseTemplate,
-) -> MockGuard {
-    Mock::given(method(verb))
-        .and(path(route))
-        .respond_with(response.set_delay(Duration::from_millis(100)))
-        .expect(1)
-        .mount_as_scoped(server)
-        .await
 }
 
 async fn accept_delete(server: &MockServer) {

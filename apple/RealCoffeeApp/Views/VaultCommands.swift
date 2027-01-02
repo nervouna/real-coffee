@@ -23,18 +23,6 @@ extension FocusedValues {
     }
 }
 
-extension VaultMenuContext {
-    var showWebsiteIconsBinding: Binding<Bool> {
-        Binding(
-            get: { store.showWebsiteIcons },
-            set: { value in
-                guard isAvailable else { return }
-                store.showWebsiteIcons = value
-            }
-        )
-    }
-}
-
 struct VaultWindowMarker: NSViewRepresentable {
     let marker: NSView
 
@@ -169,18 +157,104 @@ final class VaultMenuTitle: NSObject {
     }
 }
 
+extension VaultMenuContext {
+    var detailsTitle: String {
+        model.presentation.showsDetails ? "Hide Details" : "Show Details"
+    }
+
+    private var canToggleDetails: Bool {
+        guard isAvailable, ownsSelection, model.acceptsPresentation(in: store),
+              !selectionNeedsRepair, !folderSelectionNeedsRepair else { return false }
+        guard let handoff = model.presentation.handoff else { return true }
+        return model.presentation.showsDetails && handoff.requiresVerification
+    }
+
+    var toggleDetails: (@MainActor () -> Void)? {
+        guard canToggleDetails else { return nil }
+        let visible = model.presentation.showsDetails
+        let version = model.selectedItemId.flatMap { store.itemVersion(for: $0) }
+        let target = VaultWindowTarget(store: store, model: model, version: version)
+        let revision = model.listRevision
+        let windowRevision = state.windowRevision
+        let focus = state.focusRevision
+        let editor = model.editorGeneration
+        let handoff = model.presentation.handoff
+        return { [weak window = state.marker.window] in
+            guard window === state.marker.window, state.windowRevision == windowRevision,
+                  state.focusRevision == focus,
+                  canToggleDetails, target.isCurrent(in: store, model: model),
+                  revision == model.listRevision, editor == model.editorGeneration,
+                  handoff == model.presentation.handoff else { return }
+            if model.selectedSection == .watchtower && model.searchQuery.isEmpty {
+                model.navigation.preserveViewport(in: store)
+            }
+            model.setDetailsVisible(!visible, state: state)
+        }
+    }
+
+    var showCountsBinding: Binding<Bool> {
+        let revision = state.windowRevision
+        return Binding(
+            get: { model.showsSidebarCounts },
+            set: { value in
+                guard revision == state.windowRevision, navigationAvailable else { return }
+                model.showsSidebarCounts = value
+            }
+        )
+    }
+
+    var canGroupByType: Bool { navigationAvailable && !store.syncInProgress }
+
+    var groupByTypeBinding: Binding<Bool> {
+        let revision = state.windowRevision
+        return Binding(
+            get: { model.groupsByType },
+            set: { value in
+                guard revision == state.windowRevision, canGroupByType,
+                      model.groupsByType != value else { return }
+                if model.selectedSection != .watchtower || !model.searchQuery.isEmpty {
+                    model.navigation.preserveViewport(in: store)
+                }
+                model.groupsByType = value
+            }
+        )
+    }
+
+    var showWebsiteIconsBinding: Binding<Bool> {
+        Binding(
+            get: { store.showWebsiteIcons },
+            set: { value in
+                guard isAvailable else { return }
+                store.showWebsiteIcons = value
+            }
+        )
+    }
+
+    var compactListBinding: Binding<Bool> {
+        let revision = state.windowRevision
+        return Binding(
+            get: { model.usesCompactList },
+            set: { value in
+                guard revision == state.windowRevision, navigationAvailable else { return }
+                model.usesCompactList = value
+            }
+        )
+    }
+}
+
 struct VaultCommands: Commands {
     @FocusedValue(\.vaultMenu) private var menu
     @FocusedValue(\.vaultEditor) private var editor
     let quickAccessShortcut: String
     let showQuickAccess: (@MainActor () -> Void)?
-    var showKeyboardShortcuts: (@MainActor () -> Void)? = nil
+    let helpMenu: HelpMenu
 
     private var available: Bool { menu?.isAvailable == true }
 
     var body: some Commands {
         let activeEditor = editor
         let selectedFolder = menu?.selectedFolder
+        let toggleDetails = menu?.toggleDetails
         CommandGroup(replacing: .newItem) {
             Button("New Item") { menu?.create() }
                 .keyboardShortcut(VaultWindowCommand.create.shortcut)
@@ -210,6 +284,7 @@ struct VaultCommands: Commands {
             }
             .keyboardShortcut("r", modifiers: .command)
             .disabled(!available || menu?.store.syncInProgress == true)
+            EmptyTrashButton(menu: menu)
             Button("Lock Vault") {
                 if let activeEditor {
                     Task { await activeEditor.lock() }
@@ -236,17 +311,25 @@ struct VaultCommands: Commands {
         SidebarCommands()
         ToolbarCommands()
         CommandGroup(after: .sidebar) {
+            Button(menu?.detailsTitle ?? "Show Details") { toggleDetails?() }
+                .disabled(toggleDetails == nil)
             Menu("Sort") {
                 VaultSortOptions(menu: menu)
             }
             .disabled(!available)
+            Toggle("Group by Type", isOn: menu?.groupByTypeBinding ?? .constant(false))
+                .disabled(menu?.canGroupByType != true)
             Toggle("Hide Empty Categories", isOn: Binding(
                 get: { menu?.model.hidesEmptyCategories ?? true },
                 set: { menu?.hideEmpty($0) }
             ))
             .disabled(!available)
+            Toggle("Show Counts", isOn: menu?.showCountsBinding ?? .constant(true))
+                .disabled(menu?.navigationAvailable != true)
             Toggle("Show Website Icons", isOn: menu?.showWebsiteIconsBinding ?? .constant(false))
                 .disabled(!available)
+            Toggle("Compact List", isOn: menu?.compactListBinding ?? .constant(false))
+                .disabled(menu?.navigationAvailable != true)
             Menu("Go To") {
                 VaultDestinations(menu: menu)
             }
@@ -297,19 +380,7 @@ struct VaultCommands: Commands {
         }
 
         CommandGroup(replacing: .help) {
-            if let showKeyboardShortcuts {
-                Button("Keyboard Shortcuts") { showKeyboardShortcuts() }
-                Divider()
-            }
-            if let repository = URL(string: "https://github.com/nervouna/real-coffee") {
-                Link("Real Coffee on GitHub", destination: repository)
-                Link("Release Notes", destination: repository.appending(path: "releases"))
-                Divider()
-                Link("Report an Issue", destination: repository.appending(path: "issues/new")
-                    .appending(queryItems: [URLQueryItem(name: "labels", value: "bug")]))
-                Link("Request a Feature", destination: repository.appending(path: "issues/new")
-                    .appending(queryItems: [URLQueryItem(name: "labels", value: "enhancement")]))
-            }
+            helpMenu
         }
     }
 }
@@ -475,6 +546,9 @@ struct VaultItemActions: View {
         }
         presentation(.reveal)
         presentation(.largeType)
+        let history = menu?.passwordHistoryAction(on: target)
+        Button("Password History") { history?() }
+            .disabled(history == nil)
         button("Open Website", .website, key: VaultWindowCommand.website.shortcut)
         Divider()
     }
@@ -541,6 +615,12 @@ private struct VaultBatchActions: View {
     var body: some View {
         if target.inTrash {
             button("Restore", .restore)
+            let request = menu.permanentDeletionTarget(target)
+            Button("Delete Permanently…", role: .destructive) {
+                guard let request else { return }
+                menu.requestPermanentDeletion(request, event: shortcuts ? NSApp.currentEvent : nil)
+            }
+            .disabled(request == nil)
         } else {
             button("Add to Favorites", .favorite(true))
             button("Remove from Favorites", .favorite(false))
@@ -681,11 +761,7 @@ struct VaultMenuConfirmation: ViewModifier {
             menu.cancel(prompt)
             return
         }
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = prompt.message
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        alert.addButton(withTitle: prompt.command).hasDestructiveAction = true
+        let alert = prompt.alert(title: title)
         displayed = alert
         alert.beginSheetModal(for: window) { [weak alert, weak window] response in
             guard let alert, displayed === alert else { return }
@@ -714,10 +790,27 @@ struct VaultMenuConfirmation: ViewModifier {
 }
 
 extension VaultMenuPrompt {
+    @MainActor
+    func alert(title: String) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        let confirm = alert.addButton(withTitle: command)
+        confirm.hasDestructiveAction = true
+        if case .delete = action {
+            confirm.keyEquivalent = ""
+            alert.window.defaultButtonCell = cancel.cell as? NSButtonCell
+            alert.window.initialFirstResponder = cancel
+        }
+        return alert
+    }
+
     var command: String {
         switch action {
         case .trash, .trashSelection: "Move to Trash"
-        case .delete: "Delete Permanently"
+        case .delete(let request): request.emptyingTrash ? "Empty Trash" : "Delete Permanently"
         case .deleteFolder: "Delete Folder"
         case .signOut: "Sign Out"
         }
@@ -728,7 +821,7 @@ extension VaultMenuPrompt {
         case .trash: "You can restore it from Trash."
         case .trashSelection(let target):
             target.count == 1 ? "You can restore it from Trash." : "You can restore these items from Trash."
-        case .delete: "This item will be permanently removed and cannot be recovered."
+        case .delete(let request): request.message
         case .deleteFolder(_, let members):
             members.count == 1
                 ? "1 item will be kept. Only the folder will be removed."

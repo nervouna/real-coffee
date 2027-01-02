@@ -123,7 +123,7 @@ struct iOSSettingsView: View {
                                     .accessibilityHidden(true)
                                 Text(autoFillHelper.isEnabled ? "Enabled" : "Not Enabled")
                             }
-                            .font(.subheadline.weight(.medium))
+                            .font(iOSLayout.statusFont)
                             .foregroundStyle(autoFillHelper.isEnabled ? .green : .orange)
                         }
                     }
@@ -181,13 +181,13 @@ struct iOSSettingsView: View {
 
                     if let autoFillErrorMessage = autoFillHelper.lastErrorMessage {
                         Text(autoFillErrorMessage)
-                            .font(.caption)
+                            .font(iOSLayout.statusCaption)
                             .foregroundStyle(.red)
                     }
 
                     if let autoFillSyncMessage {
                         Text(autoFillSyncMessage)
-                            .font(.caption)
+                            .font(iOSLayout.statusCaption)
                             .foregroundStyle(.secondary)
                     }
                 }

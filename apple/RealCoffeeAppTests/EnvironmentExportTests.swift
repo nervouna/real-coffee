@@ -323,12 +323,17 @@ struct EnvironmentExportTests {
             try #require(opened.toggle(3))
         }
         fixture.model.presentation.menuState = fixture.state
+        let hide = try #require(fixture.menu.toggleDetails)
         let request = try #require(opened.beginExport())
         let panel = try #require(request.makePanel())
         fixture.menu.mainWindowResigned()
+        hide()
+        #expect(fixture.model.presentation.showsDetails)
         let remasked = try refreshedDetail(fixture, replacing: opened)
         #expect(!remasked.toggleSource())
+        let focus = fixture.state.focusRevision
         fixture.menu.otherWindowFocused(panel)
+        #expect(fixture.state.focusRevision != focus)
         let detail = try refreshedDetail(fixture, replacing: remasked)
         #expect(fixture.harness.engine.verifyMasterPasswordCallCount == 1)
         let folder = try directory(fixture)
