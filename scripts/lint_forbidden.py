@@ -6,7 +6,7 @@ import re
 import sys
 from dataclasses import dataclass
 
-from lint_no_comments import SKIP_DIRS
+from lint_no_comments import SKIP_DIRS, swift_code
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,23 @@ class Rule:
 
 SWIFT_TEST_TARGETS = ("apple/*Tests/**", "apple/Packages/*/Tests/**")
 
+IOS_LAYOUT = Rule(
+    id="ios-layout-literal",
+    pattern=re.compile(
+        r"\s*(?:(\w+)\s*:\s*)?"
+        r"((?:[+-]\s*)?(?:"
+        r"0x[\da-fA-F_]+(?:\.[\da-fA-F_]+)?(?:[pP][+-]?[\d_]+)?"
+        r"|0[bo][\d_]+"
+        r"|(?:\d[\d_]*(?:\.[\d_]+)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?"
+        r"))\s*"
+    ),
+    paths=("apple/RealCoffeeiOS/Views/**/*.swift",),
+    excludes=("**/Tests/**", "**/*Tests.swift"),
+    message="",
+)
+
 RULES: tuple[Rule, ...] = (
+    IOS_LAYOUT,
     Rule(
         id="native-oneshot",
         pattern=re.compile(r"\bsendNativeMessage\b"),
@@ -216,7 +232,51 @@ def chain_members(text: str, open_paren: int) -> list[str]:
             i = call_end(text, trailing.end() - 1)
 
 
+SWIFT_DELIMITERS = re.compile(
+    r"(?:\b(padding|cornerRadius|EdgeInsets|init)"
+    r"|(?:\b(?:Font|return)|(?<![\w)\]\s]))\s*\.\s*(system))\s*\("
+    r"|[()\[\]{},]"
+)
+
+
+def is_layout_argument(callee: str | None, label: str | None) -> bool:
+    if label in ("spacing", "cornerRadius"):
+        return True
+    if callee in ("padding", "cornerRadius"):
+        return label is None
+    if callee == "system":
+        return label == "size"
+    return callee == "paddingInsets" and label in ("top", "leading", "bottom", "trailing")
+
+
+def ios_layout_lines(text: str) -> list[int]:
+    code = swift_code(text)
+    lines: set[int] = set()
+    stack: list[tuple[str, str | None, int]] = []
+    for token in SWIFT_DELIMITERS.finditer(code):
+        delimiter = token[0][-1]
+        if delimiter in "([{":
+            callee = token[1] or token[2]
+            if callee in ("EdgeInsets", "init") and stack and stack[-1][1] == "padding":
+                callee = "paddingInsets"
+            stack.append((delimiter, callee, token.end()))
+            continue
+        if not stack:
+            continue
+        opening, callee, start = stack.pop()
+        if delimiter == ",":
+            stack.append((opening, callee, token.end()))
+        if opening != "(":
+            continue
+        literal = IOS_LAYOUT.pattern.fullmatch(code, start, token.start())
+        if literal and is_layout_argument(callee, literal[1]):
+            lines.add(code.count("\n", 0, literal.start(2)) + 1)
+    return sorted(lines)
+
+
 def scan_text(rule: Rule, text: str) -> list[int]:
+    if rule is IOS_LAYOUT:
+        return ios_layout_lines(text)
     lines: list[int] = []
     for match in rule.pattern.finditer(text):
         if rule.required_chain_member is not None:
@@ -267,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
     messages = {rule.id: rule.message for rule in RULES}
     violations = lint_root(pathlib.Path(args.root))
     for rel, line, rule_id in violations:
-        print(f"{rel}:{line}: {rule_id} {messages[rule_id]}")
+        print(f"{rel}:{line}: {rule_id} {messages[rule_id]}".rstrip())
     return 1 if violations else 0
 
 
